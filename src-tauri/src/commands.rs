@@ -3631,6 +3631,377 @@ pub async fn save_text_file(
     Ok(true)
 }
 
+/// Sanitize an arbitrary title into a safe cross-platform filename stem.
+fn sanitize_export_stem(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c == '.' || c == '-' || c.is_whitespace())
+        .to_string();
+    let stem: String = collapsed.chars().take(72).collect();
+    let stem = stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if stem.is_empty() {
+        fallback.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+/// Resolve a non-colliding path in `dir` by appending ` (2)`, ` (3)`, ... when
+/// `stem.ext` already exists on disk.
+fn unique_path_in_dir(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
+    let clean_ext = ext.trim_start_matches('.');
+    let first = dir.join(format!("{stem}.{clean_ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=9999 {
+        let candidate = dir.join(format!("{stem} ({n}).{clean_ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(
+        "{stem}-{}.{clean_ext}",
+        chrono::Utc::now().timestamp()
+    ))
+}
+
+fn yaml_quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{}\"", value.replace('"', "\\\"")))
+}
+
+/// Format a single article as a standalone Markdown document with YAML
+/// frontmatter, converting sanitized HTML via `htmd::convert`.
+fn format_article_markdown(
+    title: &str,
+    feed_title: &str,
+    author: Option<&str>,
+    published_at: Option<&str>,
+    url: Option<&str>,
+    html: &str,
+    exported_at: &str,
+) -> String {
+    let doc_title = if title.trim().is_empty() {
+        "Untitled Article"
+    } else {
+        title.trim()
+    };
+    let mut fm = vec![
+        "---".to_string(),
+        format!("title: {}", yaml_quote(doc_title)),
+    ];
+    if !feed_title.trim().is_empty() {
+        fm.push(format!("feed: {}", yaml_quote(feed_title.trim())));
+    }
+    if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        fm.push(format!("author: {}", yaml_quote(a)));
+    }
+    if let Some(date) = published_at.map(str::trim).filter(|s| !s.is_empty()) {
+        fm.push(format!("published: {}", yaml_quote(date)));
+    }
+    if let Some(link) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        fm.push(format!("url: {}", yaml_quote(link)));
+    }
+    fm.push(format!("exported: {}", yaml_quote(exported_at)));
+    fm.push("---".to_string());
+
+    let body = if html.trim().is_empty() {
+        String::new()
+    } else {
+        htmd::convert(html).unwrap_or_default().trim().to_string()
+    };
+
+    let mut out = fm.join("\n");
+    out.push_str("\n\n# ");
+    out.push_str(doc_title);
+    out.push('\n');
+    if !body.is_empty() {
+        out.push('\n');
+        out.push_str(&body);
+        out.push('\n');
+    }
+    out
+}
+
+/// Keep destination selection and binary writes in the same trusted command:
+/// the webview supplies base64-encoded bytes (e.g. a 2x PNG quote poster) and
+/// never controls the destination path.
+#[tauri::command]
+pub async fn save_binary_file(
+    app: AppHandle,
+    bytes_base64: String,
+    default_name: String,
+    filter_name: String,
+    extensions: Vec<String>,
+) -> AppResult<bool> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|e| AppError::other(format!("invalid binary payload: {e}")))?;
+    let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+    let Some(path) = app
+        .dialog()
+        .file()
+        .add_filter(filter_name, &extensions)
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
+    write_bytes(path, raw).await?;
+    Ok(true)
+}
+
+/// Export a single article as standalone Markdown with YAML frontmatter via
+/// `htmd::convert` and the native save dialog.
+#[tauri::command]
+pub async fn export_article_markdown(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+    use_extracted: bool,
+) -> AppResult<bool> {
+    let article = state
+        .db
+        .read(move |conn| db::get_article(conn, article_id))
+        .await?;
+    let html = if use_extracted {
+        article
+            .extracted_html
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(article.content_html.as_deref())
+            .unwrap_or("")
+    } else {
+        article
+            .content_html
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(article.extracted_html.as_deref())
+            .unwrap_or("")
+    };
+    let exported_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let title = article.title.clone();
+    let feed_title = article.feed_title.clone();
+    let author = article.author.clone();
+    let published_at = article.published_at.clone();
+    let url = article.url.clone();
+    let html_owned = html.to_string();
+
+    let markdown = tauri::async_runtime::spawn_blocking(move || {
+        format_article_markdown(
+            &title,
+            &feed_title,
+            author.as_deref(),
+            published_at.as_deref(),
+            url.as_deref(),
+            &html_owned,
+            &exported_at,
+        )
+    })
+    .await
+    .map_err(|e| AppError::other(format!("markdown conversion failed: {e}")))?;
+
+    let stem = sanitize_export_stem(&article.title, "article");
+    let default_name = format!("{stem}.md");
+    let Some(path) = app
+        .dialog()
+        .file()
+        .add_filter("Markdown", &["md"])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
+    write_bytes(path, markdown.into_bytes()).await?;
+    Ok(true)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPdfResult {
+    /// `"saved"` when macOS WKWebView wrote the A4 PDF directly to disk,
+    /// `"cancelled"` when the user dismissed the save dialog, or `"print"`
+    /// when the frontend should invoke the native A4 print-to-PDF sheet.
+    pub status: String,
+    /// Suggested filename stem (auto-numbered against existing files when
+    /// possible) for the print-to-PDF sheet or user feedback.
+    pub suggested_title: String,
+}
+
+#[cfg(target_os = "macos")]
+fn export_wkwebview_a4_pdf(
+    window: &tauri::WebviewWindow,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "destination path is not valid UTF-8".to_string())?
+        .to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    window
+        .with_webview(move |webview| {
+            let outcome = unsafe {
+                use objc2::msg_send;
+                use objc2::runtime::{AnyClass, AnyObject};
+                use objc2_foundation::{NSSize, NSString, NSURL};
+                use objc2_web_kit::WKWebView;
+
+                let wk: &WKWebView = &*webview.inner().cast::<WKWebView>();
+                let wk_obj = wk as *const WKWebView as *mut AnyObject;
+
+                let Some(print_info_cls) = AnyClass::get(c"NSPrintInfo") else {
+                    return Err("NSPrintInfo class unavailable".to_string());
+                };
+                let shared_info: *mut AnyObject = msg_send![print_info_cls, sharedPrintInfo];
+                if shared_info.is_null() {
+                    return Err("NSPrintInfo.sharedPrintInfo returned null".to_string());
+                }
+                let print_info: *mut AnyObject = msg_send![shared_info, copy];
+                if print_info.is_null() {
+                    return Err("failed to copy NSPrintInfo".to_string());
+                }
+
+                // A4 paper size in points (210mm × 297mm = 595.28 × 841.89 pt).
+                let a4_size = NSSize::new(595.28, 841.89);
+                let _: () = msg_send![print_info, setPaperSize: a4_size];
+                let _: () = msg_send![print_info, setTopMargin: 0.0f64];
+                let _: () = msg_send![print_info, setBottomMargin: 0.0f64];
+                let _: () = msg_send![print_info, setLeftMargin: 0.0f64];
+                let _: () = msg_send![print_info, setRightMargin: 0.0f64];
+                let _: () = msg_send![print_info, setHorizontalPagination: 1isize];
+                let _: () = msg_send![print_info, setVerticalPagination: 0isize];
+
+                let save_job = NSString::from_str("NSPrintSaveJob");
+                let _: () = msg_send![print_info, setJobDisposition: &*save_job];
+
+                let ns_path = NSString::from_str(&path_str);
+                let file_url = NSURL::fileURLWithPath(&ns_path);
+                let dict: *mut AnyObject = msg_send![print_info, dictionary];
+                if !dict.is_null() {
+                    let saving_url_key = NSString::from_str("NSPrintJobSavingURL");
+                    let _: () = msg_send![dict, setObject: &*file_url, forKey: &*saving_url_key];
+                }
+
+                let op: *mut AnyObject = msg_send![wk_obj, printOperationWithPrintInfo: print_info];
+                if op.is_null() {
+                    return Err("WKWebView printOperationWithPrintInfo returned null".to_string());
+                }
+                let _: () = msg_send![op, setShowsPrintPanel: false];
+                let _: () = msg_send![op, setShowsProgressPanel: false];
+                let ok: bool = msg_send![op, runOperation];
+                if ok {
+                    Ok(())
+                } else {
+                    Err("NSPrintOperation did not complete".to_string())
+                }
+            };
+            let _ = tx.send(outcome);
+        })
+        .map_err(|e| format!("webview handle unavailable: {e}"))?;
+    rx.recv()
+        .map_err(|e| format!("pdf export channel failed: {e}"))?
+}
+
+/// Export the active A4 print document to PDF.
+///
+/// On macOS, opens a native save dialog with an auto-numbered default filename
+/// and renders a paginated A4 PDF directly via `WKWebView` (`objc2-web-kit`).
+/// On Windows and Linux (or if macOS native export falls back), returns
+/// `status: "print"` with a numbered `suggestedTitle` so the webview opens the
+/// native A4 print-to-PDF sheet.
+#[tauri::command]
+pub async fn export_a4_pdf(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    default_name: String,
+) -> AppResult<ExportPdfResult> {
+    let raw_stem = default_name
+        .strip_suffix(".pdf")
+        .or_else(|| default_name.strip_suffix(".PDF"))
+        .unwrap_or(&default_name);
+    let stem = sanitize_export_stem(raw_stem, "papr-export");
+
+    let suggested_stem = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .ok()
+        .map(|dir| {
+            let unique = unique_path_in_dir(&dir, &stem, "pdf");
+            unique
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&stem)
+                .to_string()
+        })
+        .unwrap_or_else(|| stem.clone());
+
+    #[cfg(target_os = "macos")]
+    {
+        let dialog_name = format!("{suggested_stem}.pdf");
+        let Some(chosen) = app
+            .dialog()
+            .file()
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(dialog_name)
+            .blocking_save_file()
+        else {
+            return Ok(ExportPdfResult {
+                status: "cancelled".into(),
+                suggested_title: suggested_stem,
+            });
+        };
+        let path = chosen
+            .into_path()
+            .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
+        match export_wkwebview_a4_pdf(&window, &path) {
+            Ok(()) => Ok(ExportPdfResult {
+                status: "saved".into(),
+                suggested_title: path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&suggested_stem)
+                    .to_string(),
+            }),
+            Err(err) => {
+                log::warn!("macOS WKWebView PDF export fell back to print sheet: {err}");
+                Ok(ExportPdfResult {
+                    status: "print".into(),
+                    suggested_title: suggested_stem,
+                })
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(ExportPdfResult {
+            status: "print".into(),
+            suggested_title: suggested_stem,
+        })
+    }
+}
+
 // ─────────────────────────── settings ───────────────────────────
 
 #[tauri::command]
@@ -9787,5 +10158,58 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn sanitize_export_stem_cleans_illegal_chars_and_falls_back() {
+        assert_eq!(
+            sanitize_export_stem("  Hello: World / Test?  ", "fallback"),
+            "Hello- World - Test"
+        );
+        assert_eq!(sanitize_export_stem("...///:::", "article"), "article");
+    }
+
+    #[test]
+    fn unique_path_in_dir_numbers_duplicates() {
+        let dir =
+            std::env::temp_dir().join(format!("papr-unique-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = unique_path_in_dir(&dir, "Deep Read", "pdf");
+        assert_eq!(p1, dir.join("Deep Read.pdf"));
+        std::fs::write(&p1, b"pdf1").unwrap();
+
+        let p2 = unique_path_in_dir(&dir, "Deep Read", "pdf");
+        assert_eq!(p2, dir.join("Deep Read (2).pdf"));
+        std::fs::write(&p2, b"pdf2").unwrap();
+
+        let p3 = unique_path_in_dir(&dir, "Deep Read", "pdf");
+        assert_eq!(p3, dir.join("Deep Read (3).pdf"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_article_markdown_includes_yaml_frontmatter_and_converted_body() {
+        let md = format_article_markdown(
+            "Designing \"Quiet\" Systems",
+            "Editorial Feed",
+            Some("Jane Doe"),
+            Some("2026-12-20T10:00:00Z"),
+            Some("https://example.com/quiet"),
+            "<p>Hello <strong>world</strong>.</p><pre><code>fn main() {}</code></pre>",
+            "2026-12-22T01:00:00Z",
+        );
+        assert!(md.starts_with("---\n"));
+        assert!(md.contains("title: \"Designing \\\"Quiet\\\" Systems\""));
+        assert!(md.contains("feed: \"Editorial Feed\""));
+        assert!(md.contains("author: \"Jane Doe\""));
+        assert!(md.contains("published: \"2026-12-20T10:00:00Z\""));
+        assert!(md.contains("url: \"https://example.com/quiet\""));
+        assert!(md.contains("exported: \"2026-12-22T01:00:00Z\""));
+        assert!(md.contains("# Designing \"Quiet\" Systems"));
+        assert!(md.contains("**world**"));
+        assert!(md.contains("fn main() {}"));
     }
 }

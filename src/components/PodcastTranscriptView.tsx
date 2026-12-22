@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  buildTranscriptPrintDocument,
+  exportDocumentAsPdf,
+  formatTranscriptMarkdown,
+  safeFileStem,
+} from "../lib/exportDocument";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import {
   extractTranslatedCueText,
@@ -11,9 +17,11 @@ import {
   formatBytesCompact,
   formatElapsed,
 } from "../lib/podcastAsr";
+import { saveTextFile } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { type AudioTrack, usePlayer } from "../player";
 import type { ReaderTranslationMode } from "../store";
+import { reportError, toast } from "../toast";
 import type { PodcastAsrProgressEvent, PodcastTranscriptCue } from "../types";
 import Icon from "./Icon";
 import PodcastSelectionBar from "./PodcastSelectionBar";
@@ -251,6 +259,40 @@ export default function PodcastTranscriptView({
     setMatchCursor(
       (prev) =>
         (prev + delta + matchingCueIndices.length) % matchingCueIndices.length,
+    );
+  };
+
+  const handleExportTranscriptMarkdown = () => {
+    if (cues.length === 0) return;
+    const md = formatTranscriptMarkdown(
+      articleTitle,
+      cues,
+      translatedTexts,
+      translationMode,
+    );
+    const stem = safeFileStem(articleTitle, "transcript");
+    void saveTextFile(md, `${stem}-transcript.md`, "Markdown", ["md"]).then(
+      (saved) => {
+        if (saved) toast.show(t("reader.podcastExported"));
+      },
+      (err) => reportError(err),
+    );
+  };
+
+  const handleExportTranscriptPdf = () => {
+    if (cues.length === 0) return;
+    const doc = buildTranscriptPrintDocument(
+      articleTitle,
+      cues,
+      translatedTexts,
+      translationMode,
+      t("reader.podcastTabTranscript"),
+    );
+    void exportDocumentAsPdf(doc).then(
+      (status) => {
+        if (status === "saved") toast.show(t("export.pdfSaved"));
+      },
+      (err) => reportError(err),
     );
   };
 
@@ -529,6 +571,28 @@ export default function PodcastTranscriptView({
             )}
           </div>
         )}
+        <div className="podcast-transcript-export">
+          <button
+            type="button"
+            className="podcast-study-action-btn"
+            onClick={handleExportTranscriptMarkdown}
+            title={t("export.exportMarkdown")}
+            aria-label={t("export.exportMarkdown")}
+          >
+            <Icon name="download" size={12} />
+            <span>{t("export.exportMarkdown")}</span>
+          </button>
+          <button
+            type="button"
+            className="podcast-study-action-btn"
+            onClick={handleExportTranscriptPdf}
+            title={t("export.exportPdf")}
+            aria-label={t("export.exportPdf")}
+          >
+            <Icon name="printer" size={12} />
+            <span>{t("export.exportPdf")}</span>
+          </button>
+        </div>
       </div>
 
       <div className="podcast-transcript-list">

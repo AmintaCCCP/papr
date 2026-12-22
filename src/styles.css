@@ -102,6 +102,13 @@
 
   --col-sidebar: 248px;
   --col-list: 388px;
+
+  /* A4 print / PDF tokens — always clean paper-ink regardless of dark mode */
+  --print-paper: #ffffff;
+  --print-ink: #1a1816;
+  --print-muted: #5b564e;
+  --print-rule: #d9d4c9;
+  --print-code-bg: #f4f1ea;
 }
 
 /* Dark is a mode-level concern (native controls, scrollbars, text selection)
@@ -13947,4 +13954,378 @@ mark.hl-mark-pulse {
   min-height: 26px;
   gap: 4px;
   font-size: 11.5px;
+}
+
+/* ── Quote Poster Studio modal (single-pane .settings-window override) ──── */
+.quote-poster-window {
+  display: flex;
+  flex-direction: column;
+  width: min(820px, 94vw);
+  max-width: min(820px, 94vw);
+  height: auto;
+  max-height: min(88vh, 780px);
+}
+.quote-poster-window .settings-content {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.quote-poster-window .settings-header h2 {
+  padding-right: 56px;
+}
+.quote-poster-body {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(280px, 320px);
+  gap: 20px;
+  align-items: start;
+  padding-bottom: 24px;
+}
+@media (max-width: 720px) {
+  .quote-poster-body {
+    grid-template-columns: 1fr;
+  }
+}
+.quote-poster-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 320px;
+  padding: 18px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--hair);
+}
+.quote-poster-frame {
+  width: 100%;
+  max-width: 360px;
+  max-height: 460px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.quote-poster-canvas {
+  width: 100%;
+  height: 100%;
+  max-height: 460px;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: var(--shadow-pop);
+  display: block;
+}
+.quote-poster-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.quote-poster-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.quote-poster-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quote-poster-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.quote-poster-group-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.quote-poster-tab {
+  border: 1px solid var(--hair-strong);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.quote-poster-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.quote-poster-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.quote-poster-templates {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.quote-poster-tpl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.quote-poster-tpl:hover {
+  background: var(--hover);
+}
+.quote-poster-tpl.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+.quote-poster-tpl-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--hair-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.quote-poster-tpl-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+.quote-poster-tpl-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-poster-row {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.quote-poster-ratio-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.quote-poster-ratios {
+  display: inline-flex;
+  gap: 6px;
+}
+.quote-poster-ratio-btn {
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.quote-poster-ratio-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.quote-poster-ratio-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.quote-poster-note-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.quote-poster-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+.podcast-transcript-export {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* ── A4 Print / PDF Document Layout ─────────────────────────────────────── */
+#papr-print-root {
+  display: none;
+}
+
+@page {
+  size: A4;
+  margin: 16mm 15mm 18mm 15mm;
+}
+
+@media print {
+  html,
+  body {
+    background: var(--print-paper);
+    color: var(--print-ink);
+    margin: 0;
+    padding: 0;
+    height: auto;
+    overflow: visible;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  #root {
+    display: none;
+  }
+  #papr-print-root {
+    display: block;
+    background: var(--print-paper);
+    color: var(--print-ink);
+    font-family: var(--reader-font);
+    font-size: 11pt;
+    line-height: 1.65;
+  }
+  .print-doc-header {
+    padding-bottom: 10pt;
+    margin-bottom: 14pt;
+    border-bottom: 1pt solid var(--print-rule);
+    break-after: avoid;
+  }
+  .print-doc-title {
+    margin: 0 0 6pt 0;
+    font-family: var(--reader-font);
+    font-size: 18pt;
+    line-height: 1.25;
+    color: var(--print-ink);
+  }
+  .print-doc-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6pt;
+    font-family: var(--ui);
+    font-size: 9pt;
+    color: var(--print-muted);
+  }
+  .print-doc-url {
+    margin-top: 4pt;
+    font-family: var(--mono);
+    font-size: 8pt;
+    color: var(--print-muted);
+    word-break: break-all;
+  }
+  .print-doc-body h1,
+  .print-doc-body h2,
+  .print-doc-body h3,
+  .print-doc-body h4 {
+    color: var(--print-ink);
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  .print-doc-body p,
+  .print-doc-body li,
+  .print-doc-body blockquote {
+    orphans: 3;
+    widows: 3;
+  }
+  .print-doc-body blockquote {
+    margin: 10pt 0;
+    padding-left: 10pt;
+    border-left: 2pt solid var(--print-rule);
+    color: var(--print-muted);
+  }
+  .print-doc-body img {
+    max-width: 100%;
+    height: auto;
+    break-inside: avoid;
+  }
+  .print-doc-body pre,
+  .print-doc-body code {
+    font-family: var(--mono);
+  }
+  .print-doc-body code {
+    font-size: 9pt;
+    background: var(--print-code-bg);
+    padding: 1pt 3pt;
+    border-radius: 2pt;
+  }
+  .print-doc-body pre {
+    background: var(--print-code-bg);
+    border: 0.75pt solid var(--print-rule);
+    border-radius: 4pt;
+    padding: 8pt 10pt;
+    font-size: 8.5pt;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .print-doc-body pre code {
+    background: transparent;
+    padding: 0;
+  }
+  .print-doc-body table {
+    width: 100%;
+    border-collapse: collapse;
+    break-inside: avoid;
+  }
+  .print-doc-body th,
+  .print-doc-body td {
+    border: 0.5pt solid var(--print-rule);
+    padding: 4pt 6pt;
+    text-align: left;
+  }
+  .print-cue-row {
+    display: grid;
+    grid-template-columns: 76pt 1fr;
+    gap: 8pt;
+    padding: 5pt 0;
+    border-bottom: 0.5pt solid var(--print-rule);
+    break-inside: avoid;
+  }
+  .print-cue-meta {
+    font-family: var(--mono);
+    font-size: 8.5pt;
+    color: var(--print-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 2pt;
+  }
+  .print-cue-speaker {
+    font-family: var(--ui);
+    font-weight: 600;
+    color: var(--print-ink);
+  }
+  .print-cue-text,
+  .print-cue-tr {
+    margin: 0;
+  }
+  .print-cue-tr {
+    margin-top: 3pt;
+    color: var(--print-muted);
+  }
+  .print-chat-turn {
+    padding: 8pt 0;
+    border-bottom: 0.5pt solid var(--print-rule);
+    break-inside: avoid;
+  }
+  .print-chat-role {
+    font-family: var(--ui);
+    font-size: 9pt;
+    font-weight: 600;
+    color: var(--print-muted);
+    margin-bottom: 4pt;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
 }

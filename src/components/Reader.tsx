@@ -19,6 +19,10 @@ import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorCode, errorText } from "../lib/errors";
+import {
+  buildArticlePrintDocument,
+  exportDocumentAsPdf,
+} from "../lib/exportDocument";
 import { fullDate } from "../lib/feedMeta";
 import { probeHighlightVariant } from "../lib/highlightProbe";
 import {
@@ -61,6 +65,7 @@ import {
   hasCodeBlocks,
   hasMathDelimiters,
 } from "../lib/richRender";
+import { exportArticleMarkdown } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { tagColor } from "../lib/tagColors";
 import {
@@ -531,6 +536,8 @@ function Reader({ onToast }: Props) {
   } | null>(null);
   const [typoOpen, setTypoOpen] = useState(false);
   const typoBtnRef = useRef<HTMLButtonElement>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuWrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [bodyMountVersion, setBodyMountVersion] = useState(0);
@@ -2864,6 +2871,45 @@ function Reader({ onToast }: Props) {
     }
   };
 
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const close = () => setExportMenuOpen(false);
+    const unregisterEscape = registerOverlayEscape(close);
+    const onDown = (e: MouseEvent) => {
+      if (!exportMenuWrapRef.current?.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      unregisterEscape();
+    };
+  }, [exportMenuOpen]);
+
+  const handleExportArticlePdf = () => {
+    if (!a) return;
+    setExportMenuOpen(false);
+    const doc = buildArticlePrintDocument(a, displayBody);
+    void exportDocumentAsPdf(doc).then(
+      (status) => {
+        if (status === "saved") onToast(t("export.pdfSaved"));
+      },
+      (err) => reportError(err),
+    );
+  };
+
+  const handleExportArticleMarkdown = () => {
+    if (!a) return;
+    setExportMenuOpen(false);
+    void exportArticleMarkdown(a.id, hasExtracted && showExtracted).then(
+      (saved) => {
+        if (saved) onToast(t("export.markdownSaved"));
+      },
+      (err) => reportError(err),
+    );
+  };
+
   // Jump to an article cited by the one on screen (a `papr://article/<id>`
   // link). Pushes the current reading position onto the reader back stack so
   // the sticky back bar (and Alt+←) can return with scroll restored. The list
@@ -3853,6 +3899,46 @@ function Reader({ onToast }: Props) {
         >
           <Icon name="share" size={16} />
         </button>
+        <div className="hl-export-wrap" ref={exportMenuWrapRef}>
+          <button
+            type="button"
+            className={`tb-btn${exportMenuOpen ? " on" : ""}`}
+            title={t("export.toolbarAction")}
+            aria-label={t("export.toolbarAction")}
+            aria-expanded={exportMenuOpen}
+            aria-haspopup="menu"
+            onClick={() => setExportMenuOpen((v) => !v)}
+          >
+            <Icon name="download" size={16} />
+          </button>
+          {exportMenuOpen && (
+            <div
+              className="ctx-menu hl-export-menu"
+              data-papr-overlay="menu"
+              role="menu"
+              aria-label={t("export.menuLabel")}
+            >
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                onClick={handleExportArticlePdf}
+              >
+                <Icon name="printer" size={13} />
+                <span>{t("export.exportPdf")}</span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                onClick={handleExportArticleMarkdown}
+              >
+                <Icon name="download" size={13} />
+                <span>{t("export.exportMarkdown")}</span>
+              </button>
+            </div>
+          )}
+        </div>
         {/* One button per enabled, fully-configured integration — the same
             "each integration is a toolbar action" arrangement the article
             actions bar uses. Built-ins render their localized name; customs

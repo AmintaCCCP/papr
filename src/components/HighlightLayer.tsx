@@ -26,12 +26,14 @@ import {
 } from "../lib/highlightExport";
 import { type BuiltinConfig, parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
+import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
 import { clampAxis } from "../lib/viewport";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
 import type { Highlight, HighlightWithArticle } from "../types";
 import Icon from "./Icon";
+import QuotePosterModal from "./QuotePosterModal";
 
 interface Props {
   /** The article whose body is highlighted. */
@@ -92,6 +94,7 @@ export default function HighlightLayer({
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [toolbar, setToolbar] = useState<ToolbarPos | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
   const [obsidianVaultPath, setObsidianVaultPath] = useState("");
   const [notionCfg, setNotionCfg] = useState<BuiltinConfig | null>(null);
   const [siyuanCfg, setSiyuanCfg] = useState<BuiltinConfig | null>(null);
@@ -637,6 +640,20 @@ export default function HighlightLayer({
     pendingRef.current = null;
   };
 
+  const openSelectionPoster = () => {
+    const pending = pendingRef.current;
+    if (!pending?.quote.trim()) return;
+    setPosterInput({
+      quote: pending.quote.trim(),
+      articleTitle,
+      feedTitle,
+      publishedAt,
+    });
+    window.getSelection()?.removeAllRanges();
+    setToolbar(null);
+    pendingRef.current = null;
+  };
+
   return (
     <>
       {visibleHighlights.length > 0 && (
@@ -740,6 +757,7 @@ export default function HighlightLayer({
           pos={toolbar}
           onPick={createHighlight}
           onAskAi={askAiSelection}
+          onQuotePoster={openSelectionPoster}
           onMute={onMutePhrase ? muteSelection : undefined}
           onDismiss={() => setToolbar(null)}
         />
@@ -760,6 +778,22 @@ export default function HighlightLayer({
             bumpHighlights();
           }}
           onDelete={deleteHighlight}
+          onQuotePoster={(quote, note) => {
+            setEditing(null);
+            setPosterInput({
+              quote,
+              note,
+              articleTitle,
+              feedTitle,
+              publishedAt,
+            });
+          }}
+        />
+      )}
+      {posterInput && (
+        <QuotePosterModal
+          input={posterInput}
+          onClose={() => setPosterInput(null)}
         />
       )}
     </>
@@ -771,12 +805,14 @@ function SelectionToolbar({
   pos,
   onPick,
   onAskAi,
+  onQuotePoster,
   onMute,
   onDismiss,
 }: {
   pos: ToolbarPos;
   onPick: (color: string) => void;
   onAskAi: () => void;
+  onQuotePoster: () => void;
   onMute?: () => void;
   onDismiss: () => void;
 }) {
@@ -840,6 +876,16 @@ function SelectionToolbar({
         <Icon name="sparkle" size={12} />
         <span>{t("reader.ctxAskAi")}</span>
       </button>
+      <button
+        type="button"
+        className="hl-ask-btn"
+        title={t("quotePoster.openAction")}
+        aria-label={t("quotePoster.openAction")}
+        onClick={onQuotePoster}
+      >
+        <Icon name="image" size={12} />
+        <span>{t("quotePoster.openAction")}</span>
+      </button>
       {onMute && (
         <button
           type="button"
@@ -866,6 +912,7 @@ function HighlightPopover({
   onClose,
   onChanged,
   onDelete,
+  onQuotePoster,
 }: {
   hl: Highlight;
   group: Highlight[];
@@ -875,6 +922,7 @@ function HighlightPopover({
   onClose: () => void;
   onChanged: () => void;
   onDelete: (hl: Highlight) => void;
+  onQuotePoster: (quote: string, note: string) => void;
 }) {
   const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
@@ -1031,6 +1079,19 @@ function HighlightPopover({
       <div className="hl-popover-actions">
         <button type="button" className="s-btn danger" onClick={remove}>
           <Icon name="trash" size={12} /> {t("common.delete")}
+        </button>
+        <button
+          type="button"
+          className="s-btn"
+          title={t("quotePoster.openAction")}
+          aria-label={t("quotePoster.openAction")}
+          onClick={() => {
+            void saveNoteOnly().then(() =>
+              onQuotePoster(hl.quote, noteRef.current),
+            );
+          }}
+        >
+          <Icon name="image" size={12} /> {t("quotePoster.openAction")}
         </button>
         <button type="button" className="s-btn primary" onClick={save}>
           {t("common.done")}

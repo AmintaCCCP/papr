@@ -75,9 +75,11 @@ export type IconName =
   // AI chat
   | "chat"
   | "send-fill"
-  // highlights
+  // highlights & export
   | "highlighter"
-  | "download";
+  | "download"
+  | "image"
+  | "printer";
 
 interface Props {
   name: IconName;
@@ -598,6 +600,22 @@ export default function Icon({
           <path d="M12 3v12" />
           <path d="m7 10 5 5 5-5" />
           <path d="M4 19h16" />
+        </svg>
+      );
+    case "image":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L6 19" />
+        </svg>
+      );
+    case "printer":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M6 9V4h12v5" />
+          <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+          <rect x="6" y="14" width="12" height="7" rx="1" />
         </svg>
       );
     default:

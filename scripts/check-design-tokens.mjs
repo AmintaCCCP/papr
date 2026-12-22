@@ -56,6 +56,7 @@ const RAW_HEX_ALLOWLIST = new Set([
   "src/lib/feedMeta.ts",
   "src/lib/integrations.ts",
   "src/lib/parsers.ts",
+  "src/lib/quotePosterCanvas.ts",
 ]);
 
 const WHITE_HEX_ALLOWLIST = new Set(["src/App.tsx", "src/lib/qrcode.ts"]);

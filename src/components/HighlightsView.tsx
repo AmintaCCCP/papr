@@ -16,11 +16,13 @@ import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import { isMac } from "../lib/platform";
+import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
 import type { HighlightWithArticle, ReviewRating } from "../types";
 import Icon from "./Icon";
+import QuotePosterModal from "./QuotePosterModal";
 import { ListSkeleton, StateView } from "./StateView";
 
 type GroupMode = "recent" | "article" | "review";
@@ -82,6 +84,7 @@ export default function HighlightsView({ onToast }: Props) {
   const [draftNote, setDraftNote] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
   const [revealed, setRevealed] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [sessionReviewed, setSessionReviewed] = useState(0);
@@ -540,7 +543,13 @@ export default function HighlightsView({ onToast }: Props) {
   // Keyboard shortcuts in Review mode: Space to reveal, 1-4 to rate.
   // biome-ignore lint/correctness/useExhaustiveDependencies: handlers are stable per render state
   useEffect(() => {
-    if (groupMode !== "review" || !currentReviewCard || exportOpen) return;
+    if (
+      groupMode !== "review" ||
+      !currentReviewCard ||
+      exportOpen ||
+      posterInput !== null
+    )
+      return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         e.metaKey ||
@@ -583,6 +592,7 @@ export default function HighlightsView({ onToast }: Props) {
     reviewBusy,
     editingId,
     exportOpen,
+    posterInput,
   ]);
   const renderItem = (hl: HighlightWithArticle, hideArticleMeta: boolean) => {
     const isActive =
@@ -713,6 +723,23 @@ export default function HighlightsView({ onToast }: Props) {
                 />
               ))}
             </fieldset>
+            <button
+              type="button"
+              className="hl-lib-icon-btn"
+              onClick={() =>
+                setPosterInput({
+                  quote: hl.quote,
+                  note: hl.note,
+                  articleTitle: hl.articleTitle,
+                  feedTitle: hl.feedTitle,
+                  publishedAt: hl.publishedAt ?? hl.createdAt,
+                })
+              }
+              title={t("quotePoster.openAction")}
+              aria-label={t("quotePoster.openAction")}
+            >
+              <Icon name="image" size={12} />
+            </button>
             <button
               type="button"
               className="hl-lib-icon-btn"
@@ -1277,6 +1304,12 @@ export default function HighlightsView({ onToast }: Props) {
           </>
         )}
       </div>
+      {posterInput && (
+        <QuotePosterModal
+          input={posterInput}
+          onClose={() => setPosterInput(null)}
+        />
+      )}
     </section>
   );
 }
