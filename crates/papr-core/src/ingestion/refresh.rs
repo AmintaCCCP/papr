@@ -490,6 +490,39 @@ struct ParsedFeedCommit<'a> {
     final_warn: &'static str,
 }
 
+/// Pre-filter parsed podcast episodes under a read-only pool connection before
+/// entering the write transaction: drops tombstoned episodes and already-stored
+/// episodes whose podcast metadata columns cannot be backfilled, while keeping
+/// unseen episodes and existing episodes with at least one backfillable `NULL`
+/// metadata column.
+async fn filter_podcast_articles_for_commit(
+    db: &DbPool,
+    feed_id: i64,
+    articles: &mut Vec<db::NewArticle>,
+) {
+    if articles.is_empty() {
+        return;
+    }
+    let candidate_guids: Vec<String> = articles.iter().map(|a| a.guid.clone()).collect();
+    let known = match db
+        .read(move |conn| db::inspect_known_or_tombstoned_guids(conn, feed_id, &candidate_guids))
+        .await
+    {
+        Ok(map) => map,
+        Err(e) => {
+            log::warn!(
+                "podcast refresh: failed to pre-filter known GUIDs (feed {feed_id}): {e}; falling back to upsert"
+            );
+            return;
+        }
+    };
+    articles.retain(|article| match known.get(&article.guid) {
+        None => true,
+        Some(db::KnownGuidStatus::Tombstoned) => false,
+        Some(db::KnownGuidStatus::Existing(flags)) => flags.needs_backfill(article),
+    });
+}
+
 /// Commit a parsed feed in leading 64-article chunks followed by one final
 /// coalesced metadata + remaining-articles transaction, aborting cleanly if
 /// the feed's URL changes mid-commit. Returns the count of articles committed
@@ -863,8 +896,9 @@ pub async fn refresh_core(
                 last_modified,
             } => {
                 if !is_feed_url_stale_read(db, feed_id, &feed_url).await {
-                    let parsed = *parsed;
+                    let mut parsed = *parsed;
                     let refined = parse::refine_source_type(SourceType::Podcast, &parsed, &doc_url);
+                    filter_podcast_articles_for_commit(db, feed_id, &mut parsed.articles).await;
                     new_here = commit_parsed_feed_if_fresh(
                         db,
                         ParsedFeedCommit {
@@ -1476,6 +1510,199 @@ fn migrate_x_feed_title_if_needed(
     }
 }
 
+/// Commit a page of fetched X tweets for `feed_id`.
+///
+/// Pre-queries existing and tombstoned GUIDs under `db.read` before entering
+/// the write transaction so already-stored tweets skip `upsert_article_*` and
+/// go straight to `refresh_parser_article_*`, tombstoned tweets are skipped
+/// completely, and only unseen tweets run `upsert_article_*`.
+///
+/// Known GUIDs are **not** filtered out here. `refresh_parser_article_*` is a
+/// real content refresh of an existing row: its `UPDATE articles SET title,
+/// summary, content_html, body_text, image_url, published_at, url …` in
+/// `refresh_parser_article_with_status_inner` rewrites a timeline stub into the
+/// full article once the detail fetch lands and backfills a missing permalink.
+/// So every stored tweet still goes through that refresh path, exactly like
+/// `origin/main`'s per-article upsert-then-refresh loop. The podcast
+/// `ArticlePodcastNullFlags::needs_backfill` gate that drops unchanged episodes
+/// must not be applied here: X tweets leave every podcast column `NULL`, so it
+/// would report "nothing to backfill" and stop refreshing tweets forever.
+async fn commit_x_parser_tweets(
+    db: &DbPool,
+    feed_id: i64,
+    handle: &str,
+    display_name: &str,
+    tweet_articles: Vec<(db::NewArticle, bool, String)>,
+    dedup: bool,
+    rules: &Arc<[crate::models::Rule]>,
+) -> (usize, Vec<String>, Vec<db::PostCommitRuleEffect>) {
+    let candidate_guids: Vec<String> = tweet_articles
+        .iter()
+        .map(|(article, _, _)| article.guid.clone())
+        .collect();
+    let known = if candidate_guids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        match db
+            .read(move |conn| {
+                db::inspect_known_or_tombstoned_guids(conn, feed_id, &candidate_guids)
+            })
+            .await
+        {
+            Ok(map) => map,
+            Err(e) => {
+                log::warn!(
+                    "x parser: failed to pre-filter known GUIDs (feed {feed_id}): {e}; falling back to upsert"
+                );
+                std::collections::HashMap::new()
+            }
+        }
+    };
+
+    let handle_for_tx = handle.to_string();
+    let display_name_for_tx = display_name.to_string();
+    let rules_for_tx = Arc::clone(rules);
+    db.write(
+        move |conn| -> (usize, Vec<String>, Vec<db::PostCommitRuleEffect>) {
+            let all_enriched = || -> Vec<String> {
+                tweet_articles
+                    .iter()
+                    .filter(|(_, is_article, _)| *is_article)
+                    .map(|(_, _, tweet_id)| tweet_id.clone())
+                    .collect()
+            };
+
+            let refresh_existing = |tx: &Connection,
+                                    matcher: Option<&crate::topics::TopicBatchMatcher>,
+                                    article: &db::NewArticle|
+             -> bool {
+                let refresh_res = match matcher {
+                    Some(m) => db::refresh_parser_article_with_status_and_matcher(
+                        tx,
+                        feed_id,
+                        article,
+                        &rules_for_tx,
+                        m,
+                    ),
+                    None => {
+                        db::refresh_parser_article_with_status(tx, feed_id, article, &rules_for_tx)
+                    }
+                };
+                match refresh_res {
+                    Ok(db::ParserRefreshOutcome::Updated | db::ParserRefreshOutcome::Unchanged) => {
+                        true
+                    }
+                    Ok(db::ParserRefreshOutcome::NotFound) => false,
+                    Err(e) => {
+                        log::warn!(
+                        "x parser: refresh_parser_article failed (feed {feed_id}, guid {}): {e}",
+                        article.guid
+                    );
+                        false
+                    }
+                }
+            };
+
+            match conn.unchecked_transaction() {
+                Ok(tx) => {
+                    migrate_x_feed_title_if_needed(
+                        &tx,
+                        feed_id,
+                        &handle_for_tx,
+                        &display_name_for_tx,
+                    );
+                    let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            log::warn!("x parser: topic matcher load failed (feed {feed_id}): {e}");
+                            None
+                        }
+                    };
+                    let mut feed_new = 0usize;
+                    let mut feed_effects: Vec<db::PostCommitRuleEffect> = Vec::new();
+                    let mut failed_enriched: Vec<String> = Vec::new();
+                    for (article, is_article, tweet_id) in &tweet_articles {
+                        match known.get(&article.guid) {
+                            Some(db::KnownGuidStatus::Tombstoned) => {
+                                // Tombstoned tweets stay deleted; skip both upsert and refresh.
+                                continue;
+                            }
+                            Some(db::KnownGuidStatus::Existing(_)) => {
+                                // Re-render rows that already existed without hitting the
+                                // duplicate upsert path.
+                                let write_ok = refresh_existing(&tx, matcher.as_ref(), article);
+                                if !write_ok && *is_article {
+                                    failed_enriched.push(tweet_id.clone());
+                                }
+                                continue;
+                            }
+                            None => {}
+                        }
+
+                        let mut write_ok = false;
+                        let upsert_res = match matcher.as_ref() {
+                            Some(m) => db::upsert_article_with_matcher_collecting(
+                                &tx,
+                                feed_id,
+                                article,
+                                dedup,
+                                &rules_for_tx,
+                                m,
+                            ),
+                            None => db::upsert_article_collecting(
+                                &tx,
+                                feed_id,
+                                article,
+                                dedup,
+                                &rules_for_tx,
+                            ),
+                        };
+                        match upsert_res {
+                            Ok((true, post_effect)) => {
+                                feed_new += 1;
+                                write_ok = true;
+                                if let Some(effect) = post_effect {
+                                    feed_effects.push(effect);
+                                }
+                            }
+                            Ok((false, post_effect)) => {
+                                if let Some(effect) = post_effect {
+                                    feed_effects.push(effect);
+                                }
+                                write_ok = refresh_existing(&tx, matcher.as_ref(), article);
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "x parser: upsert failed (feed {feed_id}, guid {}): {e}",
+                                    article.guid
+                                );
+                            }
+                        }
+                        // If inserting or updating an enriched article failed, drop
+                        // its mark before `state.save` so the next cycle can retry.
+                        if !write_ok && *is_article {
+                            failed_enriched.push(tweet_id.clone());
+                        }
+                    }
+                    let _ = db::touch_feed(&tx, feed_id);
+                    match tx.commit() {
+                        Ok(()) => (feed_new, failed_enriched, feed_effects),
+                        Err(e) => {
+                            log::warn!("x parser: batch commit failed (feed {feed_id}): {e}");
+                            (0, all_enriched(), Vec::new())
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("x parser: batch transaction start failed (feed {feed_id}): {e}");
+                    (0, all_enriched(), Vec::new())
+                }
+            }
+        },
+    )
+    .await
+}
+
 /// The X (Twitter) leg: fetch each feed's timeline page through the X parser
 /// and ingest the tweets. Credentials are per-login-session and shared
 /// across feeds; the enabled toggle gates the whole leg.
@@ -1544,141 +1771,27 @@ async fn poll_x_feeds(
         };
         match x::fetch_user_tweets(client, &auth_token, &ct0, &handle, &mut state).await {
             Ok(page) => {
-                let handle_for_tx = handle.clone();
-                let rules_for_tx = Arc::clone(rules);
-                let (feed_new, to_unmark, feed_effects) = db
-                    .write(move |conn| -> (usize, Vec<String>, Vec<db::PostCommitRuleEffect>) {
-                        match conn.unchecked_transaction() {
-                            Ok(tx) => {
-                                migrate_x_feed_title_if_needed(
-                                    &tx,
-                                    feed_id,
-                                    &handle_for_tx,
-                                    &page.profile.display_name,
-                                );
-                                let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
-                                    Ok(m) => Some(m),
-                                    Err(e) => {
-                                        log::warn!(
-                                            "x parser: topic matcher load failed (feed {feed_id}): {e}"
-                                        );
-                                        None
-                                    }
-                                };
-                                let mut feed_new = 0usize;
-                                let mut feed_effects: Vec<db::PostCommitRuleEffect> = Vec::new();
-                                let mut failed_enriched: Vec<String> = Vec::new();
-                                for tweet in &page.tweets {
-                                    let article = x::tweet_to_article(tweet);
-                                    let mut write_ok = false;
-                                    let upsert_res = match matcher.as_ref() {
-                                        Some(m) => db::upsert_article_with_matcher_collecting(
-                                            &tx,
-                                            feed_id,
-                                            &article,
-                                            dedup,
-                                            &rules_for_tx,
-                                            m,
-                                        ),
-                                        None => db::upsert_article_collecting(
-                                            &tx,
-                                            feed_id,
-                                            &article,
-                                            dedup,
-                                            &rules_for_tx,
-                                        ),
-                                    };
-                                    match upsert_res {
-                                        Ok((true, post_effect)) => {
-                                            feed_new += 1;
-                                            write_ok = true;
-                                            if let Some(effect) = post_effect {
-                                                feed_effects.push(effect);
-                                            }
-                                        }
-                                        Ok((false, post_effect)) => {
-                                            if let Some(effect) = post_effect {
-                                                feed_effects.push(effect);
-                                            }
-                                            // Re-render rows that already existed: without this a
-                                            // tweet stored before a renderer change or before its
-                                            // full article was fetched keeps the old markup.
-                                            let refresh_res = match matcher.as_ref() {
-                                                Some(m) => {
-                                                    db::refresh_parser_article_with_status_and_matcher(
-                                                        &tx,
-                                                        feed_id,
-                                                        &article,
-                                                        &rules_for_tx,
-                                                        m,
-                                                    )
-                                                }
-                                                None => db::refresh_parser_article_with_status(
-                                                    &tx,
-                                                    feed_id,
-                                                    &article,
-                                                    &rules_for_tx,
-                                                ),
-                                            };
-                                            match refresh_res {
-                                                Ok(
-                                                    db::ParserRefreshOutcome::Updated
-                                                    | db::ParserRefreshOutcome::Unchanged,
-                                                ) => write_ok = true,
-                                                Ok(db::ParserRefreshOutcome::NotFound) => {}
-                                                Err(e) => {
-                                                    log::warn!(
-                                                        "x parser: refresh_parser_article failed (feed {feed_id}, guid {}): {e}",
-                                                        article.guid
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            log::warn!(
-                                                "x parser: upsert failed (feed {feed_id}, guid {}): {e}",
-                                                article.guid
-                                            );
-                                        }
-                                    }
-                                    // If inserting or updating an enriched article failed, drop
-                                    // its mark before `state.save` so the next cycle can retry.
-                                    if !write_ok && tweet.is_article {
-                                        failed_enriched.push(tweet.id.clone());
-                                    }
-                                }
-                                let _ = db::touch_feed(&tx, feed_id);
-                                match tx.commit() {
-                                    Ok(()) => (feed_new, failed_enriched, feed_effects),
-                                    Err(e) => {
-                                        log::warn!(
-                                            "x parser: batch commit failed (feed {feed_id}): {e}"
-                                        );
-                                        let all_enriched = page
-                                            .tweets
-                                            .iter()
-                                            .filter(|t| t.is_article)
-                                            .map(|t| t.id.clone())
-                                            .collect();
-                                        (0, all_enriched, Vec::new())
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "x parser: batch transaction start failed (feed {feed_id}): {e}"
-                                );
-                                let all_enriched = page
-                                    .tweets
-                                    .iter()
-                                    .filter(|t| t.is_article)
-                                    .map(|t| t.id.clone())
-                                    .collect();
-                                (0, all_enriched, Vec::new())
-                            }
-                        }
+                let tweet_articles: Vec<(db::NewArticle, bool, String)> = page
+                    .tweets
+                    .iter()
+                    .map(|tweet| {
+                        (
+                            x::tweet_to_article(tweet),
+                            tweet.is_article,
+                            tweet.id.clone(),
+                        )
                     })
-                    .await;
+                    .collect();
+                let (feed_new, to_unmark, feed_effects) = commit_x_parser_tweets(
+                    db,
+                    feed_id,
+                    &handle,
+                    &page.profile.display_name,
+                    tweet_articles,
+                    dedup,
+                    rules,
+                )
+                .await;
                 total_new += feed_new;
                 post_effects.extend(feed_effects);
                 for tweet_id in to_unmark {
@@ -4148,5 +4261,291 @@ EOF
         .await
         .unwrap();
         assert_eq!(summary2.new_articles, 0);
+    }
+
+    #[tokio::test]
+    async fn podcast_prefilter_drops_complete_known_episodes_and_keeps_null_backfill() {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-podcast-prefilter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let db = DbPool::open(&db_path).unwrap();
+
+        let feed_url = "https://example.com/podcast.xml";
+        let feed_id = db
+            .write(move |conn| {
+                db::insert_feed(
+                    conn,
+                    feed_url,
+                    None,
+                    "Podcast",
+                    None,
+                    SourceType::Podcast,
+                    None,
+                )
+                .unwrap()
+            })
+            .await;
+
+        let complete_ep = db::NewArticle {
+            guid: "ep-complete".into(),
+            url: Some("https://example.com/ep-complete".into()),
+            title: "Complete Episode".into(),
+            duration_secs: Some(1200),
+            transcript_url: Some("https://example.com/ep-complete.vtt".into()),
+            transcript_type: Some("text/vtt".into()),
+            chapters_url: Some("https://example.com/ep-complete.chapters.json".into()),
+            chapters_json: Some("[]".into()),
+            enclosures: vec![crate::models::Enclosure {
+                url: "https://example.com/ep-complete.mp3".into(),
+                mime_type: Some("audio/mpeg".into()),
+                length: Some(1000),
+            }],
+            ..Default::default()
+        };
+        let partial_ep_initial = db::NewArticle {
+            guid: "ep-partial".into(),
+            url: Some("https://example.com/ep-partial".into()),
+            title: "Partial Episode".into(),
+            enclosures: vec![crate::models::Enclosure {
+                url: "https://example.com/ep-partial.mp3".into(),
+                mime_type: Some("audio/mpeg".into()),
+                length: Some(2000),
+            }],
+            ..Default::default()
+        };
+        let tomb_ep = db::NewArticle {
+            guid: "ep-tomb".into(),
+            title: "Tombstoned Episode".into(),
+            ..Default::default()
+        };
+
+        let seed = vec![complete_ep.clone(), partial_ep_initial];
+        db.write_mut(move |conn| {
+            let tx = conn.transaction().unwrap();
+            db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &seed,
+                false,
+                &[],
+                db::BatchErrorMode::FailFast,
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, 'ep-tomb')",
+                rusqlite::params![feed_id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        })
+        .await;
+
+        let partial_ep_backfill = db::NewArticle {
+            guid: "ep-partial".into(),
+            url: Some("https://example.com/ep-partial".into()),
+            title: "Partial Episode".into(),
+            duration_secs: Some(900),
+            transcript_url: Some("https://example.com/ep-partial.vtt".into()),
+            ..Default::default()
+        };
+        let fresh_ep = db::NewArticle {
+            guid: "ep-fresh".into(),
+            url: Some("https://example.com/ep-fresh".into()),
+            title: "Fresh Episode".into(),
+            ..Default::default()
+        };
+
+        let mut incoming = vec![complete_ep, partial_ep_backfill, tomb_ep, fresh_ep];
+        filter_podcast_articles_for_commit(&db, feed_id, &mut incoming).await;
+        let remaining_guids: Vec<&str> = incoming.iter().map(|a| a.guid.as_str()).collect();
+        assert_eq!(remaining_guids, vec!["ep-partial", "ep-fresh"]);
+
+        // Commit the filtered set and verify metadata backfill + new insert + feed fetch state.
+        let rules: Arc<[crate::models::Rule]> = Arc::from([]);
+        let mut effects = Vec::new();
+        let inserted = commit_parsed_feed_if_fresh(
+            &db,
+            ParsedFeedCommit {
+                feed_id,
+                expected_url: feed_url,
+                permanent_redirect: None,
+                parsed: parse::ParsedFeed {
+                    title: Some("Updated Podcast Title".into()),
+                    site_url: None,
+                    description: None,
+                    icon: None,
+                    has_audio_enclosure: true,
+                    articles: incoming,
+                },
+                etag: Some("\"etag-2\"".into()),
+                last_modified: None,
+                refined: SourceType::Podcast,
+                dedup: false,
+                rules: &rules,
+                chunk_warn: "podcast chunk",
+                final_warn: "podcast feed",
+            },
+            &mut effects,
+        )
+        .await;
+        assert_eq!(inserted, 1);
+
+        let (partial_dur, feed_title, feed_etag): (Option<i64>, String, Option<String>) = db
+            .read(move |conn| {
+                let dur: Option<i64> = conn
+                    .query_row(
+                        "SELECT duration_secs FROM articles WHERE feed_id = ?1 AND guid = 'ep-partial'",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let (title, etag): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT title, etag FROM feeds WHERE id = ?1",
+                        rusqlite::params![feed_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                (dur, title, etag)
+            })
+            .await;
+        assert_eq!(partial_dur, Some(900));
+        assert_eq!(feed_title, "Updated Podcast Title");
+        assert_eq!(feed_etag.as_deref(), Some("\"etag-2\""));
+    }
+
+    #[tokio::test]
+    async fn x_parser_prefilter_skips_upsert_for_existing_and_tombstoned_while_refreshing_enriched()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-x-prefilter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let db = DbPool::open(&db_path).unwrap();
+
+        let feed_id = db
+            .write(|conn| {
+                db::insert_feed(
+                    conn,
+                    "https://x.com/alice",
+                    Some("https://x.com/alice"),
+                    "@alice",
+                    None,
+                    SourceType::X,
+                    None,
+                )
+                .unwrap()
+            })
+            .await;
+
+        let existing_initial = db::NewArticle {
+            guid: "tweet-existing".into(),
+            url: Some("https://x.com/alice/status/1".into()),
+            title: "Short tweet".into(),
+            content_html: Some("<p>Short</p>".into()),
+            body_text: "Short".into(),
+            ..Default::default()
+        };
+        let rules: Arc<[crate::models::Rule]> = Arc::from([]);
+        let seed_existing = existing_initial.clone();
+        db.write_mut(move |conn| {
+            let tx = conn.transaction().unwrap();
+            db::upsert_article_collecting(&tx, feed_id, &seed_existing, false, &[]).unwrap();
+            tx.execute(
+                "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, 'tweet-tomb')",
+                rusqlite::params![feed_id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        })
+        .await;
+
+        let existing_enriched = db::NewArticle {
+            guid: "tweet-existing".into(),
+            url: Some("https://x.com/alice/status/1".into()),
+            title: "Enriched Full Article".into(),
+            content_html: Some("<article><p>Full enriched body</p></article>".into()),
+            body_text: "Full enriched body".into(),
+            ..Default::default()
+        };
+        let tombstoned_tweet = db::NewArticle {
+            guid: "tweet-tomb".into(),
+            url: Some("https://x.com/alice/status/2".into()),
+            title: "Deleted Tweet".into(),
+            ..Default::default()
+        };
+        let unseen_tweet = db::NewArticle {
+            guid: "tweet-new".into(),
+            url: Some("https://x.com/alice/status/3".into()),
+            title: "Brand New Tweet".into(),
+            content_html: Some("<p>New</p>".into()),
+            body_text: "New".into(),
+            ..Default::default()
+        };
+
+        let (inserted, failed_enriched, _effects) = commit_x_parser_tweets(
+            &db,
+            feed_id,
+            "alice",
+            "Alice",
+            vec![
+                (existing_enriched, true, "1".into()),
+                (tombstoned_tweet, true, "2".into()),
+                (unseen_tweet, false, "3".into()),
+            ],
+            false,
+            &rules,
+        )
+        .await;
+
+        assert_eq!(inserted, 1, "only the unseen tweet should be inserted");
+        assert!(
+            failed_enriched.is_empty(),
+            "enriched existing tweet refreshed and tombstoned tweet skipped cleanly"
+        );
+
+        let (existing_title, tomb_exists, new_exists): (String, bool, bool) = db
+            .read(move |conn| {
+                let title: String = conn
+                    .query_row(
+                        "SELECT title FROM articles WHERE feed_id = ?1 AND guid = 'tweet-existing'",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let tomb: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles WHERE feed_id = ?1 AND guid = 'tweet-tomb'",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let fresh: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles WHERE feed_id = ?1 AND guid = 'tweet-new'",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                (title, tomb > 0, fresh > 0)
+            })
+            .await;
+
+        assert_eq!(existing_title, "Enriched Full Article");
+        assert!(!tomb_exists, "tombstoned tweet must not be resurrected");
+        assert!(new_exists, "unseen tweet must be inserted");
     }
 }

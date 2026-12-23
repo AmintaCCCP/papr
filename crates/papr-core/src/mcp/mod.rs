@@ -12,8 +12,9 @@
 //! - Read-only mode omits write tools from `tools/list`, rejects write tool calls
 //!   with JSON-RPC error `-32001`, and only ever opens `PRAGMA query_only = true`
 //!   SQLite connections.
-//! - Short-lived per-call SQLite connections with WAL + `busy_timeout = 5000`
-//!   coexist cleanly with a running Papr desktop app.
+//! - Pooled SQLite connections (`DbPool`) offload all synchronous SQLite and
+//!   vector-scan work to `tokio::task::spawn_blocking` while sharing the
+//!   desktop app's `DbPool` when embedded.
 
 pub mod http;
 
@@ -29,9 +30,10 @@ use crate::search::{self, SearchMode};
 use crate::topics;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::OnceCell;
 
 const READ_TRUNCATE: usize = 1500;
 const BATCH_TRUNCATE: usize = 600;
@@ -66,24 +68,76 @@ pub struct McpConfig {
 pub(crate) struct McpState {
     pub(crate) config: McpConfig,
     embeddings: Mutex<Option<Arc<EmbeddingManager>>>,
+    db_pool: OnceCell<db::DbPool>,
 }
 
 impl McpState {
     pub(crate) fn new(config: McpConfig) -> Self {
-        Self {
-            config,
-            embeddings: Mutex::new(None),
-        }
+        Self::with_shared(config, None, None)
     }
 
-    pub(crate) fn with_embeddings(
+    pub(crate) fn with_shared(
         config: McpConfig,
         embeddings: Option<Arc<EmbeddingManager>>,
+        db_pool: Option<db::DbPool>,
     ) -> Self {
+        // Read-only mode must keep SQLite's own guard, not just the
+        // `is_write_tool` name list. The desktop app hands in its read/write
+        // `DbPool` (`DbPool::open`, `read_only == false`), so `try_write`
+        // succeeds on it and no connection carries `PRAGMA query_only`; the
+        // name list would be the single point of enforcement, losing the
+        // connection-level backstop the stdio server gets from
+        // `agent_helpers::open_ro`. Dropping the shared pool here makes
+        // `db_pool()` lazily open `DbPool::open_read_only` instead, whose every
+        // connection is opened by `open_reader` with `query_only = ON` — so a
+        // write that slips past the name list still fails in SQLite.
+        let db_pool = if config.read_only { None } else { db_pool };
         Self {
             config,
             embeddings: Mutex::new(embeddings),
+            db_pool: match db_pool {
+                Some(pool) => OnceCell::from(pool),
+                None => OnceCell::new(),
+            },
         }
+    }
+
+    async fn db_pool(&self) -> Result<&db::DbPool, ToolErr> {
+        self.db_pool
+            .get_or_try_init(|| async {
+                let path = self.config.db_path.clone();
+                let read_only = self.config.read_only;
+                tokio::task::spawn_blocking(move || {
+                    agent_helpers::ensure_db(&path)?;
+                    if read_only {
+                        db::DbPool::open_read_only(&path)
+                    } else {
+                        db::DbPool::open(&path)
+                    }
+                })
+                .await
+                .map_err(|e| ToolErr::Runtime(format!("db pool init task failed: {e}")))?
+                .map_err(db_err)
+            })
+            .await
+    }
+
+    async fn read_db<F, R>(&self, f: F) -> Result<R, ToolErr>
+    where
+        F: FnOnce(&Connection) -> Result<R, ToolErr> + Send + 'static,
+        R: Send + 'static,
+    {
+        let pool = self.db_pool().await?;
+        pool.read(f).await
+    }
+
+    async fn write_db<F, R>(&self, f: F) -> Result<R, ToolErr>
+    where
+        F: FnOnce(&Connection) -> Result<R, ToolErr> + Send + 'static,
+        R: Send + 'static,
+    {
+        let pool = self.db_pool().await?;
+        pool.try_write(f).await.map_err(db_err)?
     }
 
     fn embeddings(&self) -> Result<Arc<EmbeddingManager>, ToolErr> {
@@ -243,7 +297,7 @@ pub(crate) async fn handle_value_message(state: &McpState, msg: &Value) -> Optio
         "tools/call" => handle_tools_call(state, &params).await,
         "resources/list" => Ok(handle_resources_list()),
         "resources/templates/list" => Ok(handle_resource_templates_list()),
-        "resources/read" => handle_resources_read(&state.config, &params),
+        "resources/read" => handle_resources_read(state, &params).await,
         other => Err((
             JSONRPC_METHOD_NOT_FOUND,
             format!("Method not found: {other}"),
@@ -657,25 +711,24 @@ async fn handle_tools_call(state: &McpState, params: &Value) -> Result<Value, (i
         ));
     }
 
-    let path = &state.config.db_path;
     let outcome = match name {
-        "list_feeds" => tool_list_feeds(path),
-        "list_articles" => tool_list_articles(path, &args),
-        "read_article" => tool_read_article(path, &args),
+        "list_feeds" => tool_list_feeds(state).await,
+        "list_articles" => tool_list_articles(state, &args).await,
+        "read_article" => tool_read_article(state, &args).await,
         "search_articles" => tool_search_articles(state, &args).await,
-        "related_articles" => tool_related_articles(state, &args),
-        "list_topics" => tool_list_topics(path),
-        "get_topic_health" => tool_get_topic_health(path, &args),
-        "get_topic_timeline" => tool_get_topic_timeline(path, &args),
-        "list_briefings" => tool_list_briefings(path, &args),
-        "get_briefing" => tool_get_briefing(path, &args),
-        "list_highlights" => tool_list_highlights(path, &args),
-        "list_tags" => tool_list_tags(path),
-        "get_stats" => tool_get_stats(path),
-        "mark_articles" => tool_mark_articles(path, &args),
-        "create_highlight" => tool_create_highlight(path, &args),
-        "attach_tag" => tool_attach_tag(path, &args),
-        "refresh_feeds" => tool_refresh_feeds(path, &args).await,
+        "related_articles" => tool_related_articles(state, &args).await,
+        "list_topics" => tool_list_topics(state).await,
+        "get_topic_health" => tool_get_topic_health(state, &args).await,
+        "get_topic_timeline" => tool_get_topic_timeline(state, &args).await,
+        "list_briefings" => tool_list_briefings(state, &args).await,
+        "get_briefing" => tool_get_briefing(state, &args).await,
+        "list_highlights" => tool_list_highlights(state, &args).await,
+        "list_tags" => tool_list_tags(state).await,
+        "get_stats" => tool_get_stats(state).await,
+        "mark_articles" => tool_mark_articles(state, &args).await,
+        "create_highlight" => tool_create_highlight(state, &args).await,
+        "attach_tag" => tool_attach_tag(state, &args).await,
+        "refresh_feeds" => tool_refresh_feeds(state, &args).await,
         other => {
             return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: `{other}`")));
         }
@@ -688,6 +741,7 @@ async fn handle_tools_call(state: &McpState, params: &Value) -> Result<Value, (i
     }
 }
 
+#[derive(Debug)]
 enum ToolErr {
     InvalidParams(String),
     Runtime(String),
@@ -695,18 +749,6 @@ enum ToolErr {
 
 fn db_err(e: AppError) -> ToolErr {
     ToolErr::Runtime(e.to_string())
-}
-
-fn ensure_db(path: &Path) -> Result<(), ToolErr> {
-    agent_helpers::ensure_db(path).map_err(db_err)
-}
-
-fn open_ro(path: &Path) -> Result<Connection, ToolErr> {
-    agent_helpers::open_ro(path).map_err(db_err)
-}
-
-fn open_rw(path: &Path) -> Result<Connection, ToolErr> {
-    agent_helpers::open_rw(path).map_err(db_err)
 }
 
 fn http_client() -> Result<reqwest::Client, ToolErr> {
@@ -740,10 +782,13 @@ fn tool_err(message: impl Into<String>) -> Value {
 
 // ───────────────────────────── read tools ─────────────────────────────
 
-fn tool_list_feeds(path: &Path) -> Result<Value, ToolErr> {
-    let conn = open_ro(path)?;
-    let feeds = db::list_feeds(&conn).map_err(db_err)?;
-    let folders = db::list_folders(&conn).map_err(db_err)?;
+async fn tool_list_feeds(state: &McpState) -> Result<Value, ToolErr> {
+    state.read_db(list_feeds_from_conn).await
+}
+
+fn list_feeds_from_conn(conn: &Connection) -> Result<Value, ToolErr> {
+    let feeds = db::list_feeds(conn).map_err(db_err)?;
+    let folders = db::list_folders(conn).map_err(db_err)?;
     let total_unread: i64 = feeds.iter().map(|f| f.unread_count).sum();
 
     let mut by_folder = serde_json::Map::new();
@@ -790,7 +835,7 @@ fn feed_json(f: &crate::models::Feed) -> Value {
     })
 }
 
-fn tool_list_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_list_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let feed_id = opt_i64(args, "feed_id")?;
     let folder_id = opt_i64(args, "folder_id")?;
     let tag_id = opt_i64(args, "tag_id")?;
@@ -851,10 +896,24 @@ fn tool_list_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
         (ArticleQuery::Unread, true)
     };
 
-    let conn = open_ro(path)?;
+    state
+        .read_db(move |conn| {
+            list_articles_from_conn(conn, &query, unread_only, limit, offset, triage_filter)
+        })
+        .await
+}
+
+fn list_articles_from_conn(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    limit: i64,
+    offset: i64,
+    triage_filter: TriageFilter,
+) -> Result<Value, ToolErr> {
     let (rows, total) = agent_helpers::list_articles_with_total_compat(
-        &conn,
-        &query,
+        conn,
+        query,
         unread_only,
         limit,
         offset,
@@ -895,7 +954,7 @@ fn tool_list_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     }))
 }
 
-fn tool_read_article(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_read_article(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let single_id = opt_i64(args, "id")?;
     let multi_ids = opt_i64_array(args, "ids")?;
     let full = opt_bool(args, "full")?.unwrap_or(false);
@@ -917,60 +976,63 @@ fn tool_read_article(path: &Path, args: &Value) -> Result<Value, ToolErr> {
         ));
     }
 
-    let conn = open_ro(path)?;
-    let budget = if ids.len() > 1 {
-        BATCH_TRUNCATE
-    } else {
-        READ_TRUNCATE
-    };
+    state
+        .read_db(move |conn| {
+            let budget = if ids.len() > 1 {
+                BATCH_TRUNCATE
+            } else {
+                READ_TRUNCATE
+            };
 
-    let mut articles = Vec::with_capacity(ids.len());
-    for id in ids {
-        let detail = match db::get_article(&conn, id) {
-            Ok(d) => d,
-            Err(_) => {
-                articles.push(json!({ "id": id, "error": "not found" }));
-                continue;
+            let mut articles = Vec::with_capacity(ids.len());
+            for id in ids {
+                let detail = match db::get_article(conn, id) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        articles.push(json!({ "id": id, "error": "not found" }));
+                        continue;
+                    }
+                };
+                let (_title, text) = db::article_text(conn, id).map_err(db_err)?;
+                let (shown, total_chars, truncated) =
+                    truncate(&text, if full { usize::MAX } else { budget });
+                let tags: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+                articles.push(json!({
+                    "id": detail.id,
+                    "feed_id": detail.feed_id,
+                    "feed": detail.feed_title,
+                    "title": detail.title,
+                    "author": detail.author,
+                    "url": detail.url,
+                    "published_at": detail.published_at,
+                    "state": detail_flags(&detail),
+                    "tags": tags,
+                    "ai_summary": detail.ai_summary,
+                    "truncated": truncated,
+                    "total_chars": total_chars,
+                    "text": shown,
+                }));
             }
-        };
-        let (_title, text) = db::article_text(&conn, id).map_err(db_err)?;
-        let (shown, total_chars, truncated) =
-            truncate(&text, if full { usize::MAX } else { budget });
-        let tags: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
-        articles.push(json!({
-            "id": detail.id,
-            "feed_id": detail.feed_id,
-            "feed": detail.feed_title,
-            "title": detail.title,
-            "author": detail.author,
-            "url": detail.url,
-            "published_at": detail.published_at,
-            "state": detail_flags(&detail),
-            "tags": tags,
-            "ai_summary": detail.ai_summary,
-            "truncated": truncated,
-            "total_chars": total_chars,
-            "text": shown,
-        }));
-    }
 
-    if articles.len() == 1 {
-        Ok(articles.into_iter().next().unwrap())
-    } else {
-        Ok(json!({
-            "count": articles.len(),
-            "articles": articles,
-        }))
-    }
+            if articles.len() == 1 {
+                Ok(articles.into_iter().next().unwrap())
+            } else {
+                Ok(json!({
+                    "count": articles.len(),
+                    "articles": articles,
+                }))
+            }
+        })
+        .await
 }
 
 async fn tool_search_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
-    let query = req_str(args, "query")?;
+    let query = req_str(args, "query")?.to_string();
     if query.trim().is_empty() {
         return Err(ToolErr::InvalidParams("`query` must not be empty".into()));
     }
-    let mode_str = opt_str(args, "mode")?.unwrap_or("hybrid");
-    let mode = match mode_str {
+    let mode_str = opt_str(args, "mode")?.unwrap_or("hybrid").to_string();
+    let mode = match mode_str.as_str() {
         "hybrid" => SearchMode::Hybrid,
         "exact" => SearchMode::Exact,
         "semantic" => SearchMode::Semantic,
@@ -981,75 +1043,79 @@ async fn tool_search_articles(state: &McpState, args: &Value) -> Result<Value, T
         }
     };
     let limit = clamp_limit(opt_i64(args, "limit")?.unwrap_or(SEARCH_LIMIT)).min(100) as usize;
-    let path = &state.config.db_path;
 
-    // Read embedding settings and drop the SQLite handle before awaiting
-    // query inference so no database connection stays open across `.await`.
+    // Read embedding settings and release the pooled reader before awaiting
+    // query inference so no SQLite connection or pool permit is held across `.await`.
     let (settings, query_vec, embeddings) = if mode == SearchMode::Exact {
         (None, None, None)
     } else {
-        let (settings, want_vector) = {
-            let conn = open_ro(path)?;
-            let settings = EmbeddingSettings::from_conn(&conn);
-            let want_vector =
-                settings.engine != "disabled" && table_exists(&conn, "article_embeddings");
-            (settings, want_vector)
-        };
+        let (settings, want_vector) = state
+            .read_db(|conn| {
+                let settings = EmbeddingSettings::from_conn(conn);
+                let want_vector =
+                    settings.engine != "disabled" && table_exists(conn, "article_embeddings");
+                Ok((settings, want_vector))
+            })
+            .await?;
         if want_vector {
             let embeddings = state.embeddings()?;
-            let query_vec = embeddings.embed_query(&settings, query).await;
+            let query_vec = embeddings.embed_query(&settings, &query).await;
             (Some(settings), query_vec, Some(embeddings))
         } else {
             (Some(settings), None, None)
         }
     };
 
-    let conn = open_ro(path)?;
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?;
-    let lexical = if mode != SearchMode::Semantic {
-        search::lexical_search_ranked(&tx, query, limit * 2).map_err(db_err)?
-    } else {
-        Vec::new()
-    };
-    let vector_ranks = match (query_vec, settings.as_ref(), embeddings.as_ref()) {
-        (Some(qv), Some(settings), Some(embeddings)) => {
-            let min_sim = if mode == SearchMode::Semantic {
-                search::SEMANTIC_VECTOR_MIN_SIMILARITY
+    let query_for_db = query.clone();
+    let hits = state
+        .read_db(move |conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?;
+            let lexical = if mode != SearchMode::Semantic {
+                search::lexical_search_ranked(&tx, &query_for_db, limit * 2).map_err(db_err)?
             } else {
-                search::HYBRID_VECTOR_MIN_SIMILARITY
+                Vec::new()
             };
-            let model_id = settings.model_id();
-            embeddings
-                .with_vector_index(&tx, &model_id, |index| {
-                    search::vector_ranks_from_flat_index(
-                        &tx,
-                        &model_id,
-                        index,
-                        &qv,
-                        limit * 2,
-                        min_sim,
-                    )
-                })
-                .map_err(db_err)?
-        }
-        _ => Vec::new(),
-    };
-    let exact = if mode != SearchMode::Semantic {
-        db::exact_title_article_ids(&tx, query).map_err(db_err)?
-    } else {
-        std::collections::HashSet::new()
-    };
-    let hits = search::build_hits(
-        &tx,
-        &lexical,
-        &vector_ranks,
-        &exact,
-        mode != SearchMode::Semantic,
-        limit,
-    )
-    .map_err(db_err)?;
+            let vector_ranks = match (query_vec, settings.as_ref(), embeddings.as_ref()) {
+                (Some(qv), Some(settings), Some(embeddings)) => {
+                    let min_sim = if mode == SearchMode::Semantic {
+                        search::SEMANTIC_VECTOR_MIN_SIMILARITY
+                    } else {
+                        search::HYBRID_VECTOR_MIN_SIMILARITY
+                    };
+                    let model_id = settings.model_id();
+                    embeddings
+                        .with_vector_index(&tx, &model_id, |index| {
+                            search::vector_ranks_from_flat_index(
+                                &tx,
+                                &model_id,
+                                index,
+                                &qv,
+                                limit * 2,
+                                min_sim,
+                            )
+                        })
+                        .map_err(db_err)?
+                }
+                _ => Vec::new(),
+            };
+            let exact = if mode != SearchMode::Semantic {
+                db::exact_title_article_ids(&tx, &query_for_db).map_err(db_err)?
+            } else {
+                std::collections::HashSet::new()
+            };
+            search::build_hits(
+                &tx,
+                &lexical,
+                &vector_ranks,
+                &exact,
+                mode != SearchMode::Semantic,
+                limit,
+            )
+            .map_err(db_err)
+        })
+        .await?;
 
     let matches: Vec<Value> = hits
         .iter()
@@ -1077,24 +1143,39 @@ async fn tool_search_articles(state: &McpState, args: &Value) -> Result<Value, T
     }))
 }
 
-fn tool_related_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_related_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let article_id = req_i64(args, "article_id")?;
     let limit = clamp_limit(opt_i64(args, "limit")?.unwrap_or(5)).min(50) as usize;
-    let conn = open_ro(&state.config.db_path)?;
-    let settings = EmbeddingSettings::from_conn(&conn);
-    let related = if settings.engine == "disabled" || !table_exists(&conn, "article_embeddings") {
-        Vec::new()
-    } else {
-        let model_id = settings.model_id();
-        let embeddings = state.embeddings()?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?;
-        embeddings
-            .with_vector_index(&tx, &model_id, |index| {
-                search::related_articles_with_index(&tx, &model_id, article_id, index, limit)
-            })
-            .map_err(db_err)?
+    let model_id = state
+        .read_db(|conn| {
+            let settings = EmbeddingSettings::from_conn(conn);
+            if settings.engine == "disabled" || !table_exists(conn, "article_embeddings") {
+                Ok(None)
+            } else {
+                Ok(Some(settings.model_id()))
+            }
+        })
+        .await?;
+
+    let related = match model_id {
+        None => Vec::new(),
+        Some(model_id) => {
+            let embeddings = state.embeddings()?;
+            state
+                .read_db(move |conn| {
+                    let tx = conn
+                        .unchecked_transaction()
+                        .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?;
+                    embeddings
+                        .with_vector_index(&tx, &model_id, |index| {
+                            search::related_articles_with_index(
+                                &tx, &model_id, article_id, index, limit,
+                            )
+                        })
+                        .map_err(db_err)
+                })
+                .await?
+        }
     };
     let rows: Vec<Value> = related
         .iter()
@@ -1116,245 +1197,269 @@ fn tool_related_articles(state: &McpState, args: &Value) -> Result<Value, ToolEr
     }))
 }
 
-fn tool_list_topics(path: &Path) -> Result<Value, ToolErr> {
-    let conn = open_ro(path)?;
-    if !table_exists(&conn, "topics") {
-        return Ok(json!({ "count": 0, "topics": [] }));
-    }
-    let list = db::list_topics(&conn).map_err(db_err)?;
-    let rows: Vec<Value> = list
-        .iter()
-        .map(|t| {
-            json!({
-                "id": t.id,
-                "name": t.name,
-                "description": t.description,
-                "article_count": t.article_count,
-                "unread_count": t.unread_count,
-                "milestone_count": t.milestone_count,
-                "seed_tags": t.seed_tags,
-                "muted_tags": t.muted_tags,
-                "pinned": t.pinned,
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "count": rows.len(),
-        "topics": rows,
-    }))
-}
-
-fn tool_get_topic_health(path: &Path, args: &Value) -> Result<Value, ToolErr> {
-    let topic_id = req_i64(args, "topic_id")?;
-    let days = opt_i64(args, "days")?.unwrap_or(30).clamp(1, 365);
-    let conn = open_ro(path)?;
-    let report = topics::compute_health(&conn, topic_id, days).map_err(db_err)?;
-    let top_tags: Vec<Value> = report
-        .top_tags
-        .iter()
-        .map(|t| {
-            json!({
-                "tag": t.tag_norm,
-                "hit_count": t.hit_count,
-                "vector_only_count": t.vector_only_count,
-                "avg_score": (t.avg_score * 100.0).round() / 100.0,
-                "role": t.role,
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "topic_id": report.topic_id,
-        "days": days,
-        "total_matches": report.total_matches,
-        "tag_matches": report.tag_matches,
-        "vector_only_matches": report.vector_only_matches,
-        "milestone_count": report.milestone_count,
-        "top_tags": top_tags,
-    }))
-}
-
-fn tool_get_topic_timeline(path: &Path, args: &Value) -> Result<Value, ToolErr> {
-    let topic_id = req_i64(args, "topic_id")?;
-    let days = opt_i64(args, "days")?.unwrap_or(14).clamp(1, 365);
-    let conn = open_ro(path)?;
-    let timeline = topics::timeline(&conn, topic_id, days).map_err(db_err)?;
-    let grouped: Vec<Value> = timeline
-        .iter()
-        .map(|day| {
-            let items: Vec<Value> = day
-                .items
+async fn tool_list_topics(state: &McpState) -> Result<Value, ToolErr> {
+    state
+        .read_db(|conn| {
+            if !table_exists(conn, "topics") {
+                return Ok(json!({ "count": 0, "topics": [] }));
+            }
+            let list = db::list_topics(conn).map_err(db_err)?;
+            let rows: Vec<Value> = list
                 .iter()
-                .map(|i| {
+                .map(|t| {
                     json!({
-                        "article_id": i.article.id,
-                        "title": i.article.title,
-                        "feed": i.article.feed_title,
-                        "score": (i.match_score * 100.0).round() / 100.0,
-                        "source": i.match_source,
-                        "milestone": i.milestone.as_ref().map(|m| m.note.clone()),
+                        "id": t.id,
+                        "name": t.name,
+                        "description": t.description,
+                        "article_count": t.article_count,
+                        "unread_count": t.unread_count,
+                        "milestone_count": t.milestone_count,
+                        "seed_tags": t.seed_tags,
+                        "muted_tags": t.muted_tags,
+                        "pinned": t.pinned,
                     })
                 })
                 .collect();
-            json!({
-                "date": day.date,
-                "articles": items,
-            })
-        })
-        .collect();
 
-    Ok(json!({
-        "topic_id": topic_id,
-        "days": days,
-        "timeline": grouped,
-    }))
+            Ok(json!({
+                "count": rows.len(),
+                "topics": rows,
+            }))
+        })
+        .await
 }
 
-fn tool_list_briefings(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_get_topic_health(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
+    let topic_id = req_i64(args, "topic_id")?;
+    let days = opt_i64(args, "days")?.unwrap_or(30).clamp(1, 365);
+    state
+        .read_db(move |conn| {
+            let report = topics::compute_health(conn, topic_id, days).map_err(db_err)?;
+            let top_tags: Vec<Value> = report
+                .top_tags
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tag": t.tag_norm,
+                        "hit_count": t.hit_count,
+                        "vector_only_count": t.vector_only_count,
+                        "avg_score": (t.avg_score * 100.0).round() / 100.0,
+                        "role": t.role,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "topic_id": report.topic_id,
+                "days": days,
+                "total_matches": report.total_matches,
+                "tag_matches": report.tag_matches,
+                "vector_only_matches": report.vector_only_matches,
+                "milestone_count": report.milestone_count,
+                "top_tags": top_tags,
+            }))
+        })
+        .await
+}
+
+async fn tool_get_topic_timeline(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
+    let topic_id = req_i64(args, "topic_id")?;
+    let days = opt_i64(args, "days")?.unwrap_or(14).clamp(1, 365);
+    state
+        .read_db(move |conn| {
+            let timeline = topics::timeline(conn, topic_id, days).map_err(db_err)?;
+            let grouped: Vec<Value> = timeline
+                .iter()
+                .map(|day| {
+                    let items: Vec<Value> = day
+                        .items
+                        .iter()
+                        .map(|i| {
+                            json!({
+                                "article_id": i.article.id,
+                                "title": i.article.title,
+                                "feed": i.article.feed_title,
+                                "score": (i.match_score * 100.0).round() / 100.0,
+                                "source": i.match_source,
+                                "milestone": i.milestone.as_ref().map(|m| m.note.clone()),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "date": day.date,
+                        "articles": items,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "topic_id": topic_id,
+                "days": days,
+                "timeline": grouped,
+            }))
+        })
+        .await
+}
+
+async fn tool_list_briefings(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let limit = clamp_limit(opt_i64(args, "limit")?.unwrap_or(20)).min(100);
-    let conn = open_ro(path)?;
-    if !table_exists(&conn, "ai_briefings") {
-        return Ok(json!({ "count": 0, "briefings": [] }));
-    }
-    let briefings = db::list_ai_briefings(&conn, limit).map_err(db_err)?;
-    let rows: Vec<Value> = briefings
-        .iter()
-        .map(|b| {
-            let (preview, total_chars, truncated) = truncate(&b.content, 300);
-            json!({
+    state
+        .read_db(move |conn| {
+            if !table_exists(conn, "ai_briefings") {
+                return Ok(json!({ "count": 0, "briefings": [] }));
+            }
+            let briefings = db::list_ai_briefings(conn, limit).map_err(db_err)?;
+            let rows: Vec<Value> = briefings
+                .iter()
+                .map(|b| {
+                    let (preview, total_chars, truncated) = truncate(&b.content, 300);
+                    json!({
+                        "id": b.id,
+                        "title": b.title,
+                        "scope_label": b.scope_label,
+                        "days": b.days,
+                        "article_count": b.article_count,
+                        "created_at": b.created_at,
+                        "preview": preview,
+                        "truncated": truncated,
+                        "total_chars": total_chars,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "count": rows.len(),
+                "briefings": rows,
+            }))
+        })
+        .await
+}
+
+async fn tool_get_briefing(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
+    let id = opt_i64(args, "id")?;
+    let full = opt_bool(args, "full")?.unwrap_or(true);
+    state
+        .read_db(move |conn| {
+            if !table_exists(conn, "ai_briefings") {
+                return Err(ToolErr::Runtime(
+                    "No briefings table in this database".into(),
+                ));
+            }
+            let found = match id {
+                Some(target) => conn
+                    .query_row(
+                        "SELECT id, title, scope_label, days, article_count, content, created_at,
+                                schedule_id, scheduled_date
+                         FROM ai_briefings WHERE id = ?1",
+                        params![target],
+                        |r| {
+                            Ok(AiBriefing {
+                                id: r.get(0)?,
+                                title: r.get(1)?,
+                                scope_label: r.get(2)?,
+                                days: r.get(3)?,
+                                article_count: r.get(4)?,
+                                content: r.get(5)?,
+                                created_at: r.get(6)?,
+                                schedule_id: r.get(7)?,
+                                scheduled_date: r.get(8)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?,
+                None => db::list_ai_briefings(conn, 1)
+                    .map_err(db_err)?
+                    .into_iter()
+                    .next(),
+            };
+            let Some(b) = found else {
+                return Err(ToolErr::Runtime(match id {
+                    Some(target) => format!("Briefing #{target} not found"),
+                    None => "No saved briefings found".into(),
+                }));
+            };
+            let (content, total_chars, truncated) =
+                truncate(&b.content, if full { usize::MAX } else { READ_TRUNCATE });
+
+            Ok(json!({
                 "id": b.id,
                 "title": b.title,
                 "scope_label": b.scope_label,
                 "days": b.days,
                 "article_count": b.article_count,
                 "created_at": b.created_at,
-                "preview": preview,
                 "truncated": truncated,
                 "total_chars": total_chars,
-            })
+                "content": content,
+            }))
         })
-        .collect();
-
-    Ok(json!({
-        "count": rows.len(),
-        "briefings": rows,
-    }))
+        .await
 }
 
-fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
-    let id = opt_i64(args, "id")?;
-    let full = opt_bool(args, "full")?.unwrap_or(true);
-    let conn = open_ro(path)?;
-    if !table_exists(&conn, "ai_briefings") {
-        return Err(ToolErr::Runtime(
-            "No briefings table in this database".into(),
-        ));
-    }
-    let found = match id {
-        Some(target) => conn
-            .query_row(
-                "SELECT id, title, scope_label, days, article_count, content, created_at,
-                        schedule_id, scheduled_date
-                 FROM ai_briefings WHERE id = ?1",
-                params![target],
-                |r| {
-                    Ok(AiBriefing {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        scope_label: r.get(2)?,
-                        days: r.get(3)?,
-                        article_count: r.get(4)?,
-                        content: r.get(5)?,
-                        created_at: r.get(6)?,
-                        schedule_id: r.get(7)?,
-                        scheduled_date: r.get(8)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?,
-        None => db::list_ai_briefings(&conn, 1)
-            .map_err(db_err)?
-            .into_iter()
-            .next(),
-    };
-    let Some(b) = found else {
-        return Err(ToolErr::Runtime(match id {
-            Some(target) => format!("Briefing #{target} not found"),
-            None => "No saved briefings found".into(),
-        }));
-    };
-    let (content, total_chars, truncated) =
-        truncate(&b.content, if full { usize::MAX } else { READ_TRUNCATE });
-
-    Ok(json!({
-        "id": b.id,
-        "title": b.title,
-        "scope_label": b.scope_label,
-        "days": b.days,
-        "article_count": b.article_count,
-        "created_at": b.created_at,
-        "truncated": truncated,
-        "total_chars": total_chars,
-        "content": content,
-    }))
-}
-
-fn tool_list_highlights(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_list_highlights(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let article_id = opt_i64(args, "article_id")?;
-    let conn = open_ro(path)?;
-    let items = agent_helpers::list_highlights_opt(&conn, article_id).map_err(db_err)?;
-    let rows: Vec<Value> = items
-        .iter()
-        .map(|h| {
-            json!({
-                "id": h.id,
-                "article_id": h.article_id,
-                "quote": h.quote,
-                "note": h.note,
-                "color": h.color,
-                "created_at": h.created_at,
-            })
-        })
-        .collect();
+    state
+        .read_db(move |conn| {
+            let items = agent_helpers::list_highlights_opt(conn, article_id).map_err(db_err)?;
+            let rows: Vec<Value> = items
+                .iter()
+                .map(|h| {
+                    json!({
+                        "id": h.id,
+                        "article_id": h.article_id,
+                        "quote": h.quote,
+                        "note": h.note,
+                        "color": h.color,
+                        "created_at": h.created_at,
+                    })
+                })
+                .collect();
 
-    Ok(json!({
-        "count": rows.len(),
-        "highlights": rows,
-    }))
+            Ok(json!({
+                "count": rows.len(),
+                "highlights": rows,
+            }))
+        })
+        .await
 }
 
-fn tool_list_tags(path: &Path) -> Result<Value, ToolErr> {
-    let conn = open_ro(path)?;
-    let tags = db::list_tags(&conn).map_err(db_err)?;
-    let rows: Vec<Value> = tags
-        .iter()
-        .map(|t| {
-            json!({
-                "id": t.id,
-                "name": t.name,
-                "color": t.color,
-                "article_count": t.article_count,
-            })
-        })
-        .collect();
+async fn tool_list_tags(state: &McpState) -> Result<Value, ToolErr> {
+    state
+        .read_db(|conn| {
+            let tags = db::list_tags(conn).map_err(db_err)?;
+            let rows: Vec<Value> = tags
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "name": t.name,
+                        "color": t.color,
+                        "article_count": t.article_count,
+                    })
+                })
+                .collect();
 
-    Ok(json!({
-        "count": rows.len(),
-        "tags": rows,
-    }))
+            Ok(json!({
+                "count": rows.len(),
+                "tags": rows,
+            }))
+        })
+        .await
 }
 
-fn tool_get_stats(path: &Path) -> Result<Value, ToolErr> {
-    let conn = open_ro(path)?;
-    let feeds = db::list_feeds(&conn).map_err(db_err)?;
+async fn tool_get_stats(state: &McpState) -> Result<Value, ToolErr> {
+    state.read_db(get_stats_from_conn).await
+}
+
+fn get_stats_from_conn(conn: &Connection) -> Result<Value, ToolErr> {
+    let feeds = db::list_feeds(conn).map_err(db_err)?;
     let unread: i64 = feeds.iter().map(|f| f.unread_count).sum();
-    let starred = count_articles(&conn, &ArticleQuery::Starred, false).map_err(db_err)?;
-    let read_later = count_articles(&conn, &ArticleQuery::ReadLater, false).map_err(db_err)?;
-    let total_articles = count_articles(&conn, &ArticleQuery::All, false).map_err(db_err)?;
-    let highlights_count = db::list_all_highlights(&conn).map(|h| h.len()).unwrap_or(0);
-    let briefings_count: i64 = if table_exists(&conn, "ai_briefings") {
+    let starred = count_articles(conn, &ArticleQuery::Starred, false).map_err(db_err)?;
+    let read_later = count_articles(conn, &ArticleQuery::ReadLater, false).map_err(db_err)?;
+    let total_articles = count_articles(conn, &ArticleQuery::All, false).map_err(db_err)?;
+    let highlights_count = db::list_all_highlights(conn).map(|h| h.len()).unwrap_or(0);
+    let briefings_count: i64 = if table_exists(conn, "ai_briefings") {
         conn.query_row("SELECT COUNT(*) FROM ai_briefings", [], |r| r.get(0))
             .unwrap_or(0)
     } else {
@@ -1374,14 +1479,14 @@ fn tool_get_stats(path: &Path) -> Result<Value, ToolErr> {
 
 // ───────────────────────────── write tools ─────────────────────────────
 
-fn tool_mark_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
-    let state = req_str(args, "state")?;
+async fn tool_mark_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
+    let target_state = req_str(args, "state")?.to_string();
     if !matches!(
-        state,
+        target_state.as_str(),
         "read" | "unread" | "star" | "unstar" | "later" | "unlater"
     ) {
         return Err(ToolErr::InvalidParams(format!(
-            "Invalid state `{state}` (expected read|unread|star|unstar|later|unlater)"
+            "Invalid state `{target_state}` (expected read|unread|star|unstar|later|unlater)"
         )));
     }
     let ids = opt_i64_array(args, "ids")?
@@ -1390,80 +1495,86 @@ fn tool_mark_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
         return Err(ToolErr::InvalidParams("`ids` must not be empty".into()));
     }
 
-    let conn = open_rw(path)?;
-    let mut results = Vec::with_capacity(ids.len());
-    for id in ids {
-        let current = match db::get_article(&conn, id) {
-            Ok(d) => d,
-            Err(_) => {
-                results.push(json!({ "id": id, "status": "not_found" }));
-                continue;
+    state
+        .write_db(move |conn| {
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let current = match db::get_article(conn, id) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        results.push(json!({ "id": id, "status": "not_found" }));
+                        continue;
+                    }
+                };
+                let (already, res) = match target_state.as_str() {
+                    "read" => (current.is_read, db::set_read(conn, id, true)),
+                    "unread" => (!current.is_read, db::set_read(conn, id, false)),
+                    "star" => (current.is_starred, db::set_starred(conn, id, true)),
+                    "unstar" => (!current.is_starred, db::set_starred(conn, id, false)),
+                    "later" => (current.read_later, db::set_read_later(conn, id, true)),
+                    "unlater" => (!current.read_later, db::set_read_later(conn, id, false)),
+                    _ => unreachable!(),
+                };
+                res.map_err(db_err)?;
+                results.push(json!({
+                    "id": id,
+                    "status": if already { "unchanged" } else { target_state.as_str() },
+                }));
             }
-        };
-        let (already, res) = match state {
-            "read" => (current.is_read, db::set_read(&conn, id, true)),
-            "unread" => (!current.is_read, db::set_read(&conn, id, false)),
-            "star" => (current.is_starred, db::set_starred(&conn, id, true)),
-            "unstar" => (!current.is_starred, db::set_starred(&conn, id, false)),
-            "later" => (current.read_later, db::set_read_later(&conn, id, true)),
-            "unlater" => (!current.read_later, db::set_read_later(&conn, id, false)),
-            _ => unreachable!(),
-        };
-        res.map_err(db_err)?;
-        results.push(json!({
-            "id": id,
-            "status": if already { "unchanged" } else { state },
-        }));
-    }
 
-    Ok(json!({
-        "state": state,
-        "results": results,
-    }))
+            Ok(json!({
+                "state": target_state,
+                "results": results,
+            }))
+        })
+        .await
 }
 
-fn tool_create_highlight(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_create_highlight(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let article_id = req_i64(args, "article_id")?;
-    let quote = req_str(args, "quote")?;
+    let quote = req_str(args, "quote")?.to_string();
     if quote.trim().is_empty() {
         return Err(ToolErr::InvalidParams("`quote` must not be empty".into()));
     }
-    let note = opt_str(args, "note")?.unwrap_or("");
-    let color = opt_str(args, "color")?.unwrap_or("yellow");
-    if !matches!(color, "yellow" | "green" | "blue" | "pink") {
+    let note = opt_str(args, "note")?.unwrap_or("").to_string();
+    let color = opt_str(args, "color")?.unwrap_or("yellow").to_string();
+    if !matches!(color.as_str(), "yellow" | "green" | "blue" | "pink") {
         return Err(ToolErr::InvalidParams(format!(
             "Invalid color `{color}` (expected yellow|green|blue|pink)"
         )));
     }
 
-    let conn = open_rw(path)?;
-    // Verify the target article exists so we return a clear error rather than a FK violation.
-    if db::get_article(&conn, article_id).is_err() {
-        return Err(ToolErr::Runtime(format!("Article #{article_id} not found")));
-    }
-    let new_h = db::NewHighlight {
-        article_id,
-        quote,
-        prefix: "",
-        suffix: "",
-        text_offset: 0,
-        color,
-        note,
-    };
-    let id = db::insert_highlight(&conn, &new_h).map_err(db_err)?;
-    Ok(json!({
-        "id": id,
-        "article_id": article_id,
-        "quote": quote,
-        "note": note,
-        "color": color,
-    }))
+    state
+        .write_db(move |conn| {
+            // Verify the target article exists so we return a clear error rather than a FK violation.
+            if db::get_article(conn, article_id).is_err() {
+                return Err(ToolErr::Runtime(format!("Article #{article_id} not found")));
+            }
+            let new_h = db::NewHighlight {
+                article_id,
+                quote: &quote,
+                prefix: "",
+                suffix: "",
+                text_offset: 0,
+                color: &color,
+                note: &note,
+            };
+            let id = db::insert_highlight(conn, &new_h).map_err(db_err)?;
+            Ok(json!({
+                "id": id,
+                "article_id": article_id,
+                "quote": quote,
+                "note": note,
+                "color": color,
+            }))
+        })
+        .await
 }
 
-fn tool_attach_tag(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_attach_tag(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let article_id = req_i64(args, "article_id")?;
     let tag_id = opt_i64(args, "tag_id")?;
-    let tag_name = opt_str(args, "tag_name")?;
+    let tag_name = opt_str(args, "tag_name")?.map(ToOwned::to_owned);
     let detach = opt_bool(args, "detach")?.unwrap_or(false);
 
     if tag_id.is_none() && tag_name.is_none() {
@@ -1472,44 +1583,47 @@ fn tool_attach_tag(path: &Path, args: &Value) -> Result<Value, ToolErr> {
         ));
     }
 
-    let conn = open_rw(path)?;
-    if db::get_article(&conn, article_id).is_err() {
-        return Err(ToolErr::Runtime(format!("Article #{article_id} not found")));
-    }
-
-    let resolved_tag_id = match (tag_id, tag_name) {
-        (Some(id), _) => id,
-        (None, Some(name)) => {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return Err(ToolErr::InvalidParams(
-                    "`tag_name` must not be empty".into(),
-                ));
+    state
+        .write_db(move |conn| {
+            if db::get_article(conn, article_id).is_err() {
+                return Err(ToolErr::Runtime(format!("Article #{article_id} not found")));
             }
-            let existing = db::list_tags(&conn)
-                .map_err(db_err)?
-                .into_iter()
-                .find(|t| t.name.eq_ignore_ascii_case(trimmed));
-            match existing {
-                Some(t) => t.id,
-                None if detach => {
-                    return Err(ToolErr::Runtime(format!("Tag `{trimmed}` not found")));
+
+            let resolved_tag_id = match (tag_id, tag_name.as_deref()) {
+                (Some(id), _) => id,
+                (None, Some(name)) => {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Err(ToolErr::InvalidParams(
+                            "`tag_name` must not be empty".into(),
+                        ));
+                    }
+                    let existing = db::list_tags(conn)
+                        .map_err(db_err)?
+                        .into_iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(trimmed));
+                    match existing {
+                        Some(t) => t.id,
+                        None if detach => {
+                            return Err(ToolErr::Runtime(format!("Tag `{trimmed}` not found")));
+                        }
+                        None => db::create_tag(conn, trimmed).map_err(db_err)?,
+                    }
                 }
-                None => db::create_tag(&conn, trimmed).map_err(db_err)?,
-            }
-        }
-        (None, None) => unreachable!(),
-    };
+                (None, None) => unreachable!(),
+            };
 
-    db::set_article_tag(&conn, article_id, resolved_tag_id, !detach).map_err(db_err)?;
-    Ok(json!({
-        "article_id": article_id,
-        "tag_id": resolved_tag_id,
-        "attached": !detach,
-    }))
+            db::set_article_tag(conn, article_id, resolved_tag_id, !detach).map_err(db_err)?;
+            Ok(json!({
+                "article_id": article_id,
+                "tag_id": resolved_tag_id,
+                "attached": !detach,
+            }))
+        })
+        .await
 }
 
-async fn tool_refresh_feeds(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_refresh_feeds(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let feed_id = opt_i64(args, "feed_id")?;
     let folder_id = opt_i64(args, "folder_id")?;
     if feed_id.is_some() && folder_id.is_some() {
@@ -1518,8 +1632,7 @@ async fn tool_refresh_feeds(path: &Path, args: &Value) -> Result<Value, ToolErr>
         ));
     }
 
-    ensure_db(path)?;
-    let pool = db::DbPool::open(path).map_err(db_err)?;
+    let pool = state.db_pool().await?;
     let client = http_client()?;
     let (scope, label) = match (feed_id, folder_id) {
         (Some(id), _) => (refresh::RefreshScope::Feed(id), format!("feed {id}")),
@@ -1527,9 +1640,9 @@ async fn tool_refresh_feeds(path: &Path, args: &Value) -> Result<Value, ToolErr>
         _ => (refresh::RefreshScope::All, "all".to_string()),
     };
 
-    let scripts_dir = path.parent().map(|p| p.join("scripts"));
+    let scripts_dir = state.config.db_path.parent().map(|p| p.join("scripts"));
     let summary = refresh::refresh_core(
-        &pool,
+        pool,
         &client,
         None,
         scripts_dir.as_deref(),
@@ -1628,7 +1741,7 @@ fn handle_resource_templates_list() -> Value {
     })
 }
 
-fn handle_resources_read(config: &McpConfig, params: &Value) -> Result<Value, (i64, String)> {
+async fn handle_resources_read(state: &McpState, params: &Value) -> Result<Value, (i64, String)> {
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
         return Err((
             JSONRPC_INVALID_PARAMS,
@@ -1636,24 +1749,23 @@ fn handle_resources_read(config: &McpConfig, params: &Value) -> Result<Value, (i
         ));
     };
 
-    let path = &config.db_path;
     let payload: Result<Value, ToolErr> = match uri {
-        "papr://overview" => resource_overview(path),
-        "papr://feeds" => tool_list_feeds(path),
-        "papr://topics" => tool_list_topics(path),
-        "papr://briefings/latest" => tool_get_briefing(path, &json!({ "full": true })),
-        "papr://highlights" => tool_list_highlights(path, &json!({})),
+        "papr://overview" => resource_overview(state).await,
+        "papr://feeds" => tool_list_feeds(state).await,
+        "papr://topics" => tool_list_topics(state).await,
+        "papr://briefings/latest" => tool_get_briefing(state, &json!({ "full": true })).await,
+        "papr://highlights" => tool_list_highlights(state, &json!({})).await,
         _ if uri.starts_with("papr://article/") => {
             let id = parse_uri_id(uri, "papr://article/")?;
-            tool_read_article(path, &json!({ "id": id, "full": false }))
+            tool_read_article(state, &json!({ "id": id, "full": false })).await
         }
         _ if uri.starts_with("papr://briefing/") => {
             let id = parse_uri_id(uri, "papr://briefing/")?;
-            tool_get_briefing(path, &json!({ "id": id, "full": true }))
+            tool_get_briefing(state, &json!({ "id": id, "full": true })).await
         }
         _ if uri.starts_with("papr://feed/") => {
             let id = parse_uri_id(uri, "papr://feed/")?;
-            tool_list_articles(path, &json!({ "feed_id": id, "limit": 30 }))
+            tool_list_articles(state, &json!({ "feed_id": id, "limit": 30 })).await
         }
         _ => {
             return Err((
@@ -1681,13 +1793,24 @@ fn handle_resources_read(config: &McpConfig, params: &Value) -> Result<Value, (i
     }
 }
 
-fn resource_overview(path: &Path) -> Result<Value, ToolErr> {
-    let stats = tool_get_stats(path)?;
-    let recent = tool_list_articles(path, &json!({ "limit": 10 }))?;
-    Ok(json!({
-        "stats": stats,
-        "recent_unread": recent.get("articles").cloned().unwrap_or_else(|| json!([])),
-    }))
+async fn resource_overview(state: &McpState) -> Result<Value, ToolErr> {
+    state
+        .read_db(|conn| {
+            let stats = get_stats_from_conn(conn)?;
+            let recent = list_articles_from_conn(
+                conn,
+                &ArticleQuery::Unread,
+                true,
+                10,
+                0,
+                TriageFilter::All,
+            )?;
+            Ok(json!({
+                "stats": stats,
+                "recent_unread": recent.get("articles").cloned().unwrap_or_else(|| json!([])),
+            }))
+        })
+        .await
 }
 
 fn parse_uri_id(uri: &str, prefix: &str) -> Result<i64, (i64, String)> {
@@ -1768,6 +1891,7 @@ fn opt_i64_array(args: &Value, key: &str) -> Result<Option<Vec<i64>>, ToolErr> {
 mod tests {
     use super::*;
     use crate::embeddings;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use tokio::io::AsyncWriteExt;
@@ -2368,5 +2492,178 @@ mod tests {
             related_ms / 10.0,
             search_ms / 10.0
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_mcp_calls_offload_off_tokio_worker_without_starving_timers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = TempDir::new("mcp-concurrency");
+        let db_path = dir.path.join("papr.db");
+        {
+            let conn = db::open(&db_path).unwrap();
+            let feed_id = db::insert_feed(
+                &conn,
+                "https://example.com/conc.xml",
+                None,
+                "Concurrency Feed",
+                None,
+                crate::models::SourceType::Rss,
+                None,
+            )
+            .unwrap();
+            let articles: Vec<db::NewArticle> = (0..200)
+                .map(|i| db::NewArticle {
+                    guid: format!("conc-{i}"),
+                    url: Some(format!("https://example.com/conc/{i}")),
+                    title: format!("Concurrency Article {i}"),
+                    body_text: format!("Body text for concurrency search item {i}"),
+                    ..Default::default()
+                })
+                .collect();
+            db::upsert_articles_batch(
+                &conn,
+                feed_id,
+                &articles,
+                false,
+                &[],
+                db::BatchErrorMode::FailFast,
+            )
+            .unwrap();
+        }
+
+        let state = Arc::new(McpState::new(McpConfig {
+            db_path,
+            models_dir: dir.path.join("models"),
+            read_only: true,
+        }));
+
+        // Warm up the pool once, then run concurrent MCP reads and searches
+        // alongside a periodic timer on a single-threaded Tokio runtime.
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_clone = Arc::clone(&ticks);
+        let timer_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(2));
+            for _ in 0..10 {
+                interval.tick().await;
+                ticks_clone.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let st = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                let req = if i % 2 == 0 {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": i + 1,
+                        "method": "tools/call",
+                        "params": { "name": "list_articles", "arguments": { "limit": 20 } }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": i + 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search_articles",
+                            "arguments": { "query": "concurrency", "mode": "exact", "limit": 10 }
+                        }
+                    })
+                };
+                let resp = handle_value_message(&st, &req).await.unwrap();
+                assert_eq!(resp["result"]["isError"], false);
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        timer_task.await.unwrap();
+        assert_eq!(ticks.load(Ordering::Relaxed), 10);
+    }
+
+    #[tokio::test]
+    async fn read_only_mcp_state_uses_query_only_pool_rejects_writes_and_reports_missing_db() {
+        let dir = TempDir::new("mcp-ro-isolation");
+        let missing_path = dir.path.join("does-not-exist.db");
+        let missing_state = McpState::new(McpConfig {
+            db_path: missing_path.clone(),
+            models_dir: dir.path.join("models"),
+            read_only: true,
+        });
+
+        // Missing DB returns the exact runtime error message and does not create a file.
+        let resp = handle_value_message(
+            &missing_state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_feeds", "arguments": {} }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let err_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_text.contains(&format!("no Papr database at {}", missing_path.display())),
+            "unexpected missing-db error: {err_text}"
+        );
+        assert!(!missing_path.exists());
+
+        // Write tools are rejected with -32001 before touching the DB.
+        let write_resp = handle_value_message(
+            &missing_state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mark_articles",
+                    "arguments": { "state": "read", "ids": [1] }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(write_resp["error"]["code"], JSONRPC_READ_ONLY_DENIED);
+
+        // Once the DB exists, a read-only McpState lazily opens a read-only DbPool
+        // with PRAGMA query_only = 1.
+        let db_path = dir.path.join("existing.db");
+        {
+            let _ = db::open(&db_path).unwrap();
+        }
+        let ro_state = McpState::new(McpConfig {
+            db_path,
+            models_dir: dir.path.join("models"),
+            read_only: true,
+        });
+        let list_resp = handle_value_message(
+            &ro_state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "list_feeds", "arguments": {} }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_resp["result"]["isError"], false);
+
+        let pool = ro_state.db_pool().await.unwrap();
+        assert!(pool.is_read_only());
+        let query_only: i64 = pool
+            .read(|conn| {
+                conn.pragma_query_value(None, "query_only", |r| r.get(0))
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(query_only, 1);
     }
 }

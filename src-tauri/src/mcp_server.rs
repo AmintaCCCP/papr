@@ -164,7 +164,14 @@ pub(crate) async fn start_server_locked(
 
     // Bind the new listener BEFORE tearing down any existing server so a bind
     // failure (e.g. port already in use) keeps the old server running.
-    let bound = match bind_http(mcp_cfg, &http_cfg, Some(Arc::clone(&state.embeddings))).await {
+    let bound = match bind_http(
+        mcp_cfg,
+        &http_cfg,
+        Some(Arc::clone(&state.embeddings)),
+        Some(state.db.clone()),
+    )
+    .await
+    {
         Ok(b) => b,
         Err(err) => {
             set_last_error(&state, Some(err.clone()));

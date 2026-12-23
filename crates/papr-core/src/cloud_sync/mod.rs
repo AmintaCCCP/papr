@@ -156,6 +156,47 @@ fn now_rfc3339_millis() -> String {
         .to_string()
 }
 
+/// The one storage format for `highlights.created_at`: SQLite's
+/// `datetime('now')` shape (space separated, second precision, UTC).
+const HIGHLIGHT_CREATED_AT_FMT: &str = "%Y-%m-%d %H:%M:%S";
+
+/// Normalise a synced highlight's timestamp to [`HIGHLIGHT_CREATED_AT_FMT`].
+///
+/// Highlight listing orders on the *raw* `created_at` column so the v46
+/// `idx_highlights_created(created_at DESC, id DESC)` index can serve the sort
+/// (a `datetime()`-wrapped ORDER BY cannot use that index). Local writes
+/// already use `datetime('now')`, but cloud records travel as RFC 3339 with a
+/// `T` and milliseconds — `now_rfc3339_millis` for `updated_at`, and
+/// `updated_at` is what this import used to store whenever the incoming
+/// `created_at` was empty. Byte comparison puts `T` (0x54) after a space
+/// (0x20), so a mixed-format table sorted a `T`-form row *after* every local
+/// row of the same instant — the same trap v12 documented for `articles`.
+/// Parsing to one canonical space-separated UTC string keeps every row
+/// comparable without giving up the index.
+///
+/// A value that is neither RFC 3339 nor already in the space-separated shape is
+/// replaced with the current instant so no other format can be written.
+fn normalise_highlight_created_at(rec: &HighlightSyncRecord) -> String {
+    let raw = if rec.created_at.trim().is_empty() {
+        rec.updated_at.as_str()
+    } else {
+        rec.created_at.as_str()
+    }
+    .trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return dt
+            .with_timezone(&chrono::Utc)
+            .format(HIGHLIGHT_CREATED_AT_FMT)
+            .to_string();
+    }
+    if chrono::NaiveDateTime::parse_from_str(raw, HIGHLIGHT_CREATED_AT_FMT).is_ok() {
+        return raw.to_string();
+    }
+    chrono::Utc::now()
+        .format(HIGHLIGHT_CREATED_AT_FMT)
+        .to_string()
+}
+
 fn generate_device_id() -> String {
     let a: u64 = rand::random();
     let b: u64 = rand::random();
@@ -1324,11 +1365,7 @@ fn apply_highlights(
                 changes += 1;
                 id
             } else {
-                let created_at = if rec.created_at.is_empty() {
-                    rec.updated_at.clone()
-                } else {
-                    rec.created_at.clone()
-                };
+                let created_at = normalise_highlight_created_at(rec);
                 tx.execute(
                     "INSERT INTO highlights(
                         article_id, quote, prefix, suffix, text_offset, color, note, created_at
@@ -2872,5 +2909,50 @@ mod tests {
             .to_string()
             .contains("WebDAV password is required"));
         assert!(build_transport_from_input(&webdav_no_pass, Some("saved-pass"), &http).is_ok());
+    }
+
+    fn highlight_record(created_at: &str, updated_at: &str) -> HighlightSyncRecord {
+        HighlightSyncRecord {
+            sync_key: "k".into(),
+            feed_url: "https://example.com/feed".into(),
+            article_key: "https://example.com/a".into(),
+            article_url: None,
+            guid: None,
+            quote: "quote".into(),
+            prefix: String::new(),
+            suffix: String::new(),
+            text_offset: 0,
+            color: "yellow".into(),
+            note: String::new(),
+            created_at: created_at.into(),
+            updated_at: updated_at.into(),
+            deleted: false,
+        }
+    }
+
+    /// `highlights.created_at` is ordered on its raw column so the v46 index can
+    /// serve the sort, which only works when every row stores one format. The
+    /// cloud-sync import used to store `updated_at` (RFC 3339 with a `T` and
+    /// milliseconds) whenever the incoming `created_at` was empty, and `T`
+    /// (0x54) sorts after a space (0x20) under byte comparison.
+    #[test]
+    fn normalise_highlight_created_at_uses_one_space_separated_format() {
+        let rec = highlight_record("2024-01-15T08:30:12.456Z", "2024-01-16T00:00:00.000Z");
+        assert_eq!(normalise_highlight_created_at(&rec), "2024-01-15 08:30:12");
+
+        // An empty `created_at` falls back to `updated_at`, which must still be
+        // normalised instead of leaking the RFC 3339 shape.
+        let rec = highlight_record("", "2024-01-16T09:00:00.000Z");
+        assert_eq!(normalise_highlight_created_at(&rec), "2024-01-16 09:00:00");
+
+        // Already-canonical values pass through untouched.
+        let rec = highlight_record("2024-01-15 10:30:00", "2024-01-16T00:00:00.000Z");
+        assert_eq!(normalise_highlight_created_at(&rec), "2024-01-15 10:30:00");
+
+        // Unparseable values never leak a foreign format into the column.
+        let rec = highlight_record("not-a-date", "2024-01-16T00:00:00.000Z");
+        let out = normalise_highlight_created_at(&rec);
+        assert_eq!(out.len(), 19, "fallback must be canonical: {out}");
+        assert_eq!(out.as_bytes()[10], b' ');
     }
 }
