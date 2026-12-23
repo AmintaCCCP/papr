@@ -1,7 +1,9 @@
 // Helpers for filtering, grouping, and exporting reading highlights
 // to clean Markdown (clipboard, local .md file, Obsidian vault, Notion, SiYuan).
 
+import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
+import { useToasts } from "../toast";
 import type { HighlightWithArticle } from "../types";
 import type { BuiltinConfig } from "./integrations";
 
@@ -221,18 +223,28 @@ export interface SiYuanHighlightExportOptions {
   onError: (err: unknown) => void;
 }
 
-/** Check whether Notion credentials required for highlight export are present. */
+/** Check whether Notion is enabled and credentials required for highlight export are present. */
 export function isNotionExportReady(
-  config: Pick<BuiltinConfig, "token" | "databaseId"> | null | undefined,
+  config:
+    | Pick<BuiltinConfig, "enabled" | "token" | "databaseId">
+    | null
+    | undefined,
 ): boolean {
-  return Boolean(config?.token?.trim() && config?.databaseId?.trim());
+  return Boolean(
+    config?.enabled && config.token?.trim() && config.databaseId?.trim(),
+  );
 }
 
-/** Check whether SiYuan credentials required for highlight export are present. */
+/** Check whether SiYuan is enabled and credentials required for highlight export are present. */
 export function isSiyuanExportReady(
-  config: Pick<BuiltinConfig, "token" | "notebookId"> | null | undefined,
+  config:
+    | Pick<BuiltinConfig, "enabled" | "token" | "notebookId">
+    | null
+    | undefined,
 ): boolean {
-  return Boolean(config?.token?.trim() && config?.notebookId?.trim());
+  return Boolean(
+    config?.enabled && config.token?.trim() && config.notebookId?.trim(),
+  );
 }
 
 /** Export formatted highlights to Notion, emitting a localized toast or forwarding errors. */
@@ -264,14 +276,21 @@ export async function exportHighlightsToNotion({
       payload.url = url;
     }
     const outcome = await api.exportHighlightsNotion(payload);
-    onToast?.(
-      outcome.url
-        ? t("highlights.exportNotionDoneWithLink", {
-            count,
-            url: outcome.url,
-          })
-        : t("highlights.exportNotionDone", { count }),
-    );
+    if (outcome.url) {
+      const pageUrl = outcome.url;
+      useToasts.getState().push({
+        text: t("highlights.exportNotionDone", { count }),
+        tone: "default",
+        priority: "info",
+        duration: 6000,
+        action: {
+          label: t("common.open"),
+          run: () => void openUrl(pageUrl).catch(() => {}),
+        },
+      });
+    } else {
+      onToast?.(t("highlights.exportNotionDone", { count }));
+    }
   } catch (e) {
     onError(e);
   }

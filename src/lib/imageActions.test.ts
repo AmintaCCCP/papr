@@ -206,4 +206,47 @@ describe("imageActions helpers", () => {
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(downloadedName).toBe("diagram.png");
   });
+
+  it("falls back to canvas PNG rasterization on desktop when Rust returns imageDecodeFailed", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.copyImage
+      .mockRejectedValueOnce({ code: "imageDecodeFailed" })
+      .mockResolvedValueOnce(undefined);
+
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+
+    const OrigImage = globalThis.Image;
+    class FakeImage {
+      crossOrigin = "";
+      naturalWidth = 120;
+      naturalHeight = 80;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_v: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+    try {
+      await copyArticleImage({
+        url: "https://cdn.example.com/photo.avif",
+        articleUrl: "https://example.com/post/1",
+      });
+      expect(h.copyImage).toHaveBeenCalledTimes(2);
+      expect(h.copyImage).toHaveBeenNthCalledWith(
+        2,
+        "data:image/png;base64,iVBORw0KGgo=",
+        "https://example.com/post/1",
+      );
+      expect(drawImage).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal("Image", OrigImage);
+    }
+  });
 });

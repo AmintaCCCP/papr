@@ -340,6 +340,9 @@ export interface ReaderBackEntry {
   title: string;
   scrollTop: number;
   isMergedDigest: boolean;
+  /** When set (including `null` for an unsaved streaming briefing), returning
+   *  reopens the AI Briefing view instead of navigating to an article. */
+  briefingId?: number | null;
 }
 
 /** The AI auto context for the active timeline (no article open) — the same
@@ -582,7 +585,11 @@ interface UiState {
   setBriefingOpen: (v: boolean) => void;
   openBriefing: (briefingId?: number | null) => void;
   setHighlightsOpen: (v: boolean) => void;
-  openHighlight: (articleId: number, highlightId: number) => void;
+  openHighlight: (
+    articleId: number,
+    highlightId: number,
+    from?: ReaderBackEntry,
+  ) => void;
   consumePendingHighlightScroll: () => void;
   bumpHighlights: () => void;
   setHighlightPendingDelete: (id: number, pending: boolean) => void;
@@ -1038,6 +1045,15 @@ export const useUi = create<UiState>((set, get) => ({
     if (s.readerBackStack.length === 0) return;
     const nextStack = s.readerBackStack.slice(0, -1);
     const top = s.readerBackStack[s.readerBackStack.length - 1];
+    if (top.briefingId !== undefined) {
+      set({
+        readerBackStack: nextStack,
+        briefingOpen: true,
+        selectedBriefingId: top.briefingId,
+        pendingRestoreScrollTop: null,
+      });
+      return;
+    }
     set({
       readerBackStack: nextStack,
       selectedArticleId: top.articleId,
@@ -1054,7 +1070,9 @@ export const useUi = create<UiState>((set, get) => ({
   removeBackStackEntries: (articleIds) =>
     set((s) => {
       const gone = (id: number) => articleIds.includes(id);
-      const stack = s.readerBackStack.filter((e) => !gone(e.articleId));
+      const stack = s.readerBackStack.filter(
+        (e) => e.briefingId !== undefined || !gone(e.articleId),
+      );
       const restore =
         s.pendingRestoreScrollTop && gone(s.pendingRestoreScrollTop.articleId)
           ? null
@@ -1295,12 +1313,12 @@ export const useUi = create<UiState>((set, get) => ({
           }
         : {}),
     })),
-  openHighlight: (articleId, highlightId) =>
+  openHighlight: (articleId, highlightId, from) =>
     set((s) => ({
       selectedArticleId: articleId,
       briefingOpen: false,
       readerView: "reader",
-      readerBackStack: [],
+      readerBackStack: from ? [...s.readerBackStack.slice(-19), from] : [],
       pendingRestoreScrollTop: null,
       pendingHighlightScroll: {
         articleId,

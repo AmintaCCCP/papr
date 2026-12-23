@@ -711,6 +711,25 @@ export const briefingTestSmtp = (
     config,
     testTo: testTo ?? null,
   });
+export interface TtsEngineStatus {
+  useCloud: boolean;
+  mode: "auto" | "cloud" | "os";
+  model: string | null;
+  voice: string | null;
+  missingCloudKey: boolean;
+}
+
+export interface SynthesizedTtsAudio {
+  audioBase64: string;
+  mimeType: string;
+}
+
+export const getTtsEngineStatus = () =>
+  invoke<TtsEngineStatus>("get_tts_engine_status");
+
+export const synthesizeTtsSpeech = (text: string) =>
+  invoke<SynthesizedTtsAudio>("synthesize_tts_speech", { text });
+
 /** Synthesize an AI Briefing to a playable WAV file via native Save dialog.
  *  Returns the saved file path, or `null` when the user cancels the dialog. */
 export const exportBriefingAudio = (briefingId: number) =>
@@ -1138,8 +1157,31 @@ export const listDueHighlights = (limit?: number) =>
   invoke<HighlightWithArticle[]>("list_due_highlights", {
     limit: limit ?? null,
   });
+export interface HighlightReviewPreview {
+  againDays: number;
+  hardDays: number;
+  goodDays: number;
+  easyDays: number;
+}
+
+export interface HighlightReviewSnapshot {
+  stability: number | null;
+  difficulty: number | null;
+  reps: number | null;
+  lapses: number | null;
+  state: string | null;
+  lastReviewedAt: string | null;
+  dueAt: string | null;
+}
+
 export const reviewHighlight = (id: number, rating: ReviewRating) =>
   invoke<Highlight>("review_highlight", { id, rating });
+export const previewHighlightReview = (id: number) =>
+  invoke<HighlightReviewPreview>("preview_highlight_review", { id });
+export const restoreHighlightReview = (
+  id: number,
+  snapshot: HighlightReviewSnapshot,
+) => invoke<Highlight>("restore_highlight_review", { id, snapshot });
 export const setHighlightReviewSuspended = (id: number, suspended: boolean) =>
   invoke<void>("set_highlight_review_suspended", { id, suspended });
 export const exportHighlightsObsidian = (
@@ -1208,6 +1250,17 @@ export interface AnkiHighlightPayload {
   articleUrl: string | null;
   feedTitle: string;
 }
+
+export interface AnkiProbeResult {
+  version: number;
+  decks: string[];
+  noteTypes: string[];
+}
+
+export const probeAnkiConnect = (endpoint?: string) =>
+  invoke<AnkiProbeResult>("probe_ankiconnect", {
+    endpoint: endpoint ?? null,
+  });
 
 export const exportHighlightsAnkiConnect = (args: {
   endpoint?: string;

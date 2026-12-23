@@ -6428,6 +6428,138 @@ pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResul
         .await
 }
 
+fn load_briefing_tts_config(
+    conn: &rusqlite::Connection,
+) -> papr_core::briefing_audio::BriefingTtsConfig {
+    let provider = db::get_setting(conn, "ai_provider")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let tts_api_key = db::get_setting(conn, "tts_api_key")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if provider.eq_ignore_ascii_case("openai") {
+                db::get_setting(conn, "ai_api_key")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    let tts_base_url = db::get_setting(conn, "tts_base_url")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if provider.eq_ignore_ascii_case("openai") {
+                db::get_setting(conn, "ai_base_url")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    let tts_mode = papr_core::briefing_audio::BriefingTtsMode::from_setting(
+        db::get_setting(conn, "tts_mode").ok().flatten().as_deref(),
+    );
+    let tts_model = db::get_setting(conn, "tts_model")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let tts_voice = db::get_setting(conn, "tts_voice")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    papr_core::briefing_audio::BriefingTtsConfig {
+        mode: tts_mode,
+        api_key: tts_api_key,
+        base_url: tts_base_url,
+        model: tts_model,
+        voice: tts_voice,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtsEngineStatus {
+    pub use_cloud: bool,
+    pub mode: String,
+    pub model: Option<String>,
+    pub voice: Option<String>,
+    pub missing_cloud_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SynthesizedTtsAudio {
+    pub audio_base64: String,
+    pub mime_type: String,
+}
+
+/// Inspect the resolved Speech Engine configuration so the read-aloud player
+/// knows whether to synthesize sentences via Cloud TTS or use OS speech.
+#[tauri::command]
+pub async fn get_tts_engine_status(state: State<'_, AppState>) -> AppResult<TtsEngineStatus> {
+    let cfg = state
+        .db
+        .read(|conn| Ok::<_, AppError>(load_briefing_tts_config(conn)))
+        .await?;
+    let has_key = cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|k| !k.is_empty());
+    let mode_str = match cfg.mode {
+        papr_core::briefing_audio::BriefingTtsMode::Auto => "auto",
+        papr_core::briefing_audio::BriefingTtsMode::Cloud => "cloud",
+        papr_core::briefing_audio::BriefingTtsMode::Os => "os",
+    };
+    let use_cloud = match cfg.mode {
+        papr_core::briefing_audio::BriefingTtsMode::Os => false,
+        papr_core::briefing_audio::BriefingTtsMode::Cloud => has_key,
+        papr_core::briefing_audio::BriefingTtsMode::Auto => has_key,
+    };
+    let missing_cloud_key =
+        matches!(cfg.mode, papr_core::briefing_audio::BriefingTtsMode::Cloud) && !has_key;
+    Ok(TtsEngineStatus {
+        use_cloud,
+        mode: mode_str.to_string(),
+        model: cfg.model,
+        voice: cfg.voice,
+        missing_cloud_key,
+    })
+}
+
+/// Synthesize a single utterance via the configured Cloud TTS engine (OpenAI-
+/// compatible `/audio/speech` or Fish Audio native `/tts`) and return base64
+/// audio bytes + MIME type for playback in `PlayerBar`.
+#[tauri::command]
+pub async fn synthesize_tts_speech(
+    state: State<'_, AppState>,
+    text: String,
+) -> AppResult<SynthesizedTtsAudio> {
+    use base64::Engine as _;
+    let cfg = state
+        .db
+        .read(|conn| Ok::<_, AppError>(load_briefing_tts_config(conn)))
+        .await?;
+    if matches!(cfg.mode, papr_core::briefing_audio::BriefingTtsMode::Os) {
+        return Err(AppError::code("ttsCloudFailed"));
+    }
+    let http = state.http();
+    let audio =
+        papr_core::briefing_audio::synthesize_cloud_tts_bytes(&http, &cfg, &text, "mp3").await?;
+    let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.bytes);
+    Ok(SynthesizedTtsAudio {
+        audio_base64,
+        mime_type: audio.mime_type,
+    })
+}
+
 /// Export a saved AI briefing as a playable WAV audio file with audible section
 /// pauses and embedded RIFF INFO + cue/label section metadata via a native save
 /// dialog (no external FFmpeg required). Returns `None` if the user cancels.
@@ -6441,50 +6573,7 @@ pub async fn export_briefing_audio(
         .db
         .read(move |conn| {
             let briefing = db::get_ai_briefing(conn, briefing_id)?;
-            let provider = db::get_setting(conn, "ai_provider")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let tts_api_key = db::get_setting(conn, "tts_api_key")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    if provider.eq_ignore_ascii_case("openai") {
-                        db::get_setting(conn, "ai_api_key")
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty())
-                    } else {
-                        None
-                    }
-                });
-            let tts_base_url = db::get_setting(conn, "tts_base_url")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    if provider.eq_ignore_ascii_case("openai") {
-                        db::get_setting(conn, "ai_base_url")
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty())
-                    } else {
-                        None
-                    }
-                });
-            let tts_mode = papr_core::briefing_audio::BriefingTtsMode::from_setting(
-                db::get_setting(conn, "tts_mode").ok().flatten().as_deref(),
-            );
-            let tts_model = db::get_setting(conn, "tts_model").ok().flatten();
-            let tts_voice = db::get_setting(conn, "tts_voice").ok().flatten();
-            let cfg = papr_core::briefing_audio::BriefingTtsConfig {
-                mode: tts_mode,
-                api_key: tts_api_key,
-                base_url: tts_base_url,
-                model: tts_model,
-                voice: tts_voice,
-            };
+            let cfg = load_briefing_tts_config(conn);
             Ok::<_, AppError>((briefing, cfg))
         })
         .await?;
@@ -8400,6 +8489,32 @@ pub async fn review_highlight(
     state
         .db
         .write(move |conn| db::review_highlight(conn, id, parsed, now))
+        .await
+}
+
+/// Preview FSRS intervals for all four ratings on a highlight without mutating it.
+#[tauri::command]
+pub async fn preview_highlight_review(
+    state: State<'_, AppState>,
+    id: i64,
+) -> AppResult<papr_core::fsrs::ReviewIntervalPreview> {
+    let now = chrono::Utc::now();
+    state
+        .db
+        .read(move |conn| db::preview_highlight_review(conn, id, now))
+        .await
+}
+
+/// Restore a highlight's FSRS fields from a pre-review snapshot (for Undo).
+#[tauri::command]
+pub async fn restore_highlight_review(
+    state: State<'_, AppState>,
+    id: i64,
+    snapshot: db::HighlightReviewSnapshot,
+) -> AppResult<Highlight> {
+    state
+        .db
+        .write(move |conn| db::restore_highlight_review(conn, id, &snapshot))
         .await
 }
 

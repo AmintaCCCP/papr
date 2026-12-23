@@ -262,8 +262,11 @@ export default function PodcastTranscriptView({
     );
   };
 
+  const exportingRef = useRef(false);
+
   const handleExportTranscriptMarkdown = () => {
-    if (cues.length === 0) return;
+    if (cues.length === 0 || exportingRef.current) return;
+    exportingRef.current = true;
     const md = formatTranscriptMarkdown(
       articleTitle,
       cues,
@@ -271,16 +274,21 @@ export default function PodcastTranscriptView({
       translationMode,
     );
     const stem = safeFileStem(articleTitle, "transcript");
-    void saveTextFile(md, `${stem}-transcript.md`, "Markdown", ["md"]).then(
-      (saved) => {
-        if (saved) toast.show(t("reader.podcastExported"));
-      },
-      (err) => reportError(err),
-    );
+    void saveTextFile(md, `${stem}-transcript.md`, "Markdown", ["md"])
+      .then(
+        (saved) => {
+          if (saved) toast.show(t("reader.podcastExported"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingRef.current = false;
+      });
   };
 
   const handleExportTranscriptPdf = () => {
-    if (cues.length === 0) return;
+    if (cues.length === 0 || exportingRef.current) return;
+    exportingRef.current = true;
     const doc = buildTranscriptPrintDocument(
       articleTitle,
       cues,
@@ -288,12 +296,16 @@ export default function PodcastTranscriptView({
       translationMode,
       t("reader.podcastTabTranscript"),
     );
-    void exportDocumentAsPdf(doc).then(
-      (status) => {
-        if (status === "saved") toast.show(t("export.pdfSaved"));
-      },
-      (err) => reportError(err),
-    );
+    void exportDocumentAsPdf(doc)
+      .then(
+        (status) => {
+          if (status === "saved") toast.show(t("export.pdfSaved"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingRef.current = false;
+      });
   };
 
   if (cues.length === 0) {

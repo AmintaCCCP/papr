@@ -7667,6 +7667,97 @@ pub fn review_highlight(
     }
 }
 
+/// Snapshot of a highlight's FSRS fields prior to a review, used to atomically
+/// undo a rating.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightReviewSnapshot {
+    pub stability: Option<f64>,
+    pub difficulty: Option<f64>,
+    pub reps: Option<i64>,
+    pub lapses: Option<i64>,
+    pub state: Option<String>,
+    pub last_reviewed_at: Option<String>,
+    pub due_at: Option<String>,
+}
+
+fn highlight_to_fsrs_state(current: &Highlight) -> crate::fsrs::FsrsState {
+    let last_reviewed_at = current
+        .last_reviewed_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    crate::fsrs::FsrsState {
+        stability: current.stability,
+        difficulty: current.difficulty,
+        reps: current.reps.unwrap_or(0),
+        lapses: current.lapses.unwrap_or(0),
+        state: crate::fsrs::CardState::from_db(current.state.as_deref()),
+        last_reviewed_at,
+    }
+}
+
+/// Preview the scheduled FSRS intervals for all four ratings on a highlight.
+pub fn preview_highlight_review(
+    conn: &Connection,
+    id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<crate::fsrs::ReviewIntervalPreview> {
+    let current = get_highlight(conn, id)?;
+    let fsrs_state = highlight_to_fsrs_state(&current);
+    Ok(crate::fsrs::preview_intervals(&fsrs_state, now))
+}
+
+/// Atomically restore a highlight's FSRS fields from a pre-review snapshot.
+pub fn restore_highlight_review(
+    conn: &Connection,
+    id: i64,
+    snapshot: &HighlightReviewSnapshot,
+) -> AppResult<Highlight> {
+    conn.execute_batch("SAVEPOINT fsrs_restore;")?;
+    let res = (|| -> AppResult<Highlight> {
+        let state_str = match snapshot.state.as_deref() {
+            Some("new" | "learning" | "review" | "relearning") => snapshot.state.as_deref(),
+            Some(_) => Some("new"),
+            None => None,
+        };
+        conn.execute(
+            "UPDATE highlights
+             SET stability = ?2,
+                 difficulty = ?3,
+                 reps = ?4,
+                 lapses = ?5,
+                 state = ?6,
+                 last_reviewed_at = ?7,
+                 due_at = ?8
+             WHERE id = ?1",
+            params![
+                id,
+                snapshot.stability,
+                snapshot.difficulty,
+                snapshot.reps.unwrap_or(0),
+                snapshot.lapses.unwrap_or(0),
+                state_str.unwrap_or("new"),
+                snapshot.last_reviewed_at,
+                snapshot.due_at,
+            ],
+        )?;
+        get_highlight(conn, id)
+    })();
+    match res {
+        Ok(restored) => {
+            conn.execute_batch("RELEASE SAVEPOINT fsrs_restore;")?;
+            Ok(restored)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT fsrs_restore; RELEASE SAVEPOINT fsrs_restore;",
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Suspend or unsuspend a highlight from the FSRS review queue and resurfacing.
 pub fn set_highlight_review_suspended(
     conn: &Connection,
@@ -14850,6 +14941,36 @@ mod tests {
         let resurfaced = sample_resurface_highlights(&conn, &now_iso, 3).unwrap();
         assert_eq!(resurfaced.len(), 1);
         assert_eq!(resurfaced[0].highlight.id, h1);
+
+        // Preview returns monotonic intervals without mutating the card, and
+        // restore_highlight_review atomically rolls back FSRS fields.
+        let before = get_highlight(&conn, h1).unwrap();
+        let preview = preview_highlight_review(&conn, h1, now).unwrap();
+        assert!(preview.again_days < preview.hard_days);
+        assert!(preview.hard_days <= preview.good_days);
+        assert!(preview.good_days < preview.easy_days);
+
+        let snap = HighlightReviewSnapshot {
+            stability: before.stability,
+            difficulty: before.difficulty,
+            reps: before.reps,
+            lapses: before.lapses,
+            state: before.state.clone(),
+            last_reviewed_at: before.last_reviewed_at.clone(),
+            due_at: before.due_at.clone(),
+        };
+        let after_again = review_highlight(&conn, h1, crate::fsrs::Rating::Again, now).unwrap();
+        assert_eq!(after_again.lapses, Some(1));
+        assert_eq!(after_again.state.as_deref(), Some("relearning"));
+
+        let restored = restore_highlight_review(&conn, h1, &snap).unwrap();
+        assert_eq!(restored.stability, before.stability);
+        assert_eq!(restored.difficulty, before.difficulty);
+        assert_eq!(restored.reps, before.reps);
+        assert_eq!(restored.lapses, before.lapses);
+        assert_eq!(restored.state, before.state);
+        assert_eq!(restored.last_reviewed_at, before.last_reviewed_at);
+        assert_eq!(restored.due_at, before.due_at);
     }
 
     // ── FTS query building ───────────────────────────────────────────

@@ -155,6 +155,7 @@ export default function AiSettingsSection({
         // Keep the cached routing config in step with what was just persisted;
         // otherwise a remount can re-seed the form from the stale pre-save copy.
         qc.setQueryData(["ai-routing-config"], next);
+        window.dispatchEvent(new CustomEvent("papr:tts-config-changed"));
         onToast(
           t("settings.advanced.aiSaved", { label: t("settings.nav.ai") }),
         );
@@ -350,6 +351,9 @@ export default function AiSettingsSection({
     api
       .setSetting(key, value)
       .then(() => {
+        if (key.startsWith("tts_")) {
+          window.dispatchEvent(new CustomEvent("papr:tts-config-changed"));
+        }
         onToast(t("settings.advanced.aiSaved", { label }));
         return true;
       })

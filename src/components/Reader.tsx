@@ -537,6 +537,8 @@ function Reader({ onToast }: Props) {
   const [typoOpen, setTypoOpen] = useState(false);
   const typoBtnRef = useRef<HTMLButtonElement>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportingDoc, setExportingDoc] = useState(false);
+  const exportingDocRef = useRef(false);
   const exportMenuWrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -967,11 +969,21 @@ function Reader({ onToast }: Props) {
         config: item.config,
         articleId,
       });
-      toast.show(
-        out.url
-          ? t("reader.integrationDoneWithLink", { name: label, url: out.url })
-          : t("reader.integrationDone", { name: label }),
-      );
+      if (out.url) {
+        const url = out.url;
+        useToasts.getState().push({
+          text: t("reader.integrationDone", { name: label }),
+          tone: "default",
+          priority: "info",
+          duration: 6000,
+          action: {
+            label: t("common.open"),
+            run: () => void openUrl(url).catch(() => {}),
+          },
+        });
+      } else {
+        toast.show(t("reader.integrationDone", { name: label }));
+      }
     } catch (e) {
       toast.error(`${label}: ${errorText(e)}`);
     } finally {
@@ -1062,6 +1074,7 @@ function Reader({ onToast }: Props) {
     setActiveHeadingIdx(0);
     setTagPick(null);
     setMutePopover(null);
+    setExportMenuOpen(false);
     setHoveredImage(null);
     setHeroStatus("loading");
     setHeroDataUrl(null);
@@ -2822,8 +2835,9 @@ function Reader({ onToast }: Props) {
         alt,
       });
       if (saved) toast.show(t("reader.imageSaved"));
-    } catch {
-      toast.error(t("reader.imageSaveFailed"));
+    } catch (e) {
+      const code = errorCode(e);
+      toast.error(code ? errorText(e) : t("reader.imageSaveFailed"));
     } finally {
       if (savingImageRef.current === resolved) {
         savingImageRef.current = null;
@@ -2888,26 +2902,40 @@ function Reader({ onToast }: Props) {
   }, [exportMenuOpen]);
 
   const handleExportArticlePdf = () => {
-    if (!a) return;
+    if (!a || exportingDocRef.current) return;
     setExportMenuOpen(false);
+    exportingDocRef.current = true;
+    setExportingDoc(true);
     const doc = buildArticlePrintDocument(a, displayBody);
-    void exportDocumentAsPdf(doc).then(
-      (status) => {
-        if (status === "saved") onToast(t("export.pdfSaved"));
-      },
-      (err) => reportError(err),
-    );
+    void exportDocumentAsPdf(doc)
+      .then(
+        (status) => {
+          if (status === "saved") onToast(t("export.pdfSaved"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingDocRef.current = false;
+        setExportingDoc(false);
+      });
   };
 
   const handleExportArticleMarkdown = () => {
-    if (!a) return;
+    if (!a || exportingDocRef.current) return;
     setExportMenuOpen(false);
-    void exportArticleMarkdown(a.id, hasExtracted && showExtracted).then(
-      (saved) => {
-        if (saved) onToast(t("export.markdownSaved"));
-      },
-      (err) => reportError(err),
-    );
+    exportingDocRef.current = true;
+    setExportingDoc(true);
+    void exportArticleMarkdown(a.id, hasExtracted && showExtracted)
+      .then(
+        (saved) => {
+          if (saved) onToast(t("export.markdownSaved"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingDocRef.current = false;
+        setExportingDoc(false);
+      });
   };
 
   // Jump to an article cited by the one on screen (a `papr://article/<id>`
@@ -3907,6 +3935,7 @@ function Reader({ onToast }: Props) {
             aria-label={t("export.toolbarAction")}
             aria-expanded={exportMenuOpen}
             aria-haspopup="menu"
+            disabled={exportingDoc}
             onClick={() => setExportMenuOpen((v) => !v)}
           >
             <Icon name="download" size={16} />
@@ -4284,12 +4313,18 @@ function Reader({ onToast }: Props) {
             if (!scroller) return;
             const scRect = scroller.getBoundingClientRect();
             const imgRect = validImg.getBoundingClientRect();
+            const hasLayoutSize = imgRect.width > 0 || imgRect.height > 0;
+            if (hasLayoutSize && (imgRect.width < 64 || imgRect.height < 64)) {
+              if (hoveredImage) setHoveredImage(null);
+              return;
+            }
             const top = Math.max(
               0,
               Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
             );
+            const minLeft = scRect.width > 0 ? 88 : 0;
             const left = Math.max(
-              0,
+              minLeft,
               Math.round(
                 imgRect.right - scRect.left + scroller.scrollLeft - 10,
               ),
@@ -4340,6 +4375,11 @@ function Reader({ onToast }: Props) {
             if (!scroller) return;
             const scRect = scroller.getBoundingClientRect();
             const imgRect = validImg.getBoundingClientRect();
+            const hasLayoutSize = imgRect.width > 0 || imgRect.height > 0;
+            if (hasLayoutSize && (imgRect.width < 64 || imgRect.height < 64)) {
+              return;
+            }
+            const minLeft = scRect.width > 0 ? 88 : 0;
             setHoveredImage({
               url: resolved,
               displaySrc:
@@ -4353,12 +4393,22 @@ function Reader({ onToast }: Props) {
                 Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
               ),
               left: Math.max(
-                0,
+                minLeft,
                 Math.round(
                   imgRect.right - scRect.left + scroller.scrollLeft - 10,
                 ),
               ),
             });
+          }}
+          onBlur={(e) => {
+            const next = e.relatedTarget as HTMLElement | null;
+            if (
+              hoveredImage &&
+              (!next ||
+                (!next.closest(".img-action-bar") && !next.closest("img")))
+            ) {
+              setHoveredImage(null);
+            }
           }}
           onMouseLeave={() => {
             if (hoveredImage) setHoveredImage(null);

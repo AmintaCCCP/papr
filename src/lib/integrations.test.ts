@@ -5,6 +5,7 @@ import {
   customReady,
   defaultIntegrations,
   MAX_ICON_LENGTH,
+  normalizeNotionDatabaseId,
   parseIntegrations,
   resolveIntegrationIcon,
 } from "./integrations";
@@ -390,5 +391,38 @@ describe("activeIntegrations", () => {
       noteType: "Basic",
     });
     expect(activeIntegrations(parsed)).toHaveLength(0);
+  });
+
+  it("normalizes Notion database URLs/UUIDs and preserves persisted display names", () => {
+    expect(
+      normalizeNotionDatabaseId(
+        "https://www.notion.so/workspace/Reading-List-1234567890abcdef1234567890abcdef?v=999",
+      ),
+    ).toBe("12345678-90ab-cdef-1234-567890abcdef");
+    expect(
+      normalizeNotionDatabaseId("12345678-90AB-CDEF-1234-567890ABCDEF"),
+    ).toBe("12345678-90ab-cdef-1234-567890abcdef");
+
+    const parsed = parseIntegrations(
+      JSON.stringify({
+        builtins: {
+          notion: {
+            enabled: true,
+            token: "ntn_1",
+            databaseId: "1234567890abcdef1234567890abcdef",
+            databaseTitle: "Reading List",
+          },
+          siyuan: {
+            enabled: true,
+            endpoint: "http://127.0.0.1:6806",
+            token: "sy_1",
+            notebookId: "nb-1",
+            notebookName: "Daily Notes",
+          },
+        },
+      }),
+    );
+    expect(parsed.builtins.notion.databaseTitle).toBe("Reading List");
+    expect(parsed.builtins.siyuan.notebookName).toBe("Daily Notes");
   });
 });

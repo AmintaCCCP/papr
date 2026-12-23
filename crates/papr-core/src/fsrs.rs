@@ -117,6 +117,27 @@ pub struct ScheduleOutcome {
     pub due_at: DateTime<Utc>,
 }
 
+/// Preview of next review intervals (in days, fractional for sub-day delays)
+/// for all four FSRS ratings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewIntervalPreview {
+    pub again_days: f64,
+    pub hard_days: f64,
+    pub good_days: f64,
+    pub easy_days: f64,
+}
+
+/// Compute interval previews for all four ratings without mutating state.
+pub fn preview_intervals(current: &FsrsState, now: DateTime<Utc>) -> ReviewIntervalPreview {
+    ReviewIntervalPreview {
+        again_days: schedule(current, Rating::Again, now).interval_days,
+        hard_days: schedule(current, Rating::Hard, now).interval_days,
+        good_days: schedule(current, Rating::Good, now).interval_days,
+        easy_days: schedule(current, Rating::Easy, now).interval_days,
+    }
+}
+
 fn clamp_difficulty(d: f64) -> f64 {
     d.clamp(1.0, 10.0)
 }
@@ -423,5 +444,31 @@ mod tests {
         assert_eq!("easy".parse::<Rating>().unwrap(), Rating::Easy);
         assert_eq!("4".parse::<Rating>().unwrap(), Rating::Easy);
         assert!("bogus".parse::<Rating>().is_err());
+    }
+
+    #[test]
+    fn preview_intervals_matches_schedule_outcomes() {
+        let now = t0();
+        let state = FsrsState::default();
+        let preview = preview_intervals(&state, now);
+        assert_eq!(
+            preview.again_days,
+            schedule(&state, Rating::Again, now).interval_days
+        );
+        assert_eq!(
+            preview.hard_days,
+            schedule(&state, Rating::Hard, now).interval_days
+        );
+        assert_eq!(
+            preview.good_days,
+            schedule(&state, Rating::Good, now).interval_days
+        );
+        assert_eq!(
+            preview.easy_days,
+            schedule(&state, Rating::Easy, now).interval_days
+        );
+        assert!(preview.again_days < preview.hard_days);
+        assert!(preview.hard_days <= preview.good_days);
+        assert!(preview.good_days < preview.easy_days);
     }
 }

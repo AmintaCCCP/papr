@@ -1,4 +1,6 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useToasts } from "../toast";
 import type { HighlightWithArticle } from "../types";
 import {
   defaultHighlightsFilename,
@@ -14,6 +16,11 @@ import {
 const apiMock = vi.hoisted(() => ({
   exportHighlightsNotion: vi.fn(),
   exportHighlightsSiyuan: vi.fn(),
+  openUrl: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: apiMock.openUrl,
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -200,53 +207,55 @@ describe("defaultHighlightsFilename", () => {
 });
 
 describe("isNotionExportReady", () => {
-  it("checks only non-empty token and databaseId without requiring enabled", () => {
+  it("requires enabled along with non-empty token and databaseId", () => {
     expect(isNotionExportReady(null)).toBe(false);
     expect(isNotionExportReady(undefined)).toBe(false);
-    expect(isNotionExportReady({ token: "   ", databaseId: "db-1" })).toBe(
-      false,
-    );
-    expect(isNotionExportReady({ token: "ntn_1", databaseId: "   " })).toBe(
-      false,
-    );
     expect(
-      isNotionExportReady({
-        token: "ntn_1",
-        databaseId: "db-1",
-      }),
-    ).toBe(true);
+      isNotionExportReady({ enabled: true, token: "   ", databaseId: "db-1" }),
+    ).toBe(false);
+    expect(
+      isNotionExportReady({ enabled: true, token: "ntn_1", databaseId: "   " }),
+    ).toBe(false);
     expect(
       isNotionExportReady({
         enabled: false,
         token: "ntn_1",
         databaseId: "db-1",
-      } as { enabled: boolean; token: string; databaseId: string }),
+      }),
+    ).toBe(false);
+    expect(
+      isNotionExportReady({
+        enabled: true,
+        token: "ntn_1",
+        databaseId: "db-1",
+      }),
     ).toBe(true);
   });
 });
 
 describe("isSiyuanExportReady", () => {
-  it("checks only non-empty token and notebookId without requiring enabled", () => {
+  it("requires enabled along with non-empty token and notebookId", () => {
     expect(isSiyuanExportReady(null)).toBe(false);
     expect(isSiyuanExportReady(undefined)).toBe(false);
-    expect(isSiyuanExportReady({ token: "   ", notebookId: "nb-1" })).toBe(
-      false,
-    );
-    expect(isSiyuanExportReady({ token: "sy_1", notebookId: "   " })).toBe(
-      false,
-    );
     expect(
-      isSiyuanExportReady({
-        token: "sy_1",
-        notebookId: "nb-1",
-      }),
-    ).toBe(true);
+      isSiyuanExportReady({ enabled: true, token: "   ", notebookId: "nb-1" }),
+    ).toBe(false);
+    expect(
+      isSiyuanExportReady({ enabled: true, token: "sy_1", notebookId: "   " }),
+    ).toBe(false);
     expect(
       isSiyuanExportReady({
         enabled: false,
         token: "sy_1",
         notebookId: "nb-1",
-      } as { enabled: boolean; token: string; notebookId: string }),
+      }),
+    ).toBe(false);
+    expect(
+      isSiyuanExportReady({
+        enabled: true,
+        token: "sy_1",
+        notebookId: "nb-1",
+      }),
     ).toBe(true);
   });
 });
@@ -254,9 +263,12 @@ describe("isSiyuanExportReady", () => {
 describe("exportHighlightsToNotion", () => {
   beforeEach(() => {
     apiMock.exportHighlightsNotion.mockReset();
+    apiMock.openUrl.mockReset();
+    apiMock.openUrl.mockResolvedValue(undefined);
+    useToasts.getState().clear();
   });
 
-  it("skips API call and emits unconfigured toast when credentials are missing", async () => {
+  it("skips API call and emits unconfigured toast when credentials are missing or disabled", async () => {
     const onToast = vi.fn();
     const onError = vi.fn();
 
@@ -270,12 +282,23 @@ describe("exportHighlightsToNotion", () => {
       onError,
     });
 
+    await exportHighlightsToNotion({
+      config: { enabled: false, token: "ntn_1", databaseId: "db-1" },
+      title: "Papr Highlights",
+      content: "> quote",
+      count: 2,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
     expect(apiMock.exportHighlightsNotion).not.toHaveBeenCalled();
+    expect(onToast).toHaveBeenCalledTimes(2);
     expect(onToast).toHaveBeenCalledWith("highlights.notionNotConfigured");
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it("exports with url and fieldMapping and formats link toast when outcome includes url", async () => {
+  it("exports with url and fieldMapping and pushes clickable toast action when outcome includes url", async () => {
     apiMock.exportHighlightsNotion.mockResolvedValue({
       url: "https://notion.so/page-123",
     });
@@ -284,7 +307,7 @@ describe("exportHighlightsToNotion", () => {
 
     await exportHighlightsToNotion({
       config: {
-        enabled: false,
+        enabled: true,
         token: "ntn_tok",
         databaseId: "db-42",
         fieldMapping: { title: "Name" },
@@ -306,9 +329,13 @@ describe("exportHighlightsToNotion", () => {
       url: "https://example.com/article",
       fieldMapping: { title: "Name" },
     });
-    expect(onToast).toHaveBeenCalledWith(
-      'highlights.exportNotionDoneWithLink:{"count":3,"url":"https://notion.so/page-123"}',
-    );
+    expect(onToast).not.toHaveBeenCalled();
+    const toasts = useToasts.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]?.text).toBe('highlights.exportNotionDone:{"count":3}');
+    expect(toasts[0]?.action?.label).toBe("common.open");
+    toasts[0]?.action?.run();
+    expect(apiMock.openUrl).toHaveBeenCalledWith("https://notion.so/page-123");
     expect(onError).not.toHaveBeenCalled();
   });
 
@@ -400,7 +427,7 @@ describe("exportHighlightsToSiYuan", () => {
 
     await exportHighlightsToSiYuan({
       config: {
-        enabled: false,
+        enabled: true,
         token: "sy_tok",
         notebookId: "nb-1",
       },
