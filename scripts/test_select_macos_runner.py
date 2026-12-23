@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
@@ -21,11 +22,15 @@ SPEC.loader.exec_module(selector)
 
 
 class FakeClock:
-    def __init__(self) -> None:
+    def __init__(self, start_utc: datetime | None = None) -> None:
         self.now = 0.0
+        self.start_utc = start_utc or datetime(2026, 12, 23, 13, 7, 0, tzinfo=timezone.utc)
 
     def monotonic(self) -> float:
         return self.now
+
+    def now_utc(self) -> datetime:
+        return self.start_utc + timedelta(seconds=self.now)
 
     def sleep(self, seconds: float) -> None:
         self.now += max(0.0, seconds)
@@ -100,13 +105,20 @@ def make_run(
     *,
     status: str = "queued",
     conclusion: str | None = None,
+    created_at: str | None = None,
+    updated_at: str | None = None,
 ) -> dict:
-    return {
+    run: dict = {
         "id": run_id,
         "display_title": selector.format_probe_title(runner, request_id),
         "status": status,
         "conclusion": conclusion,
     }
+    if created_at is not None:
+        run["created_at"] = created_at
+    if updated_at is not None:
+        run["updated_at"] = updated_at
+    return run
 
 
 class TestParseTargetSpecs(unittest.TestCase):
@@ -151,6 +163,7 @@ class TestSelectMacosRunners(unittest.TestCase):
         )
         client = FakeActionsClient(
             poll_snapshots=[
+                [],
                 [
                     make_run(101, "macos-15", req_id, status="queued"),
                     make_run(102, "macos-26", req_id, status="queued"),
@@ -246,6 +259,7 @@ class TestSelectMacosRunners(unittest.TestCase):
         )
         client = FakeActionsClient(
             poll_snapshots=[
+                [],
                 # Poll 1: arm64 won by macos-26; x64 still queued
                 [
                     make_run(301, "macos-15", arm_req, status="queued"),
@@ -325,7 +339,9 @@ class TestSelectMacosRunners(unittest.TestCase):
             result,
             [{"platform": "macos-15", "target": "aarch64-apple-darwin"}],
         )
-        self.assertEqual(client.poll_count, 0)
+        # Only the single pre-dispatch list check runs; no post-dispatch polling occurs.
+        self.assertEqual(client.poll_count, 1)
+        self.assertEqual(client.dispatched, [])
         self.assertTrue(any("::notice::" in line for line in logs))
 
     def test_fork_pr_403_falls_back_cleanly(self) -> None:
@@ -492,6 +508,7 @@ class TestSelectMacosRunners(unittest.TestCase):
         )
         client = FakeActionsClient(
             poll_snapshots=[
+                [],
                 # Poll 1: macos-15 already won, xcode-27 hasn't appeared in API yet
                 [make_run(801, "macos-15", req_id, status="in_progress")],
                 # Cleanup sweep 1: xcode-27 appears and gets cancelled
@@ -526,6 +543,7 @@ class TestSelectMacosRunners(unittest.TestCase):
         )
         client = FakeActionsClient(
             poll_snapshots=[
+                [],
                 [
                     make_run(901, "macos-15", req_id, status="in_progress"),
                     make_run(902, "xcode-27", req_id, status="queued"),
@@ -925,6 +943,579 @@ class TestDeriveFallbackSeed(unittest.TestCase):
             ),
             0,
         )
+
+
+class TestProbeParsingAndClient(unittest.TestCase):
+    def test_list_probe_runs_uses_per_page_100(self) -> None:
+        client = selector.GitHubActionsClient()
+        completed = mock.Mock(returncode=0, stdout='{"workflow_runs": []}', stderr="")
+        with mock.patch.object(selector.subprocess, "run", return_value=completed) as run_mock:
+            runs = client.list_probe_runs("AmintaCCCP/papr", "macos-runner-probe.yml")
+        self.assertEqual(runs, [])
+        cmd = run_mock.call_args.args[0]
+        self.assertIn(
+            "repos/AmintaCCCP/papr/actions/workflows/macos-runner-probe.yml/runs?event=workflow_dispatch&per_page=100",
+            cmd,
+        )
+
+    def test_parse_probe_title(self) -> None:
+        self.assertEqual(
+            selector.parse_probe_title(
+                "macOS Pool Probe (macos-26 / build-42-1-aarch64-apple-darwin-aaaa1111)"
+            ),
+            ("macos-26", "build-42-1-aarch64-apple-darwin-aaaa1111"),
+        )
+        self.assertIsNone(selector.parse_probe_title("macOS Runner Pool Probe"))
+        self.assertIsNone(selector.parse_probe_title("macOS Pool Probe (macos-26)"))
+
+    def test_parse_github_timestamp(self) -> None:
+        parsed_z = selector.parse_github_timestamp("2026-12-23T13:07:22Z")
+        self.assertEqual(
+            parsed_z,
+            datetime(2026, 12, 23, 13, 7, 22, tzinfo=timezone.utc),
+        )
+        parsed_offset = selector.parse_github_timestamp("2026-12-23T13:07:22+00:00")
+        self.assertEqual(parsed_offset, parsed_z)
+        self.assertIsNone(selector.parse_github_timestamp("not-a-timestamp"))
+        self.assertIsNone(selector.parse_github_timestamp(None))
+
+
+class TestFreshReuseAndCoalescing(unittest.TestCase):
+    def test_reuses_fresh_completed_success_win_with_zero_dispatches_and_cancels(
+        self,
+    ) -> None:
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 8, 0, tzinfo=timezone.utc))
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(
+                        51339690537,
+                        "macos-26",
+                        "build-51339609961-1-aarch64-apple-darwin-1111",
+                        status="completed",
+                        conclusion="success",
+                        created_at="2026-12-23T13:07:01Z",
+                        updated_at="2026-12-23T13:07:22Z",
+                    ),
+                ]
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-51339634895-1",
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(
+            result,
+            [{"platform": "macos-26", "target": "aarch64-apple-darwin"}],
+        )
+        self.assertEqual(client.dispatched, [])
+        self.assertEqual(client.cancelled, [])
+        self.assertEqual(client.poll_count, 1)
+
+    def test_reuses_fresh_in_progress_win_with_zero_dispatches_and_cancels(
+        self,
+    ) -> None:
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 7, 30, tzinfo=timezone.utc))
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(
+                        2001,
+                        "macos-15",
+                        "build-100-1-aarch64-apple-darwin-abcd",
+                        status="in_progress",
+                        created_at="2026-12-23T13:07:10Z",
+                        updated_at="2026-12-23T13:07:25Z",
+                    ),
+                ]
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(client.dispatched, [])
+        self.assertEqual(client.cancelled, [])
+        self.assertEqual(client.poll_count, 1)
+
+    def test_fresh_win_prefers_newest_timestamp_and_breaks_ties_by_candidate_order(
+        self,
+    ) -> None:
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 8, 0, tzinfo=timezone.utc))
+
+        # Newer timestamp wins even if later in candidate order.
+        client_newer = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(
+                        2101,
+                        "macos-15",
+                        "build-1-1-aarch64-apple-darwin-a1",
+                        status="completed",
+                        conclusion="success",
+                        updated_at="2026-12-23T13:07:10Z",
+                    ),
+                    make_run(
+                        2102,
+                        "macos-26",
+                        "build-2-1-aarch64-apple-darwin-a2",
+                        status="completed",
+                        conclusion="success",
+                        updated_at="2026-12-23T13:07:50Z",
+                    ),
+                ]
+            ]
+        )
+        res_newer = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client_newer,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            log=lambda _m: None,
+        )
+        self.assertEqual(res_newer[0]["platform"], "macos-26")
+        self.assertEqual(client_newer.dispatched, [])
+
+        # Equal timestamps prefer earlier candidate order (macos-15 over macos-26).
+        client_tie = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(
+                        2103,
+                        "macos-26",
+                        "build-3-1-aarch64-apple-darwin-a3",
+                        status="completed",
+                        conclusion="success",
+                        updated_at="2026-12-23T13:07:45Z",
+                    ),
+                    make_run(
+                        2104,
+                        "macos-15",
+                        "build-4-1-aarch64-apple-darwin-a4",
+                        status="completed",
+                        conclusion="success",
+                        updated_at="2026-12-23T13:07:45Z",
+                    ),
+                ]
+            ]
+        )
+        res_tie = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client_tie,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            log=lambda _m: None,
+        )
+        self.assertEqual(res_tie[0]["platform"], "macos-15")
+        self.assertEqual(client_tie.dispatched, [])
+
+    def test_ignores_expired_winning_run_older_than_fresh_window(self) -> None:
+        req_id = "build-50-1-aarch64-apple-darwin-fresh"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 10, 0, tzinfo=timezone.utc))
+        stale_win = make_run(
+            2200,
+            "macos-26",
+            "build-10-1-aarch64-apple-darwin-old",
+            status="completed",
+            conclusion="success",
+            updated_at="2026-12-23T13:07:59Z",  # 121s old (> 120s)
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [stale_win],
+                [
+                    stale_win,
+                    make_run(2201, "macos-15", req_id, status="in_progress"),
+                    make_run(2202, "macos-26", req_id, status="queued"),
+                    make_run(2203, "xcode-27", req_id, status="queued"),
+                ],
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-50-1",
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            nonce_factory=lambda: "fresh",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(len(client.dispatched), 3)
+        self.assertEqual(sorted(client.cancelled), [2202, 2203])
+
+    def test_coalesces_onto_active_sibling_wave_with_zero_dispatches_and_zero_cancels(
+        self,
+    ) -> None:
+        sibling_req = "build-100-1-aarch64-apple-darwin-sib1"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        client = FakeActionsClient(
+            poll_snapshots=[
+                # Pre-dispatch: sibling wave is queued and within 60s coalesce window
+                [
+                    make_run(3001, "macos-15", sibling_req, status="queued", created_at="2026-12-23T13:07:02Z"),
+                    make_run(3002, "macos-26", sibling_req, status="queued", created_at="2026-12-23T13:07:03Z"),
+                    make_run(3003, "xcode-27", sibling_req, status="queued", created_at="2026-12-23T13:07:04Z"),
+                ],
+                # Poll 1: still queued
+                [
+                    make_run(3001, "macos-15", sibling_req, status="queued", created_at="2026-12-23T13:07:02Z"),
+                    make_run(3002, "macos-26", sibling_req, status="queued", created_at="2026-12-23T13:07:03Z"),
+                    make_run(3003, "xcode-27", sibling_req, status="queued", created_at="2026-12-23T13:07:04Z"),
+                ],
+                # Poll 2: sibling macos-26 acquires runner
+                [
+                    make_run(3001, "macos-15", sibling_req, status="queued", created_at="2026-12-23T13:07:02Z"),
+                    make_run(
+                        3002,
+                        "macos-26",
+                        sibling_req,
+                        status="in_progress",
+                        created_at="2026-12-23T13:07:03Z",
+                        updated_at="2026-12-23T13:07:15Z",
+                    ),
+                    make_run(3003, "xcode-27", sibling_req, status="queued", created_at="2026-12-23T13:07:04Z"),
+                ],
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-101-1",
+            timeout_seconds=60.0,
+            poll_interval_seconds=5.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-26")
+        self.assertEqual(client.dispatched, [])
+        self.assertEqual(client.cancelled, [])
+        self.assertEqual(client.cancel_attempts, [])
+
+    def test_coalesced_run_never_cancels_sibling_on_timeout_or_interrupt(self) -> None:
+        sibling_req = "build-110-1-aarch64-apple-darwin-sib2"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        sibling_queued = [
+            make_run(3101, "macos-15", sibling_req, status="queued", created_at="2026-12-23T13:07:00Z"),
+            make_run(3102, "macos-26", sibling_req, status="queued", created_at="2026-12-23T13:07:01Z"),
+            make_run(3103, "xcode-27", sibling_req, status="queued", created_at="2026-12-23T13:07:02Z"),
+        ]
+
+        # 1. Timeout path must never cancel sibling runs.
+        clock_timeout = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        client_timeout = FakeActionsClient(poll_snapshots=[sibling_queued])
+        res_timeout = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client_timeout,
+            fallback_seed=1,
+            timeout_seconds=10.0,
+            poll_interval_seconds=5.0,
+            monotonic=clock_timeout.monotonic,
+            sleep=clock_timeout.sleep,
+            now_utc=clock_timeout.now_utc,
+            log=lambda _m: None,
+        )
+        self.assertEqual(res_timeout[0]["platform"], "macos-26")
+        self.assertEqual(client_timeout.dispatched, [])
+        self.assertEqual(client_timeout.cancelled, [])
+        self.assertEqual(client_timeout.cancel_attempts, [])
+
+        # 2. ProbeInterrupted path must never cancel sibling runs.
+        clock_interrupt = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        client_interrupt = FakeActionsClient(poll_snapshots=[sibling_queued])
+
+        def interrupt_on_sleep(_seconds: float) -> None:
+            raise selector.ProbeInterrupted("received signal 15")
+
+        with self.assertRaises(selector.ProbeInterrupted):
+            selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client_interrupt,
+                timeout_seconds=60.0,
+                poll_interval_seconds=5.0,
+                monotonic=clock_interrupt.monotonic,
+                sleep=interrupt_on_sleep,
+                now_utc=clock_interrupt.now_utc,
+                log=lambda _m: None,
+            )
+        self.assertEqual(client_interrupt.dispatched, [])
+        self.assertEqual(client_interrupt.cancelled, [])
+        self.assertEqual(client_interrupt.cancel_attempts, [])
+
+    def test_ignores_stale_sibling_wave_older_than_coalesce_window(self) -> None:
+        own_req = "build-120-1-aarch64-apple-darwin-own1"
+        stale_sib = "build-100-1-aarch64-apple-darwin-old1"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 8, 10, tzinfo=timezone.utc))
+        stale_runs = [
+            make_run(3201, "macos-15", stale_sib, status="queued", created_at="2026-12-23T13:07:00Z"),
+            make_run(3202, "macos-26", stale_sib, status="queued", created_at="2026-12-23T13:07:01Z"),
+            make_run(3203, "xcode-27", stale_sib, status="queued", created_at="2026-12-23T13:07:02Z"),
+        ]
+        client = FakeActionsClient(
+            poll_snapshots=[
+                stale_runs,
+                stale_runs
+                + [
+                    make_run(3211, "macos-15", own_req, status="queued"),
+                    make_run(3212, "macos-26", own_req, status="in_progress"),
+                    make_run(3213, "xcode-27", own_req, status="queued"),
+                ],
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-120-1",
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            nonce_factory=lambda: "own1",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-26")
+        self.assertEqual(len(client.dispatched), 3)
+        self.assertEqual(sorted(client.cancelled), [3211, 3213])
+
+    def test_coalesced_sibling_wave_all_failed_dispatches_own_probes_once(self) -> None:
+        sibling_req = "build-130-1-aarch64-apple-darwin-sib3"
+        own_req = "build-131-1-aarch64-apple-darwin-own2"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        sibling_cancelled = [
+            make_run(3301, "macos-15", sibling_req, status="completed", conclusion="cancelled", created_at="2026-12-23T13:07:02Z"),
+            make_run(3302, "macos-26", sibling_req, status="completed", conclusion="cancelled", created_at="2026-12-23T13:07:03Z"),
+            make_run(3303, "xcode-27", sibling_req, status="completed", conclusion="failure", created_at="2026-12-23T13:07:04Z"),
+        ]
+        client = FakeActionsClient(
+            poll_snapshots=[
+                # Pre-dispatch: sibling wave is active
+                [
+                    make_run(3301, "macos-15", sibling_req, status="queued", created_at="2026-12-23T13:07:02Z"),
+                    make_run(3302, "macos-26", sibling_req, status="queued", created_at="2026-12-23T13:07:03Z"),
+                    make_run(3303, "xcode-27", sibling_req, status="queued", created_at="2026-12-23T13:07:04Z"),
+                ],
+                # Poll 1: sibling wave all cancelled/failed -> triggers own fallback dispatch
+                sibling_cancelled,
+                # Poll 2: own probe on xcode-27 wins
+                sibling_cancelled
+                + [
+                    make_run(3311, "macos-15", own_req, status="queued"),
+                    make_run(3312, "macos-26", own_req, status="queued"),
+                    make_run(3313, "xcode-27", own_req, status="in_progress"),
+                ],
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-131-1",
+            timeout_seconds=60.0,
+            poll_interval_seconds=5.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            nonce_factory=lambda: "own2",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "xcode-27")
+        self.assertEqual(len(client.dispatched), 3)
+        self.assertEqual(sorted(client.cancelled), [3311, 3312])
+        for sib_id in (3301, 3302, 3303):
+            self.assertNotIn(sib_id, client.cancel_attempts)
+
+    def test_coalesced_sibling_wave_all_failed_without_budget_falls_back_without_dispatch(
+        self,
+    ) -> None:
+        sibling_req = "build-140-1-aarch64-apple-darwin-sib4"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        sibling_queued = [
+            make_run(3401, "macos-15", sibling_req, status="queued", created_at="2026-12-23T13:07:02Z"),
+            make_run(3402, "macos-26", sibling_req, status="queued", created_at="2026-12-23T13:07:03Z"),
+            make_run(3403, "xcode-27", sibling_req, status="queued", created_at="2026-12-23T13:07:04Z"),
+        ]
+        sibling_cancelled = [
+            make_run(3401, "macos-15", sibling_req, status="completed", conclusion="cancelled", created_at="2026-12-23T13:07:02Z"),
+            make_run(3402, "macos-26", sibling_req, status="completed", conclusion="cancelled", created_at="2026-12-23T13:07:03Z"),
+            make_run(3403, "xcode-27", sibling_req, status="completed", conclusion="cancelled", created_at="2026-12-23T13:07:04Z"),
+        ]
+        client = FakeActionsClient(
+            poll_snapshots=[
+                sibling_queued,  # pre-dispatch
+                sibling_queued,  # poll 1 at t=0
+                sibling_cancelled,  # poll 2 at t=5 (remaining=0)
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            fallback_seed=2,
+            timeout_seconds=5.0,
+            poll_interval_seconds=5.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "xcode-27")
+        self.assertEqual(client.dispatched, [])
+        self.assertEqual(client.cancelled, [])
+
+    def test_own_race_preempted_by_external_fresh_win_cancels_all_own_probes(
+        self,
+    ) -> None:
+        own_req = "build-150-1-aarch64-apple-darwin-own3"
+        ext_req = "build-149-1-aarch64-apple-darwin-ext1"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        ext_win = make_run(
+            3599,
+            "macos-26",
+            ext_req,
+            status="completed",
+            conclusion="success",
+            created_at="2026-12-23T13:07:00Z",
+            updated_at="2026-12-23T13:07:12Z",
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [],  # Pre-dispatch: cold start -> dispatches 3 own probes
+                # Poll 1: own macos-15 & macos-26 queued (xcode-27 late), external macos-26 won!
+                [
+                    make_run(3501, "macos-15", own_req, status="queued"),
+                    make_run(3502, "macos-26", own_req, status="queued"),
+                    ext_win,
+                ],
+                # Cleanup sweep 1: late-appearing own xcode-27 appears and must also be cancelled
+                [
+                    make_run(3501, "macos-15", own_req, status="completed", conclusion="cancelled"),
+                    make_run(3502, "macos-26", own_req, status="completed", conclusion="cancelled"),
+                    make_run(3503, "xcode-27", own_req, status="queued"),
+                    ext_win,
+                ],
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-150-1",
+            cleanup_sweep_attempts=2,
+            cleanup_sweep_interval_seconds=3.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            nonce_factory=lambda: "own3",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-26")
+        self.assertEqual(len(client.dispatched), 3)
+        self.assertEqual(sorted(client.cancelled), [3501, 3502, 3503])
+        self.assertNotIn(3599, client.cancel_attempts)
+
+    def test_pre_dispatch_list_error_logs_warning_and_degrades_to_dispatch(
+        self,
+    ) -> None:
+        own_req = "build-160-1-aarch64-apple-darwin-own4"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26"]}]'
+        )
+        clock = FakeClock(datetime(2026, 12, 23, 13, 7, 10, tzinfo=timezone.utc))
+        logs: list[str] = []
+        client = FakeActionsClient(
+            poll_snapshots=[
+                selector.GitHubAPIError("HTTP 403 Forbidden", status_code=403),
+                [
+                    make_run(3601, "macos-15", own_req, status="in_progress"),
+                    make_run(3602, "macos-26", own_req, status="queued"),
+                ],
+            ]
+        )
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-160-1",
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            now_utc=clock.now_utc,
+            nonce_factory=lambda: "own4",
+            log=logs.append,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(len(client.dispatched), 2)
+        self.assertEqual(client.cancelled, [3602])
+        self.assertTrue(any("::warning::" in line for line in logs))
 
 
 if __name__ == "__main__":
