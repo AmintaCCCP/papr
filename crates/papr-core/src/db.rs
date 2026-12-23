@@ -1106,6 +1106,19 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON highlights(review_suspended, due_at, created_at);
             "#,
         ),
+        // v46: Ordering indexes for highlights and AI chat sessions so paginated
+        // listing queries scan in index order without temporary B-tree sorts.
+        // `idx_ai_chat_sessions_updated` is ascending on `updated_at` because
+        // SQLite implicitly appends `rowid ASC`, allowing a reverse index scan
+        // for `ORDER BY updated_at DESC, rowid DESC`.
+        M::up(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_highlights_created
+                ON highlights(created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_ai_chat_sessions_updated
+                ON ai_chat_sessions(updated_at);
+            "#,
+        ),
     ])
 });
 
@@ -1206,6 +1219,7 @@ pub fn open_reader(path: &Path) -> AppResult<Connection> {
 pub const READ_POOL_SIZE: usize = 4;
 
 struct DbPoolInner {
+    read_only: bool,
     writer_sem: std::sync::Arc<tokio::sync::Semaphore>,
     writer: std::sync::Mutex<Option<Connection>>,
     reader_sem: std::sync::Arc<tokio::sync::Semaphore>,
@@ -1342,7 +1356,28 @@ impl DbPool {
             .map(|_| open_reader(path))
             .collect::<AppResult<Vec<_>>>()?;
         Ok(Self::from_connections_with_path(
-            writer,
+            Some(writer),
+            readers,
+            Some(path.to_path_buf()),
+        ))
+    }
+
+    /// Open a read-only pool at `path` with [`READ_POOL_SIZE`] `PRAGMA query_only = true`
+    /// reader connections, skipping writer creation and schema migrations.
+    pub fn open_read_only(path: &Path) -> AppResult<Self> {
+        Self::open_read_only_with_readers(path, READ_POOL_SIZE)
+    }
+
+    /// Open a read-only pool at `path` with `reader_count` `PRAGMA query_only = true`
+    /// reader connections (clamped to at least 1), skipping writer creation and
+    /// schema migrations.
+    pub fn open_read_only_with_readers(path: &Path, reader_count: usize) -> AppResult<Self> {
+        let reader_count = reader_count.max(1);
+        let readers = (0..reader_count)
+            .map(|_| open_reader(path))
+            .collect::<AppResult<Vec<_>>>()?;
+        Ok(Self::from_connections_with_path(
+            None,
             readers,
             Some(path.to_path_buf()),
         ))
@@ -1350,11 +1385,11 @@ impl DbPool {
 
     /// Wrap an already-opened writer and non-empty set of reader connections.
     pub fn from_connections(writer: Connection, readers: Vec<Connection>) -> Self {
-        Self::from_connections_with_path(writer, readers, None)
+        Self::from_connections_with_path(Some(writer), readers, None)
     }
 
     fn from_connections_with_path(
-        writer: Connection,
+        writer: Option<Connection>,
         readers: Vec<Connection>,
         db_path: Option<PathBuf>,
     ) -> Self {
@@ -1362,11 +1397,15 @@ impl DbPool {
             !readers.is_empty(),
             "DbPool requires at least one reader connection"
         );
+        let read_only = writer.is_none();
         let reader_count = readers.len();
         Self {
             inner: std::sync::Arc::new(DbPoolInner {
-                writer_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-                writer: std::sync::Mutex::new(Some(writer)),
+                read_only,
+                writer_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(usize::from(
+                    !read_only,
+                ))),
+                writer: std::sync::Mutex::new(writer),
                 reader_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(reader_count)),
                 readers: std::sync::Mutex::new(readers),
                 reader_count,
@@ -1376,6 +1415,11 @@ impl DbPool {
                 writer_acquisitions: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Whether this pool was opened without a writer connection.
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only
     }
 
     /// Monotonic write revision counter incremented whenever [`Self::write_mut`]
@@ -1459,12 +1503,47 @@ impl DbPool {
 
     /// Run a read/write closure on the exclusive writer connection inside
     /// `tokio::task::spawn_blocking`.
+    ///
+    /// On a read-only pool (created via [`Self::open_read_only`]), falls back
+    /// to a `PRAGMA query_only = true` reader connection so SQLite rejects any
+    /// write cleanly without panicking. Callers that want an immediate error
+    /// before running the closure can use [`Self::try_write`].
     pub async fn write<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&Connection) -> R + Send + 'static,
         R: Send + 'static,
     {
         self.write_mut(move |conn| f(conn)).await
+    }
+
+    /// Fallible variant of [`Self::write`] that immediately returns an error
+    /// when called on a read-only pool.
+    pub async fn try_write<F, R>(&self, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.inner.read_only {
+            return Err(AppError::other(
+                "cannot execute write on a read-only DbPool",
+            ));
+        }
+        Ok(self.write(f).await)
+    }
+
+    /// Fallible variant of [`Self::write_mut`] that immediately returns an
+    /// error when called on a read-only pool.
+    pub async fn try_write_mut<F, R>(&self, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.inner.read_only {
+            return Err(AppError::other(
+                "cannot execute write on a read-only DbPool",
+            ));
+        }
+        Ok(self.write_mut(f).await)
     }
 
     /// Execute a synchronous write closure requiring `&mut Connection` (e.g.
@@ -1475,6 +1554,37 @@ impl DbPool {
         F: FnOnce(&mut Connection) -> R + Send + 'static,
         R: Send + 'static,
     {
+        if self.inner.read_only {
+            let permit = self
+                .inner
+                .reader_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("DbPool reader semaphore closed");
+            let conn = {
+                let mut stack = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
+                stack
+                    .pop()
+                    .expect("DbPool reader permit acquired but reader stack empty")
+            };
+            let mut guard = ReaderGuard {
+                inner: std::sync::Arc::clone(&self.inner),
+                conn: Some(conn),
+                _permit: permit,
+            };
+            return match tokio::task::spawn_blocking(move || {
+                let conn = guard.conn.as_mut().expect("ReaderGuard missing connection");
+                f(conn)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(err) => panic!("DbPool read-only write blocking task failed: {err}"),
+            };
+        }
+
         #[cfg(test)]
         self.inner
             .writer_acquisitions
@@ -3137,6 +3247,106 @@ pub fn filter_known_or_tombstoned_guids(
     Ok(known)
 }
 
+/// Which optional podcast metadata columns are currently `NULL` on an already
+/// stored `articles` row, so refresh pre-filtering can skip unchanged episodes
+/// while still allowing missing metadata to be backfilled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArticlePodcastNullFlags {
+    pub duration_secs_null: bool,
+    pub transcript_url_null: bool,
+    pub transcript_type_null: bool,
+    pub chapters_url_null: bool,
+    pub chapters_json_null: bool,
+}
+
+impl ArticlePodcastNullFlags {
+    /// True when `article` supplies at least one non-`None` podcast metadata
+    /// value for a column that is currently `NULL` in SQLite.
+    pub fn needs_backfill(&self, article: &NewArticle) -> bool {
+        (self.duration_secs_null && article.duration_secs.is_some())
+            || (self.transcript_url_null && article.transcript_url.is_some())
+            || (self.transcript_type_null && article.transcript_type.is_some())
+            || (self.chapters_url_null && article.chapters_url.is_some())
+            || (self.chapters_json_null && article.chapters_json.is_some())
+    }
+}
+
+/// Status of a candidate `(feed_id, guid)` discovered during read-only refresh
+/// pre-filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownGuidStatus {
+    /// Already stored in `articles`, with flags indicating which nullable
+    /// podcast metadata columns are still `NULL`.
+    Existing(ArticlePodcastNullFlags),
+    /// Recorded in `article_tombstones` (deleted/purged and not currently in
+    /// `articles`).
+    Tombstoned,
+}
+
+/// Inspect candidate `guids` for `feed_id` in bounded 500-GUID chunks,
+/// returning existing rows' nullable podcast metadata flags and tombstone
+/// status using `UNIQUE(feed_id, guid)` and `article_tombstones`' primary key.
+pub fn inspect_known_or_tombstoned_guids(
+    conn: &Connection,
+    feed_id: i64,
+    guids: &[String],
+) -> AppResult<std::collections::HashMap<String, KnownGuidStatus>> {
+    let mut statuses = std::collections::HashMap::new();
+    if guids.is_empty() {
+        return Ok(statuses);
+    }
+    for chunk in guids.chunks(GUID_LOOKUP_CHUNK_SIZE) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        bind_params.push(&feed_id);
+        for g in chunk {
+            bind_params.push(g);
+        }
+
+        let articles_sql = format!(
+            "SELECT guid,
+                    duration_secs IS NULL,
+                    transcript_url IS NULL,
+                    transcript_type IS NULL,
+                    chapters_url IS NULL,
+                    chapters_json IS NULL
+             FROM articles
+             WHERE feed_id = ?1 AND guid IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&articles_sql)?;
+        let rows = stmt.query_map(bind_params.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                ArticlePodcastNullFlags {
+                    duration_secs_null: r.get::<_, i64>(1)? != 0,
+                    transcript_url_null: r.get::<_, i64>(2)? != 0,
+                    transcript_type_null: r.get::<_, i64>(3)? != 0,
+                    chapters_url_null: r.get::<_, i64>(4)? != 0,
+                    chapters_json_null: r.get::<_, i64>(5)? != 0,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (guid, flags) = row?;
+            statuses.insert(guid, KnownGuidStatus::Existing(flags));
+        }
+
+        let tombstones_sql = format!(
+            "SELECT guid FROM article_tombstones WHERE feed_id = ?1 AND guid IN ({placeholders})"
+        );
+        let mut tomb_stmt = conn.prepare(&tombstones_sql)?;
+        let tomb_rows = tomb_stmt.query_map(bind_params.as_slice(), |r| r.get::<_, String>(0))?;
+        for row in tomb_rows {
+            let guid = row?;
+            statuses.entry(guid).or_insert(KnownGuidStatus::Tombstoned);
+        }
+    }
+    Ok(statuses)
+}
+
 fn map_parser_feed(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParserFeed> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
@@ -4224,7 +4434,17 @@ fn insert_article_row_with_raw_body(
     if n == 0 {
         // Duplicate (feed_id, guid): backfill podcast metadata that this
         // already-stored row may predate (or that the feed only just added).
-        // Keeps read/star state and everything else untouched.
+        // Keeps read/star state and everything else untouched, and skips the
+        // UPDATE completely when no incoming value can fill a NULL column so
+        // SQLite does not rewrite full inline-HTML rows and WAL frames.
+        if a.duration_secs.is_none()
+            && a.transcript_url.is_none()
+            && a.transcript_type.is_none()
+            && a.chapters_url.is_none()
+            && a.chapters_json.is_none()
+        {
+            return Ok(None);
+        }
         tx.execute(
             "UPDATE articles
                 SET duration_secs = COALESCE(duration_secs, ?3),
@@ -4232,7 +4452,14 @@ fn insert_article_row_with_raw_body(
                     transcript_type = COALESCE(transcript_type, ?5),
                     chapters_url = COALESCE(chapters_url, ?6),
                     chapters_json = COALESCE(chapters_json, ?7)
-              WHERE feed_id = ?1 AND guid = ?2",
+              WHERE feed_id = ?1 AND guid = ?2
+                AND (
+                    (duration_secs IS NULL AND ?3 IS NOT NULL)
+                    OR (transcript_url IS NULL AND ?4 IS NOT NULL)
+                    OR (transcript_type IS NULL AND ?5 IS NOT NULL)
+                    OR (chapters_url IS NULL AND ?6 IS NOT NULL)
+                    OR (chapters_json IS NULL AND ?7 IS NOT NULL)
+                )",
             params![
                 feed_id,
                 a.guid,
@@ -8560,7 +8787,7 @@ pub fn list_ai_sessions(conn: &Connection, limit: i64) -> AppResult<Vec<AiChatSe
     let mut stmt = conn.prepare(
         "SELECT id, title, created_at, updated_at
          FROM ai_chat_sessions
-         ORDER BY datetime(updated_at) DESC, rowid DESC
+         ORDER BY updated_at DESC, rowid DESC
          LIMIT ?1",
     )?;
     let rows = stmt
@@ -8663,7 +8890,7 @@ fn row_to_ai_briefing(r: &rusqlite::Row<'_>) -> rusqlite::Result<AiBriefing> {
 
 pub fn list_ai_briefings(conn: &Connection, limit: i64) -> AppResult<Vec<AiBriefing>> {
     let mut stmt = conn.prepare(&format!(
-        "{AI_BRIEFING_SELECT} ORDER BY datetime(created_at) DESC, id DESC LIMIT ?1"
+        "{AI_BRIEFING_SELECT} ORDER BY created_at DESC, id DESC LIMIT ?1"
     ))?;
     let rows = stmt
         .query_map(params![limit.clamp(1, 100)], row_to_ai_briefing)?
@@ -9433,7 +9660,7 @@ pub fn tool_search_highlights(
              WHERE instr(unicode_lower(h.quote), ?1) > 0
                 OR instr(unicode_lower(h.note), ?1) > 0
                 OR instr(unicode_lower(a.title), ?1) > 0
-             ORDER BY datetime(h.created_at) DESC, h.id DESC
+             ORDER BY h.created_at DESC, h.id DESC
              LIMIT ?2",
             vec![
                 Value::Text(lower_needle),
@@ -9446,7 +9673,7 @@ pub fn tool_search_highlights(
              FROM highlights h
              JOIN articles a ON a.id = h.article_id
              JOIN feeds f ON f.id = a.feed_id
-             ORDER BY datetime(h.created_at) DESC, h.id DESC
+             ORDER BY h.created_at DESC, h.id DESC
              LIMIT ?1",
             vec![Value::Integer(limit.clamp(1, 30))],
         )
@@ -11656,7 +11883,7 @@ pub fn briefed_article_ids(conn: &Connection) -> AppResult<HashSet<i64>> {
     let cited: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(
             "SELECT content, created_at FROM ai_briefings
-             ORDER BY datetime(created_at) DESC, id DESC LIMIT 200",
+             ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
         let mut rows = stmt.query([])?;
         let mut cited = Vec::new();
@@ -12125,9 +12352,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v45 (FSRS highlight review state);
+        // `to_latest` now includes v46 (ordering indexes for highlights and ai_chat_sessions);
         // v29's own tables are asserted below.
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -12157,7 +12384,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -12244,7 +12471,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -12333,7 +12560,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
 
         let old_index: i64 = conn
             .query_row(
@@ -12498,7 +12725,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -12519,7 +12746,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -12559,7 +12786,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -12746,7 +12973,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -12765,7 +12992,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -12794,7 +13021,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -12841,7 +13068,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
 
         let before = get_article(&conn, article_id).unwrap();
         assert_eq!(before.chapters_url, None);
@@ -12883,7 +13110,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare(
                 "SELECT article_id, position_secs, duration_secs, updated_at
@@ -12903,7 +13130,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
@@ -12950,7 +13177,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         let feed = feed_by_id(&conn, 1).unwrap().unwrap();
         assert_eq!(feed.title, "Existing");
         assert_eq!(feed.consecutive_failures, 0);
@@ -12969,7 +13196,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert_eq!(version, 46);
         assert!(
             conn.prepare(
                 "SELECT domain, record_key, deleted_at FROM cloud_sync_tombstones LIMIT 0"
@@ -13003,7 +13230,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45);
+        assert!(version >= 45);
         assert!(
             conn.prepare(
                 "SELECT stability, difficulty, reps, lapses, state, last_reviewed_at, due_at, review_suspended
@@ -13012,6 +13239,28 @@ mod tests {
             .is_ok(),
             "v45 adds FSRS review columns to highlights"
         );
+    }
+
+    #[test]
+    fn migration_v46_applies_cleanly_from_v45() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 45).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 46);
+        let idx_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN ('idx_highlights_created', 'idx_ai_chat_sessions_updated')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 2);
     }
 
     #[test]
@@ -13178,7 +13427,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46,
+            40, 41, 42, 43, 44, 45, 46, 47,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -13190,7 +13439,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(45)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(46)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -13202,27 +13451,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 46 {
+            if version == 47 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 46).unwrap();
+                conn.pragma_update(None, "user_version", 47).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 46 {
+            if version == 47 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    46
+                    47
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    45
+                    46
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -22217,5 +22466,601 @@ mod tests {
             )
             .unwrap();
         assert_eq!(queued_unread, 2);
+    }
+
+    #[test]
+    fn ordering_indexes_eliminate_temp_btrees_for_highlights_briefings_and_sessions() {
+        let conn = test_conn();
+
+        let explain = |sql: &str, bind_params: &[&dyn rusqlite::ToSql]| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(bind_params, |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ")
+        };
+
+        let highlights_page_plan = explain(
+            &format!(
+                "{HIGHLIGHT_WITH_ARTICLE_SELECT}
+                 ORDER BY h.created_at DESC, h.id DESC
+                 LIMIT ?1 OFFSET ?2"
+            ),
+            &[&20i64, &0i64],
+        );
+        assert!(
+            highlights_page_plan.contains("idx_highlights_created"),
+            "expected idx_highlights_created in list_all_highlights_page plan: {highlights_page_plan}"
+        );
+        assert!(
+            !highlights_page_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in list_all_highlights_page plan: {highlights_page_plan}"
+        );
+
+        let highlights_cursor_first_plan = explain(
+            &format!(
+                "{HIGHLIGHT_WITH_ARTICLE_SELECT} ORDER BY h.created_at DESC, h.id DESC LIMIT ?1"
+            ),
+            &[&20i64],
+        );
+        assert!(
+            highlights_cursor_first_plan.contains("idx_highlights_created"),
+            "expected idx_highlights_created in list_all_highlights_cursor(None): {highlights_cursor_first_plan}"
+        );
+        assert!(
+            !highlights_cursor_first_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in list_all_highlights_cursor(None): {highlights_cursor_first_plan}"
+        );
+
+        let highlights_cursor_next_plan = explain(
+            &format!(
+                "{HIGHLIGHT_WITH_ARTICLE_SELECT} WHERE (h.created_at, h.id) < (?1, ?2)
+                 ORDER BY h.created_at DESC, h.id DESC LIMIT ?3"
+            ),
+            &[&"2026-01-01 00:00:00", &10i64, &20i64],
+        );
+        assert!(
+            highlights_cursor_next_plan.contains("idx_highlights_created"),
+            "expected idx_highlights_created in list_all_highlights_cursor(Some): {highlights_cursor_next_plan}"
+        );
+        assert!(
+            !highlights_cursor_next_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in list_all_highlights_cursor(Some): {highlights_cursor_next_plan}"
+        );
+
+        let search_highlights_unfiltered_plan = explain(
+            "SELECT h.id, h.article_id, a.title, f.title, h.quote, h.note, h.created_at
+             FROM highlights h
+             JOIN articles a ON a.id = h.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             ORDER BY h.created_at DESC, h.id DESC
+             LIMIT ?1",
+            &[&30i64],
+        );
+        assert!(
+            search_highlights_unfiltered_plan.contains("idx_highlights_created"),
+            "expected idx_highlights_created in unfiltered tool_search_highlights: {search_highlights_unfiltered_plan}"
+        );
+        assert!(
+            !search_highlights_unfiltered_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in unfiltered tool_search_highlights: {search_highlights_unfiltered_plan}"
+        );
+
+        let briefings_plan = explain(
+            "SELECT id, title, scope_label, days, article_count, content, created_at,
+                    schedule_id, scheduled_date
+             FROM ai_briefings
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+            &[&20i64],
+        );
+        assert!(
+            briefings_plan.contains("idx_ai_briefings_created"),
+            "expected idx_ai_briefings_created in list_ai_briefings: {briefings_plan}"
+        );
+        assert!(
+            !briefings_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in list_ai_briefings: {briefings_plan}"
+        );
+
+        let briefed_ids_plan = explain(
+            "SELECT content, created_at FROM ai_briefings
+             ORDER BY created_at DESC, id DESC LIMIT 200",
+            &[],
+        );
+        assert!(
+            briefed_ids_plan.contains("idx_ai_briefings_created"),
+            "expected idx_ai_briefings_created in briefed_article_ids: {briefed_ids_plan}"
+        );
+        assert!(
+            !briefed_ids_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in briefed_article_ids: {briefed_ids_plan}"
+        );
+
+        let sessions_plan = explain(
+            "SELECT id, title, created_at, updated_at
+             FROM ai_chat_sessions
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?1",
+            &[&20i64],
+        );
+        assert!(
+            sessions_plan.contains("idx_ai_chat_sessions_updated"),
+            "expected idx_ai_chat_sessions_updated in list_ai_sessions: {sessions_plan}"
+        );
+        assert!(
+            !sessions_plan.contains("USE TEMP B-TREE"),
+            "unexpected temp B-tree in list_ai_sessions: {sessions_plan}"
+        );
+    }
+
+    #[test]
+    fn ordering_tie_breakers_match_desc_id_and_rowid_and_cursor_pagination() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/order.xml",
+            None,
+            "Order Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        add_article(&conn, feed_id, "a1", "Article 1", "Body 1");
+        let aid: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'a1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // Highlights with identical timestamps must tie-break by id DESC, and
+        // cursor pagination must produce the exact same sequence as full paging.
+        let h1 = insert_highlight(
+            &conn,
+            &NewHighlight {
+                article_id: aid,
+                quote: "q1",
+                prefix: "",
+                suffix: "",
+                text_offset: 0,
+                color: "yellow",
+                note: "",
+            },
+        )
+        .unwrap();
+        let h2 = insert_highlight(
+            &conn,
+            &NewHighlight {
+                article_id: aid,
+                quote: "q2",
+                prefix: "",
+                suffix: "",
+                text_offset: 1,
+                color: "yellow",
+                note: "",
+            },
+        )
+        .unwrap();
+        let h3 = insert_highlight(
+            &conn,
+            &NewHighlight {
+                article_id: aid,
+                quote: "q3",
+                prefix: "",
+                suffix: "",
+                text_offset: 2,
+                color: "yellow",
+                note: "",
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE highlights SET created_at = '2026-05-01 12:00:00' WHERE id IN (?1, ?2)",
+            params![h1, h2],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE highlights SET created_at = '2026-05-02 12:00:00' WHERE id = ?1",
+            params![h3],
+        )
+        .unwrap();
+
+        let paged = list_all_highlights_page(&conn, 10, 0).unwrap();
+        let paged_ids: Vec<i64> = paged.iter().map(|h| h.highlight.id).collect();
+        assert_eq!(paged_ids, vec![h3, h2, h1]);
+
+        let page1 = list_all_highlights_cursor(&conn, 2, None).unwrap();
+        assert_eq!(
+            page1.iter().map(|h| h.highlight.id).collect::<Vec<_>>(),
+            vec![h3, h2]
+        );
+        let last = &page1[1].highlight;
+        let page2 =
+            list_all_highlights_cursor(&conn, 2, Some((&last.created_at, last.id))).unwrap();
+        assert_eq!(
+            page2.iter().map(|h| h.highlight.id).collect::<Vec<_>>(),
+            vec![h1]
+        );
+
+        let search_hits = tool_search_highlights(&conn, None, 10).unwrap();
+        assert_eq!(
+            search_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![h3, h2, h1]
+        );
+
+        // AI briefings with identical timestamps must tie-break by id DESC.
+        let b1 = save_ai_briefing(&conn, "B1", "All", 1, 1, "c1").unwrap().id;
+        let b2 = save_ai_briefing(&conn, "B2", "All", 1, 1, "c2").unwrap().id;
+        let b3 = save_ai_briefing(&conn, "B3", "All", 1, 1, "c3").unwrap().id;
+        conn.execute(
+            "UPDATE ai_briefings SET created_at = '2026-05-01 12:00:00' WHERE id IN (?1, ?2)",
+            params![b1, b2],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ai_briefings SET created_at = '2026-05-02 12:00:00' WHERE id = ?1",
+            params![b3],
+        )
+        .unwrap();
+        let briefings = list_ai_briefings(&conn, 10).unwrap();
+        assert_eq!(
+            briefings.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![b3, b2, b1]
+        );
+
+        // AI chat sessions with identical updated_at must tie-break by rowid DESC.
+        conn.execute(
+            "INSERT INTO ai_chat_sessions(id, title, created_at, updated_at)
+             VALUES ('s1', 'First', '2026-05-01 10:00:00', '2026-05-01 12:00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_chat_sessions(id, title, created_at, updated_at)
+             VALUES ('s2', 'Second', '2026-05-01 10:00:00', '2026-05-01 12:00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_chat_sessions(id, title, created_at, updated_at)
+             VALUES ('s3', 'Third', '2026-05-02 10:00:00', '2026-05-02 12:00:00')",
+            [],
+        )
+        .unwrap();
+        let sessions = list_ai_sessions(&conn, 10).unwrap();
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["s3", "s2", "s1"]
+        );
+    }
+
+    #[test]
+    fn duplicate_article_upsert_skips_noop_updates_and_backfills_null_podcast_metadata_once() {
+        let mut conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/pod-dup.xml",
+            None,
+            "Podcast Dup",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+
+        let large_html = format!("<p>{}</p>", "x".repeat(12_000));
+        let large_body = "y".repeat(12_000);
+
+        let plain_article = NewArticle {
+            guid: "plain-1".into(),
+            url: Some("https://example.com/plain-1".into()),
+            title: "Plain Article".into(),
+            content_html: Some(large_html.clone()),
+            body_text: large_body.clone(),
+            ..Default::default()
+        };
+        let ep_initial = NewArticle {
+            guid: "ep-1".into(),
+            url: Some("https://example.com/ep-1".into()),
+            title: "Episode 1".into(),
+            content_html: Some(large_html.clone()),
+            body_text: large_body.clone(),
+            enclosures: vec![Enclosure {
+                url: "https://cdn.example.com/ep-1.mp3".into(),
+                mime_type: Some("audio/mpeg".into()),
+                length: Some(123_456),
+            }],
+            ..Default::default()
+        };
+
+        let tx = conn.transaction().unwrap();
+        let summary = upsert_articles_in_tx(
+            &tx,
+            feed_id,
+            &[plain_article.clone(), ep_initial.clone()],
+            false,
+            &[],
+            BatchErrorMode::FailFast,
+        )
+        .unwrap();
+        assert_eq!(summary.inserted, 2);
+        tx.commit().unwrap();
+
+        // Mark read/starred to verify duplicate conflict never clobbers user state.
+        let ep_id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'ep-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        set_read(&conn, ep_id, true).unwrap();
+        set_starred(&conn, ep_id, true).unwrap();
+
+        // Re-upserting identical articles with no new podcast metadata must make
+        // zero SQLite changes.
+        let changes_before = conn.total_changes();
+        let tx = conn.transaction().unwrap();
+        let dup_summary = upsert_articles_in_tx(
+            &tx,
+            feed_id,
+            &[plain_article, ep_initial],
+            false,
+            &[],
+            BatchErrorMode::FailFast,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(dup_summary.inserted, 0);
+        assert_eq!(
+            conn.total_changes() - changes_before,
+            0,
+            "duplicate upsert with no backfillable metadata must produce 0 SQLite changes"
+        );
+
+        // Re-upserting ep-1 with newly added podcast metadata must update exactly
+        // 1 row (filling only NULL columns), not duplicate enclosures or FTS rows.
+        let ep_backfill = NewArticle {
+            guid: "ep-1".into(),
+            url: Some("https://example.com/ep-1".into()),
+            title: "Episode 1".into(),
+            content_html: Some(large_html),
+            body_text: large_body,
+            duration_secs: Some(1800),
+            transcript_url: Some("https://cdn.example.com/ep-1.vtt".into()),
+            transcript_type: Some("text/vtt".into()),
+            chapters_url: Some("https://cdn.example.com/ep-1.chapters.json".into()),
+            chapters_json: Some(r#"[{"startTime":0,"title":"Intro"}]"#.into()),
+            enclosures: vec![Enclosure {
+                url: "https://cdn.example.com/ep-1.mp3".into(),
+                mime_type: Some("audio/mpeg".into()),
+                length: Some(123_456),
+            }],
+            ..Default::default()
+        };
+        let changes_before_backfill = conn.total_changes();
+        let tx = conn.transaction().unwrap();
+        let bf_summary = upsert_articles_in_tx(
+            &tx,
+            feed_id,
+            std::slice::from_ref(&ep_backfill),
+            false,
+            &[],
+            BatchErrorMode::FailFast,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(bf_summary.inserted, 0);
+        assert_eq!(
+            conn.total_changes() - changes_before_backfill,
+            1,
+            "backfilling NULL podcast columns must perform exactly 1 row update"
+        );
+
+        // Running the exact same backfill upsert a second time must be a complete
+        // no-op (0 changes).
+        let changes_before_second = conn.total_changes();
+        let tx = conn.transaction().unwrap();
+        let bf_again = upsert_articles_in_tx(
+            &tx,
+            feed_id,
+            std::slice::from_ref(&ep_backfill),
+            false,
+            &[],
+            BatchErrorMode::FailFast,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(bf_again.inserted, 0);
+        assert_eq!(
+            conn.total_changes() - changes_before_second,
+            0,
+            "repeating backfill once columns are populated must produce 0 SQLite changes"
+        );
+
+        // Verify metadata was backfilled, user flags preserved, and enclosures/FTS
+        // were not duplicated.
+        let detail = get_article(&conn, ep_id).unwrap();
+        assert!(detail.is_read);
+        assert!(detail.is_starred);
+        assert_eq!(detail.duration_secs, Some(1800));
+        assert_eq!(
+            detail.transcript_url.as_deref(),
+            Some("https://cdn.example.com/ep-1.vtt")
+        );
+        assert_eq!(detail.transcript_type.as_deref(), Some("text/vtt"));
+        assert_eq!(
+            detail.chapters_url.as_deref(),
+            Some("https://cdn.example.com/ep-1.chapters.json")
+        );
+        assert_eq!(detail.enclosures.len(), 1);
+        let fts_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts WHERE rowid = ?1",
+                params![ep_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_count, 1);
+    }
+
+    #[test]
+    fn inspect_known_or_tombstoned_guids_reports_null_flags_tombstones_and_chunks() {
+        let mut conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/inspect.xml",
+            None,
+            "Inspect Feed",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+        let other_feed = insert_feed(
+            &conn,
+            "https://example.com/other-inspect.xml",
+            None,
+            "Other Feed",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+
+        let tx = conn.transaction().unwrap();
+        for i in 0..520 {
+            let guid = format!("complete-{i:04}");
+            tx.execute(
+                "INSERT INTO articles
+                    (feed_id, guid, title, duration_secs, transcript_url, transcript_type, chapters_url, chapters_json)
+                 VALUES (?1, ?2, 't', 60, 'https://t', 'text/vtt', 'https://c', '[]')",
+                params![feed_id, guid],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO articles(feed_id, guid, title, duration_secs)
+             VALUES (?1, 'partial-meta', 't', 90)",
+            params![feed_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, 'tomb-1')",
+            params![feed_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO articles(feed_id, guid, title) VALUES (?1, 'foreign-1', 't')",
+            params![other_feed],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let mut candidates: Vec<String> = (0..520).map(|i| format!("complete-{i:04}")).collect();
+        candidates.extend(
+            ["partial-meta", "tomb-1", "foreign-1", "unseen-1"]
+                .into_iter()
+                .map(String::from),
+        );
+
+        let inspected = inspect_known_or_tombstoned_guids(&conn, feed_id, &candidates).unwrap();
+        assert_eq!(inspected.len(), 522);
+        assert_eq!(
+            inspected.get("complete-0519"),
+            Some(&KnownGuidStatus::Existing(ArticlePodcastNullFlags {
+                duration_secs_null: false,
+                transcript_url_null: false,
+                transcript_type_null: false,
+                chapters_url_null: false,
+                chapters_json_null: false,
+            }))
+        );
+        assert_eq!(
+            inspected.get("partial-meta"),
+            Some(&KnownGuidStatus::Existing(ArticlePodcastNullFlags {
+                duration_secs_null: false,
+                transcript_url_null: true,
+                transcript_type_null: true,
+                chapters_url_null: true,
+                chapters_json_null: true,
+            }))
+        );
+        assert_eq!(inspected.get("tomb-1"), Some(&KnownGuidStatus::Tombstoned));
+        assert!(!inspected.contains_key("foreign-1"));
+        assert!(!inspected.contains_key("unseen-1"));
+    }
+
+    #[tokio::test]
+    async fn db_pool_open_read_only_uses_query_only_skips_migrations_and_rejects_writes_cleanly() {
+        let path = std::env::temp_dir().join(format!(
+            "papr-ro-pool-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // Create an older-schema database (v44) so we can verify open_read_only
+        // does not run migrations.
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            MIGRATIONS.to_version(&mut conn, 44).unwrap();
+            conn.execute(
+                "INSERT INTO feeds(id, feed_url, title) VALUES (1, 'https://example.com/rss', 'RO Test')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let pool = DbPool::open_read_only(&path).unwrap();
+        assert!(pool.is_read_only());
+
+        let (query_only, version, title): (i64, i64, String) = pool
+            .read(|conn| {
+                let qo: i64 = conn
+                    .pragma_query_value(None, "query_only", |r| r.get(0))
+                    .unwrap();
+                let ver: i64 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap();
+                let title: String = conn
+                    .query_row("SELECT title FROM feeds WHERE id = 1", [], |r| r.get(0))
+                    .unwrap();
+                (qo, ver, title)
+            })
+            .await;
+        assert_eq!(query_only, 1);
+        assert_eq!(version, 44, "open_read_only must not run migrations");
+        assert_eq!(title, "RO Test");
+
+        // try_write / try_write_mut return clean errors immediately.
+        assert!(pool.try_write(|_| ()).await.is_err());
+        assert!(pool.try_write_mut(|_| ()).await.is_err());
+
+        // Calling write / write_mut directly must never panic and must reject
+        // SQL writes cleanly via PRAGMA query_only.
+        let write_res: AppResult<usize> = pool
+            .write(|conn| {
+                conn.execute("UPDATE feeds SET title = 'Mutated' WHERE id = 1", [])
+                    .map_err(AppError::from)
+            })
+            .await;
+        assert!(write_res.is_err());
+        let write_mut_res: AppResult<usize> = pool
+            .write_mut(|conn| {
+                conn.execute("UPDATE feeds SET title = 'Mutated' WHERE id = 1", [])
+                    .map_err(AppError::from)
+            })
+            .await;
+        assert!(write_mut_res.is_err());
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

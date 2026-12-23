@@ -14,6 +14,7 @@ use super::{
     handle_value_message, jsonrpc_error, McpConfig, McpState, JSONRPC_INVALID_REQUEST,
     JSONRPC_PARSE_ERROR,
 };
+use crate::db::DbPool;
 use crate::embeddings::EmbeddingManager;
 use crate::http_server::{serve_http1, Http1ServerConfig};
 use bytes::Bytes;
@@ -114,9 +115,10 @@ impl HttpServerState {
         config: McpConfig,
         allowed_bind_host: String,
         embeddings: Option<Arc<EmbeddingManager>>,
+        db_pool: Option<DbPool>,
     ) -> Self {
         Self {
-            mcp: McpState::with_embeddings(config, embeddings),
+            mcp: McpState::with_shared(config, embeddings, db_pool),
             allowed_bind_host,
             sessions: Mutex::new(HashMap::new()),
         }
@@ -208,6 +210,7 @@ pub async fn bind_http(
     config: McpConfig,
     http_config: &McpHttpConfig,
     embeddings: Option<Arc<EmbeddingManager>>,
+    db_pool: Option<DbPool>,
 ) -> Result<BoundMcpHttpServer, String> {
     let host_trimmed = http_config.host.trim();
     if host_trimmed.is_empty() {
@@ -236,6 +239,7 @@ pub async fn bind_http(
         config,
         normalize_host_str(host_trimmed),
         embeddings,
+        db_pool,
     ));
     Ok(BoundMcpHttpServer {
         listener,
@@ -252,7 +256,7 @@ pub async fn run_http(
     http_config: McpHttpConfig,
     on_ready: impl FnOnce(&str),
 ) -> Result<(), String> {
-    let bound = bind_http(config, &http_config, None).await?;
+    let bound = bind_http(config, &http_config, None, None).await?;
     let url = bound.endpoint_url();
     on_ready(&url);
 
@@ -927,6 +931,7 @@ mod tests {
                 host: DEFAULT_HTTP_HOST.to_string(),
                 port: 0,
             },
+            None,
             None,
         )
         .await
