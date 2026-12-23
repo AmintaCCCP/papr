@@ -66,23 +66,79 @@ papr mcp --read-only
 # Enable write tools (marking articles, creating highlights, tagging, refreshing)
 papr mcp --allow-writes
 
-# Streamable HTTP transport (POST/GET/DELETE /mcp, default http://127.0.0.1:14321/mcp)
+# Streamable HTTP transport (POST/GET/DELETE/OPTIONS /mcp, default http://127.0.0.1:14321/mcp)
 papr mcp --transport http --host 127.0.0.1 --port 14321
 ```
 
-Streamable HTTP binds to loopback (`127.0.0.1`) by default and enforces strict `Host` and `Origin` validation to protect against DNS rebinding. You can also toggle the built-in desktop MCP HTTP server and connect clients interactively in **Settings → Integrations → AI Clients (MCP)**.
+### Transports & security
+
+- **`stdio` (default)**: newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics and refresh progress go strictly to stderr.
+- **Streamable HTTP (`--transport http`)**: serves `POST`, `GET` (SSE streaming), `DELETE`, and `OPTIONS` at `/mcp` (default `http://127.0.0.1:14321/mcp`) with `Mcp-Session-Id` session management. It binds to loopback (`127.0.0.1`) by default and enforces strict `Host` and `Origin` validation to protect against DNS rebinding.
+- **Read-only by default**: without `--allow-writes`, write tools are omitted from `tools/list`, write tool calls are rejected with JSON-RPC error `-32001`, and SQLite connections are opened with `PRAGMA query_only = true`.
+- You can also toggle the built-in desktop MCP HTTP server and connect clients interactively in **Settings → Integrations → AI Clients (MCP)**.
+
+### MCP Tools (17)
+
+**Read-only tools (13 — always available):**
+
+| Tool | Purpose |
+| --- | --- |
+| `list_feeds` | List subscribed feeds grouped by folder with per-feed unread counts |
+| `list_articles` | List articles (defaults to unread; filter by feed, folder, tag, topic, starred, read_later, triage) |
+| `read_article` | Read one (`id`) or several (`ids`) articles as plain text (`full: true` for untruncated text) |
+| `search_articles` | Search articles (`mode`: `hybrid`, `exact`, or `semantic`) |
+| `related_articles` | Find related articles from cached embeddings |
+| `list_topics` | List followed topic swimlanes with match/unread counts, milestones, and seed tags |
+| `get_topic_health` | Inspect a topic's match distribution and top contributing tags |
+| `get_topic_timeline` | Get a topic's matched articles grouped by day plus pinned milestones |
+| `list_briefings` | List saved AI daily/periodic briefings with metadata and preview |
+| `get_briefing` | Read a saved AI briefing by `id` (or the latest when omitted) |
+| `list_highlights` | List saved highlights and notes (optionally filtered by `article_id`) |
+| `list_tags` | List all tags with article counts |
+| `get_stats` | Overview counts (unread, starred, read_later, feeds, articles) |
+
+**Write tools (4 — require `--allow-writes`):**
+
+| Tool | Purpose |
+| --- | --- |
+| `mark_articles` | Change state on article IDs (`read`, `unread`, `star`, `unstar`, `later`, `unlater`) |
+| `create_highlight` | Create a highlight (`quote`, optional `note` and `color`: `yellow`\|`green`\|`blue`\|`pink`) |
+| `attach_tag` | Attach (or `detach: true`) a tag by `tag_id` or `tag_name` |
+| `refresh_feeds` | Fetch new articles over the network for all feeds, a `feed_id`, or a `folder_id` (mutually exclusive; includes RSS, newsletters, and `<db_dir>/scripts` custom script feeds) |
+
+### MCP Resources & Templates (8)
+
+**Static resources (5):** `papr://overview`, `papr://feeds`, `papr://topics`, `papr://briefings/latest`, `papr://highlights`.
+
+**Resource templates (3):** `papr://article/{id}`, `papr://briefing/{id}`, `papr://feed/{id}`.
 
 ## Giving an agent access
 
-**Option 1: Interactive MCP / Hook setup (`papr setup`).** Wire up MCP client configs (**Claude Desktop, Cursor, Windsurf**) and/or ambient SessionStart hooks (**Claude Code, Codex, OpenCode**):
+**Option 1: Interactive MCP / Hook setup (`papr setup`).** Wire up MCP client stdio configs (**Claude Desktop, Cursor, Windsurf**) and/or ambient SessionStart hooks (**Claude Code, Codex, OpenCode**):
 
 ```sh
-papr setup --app mcp               # Claude Desktop, Cursor, Windsurf
+papr setup --app all               # all MCP clients + SessionStart hooks (default)
+papr setup --app mcp               # Claude Desktop, Cursor, Windsurf (stdio)
 papr setup --app mcp --allow-writes
-papr setup --app mcp --print       # print a copyable JSON snippet without editing files
-papr setup --app all               # all MCP clients + SessionStart hooks
-papr setup --app claude            # Claude Code SessionStart hook only
+papr setup --app mcp --print       # print a copyable stdio JSON snippet without editing files
+papr setup --app claude-desktop    # single MCP client: claude-desktop | cursor | windsurf
+papr setup --app claude            # single SessionStart hook: claude | codex | opencode
 ```
+
+All 8 `--app` targets: `all`, `claude`, `codex`, `opencode`, `mcp`, `claude-desktop`, `cursor`, `windsurf`.
+
+> **CLI `stdio` vs. Desktop Streamable HTTP configuration:** The CLI `papr setup` command only prints and writes `stdio` MCP entries (and SessionStart hooks for `claude`, `codex`, and `opencode`, which do not support HTTP transport). To connect an MCP client (Claude Desktop, Cursor, Windsurf) over Streamable HTTP instead, configure it in **Settings → Integrations → AI Clients (MCP)** in the desktop app or add an HTTP entry manually:
+>
+> ```json
+> {
+>   "mcpServers": {
+>     "papr": {
+>       "type": "http",
+>       "url": "http://127.0.0.1:14321/mcp"
+>     }
+>   }
+> }
+> ```
 
 **Option 2: On-demand Agent Skill.** The bundled [`skills/papr-rss`](../skills/papr-rss/SKILL.md) skill loads **on demand** when an agent recognizes a feed-related task, costing zero context until used:
 
@@ -97,13 +153,13 @@ npx skills add https://github.com/AmintaCCCP/papr/tree/main/skills/papr-rss
 | Area | Commands |
 | --- | --- |
 | Read & Search | `papr`, `feeds`, `list` (`--topic`, `--triage`), `read`, `search` (`--mode hybrid\|exact\|semantic`), `related`, `index` (`status\|rebuild`) |
-| Triage & Topics | `mark`, `mark-all`, `triage` (`status\|run\|rescue`), `topics` (`list\|create\|health\|timeline\|pin`), `extract`, `refresh` |
-| Subscriptions | `subscribe`, `unsubscribe`, `feed`, `folder`, `folders`, `opml`, `folo import` |
-| Organize | `tags`, `tag`, `rules`, `rule`, `highlights`, `highlight` |
-| Newsletters | `newsletters`, `newsletter add/remove` |
+| Triage & Topics | `mark`, `mark-all`, `triage` (`status\|run\|rescue`), `topics` (`list\|create\|health\|timeline\|pin`), `extract` (article full text & YouTube transcripts), `refresh` (`--feed <id>` \| `--folder <id>`; RSS, newsletters & `<db_dir>/scripts` custom script feeds) |
+| Subscriptions | `subscribe`, `unsubscribe`, `feed` (`rename\|move\|interval`), `folder` (`create\|rename\|delete`), `folders`, `opml` (`import\|export`), `folo import` |
+| Organize | `tags`, `tag` (`create\|rename\|color\|delete\|add\|remove`), `rules`, `rule` (`create` with `--field title\|author\|content\|any\|url`, `--action skip\|read\|star\|rewrite\|translate\|summarize\|fulltext\|open_original`, `--feed <id>`, `--rewrite FROM::TO`; `delete\|enable\|disable`), `highlights`, `highlight` (`create\|note\|color\|delete`) |
+| Newsletters | `newsletters`, `newsletter` (`add\|remove`) |
 | AI & Budget | `ai` (`status\|usage`) |
-| Sync | `sync status/connect/disconnect/run` (FreshRSS / Miniflux) |
-| Agent & MCP | `mcp` (`--read-only\|--allow-writes`, `--transport stdio\|http`, `--host`, `--port`), `setup` |
+| Sync | `sync` (`status`, `connect --url --user --password [--provider freshrss\|miniflux]`, `disconnect --yes`, `run`) |
+| Agent & MCP | `mcp` (`--read-only\|--allow-writes`, `--transport stdio\|http`, `--host`, `--port`), `setup` (`--app all\|claude\|codex\|opencode\|mcp\|claude-desktop\|cursor\|windsurf`, `--print`, `--allow-writes`) |
 | System | `settings`, `stats`, `admin` |
 
 Every command supports `--help`. Point at a non-default database with `--db <path>` or the `PAPR_DB` environment variable.
