@@ -14,7 +14,7 @@ declare global {
 
 /** Deduplicate and sort font family names returned by the backend or browser
  *  Local Font Access API fallback. */
-export function normalizeLocalFontList(raw: readonly string[]): string[] {
+function normalizeLocalFontList(raw: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {

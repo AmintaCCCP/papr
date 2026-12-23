@@ -27,8 +27,8 @@ import type {
 export type Palette = "paper" | "frost" | "contrast";
 export type Mode = "light" | "dark" | "system";
 export type ResolvedMode = "light" | "dark";
-export const PALETTES: Palette[] = ["paper", "frost", "contrast"];
-export const MODES: Mode[] = ["light", "dark", "system"];
+const PALETTES: Palette[] = ["paper", "frost", "contrast"];
+const MODES: Mode[] = ["light", "dark", "system"];
 
 /** Whether the OS currently prefers a dark colour scheme. Drives `"system"`
  *  mode. `matchMedia` always exists in the Tauri webview; the guard is just
@@ -60,7 +60,7 @@ export type ReaderFont =
   | "custom";
 export type ReaderAlign = "left" | "justify";
 
-export const READER_FONT_OPTIONS: readonly ReaderFont[] = [
+const READER_FONT_OPTIONS: readonly ReaderFont[] = [
   "serif",
   "sans",
   "hyperlegible",
@@ -208,12 +208,12 @@ function clamp(n: number, min: number, max: number): number {
 /** How an article opens by default: reader view, auto-extracted full text,
  *  or the embedded web view. Individual feeds can override it (`Feed.openMode`). */
 export type OpenMode = "reader" | "extracted" | "web";
-export const OPEN_MODES: readonly OpenMode[] = ["reader", "extracted", "web"];
+const OPEN_MODES: readonly OpenMode[] = ["reader", "extracted", "web"];
 
 /** Reader translation display mode: original text only, block-aligned
  *  bilingual view, or translation-only view. */
 export type ReaderTranslationMode = "original" | "bilingual" | "translation";
-export const READER_TRANSLATION_MODES: readonly ReaderTranslationMode[] = [
+const READER_TRANSLATION_MODES: readonly ReaderTranslationMode[] = [
   "original",
   "bilingual",
   "translation",
@@ -221,12 +221,14 @@ export const READER_TRANSLATION_MODES: readonly ReaderTranslationMode[] = [
 /** Preferred active translation display mode remembered when enabling
  *  translation in the reader. */
 export type PreferredTranslationMode = "bilingual" | "translation";
-export const PREFERRED_TRANSLATION_MODES: readonly PreferredTranslationMode[] =
-  ["bilingual", "translation"];
+const PREFERRED_TRANSLATION_MODES: readonly PreferredTranslationMode[] = [
+  "bilingual",
+  "translation",
+];
 
 /** Default reading tab for podcast episodes. */
 export type PodcastTab = "shownotes" | "transcript" | "guide" | "deepread";
-export const PODCAST_TABS: readonly PodcastTab[] = [
+const PODCAST_TABS: readonly PodcastTab[] = [
   "shownotes",
   "transcript",
   "guide",

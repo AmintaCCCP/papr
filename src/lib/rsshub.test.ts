@@ -14,7 +14,6 @@ import {
   parseEnvJson,
   requiredEnv,
   resolveRouteSite,
-  templateMatches,
 } from "./rsshub";
 
 /** A tiny catalog shaped like the bundled snapshot (namespace-level
@@ -296,10 +295,6 @@ describe("extractParams / concretePath", () => {
     expect(paramsFromExample(npm, "/npm/package/react")).toEqual({
       name: "react",
     });
-    expect(templateMatches("/npm/package/react", npm)).toBe(true);
-    expect(templateMatches("/npm/package/@rsshub/app", npm)).toBe(true);
-    expect(templateMatches("/npm/package", npm)).toBe(false);
-    expect(templateMatches("/npm/other/react", npm)).toBe(false);
   });
 
   it("keeps slashes in catch-all values, encoding each segment", () => {
@@ -358,61 +353,6 @@ describe("paramsFromExample", () => {
     ).toEqual({});
     // An optional catch-all with nothing left simply stays empty.
     expect(paramsFromExample("/1x/:category{.+}?", "/1x")).toEqual({});
-  });
-});
-
-describe("templateMatches", () => {
-  it("mirrors the Rust gate: params match any non-empty segment", () => {
-    expect(
-      templateMatches(
-        "/bilibili/user/video/2267573",
-        "/bilibili/user/video/:id",
-      ),
-    ).toBe(true);
-    expect(
-      templateMatches("/github/issue/a/b", "/github/issue/:user/:repo"),
-    ).toBe(true);
-    expect(
-      templateMatches("/bilibili/user/board/1", "/bilibili/user/video/:id"),
-    ).toBe(false);
-    expect(
-      templateMatches(
-        "/bilibili/user/video/1/extra",
-        "/bilibili/user/video/:id",
-      ),
-    ).toBe(false);
-    expect(
-      templateMatches("/bilibili/user/video", "/bilibili/user/video/:id"),
-    ).toBe(false);
-    expect(
-      templateMatches("/bilibili/platform/-1", "/bilibili/platform/:area?"),
-    ).toBe(true);
-  });
-
-  it("ignores query strings and fragments", () => {
-    expect(
-      templateMatches("/bilibili/hot/search?keyword=x", "/bilibili/hot/search"),
-    ).toBe(true);
-    expect(
-      templateMatches("github/activity/DIYgod#top", "/github/activity/:user"),
-    ).toBe(true);
-    expect(
-      templateMatches("/bilibili/hot/other?keyword=x", "/bilibili/hot/search"),
-    ).toBe(false);
-  });
-
-  it("lets catch-all params consume the rest of the path", () => {
-    expect(
-      templateMatches("/81/81rc/sy/gzdt_210283", "/81/81rc/:category{.+}?"),
-    ).toBe(true);
-    expect(
-      templateMatches("/rss/https://example.com/feed.xml", "/rss/:url{.+}"),
-    ).toBe(true);
-    expect(templateMatches("/81/81rc", "/81/81rc/:category{.+}?")).toBe(true);
-    expect(templateMatches("/rss", "/rss/:url{.+}")).toBe(false);
-    expect(templateMatches("/81/other/sy", "/81/81rc/:category{.+}?")).toBe(
-      false,
-    );
   });
 });
 
