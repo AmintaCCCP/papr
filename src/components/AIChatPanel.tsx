@@ -612,34 +612,46 @@ function AIChatPanel({
     return t("ai.title");
   }, [activeSessionId, sessions.data, messages, t]);
 
+  const exportingChatRef = useRef(false);
+
   const handleExportChatMarkdown = () => {
-    if (messages.length === 0) return;
+    if (messages.length === 0 || exportingChatRef.current) return;
+    exportingChatRef.current = true;
     const md = formatAiChatMarkdown(activeSessionTitle, messages, {
       user: t("export.chatRoleUser"),
       assistant: t("export.chatRoleAssistant"),
     });
     const stem = safeFileStem(activeSessionTitle, "ai-chat");
-    void saveTextFile(md, `${stem}.md`, "Markdown", ["md"]).then(
-      (saved) => {
-        if (saved) toast.show(t("export.markdownSaved"));
-      },
-      (err) => reportError(err),
-    );
+    void saveTextFile(md, `${stem}.md`, "Markdown", ["md"])
+      .then(
+        (saved) => {
+          if (saved) toast.show(t("export.markdownSaved"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingChatRef.current = false;
+      });
   };
 
   const handleExportChatPdf = () => {
-    if (messages.length === 0) return;
+    if (messages.length === 0 || exportingChatRef.current) return;
+    exportingChatRef.current = true;
     const doc = buildAiChatPrintDocument(activeSessionTitle, messages, {
       user: t("export.chatRoleUser"),
       assistant: t("export.chatRoleAssistant"),
       section: t("ai.title"),
     });
-    void exportDocumentAsPdf(doc).then(
-      (status) => {
-        if (status === "saved") toast.show(t("export.pdfSaved"));
-      },
-      (err) => reportError(err),
-    );
+    void exportDocumentAsPdf(doc)
+      .then(
+        (status) => {
+          if (status === "saved") toast.show(t("export.pdfSaved"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingChatRef.current = false;
+      });
   };
 
   if (!open) return null;

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
+import { errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
@@ -24,6 +25,20 @@ function clock(s: number): string {
 
 const SLEEP_PRESETS_MIN = [15, 30, 45, 60] as const;
 const SAVE_THROTTLE_MS = 5000;
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function decodeBase64ToBlobUrl(audioBase64: string, mimeType: string): string {
+  const binary = atob(audioBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
+  return URL.createObjectURL(blob);
+}
 
 /**
  * Persistent audio & read-aloud mini-player. Mounted once at the app shell, it
@@ -69,6 +84,13 @@ export default function PlayerBar() {
   const close = usePlayer((s) => s.close);
 
   const audioRef = useRef<HTMLAudioElement>(null);
+  const cloudAudioRef = useRef<HTMLAudioElement>(null);
+  const cloudBlobUrlRef = useRef<string | null>(null);
+  const cloudPrefetchRef = useRef<{
+    sessionKey: string;
+    index: number;
+    promise: Promise<api.SynthesizedTtsAudio>;
+  } | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -94,16 +116,60 @@ export default function PlayerBar() {
   const remoteFallbackUsedRef = useRef(false);
   const fallbackResumeTimeRef = useRef<number | null>(null);
 
-  // Web Speech TTS state.
+  // Web Speech & Cloud TTS state.
   const {
     supported: ttsSupported,
     voices,
     ready: voicesReady,
     refresh: refreshVoices,
   } = useSpeechVoices();
+  const [ttsEngine, setTtsEngine] = useState<"cloud" | "os" | null>(() =>
+    isTauriRuntime() ? null : "os",
+  );
   const [ttsError, setTtsError] = useState<string | null>(null);
   const speakTokenRef = useRef(0);
   const ttsEndedRef = useRef(false);
+
+  const stopCloudTts = useCallback(() => {
+    const el = cloudAudioRef.current;
+    if (el && (el.hasAttribute("src") || el.src)) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    }
+    if (cloudBlobUrlRef.current) {
+      URL.revokeObjectURL(cloudBlobUrlRef.current);
+      cloudBlobUrlRef.current = null;
+    }
+  }, []);
+
+  const refreshTtsEngine = useCallback(() => {
+    if (!isTauriRuntime()) {
+      setTtsEngine("os");
+      return;
+    }
+    let getStatus: (() => Promise<api.TtsEngineStatus>) | undefined;
+    try {
+      if (typeof api.getTtsEngineStatus === "function") {
+        getStatus = api.getTtsEngineStatus;
+      }
+    } catch {
+      // Partial test mocks may omit getTtsEngineStatus.
+    }
+    if (!getStatus) {
+      setTtsEngine("os");
+      return;
+    }
+    void Promise.resolve(getStatus())
+      .then((status) => {
+        setTtsEngine(
+          status?.useCloud || status?.missingCloudKey ? "cloud" : "os",
+        );
+      })
+      .catch(() => {
+        setTtsEngine("os");
+      });
+  }, []);
 
   const isAudio = track?.kind === "audio";
   const isTts = track?.kind === "tts";
@@ -141,11 +207,13 @@ export default function PlayerBar() {
     };
   }, [openMenu]);
 
-  // Cancel any active speechSynthesis and persist podcast position on unload/unmount.
+  // Cancel any active speechSynthesis/cloud audio and persist podcast position on unload/unmount.
   useEffect(() => {
     const onUnload = () => {
       persistCurrentPosition(activeArticleIdRef.current);
       cancelSpeech();
+      stopCloudTts();
+      cloudPrefetchRef.current = null;
     };
     window.addEventListener("beforeunload", onUnload);
     window.addEventListener("pagehide", onUnload);
@@ -154,8 +222,23 @@ export default function PlayerBar() {
       window.removeEventListener("pagehide", onUnload);
       persistCurrentPosition(activeArticleIdRef.current);
       cancelSpeech();
+      stopCloudTts();
+      cloudPrefetchRef.current = null;
     };
-  }, [persistCurrentPosition]);
+  }, [persistCurrentPosition, stopCloudTts]);
+
+  // Keep TTS engine status in sync with Speech Engine settings.
+  useEffect(() => {
+    refreshTtsEngine();
+    const onConfigChanged = () => {
+      cloudPrefetchRef.current = null;
+      refreshTtsEngine();
+    };
+    window.addEventListener("papr:tts-config-changed", onConfigChanged);
+    return () => {
+      window.removeEventListener("papr:tts-config-changed", onConfigChanged);
+    };
+  }, [refreshTtsEngine]);
 
   // Load a new src and reset the timeline when an audio track changes, or
   // stop the <audio> element cleanly when switching to TTS / closing.
@@ -337,6 +420,11 @@ export default function PlayerBar() {
       el.defaultPlaybackRate = rate;
       el.playbackRate = rate;
     }
+    const cloudEl = cloudAudioRef.current;
+    if (cloudEl) {
+      cloudEl.defaultPlaybackRate = rate;
+      cloudEl.playbackRate = rate;
+    }
   }, [rate, audioSrc]);
 
   // Sleep timer countdown ticker.
@@ -449,24 +537,127 @@ export default function PlayerBar() {
   useEffect(() => {
     ttsEndedRef.current = false;
     setTtsError(null);
-    if (!isTts) {
+    cloudPrefetchRef.current = null;
+    if (isTts) {
+      refreshTtsEngine();
+    } else {
       speakTokenRef.current += 1;
       cancelSpeech();
+      stopCloudTts();
     }
-  }, [isTts, ttsSessionKey]);
+  }, [isTts, ttsSessionKey, refreshTtsEngine, stopCloudTts]);
 
   // Clear a "no voices" error once voices arrive without disturbing active speech.
   // biome-ignore lint/correctness/useExhaustiveDependencies: ttsError retriggers recovery when a voice error is mapped while voices are already loaded
   useEffect(() => {
-    if (voicesReady && voices.length > 0) {
+    if (ttsEngine === "cloud" || (voicesReady && voices.length > 0)) {
       setTtsError((prev) => (prev === t("player.ttsNoVoices") ? null : prev));
     }
-  }, [voices.length, voicesReady, t, ttsError]);
+  }, [ttsEngine, voices.length, voicesReady, t, ttsError]);
 
-  // Drive window.speechSynthesis sentence by sentence when a TTS track is active.
+  // Drive Cloud TTS (OpenAI-compatible / Fish Audio) sentence by sentence when configured.
   // biome-ignore lint/correctness/useExhaustiveDependencies: ttsRevision intentionally triggers re-speaking on explicit seeks/restarts
   useEffect(() => {
-    if (!isTts || !track) return;
+    if (!isTts || !track || ttsEngine !== "cloud") return;
+
+    cancelSpeech();
+
+    if (!playing) {
+      speakTokenRef.current += 1;
+      stopCloudTts();
+      cloudPrefetchRef.current = null;
+      return;
+    }
+
+    const sentence = track.sentences[sentenceIndex];
+    if (!sentence) {
+      setPlaying(false);
+      return;
+    }
+
+    ttsEndedRef.current = false;
+    setTtsError(null);
+    const token = ++speakTokenRef.current;
+    stopCloudTts();
+
+    const prefetched =
+      cloudPrefetchRef.current &&
+      cloudPrefetchRef.current.sessionKey === ttsSessionKey &&
+      cloudPrefetchRef.current.index === sentenceIndex
+        ? cloudPrefetchRef.current.promise
+        : null;
+    cloudPrefetchRef.current = null;
+
+    const synthPromise = prefetched ?? api.synthesizeTtsSpeech(sentence);
+
+    void Promise.resolve(synthPromise)
+      .then(async (audio) => {
+        if (speakTokenRef.current !== token) return;
+        const el = cloudAudioRef.current;
+        if (!el) return;
+
+        const blobUrl = decodeBase64ToBlobUrl(
+          audio.audioBase64,
+          audio.mimeType,
+        );
+        if (speakTokenRef.current !== token) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        cloudBlobUrlRef.current = blobUrl;
+        el.src = blobUrl;
+        const curRate = usePlayer.getState().rate;
+        el.defaultPlaybackRate = curRate;
+        el.playbackRate = curRate;
+
+        // Prefetch the next sentence in the background while the current one plays.
+        const nextSentence = track.sentences[sentenceIndex + 1];
+        if (nextSentence) {
+          const nextPromise = api.synthesizeTtsSpeech(nextSentence);
+          nextPromise.catch(() => {});
+          cloudPrefetchRef.current = {
+            sessionKey: ttsSessionKey,
+            index: sentenceIndex + 1,
+            promise: nextPromise,
+          };
+        }
+
+        await el.play();
+      })
+      .catch((err) => {
+        if (speakTokenRef.current !== token) return;
+        stopCloudTts();
+        cloudPrefetchRef.current = null;
+        const msg = errorText(err);
+        setTtsError(msg || t("player.ttsError"));
+        setPlaying(false);
+      });
+
+    return () => {
+      if (speakTokenRef.current === token) {
+        speakTokenRef.current += 1;
+        stopCloudTts();
+      }
+    };
+  }, [
+    isTts,
+    track,
+    ttsEngine,
+    playing,
+    sentenceIndex,
+    ttsRevision,
+    ttsSessionKey,
+    setPlaying,
+    stopCloudTts,
+    t,
+  ]);
+
+  // Drive window.speechSynthesis sentence by sentence when a TTS track uses OS speech.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ttsRevision intentionally triggers re-speaking on explicit seeks/restarts
+  useEffect(() => {
+    if (!isTts || !track || ttsEngine !== "os") return;
+
+    stopCloudTts();
 
     if (!ttsSupported) {
       setTtsError(t("player.ttsUnsupported"));
@@ -558,6 +749,7 @@ export default function PlayerBar() {
   }, [
     isTts,
     track,
+    ttsEngine,
     playing,
     sentenceIndex,
     ttsRevision,
@@ -568,6 +760,7 @@ export default function PlayerBar() {
     ttsSupported,
     setPlaying,
     setSentenceIndex,
+    stopCloudTts,
     t,
   ]);
 
@@ -607,6 +800,7 @@ export default function PlayerBar() {
   const handlePlayToggle = () => {
     if (isTts) {
       if (ttsError) {
+        refreshTtsEngine();
         refreshVoices();
         setTtsError(null);
       }
@@ -623,6 +817,8 @@ export default function PlayerBar() {
     persistCurrentPosition(activeArticleIdRef.current);
     speakTokenRef.current += 1;
     cancelSpeech();
+    stopCloudTts();
+    cloudPrefetchRef.current = null;
     setOpenMenu(null);
     close();
   };
@@ -884,6 +1080,30 @@ export default function PlayerBar() {
         }}
         preload="metadata"
       />
+      {/* biome-ignore lint/a11y/useMediaCaption: dedicated audio element for Cloud TTS sentence playback */}
+      <audio
+        ref={cloudAudioRef}
+        onEnded={() => {
+          const state = usePlayer.getState();
+          if (!state.playing || !state.track || state.track.kind !== "tts") {
+            return;
+          }
+          if (state.sentenceIndex + 1 < state.track.sentences.length) {
+            setSentenceIndex(state.sentenceIndex + 1, false);
+          } else {
+            ttsEndedRef.current = true;
+            setPlaying(false);
+          }
+        }}
+        onError={() => {
+          if (!cloudBlobUrlRef.current) return;
+          stopCloudTts();
+          cloudPrefetchRef.current = null;
+          setTtsError(t("player.ttsError"));
+          setPlaying(false);
+        }}
+        preload="auto"
+      />
 
       <span className="player-ico">
         <Icon name={isTts ? "volume" : "headphones"} size={15} />
@@ -1027,7 +1247,7 @@ export default function PlayerBar() {
         </>
       )}
 
-      {isTts && voices.length > 0 && (
+      {isTts && ttsEngine !== "cloud" && voices.length > 0 && (
         <select
           className="player-voice"
           value={voiceUri}

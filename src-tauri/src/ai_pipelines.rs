@@ -145,9 +145,22 @@ pub(crate) fn briefing_resurface_enabled(conn: &rusqlite::Connection) -> bool {
     )
 }
 
+/// Map the `response_language` prompt directive (or raw language code) to the
+/// localized section heading for Old Knowledge Resurface.
+fn resurface_heading_for_lang(lang: &str) -> &'static str {
+    let lower = lang.to_ascii_lowercase();
+    if lower.contains("simplified chinese") || lower.contains("chinese") || lower.trim() == "zh" {
+        "## 旧知重现"
+    } else if lower.contains("japanese") || lower.trim() == "ja" {
+        "## 過去の記憶"
+    } else {
+        "## Old Knowledge Resurface"
+    }
+}
+
 /// Build the system and user prompts for [`run_briefing`]. When
 /// `resurface_highlights` is non-empty (capped at 3), instructs the model to
-/// append an `## Old Knowledge Resurface` section with clickable
+/// append a localized Old Knowledge Resurface section with clickable
 /// `papr://highlight/<article_id>/<highlight_id>` links.
 pub(crate) fn build_briefing_prompts(
     scope_label: &str,
@@ -170,13 +183,16 @@ pub(crate) fn build_briefing_prompts(
     }
 
     let capped_highlights = &resurface_highlights[..resurface_highlights.len().min(3)];
+    let resurface_heading = resurface_heading_for_lang(lang);
     let resurface_instruction = if capped_highlights.is_empty() {
-        ""
+        String::new()
     } else {
-        "\n- Finish with a dedicated `## Old Knowledge Resurface` section that reconnects \
-         the provided saved highlights with today's reading (or briefly recaps why each matters). \
-         Cite every resurfaced highlight as a clickable markdown link \
-         `[Article Title](papr://highlight/<article_id>/<highlight_id>)`."
+        format!(
+            "\n- Finish with a dedicated `{resurface_heading}` section that reconnects \
+             the provided saved highlights with today's reading (or briefly recaps why each matters). \
+             Cite every resurfaced highlight as a clickable markdown link \
+             `[Article Title](papr://highlight/<article_id>/<highlight_id>)`."
+        )
     };
 
     let system = format!(
@@ -1086,6 +1102,26 @@ mod tests {
         assert!(user.contains("[article_id=102 highlight_id=2]"));
         assert!(user.contains("[article_id=103 highlight_id=3]"));
         assert!(!user.contains("[article_id=104 highlight_id=4]"));
+
+        let (zh_system, _) = build_briefing_prompts(
+            "All",
+            1,
+            &articles,
+            &highlights,
+            "\n\nAlways write your response in Simplified Chinese.",
+        );
+        assert!(zh_system.contains("## 旧知重现"));
+        assert!(!zh_system.contains("## Old Knowledge Resurface"));
+
+        let (ja_system, _) = build_briefing_prompts(
+            "All",
+            1,
+            &articles,
+            &highlights,
+            "\n\nAlways write your response in Japanese.",
+        );
+        assert!(ja_system.contains("## 過去の記憶"));
+        assert!(!ja_system.contains("## Old Knowledge Resurface"));
     }
 
     #[test]

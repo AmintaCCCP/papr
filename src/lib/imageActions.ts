@@ -1,4 +1,5 @@
 import * as api from "../api";
+import { errorCode } from "./errors";
 
 export interface ArticleImageActionTarget {
   /** Best resolved source URL (prefers unproxied `data-papr-src` over inline `data:` / `src`). */
@@ -215,8 +216,82 @@ async function convertBlobToPng(blob: Blob): Promise<Blob> {
   }
 }
 
+async function rasterizeImageUrlToPngDataUrl(
+  url: string,
+  displaySrc?: string,
+): Promise<string> {
+  if (typeof document === "undefined") {
+    throw { code: "imageDecodeFailed" };
+  }
+  const probeCanvas = document.createElement("canvas");
+  const probeCtx =
+    typeof probeCanvas.getContext === "function"
+      ? probeCanvas.getContext("2d")
+      : null;
+  if (!probeCtx) {
+    throw { code: "imageDecodeFailed" };
+  }
+  const candidates = Array.from(
+    new Set([displaySrc, url].filter((u): u is string => Boolean(u?.trim()))),
+  );
+  let lastErr: unknown = null;
+  for (const src of candidates) {
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        const timer = window.setTimeout(
+          () => reject(new Error("decode timeout")),
+          5000,
+        );
+        if (!/^data:/i.test(src) && !/^blob:/i.test(src)) {
+          el.crossOrigin = "anonymous";
+        }
+        el.onload = () => {
+          window.clearTimeout(timer);
+          resolve(el);
+        };
+        el.onerror = () => {
+          window.clearTimeout(timer);
+          reject(new Error("decode failed"));
+        };
+        el.src = src;
+      });
+      const width = img.naturalWidth || img.width;
+      const height = img.naturalHeight || img.height;
+      if (!width || !height) {
+        lastErr = { code: "imageDecodeFailed" };
+        continue;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        lastErr = { code: "imageDecodeFailed" };
+        continue;
+      }
+      ctx.drawImage(img, 0, 0);
+      const dataUrl = canvas.toDataURL("image/png");
+      if (dataUrl.startsWith("data:image/png")) {
+        return dataUrl;
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  // If direct <img> crossOrigin load failed, try fetching a Blob and converting.
+  try {
+    const blob = await fetchImageBlobWeb(url, displaySrc);
+    const pngBlob = await convertBlobToPng(blob);
+    return await blobToDataUrl(pngBlob);
+  } catch (e) {
+    throw lastErr ?? e ?? { code: "imageDecodeFailed" };
+  }
+}
+
 /** Copy an article image bitmap to the clipboard.
  *  - Desktop (Tauri): delegates to Rust `copy_image` (disk cache + Referer walk + native clipboard).
+ *    When Rust cannot decode AVIF/SVG (`imageDecodeFailed`), falls back to WebView `<canvas>` PNG rasterization.
  *  - Web fallback: uses `navigator.clipboard.write` with `ClipboardItem` (converting to PNG if needed). */
 export async function copyArticleImage(
   target: ArticleImageActionTarget,
@@ -228,8 +303,21 @@ export async function copyArticleImage(
 
   if (isTauriRuntime()) {
     const effectiveUrl = await resolveBlobUrlForTauri(resolved);
-    await api.copyImage(effectiveUrl, target.referer || target.articleUrl);
-    return;
+    const referer = target.referer || target.articleUrl;
+    try {
+      await api.copyImage(effectiveUrl, referer);
+      return;
+    } catch (e) {
+      if (errorCode(e) !== "imageDecodeFailed") {
+        throw e;
+      }
+      const pngDataUrl = await rasterizeImageUrlToPngDataUrl(
+        effectiveUrl,
+        target.displaySrc,
+      );
+      await api.copyImage(pngDataUrl, referer);
+      return;
+    }
   }
 
   if (

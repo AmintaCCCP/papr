@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { useUi } from "../store";
+import { useToasts } from "../toast";
 import type { HighlightWithArticle } from "../types";
 import HighlightsView from "./HighlightsView";
 
@@ -41,6 +42,31 @@ const h = vi.hoisted(() => ({
     reviewSuspended: false,
   })),
   setHighlightReviewSuspended: vi.fn(async () => {}),
+  previewHighlightReview: vi.fn(async () => ({
+    againDays: 0,
+    hardDays: 1,
+    goodDays: 3,
+    easyDays: 7,
+  })),
+  restoreHighlightReview: vi.fn(async (id: number) => ({
+    id,
+    articleId: 10,
+    quote: "Warm paper surfaces keep focus on the prose.",
+    prefix: "",
+    suffix: "",
+    textOffset: 10,
+    color: "yellow",
+    note: "Key design principle",
+    createdAt: "2026-12-18T10:00:00Z",
+    stability: null,
+    difficulty: null,
+    reps: 0,
+    lapses: 0,
+    state: "new",
+    lastReviewedAt: null,
+    dueAt: null,
+    reviewSuspended: false,
+  })),
   exportHighlightsObsidian: vi.fn(async () => "Papr Highlights 2026-12-19.md"),
   exportHighlightsNotion: vi.fn(async () => ({
     url: "https://notion.so/hl-page",
@@ -64,6 +90,8 @@ vi.mock("../api", async (importOriginal) => {
     setHighlightColor: h.setHighlightColor,
     deleteHighlight: h.deleteHighlight,
     reviewHighlight: h.reviewHighlight,
+    previewHighlightReview: h.previewHighlightReview,
+    restoreHighlightReview: h.restoreHighlightReview,
     setHighlightReviewSuspended: h.setHighlightReviewSuspended,
     exportHighlightsObsidian: h.exportHighlightsObsidian,
     exportHighlightsNotion: h.exportHighlightsNotion,
@@ -367,12 +395,17 @@ describe("HighlightsView", () => {
     renderView(onToast);
     await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
 
-    // Shuffle Random Walk card on demand
+    // Random Walk picks a non-first highlight initially so it does not duplicate
+    // the top Recent card; Shuffle rotates and Back returns to the previous card.
     const walkCard = document.querySelector(".hl-walk-card");
+    expect(walkCard?.textContent).toContain(
+      "SQLite WAL mode keeps reads non-blocking.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Shuffle" }));
     expect(walkCard?.textContent).toContain(
       "Warm paper surfaces keep focus on the prose.",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Shuffle" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(walkCard?.textContent).toContain(
       "SQLite WAL mode keeps reads non-blocking.",
     );
@@ -447,5 +480,58 @@ describe("HighlightsView", () => {
     expect(onToast).toHaveBeenCalledWith(
       "Exported 1 cards to Anki (1 duplicate skipped)",
     );
+  });
+
+  it("hides search/filters in review mode, guards Space/1-4 behind overlays, shows FSRS intervals, and supports undo", async () => {
+    useToasts.getState().clear();
+    const onToast = vi.fn();
+    const { container } = renderView(onToast);
+    await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
+
+    // Switch to Review mode: search/filter controls are hidden
+    fireEvent.click(screen.getByRole("button", { name: /Review/ }));
+    expect(container.querySelector(".hl-lib-search")).toBeNull();
+    expect(container.querySelector(".hl-lib-filters")).toBeNull();
+
+    // When an overlay is open, Space does NOT reveal the answer
+    const overlay = document.createElement("div");
+    overlay.setAttribute("data-papr-overlay", "command-palette");
+    document.body.appendChild(overlay);
+    try {
+      fireEvent.keyDown(window, { key: " ", code: "Space" });
+      expect(screen.queryByText("Key design principle")).toBeNull();
+    } finally {
+      overlay.remove();
+    }
+
+    // Without overlay, Space reveals answer and shows FSRS preview intervals
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+    await waitFor(() =>
+      expect(h.previewHighlightReview).toHaveBeenCalledWith(1),
+    );
+    expect(screen.getByText("3d")).toBeTruthy();
+
+    // Rating pushes an Undo toast that invokes restoreHighlightReview
+    fireEvent.keyDown(window, { key: "3" });
+    await waitFor(() =>
+      expect(h.reviewHighlight).toHaveBeenCalledWith(1, "good"),
+    );
+    const undoToast = useToasts.getState().toasts.at(-1);
+    expect(undoToast?.action?.label).toBe("Undo");
+    undoToast?.action?.run();
+    await waitFor(() =>
+      expect(h.restoreHighlightReview).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({
+          stability: null,
+          difficulty: null,
+          reps: null,
+        }),
+      ),
+    );
+    useToasts.getState().clear();
   });
 });

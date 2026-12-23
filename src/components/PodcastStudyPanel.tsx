@@ -143,32 +143,42 @@ export default function PodcastStudyPanel({
     );
   };
 
+  const exportingRef = useRef(false);
+
   const handleExport = () => {
-    if (!text) return;
+    if (!text || exportingRef.current) return;
+    exportingRef.current = true;
     const safeTitle = (article.title || "episode")
       .replace(/[\\/:*?"<>|]+/g, "-")
       .trim()
       .slice(0, 60);
     const suffix = kind === "guide" ? "guide" : "deep-read";
-    void saveTextFile(text, `${safeTitle}-${suffix}.md`, "Markdown", [
-      "md",
-    ]).then(
-      (saved) => {
-        if (saved) toast.show(t("reader.podcastExported"));
-      },
-      () => {},
-    );
+    void saveTextFile(text, `${safeTitle}-${suffix}.md`, "Markdown", ["md"])
+      .then(
+        (saved) => {
+          if (saved) toast.show(t("reader.podcastExported"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingRef.current = false;
+      });
   };
 
   const handleExportPdf = () => {
-    if (!text) return;
+    if (!text || exportingRef.current) return;
+    exportingRef.current = true;
     const doc = buildStudyPrintDocument(kind, article, text, titleLabel);
-    void exportDocumentAsPdf(doc).then(
-      (status) => {
-        if (status === "saved") toast.show(t("export.pdfSaved"));
-      },
-      (err) => reportError(err),
-    );
+    void exportDocumentAsPdf(doc)
+      .then(
+        (status) => {
+          if (status === "saved") toast.show(t("export.pdfSaved"));
+        },
+        (err) => reportError(err),
+      )
+      .finally(() => {
+        exportingRef.current = false;
+      });
   };
 
   const handleContentClick = (e: React.MouseEvent<HTMLDivElement>) => {

@@ -89,10 +89,14 @@ export interface BuiltinConfig {
   vaultPath?: string;
   /** Notion target database ID. */
   databaseId?: string;
+  /** Persisted Notion database display title so reopening settings shows a readable name. */
+  databaseTitle?: string;
   /** Notion article-field to database-property name mapping. */
   fieldMapping?: NotionFieldMapping;
   /** SiYuan target notebook ID. */
   notebookId?: string;
+  /** Persisted SiYuan notebook display name so reopening settings shows a readable name. */
+  notebookName?: string;
   /** SiYuan optional document folder path inside the notebook (e.g. `/Papr`). */
   folderPath?: string;
   /** AnkiConnect target deck name (defaults to `Papr`). */
@@ -408,13 +412,35 @@ function parseBuiltin(raw: unknown): BuiltinConfig {
     userId: cleanStr(o.userId),
     vaultPath: cleanStr(o.vaultPath),
     databaseId: cleanStr(o.databaseId),
+    databaseTitle: cleanStr(o.databaseTitle),
     fieldMapping: parseNotionFieldMapping(o.fieldMapping),
     notebookId: cleanStr(o.notebookId),
+    notebookName: cleanStr(o.notebookName),
     folderPath: cleanStr(o.folderPath),
     deckName: cleanStr(o.deckName),
     noteType: cleanStr(o.noteType),
   };
   return { ...cfg, ...out };
+}
+
+/** Normalize a pasted Notion database ID or Notion URL into standard hyphenated
+ *  UUID format (`8-4-4-4-12`). Returns the trimmed input unchanged if no 32-hex
+ *  UUID is found so manual/custom values are preserved. */
+export function normalizeNotionDatabaseId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const hyphenated = trimmed.match(
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+  );
+  if (hyphenated) {
+    return hyphenated[0].toLowerCase();
+  }
+  const compact = trimmed.match(/[0-9a-f]{32}/i);
+  if (compact) {
+    const h = compact[0].toLowerCase();
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  }
+  return trimmed;
 }
 
 /** Parse the customs list defensively — unknown kinds drop to `webhook`,

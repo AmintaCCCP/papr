@@ -1406,7 +1406,7 @@ button.art:focus-visible {
   height: 38px;
   flex-shrink: 0;
   border-bottom: 1px solid transparent;
-  z-index: 2;
+  z-index: 8;
 }
 .reader-toolbar.scrolled {
   border-bottom-color: var(--hair);
@@ -9196,9 +9196,27 @@ svg.spinning {
 }
 .hl-popover-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 8px;
+  align-items: center;
+  gap: 6px;
   margin-top: 10px;
+}
+.hl-popover-actions .s-btn {
+  padding: 5px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.integ-target-caption {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.integ-target-caption.ok {
+  color: var(--accent-ink);
+}
+.integ-target-caption.err {
+  color: var(--danger);
 }
 
 /* Export menu — reuses .ctx-menu; the trigger button needs a relative wrap. */
@@ -11886,13 +11904,14 @@ svg.spinning {
 }
 .hl-lib-search-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
 .hl-lib-search {
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 140px;
+  min-width: 120px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -12357,6 +12376,25 @@ svg.spinning {
   justify-content: space-between;
   gap: 8px;
 }
+.hl-walk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hl-lib-suspended-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: var(--hover);
+  border: 1px solid var(--hair-strong);
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+}
 .hl-walk-label {
   display: inline-flex;
   align-items: center;
@@ -12510,6 +12548,18 @@ svg.spinning {
   background: var(--paper);
   border: 1px solid var(--hair);
 }
+.hl-review-note-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.hl-review-note-btn:hover .hl-review-note-empty {
+  color: var(--ink);
+}
 .hl-review-note-text {
   margin: 0;
   font-size: 13px;
@@ -12533,9 +12583,10 @@ svg.spinning {
 }
 .hl-review-rate-btn {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 3px;
   padding: 7px 6px;
   border-radius: 6px;
   border: 1px solid var(--control-border);
@@ -12545,6 +12596,12 @@ svg.spinning {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+}
+.hl-review-interval {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  font-weight: 400;
 }
 .hl-review-rate-btn:hover:not(:disabled) {
   background: var(--hover);
@@ -14172,6 +14229,21 @@ mark.hl-mark-pulse {
 }
 
 @media print {
+  :root,
+  [data-theme="dark"] {
+    --hljs-comment: oklch(0.54 0.015 55);
+    --hljs-keyword: oklch(0.49 0.14 34);
+    --hljs-string: oklch(0.45 0.1 148);
+    --hljs-number: oklch(0.5 0.13 62);
+    --hljs-title: oklch(0.44 0.11 255);
+    --hljs-attr: oklch(0.48 0.1 205);
+    --hljs-builtin: oklch(0.47 0.12 310);
+    --hljs-meta: oklch(0.52 0.07 75);
+    --hljs-addition: oklch(0.42 0.11 150);
+    --hljs-addition-bg: oklch(0.93 0.04 150);
+    --hljs-deletion: oklch(0.48 0.16 28);
+    --hljs-deletion-bg: oklch(0.94 0.04 28);
+  }
   html,
   body {
     background: var(--print-paper);
@@ -14257,6 +14329,16 @@ mark.hl-mark-pulse {
     padding: 1pt 3pt;
     border-radius: 2pt;
   }
+  .print-doc-body a {
+    color: var(--print-ink);
+    text-decoration: underline;
+  }
+  .print-doc-body .papr-bilingual-tr {
+    margin-top: 4pt;
+    padding-left: 8pt;
+    border-left: 1.5pt solid var(--print-rule);
+    color: var(--print-muted);
+  }
   .print-doc-body pre {
     background: var(--print-code-bg);
     border: 0.75pt solid var(--print-rule);
@@ -14267,8 +14349,6 @@ mark.hl-mark-pulse {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: break-word;
-    break-inside: avoid;
-    page-break-inside: avoid;
   }
   .print-doc-body pre code {
     background: transparent;
@@ -14277,7 +14357,13 @@ mark.hl-mark-pulse {
   .print-doc-body table {
     width: 100%;
     border-collapse: collapse;
+  }
+  .print-doc-body thead {
+    display: table-header-group;
+  }
+  .print-doc-body tr {
     break-inside: avoid;
+    page-break-inside: avoid;
   }
   .print-doc-body th,
   .print-doc-body td {
@@ -14317,7 +14403,6 @@ mark.hl-mark-pulse {
   .print-chat-turn {
     padding: 8pt 0;
     border-bottom: 0.5pt solid var(--print-rule);
-    break-inside: avoid;
   }
   .print-chat-role {
     font-family: var(--ui);
@@ -14327,5 +14412,7 @@ mark.hl-mark-pulse {
     margin-bottom: 4pt;
     text-transform: uppercase;
     letter-spacing: 0.04em;
+    break-after: avoid;
+    page-break-after: avoid;
   }
 }

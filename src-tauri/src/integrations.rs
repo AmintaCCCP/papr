@@ -1590,14 +1590,18 @@ pub struct AnkiExportResult {
     pub total: usize,
 }
 
+/// Result returned by probing a local AnkiConnect instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnkiProbeResult {
+    pub version: i64,
+    pub decks: Vec<String>,
+    pub note_types: Vec<String>,
+}
+
 fn validate_ankiconnect_endpoint(endpoint: Option<&str>) -> AppResult<String> {
-    let (_, parsed) =
-        parse_http_endpoint(endpoint, ANKICONNECT_DEFAULT_ENDPOINT).map_err(|err| match err {
-            EndpointUrlError::InvalidUrl => AppError::other("Invalid AnkiConnect endpoint URL"),
-            EndpointUrlError::InvalidScheme => {
-                AppError::other("AnkiConnect endpoint must use http:// or https://")
-            }
-        })?;
+    let (_, parsed) = parse_http_endpoint(endpoint, ANKICONNECT_DEFAULT_ENDPOINT)
+        .map_err(|_| AppError::code("ankiInvalidEndpoint"))?;
     Ok(parsed.to_string())
 }
 
@@ -1618,12 +1622,12 @@ fn escape_anki_html(input: &str) -> String {
     out
 }
 
-fn build_ankiconnect_add_notes_payload(
+fn build_ankiconnect_notes(
     deck_name: &str,
     note_type: &str,
     items: &[AnkiHighlightInput],
-) -> Value {
-    let notes: Vec<Value> = items
+) -> Vec<Value> {
+    items
         .iter()
         .map(|item| {
             let front = format!(
@@ -1675,8 +1679,16 @@ fn build_ankiconnect_add_notes_payload(
                 "tags": ["papr", "papr-highlight", format!("papr-hl-{}", item.id)],
             })
         })
-        .collect();
+        .collect()
+}
 
+#[cfg(test)]
+fn build_ankiconnect_add_notes_payload(
+    deck_name: &str,
+    note_type: &str,
+    items: &[AnkiHighlightInput],
+) -> Value {
+    let notes = build_ankiconnect_notes(deck_name, note_type, items);
     json!({
         "action": "addNotes",
         "version": 6,
@@ -1686,18 +1698,79 @@ fn build_ankiconnect_add_notes_payload(
     })
 }
 
-fn parse_ankiconnect_add_notes_response(body: &str, total: usize) -> AppResult<AnkiExportResult> {
-    let parsed: Value = serde_json::from_str(body)
-        .map_err(|_| AppError::other("AnkiConnect returned an unreadable response"))?;
-    if let Some(err) = parsed.get("error").and_then(Value::as_str) {
-        if !err.trim().is_empty() {
-            return Err(AppError::other(format!("AnkiConnect error: {err}")));
+fn classify_ankiconnect_error(err: &str) -> AppError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("model was not found") || lower.contains("note type") {
+        AppError::code("ankiModelNotFound")
+    } else if lower.contains("deck was not found") {
+        AppError::code("ankiDeckNotFound")
+    } else if lower.contains("empty") || lower.contains("field") {
+        AppError::code("ankiMissingFields")
+    } else {
+        AppError::code("ankiFailed")
+    }
+}
+
+fn is_ankiconnect_duplicate_reason(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("duplicate")
+}
+
+/// Parse AnkiConnect's `canAddNotesWithErrorDetail` result array.
+/// Returns `(addable_indices, genuine_duplicate_count)` or a localized error if
+/// any note was rejected for a non-duplicate reason (e.g. missing model or
+/// incompatible fields).
+fn parse_ankiconnect_can_add_detail(
+    result: &Value,
+    total: usize,
+) -> AppResult<(Vec<usize>, usize)> {
+    let entries = result
+        .as_array()
+        .ok_or_else(|| AppError::code("ankiInvalidResponse"))?;
+    if entries.len() != total {
+        return Err(AppError::code("ankiInvalidResponse"));
+    }
+    let mut addable = Vec::new();
+    let mut duplicates = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let can_add = entry
+            .get("canAdd")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if can_add {
+            addable.push(idx);
+            continue;
+        }
+        let reason = entry
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if is_ankiconnect_duplicate_reason(reason) {
+            duplicates += 1;
+        } else {
+            return Err(classify_ankiconnect_error(reason));
         }
     }
-    let results = parsed
-        .get("result")
-        .and_then(Value::as_array)
-        .ok_or_else(|| AppError::other("AnkiConnect response missing result list"))?;
+    Ok((addable, duplicates))
+}
+
+fn parse_ankiconnect_envelope(body: &str) -> AppResult<Value> {
+    let parsed: Value =
+        serde_json::from_str(body).map_err(|_| AppError::code("ankiInvalidResponse"))?;
+    if let Some(err) = parsed.get("error").and_then(Value::as_str) {
+        if !err.trim().is_empty() {
+            return Err(classify_ankiconnect_error(err));
+        }
+    }
+    Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+fn parse_ankiconnect_add_notes_response(body: &str, total: usize) -> AppResult<AnkiExportResult> {
+    let result = parse_ankiconnect_envelope(body)?;
+    let results = result
+        .as_array()
+        .ok_or_else(|| AppError::code("ankiInvalidResponse"))?;
     let mut added = 0usize;
     let mut duplicates = 0usize;
     for entry in results {
@@ -1714,8 +1787,88 @@ fn parse_ankiconnect_add_notes_response(body: &str, total: usize) -> AppResult<A
     })
 }
 
+async fn ankiconnect_post(
+    client: &Client,
+    url: &str,
+    action: &str,
+    params: Option<Value>,
+) -> AppResult<Value> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".to_string(), json!(action));
+    payload.insert("version".to_string(), json!(6));
+    if let Some(p) = params {
+        payload.insert("params".to_string(), p);
+    }
+
+    let resp = client
+        .post(url)
+        .timeout(std::time::Duration::from_secs(ANKICONNECT_TIMEOUT_SECS))
+        .header(CONTENT_TYPE, "application/json")
+        .json(&Value::Object(payload))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                AppError::code("ankiTimeout")
+            } else {
+                AppError::code("ankiUnreachable")
+            }
+        })?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| AppError::code("ankiInvalidResponse"))?;
+    if !status.is_success() {
+        return Err(AppError::code("ankiFailed"));
+    }
+    parse_ankiconnect_envelope(&body)
+}
+
+/// Probe a local AnkiConnect instance to verify connectivity and discover
+/// available decks and note types.
+#[tauri::command]
+pub async fn probe_ankiconnect(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+) -> AppResult<AnkiProbeResult> {
+    let url = validate_ankiconnect_endpoint(endpoint.as_deref())?;
+    let shared_client = state.http();
+    let client = loopback_or_shared_client(&shared_client, &url, ANKICONNECT_TIMEOUT_SECS);
+
+    let version_val = ankiconnect_post(&client, &url, "version", None).await?;
+    let version = version_val
+        .as_i64()
+        .ok_or_else(|| AppError::code("ankiInvalidResponse"))?;
+
+    let decks_val = ankiconnect_post(&client, &url, "deckNames", None).await?;
+    let mut decks: Vec<String> = decks_val
+        .as_array()
+        .ok_or_else(|| AppError::code("ankiInvalidResponse"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    decks.sort();
+
+    let models_val = ankiconnect_post(&client, &url, "modelNames", None).await?;
+    let mut note_types: Vec<String> = models_val
+        .as_array()
+        .ok_or_else(|| AppError::code("ankiInvalidResponse"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    note_types.sort();
+
+    Ok(AnkiProbeResult {
+        version,
+        decks,
+        note_types,
+    })
+}
+
 /// Export selected or filtered highlights to a local Anki desktop collection
-/// via the AnkiConnect HTTP API (`addNotes`, version 6).
+/// via the AnkiConnect HTTP API (`createDeck` -> `canAddNotesWithErrorDetail` -> `addNotes`, version 6).
 #[tauri::command]
 pub async fn export_highlights_ankiconnect(
     state: State<'_, AppState>,
@@ -1743,35 +1896,59 @@ pub async fn export_highlights_ankiconnect(
         .filter(|s| !s.is_empty())
         .unwrap_or(ANKICONNECT_DEFAULT_NOTE_TYPE);
 
-    let payload = build_ankiconnect_add_notes_payload(deck, model, &highlights);
     let shared_client = state.http();
     let client = loopback_or_shared_client(&shared_client, &url, ANKICONNECT_TIMEOUT_SECS);
 
-    let resp = client
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(ANKICONNECT_TIMEOUT_SECS))
-        .header(CONTENT_TYPE, "application/json")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|_| {
-            AppError::other(format!(
-                "Could not connect to AnkiConnect at {url}. Open Anki desktop with the AnkiConnect add-on enabled and try again."
-            ))
-        })?;
+    // Ensure the target deck exists on fresh Anki profiles before adding notes.
+    ankiconnect_post(&client, &url, "createDeck", Some(json!({ "deck": deck }))).await?;
 
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|_| AppError::other("Could not read response from AnkiConnect"))?;
-    if !status.is_success() {
-        return Err(AppError::other(format!(
-            "AnkiConnect returned HTTP {}",
-            status.as_u16()
-        )));
+    let all_notes = build_ankiconnect_notes(deck, model, &highlights);
+    let total = all_notes.len();
+
+    // Pre-flight each note with `canAddNotesWithErrorDetail` so model/field
+    // mismatches surface real errors instead of being miscounted as duplicates.
+    let can_add_val = ankiconnect_post(
+        &client,
+        &url,
+        "canAddNotesWithErrorDetail",
+        Some(json!({ "notes": all_notes })),
+    )
+    .await?;
+    let (addable_indices, duplicates) = parse_ankiconnect_can_add_detail(&can_add_val, total)?;
+
+    if addable_indices.is_empty() {
+        return Ok(AnkiExportResult {
+            added: 0,
+            duplicates,
+            total,
+        });
     }
-    parse_ankiconnect_add_notes_response(&body, highlights.len())
+
+    let notes_to_add: Vec<Value> = addable_indices
+        .iter()
+        .map(|&idx| all_notes[idx].clone())
+        .collect();
+    let add_val = ankiconnect_post(
+        &client,
+        &url,
+        "addNotes",
+        Some(json!({ "notes": notes_to_add })),
+    )
+    .await?;
+    let results = add_val
+        .as_array()
+        .ok_or_else(|| AppError::code("ankiInvalidResponse"))?;
+    let added = results.iter().filter(|entry| !entry.is_null()).count();
+    let failed_after_preflight = results.len().saturating_sub(added);
+    if failed_after_preflight > 0 && added == 0 {
+        return Err(AppError::code("ankiFailed"));
+    }
+
+    Ok(AnkiExportResult {
+        added,
+        duplicates,
+        total,
+    })
 }
 
 /// A JSON-quoted scalar — YAML accepts JSON string syntax, so this is both a
@@ -2433,22 +2610,17 @@ fn build_notion_properties(
     Value::Object(props)
 }
 
-/// Extract a human-readable error message from a Notion error response without
-/// echoing any credentials, URLs, or headers.
-fn parse_notion_error_message(body: &str, status: reqwest::StatusCode) -> String {
-    if let Some(v) = parse_json(body) {
-        if let Some(msg) = v.get("message").and_then(Value::as_str) {
-            let trimmed = msg.trim();
-            if !trimmed.is_empty() {
-                return format!("HTTP {}: {}", status.as_u16(), truncate_chars(trimmed, 200));
-            }
-        }
-    }
-    let snippet = response_snippet(body);
-    if snippet.is_empty() {
-        format!("HTTP {}", status.as_u16())
-    } else {
-        format!("HTTP {}: {snippet}", status.as_u16())
+/// Map a Notion HTTP failure status to a localized `AppError::code` without
+/// echoing raw HTTP status text, credentials, or upstream English strings.
+fn classify_notion_http_error(status: reqwest::StatusCode) -> AppError {
+    match status.as_u16() {
+        401 => AppError::code("notionUnauthorized"),
+        403 => AppError::code("notionForbidden"),
+        404 => AppError::code("notionNotFound"),
+        429 => AppError::code("notionRateLimited"),
+        400 | 422 => AppError::code("notionInvalidRequest"),
+        500..=599 => AppError::code("notionServerError"),
+        _ => AppError::code("notionFailed"),
     }
 }
 
@@ -2470,10 +2642,15 @@ async fn notion_api_request(
         if let Some(body) = payload {
             req = req.header(CONTENT_TYPE, "application/json").json(body);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::coded_detail("notionFailed", describe_reqwest_error(&e)))?;
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                AppError::code("notionTimeout")
+            } else if e.is_connect() {
+                AppError::code("notionUnreachable")
+            } else {
+                AppError::code("notionFailed")
+            }
+        })?;
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after_secs = resp
@@ -2491,14 +2668,9 @@ async fn notion_api_request(
         }
         let body = read_body_capped(resp).await?;
         if !status.is_success() {
-            return Err(AppError::coded_detail(
-                "notionFailed",
-                parse_notion_error_message(&body, status),
-            ));
+            return Err(classify_notion_http_error(status));
         }
-        return parse_json(&body).ok_or_else(|| {
-            AppError::coded_detail("notionFailed", "Notion returned a non-JSON response")
-        });
+        return parse_json(&body).ok_or_else(|| AppError::code("notionInvalidResponse"));
     }
     Err(AppError::code("notionRateLimited"))
 }
@@ -2726,16 +2898,8 @@ const SIYUAN_TIMEOUT_SECS: u64 = 15;
 /// Normalize and validate the SiYuan API endpoint, allowing only `http://` and
 /// `https://` schemes with a host. Never echoes the raw URL in error messages.
 fn siyuan_api_url(endpoint: Option<&str>, path: &str) -> AppResult<String> {
-    let (raw, _) =
-        parse_http_endpoint(endpoint, SIYUAN_DEFAULT_ENDPOINT).map_err(|err| match err {
-            EndpointUrlError::InvalidUrl => {
-                AppError::coded_detail("siyuanFailed", "invalid SiYuan endpoint URL")
-            }
-            EndpointUrlError::InvalidScheme => AppError::coded_detail(
-                "siyuanFailed",
-                "SiYuan endpoint must use http:// or https://",
-            ),
-        })?;
+    let (raw, _) = parse_http_endpoint(endpoint, SIYUAN_DEFAULT_ENDPOINT)
+        .map_err(|_| AppError::code("siyuanInvalidEndpoint"))?;
     let base = raw.trim_end_matches('/');
     let suffix = path.trim_start_matches('/');
     Ok(format!("{base}/{suffix}"))
@@ -2762,27 +2926,26 @@ fn siyuan_doc_path(folder_path: Option<&str>, title: &str, fallback: &str) -> St
 /// Validate a SiYuan JSON response: requires `code == 0` so API-level errors
 /// never report false success.
 fn parse_siyuan_response(body: &str) -> AppResult<Value> {
-    let v = parse_json(body).ok_or_else(|| {
-        AppError::coded_detail("siyuanFailed", "SiYuan returned a non-JSON response")
-    })?;
+    let v = parse_json(body).ok_or_else(|| AppError::code("siyuanInvalidResponse"))?;
     if v.get("code").and_then(Value::as_i64) == Some(0) {
         return Ok(v);
     }
-    let detail = v
+    if let Some(msg) = v
         .get("msg")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, 200))
-        .unwrap_or_else(|| {
-            let code = v
-                .get("code")
-                .and_then(Value::as_i64)
-                .map(|c| format!("error code {c}"))
-                .unwrap_or_else(|| "unexpected response from SiYuan".to_string());
-            code
-        });
-    Err(AppError::coded_detail("siyuanFailed", detail))
+    {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("auth") || lower.contains("token") || lower.contains("unauthorized") {
+            return Err(AppError::code("siyuanUnauthorized"));
+        }
+        return Err(AppError::coded_detail(
+            "siyuanFailed",
+            truncate_chars(msg, 200),
+        ));
+    }
+    Err(AppError::code("siyuanFailed"))
 }
 
 /// POST a JSON request to SiYuan with `Authorization: Token <token>`, bypassing
@@ -2810,16 +2973,16 @@ async fn siyuan_post(
             } else if e.is_connect() {
                 AppError::code("siyuanUnreachable")
             } else {
-                AppError::coded_detail("siyuanFailed", describe_reqwest_error(&e))
+                AppError::code("siyuanFailed")
             }
         })?;
     let status = resp.status();
     let body = read_body_capped(resp).await?;
     if !status.is_success() {
-        return Err(AppError::coded_detail(
-            "siyuanFailed",
-            format!("HTTP {}", status.as_u16()),
-        ));
+        return Err(match status.as_u16() {
+            401 | 403 => AppError::code("siyuanUnauthorized"),
+            _ => AppError::code("siyuanFailed"),
+        });
     }
     parse_siyuan_response(&body)
 }
@@ -3741,13 +3904,16 @@ mod tests {
     fn siyuan_response_validation_requires_code_zero() {
         assert!(parse_siyuan_response(r#"{"code":0,"msg":"","data":"20261222-docid"}"#).is_ok());
 
-        let err =
+        let auth_err =
             parse_siyuan_response(r#"{"code":-1,"msg":"Auth failed","data":null}"#).unwrap_err();
-        assert_eq!(err.code_str(), "siyuanFailed");
-        assert!(err.to_string().contains("Auth failed"));
+        assert_eq!(auth_err.code_str(), "siyuanUnauthorized");
+
+        let api_err = parse_siyuan_response(r#"{"code":-1,"msg":"notebook closed","data":null}"#)
+            .unwrap_err();
+        assert_eq!(api_err.code_str(), "siyuanFailed");
 
         let bad_json = parse_siyuan_response("not json").unwrap_err();
-        assert_eq!(bad_json.code_str(), "siyuanFailed");
+        assert_eq!(bad_json.code_str(), "siyuanInvalidResponse");
     }
 
     #[test]
@@ -3829,7 +3995,30 @@ mod tests {
             1,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("deck was not found"));
+        assert_eq!(err.code_str(), "ankiDeckNotFound");
+    }
+
+    #[test]
+    fn ankiconnect_can_add_detail_distinguishes_duplicates_from_model_and_field_errors() {
+        let dup_and_ok = json!([
+            { "canAdd": true, "error": null },
+            { "canAdd": false, "error": "cannot create note because it is a duplicate" }
+        ]);
+        let (addable, duplicates) = parse_ankiconnect_can_add_detail(&dup_and_ok, 2).unwrap();
+        assert_eq!(addable, vec![0]);
+        assert_eq!(duplicates, 1);
+
+        let missing_model = json!([
+            { "canAdd": false, "error": "model was not found: MissingType" }
+        ]);
+        let err = parse_ankiconnect_can_add_detail(&missing_model, 1).unwrap_err();
+        assert_eq!(err.code_str(), "ankiModelNotFound");
+
+        let empty_fields = json!([
+            { "canAdd": false, "error": "cannot create note because it is empty" }
+        ]);
+        let err = parse_ankiconnect_can_add_detail(&empty_fields, 1).unwrap_err();
+        assert_eq!(err.code_str(), "ankiMissingFields");
     }
 
     #[test]
@@ -3889,13 +4078,10 @@ mod tests {
     #[test]
     fn endpoint_validators_preserve_connector_specific_errors() {
         let anki_bad_url = validate_ankiconnect_endpoint(Some("not-a-url")).unwrap_err();
-        assert_eq!(anki_bad_url.to_string(), "Invalid AnkiConnect endpoint URL");
+        assert_eq!(anki_bad_url.code_str(), "ankiInvalidEndpoint");
         let anki_bad_scheme =
             validate_ankiconnect_endpoint(Some("ftp://127.0.0.1:8765")).unwrap_err();
-        assert_eq!(
-            anki_bad_scheme.to_string(),
-            "AnkiConnect endpoint must use http:// or https://"
-        );
+        assert_eq!(anki_bad_scheme.code_str(), "ankiInvalidEndpoint");
 
         let eagle_bad_url = eagle_add_from_urls_endpoint(Some("not-a-url")).unwrap_err();
         assert_eq!(eagle_bad_url.code_str(), "eagleFailed");
@@ -3911,15 +4097,9 @@ mod tests {
 
         let siyuan_bad_url =
             siyuan_api_url(Some("not-a-url"), "/api/notebook/lsNotebooks").unwrap_err();
-        assert_eq!(siyuan_bad_url.code_str(), "siyuanFailed");
-        assert!(siyuan_bad_url
-            .to_string()
-            .contains("invalid SiYuan endpoint URL"));
+        assert_eq!(siyuan_bad_url.code_str(), "siyuanInvalidEndpoint");
         let siyuan_bad_scheme =
             siyuan_api_url(Some("ftp://127.0.0.1:6806"), "/api/notebook/lsNotebooks").unwrap_err();
-        assert_eq!(siyuan_bad_scheme.code_str(), "siyuanFailed");
-        assert!(siyuan_bad_scheme
-            .to_string()
-            .contains("SiYuan endpoint must use http:// or https://"));
+        assert_eq!(siyuan_bad_scheme.code_str(), "siyuanInvalidEndpoint");
     }
 }

@@ -23,7 +23,8 @@
     "loadingMore": "さらに読み込み中…",
     "loadMoreError": "続きを読み込めませんでした。",
     "skipToContent": "メインコンテンツへスキップ",
-    "edit": "編集"
+    "edit": "編集",
+    "open": "開く"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -424,7 +425,7 @@
     "generateNew": "新しいブリーフィングを作成",
     "deletedToast": "ブリーフィングを削除しました",
     "resurfaceToggle": "過去の記憶",
-    "resurfaceHint": "復習期限または過去のハイライトを最大3件ブリーフィングに含めます",
+    "resurfaceHint": "今後生成されるブリーフィングに復習期限または過去のハイライトを最大3件含めます",
     "weekdays": {
       "sun": "日",
       "mon": "月",
@@ -499,7 +500,9 @@
     },
     "exportingAudioProgress": "書き出し中 {{current}}/{{total}}…",
     "revealAudioFile": "ファイルを表示",
-    "openTtsSettings": "TTS 設定"
+    "openTtsSettings": "TTS 設定",
+    "resurfaceEnabledToast": "過去の記憶の再表示を有効にしました（次回のブリーフィングから反映）",
+    "resurfaceDisabledToast": "過去の記憶の再表示を無効にしました（次回のブリーフィングから反映）"
   },
   "reader": {
     "fullTextExtracted": "全文を抽出しました",
@@ -684,7 +687,6 @@
     "lightboxHint": "スクロールでズーム · ドラッグで移動",
     "tbIntegration": "{{name}} に送信",
     "integrationDone": "{{name}} に保存しました",
-    "integrationDoneWithLink": "{{name}} に保存しました — {{url}}",
     "ctxSaveToEagle": "Eagle に保存",
     "saveToEagle": "Eagle に保存",
     "savingToEagle": "保存中…",
@@ -1293,7 +1295,20 @@
         "name": "AnkiConnect",
         "desc": "ハイライトを Anki カードとして書き出す"
       },
-      "ankiconnectHint": "ローカルの Anki デスクトップと AnkiConnect アドオンに接続します（既定 http://127.0.0.1:8765、デッキ Papr、ノートタイプ Basic）。"
+      "ankiconnectHint": "ローカルの Anki デスクトップと AnkiConnect アドオンに接続します（既定 http://127.0.0.1:8765、デッキ Papr、ノートタイプ Basic）。",
+      "ankiTest": "接続テスト",
+      "ankiTesting": "テスト中…",
+      "ankiConnected": "AnkiConnect v{{version}} に接続しました",
+      "ankiSelectDeck": "デッキを選択…",
+      "ankiSelectNoteType": "ノートタイプを選択…",
+      "notionPropType": {
+        "title": "タイトル",
+        "rich_text": "テキスト",
+        "url": "URL",
+        "date": "日付",
+        "select": "セレクト",
+        "multi_select": "マルチセレクト"
+      }
     },
     "parsers": {
       "title": "内蔵パーサー",
@@ -1637,8 +1652,8 @@
       "semanticScope90d": "過去 90 日",
       "semanticScope365d": "過去 1 年",
       "semanticScopeAll": "すべての記事",
-      "ttsTitle": "ブリーフィング音声書き出し (TTS)",
-      "ttsDesc": "AI ブリーフィングを WAV 音声ファイルとして書き出す際の音声合成を設定します。",
+      "ttsTitle": "音声エンジン (TTS)",
+      "ttsDesc": "記事や AI ブリーフィングの読み上げ、および WAV 音声ファイル書き出しに使用する音声合成を設定します。",
       "ttsMode": "音声エンジン",
       "ttsModeAuto": "自動（クラウド設定時はクラウド、未設定時は OS 音声）",
       "ttsModeCloud": "クラウド TTS（OpenAI 互換）",
@@ -1787,7 +1802,7 @@
     "newsletterPollTimeout": "IMAP サーバーが時間内に応答しませんでした。ホスト・ポート・ネットワークを確認してください",
     "emptyHighlight": "空の選択範囲はハイライトできません",
     "noNotionToken": "設定 → 連携 で Notion の連携トークンを追加してください",
-    "noNotionPage": "設定 → 連携 で対象の Notion ページ ID を設定してください",
+    "noNotionPage": "設定 → 連携 で対象の Notion データベース ID を設定してください",
     "integrationUnknown": "不明な連携です",
     "integrationNotConfigured": "この連携は設定が不完全です — 設定 → 連携 で必須項目を入力してください",
     "integrationMethodInvalid": "Webhook の HTTP メソッドは対応していません",
@@ -1870,7 +1885,34 @@
     "asrEmptyTranscript": "音声からテキストを検出できませんでした",
     "ttsNoOsEngine": "ローカル音声エンジン（espeak-ng / espeak / pico2wave）が見つかりません。インストールするか、設定 → AI でクラウド TTS を設定してください。",
     "ttsCloudFailed": "クラウド TTS の書き出しに失敗しました：{{detail}}",
-    "ttsCloudKeyMissing": "クラウド TTS が選択されていますが、TTS API キーが未設定です。設定 → AI で追加してください。"
+    "ttsCloudKeyMissing": "クラウド TTS が選択されていますが、TTS API キーが未設定です。設定 → AI で追加してください。",
+    "ankiInvalidEndpoint": "AnkiConnect のエンドポイントは有効な http(s) URL である必要があります",
+    "ankiUnreachable": "AnkiConnect に接続できません。Anki が起動し AnkiConnect アドオンが有効か確認してください",
+    "ankiTimeout": "AnkiConnect への接続がタイムアウトしました",
+    "ankiInvalidResponse": "AnkiConnect から予期しない応答が返されました",
+    "ankiFailed": "AnkiConnect への書き出しに失敗しました",
+    "ankiModelNotFound": "指定された Anki ノートタイプが見つかりません。設定 → 連携 を確認してください",
+    "ankiDeckNotFound": "指定された Anki デッキが見つかりません",
+    "ankiMissingFields": "選択した Anki ノートタイプには少なくとも2つのフィールド（表面と裏面）が必要です",
+    "notionUnauthorized": "Notion トークンが無効または期限切れです。設定 → 連携 を確認してください",
+    "notionForbidden": "Notion 連携にこのデータベースへのアクセス権がありません。Notion でデータベースを共有してください",
+    "notionNotFound": "Notion データベースが見つかりません。データベース ID と共有設定を確認してください",
+    "notionInvalidRequest": "Notion がリクエストを拒否しました。プロパティのマッピングを確認してください",
+    "notionServerError": "Notion が一時的に利用できません。しばらくしてから再試行してください",
+    "notionTimeout": "Notion へのリクエストがタイムアウトしました",
+    "notionUnreachable": "Notion に接続できません。ネットワーク接続を確認してください",
+    "notionInvalidResponse": "Notion から予期しない応答が返されました",
+    "siyuanInvalidEndpoint": "SiYuan のエンドポイントは有効な http(s) URL である必要があります",
+    "siyuanUnauthorized": "SiYuan API トークンが無効です。設定 → 連携 を確認してください",
+    "siyuanInvalidResponse": "SiYuan から予期しない応答が返されました",
+    "badImageUrl": "無効な画像 URL です",
+    "imageTooLarge": "画像サイズが大きすぎます",
+    "aiConsentRequired": "クラウド AI を使用する前にプライバシー同意を確認してください",
+    "aiIncompleteResponse": "AI の応答が途中で途切れました。もう一度お試しください",
+    "articleChanged": "操作の実行中に記事が切り替わりました",
+    "dedupDisabledOnLan": "LAN またはプライベートエンドポイントでは AI 重複排除を使用できません",
+    "triageAlreadyRunning": "AI トリアージはすでに実行中です",
+    "triageUnsupportedScope": "このビューでは AI トリアージはサポートされていません"
   },
   "highlights": {
     "toolbarLabel": "ハイライトの色",
@@ -1911,7 +1953,6 @@
     "exportSaved": "{{count}}件のハイライトを Markdown で保存しました",
     "exportObsidianDone": "{{count}}件のハイライトを {{file}} に書き出しました",
     "exportNotionDone": "{{count}}件のハイライトを Notion へエクスポートしました",
-    "exportNotionDoneWithLink": "{{count}}件のハイライトを Notion へエクスポートしました — {{url}}",
     "exportSiyuanDone": "{{count}}件のハイライトを SiYuan（{{path}}）へエクスポートしました",
     "exportAnkiDone": "Anki に {{added}}枚のカードを追加しました",
     "exportAnkiDoneWithDuplicates": "Anki に {{added}}枚追加しました（重複 {{duplicates}}件をスキップ）",
@@ -1950,7 +1991,20 @@
       "blue": "ブルー",
       "pink": "ピンク",
       "purple": "パープル"
-    }
+    },
+    "exportNoteTitle": "{{title}} — ハイライト",
+    "exportFallbackTitle": "Papr ハイライト",
+    "exporting": "書き出し中…",
+    "randomWalkBack": "戻る",
+    "reviewRatedUndo": "評価しました：{{rating}}",
+    "reviewRestored": "復習評価を取り消しました",
+    "reviewSuspendedBadge": "一時停止中",
+    "intervalMinutes": "{{count}}分",
+    "intervalHours": "{{count}}時間",
+    "intervalDays": "{{count}}日",
+    "intervalMonths": "{{count}}か月",
+    "intervalYears": "{{count}}年",
+    "exportAnkiDoneWithDuplicatesPlural": "Anki に {{added}}枚追加しました（重複 {{duplicates}}件をスキップ）"
   },
   "update": {
     "available": "アップデートがあります — v{{version}}",
@@ -2230,6 +2284,11 @@
     "pdfSaved": "A4 PDF を保存しました",
     "markdownSaved": "Markdown を保存しました",
     "chatRoleUser": "あなた",
-    "chatRoleAssistant": "AI アシスタント"
+    "chatRoleAssistant": "AI アシスタント",
+    "untitledArticle": "無題の記事",
+    "untitledEpisode": "無題のエピソード",
+    "untitledTranscript": "文字起こし",
+    "cueCount": "{{count}} セグメント",
+    "messageCount": "{{count}} 件のメッセージ"
   }
 }

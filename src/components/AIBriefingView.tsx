@@ -57,7 +57,10 @@ const TTS_SETTINGS_ERROR_CODES = new Set([
   "ttsCloudKeyMissing",
 ]);
 
-function handleBriefingLinkClick(e: React.MouseEvent) {
+function handleBriefingLinkClick(
+  e: React.MouseEvent,
+  briefing?: { id: number; title: string } | null,
+) {
   const link = (e.target as HTMLElement).closest("a");
   if (!link) return;
   const href = link.getAttribute("href");
@@ -65,7 +68,19 @@ function handleBriefingLinkClick(e: React.MouseEvent) {
   e.preventDefault();
   const hlMatch = /^papr:\/\/highlight\/(\d+)\/(\d+)$/i.exec(href);
   if (hlMatch) {
-    useUi.getState().openHighlight(Number(hlMatch[1]), Number(hlMatch[2]));
+    useUi.getState().openHighlight(
+      Number(hlMatch[1]),
+      Number(hlMatch[2]),
+      briefing
+        ? {
+            articleId: 0,
+            briefingId: briefing.id,
+            title: briefing.title,
+            scrollTop: 0,
+            isMergedDigest: false,
+          }
+        : undefined,
+    );
     return;
   }
   const m = /^papr:\/\/article\/(\d+)$/i.exec(href);
@@ -122,11 +137,16 @@ export default function AIBriefingView() {
     qc.setQueryData(["setting", "briefing_resurface_highlights"], val);
     api
       .setSetting("briefing_resurface_highlights", val)
-      .then(() =>
-        qc.invalidateQueries({
+      .then(() => {
+        toast.show(
+          next
+            ? t("briefing.resurfaceEnabledToast")
+            : t("briefing.resurfaceDisabledToast"),
+        );
+        return qc.invalidateQueries({
           queryKey: ["setting", "briefing_resurface_highlights"],
-        }),
-      )
+        });
+      })
       .catch((e) => {
         reportError(e);
         void qc.invalidateQueries({
@@ -620,7 +640,15 @@ export default function AIBriefingView() {
   };
 
   const handleProseClick = (e: React.MouseEvent) => {
-    handleBriefingLinkClick(e);
+    handleBriefingLinkClick(
+      e,
+      activeBriefing
+        ? {
+            id: activeBriefing.id,
+            title: activeBriefing.title || t("briefing.title"),
+          }
+        : null,
+    );
     if (e.defaultPrevented || !isTtsForBriefing || !proseRef.current) return;
     const spans =
       ttsSpansRef.current.length > 0

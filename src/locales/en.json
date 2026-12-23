@@ -23,7 +23,8 @@
     "loadingMore": "Loading more…",
     "loadMoreError": "Couldn’t load more items.",
     "skipToContent": "Skip to main content",
-    "edit": "Edit"
+    "edit": "Edit",
+    "open": "Open"
   },
   "crash": {
     "title": "Something went wrong",
@@ -424,7 +425,7 @@
     "generateNew": "Generate new briefing",
     "deletedToast": "Briefing deleted",
     "resurfaceToggle": "Resurface",
-    "resurfaceHint": "Include up to 3 due or older highlights in an Old Knowledge Resurface section",
+    "resurfaceHint": "Include up to 3 due or older highlights in an Old Knowledge Resurface section on future briefings",
     "weekdays": {
       "sun": "Sun",
       "mon": "Mon",
@@ -499,7 +500,9 @@
     },
     "exportingAudioProgress": "Exporting {{current}}/{{total}}…",
     "revealAudioFile": "Reveal",
-    "openTtsSettings": "TTS Settings"
+    "openTtsSettings": "TTS Settings",
+    "resurfaceEnabledToast": "Old Knowledge Resurface enabled for future briefings",
+    "resurfaceDisabledToast": "Old Knowledge Resurface disabled for future briefings"
   },
   "reader": {
     "fullTextExtracted": "Full text extracted",
@@ -684,7 +687,6 @@
     "lightboxHint": "Scroll to zoom · Drag to pan",
     "tbIntegration": "Send to {{name}}",
     "integrationDone": "Saved to {{name}}",
-    "integrationDoneWithLink": "Saved to {{name}} — {{url}}",
     "ctxSaveToEagle": "Save to Eagle",
     "saveToEagle": "Save to Eagle",
     "savingToEagle": "Saving…",
@@ -1293,7 +1295,20 @@
         "name": "AnkiConnect",
         "desc": "Export highlights as Anki flashcards"
       },
-      "ankiconnectHint": "Connects to local Anki desktop via the AnkiConnect add-on (default http://127.0.0.1:8765, deck Papr, note type Basic)."
+      "ankiconnectHint": "Connects to local Anki desktop via the AnkiConnect add-on (default http://127.0.0.1:8765, deck Papr, note type Basic).",
+      "ankiTest": "Test connection",
+      "ankiTesting": "Testing…",
+      "ankiConnected": "Connected to AnkiConnect v{{version}}",
+      "ankiSelectDeck": "Select a deck…",
+      "ankiSelectNoteType": "Select a note type…",
+      "notionPropType": {
+        "title": "Title",
+        "rich_text": "Text",
+        "url": "URL",
+        "date": "Date",
+        "select": "Select",
+        "multi_select": "Multi-select"
+      }
     },
     "parsers": {
       "title": "Built-in parsers",
@@ -1637,8 +1652,8 @@
       "semanticScope90d": "Last 90 days",
       "semanticScope365d": "Last year",
       "semanticScopeAll": "All articles",
-      "ttsTitle": "Spoken briefing audio (TTS)",
-      "ttsDesc": "Configure text-to-speech used when exporting AI briefings as WAV audio files.",
+      "ttsTitle": "Speech engine (TTS)",
+      "ttsDesc": "Configure text-to-speech used for reading articles and AI briefings aloud, as well as exporting briefings as WAV audio.",
       "ttsMode": "Speech engine",
       "ttsModeAuto": "Auto (Cloud if configured, else OS)",
       "ttsModeCloud": "Cloud TTS (OpenAI-compatible)",
@@ -1787,7 +1802,7 @@
     "newsletterPollTimeout": "The IMAP server didn't respond in time — check the host, port and your network",
     "emptyHighlight": "Can't highlight an empty selection",
     "noNotionToken": "Add your Notion integration token in Settings → Integrations",
-    "noNotionPage": "Set the target Notion page id in Settings → Integrations",
+    "noNotionPage": "Set the target Notion database ID in Settings → Integrations",
     "integrationUnknown": "Unknown integration",
     "integrationNotConfigured": "This integration is not fully configured — fill in its fields in Settings → Integrations",
     "integrationMethodInvalid": "The webhook's HTTP method is not supported",
@@ -1870,7 +1885,34 @@
     "asrEmptyTranscript": "Audio transcription returned no speech",
     "ttsNoOsEngine": "No local speech engine found (espeak-ng, espeak, or pico2wave). Install one or configure Cloud TTS in Settings → AI.",
     "ttsCloudFailed": "Cloud TTS export failed: {{detail}}",
-    "ttsCloudKeyMissing": "Cloud TTS is selected, but no TTS API key is configured. Add one in Settings → AI."
+    "ttsCloudKeyMissing": "Cloud TTS is selected, but no TTS API key is configured. Add one in Settings → AI.",
+    "ankiInvalidEndpoint": "AnkiConnect endpoint must be a valid http(s) URL",
+    "ankiUnreachable": "Could not connect to AnkiConnect — make sure Anki is running with the AnkiConnect add-on",
+    "ankiTimeout": "AnkiConnect request timed out",
+    "ankiInvalidResponse": "AnkiConnect returned an unexpected response",
+    "ankiFailed": "AnkiConnect export failed",
+    "ankiModelNotFound": "Anki note type was not found — check the note type name in Settings → Integrations",
+    "ankiDeckNotFound": "Anki deck was not found",
+    "ankiMissingFields": "The selected Anki note type must have at least two fields (Front and Back)",
+    "notionUnauthorized": "Notion token is invalid or expired — check Settings → Integrations",
+    "notionForbidden": "Notion integration lacks access to this database — share the database with your integration in Notion",
+    "notionNotFound": "Notion database not found — check the database ID and sharing permissions",
+    "notionInvalidRequest": "Notion rejected the request — verify your database property mapping",
+    "notionServerError": "Notion is temporarily unavailable — please try again later",
+    "notionTimeout": "Notion request timed out",
+    "notionUnreachable": "Could not reach Notion — check your network connection",
+    "notionInvalidResponse": "Notion returned an unexpected response",
+    "siyuanInvalidEndpoint": "SiYuan endpoint must be a valid http(s) URL",
+    "siyuanUnauthorized": "SiYuan API token is invalid — check Settings → Integrations",
+    "siyuanInvalidResponse": "SiYuan returned an unexpected response",
+    "badImageUrl": "Invalid image URL",
+    "imageTooLarge": "Image is too large to process",
+    "aiConsentRequired": "Approve the AI provider privacy notice before using cloud AI",
+    "aiIncompleteResponse": "AI response was cut off before completion — please try again",
+    "articleChanged": "Article changed while the action was running",
+    "dedupDisabledOnLan": "AI deduplication is unavailable for LAN or private endpoints",
+    "triageAlreadyRunning": "AI triage is already running",
+    "triageUnsupportedScope": "AI triage is not supported for this view"
   },
   "highlights": {
     "toolbarLabel": "Highlight color",
@@ -1911,7 +1953,6 @@
     "exportSaved": "Saved {{count}} highlights to Markdown",
     "exportObsidianDone": "Exported {{count}} highlights to {{file}}",
     "exportNotionDone": "Exported {{count}} highlights to Notion",
-    "exportNotionDoneWithLink": "Exported {{count}} highlights to Notion — {{url}}",
     "exportSiyuanDone": "Exported {{count}} highlights to SiYuan ({{path}})",
     "exportAnkiDone": "Exported {{added}} cards to Anki",
     "exportAnkiDoneWithDuplicates": "Exported {{added}} cards to Anki ({{duplicates}} duplicate skipped)",
@@ -1950,7 +1991,20 @@
       "blue": "Blue",
       "pink": "Pink",
       "purple": "Purple"
-    }
+    },
+    "exportNoteTitle": "{{title}} — Highlights",
+    "exportFallbackTitle": "Papr Highlights",
+    "exporting": "Exporting…",
+    "randomWalkBack": "Back",
+    "reviewRatedUndo": "Rated {{rating}}",
+    "reviewRestored": "Review rating undone",
+    "reviewSuspendedBadge": "Suspended",
+    "intervalMinutes": "{{count}}m",
+    "intervalHours": "{{count}}h",
+    "intervalDays": "{{count}}d",
+    "intervalMonths": "{{count}}mo",
+    "intervalYears": "{{count}}y",
+    "exportAnkiDoneWithDuplicatesPlural": "Exported {{added}} cards to Anki ({{duplicates}} duplicates skipped)"
   },
   "update": {
     "available": "Update available — v{{version}}",
@@ -2230,6 +2284,11 @@
     "pdfSaved": "A4 PDF saved",
     "markdownSaved": "Markdown saved",
     "chatRoleUser": "You",
-    "chatRoleAssistant": "AI Assistant"
+    "chatRoleAssistant": "AI Assistant",
+    "untitledArticle": "Untitled article",
+    "untitledEpisode": "Untitled episode",
+    "untitledTranscript": "Transcript",
+    "cueCount": "{{count}} segments",
+    "messageCount": "{{count}} messages"
   }
 }

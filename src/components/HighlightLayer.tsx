@@ -9,6 +9,7 @@
 // `lib/highlightDom.ts`. This component is the glue that calls them and the
 // `create_highlight` / export Tauri commands.
 
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
@@ -30,7 +31,7 @@ import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
 import { clampAxis } from "../lib/viewport";
 import { useUi } from "../store";
-import { reportError, withUndo } from "../toast";
+import { reportError, useToasts, withUndo } from "../toast";
 import type { Highlight, HighlightWithArticle } from "../types";
 import Icon from "./Icon";
 import QuotePosterModal from "./QuotePosterModal";
@@ -98,6 +99,8 @@ export default function HighlightLayer({
   const [obsidianVaultPath, setObsidianVaultPath] = useState("");
   const [notionCfg, setNotionCfg] = useState<BuiltinConfig | null>(null);
   const [siyuanCfg, setSiyuanCfg] = useState<BuiltinConfig | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef<PendingSelection | null>(null);
   const highlightsRevision = useUi((s) => s.highlightsRevision);
@@ -496,35 +499,51 @@ export default function HighlightLayer({
     });
   };
 
+  const runExport = async (fn: () => Promise<void>) => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    try {
+      await fn();
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
+    }
+  };
+
   const handleCopyArticleHighlights = async () => {
     setExportOpen(false);
-    try {
-      await navigator.clipboard.writeText(buildArticleMarkdown());
-      onToast?.(
-        t("highlights.exportCopied", { count: visibleHighlights.length }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
+    await runExport(async () => {
+      try {
+        await navigator.clipboard.writeText(buildArticleMarkdown());
+        onToast?.(
+          t("highlights.exportCopied", { count: visibleHighlights.length }),
+        );
+      } catch (e) {
+        reportError(e);
+      }
+    });
   };
 
   const handleSaveArticleHighlights = async () => {
     setExportOpen(false);
-    try {
-      const saved = await saveTextFile(
-        buildArticleMarkdown(),
-        defaultHighlightsFilename({ articleTitle }),
-        "Markdown",
-        ["md"],
-      );
-      if (saved) {
-        onToast?.(
-          t("highlights.exportSaved", { count: visibleHighlights.length }),
+    await runExport(async () => {
+      try {
+        const saved = await saveTextFile(
+          buildArticleMarkdown(),
+          defaultHighlightsFilename({ articleTitle }),
+          "Markdown",
+          ["md"],
         );
+        if (saved) {
+          onToast?.(
+            t("highlights.exportSaved", { count: visibleHighlights.length }),
+          );
+        }
+      } catch (e) {
+        reportError(e);
       }
-    } catch (e) {
-      reportError(e);
-    }
+    });
   };
 
   const handleObsidianArticleHighlights = async () => {
@@ -533,29 +552,39 @@ export default function HighlightLayer({
       onToast?.(t("highlights.obsidianNoVault"));
       return;
     }
-    try {
-      const file = await api.exportHighlightsObsidian(
-        obsidianVaultPath,
-        defaultHighlightsFilename({ articleTitle }),
-        buildArticleMarkdown(),
-      );
-      onToast?.(
-        t("highlights.exportObsidianDone", {
-          count: visibleHighlights.length,
-          file,
-        }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
+    await runExport(async () => {
+      try {
+        const file = await api.exportHighlightsObsidian(
+          obsidianVaultPath,
+          defaultHighlightsFilename({ articleTitle }),
+          buildArticleMarkdown(),
+        );
+        onToast?.(
+          t("highlights.exportObsidianDone", {
+            count: visibleHighlights.length,
+            file,
+          }),
+        );
+      } catch (e) {
+        reportError(e);
+      }
+    });
   };
 
   const notionReady = Boolean(
-    notionCfg?.token?.trim() && notionCfg?.databaseId?.trim(),
+    notionCfg?.enabled &&
+      notionCfg.token?.trim() &&
+      notionCfg.databaseId?.trim(),
   );
   const siyuanReady = Boolean(
-    siyuanCfg?.token?.trim() && siyuanCfg?.notebookId?.trim(),
+    siyuanCfg?.enabled &&
+      siyuanCfg.token?.trim() &&
+      siyuanCfg.notebookId?.trim(),
   );
+
+  const exportNoteTitle = articleTitle
+    ? t("highlights.exportNoteTitle", { title: articleTitle })
+    : t("highlights.exportFallbackTitle");
 
   const handleNotionArticleHighlights = async () => {
     setExportOpen(false);
@@ -563,32 +592,43 @@ export default function HighlightLayer({
       onToast?.(t("highlights.notionNotConfigured"));
       return;
     }
-    try {
-      const outcome = await api.exportHighlightsNotion({
-        token: notionCfg.token,
-        databaseId: notionCfg.databaseId,
-        title: articleTitle
-          ? `${articleTitle} - Highlights`
-          : "Papr Highlights",
-        content: buildArticleMarkdown(),
-        url: articleUrl,
-        fieldMapping: notionCfg.fieldMapping as
-          | Record<string, string | undefined>
-          | undefined,
-      });
-      onToast?.(
-        outcome.url
-          ? t("highlights.exportNotionDoneWithLink", {
-              count: visibleHighlights.length,
-              url: outcome.url,
-            })
-          : t("highlights.exportNotionDone", {
+    await runExport(async () => {
+      try {
+        const outcome = await api.exportHighlightsNotion({
+          token: notionCfg.token ?? "",
+          databaseId: notionCfg.databaseId ?? "",
+          title: exportNoteTitle,
+          content: buildArticleMarkdown(),
+          url: articleUrl,
+          fieldMapping: notionCfg.fieldMapping as
+            | Record<string, string | undefined>
+            | undefined,
+        });
+        if (outcome.url) {
+          const url = outcome.url;
+          useToasts.getState().push({
+            text: t("highlights.exportNotionDone", {
               count: visibleHighlights.length,
             }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
+            tone: "default",
+            priority: "info",
+            duration: 6000,
+            action: {
+              label: t("common.open"),
+              run: () => void openUrl(url).catch(() => {}),
+            },
+          });
+        } else {
+          onToast?.(
+            t("highlights.exportNotionDone", {
+              count: visibleHighlights.length,
+            }),
+          );
+        }
+      } catch (e) {
+        reportError(e);
+      }
+    });
   };
 
   const handleSiyuanArticleHighlights = async () => {
@@ -597,26 +637,26 @@ export default function HighlightLayer({
       onToast?.(t("highlights.siyuanNotConfigured"));
       return;
     }
-    try {
-      const docPath = await api.exportHighlightsSiyuan({
-        endpoint: siyuanCfg.endpoint ?? null,
-        token: siyuanCfg.token,
-        notebookId: siyuanCfg.notebookId,
-        folderPath: siyuanCfg.folderPath ?? null,
-        title: articleTitle
-          ? `${articleTitle} - Highlights`
-          : "Papr Highlights",
-        content: buildArticleMarkdown(),
-      });
-      onToast?.(
-        t("highlights.exportSiyuanDone", {
-          count: visibleHighlights.length,
-          path: docPath,
-        }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
+    await runExport(async () => {
+      try {
+        const docPath = await api.exportHighlightsSiyuan({
+          endpoint: siyuanCfg.endpoint ?? null,
+          token: siyuanCfg.token ?? "",
+          notebookId: siyuanCfg.notebookId ?? "",
+          folderPath: siyuanCfg.folderPath ?? null,
+          title: exportNoteTitle,
+          content: buildArticleMarkdown(),
+        });
+        onToast?.(
+          t("highlights.exportSiyuanDone", {
+            count: visibleHighlights.length,
+            path: docPath,
+          }),
+        );
+      } catch (e) {
+        reportError(e);
+      }
+    });
   };
 
   const askAiSelection = () => {
@@ -669,6 +709,7 @@ export default function HighlightLayer({
             })}
             aria-expanded={exportOpen}
             aria-haspopup="menu"
+            disabled={exporting}
             onClick={() => setExportOpen((o) => !o)}
           >
             <Icon name="highlighter" size={16} />
@@ -1086,9 +1127,9 @@ function HighlightPopover({
           title={t("quotePoster.openAction")}
           aria-label={t("quotePoster.openAction")}
           onClick={() => {
-            void saveNoteOnly().then(() =>
-              onQuotePoster(hl.quote, noteRef.current),
-            );
+            void saveNoteOnly().then((ok) => {
+              if (ok) onQuotePoster(hl.quote, noteRef.current);
+            });
           }}
         >
           <Icon name="image" size={12} /> {t("quotePoster.openAction")}

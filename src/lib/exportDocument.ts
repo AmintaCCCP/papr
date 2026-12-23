@@ -1,6 +1,7 @@
 // Shared A4 print document formatter and Markdown export helpers for
 // Articles, Episode Guide, Deep Read, Podcast Transcripts, and AI Chat.
 
+import i18n from "../i18n";
 import type { ReaderTranslationMode } from "../store";
 import type { ArticleDetail, PodcastTranscriptCue } from "../types";
 import { renderMarkdown } from "./markdown";
@@ -60,7 +61,9 @@ export function buildArticlePrintDocument(
   >,
   bodyHtml: string,
 ): PrintDocument {
-  const title = article.title?.trim() || "Untitled Article";
+  const title =
+    article.title?.trim() ||
+    i18n.t("export.untitledArticle", { defaultValue: "Untitled Article" });
   const meta = [
     article.feedTitle?.trim(),
     article.author?.trim(),
@@ -83,7 +86,9 @@ export function buildStudyPrintDocument(
   markdown: string,
   sectionLabel: string,
 ): PrintDocument {
-  const title = article.title?.trim() || "Episode";
+  const title =
+    article.title?.trim() ||
+    i18n.t("export.untitledEpisode", { defaultValue: "Episode" });
   const suffix = kind === "guide" ? "guide" : "deep-read";
   const meta = [
     sectionLabel,
@@ -108,9 +113,13 @@ export function buildTranscriptPrintDocument(
   cues: readonly PodcastTranscriptCue[],
   translatedTexts: readonly string[],
   translationMode: ReaderTranslationMode,
-  sectionLabel = "Transcript",
+  sectionLabel = i18n.t("reader.podcastTabTranscript", {
+    defaultValue: "Transcript",
+  }),
 ): PrintDocument {
-  const title = articleTitle.trim() || "Podcast Transcript";
+  const title =
+    articleTitle.trim() ||
+    i18n.t("export.untitledTranscript", { defaultValue: "Podcast Transcript" });
   const rows = cues.map((cue, idx) => {
     const ts = formatTimestamp(cue.startSec);
     const speaker = cue.speaker?.trim()
@@ -132,7 +141,13 @@ export function buildTranscriptPrintDocument(
     kind: "transcript",
     title,
     subtitle: sectionLabel,
-    meta: [sectionLabel, `${cues.length} cues`],
+    meta: [
+      sectionLabel,
+      i18n.t("export.cueCount", {
+        count: cues.length,
+        defaultValue: `${cues.length} cues`,
+      }),
+    ],
     bodyHtml: `<div class="print-transcript">${rows.join("")}</div>`,
     defaultFilename: `${safeFileStem(title, "transcript")}-transcript.pdf`,
   };
@@ -145,7 +160,9 @@ export function formatTranscriptMarkdown(
   translatedTexts: readonly string[],
   translationMode: ReaderTranslationMode,
 ): string {
-  const title = articleTitle.trim() || "Podcast Transcript";
+  const title =
+    articleTitle.trim() ||
+    i18n.t("export.untitledTranscript", { defaultValue: "Podcast Transcript" });
   const lines = [`# ${title}`, ""];
   for (let i = 0; i < cues.length; i++) {
     const cue = cues[i];
@@ -169,15 +186,20 @@ export function formatTranscriptMarkdown(
 export function buildAiChatPrintDocument(
   sessionTitle: string,
   messages: readonly PrintableChatMessage[],
-  labels: { user: string; assistant: string; section?: string } = {
-    user: "You",
-    assistant: "AI Assistant",
-    section: "AI Chat",
-  },
+  labels?: { user: string; assistant: string; section?: string },
 ): PrintDocument {
-  const title = sessionTitle.trim() || labels.section || "AI Chat";
+  const resolvedLabels = {
+    user:
+      labels?.user ?? i18n.t("export.chatRoleUser", { defaultValue: "You" }),
+    assistant:
+      labels?.assistant ??
+      i18n.t("export.chatRoleAssistant", { defaultValue: "AI Assistant" }),
+    section: labels?.section ?? i18n.t("ai.title", { defaultValue: "AI Chat" }),
+  };
+  const title = sessionTitle.trim() || resolvedLabels.section;
   const turns = messages.map((msg) => {
-    const roleLabel = msg.role === "user" ? labels.user : labels.assistant;
+    const roleLabel =
+      msg.role === "user" ? resolvedLabels.user : resolvedLabels.assistant;
     const contentHtml =
       msg.role === "user"
         ? `<p>${escapeHtml(msg.content).replace(/\n/g, "<br/>")}</p>`
@@ -188,8 +210,14 @@ export function buildAiChatPrintDocument(
   return {
     kind: "ai-chat",
     title,
-    subtitle: labels.section ?? "AI Chat",
-    meta: [labels.section ?? "AI Chat", `${messages.length} messages`],
+    subtitle: resolvedLabels.section,
+    meta: [
+      resolvedLabels.section,
+      i18n.t("export.messageCount", {
+        count: messages.length,
+        defaultValue: `${messages.length} messages`,
+      }),
+    ],
     bodyHtml: `<div class="print-chat">${turns.join("")}</div>`,
     defaultFilename: `${safeFileStem(title, "ai-chat")}.pdf`,
   };
@@ -199,15 +227,21 @@ export function buildAiChatPrintDocument(
 export function formatAiChatMarkdown(
   sessionTitle: string,
   messages: readonly PrintableChatMessage[],
-  labels: { user: string; assistant: string } = {
-    user: "You",
-    assistant: "AI Assistant",
-  },
+  labels?: { user: string; assistant: string },
 ): string {
-  const title = sessionTitle.trim() || "AI Chat";
+  const resolvedLabels = {
+    user:
+      labels?.user ?? i18n.t("export.chatRoleUser", { defaultValue: "You" }),
+    assistant:
+      labels?.assistant ??
+      i18n.t("export.chatRoleAssistant", { defaultValue: "AI Assistant" }),
+  };
+  const title =
+    sessionTitle.trim() || i18n.t("ai.title", { defaultValue: "AI Chat" });
   const lines = [`# ${title}`, ""];
   for (const msg of messages) {
-    const heading = msg.role === "user" ? labels.user : labels.assistant;
+    const heading =
+      msg.role === "user" ? resolvedLabels.user : resolvedLabels.assistant;
     lines.push(`## ${heading}`, "", msg.content.trim(), "");
   }
   return `${lines.join("\n").trimEnd()}\n`;

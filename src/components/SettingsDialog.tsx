@@ -37,6 +37,7 @@ import {
   type NotionFieldMapping,
   type NotionMappingField,
   newIntegrationId,
+  normalizeNotionDatabaseId,
   PLACEHOLDERS,
   parseIntegrations,
   resolveIntegrationIcon,
@@ -4302,6 +4303,8 @@ function BuiltinCard({
             <NotionConfigFields cfg={cfg} onChange={onChange} />
           ) : idKey === "siyuan" ? (
             <SiYuanConfigFields cfg={cfg} onChange={onChange} />
+          ) : idKey === "ankiconnect" ? (
+            <AnkiConnectConfigFields cfg={cfg} onChange={onChange} />
           ) : (
             BUILTIN_FIELDS[idKey].map((f) => (
               <IntegTextField
@@ -4314,11 +4317,13 @@ function BuiltinCard({
               />
             ))
           )}
-          <IconPicker
-            icon={cfg.icon}
-            fallback={meta.icon}
-            onChange={onIconChange}
-          />
+          {idKey !== "ankiconnect" && (
+            <IconPicker
+              icon={cfg.icon}
+              fallback={meta.icon}
+              onChange={onIconChange}
+            />
+          )}
           <p className="integ-hint">
             {t(`settings.integrations.${idKey}Hint`)}
           </p>
@@ -4397,6 +4402,33 @@ function autoMatchNotionMapping(
   return next;
 }
 
+const WRITABLE_NOTION_PROP_TYPES = new Set([
+  "rich_text",
+  "url",
+  "date",
+  "select",
+  "multi_select",
+]);
+
+function notionPropTypeLabelKey(propType: string): string | null {
+  switch (propType) {
+    case "title":
+      return "settings.integrations.notionPropType.title";
+    case "rich_text":
+      return "settings.integrations.notionPropType.rich_text";
+    case "url":
+      return "settings.integrations.notionPropType.url";
+    case "date":
+      return "settings.integrations.notionPropType.date";
+    case "select":
+      return "settings.integrations.notionPropType.select";
+    case "multi_select":
+      return "settings.integrations.notionPropType.multi_select";
+    default:
+      return null;
+  }
+}
+
 /** Notion credentials, database picker, and 7-field property mapping. */
 function NotionConfigFields({
   cfg,
@@ -4408,30 +4440,71 @@ function NotionConfigFields({
   const { t } = useTranslation();
   const [databases, setDatabases] = useState<api.NotionDatabaseInfo[]>([]);
   const [loading, setLoading] = useState(false);
+  const [draftToken, setDraftToken] = useState(cfg.token ?? "");
+  const autoLoadedRef = useRef(false);
 
-  const selectedDb = useMemo(
-    () => databases.find((d) => d.id === cfg.databaseId) ?? null,
-    [databases, cfg.databaseId],
+  useEffect(() => {
+    setDraftToken(cfg.token ?? "");
+  }, [cfg.token]);
+
+  const normalizedDbId = useMemo(
+    () => (cfg.databaseId ? normalizeNotionDatabaseId(cfg.databaseId) : ""),
+    [cfg.databaseId],
   );
 
-  const loadDatabases = async () => {
-    if (!cfg.token?.trim()) {
-      toast.error(t("error.noNotionToken"));
+  const selectedDb = useMemo(
+    () =>
+      databases.find(
+        (d) => normalizeNotionDatabaseId(d.id) === normalizedDbId,
+      ) ?? null,
+    [databases, normalizedDbId],
+  );
+
+  const loadDatabases = async (silent = false) => {
+    const token = draftToken.trim();
+    if (!token) {
+      if (!silent) toast.error(t("error.noNotionToken"));
       return;
+    }
+    if (token !== (cfg.token ?? "")) {
+      onChange({ ...cfg, token });
     }
     setLoading(true);
     try {
-      const list = await api.listNotionDatabases(cfg.token);
+      const list = await api.listNotionDatabases(token);
       setDatabases(list);
-      if (list.length === 0) {
+      if (list.length === 0 && !silent) {
         toast.show(t("settings.integrations.notionNoDatabases"));
       }
+      if (normalizedDbId) {
+        const matched = list.find(
+          (d) => normalizeNotionDatabaseId(d.id) === normalizedDbId,
+        );
+        if (matched && matched.title && matched.title !== cfg.databaseTitle) {
+          onChange({
+            ...cfg,
+            token,
+            databaseId: matched.id,
+            databaseTitle: matched.title,
+          });
+        }
+      }
     } catch (e) {
-      reportError(e);
+      if (!silent) reportError(e);
     } finally {
       setLoading(false);
     }
   };
+
+  // Auto-load databases when opening an already-configured Notion card.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional one-shot load on mount
+  useEffect(() => {
+    if (autoLoadedRef.current) return;
+    if (cfg.token?.trim() && cfg.databaseId?.trim()) {
+      autoLoadedRef.current = true;
+      void loadDatabases(true);
+    }
+  }, []);
 
   const setMappingField = (field: NotionMappingField, value: string) => {
     const trimmed = value.trim();
@@ -4442,6 +4515,10 @@ function NotionConfigFields({
     onChange({ ...cfg, fieldMapping: hasAny ? next : undefined });
   };
 
+  const hasUnlistedSavedDb = Boolean(
+    databases.length > 0 && cfg.databaseId && !selectedDb,
+  );
+
   return (
     <>
       <IntegTextField
@@ -4449,6 +4526,7 @@ function NotionConfigFields({
         password
         placeholder="ntn_…"
         value={cfg.token}
+        onDraftChange={setDraftToken}
         onCommit={(v) => onChange({ ...cfg, token: v || undefined })}
       />
       <div className="integ-field">
@@ -4458,25 +4536,30 @@ function NotionConfigFields({
             <select
               className="s-select"
               aria-label={t("settings.integrations.field.databaseId")}
-              value={cfg.databaseId ?? ""}
+              value={selectedDb ? selectedDb.id : (cfg.databaseId ?? "")}
               onChange={(e) => {
                 const dbId = e.target.value || undefined;
                 const picked = databases.find((d) => d.id === dbId);
                 onChange({
                   ...cfg,
                   databaseId: dbId,
+                  databaseTitle: picked?.title || undefined,
                   fieldMapping: picked
-                    ? autoMatchNotionMapping(
-                        picked.properties,
-                        cfg.fieldMapping,
-                      )
-                    : cfg.fieldMapping,
+                    ? autoMatchNotionMapping(picked.properties, undefined)
+                    : undefined,
                 });
               }}
             >
               <option value="">
                 {t("settings.integrations.notionSelectDatabase")}
               </option>
+              {hasUnlistedSavedDb && cfg.databaseId && (
+                <option value={cfg.databaseId}>
+                  {cfg.databaseTitle
+                    ? `${cfg.databaseTitle} (${cfg.databaseId})`
+                    : cfg.databaseId}
+                </option>
+              )}
               {databases.map((db) => (
                 <option key={db.id} value={db.id}>
                   {db.title}
@@ -4488,20 +4571,33 @@ function NotionConfigFields({
               ariaLabel={t("settings.integrations.field.databaseId")}
               placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
               value={cfg.databaseId}
-              onCommit={(v) => onChange({ ...cfg, databaseId: v || undefined })}
+              onCommit={(v) => {
+                const normalized = v ? normalizeNotionDatabaseId(v) : undefined;
+                onChange({
+                  ...cfg,
+                  databaseId: normalized,
+                  databaseTitle:
+                    normalized && normalized === normalizedDbId
+                      ? cfg.databaseTitle
+                      : undefined,
+                });
+              }}
             />
           )}
           <button
             type="button"
             className="s-btn"
-            disabled={loading || !cfg.token?.trim()}
-            onClick={() => void loadDatabases()}
+            disabled={loading || !draftToken.trim()}
+            onClick={() => void loadDatabases(false)}
           >
             {loading
               ? t("settings.integrations.loadingTargets")
               : t("settings.integrations.notionLoadDatabases")}
           </button>
         </div>
+        {databases.length === 0 && cfg.databaseTitle && (
+          <span className="integ-target-caption">{cfg.databaseTitle}</span>
+        )}
       </div>
 
       <div className="integ-mapping">
@@ -4516,7 +4612,7 @@ function NotionConfigFields({
               ? selectedDb.properties.filter((p) =>
                   field === "title"
                     ? p.propType === "title"
-                    : p.propType !== "title",
+                    : WRITABLE_NOTION_PROP_TYPES.has(p.propType),
                 )
               : [];
             return (
@@ -4532,11 +4628,14 @@ function NotionConfigFields({
                     <option value="">
                       {t("settings.integrations.notionMapSkip")}
                     </option>
-                    {compatibleProps.map((p) => (
-                      <option key={p.name} value={p.name}>
-                        {p.name} ({p.propType})
-                      </option>
-                    ))}
+                    {compatibleProps.map((p) => {
+                      const propKey = notionPropTypeLabelKey(p.propType);
+                      return (
+                        <option key={p.name} value={p.name}>
+                          {p.name} ({propKey ? t(propKey) : p.propType})
+                        </option>
+                      );
+                    })}
                   </select>
                 ) : (
                   <IntegInlineInput
@@ -4568,26 +4667,71 @@ function SiYuanConfigFields({
   const { t } = useTranslation();
   const [notebooks, setNotebooks] = useState<api.SiYuanNotebook[]>([]);
   const [loading, setLoading] = useState(false);
+  const [draftEndpoint, setDraftEndpoint] = useState(cfg.endpoint ?? "");
+  const [draftToken, setDraftToken] = useState(cfg.token ?? "");
+  const autoLoadedRef = useRef(false);
 
-  const loadNotebooks = async () => {
-    if (!cfg.token?.trim()) {
-      toast.error(t("error.integrationNotConfigured"));
+  useEffect(() => {
+    setDraftEndpoint(cfg.endpoint ?? "");
+  }, [cfg.endpoint]);
+  useEffect(() => {
+    setDraftToken(cfg.token ?? "");
+  }, [cfg.token]);
+
+  const loadNotebooks = async (silent = false) => {
+    const token = draftToken.trim();
+    const endpoint = draftEndpoint.trim() || undefined;
+    if (!token) {
+      if (!silent) toast.error(t("error.integrationNotConfigured"));
       return;
+    }
+    if (
+      token !== (cfg.token ?? "") ||
+      (endpoint ?? "") !== (cfg.endpoint ?? "")
+    ) {
+      onChange({ ...cfg, endpoint, token });
     }
     setLoading(true);
     try {
-      const list = await api.listSiyuanNotebooks(cfg.endpoint, cfg.token);
+      const list = await api.listSiyuanNotebooks(endpoint, token);
       const openList = list.filter((n) => !n.closed);
       setNotebooks(openList);
-      if (openList.length === 0) {
+      if (openList.length === 0 && !silent) {
         toast.show(t("settings.integrations.siyuanNoNotebooks"));
       }
+      if (cfg.notebookId) {
+        const matched = openList.find((n) => n.id === cfg.notebookId);
+        if (matched && matched.name && matched.name !== cfg.notebookName) {
+          onChange({
+            ...cfg,
+            endpoint,
+            token,
+            notebookName: matched.name,
+          });
+        }
+      }
     } catch (e) {
-      reportError(e);
+      if (!silent) reportError(e);
     } finally {
       setLoading(false);
     }
   };
+
+  // Auto-load notebooks when opening an already-configured SiYuan card.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional one-shot load on mount
+  useEffect(() => {
+    if (autoLoadedRef.current) return;
+    if (cfg.token?.trim() && cfg.notebookId?.trim()) {
+      autoLoadedRef.current = true;
+      void loadNotebooks(true);
+    }
+  }, []);
+
+  const hasUnlistedSavedNb = Boolean(
+    notebooks.length > 0 &&
+      cfg.notebookId &&
+      !notebooks.some((n) => n.id === cfg.notebookId),
+  );
 
   return (
     <>
@@ -4595,12 +4739,14 @@ function SiYuanConfigFields({
         label={t("settings.integrations.field.endpoint")}
         placeholder="http://127.0.0.1:6806"
         value={cfg.endpoint}
+        onDraftChange={setDraftEndpoint}
         onCommit={(v) => onChange({ ...cfg, endpoint: v || undefined })}
       />
       <IntegTextField
         label={t("settings.integrations.field.token")}
         password
         value={cfg.token}
+        onDraftChange={setDraftToken}
         onCommit={(v) => onChange({ ...cfg, token: v || undefined })}
       />
       <div className="integ-field">
@@ -4611,13 +4757,26 @@ function SiYuanConfigFields({
               className="s-select"
               aria-label={t("settings.integrations.field.notebookId")}
               value={cfg.notebookId ?? ""}
-              onChange={(e) =>
-                onChange({ ...cfg, notebookId: e.target.value || undefined })
-              }
+              onChange={(e) => {
+                const nbId = e.target.value || undefined;
+                const picked = notebooks.find((n) => n.id === nbId);
+                onChange({
+                  ...cfg,
+                  notebookId: nbId,
+                  notebookName: picked?.name || undefined,
+                });
+              }}
             >
               <option value="">
                 {t("settings.integrations.siyuanSelectNotebook")}
               </option>
+              {hasUnlistedSavedNb && cfg.notebookId && (
+                <option value={cfg.notebookId}>
+                  {cfg.notebookName
+                    ? `${cfg.notebookName} (${cfg.notebookId})`
+                    : cfg.notebookId}
+                </option>
+              )}
               {notebooks.map((nb) => (
                 <option key={nb.id} value={nb.id}>
                   {nb.name}
@@ -4629,20 +4788,30 @@ function SiYuanConfigFields({
               ariaLabel={t("settings.integrations.field.notebookId")}
               placeholder="20260101000000-xxxxxxx"
               value={cfg.notebookId}
-              onCommit={(v) => onChange({ ...cfg, notebookId: v || undefined })}
+              onCommit={(v) =>
+                onChange({
+                  ...cfg,
+                  notebookId: v || undefined,
+                  notebookName:
+                    v && v === cfg.notebookId ? cfg.notebookName : undefined,
+                })
+              }
             />
           )}
           <button
             type="button"
             className="s-btn"
-            disabled={loading || !cfg.token?.trim()}
-            onClick={() => void loadNotebooks()}
+            disabled={loading || !draftToken.trim()}
+            onClick={() => void loadNotebooks(false)}
           >
             {loading
               ? t("settings.integrations.loadingTargets")
               : t("settings.integrations.siyuanLoadNotebooks")}
           </button>
         </div>
+        {notebooks.length === 0 && cfg.notebookName && (
+          <span className="integ-target-caption">{cfg.notebookName}</span>
+        )}
       </div>
       <IntegTextField
         label={t("settings.integrations.field.folderPath")}
@@ -4654,16 +4823,168 @@ function SiYuanConfigFields({
   );
 }
 
+/** AnkiConnect endpoint probe, deck & note type pickers, and tags. */
+function AnkiConnectConfigFields({
+  cfg,
+  onChange,
+}: {
+  cfg: BuiltinConfig;
+  onChange: (cfg: BuiltinConfig) => void;
+}) {
+  const { t } = useTranslation();
+  const [draftEndpoint, setDraftEndpoint] = useState(cfg.endpoint ?? "");
+  const [testing, setTesting] = useState(false);
+  const [probe, setProbe] = useState<api.AnkiProbeResult | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftEndpoint(cfg.endpoint ?? "");
+  }, [cfg.endpoint]);
+
+  const testConnection = async () => {
+    const endpoint = draftEndpoint.trim() || undefined;
+    if ((endpoint ?? "") !== (cfg.endpoint ?? "")) {
+      onChange({ ...cfg, endpoint });
+    }
+    setTesting(true);
+    setProbeError(null);
+    try {
+      const res = await api.probeAnkiConnect(endpoint);
+      setProbe(res);
+    } catch (e) {
+      setProbe(null);
+      setProbeError(errorText(e));
+      reportError(e);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const decks = probe?.decks ?? [];
+  const models = probe?.noteTypes ?? [];
+  const hasUnlistedDeck = Boolean(
+    decks.length > 0 && cfg.deckName && !decks.includes(cfg.deckName),
+  );
+  const hasUnlistedModel = Boolean(
+    models.length > 0 && cfg.noteType && !models.includes(cfg.noteType),
+  );
+
+  return (
+    <>
+      <div className="integ-field">
+        <span>{t("settings.integrations.field.endpoint")}</span>
+        <div className="integ-picker-row">
+          <IntegInlineInput
+            ariaLabel={t("settings.integrations.field.endpoint")}
+            placeholder="http://127.0.0.1:8765"
+            value={cfg.endpoint}
+            onDraftChange={setDraftEndpoint}
+            onCommit={(v) => onChange({ ...cfg, endpoint: v || undefined })}
+          />
+          <button
+            type="button"
+            className="s-btn"
+            disabled={testing}
+            onClick={() => void testConnection()}
+          >
+            {testing
+              ? t("settings.integrations.ankiTesting")
+              : t("settings.integrations.ankiTest")}
+          </button>
+        </div>
+        {probe && (
+          <span className="integ-target-caption ok" role="status">
+            {t("settings.integrations.ankiConnected", {
+              version: probe.version,
+            })}
+          </span>
+        )}
+        {probeError && (
+          <span className="integ-target-caption err" role="status">
+            {probeError}
+          </span>
+        )}
+      </div>
+      <div className="integ-field">
+        <span>{t("settings.integrations.field.deckName")}</span>
+        {decks.length > 0 ? (
+          <select
+            className="s-select"
+            aria-label={t("settings.integrations.field.deckName")}
+            value={cfg.deckName ?? ""}
+            onChange={(e) =>
+              onChange({ ...cfg, deckName: e.target.value || undefined })
+            }
+          >
+            <option value="">
+              {t("settings.integrations.ankiSelectDeck")}
+            </option>
+            {hasUnlistedDeck && cfg.deckName && (
+              <option value={cfg.deckName}>{cfg.deckName}</option>
+            )}
+            {decks.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <IntegInlineInput
+            ariaLabel={t("settings.integrations.field.deckName")}
+            placeholder="Papr Highlights"
+            value={cfg.deckName}
+            onCommit={(v) => onChange({ ...cfg, deckName: v || undefined })}
+          />
+        )}
+      </div>
+      <div className="integ-field">
+        <span>{t("settings.integrations.field.noteType")}</span>
+        {models.length > 0 ? (
+          <select
+            className="s-select"
+            aria-label={t("settings.integrations.field.noteType")}
+            value={cfg.noteType ?? ""}
+            onChange={(e) =>
+              onChange({ ...cfg, noteType: e.target.value || undefined })
+            }
+          >
+            <option value="">
+              {t("settings.integrations.ankiSelectNoteType")}
+            </option>
+            {hasUnlistedModel && cfg.noteType && (
+              <option value={cfg.noteType}>{cfg.noteType}</option>
+            )}
+            {models.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <IntegInlineInput
+            ariaLabel={t("settings.integrations.field.noteType")}
+            placeholder="Basic"
+            value={cfg.noteType}
+            onCommit={(v) => onChange({ ...cfg, noteType: v || undefined })}
+          />
+        )}
+      </div>
+    </>
+  );
+}
+
 /** Inline text input without a wrapping `<label>` for picker/mapping rows. */
 function IntegInlineInput({
   ariaLabel,
   value,
   placeholder,
+  onDraftChange,
   onCommit,
 }: {
   ariaLabel: string;
   value: string | undefined;
   placeholder?: string;
+  onDraftChange?: (v: string) => void;
   onCommit: (v: string) => void;
 }) {
   const [draft, setDraft] = useState(value ?? "");
@@ -4680,7 +5001,10 @@ function IntegInlineInput({
       placeholder={placeholder}
       {...NO_AUTOCORRECT}
       value={draft}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onDraftChange?.(e.target.value);
+      }}
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.key === "Enter") e.currentTarget.blur();
@@ -4696,12 +5020,14 @@ function IntegTextField({
   value,
   password,
   placeholder,
+  onDraftChange,
   onCommit,
 }: {
   label: string;
   value: string | undefined;
   password?: boolean;
   placeholder?: string;
+  onDraftChange?: (v: string) => void;
   onCommit: (v: string) => void;
 }) {
   const [draft, setDraft] = useState(value ?? "");
@@ -4719,7 +5045,10 @@ function IntegTextField({
         placeholder={placeholder}
         {...NO_AUTOCORRECT}
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          onDraftChange?.(e.target.value);
+        }}
         onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();

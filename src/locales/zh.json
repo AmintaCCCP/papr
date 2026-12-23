@@ -23,7 +23,8 @@
     "loadingMore": "正在加载更多…",
     "loadMoreError": "无法加载更多内容。",
     "skipToContent": "跳至主要内容",
-    "edit": "编辑"
+    "edit": "编辑",
+    "open": "打开"
   },
   "crash": {
     "title": "出了点问题",
@@ -424,7 +425,7 @@
     "generateNew": "生成新简报",
     "deletedToast": "已删除简报",
     "resurfaceToggle": "旧知重现",
-    "resurfaceHint": "在每日简报末尾附带最多 3 条待复习或历史高亮",
+    "resurfaceHint": "在后续生成的每日简报末尾附带最多 3 条待复习或历史高亮",
     "weekdays": {
       "sun": "周日",
       "mon": "周一",
@@ -499,7 +500,9 @@
     },
     "exportingAudioProgress": "正在导出 {{current}}/{{total}}…",
     "revealAudioFile": "在文件夹中显示",
-    "openTtsSettings": "TTS 设置"
+    "openTtsSettings": "TTS 设置",
+    "resurfaceEnabledToast": "已开启旧知重现（将在下次生成简报时生效）",
+    "resurfaceDisabledToast": "已关闭旧知重现（将在下次生成简报时生效）"
   },
   "reader": {
     "fullTextExtracted": "已提取全文",
@@ -684,7 +687,6 @@
     "lightboxHint": "滚动缩放 · 拖拽平移",
     "tbIntegration": "发送到 {{name}}",
     "integrationDone": "已保存到 {{name}}",
-    "integrationDoneWithLink": "已保存到 {{name}} — {{url}}",
     "ctxSaveToEagle": "保存到 Eagle",
     "saveToEagle": "保存到 Eagle",
     "savingToEagle": "保存中…",
@@ -1293,7 +1295,20 @@
         "name": "AnkiConnect",
         "desc": "将高亮导出为 Anki 闪卡"
       },
-      "ankiconnectHint": "通过本地 AnkiConnect 插件连接 Anki 桌面端（默认 http://127.0.0.1:8765，牌组 Papr，模板 Basic）。"
+      "ankiconnectHint": "通过本地 AnkiConnect 插件连接 Anki 桌面端（默认 http://127.0.0.1:8765，牌组 Papr，模板 Basic）。",
+      "ankiTest": "测试连接",
+      "ankiTesting": "测试中…",
+      "ankiConnected": "已连接到 AnkiConnect v{{version}}",
+      "ankiSelectDeck": "选择牌组…",
+      "ankiSelectNoteType": "选择笔记类型…",
+      "notionPropType": {
+        "title": "标题",
+        "rich_text": "文本",
+        "url": "链接",
+        "date": "日期",
+        "select": "单选",
+        "multi_select": "多选"
+      }
     },
     "parsers": {
       "title": "内置解析器",
@@ -1637,8 +1652,8 @@
       "semanticScope90d": "最近 90 天",
       "semanticScope365d": "最近一年",
       "semanticScopeAll": "全部文章",
-      "ttsTitle": "简报语音导出 (TTS)",
-      "ttsDesc": "配置导出 AI 简报 WAV 音频时使用的语音合成服务。",
+      "ttsTitle": "语音引擎 (TTS)",
+      "ttsDesc": "配置用于文章与 AI 简报朗读以及导出简报 WAV 音频的语音合成服务。",
       "ttsMode": "语音引擎",
       "ttsModeAuto": "自动（有云端密钥时使用云端，否则使用系统语音）",
       "ttsModeCloud": "云端 TTS（OpenAI 兼容）",
@@ -1787,7 +1802,7 @@
     "newsletterPollTimeout": "IMAP 服务器未在限定时间内响应——请检查主机、端口和网络连接",
     "emptyHighlight": "无法高亮空白选区",
     "noNotionToken": "请在 设置 → 集成 中添加 Notion 集成令牌",
-    "noNotionPage": "请在 设置 → 集成 中设置目标 Notion 页面 ID",
+    "noNotionPage": "请在 设置 → 集成 中设置目标 Notion 数据库 ID",
     "integrationUnknown": "未知集成",
     "integrationNotConfigured": "该集成配置不完整——请在 设置 → 集成 中补全必填项",
     "integrationMethodInvalid": "Webhook 的 HTTP 方法不受支持",
@@ -1870,7 +1885,34 @@
     "asrEmptyTranscript": "语音转录未识别到有效语音内容",
     "ttsNoOsEngine": "未找到本地语音引擎（espeak-ng、espeak 或 pico2wave）。请安装其中之一，或在“设置 → AI”中配置云端 TTS。",
     "ttsCloudFailed": "云端 TTS 导出失败：{{detail}}",
-    "ttsCloudKeyMissing": "当前已选择云端 TTS 模式，但尚未配置 TTS API 密钥。请前往“设置 → AI”添加。"
+    "ttsCloudKeyMissing": "当前已选择云端 TTS 模式，但尚未配置 TTS API 密钥。请前往“设置 → AI”添加。",
+    "ankiInvalidEndpoint": "AnkiConnect 地址必须是有效的 http(s) 链接",
+    "ankiUnreachable": "无法连接到 AnkiConnect，请确认 Anki 正在运行并已安装 AnkiConnect 插件",
+    "ankiTimeout": "AnkiConnect 请求超时",
+    "ankiInvalidResponse": "AnkiConnect 返回了无效的响应",
+    "ankiFailed": "导出到 AnkiConnect 失败",
+    "ankiModelNotFound": "未找到指定的 Anki 笔记类型，请在 设置 → 集成 中检查名称",
+    "ankiDeckNotFound": "未找到指定的 Anki 牌组",
+    "ankiMissingFields": "所选 Anki 笔记类型至少需要两个字段（正面和背面）",
+    "notionUnauthorized": "Notion Token 无效或已过期，请在 设置 → 集成 中检查",
+    "notionForbidden": "Notion 集成无权访问该数据库，请在 Notion 中将数据库共享给该集成",
+    "notionNotFound": "未找到 Notion 数据库，请检查数据库 ID 与共享权限",
+    "notionInvalidRequest": "Notion 拒绝了该请求，请检查数据库属性映射",
+    "notionServerError": "Notion 服务暂时不可用，请稍后重试",
+    "notionTimeout": "Notion 请求超时",
+    "notionUnreachable": "无法连接 Notion，请检查网络连接",
+    "notionInvalidResponse": "Notion 返回了意外的响应",
+    "siyuanInvalidEndpoint": "思源笔记地址必须是有效的 http(s) 链接",
+    "siyuanUnauthorized": "思源笔记 API Token 无效，请在 设置 → 集成 中检查",
+    "siyuanInvalidResponse": "思源笔记返回了意外的响应",
+    "badImageUrl": "无效的图片链接",
+    "imageTooLarge": "图片过大，无法处理",
+    "aiConsentRequired": "使用云端 AI 前请先同意隐私声明",
+    "aiIncompleteResponse": "AI 响应在完成前中断，请重试",
+    "articleChanged": "操作执行期间文章已切换",
+    "dedupDisabledOnLan": "局域网或私有地址不支持 AI 去重",
+    "triageAlreadyRunning": "AI 分拣已在运行中",
+    "triageUnsupportedScope": "当前视图不支持 AI 分拣"
   },
   "highlights": {
     "toolbarLabel": "高亮颜色",
@@ -1911,7 +1953,6 @@
     "exportSaved": "已将 {{count}} 条高亮保存为 Markdown",
     "exportObsidianDone": "已将 {{count}} 条高亮导出到 {{file}}",
     "exportNotionDone": "已将 {{count}} 条高亮导出到 Notion",
-    "exportNotionDoneWithLink": "已将 {{count}} 条高亮导出到 Notion — {{url}}",
     "exportSiyuanDone": "已将 {{count}} 条高亮导出到思源笔记（{{path}}）",
     "exportAnkiDone": "已导出 {{added}} 张卡片到 Anki",
     "exportAnkiDoneWithDuplicates": "已导出 {{added}} 张卡片到 Anki（跳过 {{duplicates}} 条重复）",
@@ -1950,7 +1991,20 @@
       "blue": "蓝色",
       "pink": "粉色",
       "purple": "紫色"
-    }
+    },
+    "exportNoteTitle": "{{title}} — 高亮笔记",
+    "exportFallbackTitle": "Papr 高亮笔记",
+    "exporting": "导出中…",
+    "randomWalkBack": "返回",
+    "reviewRatedUndo": "已评分：{{rating}}",
+    "reviewRestored": "已撤销复习评分",
+    "reviewSuspendedBadge": "已暂停",
+    "intervalMinutes": "{{count}}分钟",
+    "intervalHours": "{{count}}小时",
+    "intervalDays": "{{count}}天",
+    "intervalMonths": "{{count}}个月",
+    "intervalYears": "{{count}}年",
+    "exportAnkiDoneWithDuplicatesPlural": "已导出 {{added}} 张卡片到 Anki（跳过 {{duplicates}} 条重复）"
   },
   "update": {
     "available": "有新版本 — v{{version}}",
@@ -2230,6 +2284,11 @@
     "pdfSaved": "已保存 A4 PDF",
     "markdownSaved": "已保存 Markdown",
     "chatRoleUser": "你",
-    "chatRoleAssistant": "AI 助手"
+    "chatRoleAssistant": "AI 助手",
+    "untitledArticle": "无标题文章",
+    "untitledEpisode": "无标题单集",
+    "untitledTranscript": "逐字稿",
+    "cueCount": "{{count}} 段",
+    "messageCount": "{{count}} 条消息"
   }
 }

@@ -691,6 +691,21 @@ describe("AIBriefingView", () => {
     expect(ui.pendingHighlightScroll).toEqual(
       expect.objectContaining({ articleId: 77, highlightId: 402 }),
     );
+    expect(ui.readerBackStack).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          briefingId: 30,
+          title: "Morning Digest · 1d",
+        }),
+      ]),
+    );
+
+    // Returning from the highlight restores the briefing view and selected briefing
+    act(() => {
+      useUi.getState().returnToPreviousArticle();
+    });
+    expect(useUi.getState().briefingOpen).toBe(true);
+    expect(useUi.getState().selectedBriefingId).toBe(30);
 
     const resurfaceBtn = await findByRole("button", { name: /Resurface/i });
     expect(resurfaceBtn.getAttribute("aria-pressed")).toBe("true");
@@ -701,5 +716,8 @@ describe("AIBriefingView", () => {
         "false",
       );
     });
+    expect(
+      useToasts.getState().toasts.some((t) => /resurface/i.test(t.text)),
+    ).toBe(true);
   });
 });
