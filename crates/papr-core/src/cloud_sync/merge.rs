@@ -62,6 +62,24 @@ where
     }
 }
 
+/// Insert `rec` into `map` under `key`, resolving collisions via `pick_newer`.
+fn upsert_tombstoned<K, T>(
+    map: &mut BTreeMap<K, T>,
+    key: K,
+    rec: T,
+    ts: impl Fn(&T) -> &str,
+    deleted: impl Fn(&T) -> bool,
+) where
+    K: Ord,
+    T: serde::Serialize,
+{
+    let merged = match map.remove(&key) {
+        Some(existing) => pick_newer(existing, rec, ts, deleted),
+        None => rec,
+    };
+    map.insert(key, merged);
+}
+
 /// Merge `subscriptions` domain (`folders` + `feeds`) in deterministic sorted order.
 pub fn merge_subscriptions(
     local: Vec<SubscriptionRecord>,
@@ -74,25 +92,11 @@ pub fn merge_subscriptions(
         match rec {
             SubscriptionRecord::Folder(f) => {
                 let key = f.name.clone();
-                if let Some(existing) = folders.remove(&key) {
-                    folders.insert(
-                        key,
-                        pick_newer(existing, f, |r| &r.updated_at, |r| r.deleted),
-                    );
-                } else {
-                    folders.insert(key, f);
-                }
+                upsert_tombstoned(&mut folders, key, f, |r| &r.updated_at, |r| r.deleted);
             }
             SubscriptionRecord::Feed(f) => {
                 let key = f.feed_url.clone();
-                if let Some(existing) = feeds.remove(&key) {
-                    feeds.insert(
-                        key,
-                        pick_newer(existing, f, |r| &r.updated_at, |r| r.deleted),
-                    );
-                } else {
-                    feeds.insert(key, f);
-                }
+                upsert_tombstoned(&mut feeds, key, f, |r| &r.updated_at, |r| r.deleted);
             }
         }
     }
@@ -176,14 +180,7 @@ pub fn merge_highlights(
     let mut map: BTreeMap<String, HighlightSyncRecord> = BTreeMap::new();
     for rec in local.into_iter().chain(remote) {
         let key = rec.sync_key.clone();
-        if let Some(existing) = map.remove(&key) {
-            map.insert(
-                key,
-                pick_newer(existing, rec, |r| &r.updated_at, |r| r.deleted),
-            );
-        } else {
-            map.insert(key, rec);
-        }
+        upsert_tombstoned(&mut map, key, rec, |r| &r.updated_at, |r| r.deleted);
     }
     map.into_values().collect()
 }
@@ -200,25 +197,11 @@ pub fn merge_tags(
         match rec {
             TagDomainRecord::Tag(t) => {
                 let key = t.name.clone();
-                if let Some(existing) = tags.remove(&key) {
-                    tags.insert(
-                        key,
-                        pick_newer(existing, t, |r| &r.updated_at, |r| r.deleted),
-                    );
-                } else {
-                    tags.insert(key, t);
-                }
+                upsert_tombstoned(&mut tags, key, t, |r| &r.updated_at, |r| r.deleted);
             }
             TagDomainRecord::ArticleTag(at) => {
                 let key = at.sync_key.clone();
-                if let Some(existing) = article_tags.remove(&key) {
-                    article_tags.insert(
-                        key,
-                        pick_newer(existing, at, |r| &r.updated_at, |r| r.deleted),
-                    );
-                } else {
-                    article_tags.insert(key, at);
-                }
+                upsert_tombstoned(&mut article_tags, key, at, |r| &r.updated_at, |r| r.deleted);
             }
         }
     }
@@ -238,14 +221,7 @@ pub fn merge_rules(local: Vec<RuleSyncRecord>, remote: Vec<RuleSyncRecord>) -> V
     let mut map: BTreeMap<String, RuleSyncRecord> = BTreeMap::new();
     for rec in local.into_iter().chain(remote) {
         let key = rec.sync_key.clone();
-        if let Some(existing) = map.remove(&key) {
-            map.insert(
-                key,
-                pick_newer(existing, rec, |r| &r.updated_at, |r| r.deleted),
-            );
-        } else {
-            map.insert(key, rec);
-        }
+        upsert_tombstoned(&mut map, key, rec, |r| &r.updated_at, |r| r.deleted);
     }
     map.into_values().collect()
 }

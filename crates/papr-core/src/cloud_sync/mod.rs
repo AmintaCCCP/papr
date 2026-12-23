@@ -301,44 +301,54 @@ pub async fn get_status(db: &DbPool) -> AppResult<CloudSyncStatus> {
     .await
 }
 
+enum ValidatedProviderConfig<'a> {
+    None,
+    Folder { path: &'a str },
+    Webdav { url: &'a str, username: &'a str },
+}
+
+fn require_trimmed_field<'a>(value: Option<&'a str>, detail: &'static str) -> AppResult<&'a str> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::coded_detail("cloudSyncInvalidConfig", detail))
+}
+
+fn validate_provider_config(
+    input: &CloudSyncConfigInput,
+) -> AppResult<ValidatedProviderConfig<'_>> {
+    match input.provider {
+        CloudSyncProvider::None => Ok(ValidatedProviderConfig::None),
+        CloudSyncProvider::Folder => {
+            let path =
+                require_trimmed_field(input.folder_path.as_deref(), "folder path is required")?;
+            Ok(ValidatedProviderConfig::Folder { path })
+        }
+        CloudSyncProvider::Webdav => {
+            let url = require_trimmed_field(input.webdav_url.as_deref(), "WebDAV URL is required")?;
+            let username = require_trimmed_field(
+                input.webdav_username.as_deref(),
+                "WebDAV username is required",
+            )?;
+            Ok(ValidatedProviderConfig::Webdav { url, username })
+        }
+    }
+}
+
 fn build_transport_from_input(
     input: &CloudSyncConfigInput,
     existing_password: Option<&str>,
     http: &Client,
 ) -> AppResult<Box<dyn SyncTransport>> {
-    match input.provider {
-        CloudSyncProvider::None => Err(AppError::coded_detail(
+    match validate_provider_config(input)? {
+        ValidatedProviderConfig::None => Err(AppError::coded_detail(
             "cloudSyncInvalidConfig",
             "no sync provider selected",
         )),
-        CloudSyncProvider::Folder => {
-            let path = input
-                .folder_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::coded_detail("cloudSyncInvalidConfig", "folder path is required")
-                })?;
+        ValidatedProviderConfig::Folder { path } => {
             Ok(Box::new(LocalFolderTransport::new(PathBuf::from(path))?))
         }
-        CloudSyncProvider::Webdav => {
-            let url = input
-                .webdav_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::coded_detail("cloudSyncInvalidConfig", "WebDAV URL is required")
-                })?;
-            let user = input
-                .webdav_username
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::coded_detail("cloudSyncInvalidConfig", "WebDAV username is required")
-                })?;
+        ValidatedProviderConfig::Webdav { url, username } => {
             let pass = input
                 .webdav_password
                 .as_deref()
@@ -350,7 +360,7 @@ fn build_transport_from_input(
             Ok(Box::new(WebDavTransport::new(
                 http.clone(),
                 url,
-                user,
+                username,
                 pass,
                 input.allow_insecure_http,
             )?))
@@ -380,42 +390,16 @@ pub async fn test_connection(
 /// Validate and persist cloud-sync configuration into dedicated `cloud_sync_*` keys.
 pub async fn save_config(db: &DbPool, input: CloudSyncConfigInput) -> AppResult<CloudSyncStatus> {
     // Pre-validate URL/path before writing settings.
-    match input.provider {
-        CloudSyncProvider::None => {}
-        CloudSyncProvider::Folder => {
-            let path = input
-                .folder_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::coded_detail("cloudSyncInvalidConfig", "folder path is required")
-                })?;
+    if matches!(input.provider, CloudSyncProvider::Webdav) {
+        let url = require_trimmed_field(input.webdav_url.as_deref(), "WebDAV URL is required")?;
+        let _ = validate_webdav_url(url, input.allow_insecure_http)?;
+    }
+    match validate_provider_config(&input)? {
+        ValidatedProviderConfig::None => {}
+        ValidatedProviderConfig::Folder { path } => {
             let _ = LocalFolderTransport::new(PathBuf::from(path))?;
         }
-        CloudSyncProvider::Webdav => {
-            let url = input
-                .webdav_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AppError::coded_detail("cloudSyncInvalidConfig", "WebDAV URL is required")
-                })?;
-            let _ = validate_webdav_url(url, input.allow_insecure_http)?;
-            if input
-                .webdav_username
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                return Err(AppError::coded_detail(
-                    "cloudSyncInvalidConfig",
-                    "WebDAV username is required",
-                ));
-            }
-        }
+        ValidatedProviderConfig::Webdav { .. } => {}
     }
 
     db.write_mut(move |conn| -> AppResult<()> {
@@ -1662,6 +1646,45 @@ fn apply_rules(
 
 // ─────────────────────────── Sync Engine ───────────────────────────
 
+async fn download_and_merge_domain<T>(
+    transport: &dyn SyncTransport,
+    domain: &str,
+    should_download: bool,
+    local_records: &[T],
+    domains_downloaded: &mut usize,
+    new_domain_etags: &mut BTreeMap<String, String>,
+    merge_fn: fn(Vec<T>, Vec<T>) -> Vec<T>,
+) -> AppResult<Vec<T>>
+where
+    T: Clone + for<'de> Deserialize<'de>,
+{
+    if !should_download {
+        return Ok(local_records.to_vec());
+    }
+    if let Some(obj) = transport.get(&domain_rel_path(domain)).await? {
+        *domains_downloaded += 1;
+        if let Some(etag) = obj.etag {
+            new_domain_etags.insert(domain.into(), etag);
+        }
+        let remote_recs: Vec<T> = decode_jsonl(&obj.bytes)?;
+        Ok(merge_fn(local_records.to_vec(), remote_recs))
+    } else {
+        Ok(local_records.to_vec())
+    }
+}
+
+fn encode_if_changed<T: PartialEq + Serialize>(
+    merged: &[T],
+    local: &[T],
+    local_encoded: (Vec<u8>, String),
+) -> AppResult<(Vec<u8>, String)> {
+    if merged == local {
+        Ok(local_encoded)
+    } else {
+        encode_jsonl(merged)
+    }
+}
+
 /// Run one full delta sync cycle against `transport`.
 ///
 /// Fast-path guarantees:
@@ -1785,86 +1808,60 @@ pub async fn sync_with_transport(
     };
 
     // Step 4: Download changed remote domains and merge.
-    let merged_subscriptions = if should_download(DOMAIN_SUBSCRIPTIONS) {
-        if let Some(obj) = transport
-            .get(&domain_rel_path(DOMAIN_SUBSCRIPTIONS))
-            .await?
-        {
-            domains_downloaded += 1;
-            if let Some(etag) = obj.etag {
-                new_domain_etags.insert(DOMAIN_SUBSCRIPTIONS.into(), etag);
-            }
-            let remote_recs: Vec<SubscriptionRecord> = decode_jsonl(&obj.bytes)?;
-            merge_subscriptions(local.subscriptions.clone(), remote_recs)
-        } else {
-            local.subscriptions.clone()
-        }
-    } else {
-        local.subscriptions.clone()
-    };
+    let merged_subscriptions = download_and_merge_domain(
+        transport,
+        DOMAIN_SUBSCRIPTIONS,
+        should_download(DOMAIN_SUBSCRIPTIONS),
+        &local.subscriptions,
+        &mut domains_downloaded,
+        &mut new_domain_etags,
+        merge_subscriptions,
+    )
+    .await?;
 
-    let merged_article_state = if should_download(DOMAIN_ARTICLE_STATE) {
-        if let Some(obj) = transport
-            .get(&domain_rel_path(DOMAIN_ARTICLE_STATE))
-            .await?
-        {
-            domains_downloaded += 1;
-            if let Some(etag) = obj.etag {
-                new_domain_etags.insert(DOMAIN_ARTICLE_STATE.into(), etag);
-            }
-            let remote_recs: Vec<ArticleStateRecord> = decode_jsonl(&obj.bytes)?;
-            merge_article_states(local.article_state.clone(), remote_recs)
-        } else {
-            local.article_state.clone()
-        }
-    } else {
-        local.article_state.clone()
-    };
+    let merged_article_state = download_and_merge_domain(
+        transport,
+        DOMAIN_ARTICLE_STATE,
+        should_download(DOMAIN_ARTICLE_STATE),
+        &local.article_state,
+        &mut domains_downloaded,
+        &mut new_domain_etags,
+        merge_article_states,
+    )
+    .await?;
 
-    let merged_highlights = if should_download(DOMAIN_HIGHLIGHTS) {
-        if let Some(obj) = transport.get(&domain_rel_path(DOMAIN_HIGHLIGHTS)).await? {
-            domains_downloaded += 1;
-            if let Some(etag) = obj.etag {
-                new_domain_etags.insert(DOMAIN_HIGHLIGHTS.into(), etag);
-            }
-            let remote_recs: Vec<HighlightSyncRecord> = decode_jsonl(&obj.bytes)?;
-            merge_highlights(local.highlights.clone(), remote_recs)
-        } else {
-            local.highlights.clone()
-        }
-    } else {
-        local.highlights.clone()
-    };
+    let merged_highlights = download_and_merge_domain(
+        transport,
+        DOMAIN_HIGHLIGHTS,
+        should_download(DOMAIN_HIGHLIGHTS),
+        &local.highlights,
+        &mut domains_downloaded,
+        &mut new_domain_etags,
+        merge_highlights,
+    )
+    .await?;
 
-    let merged_tags = if should_download(DOMAIN_TAGS) {
-        if let Some(obj) = transport.get(&domain_rel_path(DOMAIN_TAGS)).await? {
-            domains_downloaded += 1;
-            if let Some(etag) = obj.etag {
-                new_domain_etags.insert(DOMAIN_TAGS.into(), etag);
-            }
-            let remote_recs: Vec<TagDomainRecord> = decode_jsonl(&obj.bytes)?;
-            merge_tags(local.tags.clone(), remote_recs)
-        } else {
-            local.tags.clone()
-        }
-    } else {
-        local.tags.clone()
-    };
+    let merged_tags = download_and_merge_domain(
+        transport,
+        DOMAIN_TAGS,
+        should_download(DOMAIN_TAGS),
+        &local.tags,
+        &mut domains_downloaded,
+        &mut new_domain_etags,
+        merge_tags,
+    )
+    .await?;
 
-    let merged_rules = if should_download(DOMAIN_RULES) {
-        if let Some(obj) = transport.get(&domain_rel_path(DOMAIN_RULES)).await? {
-            domains_downloaded += 1;
-            if let Some(etag) = obj.etag {
-                new_domain_etags.insert(DOMAIN_RULES.into(), etag);
-            }
-            let remote_recs: Vec<RuleSyncRecord> = decode_jsonl(&obj.bytes)?;
-            merge_rules(local.rules.clone(), remote_recs)
-        } else {
-            local.rules.clone()
-        }
-    } else {
-        local.rules.clone()
-    };
+    let merged_rules = download_and_merge_domain(
+        transport,
+        DOMAIN_RULES,
+        should_download(DOMAIN_RULES),
+        &local.rules,
+        &mut domains_downloaded,
+        &mut new_domain_etags,
+        merge_rules,
+    )
+    .await?;
 
     // Step 5: Apply merged state to local SQLite in a single transaction (only if changed).
     let local_for_apply = local.clone();
@@ -1897,31 +1894,28 @@ pub async fn sync_with_transport(
     };
 
     // Step 6: Encode merged domains & upload any domain whose hash differs from remote.
-    let (merged_sub_bytes, merged_sub_hash) = if merged_subscriptions == local.subscriptions {
-        (local_sub_bytes, local_sub_hash)
-    } else {
-        encode_jsonl(&merged_subscriptions)?
-    };
-    let (merged_art_bytes, merged_art_hash) = if merged_article_state == local.article_state {
-        (local_art_bytes, local_art_hash)
-    } else {
-        encode_jsonl(&merged_article_state)?
-    };
-    let (merged_hl_bytes, merged_hl_hash) = if merged_highlights == local.highlights {
-        (local_hl_bytes, local_hl_hash)
-    } else {
-        encode_jsonl(&merged_highlights)?
-    };
-    let (merged_tag_bytes, merged_tag_hash) = if merged_tags == local.tags {
-        (local_tag_bytes, local_tag_hash)
-    } else {
-        encode_jsonl(&merged_tags)?
-    };
-    let (merged_rule_bytes, merged_rule_hash) = if merged_rules == local.rules {
-        (local_rule_bytes, local_rule_hash)
-    } else {
-        encode_jsonl(&merged_rules)?
-    };
+    let (merged_sub_bytes, merged_sub_hash) = encode_if_changed(
+        &merged_subscriptions,
+        &local.subscriptions,
+        (local_sub_bytes, local_sub_hash),
+    )?;
+    let (merged_art_bytes, merged_art_hash) = encode_if_changed(
+        &merged_article_state,
+        &local.article_state,
+        (local_art_bytes, local_art_hash),
+    )?;
+    let (merged_hl_bytes, merged_hl_hash) = encode_if_changed(
+        &merged_highlights,
+        &local.highlights,
+        (local_hl_bytes, local_hl_hash),
+    )?;
+    let (merged_tag_bytes, merged_tag_hash) =
+        encode_if_changed(&merged_tags, &local.tags, (local_tag_bytes, local_tag_hash))?;
+    let (merged_rule_bytes, merged_rule_hash) = encode_if_changed(
+        &merged_rules,
+        &local.rules,
+        (local_rule_bytes, local_rule_hash),
+    )?;
 
     let domain_payloads: [(&str, &[u8], &str, usize); 5] = [
         (
@@ -2782,5 +2776,101 @@ mod tests {
         assert_eq!(r_b2.domains_uploaded, 0);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn config_validation_parity_between_transport_and_save_config() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_test_pool(&tmp, "cfg.db");
+        let http = Client::new();
+
+        let cases = [
+            (
+                CloudSyncConfigInput {
+                    provider: CloudSyncProvider::Folder,
+                    folder_path: Some("   ".to_string()),
+                    webdav_url: None,
+                    webdav_username: None,
+                    webdav_password: None,
+                    allow_insecure_http: false,
+                },
+                "folder path is required",
+            ),
+            (
+                CloudSyncConfigInput {
+                    provider: CloudSyncProvider::Webdav,
+                    folder_path: None,
+                    webdav_url: Some("  ".to_string()),
+                    webdav_username: Some("alice".to_string()),
+                    webdav_password: Some("secret".to_string()),
+                    allow_insecure_http: false,
+                },
+                "WebDAV URL is required",
+            ),
+            (
+                CloudSyncConfigInput {
+                    provider: CloudSyncProvider::Webdav,
+                    folder_path: None,
+                    webdav_url: Some("https://dav.example.com/papr".to_string()),
+                    webdav_username: Some(" ".to_string()),
+                    webdav_password: Some("secret".to_string()),
+                    allow_insecure_http: false,
+                },
+                "WebDAV username is required",
+            ),
+        ];
+
+        for (input, expected_detail) in cases {
+            let transport_err = match build_transport_from_input(&input, None, &http) {
+                Ok(_) => panic!("expected build_transport_from_input to fail"),
+                Err(err) => err,
+            };
+            let save_err = save_config(&db, input).await.unwrap_err();
+            assert_eq!(transport_err.code_str(), "cloudSyncInvalidConfig");
+            assert_eq!(save_err.code_str(), "cloudSyncInvalidConfig");
+            assert_eq!(transport_err.to_string(), save_err.to_string());
+            assert!(
+                transport_err.to_string().contains(expected_detail),
+                "unexpected error detail: {}",
+                transport_err
+            );
+        }
+
+        // CloudSyncProvider::None is rejected by build_transport_from_input but accepted by save_config.
+        let none_input = CloudSyncConfigInput {
+            provider: CloudSyncProvider::None,
+            folder_path: None,
+            webdav_url: None,
+            webdav_username: None,
+            webdav_password: None,
+            allow_insecure_http: false,
+        };
+        let none_err = match build_transport_from_input(&none_input, None, &http) {
+            Ok(_) => panic!("expected build_transport_from_input to reject None provider"),
+            Err(err) => err,
+        };
+        assert_eq!(none_err.code_str(), "cloudSyncInvalidConfig");
+        assert!(none_err.to_string().contains("no sync provider selected"));
+        let status = save_config(&db, none_input).await.unwrap();
+        assert_eq!(status.provider, CloudSyncProvider::None);
+
+        // WebDAV password falls back to existing_password when omitted or empty.
+        let webdav_no_pass = CloudSyncConfigInput {
+            provider: CloudSyncProvider::Webdav,
+            folder_path: None,
+            webdav_url: Some(" https://dav.example.com/papr ".to_string()),
+            webdav_username: Some(" alice ".to_string()),
+            webdav_password: Some(String::new()),
+            allow_insecure_http: false,
+        };
+        let missing_pass_err = match build_transport_from_input(&webdav_no_pass, None, &http) {
+            Ok(_) => panic!("expected missing WebDAV password to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(missing_pass_err.code_str(), "cloudSyncInvalidConfig");
+        assert!(missing_pass_err
+            .to_string()
+            .contains("WebDAV password is required"));
+        assert!(build_transport_from_input(&webdav_no_pass, Some("saved-pass"), &http).is_ok());
     }
 }
