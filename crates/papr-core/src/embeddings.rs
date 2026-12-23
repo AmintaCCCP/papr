@@ -7,7 +7,8 @@
 //!   into `app_data_dir/models/` and SHA-256 verified. Inference runs in-process
 //!   through ONNX Runtime with a 2-thread cap.
 //! * `ollama` — any local Ollama embedding model (`nomic-embed-text`,
-//!   `bge-m3`, …) via `/api/embeddings`.
+//!   `bge-m3`, …) via batched `/api/embed` (with automatic fallback to legacy
+//!   `/api/embeddings`).
 //! * `disabled` — no vectors; lexical search keeps working.
 //!
 //! Vector storage is plain SQLite BLOBs (see the v28 migration). Search does an
@@ -566,6 +567,11 @@ impl Embedder for BuiltinE5Embedder {
     }
 }
 
+/// Items per `/api/embed` request. Ollama rejects oversized batches, and one
+/// rejected request used to fan out into a long chain of serial single-item
+/// calls, so batches are split into fixed small chunks instead.
+const OLLAMA_EMBED_CHUNK_SIZE: usize = 16;
+
 /// An Ollama-hosted embedding model. No model download is managed here — the
 /// user pulls it with `ollama pull`.
 pub struct OllamaEmbedder {
@@ -573,6 +579,10 @@ pub struct OllamaEmbedder {
     url: String,
     http: reqwest::Client,
     model_id: String,
+    /// Latched to `true` only after `/api/embed` returns HTTP 404 AND the
+    /// legacy `/api/embeddings` endpoint succeeds, so a missing-model 404 does
+    /// not permanently disable batched `/api/embed`.
+    use_legacy_endpoint: AtomicBool,
 }
 
 impl OllamaEmbedder {
@@ -582,22 +592,11 @@ impl OllamaEmbedder {
             url: url.trim_end_matches('/').to_string(),
             http,
             model_id: format!("ollama:{model}"),
+            use_legacy_endpoint: AtomicBool::new(false),
         }
     }
-}
 
-#[async_trait]
-impl Embedder for OllamaEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-    fn dim(&self) -> usize {
-        768
-    }
-    fn uses_e5_prefix(&self) -> bool {
-        false
-    }
-    async fn embed_batch(&self, texts: &[String]) -> AppResult<Vec<Vec<f32>>> {
+    async fn embed_batch_legacy(&self, texts: &[String]) -> AppResult<Vec<Vec<f32>>> {
         let endpoint = format!("{}/api/embeddings", self.url);
         let mut out = Vec::with_capacity(texts.len());
         for text in texts {
@@ -625,6 +624,90 @@ impl Embedder for OllamaEmbedder {
             }
             l2_normalize(&mut vec);
             out.push(vec);
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait]
+impl Embedder for OllamaEmbedder {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn dim(&self) -> usize {
+        768
+    }
+    fn uses_e5_prefix(&self) -> bool {
+        false
+    }
+    async fn embed_batch(&self, texts: &[String]) -> AppResult<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.use_legacy_endpoint.load(Ordering::Relaxed) {
+            return self.embed_batch_legacy(texts).await;
+        }
+
+        let endpoint = format!("{}/api/embed", self.url);
+        // Stage 0.5 can hand in a full batch of long article bodies, and Ollama
+        // rejects oversized `/api/embed` requests. Sending one giant POST made
+        // the whole batch degrade into a long serial chain of single-item
+        // retries, so requests are split into fixed small chunks instead.
+        // Chunks are sent and appended in order, keeping the result positionally
+        // aligned with `texts`; a chunk that answers with the wrong count is an
+        // error, never a silently shortened result.
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(OLLAMA_EMBED_CHUNK_SIZE) {
+            let response = self
+                .http
+                .post(&endpoint)
+                .json(&serde_json::json!({ "model": self.model, "input": chunk }))
+                .send()
+                .await?;
+
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                // `/api/embed` is missing (older Ollama): fall back for the whole
+                // batch so every input still gets exactly one vector.
+                let legacy = self.embed_batch_legacy(texts).await?;
+                self.use_legacy_endpoint.store(true, Ordering::Relaxed);
+                return Ok(legacy);
+            }
+            if !response.status().is_success() {
+                return Err(AppError::other(format!(
+                    "Ollama embedding request failed: HTTP {}",
+                    response.status()
+                )));
+            }
+
+            let body: serde_json::Value = response.json().await?;
+            let raw_embeddings: &[serde_json::Value] = match body["embeddings"].as_array() {
+                Some(arr) => arr.as_slice(),
+                None if chunk.len() == 1 && body["embedding"].is_array() => {
+                    std::slice::from_ref(&body["embedding"])
+                }
+                None => return Err(AppError::other("Ollama returned no embeddings")),
+            };
+            if raw_embeddings.len() != chunk.len() {
+                return Err(AppError::other(format!(
+                    "Ollama returned {} embeddings for {} inputs",
+                    raw_embeddings.len(),
+                    chunk.len()
+                )));
+            }
+
+            for item in raw_embeddings {
+                let mut vec: Vec<f32> = item
+                    .as_array()
+                    .ok_or_else(|| AppError::other("Ollama returned a malformed embedding"))?
+                    .iter()
+                    .filter_map(|v| v.as_f64().map(|n| n as f32))
+                    .collect();
+                if vec.is_empty() {
+                    return Err(AppError::other("Ollama returned an empty embedding"));
+                }
+                l2_normalize(&mut vec);
+                out.push(vec);
+            }
         }
         Ok(out)
     }
@@ -2464,5 +2547,381 @@ mod tests {
             .embedder_with_builtin_loader::<fn(PathBuf) -> BuiltinLoadOutcome>(&builtin, None)
             .await;
         assert!(unsupported.is_none());
+    }
+
+    async fn spawn_mock_ollama_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, serde_json::Value) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ollama listener");
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let path = head_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_json: serde_json::Value =
+                        serde_json::from_slice(&buf[header_end..]).unwrap_or_default();
+                    let (status, resp_body) = handler(path, req_json);
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_uses_single_api_embed_request_for_16_items() {
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let embed_calls_c = Arc::clone(&embed_calls);
+        let legacy_calls_c = Arc::clone(&legacy_calls);
+
+        let (url, server) = spawn_mock_ollama_server(move |path, body| match path.as_str() {
+            "/api/embed" => {
+                embed_calls_c.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(body["model"], "nomic-embed-text");
+                let inputs = body["input"].as_array().expect("input array");
+                let embeddings: Vec<Vec<f32>> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, _)| vec![(idx + 1) as f32, 3.0, 4.0])
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({ "embeddings": embeddings }).to_string(),
+                )
+            }
+            "/api/embeddings" => {
+                legacy_calls_c.fetch_add(1, Ordering::SeqCst);
+                (500, r#"{"error":"unexpected legacy call"}"#.to_string())
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+        let texts: Vec<String> = (0..16).map(|i| format!("passage {i}")).collect();
+
+        let vecs = embedder.embed_batch(&texts).await.expect("batch embed ok");
+        assert_eq!(vecs.len(), 16);
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
+
+        for (idx, v) in vecs.iter().enumerate() {
+            assert_eq!(v.len(), 3);
+            let norm = dot_product(v, v).sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "vector {idx} not L2-normalized");
+            let expected_x = ((idx + 1) as f32) / (((idx + 1) as f32).hypot(5.0));
+            assert!(
+                (v[0] - expected_x).abs() < 1e-5,
+                "order mismatch at index {idx}"
+            );
+        }
+
+        // Empty input makes zero HTTP requests.
+        let empty = embedder.embed_batch(&[]).await.expect("empty batch ok");
+        assert!(empty.is_empty());
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_caches_legacy_fallback_only_after_legacy_succeeds() {
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let embed_calls_c = Arc::clone(&embed_calls);
+        let legacy_calls_c = Arc::clone(&legacy_calls);
+
+        let (url, server) = spawn_mock_ollama_server(move |path, body| match path.as_str() {
+            "/api/embed" => {
+                embed_calls_c.fetch_add(1, Ordering::SeqCst);
+                (404, r#"{"error":"not found"}"#.to_string())
+            }
+            "/api/embeddings" => {
+                legacy_calls_c.fetch_add(1, Ordering::SeqCst);
+                let prompt = body["prompt"].as_str().unwrap_or("");
+                let x = (prompt.len() as f32).max(1.0);
+                (
+                    200,
+                    serde_json::json!({ "embedding": [x, 4.0] }).to_string(),
+                )
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+
+        let batch1 = vec!["a".to_string(), "bb".to_string()];
+        let out1 = embedder
+            .embed_batch(&batch1)
+            .await
+            .expect("legacy fallback succeeds");
+        assert_eq!(out1.len(), 2);
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 2);
+        assert!(embedder.use_legacy_endpoint.load(Ordering::Relaxed));
+
+        // Second batch goes straight to /api/embeddings without probing /api/embed again.
+        let batch2 = vec!["ccc".to_string(), "dddd".to_string()];
+        let out2 = embedder
+            .embed_batch(&batch2)
+            .await
+            .expect("cached legacy succeeds");
+        assert_eq!(out2.len(), 2);
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 4);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_missing_model_404_does_not_latch_legacy_fallback() {
+        let model_pulled = Arc::new(AtomicBool::new(false));
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let model_pulled_c = Arc::clone(&model_pulled);
+        let embed_calls_c = Arc::clone(&embed_calls);
+        let legacy_calls_c = Arc::clone(&legacy_calls);
+
+        let (url, server) = spawn_mock_ollama_server(move |path, body| {
+            if !model_pulled_c.load(Ordering::SeqCst) {
+                if path == "/api/embed" {
+                    embed_calls_c.fetch_add(1, Ordering::SeqCst);
+                } else if path == "/api/embeddings" {
+                    legacy_calls_c.fetch_add(1, Ordering::SeqCst);
+                }
+                return (404, r#"{"error":"model not found"}"#.to_string());
+            }
+            if path == "/api/embed" {
+                embed_calls_c.fetch_add(1, Ordering::SeqCst);
+                let n = body["input"].as_array().map(Vec::len).unwrap_or(0);
+                let vecs = vec![vec![3.0f32, 4.0f32]; n];
+                (200, serde_json::json!({ "embeddings": vecs }).to_string())
+            } else {
+                legacy_calls_c.fetch_add(1, Ordering::SeqCst);
+                (500, r#"{"error":"should not use legacy"}"#.to_string())
+            }
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "missing-model", http);
+        let texts = vec!["hello".to_string(), "world".to_string()];
+
+        // Both endpoints return 404 -> error returned, fallback NOT latched.
+        let err = embedder.embed_batch(&texts).await.unwrap_err();
+        assert!(err.to_string().contains("404"));
+        assert!(!embedder.use_legacy_endpoint.load(Ordering::Relaxed));
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+
+        // Once the user pulls the model, the next call still uses /api/embed.
+        model_pulled.store(true, Ordering::SeqCst);
+        let vecs = embedder
+            .embed_batch(&texts)
+            .await
+            .expect("succeeds on /api/embed after pull");
+        assert_eq!(vecs.len(), 2);
+        assert_eq!(embed_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_propagates_count_mismatch_empty_vector_and_http_400() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_c = Arc::clone(&mode);
+
+        let (url, server) =
+            spawn_mock_ollama_server(move |_path, _body| match mode_c.load(Ordering::SeqCst) {
+                0 => (
+                    200,
+                    serde_json::json!({ "embeddings": [[1.0, 2.0]] }).to_string(),
+                ),
+                1 => (
+                    200,
+                    serde_json::json!({ "embeddings": [[1.0, 2.0], []] }).to_string(),
+                ),
+                _ => (400, r#"{"error":"input too long"}"#.to_string()),
+            })
+            .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+        let texts = vec!["one".to_string(), "two".to_string()];
+
+        // Count mismatch (1 returned for 2 inputs).
+        let err = embedder.embed_batch(&texts).await.unwrap_err();
+        assert!(err.to_string().contains("1 embeddings for 2 inputs"));
+
+        // Empty vector inside response.
+        mode.store(1, Ordering::SeqCst);
+        let err = embedder.embed_batch(&texts).await.unwrap_err();
+        assert!(err.to_string().contains("empty embedding"));
+
+        // HTTP 400 propagates cleanly (allowing EmbeddingManager::embed_passages to retry).
+        mode.store(2, Ordering::SeqCst);
+        let err = embedder.embed_batch(&texts).await.unwrap_err();
+        assert!(err.to_string().contains("400"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_chunks_oversized_batches_preserving_order() {
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let chunk_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let embed_calls_c = Arc::clone(&embed_calls);
+        let chunk_sizes_c = Arc::clone(&chunk_sizes);
+
+        // Each request answers one vector per input, encoding the global index
+        // parsed out of the `passage <n>` text, so positional drift is visible.
+        let (url, server) = spawn_mock_ollama_server(move |path, body| match path.as_str() {
+            "/api/embed" => {
+                embed_calls_c.fetch_add(1, Ordering::SeqCst);
+                let inputs = body["input"].as_array().expect("input array");
+                chunk_sizes_c.lock().unwrap().push(inputs.len());
+                let embeddings: Vec<Vec<f32>> = inputs
+                    .iter()
+                    .map(|item| {
+                        let text = item.as_str().expect("input string");
+                        let idx: f32 = text
+                            .trim_start_matches("passage ")
+                            .parse()
+                            .expect("passage index");
+                        vec![idx + 1.0, 1.0]
+                    })
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({ "embeddings": embeddings }).to_string(),
+                )
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+        let texts: Vec<String> = (0..40).map(|i| format!("passage {i}")).collect();
+
+        let vecs = embedder
+            .embed_batch(&texts)
+            .await
+            .expect("chunked embed ok");
+        assert_eq!(vecs.len(), 40);
+        assert_eq!(
+            embed_calls.load(Ordering::SeqCst),
+            3,
+            "40 inputs must split into 16 + 16 + 8 requests"
+        );
+        assert_eq!(
+            *chunk_sizes.lock().unwrap(),
+            vec![OLLAMA_EMBED_CHUNK_SIZE, OLLAMA_EMBED_CHUNK_SIZE, 8]
+        );
+        for (idx, v) in vecs.iter().enumerate() {
+            // `l2_normalize` keeps the ratio, so this recovers the source index.
+            let recovered = v[0] / v[1];
+            assert!(
+                (recovered - (idx + 1) as f32).abs() < 1e-5,
+                "position {idx} holds the vector for index {recovered}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_chunk_count_mismatch_is_an_error() {
+        let (url, server) = spawn_mock_ollama_server(move |path, body| match path.as_str() {
+            "/api/embed" => {
+                let inputs = body["input"].as_array().expect("input array");
+                // Short every chunk by one vector instead of silently accepting it.
+                let embeddings = vec![vec![1.0f32, 2.0]; inputs.len().saturating_sub(1)];
+                (
+                    200,
+                    serde_json::json!({ "embeddings": embeddings }).to_string(),
+                )
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+        let texts: Vec<String> = (0..20).map(|i| format!("passage {i}")).collect();
+
+        let err = embedder
+            .embed_batch(&texts)
+            .await
+            .expect_err("a short chunk must fail, not drop entries");
+        assert!(
+            err.to_string().contains("15 embeddings for 16 inputs"),
+            "unexpected error: {err}"
+        );
+
+        server.abort();
     }
 }
