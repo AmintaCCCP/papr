@@ -10,7 +10,9 @@ use crate::ingestion::fetch;
 use crate::ingestion::parse::ParsedFeed;
 use crate::models::{Enclosure, PodcastChapter, PodcastSearchResult, PodcastTranscriptCue};
 use crate::sanitize;
-use crate::youtube::{decode_entities, format_timestamp};
+use crate::youtube::{
+    clean_cue_text, decode_entities, format_timestamp, group_cues, CueGroupingConfig, GroupableCue,
+};
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -1048,7 +1050,7 @@ pub fn parse_srt(input: &str) -> Vec<PodcastTranscriptCue> {
             continue;
         };
         let payload = lines[ts_idx + 1..].join(" ");
-        let cleaned = clean_transcript_text(&strip_inline_tags(&decode_entities(&payload)));
+        let cleaned = clean_cue_text(&strip_inline_tags(&decode_entities(&payload)));
         if cleaned.is_empty() {
             continue;
         }
@@ -1085,7 +1087,7 @@ pub fn parse_podcast_json(input: &str) -> AppResult<Vec<PodcastTranscriptCue>> {
             .or_else(|| seg.get("text"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let text = clean_transcript_text(&strip_inline_tags(&decode_entities(raw_text)));
+        let text = clean_cue_text(&strip_inline_tags(&decode_entities(raw_text)));
         if text.is_empty() {
             continue;
         }
@@ -1199,7 +1201,7 @@ fn extract_vtt_speaker_and_text(raw: &str) -> (Option<String>, String) {
         }
     }
     let stripped = strip_inline_tags(&decode_entities(trimmed));
-    (speaker, clean_transcript_text(&stripped))
+    (speaker, clean_cue_text(&stripped))
 }
 
 fn strip_inline_tags(s: &str) -> String {
@@ -1216,116 +1218,35 @@ fn strip_inline_tags(s: &str) -> String {
     out
 }
 
-fn clean_transcript_text(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Resegment short transcript cues into clean, readable timestamped blocks
 /// while preserving speaker turns.
 pub fn group_transcript_cues(cues: &[PodcastTranscriptCue]) -> Vec<PodcastTranscriptCue> {
-    const GAP_BREAK_SECS: f64 = 2.0;
-    const SOFT_CHAR_LIMIT: usize = 220;
-    const SOFT_DURATION_SECS: f64 = 30.0;
-    const HARD_CHAR_LIMIT: usize = 440;
-    const HARD_DURATION_SECS: f64 = 55.0;
-
-    let mut out: Vec<PodcastTranscriptCue> = Vec::new();
-    let mut cur: Option<PodcastTranscriptCue> = None;
-    let mut prev_text = String::new();
-
-    for cue in cues {
-        let text = cue.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        if !prev_text.is_empty() && text == prev_text {
-            if let Some(ref mut active) = cur {
-                active.end_sec = active.end_sec.max(cue.end_sec);
-            }
-            continue;
-        }
-
-        let should_break = match cur.as_ref() {
-            None => false,
-            Some(active) => {
-                let speaker_changed = match (&active.speaker, &cue.speaker) {
-                    (Some(a), Some(b)) => a != b,
-                    (None, Some(_)) => true,
-                    // If a subsequent cue omits speaker in WebVTT, keep current speaker
-                    // unless there's a long pause.
-                    _ => false,
-                };
-                let gap = (cue.start_sec - active.end_sec).max(0.0);
-                let elapsed = (cue.start_sec - active.start_sec).max(0.0);
-                let chars = active.text.chars().count();
-                let ends_sentence = ends_with_sentence_punct(&active.text);
-
-                speaker_changed
-                    || gap >= GAP_BREAK_SECS
-                    || (ends_sentence
-                        && (chars >= SOFT_CHAR_LIMIT || elapsed >= SOFT_DURATION_SECS))
-                    || chars >= HARD_CHAR_LIMIT
-                    || elapsed >= HARD_DURATION_SECS
-            }
-        };
-
-        if should_break {
-            if let Some(finished) = cur.take() {
-                out.push(finished);
-            }
-        }
-
-        match cur.as_mut() {
-            None => {
-                cur = Some(PodcastTranscriptCue {
-                    start_sec: cue.start_sec,
-                    end_sec: cue.end_sec.max(cue.start_sec),
-                    speaker: cue.speaker.clone(),
-                    text: text.to_string(),
-                });
-            }
-            Some(active) => {
-                if needs_space_between(&active.text, text) {
-                    active.text.push(' ');
-                }
-                active.text.push_str(text);
-                active.end_sec = active.end_sec.max(cue.end_sec);
-            }
-        }
-        prev_text.clear();
-        prev_text.push_str(text);
-    }
-
-    if let Some(finished) = cur {
-        out.push(finished);
-    }
-    out
-}
-
-fn ends_with_sentence_punct(s: &str) -> bool {
-    let trimmed = s.trim_end_matches(['"', '\'', '”', '’', ')', ']', '」', '』']);
-    trimmed.ends_with(['.', '!', '?', '。', '！', '？'])
-}
-
-fn needs_space_between(left: &str, right: &str) -> bool {
-    let Some(last) = left.chars().last() else {
-        return false;
+    const CONFIG: CueGroupingConfig<f64> = CueGroupingConfig {
+        gap_break: 2.0,
+        soft_char_limit: 220,
+        soft_duration: 30.0,
+        hard_char_limit: 440,
+        hard_duration: 55.0,
+        break_on_speaker_change: true,
     };
-    let Some(first) = right.chars().next() else {
-        return false;
-    };
-    !(is_cjk(last) && is_cjk(first))
-}
 
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3000..=0x303F
-            | 0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0x4E00..=0x9FFF
-            | 0xFF00..=0xFFEF
+    group_cues(
+        cues.iter().map(|cue| GroupableCue {
+            start: cue.start_sec,
+            end: cue.end_sec,
+            speaker: cue.speaker.as_deref(),
+            text: &cue.text,
+        }),
+        &CONFIG,
     )
+    .into_iter()
+    .map(|g| PodcastTranscriptCue {
+        start_sec: g.start,
+        end_sec: g.end,
+        speaker: g.speaker,
+        text: g.text,
+    })
+    .collect()
 }
 
 /// Render grouped podcast transcript cues into sanitized semantic HTML compatible
@@ -1923,5 +1844,185 @@ mod tests {
             chapters[1].url.as_deref(),
             Some("https://example.com/topic")
         );
+    }
+
+    #[test]
+    fn group_transcript_cues_handles_cjk_spacing_and_deduplicates_consecutive_cues() {
+        let cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 0.0,
+                end_sec: 0.5,
+                speaker: None,
+                text: "   ".into(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 1.0,
+                end_sec: 2.5,
+                speaker: Some("Host".into()),
+                text: "欢迎收听".into(),
+            },
+            // Consecutive duplicate extends active end_sec to 4.2.
+            PodcastTranscriptCue {
+                start_sec: 2.6,
+                end_sec: 4.2,
+                speaker: Some("Host".into()),
+                text: "欢迎收听".into(),
+            },
+            // Gap is 5.0 - 4.2 = 0.8s < 2.0s.
+            PodcastTranscriptCue {
+                start_sec: 5.0,
+                end_sec: 6.5,
+                speaker: Some("Host".into()),
+                text: "本期Papr".into(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 6.8,
+                end_sec: 8.0,
+                speaker: Some("Host".into()),
+                text: "播客".into(),
+            },
+        ];
+
+        let grouped = group_transcript_cues(&cues);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].start_sec, 1.0);
+        assert_eq!(grouped[0].end_sec, 8.0);
+        assert_eq!(grouped[0].speaker.as_deref(), Some("Host"));
+        assert_eq!(grouped[0].text, "欢迎收听本期Papr 播客");
+    }
+
+    #[test]
+    fn group_transcript_cues_respects_soft_and_hard_limits() {
+        // Soft char limit (220) breaks on sentence punctuation.
+        let soft_sentence = format!("{}.", "x".repeat(219));
+        let soft_cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 0.0,
+                end_sec: 2.0,
+                speaker: None,
+                text: soft_sentence.clone(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 2.5,
+                end_sec: 4.0,
+                speaker: None,
+                text: "Next block.".into(),
+            },
+        ];
+        let soft_grouped = group_transcript_cues(&soft_cues);
+        assert_eq!(soft_grouped.len(), 2);
+        assert_eq!(soft_grouped[0].text, soft_sentence);
+        assert_eq!(soft_grouped[1].text, "Next block.");
+
+        // Hard char limit (440) breaks without sentence punctuation, while staying merged past 220.
+        let part1 = "a".repeat(230);
+        let part2 = "b".repeat(215);
+        let hard_cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 0.0,
+                end_sec: 1.0,
+                speaker: None,
+                text: part1.clone(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 1.2,
+                end_sec: 2.0,
+                speaker: None,
+                text: part2.clone(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 2.2,
+                end_sec: 3.0,
+                speaker: None,
+                text: "tail".into(),
+            },
+        ];
+        let hard_grouped = group_transcript_cues(&hard_cues);
+        assert_eq!(hard_grouped.len(), 2);
+        assert_eq!(hard_grouped[0].text, format!("{part1} {part2}"));
+        assert_eq!(hard_grouped[1].text, "tail");
+
+        // Soft duration (30.0s) breaks on sentence end; hard duration (55.0s) breaks without it.
+        let dur_cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 0.0,
+                end_sec: 29.5,
+                speaker: None,
+                text: "Done here.".into(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 30.0,
+                end_sec: 84.5,
+                speaker: None,
+                text: "Running long without punct".into(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 85.0,
+                end_sec: 86.0,
+                speaker: None,
+                text: "Hard duration break".into(),
+            },
+        ];
+        let dur_grouped = group_transcript_cues(&dur_cues);
+        assert_eq!(dur_grouped.len(), 3);
+        assert_eq!(dur_grouped[0].start_sec, 0.0);
+        assert_eq!(dur_grouped[1].start_sec, 30.0);
+        assert_eq!(dur_grouped[2].start_sec, 85.0);
+    }
+
+    #[test]
+    fn group_transcript_cues_handles_speaker_changes_and_vtt_speaker_inheritance() {
+        let cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 0.0,
+                end_sec: 1.5,
+                speaker: Some("Alice".into()),
+                text: "Hello everyone".into(),
+            },
+            // Omitted speaker within < 2.0s inherits Alice.
+            PodcastTranscriptCue {
+                start_sec: 2.0,
+                end_sec: 3.5,
+                speaker: None,
+                text: "welcome back.".into(),
+            },
+            // Explicit speaker change breaks immediately.
+            PodcastTranscriptCue {
+                start_sec: 3.8,
+                end_sec: 5.0,
+                speaker: Some("Bob".into()),
+                text: "Thanks Alice.".into(),
+            },
+            // Long pause (>= 2.0s) with omitted speaker starts a new speakerless block.
+            PodcastTranscriptCue {
+                start_sec: 7.5,
+                end_sec: 9.0,
+                speaker: None,
+                text: "Narrator note.".into(),
+            },
+            // Speaker appearing after None breaks into a new block.
+            PodcastTranscriptCue {
+                start_sec: 9.2,
+                end_sec: 10.5,
+                speaker: Some("Alice".into()),
+                text: "Let's dive in.".into(),
+            },
+        ];
+
+        let grouped = group_transcript_cues(&cues);
+        assert_eq!(grouped.len(), 4);
+        assert_eq!(grouped[0].speaker.as_deref(), Some("Alice"));
+        assert_eq!(grouped[0].start_sec, 0.0);
+        assert_eq!(grouped[0].end_sec, 3.5);
+        assert_eq!(grouped[0].text, "Hello everyone welcome back.");
+
+        assert_eq!(grouped[1].speaker.as_deref(), Some("Bob"));
+        assert_eq!(grouped[1].text, "Thanks Alice.");
+
+        assert_eq!(grouped[2].speaker, None);
+        assert_eq!(grouped[2].text, "Narrator note.");
+
+        assert_eq!(grouped[3].speaker.as_deref(), Some("Alice"));
+        assert_eq!(grouped[3].text, "Let's dive in.");
     }
 }
