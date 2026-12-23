@@ -2,7 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -19,20 +21,14 @@ import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorCode, errorText } from "../lib/errors";
-import {
-  buildArticlePrintDocument,
-  exportDocumentAsPdf,
-} from "../lib/exportDocument";
 import { fullDate } from "../lib/feedMeta";
 import { probeHighlightVariant } from "../lib/highlightProbe";
+import { imageDataUrl } from "../lib/imageBytes";
 import {
-  copyArticleImage,
   isActionableImageUrl,
   isHttpImageUrl,
   resolveArticleImageUrl as resolveArticleImageSrc,
-  saveArticleImage,
-} from "../lib/imageActions";
-import { imageDataUrl } from "../lib/imageBytes";
+} from "../lib/imageUrl";
 import { isComposingKey } from "../lib/ime";
 import {
   type ActiveIntegration,
@@ -54,7 +50,6 @@ import {
 import { isMac } from "../lib/platform";
 import {
   formatDurationBadge,
-  formatTimestamp,
   linkifyTimestampsInHtml,
   parseTranscriptCuesFromHtml,
   resolvePodcastChapters,
@@ -102,14 +97,16 @@ import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
-import Lightbox from "./Lightbox";
-import MutePhrasePopover from "./MutePhrasePopover";
-import PodcastStudyPanel from "./PodcastStudyPanel";
-import PodcastTranscriptView from "./PodcastTranscriptView";
-import ReaderTypographyPopover from "./ReaderTypographyPopover";
+import ReaderChaptersPopover from "./ReaderChaptersPopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
+
+const Lightbox = lazy(() => import("./Lightbox"));
+const MutePhrasePopover = lazy(() => import("./MutePhrasePopover"));
+const PodcastStudyPanel = lazy(() => import("./PodcastStudyPanel"));
+const PodcastTranscriptView = lazy(() => import("./PodcastTranscriptView"));
+const ReaderTypographyPopover = lazy(() => import("./ReaderTypographyPopover"));
 
 interface Props {
   onToast: (msg: string) => void;
@@ -427,12 +424,47 @@ function Reader({ onToast }: Props) {
   const readerBackStack = useUi((s) => s.readerBackStack);
 
   const [scrolled, setScrolled] = useState(false);
-  const [scrollProgress, setScrollProgress] = useState(0);
+  const scrolledRef = useRef(false);
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const progressFillRef = useRef<HTMLDivElement>(null);
+  const lastProgressPctRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
+  const cancelScrollRaf = useCallback(() => {
+    if (scrollRafRef.current != null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+  }, []);
+  const applyScrollProgress = useCallback((ratio: number) => {
+    if (progressFillRef.current) {
+      progressFillRef.current.style.transform = `scaleX(${ratio})`;
+    }
+    const pct = Math.round(ratio * 100);
+    if (pct !== lastProgressPctRef.current) {
+      lastProgressPctRef.current = pct;
+      progressBarRef.current?.setAttribute("aria-valuenow", String(pct));
+    }
+  }, []);
   const [showBackToTop, setShowBackToTop] = useState(false);
+  const showBackToTopRef = useRef(false);
+  const updateScrolled = useCallback((next: boolean) => {
+    if (scrolledRef.current !== next) {
+      scrolledRef.current = next;
+      setScrolled(next);
+    }
+  }, []);
+  const updateShowBackToTop = useCallback((next: boolean) => {
+    if (showBackToTopRef.current !== next) {
+      showBackToTopRef.current = next;
+      setShowBackToTop(next);
+    }
+  }, []);
   const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
   const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
   outlineHeadingsRef.current = outlineHeadings;
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const outlineOpenRef = useRef(false);
+  outlineOpenRef.current = outlineOpen;
   const [activeHeadingIdx, setActiveHeadingIdx] = useState(0);
   const outlineBtnRef = useRef<HTMLButtonElement>(null);
   const outlinePopoverRef = useRef<HTMLElement>(null);
@@ -812,7 +844,6 @@ function Reader({ onToast }: Props) {
   const playerTrack = usePlayer((s) => s.track);
   const playerPlaying = usePlayer((s) => s.playing);
   const playerQueue = usePlayer((s) => s.queue);
-  const playerCurrentTime = usePlayer((s) => s.currentTime);
   const ttsSentenceIndex = usePlayer((s) => s.sentenceIndex);
   const ttsAutoScroll = usePlayer((s) => s.autoScroll);
   const jumpToSentence = usePlayer((s) => s.jumpToSentence);
@@ -1067,9 +1098,10 @@ function Reader({ onToast }: Props) {
     setShowExtracted(useUi.getState().prefs.defaultOpenMode === "extracted");
     setTranslationMode("original");
     setReaderView("reader");
-    setScrolled(false);
-    setScrollProgress(0);
-    setShowBackToTop(false);
+    cancelScrollRaf();
+    updateScrolled(false);
+    applyScrollProgress(0);
+    updateShowBackToTop(false);
     setOutlineOpen(false);
     setActiveHeadingIdx(0);
     setTagPick(null);
@@ -1968,6 +2000,16 @@ function Reader({ onToast }: Props) {
     };
   }, [chaptersOpen]);
 
+  const handleSelectChapter = useCallback(
+    (startSec: number) => {
+      if (primaryAudioTrack) {
+        playAndSeek(primaryAudioTrack, startSec);
+      }
+      setChaptersOpen(false);
+    },
+    [playAndSeek, primaryAudioTrack],
+  );
+
   const [officialTranscriptError, setOfficialTranscriptError] = useState<{
     articleId: number;
     message: string;
@@ -2563,17 +2605,17 @@ function Reader({ onToast }: Props) {
     if (!el) return;
     const maxScroll = el.scrollHeight - el.clientHeight;
     if (maxScroll <= 0) {
-      setScrolled(false);
-      setScrollProgress(0);
-      setShowBackToTop(false);
+      updateScrolled(false);
+      applyScrollProgress(0);
+      updateShowBackToTop(false);
     } else {
       const ratio = Math.min(1, Math.max(0, el.scrollTop / maxScroll));
-      setScrolled(el.scrollTop > 8);
-      setScrollProgress(ratio);
-      setShowBackToTop(el.scrollTop > 400);
+      updateScrolled(el.scrollTop > 8);
+      applyScrollProgress(ratio);
+      updateShowBackToTop(el.scrollTop > 400);
     }
     const headings = outlineHeadingsRef.current;
-    if (headings.length > 0) {
+    if (outlineOpenRef.current && headings.length > 0) {
       const liveNodes = bodyRef.current?.querySelectorAll<HTMLHeadingElement>(
         "h1, h2, h3, h4, h5, h6",
       );
@@ -2590,18 +2632,19 @@ function Reader({ onToast }: Props) {
       }
       setActiveHeadingIdx(active);
     }
-  }, []);
+  }, [applyScrollProgress, updateScrolled, updateShowBackToTop]);
 
   // Extract h1–h6 headings from the rendered article body without mutating any
   // DOM nodes or text content so HighlightLayer text-node offsets stay intact.
   useEffect(() => {
     if (readerView === "web") {
+      cancelScrollRaf();
       outlineHeadingsRef.current = [];
       setOutlineHeadings((prev) => (prev.length === 0 ? prev : []));
       setOutlineOpen(false);
       setActiveHeadingIdx(0);
-      setScrollProgress(0);
-      setShowBackToTop(false);
+      applyScrollProgress(0);
+      updateShowBackToTop(false);
       return;
     }
     const bodyEl = bodyRef.current;
@@ -2636,7 +2679,26 @@ function Reader({ onToast }: Props) {
       setOutlineOpen(false);
     }
     syncScrollState();
-  }, [a?.id, displayBody, readerView, syncScrollState]);
+  }, [
+    a?.id,
+    displayBody,
+    readerView,
+    syncScrollState,
+    cancelScrollRaf,
+    applyScrollProgress,
+    updateShowBackToTop,
+  ]);
+
+  // Sync active heading once when the outline popover opens so it immediately
+  // highlights the heading at the current scroll position.
+  const prevOutlineOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevOutlineOpenRef.current;
+    prevOutlineOpenRef.current = outlineOpen;
+    if (!wasOpen && outlineOpen) {
+      syncScrollState();
+    }
+  }, [outlineOpen, syncScrollState]);
 
   // Dismiss the outline popover on Escape or outside click.
   useEffect(() => {
@@ -2725,10 +2787,21 @@ function Reader({ onToast }: Props) {
     };
   }, []);
 
-  const onScroll = () => {
-    syncScrollState();
-    markReadIfAtFoot();
-  };
+  const syncScrollStateRef = useRef(syncScrollState);
+  syncScrollStateRef.current = syncScrollState;
+  const markReadIfAtFootRef = useRef(markReadIfAtFoot);
+  markReadIfAtFootRef.current = markReadIfAtFoot;
+
+  const onScroll = useCallback(() => {
+    if (scrollRafRef.current != null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      syncScrollStateRef.current();
+      markReadIfAtFootRef.current();
+    });
+  }, []);
+
+  useEffect(() => () => cancelScrollRaf(), [cancelScrollRaf]);
 
   const scrollToTop = () => {
     const el = scrollRef.current;
@@ -2795,6 +2868,7 @@ function Reader({ onToast }: Props) {
     copyingImageRef.current = resolved;
     setCopyingImageUrl(resolved);
     try {
+      const { copyArticleImage } = await import("../lib/imageActions");
       await copyArticleImage({
         url: resolved,
         displaySrc,
@@ -2827,6 +2901,7 @@ function Reader({ onToast }: Props) {
     savingImageRef.current = resolved;
     setSavingImageUrl(resolved);
     try {
+      const { saveArticleImage } = await import("../lib/imageActions");
       const saved = await saveArticleImage({
         url: resolved,
         displaySrc,
@@ -2906,8 +2981,13 @@ function Reader({ onToast }: Props) {
     setExportMenuOpen(false);
     exportingDocRef.current = true;
     setExportingDoc(true);
-    const doc = buildArticlePrintDocument(a, displayBody);
-    void exportDocumentAsPdf(doc)
+    const articleSnapshot = a;
+    const bodySnapshot = displayBody;
+    void import("../lib/exportDocument")
+      .then(({ buildArticlePrintDocument, exportDocumentAsPdf }) => {
+        const doc = buildArticlePrintDocument(articleSnapshot, bodySnapshot);
+        return exportDocumentAsPdf(doc);
+      })
       .then(
         (status) => {
           if (status === "saved") onToast(t("export.pdfSaved"));
@@ -4101,10 +4181,12 @@ function Reader({ onToast }: Props) {
           Aa
         </button>
         {typoOpen && (
-          <ReaderTypographyPopover
-            anchorRef={typoBtnRef}
-            onClose={() => setTypoOpen(false)}
-          />
+          <Suspense fallback={null}>
+            <ReaderTypographyPopover
+              anchorRef={typoBtnRef}
+              onClose={() => setTypoOpen(false)}
+            />
+          </Suspense>
         )}
         {a.url && (
           <button
@@ -4141,16 +4223,18 @@ function Reader({ onToast }: Props) {
         )}
         {readerView !== "web" && (
           <div
+            ref={progressBarRef}
             className="reader-progress"
             role="progressbar"
             aria-label={t("reader.scrollProgress")}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={Math.round(scrollProgress * 100)}
+            aria-valuenow={0}
           >
             <div
+              ref={progressFillRef}
               className="reader-progress-fill"
-              style={{ transform: `scaleX(${scrollProgress})` }}
+              style={{ transform: "scaleX(0)" }}
             />
           </div>
         )}
@@ -5216,51 +5300,11 @@ function Reader({ onToast }: Props) {
                               </span>
                             </button>
                             {chaptersOpen && (
-                              <div
-                                className="podcast-chapters-popover"
-                                role="menu"
-                                aria-label={t("reader.podcastChaptersLabel")}
-                                data-papr-overlay="popover"
-                              >
-                                <div className="podcast-chapters-header">
-                                  {t("reader.podcastChaptersLabel")}
-                                </div>
-                                <ul className="podcast-chapters-list">
-                                  {podcastChapters.map((ch, idx) => {
-                                    const nextStart =
-                                      idx + 1 < podcastChapters.length
-                                        ? podcastChapters[idx + 1].startSec
-                                        : Number.POSITIVE_INFINITY;
-                                    const isCurrent =
-                                      isThisEpisodePlaying &&
-                                      playerCurrentTime >= ch.startSec &&
-                                      playerCurrentTime < nextStart;
-                                    return (
-                                      <li key={ch.startSec}>
-                                        <button
-                                          type="button"
-                                          role="menuitem"
-                                          className={`podcast-chapter-item${isCurrent ? " is-active" : ""}`}
-                                          onClick={() => {
-                                            playAndSeek(
-                                              primaryAudioTrack,
-                                              ch.startSec,
-                                            );
-                                            setChaptersOpen(false);
-                                          }}
-                                        >
-                                          <span className="podcast-chapter-ts">
-                                            {formatTimestamp(ch.startSec)}
-                                          </span>
-                                          <span className="podcast-chapter-title">
-                                            {ch.title}
-                                          </span>
-                                        </button>
-                                      </li>
-                                    );
-                                  })}
-                                </ul>
-                              </div>
+                              <ReaderChaptersPopover
+                                chapters={podcastChapters}
+                                isThisEpisodePlaying={isThisEpisodePlaying}
+                                onSelectChapter={handleSelectChapter}
+                              />
                             )}
                           </div>
                         )}
@@ -5474,47 +5518,51 @@ function Reader({ onToast }: Props) {
             prefs.podcastStudyTabsEnabled &&
             (podcastView === "guide" || podcastView === "deepread") ? (
               <div className="article-body podcast-study-body-wrap">
-                <PodcastStudyPanel
-                  key={`${a.id}-${podcastView}`}
-                  kind={podcastView}
-                  article={a}
-                  audioTrack={primaryAudioTrack}
-                  showInlineTimestamps={prefs.podcastShowInlineTimestamps}
-                />
+                <Suspense fallback={null}>
+                  <PodcastStudyPanel
+                    key={`${a.id}-${podcastView}`}
+                    kind={podcastView}
+                    article={a}
+                    audioTrack={primaryAudioTrack}
+                    showInlineTimestamps={prefs.podcastShowInlineTimestamps}
+                  />
+                </Suspense>
               </div>
             ) : (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
               podcastView === "transcript" ? (
               <div className="article-body podcast-transcript-body">
-                <PodcastTranscriptView
-                  articleId={a.id}
-                  articleTitle={a.title}
-                  cues={podcastCues}
-                  audioTrack={primaryAudioTrack}
-                  translationMode={translationMode}
-                  translatedBlocks={translatedBlocks}
-                  translating={translating}
-                  translationProgress={
-                    jobForTarget
-                      ? { done: jobForTarget.done, total: jobForTarget.total }
-                      : null
-                  }
-                  onSelectTranslationMode={selectPodcastSubtitleMode}
-                  autoFollowDefault={prefs.podcastAutoFollow}
-                  scrollContainerRef={scrollRef}
-                  hasOfficialTranscript={Boolean(a.transcriptUrl)}
-                  onLoadOfficialTranscript={() =>
-                    loadPodcastTranscript.mutate(a.id)
-                  }
-                  loadingOfficialTranscript={loadingOfficialTranscriptForThis}
-                  officialTranscriptError={officialTranscriptErrorForThis}
-                  asrEngineLabel={asrEngineLabel}
-                  asrNeedsConfig={asrNeedsConfig}
-                  asrRunning={asrRunningForThis}
-                  asrProgress={asrJob?.progress ?? null}
-                  asrError={asrJob?.error ?? null}
-                  onStartAsr={() => startPodcastAsr(Boolean(a.transcriptUrl))}
-                  onCancelAsr={cancelPodcastAsrRun}
-                />
+                <Suspense fallback={null}>
+                  <PodcastTranscriptView
+                    articleId={a.id}
+                    articleTitle={a.title}
+                    cues={podcastCues}
+                    audioTrack={primaryAudioTrack}
+                    translationMode={translationMode}
+                    translatedBlocks={translatedBlocks}
+                    translating={translating}
+                    translationProgress={
+                      jobForTarget
+                        ? { done: jobForTarget.done, total: jobForTarget.total }
+                        : null
+                    }
+                    onSelectTranslationMode={selectPodcastSubtitleMode}
+                    autoFollowDefault={prefs.podcastAutoFollow}
+                    scrollContainerRef={scrollRef}
+                    hasOfficialTranscript={Boolean(a.transcriptUrl)}
+                    onLoadOfficialTranscript={() =>
+                      loadPodcastTranscript.mutate(a.id)
+                    }
+                    loadingOfficialTranscript={loadingOfficialTranscriptForThis}
+                    officialTranscriptError={officialTranscriptErrorForThis}
+                    asrEngineLabel={asrEngineLabel}
+                    asrNeedsConfig={asrNeedsConfig}
+                    asrRunning={asrRunningForThis}
+                    asrProgress={asrJob?.progress ?? null}
+                    asrError={asrJob?.error ?? null}
+                    onStartAsr={() => startPodcastAsr(Boolean(a.transcriptUrl))}
+                    onCancelAsr={cancelPodcastAsrRun}
+                  />
+                </Suspense>
               </div>
             ) : (
               /* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */
@@ -5700,45 +5748,47 @@ function Reader({ onToast }: Props) {
       )}
 
       {lightbox && (
-        <Lightbox
-          srcs={lightbox.srcs}
-          index={lightbox.index}
-          onClose={() => setLightbox(null)}
-          onCopyImage={(idx) => {
-            const target = lightbox.items[idx];
-            if (target?.url) {
-              void copyImage(target.url, target.referer, target.displaySrc);
-            }
-          }}
-          copyingImage={copyingImageUrl != null}
-          onSaveImage={(idx) => {
-            const target = lightbox.items[idx];
-            if (target?.url) {
-              void saveImage(
-                target.url,
-                target.referer,
-                target.alt,
-                target.displaySrc,
-              );
-            }
-          }}
-          savingImage={savingImageUrl != null}
-          onSaveToEagle={
-            eagleEnabled
-              ? (idx) => {
-                  const target = lightbox.items[idx];
-                  if (target?.url) {
-                    void saveImageToEagle(
-                      target.url,
-                      target.referer,
-                      target.alt,
-                    );
+        <Suspense fallback={null}>
+          <Lightbox
+            srcs={lightbox.srcs}
+            index={lightbox.index}
+            onClose={() => setLightbox(null)}
+            onCopyImage={(idx) => {
+              const target = lightbox.items[idx];
+              if (target?.url) {
+                void copyImage(target.url, target.referer, target.displaySrc);
+              }
+            }}
+            copyingImage={copyingImageUrl != null}
+            onSaveImage={(idx) => {
+              const target = lightbox.items[idx];
+              if (target?.url) {
+                void saveImage(
+                  target.url,
+                  target.referer,
+                  target.alt,
+                  target.displaySrc,
+                );
+              }
+            }}
+            savingImage={savingImageUrl != null}
+            onSaveToEagle={
+              eagleEnabled
+                ? (idx) => {
+                    const target = lightbox.items[idx];
+                    if (target?.url) {
+                      void saveImageToEagle(
+                        target.url,
+                        target.referer,
+                        target.alt,
+                      );
+                    }
                   }
-                }
-              : undefined
-          }
-          savingEagle={savingEagleUrl != null}
-        />
+                : undefined
+            }
+            savingEagle={savingEagleUrl != null}
+          />
+        </Suspense>
       )}
 
       {tagPick && (
@@ -5935,63 +5985,68 @@ function Reader({ onToast }: Props) {
           );
         })()}
       {mutePopover && (
-        <MutePhrasePopover
-          phrase={mutePopover.phrase}
-          x={mutePopover.x}
-          y={mutePopover.y}
-          feedId={a.feedId}
-          feedTitle={a.feedTitle}
-          onClose={() => setMutePopover(null)}
-          onMuted={({ phrase, ruleId, affectedArticleIds }) => {
-            actions.refreshAfterBulk();
-            const text =
-              affectedArticleIds.length > 0
-                ? t("reader.mutedPhraseHiddenToast", {
-                    phrase,
-                    count: affectedArticleIds.length,
-                  })
-                : t("reader.mutedPhraseToast", { phrase });
-            const showUndoToast = () => {
-              let undone = false;
-              useToasts.getState().push({
-                text,
-                tone: "default",
-                priority: "undo",
-                duration: UNDO_MS,
-                action: {
-                  label: t("common.undo"),
-                  run: () => {
-                    if (undone) return;
-                    undone = true;
-                    void (async () => {
-                      try {
-                        // Restore articles before deleting the rule: if the
-                        // restore fails, the rule is still there and the
-                        // undo can be retried without leaving read articles
-                        // behind a deleted mute rule.
-                        if (affectedArticleIds.length > 0) {
-                          await api.markArticlesRead(affectedArticleIds, false);
+        <Suspense fallback={null}>
+          <MutePhrasePopover
+            phrase={mutePopover.phrase}
+            x={mutePopover.x}
+            y={mutePopover.y}
+            feedId={a.feedId}
+            feedTitle={a.feedTitle}
+            onClose={() => setMutePopover(null)}
+            onMuted={({ phrase, ruleId, affectedArticleIds }) => {
+              actions.refreshAfterBulk();
+              const text =
+                affectedArticleIds.length > 0
+                  ? t("reader.mutedPhraseHiddenToast", {
+                      phrase,
+                      count: affectedArticleIds.length,
+                    })
+                  : t("reader.mutedPhraseToast", { phrase });
+              const showUndoToast = () => {
+                let undone = false;
+                useToasts.getState().push({
+                  text,
+                  tone: "default",
+                  priority: "undo",
+                  duration: UNDO_MS,
+                  action: {
+                    label: t("common.undo"),
+                    run: () => {
+                      if (undone) return;
+                      undone = true;
+                      void (async () => {
+                        try {
+                          // Restore articles before deleting the rule: if the
+                          // restore fails, the rule is still there and the
+                          // undo can be retried without leaving read articles
+                          // behind a deleted mute rule.
+                          if (affectedArticleIds.length > 0) {
+                            await api.markArticlesRead(
+                              affectedArticleIds,
+                              false,
+                            );
+                          }
+                          await api.deleteRule(ruleId);
+                          qc.invalidateQueries({ queryKey: ["rules"] });
+                          qc.invalidateQueries({ queryKey: ["ruleActions"] });
+                          actions.refreshAfterBulk();
+                        } catch (e) {
+                          reportError(e);
+                          showUndoToast();
                         }
-                        await api.deleteRule(ruleId);
-                        qc.invalidateQueries({ queryKey: ["rules"] });
-                        qc.invalidateQueries({ queryKey: ["ruleActions"] });
-                        actions.refreshAfterBulk();
-                      } catch (e) {
-                        reportError(e);
-                        showUndoToast();
-                      }
-                    })();
+                      })();
+                    },
                   },
-                },
-                secondaryAction: {
-                  label: t("reader.manageFilters"),
-                  run: () => dispatchOpenSettings("filters"),
-                },
-              });
-            };
-            showUndoToast();
-          }}
-        />
+                  secondaryAction: {
+                    label: t("reader.manageFilters"),
+                    run: () => dispatchOpenSettings("filters"),
+                  },
+                });
+              };
+              showUndoToast();
+            }}
+          />
+        </Suspense>
       )}
     </main>
   );

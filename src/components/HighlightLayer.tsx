@@ -9,7 +9,15 @@
 // `lib/highlightDom.ts`. This component is the glue that calls them and the
 // `create_highlight` / export Tauri commands.
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { captureContext } from "../lib/anchor";
@@ -37,7 +45,8 @@ import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
 import type { Highlight, HighlightWithArticle } from "../types";
 import Icon from "./Icon";
-import QuotePosterModal from "./QuotePosterModal";
+
+const QuotePosterModal = lazy(() => import("./QuotePosterModal"));
 
 interface Props {
   /** The article whose body is highlighted. */
@@ -785,10 +794,12 @@ export default function HighlightLayer({
         />
       )}
       {posterInput && (
-        <QuotePosterModal
-          input={posterInput}
-          onClose={() => setPosterInput(null)}
-        />
+        <Suspense fallback={null}>
+          <QuotePosterModal
+            input={posterInput}
+            onClose={() => setPosterInput(null)}
+          />
+        </Suspense>
       )}
     </>
   );

@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractTranslatedCueText,
+  findActiveChapterIndex,
   findActiveCueIndex,
   formatDurationBadge,
   formatTimestamp,
@@ -74,6 +75,25 @@ describe("podcast utilities", () => {
     expect(findActiveCueIndex(cues, 15)).toBe(2);
     expect(findActiveCueIndex(cues, 99)).toBe(2);
     expect(findActiveCueIndex([], 10)).toBe(-1);
+  });
+
+  it("finds active chapter index via binary search", () => {
+    const chapters = [
+      { startSec: 10, title: "Intro" },
+      { startSec: 120, title: "Main Topic" },
+      { startSec: 600, title: "Outro" },
+    ];
+    expect(findActiveChapterIndex([], 50)).toBe(-1);
+    expect(findActiveChapterIndex(chapters, -5)).toBe(-1);
+    expect(findActiveChapterIndex(chapters, Number.NaN)).toBe(-1);
+    expect(findActiveChapterIndex(chapters, 0)).toBe(-1);
+    expect(findActiveChapterIndex(chapters, 9.9)).toBe(-1);
+    expect(findActiveChapterIndex(chapters, 10)).toBe(0);
+    expect(findActiveChapterIndex(chapters, 119.9)).toBe(0);
+    expect(findActiveChapterIndex(chapters, 120)).toBe(1);
+    expect(findActiveChapterIndex(chapters, 350)).toBe(1);
+    expect(findActiveChapterIndex(chapters, 600)).toBe(2);
+    expect(findActiveChapterIndex(chapters, 1800)).toBe(2);
   });
 
   it("parses cached podcast transcript HTML back into cues", () => {

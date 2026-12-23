@@ -142,7 +142,7 @@ describe("Reader phrase mute undo toast", () => {
     window.addEventListener(SETTINGS_OPEN_EVENT, onOpenSettings);
 
     try {
-      const { findByText, getByRole, getByText } = render(
+      const { findByRole, findByText, getByRole, getByText } = render(
         <QueryClientProvider client={qc}>
           <Reader onToast={() => {}} />
           <ToastHost />
@@ -154,7 +154,7 @@ describe("Reader phrase mute undo toast", () => {
       fireEvent.contextMenu(paragraph, { clientX: 40, clientY: 40 });
 
       fireEvent.click(getByText("Mute this phrase"));
-      fireEvent.click(getByRole("button", { name: "1 week" }));
+      fireEvent.click(await findByRole("button", { name: "1 week" }));
 
       await waitFor(() =>
         expect(getByText("Muted “AI hype” · 4 unread hidden")).toBeTruthy(),

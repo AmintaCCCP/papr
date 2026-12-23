@@ -46,6 +46,9 @@ export default defineConfig(async () => ({
           if (id.includes("/@tanstack/")) {
             return "vendor-tanstack";
           }
+          if (id.includes("/@tauri-apps/")) {
+            return "vendor-tauri";
+          }
           if (id.includes("/marked/")) {
             return "vendor-marked";
           }

@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  type Key,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   buildTranscriptPrintDocument,
@@ -25,6 +35,10 @@ import { reportError, toast } from "../toast";
 import type { PodcastAsrProgressEvent, PodcastTranscriptCue } from "../types";
 import Icon from "./Icon";
 import PodcastSelectionBar from "./PodcastSelectionBar";
+
+const SEARCH_DEBOUNCE_MS = 150;
+const FALLBACK_PAGE_SIZE = 24;
+const ROW_GAP_PX = 4;
 
 interface Props {
   articleId: number;
@@ -97,13 +111,103 @@ function renderHighlightedText(
   return parts;
 }
 
+interface PodcastCueRowProps {
+  index: number;
+  startSec: number;
+  formattedTime: string;
+  speaker: string | null;
+  showSpeaker: boolean;
+  text: string;
+  translatedText: string;
+  translationMode: ReaderTranslationMode;
+  isActive: boolean;
+  isCurrentMatch: boolean;
+  highlightQuery: string;
+  jumpLabel: string;
+  onCueClick: (startSec: number) => void;
+  onSeekCue: (startSec: number) => void;
+}
+
+export const PodcastCueRow = memo(function PodcastCueRow({
+  index,
+  startSec,
+  formattedTime,
+  speaker,
+  showSpeaker,
+  text,
+  translatedText,
+  translationMode,
+  isActive,
+  isCurrentMatch,
+  highlightQuery,
+  jumpLabel,
+  onCueClick,
+  onSeekCue,
+}: PodcastCueRowProps) {
+  return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: inner timestamp button provides keyboard access while paragraph click preserves text selection
+    // biome-ignore lint/a11y/noStaticElementInteractions: paragraph click seeks while allowing drag text selection
+    <div
+      className={`podcast-cue-row${isActive ? " is-active" : ""}${isCurrentMatch ? " is-match" : ""}`}
+      data-cue-index={index}
+      data-cue-start={Math.floor(startSec)}
+      onClick={() => onCueClick(startSec)}
+    >
+      <button
+        type="button"
+        className="podcast-cue-ts"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSeekCue(startSec);
+        }}
+        aria-label={jumpLabel}
+      >
+        {formattedTime}
+      </button>
+      <div className="podcast-cue-content">
+        {showSpeaker && speaker && (
+          <span className="podcast-speaker-badge">
+            {renderHighlightedText(speaker, highlightQuery, isCurrentMatch)}
+          </span>
+        )}
+        {translationMode === "translation" && translatedText ? (
+          <p className="podcast-cue-text">
+            {renderHighlightedText(
+              translatedText,
+              highlightQuery,
+              isCurrentMatch,
+            )}
+          </p>
+        ) : (
+          <>
+            <p className="podcast-cue-text">
+              {renderHighlightedText(text, highlightQuery, isCurrentMatch)}
+            </p>
+            {translationMode === "bilingual" && translatedText && (
+              <p className="podcast-cue-tr">
+                {renderHighlightedText(
+                  translatedText,
+                  highlightQuery,
+                  isCurrentMatch,
+                )}
+              </p>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
+
 /**
  * Interactive Listen-and-Read transcript view for podcast episodes.
- * Syncs active cue highlighting with `usePlayer.currentTime`, supports
+ * Syncs active cue highlighting with `usePlayer` via a derived `activeIndex`
+ * selector, virtualizes cue rows with `@tanstack/react-virtual`, supports
  * click-to-seek without breaking text selection, auto-scrolls with manual
- * scroll pause + "Back to playing" pill, speaker turn badges, in-transcript
- * search across original and translated text, inline Original / Bilingual /
- * Translation-only subtitle toggle, and selection-based AI study actions.
+ * scroll pause + "Back to playing" pill, speaker turn badges, debounced
+ * in-transcript search across original and translated text, inline Original /
+ * Bilingual / Translation-only subtitle toggle, and selection-based AI study
+ * actions.
  */
 export default function PodcastTranscriptView({
   articleId,
@@ -131,30 +235,44 @@ export default function PodcastTranscriptView({
   onCancelAsr,
 }: Props) {
   const { t } = useTranslation();
-  const playerTrack = usePlayer((s) => s.track);
+  const isThisEpisode = usePlayer(
+    (s) => s.track?.kind === "audio" && s.track.articleId === articleId,
+  );
   const playing = usePlayer((s) => s.playing);
-  const currentTime = usePlayer((s) => s.currentTime);
+  const activeIndex = usePlayer((s) =>
+    s.track?.kind === "audio" && s.track.articleId === articleId
+      ? findActiveCueIndex(cues, s.currentTime)
+      : -1,
+  );
   const playAndSeek = usePlayer((s) => s.playAndSeek);
   const seekTo = usePlayer((s) => s.seekTo);
 
-  const isThisEpisode =
-    playerTrack?.kind === "audio" && playerTrack.articleId === articleId;
-  const activeIndex = useMemo(
-    () => (isThisEpisode ? findActiveCueIndex(cues, currentTime) : -1),
-    [isThisEpisode, cues, currentTime],
-  );
-
   const [followPlaying, setFollowPlaying] = useState(autoFollowDefault);
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [matchCursor, setMatchCursor] = useState(0);
 
   const shellRef = useRef<HTMLDivElement>(null);
-  const cueRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const listRef = useRef<HTMLDivElement>(null);
   const lastAutoScrollRef = useRef(0);
+  const [scrollMargin, setScrollMargin] = useState(0);
 
   useEffect(() => {
     setFollowPlaying(autoFollowDefault);
   }, [autoFollowDefault]);
+
+  // Debounce search filtering by 150ms while keeping the input responsive and
+  // clearing results immediately when the query becomes empty.
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   // Pre-extract clean translated cue text once per cue so rendering and search
   // both stay fast and never duplicate timestamp/speaker badges.
@@ -170,28 +288,97 @@ export default function PodcastTranscriptView({
     [translatedTexts],
   );
 
-  const trimmedQuery = searchQuery.trim().toLowerCase();
+  // Pre-format timestamps and pre-lowercase searchable fields once per cue list
+  // / translation update so rows and search avoid repeated allocations.
+  const preparedCues = useMemo(
+    () =>
+      cues.map((cue, idx) => {
+        const prevSpeaker = idx > 0 ? cues[idx - 1].speaker : null;
+        const formattedTime = formatTimestamp(cue.startSec);
+        const translatedText = translatedTexts[idx] ?? "";
+        return {
+          formattedTime,
+          showSpeaker: Boolean(cue.speaker && cue.speaker !== prevSpeaker),
+          translatedText,
+          lowerText: cue.text.toLowerCase(),
+          lowerSpeaker: cue.speaker ? cue.speaker.toLowerCase() : "",
+          lowerTr: translatedText ? translatedText.toLowerCase() : "",
+        };
+      }),
+    [cues, translatedTexts],
+  );
+
+  const trimmedQuery = debouncedQuery.trim().toLowerCase();
   const matchingCueIndices = useMemo(() => {
     if (!trimmedQuery) return [];
     const hits: number[] = [];
-    for (let i = 0; i < cues.length; i++) {
-      const cue = cues[i];
-      const trText = translatedTexts[i];
+    for (let i = 0; i < preparedCues.length; i++) {
+      const item = preparedCues[i];
       if (
-        cue.text.toLowerCase().includes(trimmedQuery) ||
-        (cue.speaker?.toLowerCase().includes(trimmedQuery) ?? false) ||
-        (trText ? trText.toLowerCase().includes(trimmedQuery) : false)
+        item.lowerText.includes(trimmedQuery) ||
+        (item.lowerSpeaker && item.lowerSpeaker.includes(trimmedQuery)) ||
+        (item.lowerTr && item.lowerTr.includes(trimmedQuery))
       ) {
         hits.push(i);
       }
     }
     return hits;
-  }, [cues, translatedTexts, trimmedQuery]);
+  }, [preparedCues, trimmedQuery]);
+
+  const matchingCueSet = useMemo(
+    () => (matchingCueIndices.length > 0 ? new Set(matchingCueIndices) : null),
+    [matchingCueIndices],
+  );
 
   const currentMatchCueIndex =
     matchingCueIndices.length > 0
       ? matchingCueIndices[matchCursor % matchingCueIndices.length]
       : -1;
+
+  // Measure the list's offset inside Reader's shared scroll container so
+  // `@tanstack/react-virtual` accounts for the episode header + toolbar above it.
+  const hasCues = cues.length > 0;
+  useLayoutEffect(() => {
+    if (!hasCues) return;
+    const listEl = listRef.current;
+    const scroller = scrollContainerRef.current;
+    if (!listEl || !scroller) return;
+    const updateMargin = () => {
+      const listRect = listEl.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const next = Math.max(
+        0,
+        Math.round(listRect.top - scrollerRect.top + scroller.scrollTop),
+      );
+      setScrollMargin((prev) => (prev === next ? prev : next));
+    };
+    updateMargin();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateMargin);
+    ro.observe(scroller);
+    if (shellRef.current) ro.observe(shellRef.current);
+    return () => ro.disconnect();
+  }, [scrollContainerRef, hasCues]);
+
+  const estimatedRowHeight = translationMode === "bilingual" ? 88 : 56;
+  const virtualizer = useVirtualizer({
+    count: cues.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => estimatedRowHeight,
+    overscan: 8,
+    scrollMargin,
+    getItemKey: (index) => {
+      const cue = cues[index];
+      return cue ? `${index}-${cue.startSec}-${cue.endSec ?? ""}` : index;
+    },
+  });
+
+  // Re-measure variable row heights when subtitle mode or translated blocks
+  // change (e.g. toggling between Original and Bilingual mode).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: translatedBlocks changes row heights in bilingual/translation modes
+  useEffect(() => {
+    virtualizer.measure();
+  }, [virtualizer, translationMode, translatedBlocks]);
 
   // Pause auto-scroll if the user manually scrolls the reader pane.
   useEffect(() => {
@@ -209,48 +396,56 @@ export default function PodcastTranscriptView({
     };
   }, [scrollContainerRef]);
 
+  const scrollToCueIndex = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= cues.length) return;
+      lastAutoScrollRef.current = Date.now();
+      virtualizer.scrollToIndex(index, {
+        align: "center",
+        behavior: "smooth",
+      });
+    },
+    [cues.length, virtualizer],
+  );
+
   // Auto-scroll active cue into view while playing and following.
   useEffect(() => {
     if (!followPlaying || !isThisEpisode || !playing || activeIndex < 0) return;
-    const el = cueRefs.current[activeIndex];
-    if (!el || typeof el.scrollIntoView !== "function") return;
-    lastAutoScrollRef.current = Date.now();
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [followPlaying, isThisEpisode, playing, activeIndex]);
+    scrollToCueIndex(activeIndex);
+  }, [followPlaying, isThisEpisode, playing, activeIndex, scrollToCueIndex]);
 
   // Scroll to active search hit when navigating search results.
   useEffect(() => {
     if (currentMatchCueIndex < 0) return;
-    const el = cueRefs.current[currentMatchCueIndex];
-    if (!el || typeof el.scrollIntoView !== "function") return;
-    lastAutoScrollRef.current = Date.now();
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [currentMatchCueIndex]);
+    scrollToCueIndex(currentMatchCueIndex);
+  }, [currentMatchCueIndex, scrollToCueIndex]);
 
-  const seekToCue = (startSec: number) => {
-    if (audioTrack) {
-      playAndSeek(audioTrack, startSec);
-    } else {
-      seekTo(startSec);
-    }
-  };
+  const seekToCue = useCallback(
+    (startSec: number) => {
+      if (audioTrack) {
+        playAndSeek(audioTrack, startSec);
+      } else {
+        seekTo(startSec);
+      }
+    },
+    [audioTrack, playAndSeek, seekTo],
+  );
 
-  const handleCueClick = (startSec: number) => {
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
-      return;
-    }
-    seekToCue(startSec);
-  };
+  const handleCueClick = useCallback(
+    (startSec: number) => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        return;
+      }
+      seekToCue(startSec);
+    },
+    [seekToCue],
+  );
 
   const handleResumeFollow = () => {
     setFollowPlaying(true);
     if (activeIndex >= 0) {
-      const el = cueRefs.current[activeIndex];
-      if (el && typeof el.scrollIntoView === "function") {
-        lastAutoScrollRef.current = Date.now();
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
+      scrollToCueIndex(activeIndex);
     }
   };
 
@@ -462,6 +657,29 @@ export default function PodcastTranscriptView({
     );
   }
 
+  // The window is empty until the scroll container has been measured (the
+  // first frame, and any environment without layout such as jsdom). Render a
+  // first page at estimated offsets so the transcript is never blank.
+  const measured = virtualizer.getVirtualItems();
+  let renderItems: { index: number; start: number; key: Key }[];
+  if (measured.length > 0) {
+    renderItems = measured.map((vi) => ({
+      index: vi.index,
+      start: vi.start - scrollMargin,
+      key: vi.key,
+    }));
+  } else {
+    renderItems = cues.slice(0, FALLBACK_PAGE_SIZE).map((cue, index) => ({
+      index,
+      start: index * estimatedRowHeight,
+      key: `${index}-${cue.startSec}-${cue.endSec ?? ""}`,
+    }));
+  }
+  const totalHeight =
+    measured.length > 0
+      ? virtualizer.getTotalSize()
+      : cues.length * estimatedRowHeight;
+
   return (
     <div className="podcast-transcript-shell" ref={shellRef}>
       <div className="podcast-transcript-toolbar">
@@ -515,7 +733,10 @@ export default function PodcastTranscriptView({
               <button
                 type="button"
                 className="podcast-transcript-nav-btn"
-                onClick={() => setSearchQuery("")}
+                onClick={() => {
+                  setSearchQuery("");
+                  setDebouncedQuery("");
+                }}
                 aria-label={t("common.clear")}
                 title={t("common.clear")}
               >
@@ -607,84 +828,60 @@ export default function PodcastTranscriptView({
         </div>
       </div>
 
-      <div className="podcast-transcript-list">
-        {cues.map((cue, idx) => {
-          const isActive = idx === activeIndex;
-          const isCurrentMatch = idx === currentMatchCueIndex;
-          const prevSpeaker = idx > 0 ? cues[idx - 1].speaker : null;
-          const showSpeaker = Boolean(
-            cue.speaker && cue.speaker !== prevSpeaker,
-          );
-          const translatedText = translatedTexts[idx];
+      <div className="podcast-transcript-list" ref={listRef}>
+        <div
+          style={{
+            height: totalHeight,
+            position: "relative",
+            width: "100%",
+          }}
+        >
+          {renderItems.map((vi) => {
+            const cue = cues[vi.index];
+            const prepared = preparedCues[vi.index];
+            if (!cue || !prepared) return null;
+            const isActive = vi.index === activeIndex;
+            const isCurrentMatch = vi.index === currentMatchCueIndex;
+            const highlightQuery = matchingCueSet?.has(vi.index)
+              ? debouncedQuery
+              : "";
 
-          return (
-            // biome-ignore lint/a11y/useKeyWithClickEvents: inner timestamp button provides keyboard access while paragraph click preserves text selection
-            // biome-ignore lint/a11y/noStaticElementInteractions: paragraph click seeks while allowing drag text selection
-            <div
-              key={`${cue.startSec}-${cue.endSec ?? ""}-${cue.text.slice(0, 24)}`}
-              ref={(el) => {
-                cueRefs.current[idx] = el;
-              }}
-              className={`podcast-cue-row${isActive ? " is-active" : ""}${isCurrentMatch ? " is-match" : ""}`}
-              data-cue-index={idx}
-              data-cue-start={Math.floor(cue.startSec)}
-              onClick={() => handleCueClick(cue.startSec)}
-            >
-              <button
-                type="button"
-                className="podcast-cue-ts"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  seekToCue(cue.startSec);
+            return (
+              <div
+                key={vi.key}
+                data-index={vi.index}
+                ref={virtualizer.measureElement}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  paddingBottom: ROW_GAP_PX,
+                  transform: `translateY(${vi.start}px)`,
                 }}
-                aria-label={t("reader.podcastJumpTo", {
-                  time: formatTimestamp(cue.startSec),
-                })}
               >
-                {formatTimestamp(cue.startSec)}
-              </button>
-              <div className="podcast-cue-content">
-                {showSpeaker && cue.speaker && (
-                  <span className="podcast-speaker-badge">
-                    {renderHighlightedText(
-                      cue.speaker,
-                      searchQuery,
-                      isCurrentMatch,
-                    )}
-                  </span>
-                )}
-                {translationMode === "translation" && translatedText ? (
-                  <p className="podcast-cue-text">
-                    {renderHighlightedText(
-                      translatedText,
-                      searchQuery,
-                      isCurrentMatch,
-                    )}
-                  </p>
-                ) : (
-                  <>
-                    <p className="podcast-cue-text">
-                      {renderHighlightedText(
-                        cue.text,
-                        searchQuery,
-                        isCurrentMatch,
-                      )}
-                    </p>
-                    {translationMode === "bilingual" && translatedText && (
-                      <p className="podcast-cue-tr">
-                        {renderHighlightedText(
-                          translatedText,
-                          searchQuery,
-                          isCurrentMatch,
-                        )}
-                      </p>
-                    )}
-                  </>
-                )}
+                <PodcastCueRow
+                  index={vi.index}
+                  startSec={cue.startSec}
+                  formattedTime={prepared.formattedTime}
+                  speaker={cue.speaker ?? null}
+                  showSpeaker={prepared.showSpeaker}
+                  text={cue.text}
+                  translatedText={prepared.translatedText}
+                  translationMode={translationMode}
+                  isActive={isActive}
+                  isCurrentMatch={isCurrentMatch}
+                  highlightQuery={highlightQuery}
+                  jumpLabel={t("reader.podcastJumpTo", {
+                    time: prepared.formattedTime,
+                  })}
+                  onCueClick={handleCueClick}
+                  onSeekCue={seekToCue}
+                />
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
 
       {!followPlaying && isThisEpisode && activeIndex >= 0 && (

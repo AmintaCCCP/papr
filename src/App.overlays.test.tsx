@@ -170,7 +170,7 @@ function MockPodcastSelectionHost() {
       removeAllRanges: vi.fn(),
     } as unknown as Selection;
     const spy = vi.spyOn(window, "getSelection").mockReturnValue(sel);
-    fireEvent.mouseUp(host);
+    host.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
     return () => {
       spy.mockRestore();
     };
@@ -205,7 +205,12 @@ function MockPlayerBarHost({
     if (!mode) return;
     const buttonName = mode === "player-sleep" ? /sleep timer/i : /up next/i;
     const btn = screen.queryByRole("button", { name: buttonName });
-    if (btn) fireEvent.click(btn);
+    if (btn) {
+      const timer = window.setTimeout(() => {
+        btn.click();
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
   }, [mode]);
 
   if (!mode) return null;

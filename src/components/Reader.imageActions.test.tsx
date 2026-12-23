@@ -161,11 +161,11 @@ describe("Reader article image Copy image and Save to local actions", () => {
     await waitFor(() => {
       expect(copyBtn.getAttribute("aria-busy")).toBe("true");
       expect((copyBtn as HTMLButtonElement).disabled).toBe(true);
+      expect(h.copyImage).toHaveBeenCalledWith(
+        "https://cdn.example.com/diagram.png",
+        "https://design.example.com/posts/visual-systems",
+      );
     });
-    expect(h.copyImage).toHaveBeenCalledWith(
-      "https://cdn.example.com/diagram.png",
-      "https://design.example.com/posts/visual-systems",
-    );
 
     await act(async () => {
       resolveCopy();

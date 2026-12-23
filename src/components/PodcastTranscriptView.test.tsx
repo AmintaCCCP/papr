@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { createRef } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { createRef, Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { type AudioTrack, usePlayer } from "../player";
+import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 import type { PodcastTranscriptCue } from "../types";
 import PodcastTranscriptView from "./PodcastTranscriptView";
 
@@ -57,8 +64,9 @@ describe("PodcastTranscriptView", () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
+    await flushVirtualizerTimers();
     vi.restoreAllMocks();
   });
 
@@ -87,7 +95,7 @@ describe("PodcastTranscriptView", () => {
     expect(badges[1].textContent).toBe("Bob");
   });
 
-  it("seeks player on cue click and supports in-transcript search", () => {
+  it("seeks player on cue click and supports in-transcript search", async () => {
     const scrollRef = createRef<HTMLDivElement>();
     render(
       <div ref={scrollRef}>
@@ -108,7 +116,7 @@ describe("PodcastTranscriptView", () => {
 
     const search = screen.getByRole("searchbox");
     fireEvent.change(search, { target: { value: "synchronized" } });
-    expect(screen.getByText("1/1")).toBeTruthy();
+    expect(await screen.findByText("1/1")).toBeTruthy();
   });
 
   it("renders bilingual translation blocks aligned to cue indices", () => {
@@ -133,7 +141,7 @@ describe("PodcastTranscriptView", () => {
     expect(screen.getByText("今天我们讨论同步文字稿和章节。")).toBeTruthy();
   });
 
-  it("switches subtitle modes via header toggle and searches across translated text", () => {
+  it("switches subtitle modes via header toggle and searches across translated text", async () => {
     const scrollRef = createRef<HTMLDivElement>();
     const onSelectMode = vi.fn();
     const translatedBlocks = {
@@ -165,7 +173,7 @@ describe("PodcastTranscriptView", () => {
     // In-transcript search matches translated Chinese text too
     const search = screen.getByRole("searchbox");
     fireEvent.change(search, { target: { value: "双语字幕" } });
-    expect(screen.getByText("1/1")).toBeTruthy();
+    expect(await screen.findByText("1/1")).toBeTruthy();
 
     // Translation-only mode renders translated text cleanly without original text
     rerender(
@@ -503,5 +511,144 @@ describe("PodcastTranscriptView", () => {
     expect(
       screen.getByRole("button", { name: "Transcribe Audio" }),
     ).toBeTruthy();
+  });
+
+  it("caps mounted .podcast-cue-row nodes below 60 for 1,500 cues in a standard viewport", () => {
+    const manyCues: PodcastTranscriptCue[] = Array.from(
+      { length: 1500 },
+      (_, i) => ({
+        startSec: i * 4,
+        endSec: (i + 1) * 4,
+        speaker: i % 10 === 0 ? `Speaker ${i / 10}` : null,
+        text: `Cue number ${i} discussing virtualized podcast transcripts.`,
+      }),
+    );
+
+    const scroller = document.createElement("div");
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      value: 600,
+    });
+    Object.defineProperty(scroller, "offsetHeight", {
+      configurable: true,
+      value: 600,
+    });
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        left: 0,
+        right: 700,
+        bottom: 600,
+        width: 700,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    document.body.appendChild(scroller);
+    const scrollRef = { current: scroller };
+
+    const { container } = render(
+      <PodcastTranscriptView
+        articleId={501}
+        cues={manyCues}
+        audioTrack={track}
+        translationMode="original"
+        translatedBlocks={{}}
+        scrollContainerRef={scrollRef}
+      />,
+      { container: scroller },
+    );
+
+    const mountedRows = container.querySelectorAll(".podcast-cue-row");
+    expect(mountedRows.length).toBeGreaterThan(0);
+    expect(mountedRows.length).toBeLessThan(60);
+    scroller.remove();
+  });
+
+  it("skips re-renders on intra-cue currentTime updates and updates active row only on cue boundary crossing", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    let commits = 0;
+
+    const { container } = render(
+      <div ref={scrollRef}>
+        <Profiler
+          id="PodcastTranscriptView"
+          onRender={() => {
+            commits += 1;
+          }}
+        >
+          <PodcastTranscriptView
+            articleId={501}
+            cues={cues}
+            audioTrack={track}
+            translationMode="original"
+            translatedBlocks={{}}
+            scrollContainerRef={scrollRef}
+          />
+        </Profiler>
+      </div>,
+    );
+
+    // Cue 1 spans [8.5, 19). 10 updates within cue 1 must cause 0 commits.
+    commits = 0;
+    for (let i = 0; i < 10; i++) {
+      act(() => {
+        usePlayer.setState({ currentTime: 9 + i * 0.5 });
+      });
+    }
+    expect(commits).toBe(0);
+    expect(
+      container
+        .querySelector(".podcast-cue-row.is-active")
+        ?.getAttribute("data-cue-index"),
+    ).toBe("1");
+
+    // Crossing into cue 2 (>= 19s) commits once and moves the active class.
+    act(() => {
+      usePlayer.setState({ currentTime: 20 });
+    });
+    expect(commits).toBe(1);
+    expect(
+      container
+        .querySelector(".podcast-cue-row.is-active")
+        ?.getAttribute("data-cue-index"),
+    ).toBe("2");
+  });
+
+  it("debounces search filtering by 150ms and clears results immediately on empty query", () => {
+    vi.useFakeTimers();
+    try {
+      const scrollRef = createRef<HTMLDivElement>();
+      render(
+        <div ref={scrollRef}>
+          <PodcastTranscriptView
+            articleId={501}
+            cues={cues}
+            audioTrack={track}
+            translationMode="original"
+            translatedBlocks={{}}
+            scrollContainerRef={scrollRef}
+          />
+        </div>,
+      );
+
+      const search = screen.getByRole("searchbox");
+      fireEvent.change(search, { target: { value: "synchronized" } });
+      // Before 150ms debounce elapses, search count has not matched yet.
+      expect(screen.getByText("0/0")).toBeTruthy();
+
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.getByText("1/1")).toBeTruthy();
+
+      // Clicking Clear resets query and match count immediately without waiting 150ms.
+      fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+      expect((search as HTMLInputElement).value).toBe("");
+      expect(screen.queryByText("1/1")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
