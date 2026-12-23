@@ -13,9 +13,11 @@ name: Build
 
 on:
   # Every code commit, on every branch (`**` covers branch names with slashes).
-  # Tag pushes are excluded — the Release workflow owns those. Docs-only pushes
-  # skip the build entirely: nothing in dist/bundles depends on them, and each
-  # pushed leg is another chance to lose a hosted macOS runner (see retry.yml).
+  # Tag pushes are excluded — the Release workflow owns those. Pushes touching
+  # only docs, unrelated CI workflows, maintenance scripts, linter config, or
+  # repo metadata skip the build entirely: nothing in dist/bundles depends on
+  # them, and each pushed leg is another chance to lose a hosted macOS runner
+  # (see retry.yml).
   push:
     # Exclude PR screenshot asset branches alongside tags; GitHub Actions
     # forbids combining `branches` and `branches-ignore`, so use negation here.
@@ -27,7 +29,22 @@ on:
       - "skills/**"
       - "crates/papr-cli/**"
       - "extension/**"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/retry.yml"
+      - ".github/workflows/cache-prune.yml"
+      - ".github/workflows/release.yml"
+      - ".github/dependabot.yml"
       - "scripts/check-design-tokens.mjs"
+      - "scripts/check-workflow-pinning.py"
+      - "scripts/finalize-updater.py"
+      - "scripts/prune-actions-caches.py"
+      - "scripts/test_prune_actions_caches.py"
+      - "scripts/test_select_macos_runner.py"
+      - "scripts/gen-tray-icon.mjs"
+      - "scripts/update-rsshub-catalog.mjs"
+      - "biome.json"
+      - ".gitignore"
+      - "LICENSE"
   workflow_dispatch:
     inputs:
       platforms:
