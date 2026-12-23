@@ -84,7 +84,7 @@
   },
   "addFeed": {
     "title": "添加订阅源",
-    "hint": "粘贴订阅源地址、网站地址，或 YouTube / Reddit / Mastodon 链接 — Papr 会自动处理。",
+    "hint": "粘贴订阅源地址、网站地址，或 YouTube / Reddit / Mastodon / Bluesky / GitHub / ArXiv / Bilibili 链接 — Papr 会自动处理。",
     "urlLabel": "订阅源或网站地址",
     "folderLabel": "文件夹",
     "noFolder": "不归入文件夹",

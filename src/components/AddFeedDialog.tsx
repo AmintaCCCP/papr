@@ -20,6 +20,10 @@ import type {
 } from "../types";
 import CustomScriptGuide from "./CustomScriptGuide";
 import { ExplorePanel } from "./ExploreDialog";
+import FeedPreviewList from "./FeedPreviewList";
+import HtmlSelectorFields, {
+  type HtmlSelectorField,
+} from "./HtmlSelectorFields";
 import Icon from "./Icon";
 import { RsshubMarketplacePanel } from "./RsshubMarketplaceDialog";
 
@@ -377,8 +381,33 @@ export default function AddFeedDialog({
     runHtmlPreview(nextRecipe.targetUrl, nextRecipe);
   };
 
-  const editHtmlField = (setter: (v: string) => void) => (v: string) => {
-    setter(v);
+  const handleHtmlSelectorChange = (
+    field: HtmlSelectorField,
+    value: string,
+  ) => {
+    switch (field) {
+      case "itemSelector":
+        setHtmlItemSel(value);
+        break;
+      case "titleSelector":
+        setHtmlTitleSel(value);
+        break;
+      case "linkSelector":
+        setHtmlLinkSel(value);
+        break;
+      case "linkAttr":
+        setHtmlLinkAttr(value);
+        break;
+      case "summarySelector":
+        setHtmlSummarySel(value);
+        break;
+      case "dateSelector":
+        setHtmlDateSel(value);
+        break;
+      case "imageSelector":
+        setHtmlImageSel(value);
+        break;
+    }
     setHtmlRecipeDirty(true);
     addHtmlFeed.reset();
   };
@@ -1106,115 +1135,18 @@ export default function AddFeedDialog({
                     </div>
                   )}
 
-                  <div className="html-selector-grid">
-                    <label className="html-field">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlItemSelectorLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t("addFeed.htmlItemSelectorPlaceholder")}
-                        {...NO_AUTOCORRECT}
-                        value={htmlItemSel}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlItemSel)(e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="html-field">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlTitleSelectorLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t("addFeed.htmlTitleSelectorPlaceholder")}
-                        {...NO_AUTOCORRECT}
-                        value={htmlTitleSel}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlTitleSel)(e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="html-field">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlLinkSelectorLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t("addFeed.htmlLinkSelectorPlaceholder")}
-                        {...NO_AUTOCORRECT}
-                        value={htmlLinkSel}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlLinkSel)(e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="html-field">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlLinkAttrLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t("addFeed.htmlLinkAttrPlaceholder")}
-                        {...NO_AUTOCORRECT}
-                        value={htmlLinkAttr}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlLinkAttr)(e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="html-field">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlSummarySelectorLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t(
-                          "addFeed.htmlSummarySelectorPlaceholder",
-                        )}
-                        {...NO_AUTOCORRECT}
-                        value={htmlSummarySel}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlSummarySel)(e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="html-field">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlDateSelectorLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t("addFeed.htmlDateSelectorPlaceholder")}
-                        {...NO_AUTOCORRECT}
-                        value={htmlDateSel}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlDateSel)(e.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="html-field html-field-wide">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlImageSelectorLabel")}
-                      </span>
-                      <input
-                        className="modal-input html-mono-input"
-                        type="text"
-                        placeholder={t("addFeed.htmlImageSelectorPlaceholder")}
-                        {...NO_AUTOCORRECT}
-                        value={htmlImageSel}
-                        onChange={(e) =>
-                          editHtmlField(setHtmlImageSel)(e.target.value)
-                        }
-                      />
-                    </label>
-                  </div>
+                  <HtmlSelectorFields
+                    values={{
+                      itemSelector: htmlItemSel,
+                      titleSelector: htmlTitleSel,
+                      linkSelector: htmlLinkSel,
+                      linkAttr: htmlLinkAttr,
+                      summarySelector: htmlSummarySel,
+                      dateSelector: htmlDateSel,
+                      imageSelector: htmlImageSel,
+                    }}
+                    onChange={handleHtmlSelectorChange}
+                  />
 
                   {previewHtml.isError && (
                     <div className="modal-error">
@@ -1263,36 +1195,7 @@ export default function AddFeedDialog({
                         : t("addFeed.htmlPreviewZero")}
                     </div>
                   ) : (
-                    <div className="html-preview-list">
-                      {htmlPreview.samples.slice(0, 5).map((item, idx) => (
-                        <div
-                          // biome-ignore lint/suspicious/noArrayIndexKey: preview items may share URLs or lack unique IDs
-                          key={`${idx}-${item.url ?? item.title}`}
-                          className="html-preview-item"
-                        >
-                          <div className="html-preview-title">{item.title}</div>
-                          {(item.publishedAt || item.url) && (
-                            <div className="html-preview-meta">
-                              {item.publishedAt && (
-                                <span className="html-preview-date">
-                                  {item.publishedAt}
-                                </span>
-                              )}
-                              {item.url && (
-                                <span className="html-preview-url">
-                                  {item.url}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          {item.summary && (
-                            <p className="html-preview-summary">
-                              {item.summary}
-                            </p>
-                          )}
-                        </div>
-                      ))}
-                    </div>
+                    <FeedPreviewList items={htmlPreview.samples} />
                   )}
                 </div>
               </div>
@@ -1544,40 +1447,7 @@ export default function AddFeedDialog({
                           {t("addFeed.scriptPreviewEmpty")}
                         </div>
                       ) : (
-                        <div className="html-preview-list">
-                          {scriptPreview.samples
-                            .slice(0, 5)
-                            .map((item, idx) => (
-                              <div
-                                // biome-ignore lint/suspicious/noArrayIndexKey: preview items may share URLs or lack unique IDs
-                                key={`${idx}-${item.url ?? item.title}`}
-                                className="html-preview-item"
-                              >
-                                <div className="html-preview-title">
-                                  {item.title}
-                                </div>
-                                {(item.publishedAt || item.url) && (
-                                  <div className="html-preview-meta">
-                                    {item.publishedAt && (
-                                      <span className="html-preview-date">
-                                        {item.publishedAt}
-                                      </span>
-                                    )}
-                                    {item.url && (
-                                      <span className="html-preview-url">
-                                        {item.url}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                                {item.summary && (
-                                  <p className="html-preview-summary">
-                                    {item.summary}
-                                  </p>
-                                )}
-                              </div>
-                            ))}
-                        </div>
+                        <FeedPreviewList items={scriptPreview.samples} />
                       )}
                     </div>
                   </div>
