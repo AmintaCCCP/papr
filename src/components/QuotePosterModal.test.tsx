@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -8,8 +9,17 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import * as quotePosterCanvas from "../lib/quotePosterCanvas";
 import * as save from "../lib/save";
 import QuotePosterModal from "./QuotePosterModal";
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 function mockCanvasApi() {
   const ctx = {
@@ -45,6 +55,7 @@ describe("QuotePosterModal", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    Reflect.deleteProperty(document, "fonts");
   });
 
   it("updates canvas dimensions on aspect ratio switch, toggles note, copies PNG, and saves PNG", async () => {
@@ -115,5 +126,122 @@ describe("QuotePosterModal", () => {
     // Escape closes the modal
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("redraws after template fonts load and cancels stale async renders on template switch", async () => {
+    mockCanvasApi();
+    const renderSpy = vi.spyOn(quotePosterCanvas, "renderQuotePoster");
+    const firstFontLoad = createDeferred<void>();
+    const secondFontLoad = createDeferred<void>();
+
+    const fontSpy = vi
+      .spyOn(quotePosterCanvas, "ensurePosterFontsLoaded")
+      .mockImplementationOnce(() => firstFontLoad.promise)
+      .mockImplementationOnce(() => secondFontLoad.promise);
+
+    render(
+      <QuotePosterModal
+        input={{
+          quote: "Typography is what language looks like.",
+          articleTitle: "Type Matters",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Initial synchronous render ran immediately for warm-folio
+    expect(renderSpy).toHaveBeenCalledTimes(1);
+    expect(renderSpy.mock.calls[0][2].templateId).toBe("warm-folio");
+    expect(fontSpy).toHaveBeenCalledWith("warm-folio");
+
+    // Switch to Broadsheet before warm-folio fonts resolve
+    fireEvent.click(screen.getByRole("button", { name: "Broadsheet" }));
+    expect(renderSpy).toHaveBeenCalledTimes(2);
+    expect(renderSpy.mock.calls[1][2].templateId).toBe("broadsheet");
+    expect(fontSpy).toHaveBeenCalledWith("broadsheet");
+
+    // Resolving the stale warm-folio font promise must NOT trigger a redraw
+    await act(async () => {
+      firstFontLoad.resolve();
+      await firstFontLoad.promise;
+    });
+    expect(renderSpy).toHaveBeenCalledTimes(2);
+
+    // Resolving the active broadsheet font promise DOES trigger a redraw
+    await act(async () => {
+      secondFontLoad.resolve();
+      await secondFontLoad.promise;
+    });
+    await waitFor(() => expect(renderSpy).toHaveBeenCalledTimes(3));
+    expect(renderSpy.mock.calls[2][2].templateId).toBe("broadsheet");
+  });
+
+  it("awaits template font loading and redraws before encoding PNG on Copy and Save", async () => {
+    mockCanvasApi();
+    const clipboardWrite = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { write: clipboardWrite },
+      configurable: true,
+    });
+    class FakeClipboardItem {
+      items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+
+    const saveBinSpy = vi.spyOn(save, "saveBinaryFile").mockResolvedValue(true);
+    const renderSpy = vi.spyOn(quotePosterCanvas, "renderQuotePoster");
+
+    const mountFonts = createDeferred<void>();
+    const copyFonts = createDeferred<void>();
+    const saveFonts = createDeferred<void>();
+
+    vi.spyOn(quotePosterCanvas, "ensurePosterFontsLoaded")
+      .mockImplementationOnce(() => mountFonts.promise)
+      .mockImplementationOnce(() => copyFonts.promise)
+      .mockImplementationOnce(() => saveFonts.promise);
+
+    render(
+      <QuotePosterModal
+        input={{
+          quote: "Wait for fonts before exporting.",
+          articleTitle: "Export Fidelity",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Let mount font load settle
+    await act(async () => {
+      mountFonts.resolve();
+      await mountFonts.promise;
+    });
+    await waitFor(() => expect(renderSpy).toHaveBeenCalledTimes(2));
+
+    // Trigger Copy PNG: must not write to clipboard until fonts finish loading
+    fireEvent.click(screen.getByRole("button", { name: "Copy PNG" }));
+    expect(clipboardWrite).not.toHaveBeenCalled();
+    expect(renderSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      copyFonts.resolve();
+      await copyFonts.promise;
+    });
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledTimes(1));
+    expect(renderSpy).toHaveBeenCalledTimes(3);
+
+    // Trigger Save PNG: must not save until fonts finish loading
+    fireEvent.click(screen.getByRole("button", { name: "Save PNG" }));
+    expect(saveBinSpy).not.toHaveBeenCalled();
+    expect(renderSpy).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      saveFonts.resolve();
+      await saveFonts.promise;
+    });
+    await waitFor(() => expect(saveBinSpy).toHaveBeenCalledTimes(1));
+    expect(renderSpy).toHaveBeenCalledTimes(4);
   });
 });

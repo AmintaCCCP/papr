@@ -433,21 +433,27 @@ export function wrapPosterText(
       const candidate = current + token;
       if (ctx.measureText(candidate).width <= maxWidth) {
         current = candidate;
-      } else if (!current) {
-        // Hard-break an overly long single word/URL.
-        let chunk = "";
-        for (const ch of token) {
-          if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
-            lines.push(chunk);
-            chunk = ch;
-          } else {
-            chunk += ch;
-          }
-        }
-        current = chunk;
       } else {
-        lines.push(current.trimEnd());
-        current = token === " " ? "" : token;
+        if (current) {
+          lines.push(current.trimEnd());
+          current = "";
+        }
+        if (token === " ") continue;
+        if (ctx.measureText(token).width <= maxWidth) {
+          current = token;
+        } else {
+          // Hard-break an overly long single word/URL even if it appeared mid-line.
+          let chunk = "";
+          for (const ch of token) {
+            if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        }
       }
     }
     if (current.trimEnd()) {
@@ -456,6 +462,85 @@ export function wrapPosterText(
   }
 
   return lines.length > 0 ? lines : [""];
+}
+
+function appendEllipsisToFit(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+): string {
+  const ellipsis = "…";
+  if (maxWidth <= 0) return "";
+  if (ctx.measureText(ellipsis).width > maxWidth) return "";
+  const chars = Array.from(text.replace(/[….\s]+$/, ""));
+  while (chars.length > 0) {
+    const candidate = `${chars.join("").replace(/[….\s]+$/, "")}${ellipsis}`;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      return candidate;
+    }
+    chars.pop();
+  }
+  return ellipsis;
+}
+
+/** Truncate a single line of text with an ellipsis so it fits within `maxWidth`. */
+export function truncatePosterLine(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+): string {
+  if (maxWidth <= 0) return "";
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  return appendEllipsisToFit(ctx, text, maxWidth);
+}
+
+function clampPosterLines(
+  ctx: CanvasRenderingContext2D,
+  lines: string[],
+  maxLines: number,
+  maxWidth: number,
+): string[] {
+  if (maxLines <= 0) return [];
+  if (lines.length <= maxLines) return lines;
+  const clamped = lines.slice(0, maxLines);
+  clamped[clamped.length - 1] = appendEllipsisToFit(
+    ctx,
+    clamped[clamped.length - 1] ?? "",
+    maxWidth,
+  );
+  return clamped;
+}
+
+/** Ensure bundled web fonts used by a poster template are loaded before drawing. */
+export async function ensurePosterFontsLoaded(
+  templateId: string,
+): Promise<void> {
+  if (typeof document === "undefined") return;
+  const fontSet = document.fonts;
+  if (!fontSet) return;
+
+  const tpl = getPosterTemplate(templateId);
+  const italicPrefix = tpl.quoteItalic ? "italic " : "";
+  const specs = new Set<string>([
+    `${italicPrefix}${tpl.quoteWeight} 24px ${tpl.quoteFont}`,
+    `500 13px ${tpl.metaFont}`,
+    `400 13px ${tpl.metaFont}`,
+    `600 11px ${FONT_MONO}`,
+  ]);
+  if (tpl.motif === "quote-glyph") {
+    specs.add(`600 96px ${FONT_SERIF}`);
+  }
+
+  try {
+    if (typeof fontSet.load === "function") {
+      await Promise.allSettled(Array.from(specs, (spec) => fontSet.load(spec)));
+    }
+    if (fontSet.ready) {
+      await fontSet.ready;
+    }
+  } catch {
+    // Gracefully fall back to available fonts if the Font Loading API rejects.
+  }
 }
 
 function drawRoundedRect(
@@ -641,9 +726,15 @@ export function renderQuotePoster(
   const metaLine = [feedPart, dateText].filter(Boolean).join(" · ");
   const titleText = input.articleTitle?.trim() || "";
 
+  const titleMaxWidth = contentWidth - 64;
   ctx.font = `500 13px ${tpl.metaFont}`;
   const titleLines = titleText
-    ? wrapPosterText(ctx, titleText, contentWidth - 64).slice(0, 2)
+    ? clampPosterLines(
+        ctx,
+        wrapPosterText(ctx, titleText, titleMaxWidth),
+        2,
+        titleMaxWidth,
+      )
     : [];
 
   const footerHeight =
@@ -655,9 +746,25 @@ export function renderQuotePoster(
   const trimmedNote = options.showNote ? (input.note?.trim() ?? "") : "";
   const quoteText = input.quote.trim() || "—";
 
+  // Pre-compute optional note lines and exact rendered height so quote sizing reserves enough room.
+  const noteMaxWidth = contentWidth - 20;
+  let noteLines: string[] = [];
+  if (trimmedNote) {
+    ctx.font = `400 13px ${tpl.metaFont}`;
+    noteLines = clampPosterLines(
+      ctx,
+      wrapPosterText(ctx, trimmedNote, noteMaxWidth),
+      4,
+      noteMaxWidth,
+    );
+  }
+  const noteGap = noteLines.length > 0 ? 16 : 0;
+  const noteBoxH = noteLines.length > 0 ? noteLines.length * 19 + 14 : 0;
+  const noteBlockH = noteGap + noteBoxH;
+
   // Adaptive quote typography based on length and aspect ratio.
   const topAnchor = pad + (options.aspectRatio === "16:9" ? 26 : 44);
-  const availableBodyH = Math.max(120, footerTop - topAnchor - 20);
+  const availableBodyH = Math.max(0, footerTop - topAnchor - 20);
 
   let fontSize = options.aspectRatio === "16:9" ? 25 : 27;
   if (quoteText.length > 260) fontSize = 18;
@@ -665,50 +772,35 @@ export function renderQuotePoster(
   else if (quoteText.length > 110) fontSize = 23;
 
   const italicPrefix = tpl.quoteItalic ? "italic " : "";
+  const minQuoteFontSize = 14;
   let quoteLines: string[] = [];
-  let lineHeight = Math.round(fontSize * 1.52);
+  let lineHeight = Math.round(fontSize * 1.5);
 
-  while (fontSize >= 14) {
+  while (fontSize >= minQuoteFontSize) {
     ctx.font = `${italicPrefix}${tpl.quoteWeight} ${fontSize}px ${tpl.quoteFont}`;
     lineHeight = Math.round(fontSize * 1.5);
     quoteLines = wrapPosterText(ctx, quoteText, contentWidth);
 
-    let noteHeight = 0;
-    if (trimmedNote) {
-      ctx.font = `400 13px ${tpl.metaFont}`;
-      const noteLines = wrapPosterText(
-        ctx,
-        trimmedNote,
-        contentWidth - 20,
-      ).slice(0, 4);
-      noteHeight = 20 + noteLines.length * 19 + 16;
-    }
-
-    if (quoteLines.length * lineHeight + noteHeight <= availableBodyH) {
+    if (
+      quoteLines.length * lineHeight + noteBlockH <= availableBodyH ||
+      fontSize === minQuoteFontSize
+    ) {
       break;
     }
     fontSize -= 1;
   }
 
   // Clamp overflow lines with ellipsis if an exceptionally long quote still exceeds height.
-  const noteReserve = trimmedNote ? 86 : 0;
   const maxQuoteLines = Math.max(
-    2,
-    Math.floor((availableBodyH - noteReserve) / lineHeight),
+    0,
+    Math.floor((availableBodyH - noteBlockH) / lineHeight),
   );
   if (quoteLines.length > maxQuoteLines) {
-    quoteLines = quoteLines.slice(0, maxQuoteLines);
-    const last = quoteLines[quoteLines.length - 1] ?? "";
-    quoteLines[quoteLines.length - 1] = `${last.replace(/[….\s]+$/, "")}…`;
+    ctx.font = `${italicPrefix}${tpl.quoteWeight} ${fontSize}px ${tpl.quoteFont}`;
+    quoteLines = clampPosterLines(ctx, quoteLines, maxQuoteLines, contentWidth);
   }
 
   // Vertically balance quote + note within the reading zone.
-  let noteLines: string[] = [];
-  if (trimmedNote) {
-    ctx.font = `400 13px ${tpl.metaFont}`;
-    noteLines = wrapPosterText(ctx, trimmedNote, contentWidth - 20).slice(0, 4);
-  }
-  const noteBlockH = noteLines.length > 0 ? 18 + noteLines.length * 19 + 14 : 0;
   const totalBlockH = quoteLines.length * lineHeight + noteBlockH;
   const startY =
     topAnchor + Math.max(0, Math.floor((availableBodyH - totalBlockH) * 0.42));
@@ -725,8 +817,7 @@ export function renderQuotePoster(
 
   // Draw optional personal note callout
   if (noteLines.length > 0) {
-    const noteY = y + 16;
-    const noteBoxH = noteLines.length * 19 + 14;
+    const noteY = y + noteGap;
     ctx.fillStyle = tpl.accent;
     ctx.fillRect(contentX, noteY, 3, noteBoxH);
 
@@ -747,6 +838,11 @@ export function renderQuotePoster(
   ctx.lineTo(w - pad, footerTop);
   ctx.stroke();
 
+  // Measure Papr colophon first so metaLine can reserve space when no title is shown.
+  const brand = "PAPR";
+  ctx.font = `600 11px ${FONT_MONO}`;
+  const bw = ctx.measureText(brand).width;
+
   let fy = footerTop + 14;
   if (titleLines.length > 0) {
     ctx.fillStyle = tpl.ink;
@@ -760,14 +856,16 @@ export function renderQuotePoster(
   if (metaLine) {
     ctx.fillStyle = tpl.muted;
     ctx.font = `400 11.5px ${tpl.metaFont}`;
-    ctx.fillText(metaLine, contentX, fy);
+    const metaMaxWidth =
+      titleLines.length > 0
+        ? contentWidth
+        : Math.max(0, contentWidth - Math.max(64, Math.ceil(bw) + 16));
+    ctx.fillText(truncatePosterLine(ctx, metaLine, metaMaxWidth), contentX, fy);
   }
 
   // Subtle Papr colophon on bottom-right
   ctx.fillStyle = tpl.accent;
   ctx.font = `600 11px ${FONT_MONO}`;
-  const brand = "PAPR";
-  const bw = ctx.measureText(brand).width;
   ctx.fillText(brand, w - pad - bw, footerTop + 15);
 
   ctx.restore();
