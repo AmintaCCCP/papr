@@ -118,13 +118,13 @@ jobs:
           # cancelled mid-run still lists the steps it completed before the
           # cancellation landed. Only the former is a runner-acquisition loss
           # worth retrying — the latter is concurrency or a manual cancel.
-          cancelled=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "cancelled")] | length')
-          lost=$(echo "$jobs" | jq '
+          cancelled=$(printf '%s' "$jobs" | jq '[.jobs[] | select(.conclusion == "cancelled")] | length')
+          lost_jobs=$(printf '%s' "$jobs" | jq '
             [.jobs[]
              | select(.conclusion == "cancelled"
                       and ((.name // "") | startswith("Probe ") | not)
-                      and ([.steps[]? | select(.conclusion == "success")] | length) == 0)]
-            | length')
+                      and ([.steps[]? | select(.conclusion == "success")] | length) == 0)]')
+          lost=$(printf '%s' "$lost_jobs" | jq 'length')
           if [ "$cancelled" -eq 0 ]; then
             echo "no cancelled jobs — real failure, not a runner acquisition loss"
             exit 0
@@ -133,6 +133,29 @@ jobs:
             echo "::notice::$cancelled cancelled job(s) had executed steps — concurrency or manual cancellation, not a runner acquisition loss"
             exit 0
           fi
-          echo "::notice::$lost of $cancelled cancelled job(s) ran zero steps — runner never acquired; retrying failed jobs once"
-          gh run rerun "$RUN_ID" --repo "$REPO" --failed \
-            || gh run rerun "$RUN_ID" --repo "$REPO"
+
+          lost_macos=$(printf '%s' "$lost_jobs" | jq '
+            [.[]
+             | select(((.name // "") | startswith("build-macos"))
+                      or ((.name // "") | startswith("release-macos")))]
+            | length')
+          lost_other=$((lost - lost_macos))
+          select_job_id=$(printf '%s' "$jobs" | jq -r '
+            [.jobs[]
+             | select(.name == "select-macos-runner" and (.id | type == "number"))
+             | .id]
+            | first // empty')
+
+          # When only macOS legs lost their runner, re-run `select-macos-runner`
+          # by job ID so it re-probes healthy pools and rotates its fallback
+          # seed on the incremented GITHUB_RUN_ATTEMPT while keeping succeeded
+          # non-macOS jobs cached.
+          if [ "$lost_macos" -gt 0 ] && [ "$lost_other" -eq 0 ] && [[ "$select_job_id" =~ ^[0-9]+$ ]]; then
+            echo "::notice::$lost of $cancelled cancelled job(s) ran zero steps (macOS-only); re-running select-macos-runner job $select_job_id to re-probe macOS runner pools"
+            gh run rerun "$RUN_ID" --repo "$REPO" --job "$select_job_id" \
+              || gh run rerun "$RUN_ID" --repo "$REPO"
+          else
+            echo "::notice::$lost of $cancelled cancelled job(s) ran zero steps (macos=$lost_macos, other=$lost_other, select_job_id=${select_job_id:-none}); retrying failed jobs once"
+            gh run rerun "$RUN_ID" --repo "$REPO" --failed \
+              || gh run rerun "$RUN_ID" --repo "$REPO"
+          fi
