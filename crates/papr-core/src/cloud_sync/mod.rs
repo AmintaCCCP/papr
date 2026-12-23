@@ -390,14 +390,16 @@ pub async fn test_connection(
 /// Validate and persist cloud-sync configuration into dedicated `cloud_sync_*` keys.
 pub async fn save_config(db: &DbPool, input: CloudSyncConfigInput) -> AppResult<CloudSyncStatus> {
     // Pre-validate URL/path before writing settings.
+    if matches!(input.provider, CloudSyncProvider::Webdav) {
+        let url = require_trimmed_field(input.webdav_url.as_deref(), "WebDAV URL is required")?;
+        let _ = validate_webdav_url(url, input.allow_insecure_http)?;
+    }
     match validate_provider_config(&input)? {
         ValidatedProviderConfig::None => {}
         ValidatedProviderConfig::Folder { path } => {
             let _ = LocalFolderTransport::new(PathBuf::from(path))?;
         }
-        ValidatedProviderConfig::Webdav { url, .. } => {
-            let _ = validate_webdav_url(url, input.allow_insecure_http)?;
-        }
+        ValidatedProviderConfig::Webdav { .. } => {}
     }
 
     db.write_mut(move |conn| -> AppResult<()> {
