@@ -7,6 +7,7 @@ import {
   canvasToPngBlob,
   canvasToPngBytes,
   defaultPosterFilename,
+  ensurePosterFontsLoaded,
   getPosterAspectPreset,
   POSTER_ASPECT_PRESETS,
   POSTER_STYLE_GROUPS,
@@ -57,15 +58,29 @@ export default function QuotePosterModal({
   );
 
   // Re-render the 2x offline canvas whenever inputs or controls change.
+  // Draw synchronously first for immediate canvas sizing, then redraw once template fonts finish loading.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    renderQuotePoster(canvas, input, {
+    const renderOptions = {
       templateId,
       aspectRatio,
       showNote: hasNote && showNote,
       scale: 2,
+    };
+    renderQuotePoster(canvas, input, renderOptions);
+
+    let cancelled = false;
+    void ensurePosterFontsLoaded(templateId).then(() => {
+      if (cancelled) return;
+      const currentCanvas = canvasRef.current;
+      if (!currentCanvas) return;
+      renderQuotePoster(currentCanvas, input, renderOptions);
     });
+
+    return () => {
+      cancelled = true;
+    };
   }, [input, templateId, aspectRatio, hasNote, showNote]);
 
   const preset = getPosterAspectPreset(aspectRatio);
@@ -81,7 +96,16 @@ export default function QuotePosterModal({
     if (!canvas || busy) return;
     setBusy("copy");
     try {
-      const blob = await canvasToPngBlob(canvas);
+      await ensurePosterFontsLoaded(templateId);
+      const currentCanvas = canvasRef.current;
+      if (!currentCanvas) return;
+      renderQuotePoster(currentCanvas, input, {
+        templateId,
+        aspectRatio,
+        showNote: hasNote && showNote,
+        scale: 2,
+      });
+      const blob = await canvasToPngBlob(currentCanvas);
       if (
         typeof navigator.clipboard?.write === "function" &&
         typeof ClipboardItem !== "undefined"
@@ -105,7 +129,16 @@ export default function QuotePosterModal({
     if (!canvas || busy) return;
     setBusy("save");
     try {
-      const bytes = await canvasToPngBytes(canvas);
+      await ensurePosterFontsLoaded(templateId);
+      const currentCanvas = canvasRef.current;
+      if (!currentCanvas) return;
+      renderQuotePoster(currentCanvas, input, {
+        templateId,
+        aspectRatio,
+        showNote: hasNote && showNote,
+        scale: 2,
+      });
+      const bytes = await canvasToPngBytes(currentCanvas);
       const filename = defaultPosterFilename(input.articleTitle, templateId);
       const saved = await saveBinaryFile(bytes, filename, "PNG Image", ["png"]);
       if (saved) {
