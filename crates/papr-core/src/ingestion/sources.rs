@@ -380,21 +380,28 @@ fn is_github_reserved_owner(owner: &str) -> bool {
     matches!(
         owner.to_ascii_lowercase().as_str(),
         "about"
+            | "account"
             | "actions"
             | "apps"
+            | "blog"
             | "codespaces"
             | "collections"
             | "contact"
             | "copilot"
             | "customer-stories"
             | "dashboard"
+            | "developer"
             | "discussions"
+            | "downloads"
             | "enterprise"
             | "events"
             | "explore"
             | "features"
             | "feed"
             | "feeds"
+            | "gist"
+            | "help"
+            | "home"
             | "issues"
             | "join"
             | "login"
@@ -402,6 +409,7 @@ fn is_github_reserved_owner(owner: &str) -> bool {
             | "mobile"
             | "new"
             | "notifications"
+            | "oauth"
             | "organizations"
             | "orgs"
             | "pricing"
@@ -410,15 +418,19 @@ fn is_github_reserved_owner(owner: &str) -> bool {
             | "resources"
             | "search"
             | "security"
+            | "session"
             | "settings"
             | "signup"
             | "site"
             | "solutions"
             | "sponsors"
             | "stars"
+            | "status"
+            | "support"
             | "team"
             | "topics"
             | "trending"
+            | "users"
             | "watching"
             | "why-github"
     )
@@ -439,6 +451,13 @@ fn is_github_repo(repo: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// A pasted clone URL (`github.com/<owner>/<repo>.git`) must not carry the
+/// `.git` suffix into the `.atom` path — GitHub 404s on `<repo>.git/releases.atom`.
+fn github_repo_segment(repo: &str) -> Option<&str> {
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    is_github_repo(repo).then_some(repo)
+}
+
 /// Recognize GitHub user, repository, releases, tags, and commits URLs and
 /// rewrite them to their built-in `.atom` feeds.
 fn normalize_github(host: &str, path: &str) -> Option<String> {
@@ -453,20 +472,25 @@ fn normalize_github(host: &str, path: &str) -> Option<String> {
     match segments.as_slice() {
         [owner] if is_github_owner(owner) => Some(format!("https://github.com/{owner}.atom")),
         [owner, repo] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
             Some(format!("https://github.com/{owner}/{repo}/releases.atom"))
         }
         [owner, repo, "releases"] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
             Some(format!("https://github.com/{owner}/{repo}/releases.atom"))
         }
         [owner, repo, "tags"] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
             Some(format!("https://github.com/{owner}/{repo}/tags.atom"))
         }
         [owner, repo, "commits"] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
             Some(format!("https://github.com/{owner}/{repo}/commits.atom"))
         }
         [owner, repo, "commits", rest @ ..]
             if !rest.is_empty() && is_github_owner(owner) && is_github_repo(repo) =>
         {
+            let repo = github_repo_segment(repo)?;
             let branch = rest.join("/");
             Some(format!(
                 "https://github.com/{owner}/{repo}/commits/{branch}.atom"
@@ -1084,6 +1108,15 @@ mod tests {
                 "https://github.com/torvalds.atom",
             ),
             ("github.com/torvalds/", "https://github.com/torvalds.atom"),
+            // A clone URL must not carry `.git` into the feed path.
+            (
+                "https://github.com/rust-lang/rust.git",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust.git/commits/main",
+                "https://github.com/rust-lang/rust/commits/main.atom",
+            ),
         ];
         for (input, expected) in cases {
             let (url, st) = feed(normalize_source(input));
@@ -1105,6 +1138,22 @@ mod tests {
             "https://github.com/trending",
             "https://github.com/topics/rust",
             "https://github.com/",
+            // Site pages that are not user/org profiles.
+            "https://github.com/gist",
+            "https://github.com/blog",
+            "https://github.com/developer",
+            "https://github.com/users",
+            "https://github.com/status",
+            "https://github.com/account",
+            "https://github.com/session",
+            "https://github.com/home",
+            "https://github.com/help",
+            "https://github.com/support",
+            "https://github.com/downloads",
+            "https://github.com/oauth",
+            // Already-subscribed owner feeds must stay untouched.
+            "https://github.com/gist.atom",
+            "https://github.com/users.atom",
         ] {
             assert_eq!(normalize_source(input), Normalized::Untouched, "{input}");
         }

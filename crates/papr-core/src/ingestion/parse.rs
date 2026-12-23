@@ -371,10 +371,15 @@ fn is_old_arxiv_number(num: &str) -> bool {
 }
 
 fn arxiv_paper_links_html(id: &str) -> String {
-    let hf_id = strip_arxiv_version(id);
-    format!(
-        r#"<p><strong>arXiv:{id}</strong> · <a href="https://arxiv.org/pdf/{id}">PDF</a> · <a href="https://huggingface.co/papers/{hf_id}">Hugging Face Papers</a></p>"#
-    )
+    let pdf = format!(r#"<a href="https://arxiv.org/pdf/{id}">PDF</a>"#);
+    // Hugging Face Papers only indexes modern `YYMM.NNNNN` ids — a legacy
+    // `<archive>/<YYMMNNN>` id has no page there, so the link would 404.
+    let hf = is_new_arxiv_id(id).then(|| {
+        let hf_id = strip_arxiv_version(id);
+        format!(r#" · <a href="https://huggingface.co/papers/{hf_id}">Hugging Face Papers</a>"#)
+    });
+    let hf = hf.as_deref().unwrap_or("");
+    format!("<p><strong>arXiv:{id}</strong> · {pdf}{hf}</p>")
 }
 
 fn map_entry_with_meta(
@@ -1024,6 +1029,36 @@ mod tests {
         let regular_html = regular.content_html.as_deref().unwrap();
         assert!(!regular_html.contains("huggingface.co/papers"));
         assert!(!regular_html.contains("arxiv.org/pdf"));
+    }
+
+    #[test]
+    fn parse_feed_omits_hf_link_for_legacy_arxiv_ids() {
+        // Hugging Face Papers has no page for a legacy `<archive>/<YYMMNNN>`
+        // id — the link would 404, so it must be omitted.
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>arXiv hep-th</title>
+              <item>
+                <guid>oai:arXiv.org:hep-th/9901001</guid>
+                <title>Legacy Paper</title>
+                <link>https://arxiv.org/abs/hep-th/9901001</link>
+                <description><![CDATA[<p>Abstract text.</p>]]></description>
+              </item>
+            </channel></rss>"#;
+
+        let parsed = super::parse_feed(rss, "https://rss.arxiv.org/rss/hep-th").unwrap();
+        let html = parsed.articles[0]
+            .content_html
+            .as_deref()
+            .expect("arxiv entry should have content_html");
+        assert!(html.contains("arXiv:hep-th/9901001"), "html: {html}");
+        assert!(
+            html.contains(r#"href="https://arxiv.org/pdf/hep-th/9901001""#),
+            "html: {html}"
+        );
+        assert!(
+            !html.contains("huggingface.co/papers"),
+            "legacy ids have no HF Papers page: {html}"
+        );
     }
 
     #[test]
