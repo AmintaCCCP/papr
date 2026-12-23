@@ -223,6 +223,226 @@ enum ClusterOutcome {
     Failed,
 }
 
+enum Stage1BatchOutcome {
+    Clusters(Vec<dedup::ValidatedCluster>),
+    Cancelled,
+    BudgetExceeded,
+    ParseOrIncomplete(AppError),
+}
+
+/// Run synchronous Stage 0.5 feature extraction + `O(M^2 * D)` pairwise vector
+/// calibration on Tokio's blocking thread pool with zero-clone ownership
+/// transfer, dropping `vectors` once the plan is built.
+async fn plan_stage1_batches_blocking(
+    candidates: Vec<db::DedupCandidateRow>,
+    vectors: HashMap<i64, Vec<f32>>,
+    cfg: dedup::PreclusterConfig,
+) -> AppResult<(dedup::PreclusterPlan, Vec<db::DedupCandidateRow>)> {
+    tokio::task::spawn_blocking(move || {
+        let plan = dedup::plan_stage1_batches(&candidates, &vectors, &cfg);
+        drop(vectors);
+        (plan, candidates)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("dedup precluster task failed: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_stage1_config(
+    app: &AppHandle,
+    state: &AppState,
+    bypass_budget_once: bool,
+    first_resolved: &mut Option<crate::commands::ResolvedAiCall>,
+) -> AppResult<Result<crate::commands::ResolvedAiCall, ()>> {
+    if let Some(r) = first_resolved.take() {
+        return Ok(Ok(r));
+    }
+    let app_db = app.clone();
+    match state
+        .db
+        .read(move |conn| {
+            resolve_for_ui(&app_db, conn, AiTaskKind::DedupCluster, bypass_budget_once)
+        })
+        .await
+    {
+        Ok(r) => Ok(Ok(r)),
+        Err(e) if e.code_str() == "aiBudgetExceeded" => Ok(Err(())),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_stage1_call(
+    http: &reqwest::Client,
+    state: &AppState,
+    resolved: &crate::commands::ResolvedAiCall,
+    user_prompt: &str,
+    max_tokens: u32,
+    valid_ids: &HashSet<i64>,
+    cancel: &CancelSignal,
+) -> AppResult<Stage1BatchOutcome> {
+    let stamp = UsageStamp::new(resolved);
+    let outcome = match ai::complete_chat_cancellable(
+        http,
+        &resolved.cfg,
+        dedup::STAGE1_SYSTEM_PROMPT,
+        user_prompt,
+        max_tokens,
+        Some(cancel),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            let status = usage_status(outcome.completed, cancel.is_cancelled());
+            stamp.record_pool(&state.db, outcome.usage, status).await;
+            outcome
+        }
+        Err(e) => {
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
+            return Err(e);
+        }
+    };
+
+    if cancel.is_cancelled() {
+        return Ok(Stage1BatchOutcome::Cancelled);
+    }
+    if !outcome.completed {
+        return Ok(Stage1BatchOutcome::ParseOrIncomplete(AppError::code(
+            "aiDedupIncomplete",
+        )));
+    }
+    match dedup::parse_and_validate_clusters(&outcome.text, valid_ids) {
+        Ok(clusters) => Ok(Stage1BatchOutcome::Clusters(clusters)),
+        Err(e) => Ok(Stage1BatchOutcome::ParseOrIncomplete(e)),
+    }
+}
+
+/// Execute one Stage 1 batch with structured reliability recovery:
+/// 1. Initial call with standard batch prompt.
+/// 2. On truncation or unparseable JSON, 1 automatic retry with an explicit
+///    corrective JSON hint and boosted token cap.
+/// 3. If retry still fails and the batch has >= 4 articles, split the batch
+///    in half and verify each half independently.
+#[allow(clippy::too_many_arguments)]
+async fn verify_stage1_batch_with_recovery(
+    app: &AppHandle,
+    state: &AppState,
+    http: &reqwest::Client,
+    batch_sources: &[db::DedupStage1Candidate],
+    lead_chars: usize,
+    bypass_budget_once: bool,
+    cancel: &CancelSignal,
+    first_resolved: &mut Option<crate::commands::ResolvedAiCall>,
+) -> AppResult<Stage1BatchOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(Stage1BatchOutcome::Cancelled);
+    }
+    let resolved =
+        match resolve_stage1_config(app, state, bypass_budget_once, first_resolved).await? {
+            Ok(r) => r,
+            Err(()) => return Ok(Stage1BatchOutcome::BudgetExceeded),
+        };
+
+    let valid_ids: HashSet<i64> = batch_sources.iter().map(|c| c.id).collect();
+    let base_tokens = dedup::stage1_batch_max_tokens(batch_sources.len());
+    let prompt = dedup::build_stage1_batch_prompt(batch_sources, lead_chars);
+
+    let first = execute_stage1_call(
+        http,
+        state,
+        &resolved,
+        &prompt,
+        base_tokens,
+        &valid_ids,
+        cancel,
+    )
+    .await?;
+    let first_err = match first {
+        Stage1BatchOutcome::ParseOrIncomplete(e) => e,
+        other => return Ok(other),
+    };
+
+    if cancel.is_cancelled() {
+        return Ok(Stage1BatchOutcome::Cancelled);
+    }
+
+    // Automatic corrective retry (1 attempt) with boosted token budget.
+    let retry_resolved =
+        match resolve_stage1_config(app, state, bypass_budget_once, &mut None).await? {
+            Ok(r) => r,
+            Err(()) => return Ok(Stage1BatchOutcome::BudgetExceeded),
+        };
+    let retry_tokens = base_tokens
+        .saturating_mul(2)
+        .min(ai::DEDUP_CLUSTER_MAX_TOKENS);
+    let retry_prompt = dedup::build_stage1_retry_prompt(batch_sources, lead_chars);
+    let retry_res = execute_stage1_call(
+        http,
+        state,
+        &retry_resolved,
+        &retry_prompt,
+        retry_tokens,
+        &valid_ids,
+        cancel,
+    )
+    .await?;
+    let retry_err = match retry_res {
+        Stage1BatchOutcome::ParseOrIncomplete(e) => e,
+        other => return Ok(other),
+    };
+
+    // If the batch is large enough, sub-split into two halves to recover from
+    // context/formatting overload on weaker models.
+    if batch_sources.len() >= 4 && !cancel.is_cancelled() {
+        let mid = batch_sources.len() / 2;
+        let mut combined = Vec::new();
+        let mut any_half_ok = false;
+        for half in [&batch_sources[..mid], &batch_sources[mid..]] {
+            if cancel.is_cancelled() {
+                return Ok(Stage1BatchOutcome::Cancelled);
+            }
+            if half.len() < 2 {
+                continue;
+            }
+            let half_resolved =
+                match resolve_stage1_config(app, state, bypass_budget_once, &mut None).await? {
+                    Ok(r) => r,
+                    Err(()) => break,
+                };
+            let half_ids: HashSet<i64> = half.iter().map(|c| c.id).collect();
+            let half_prompt = dedup::build_stage1_batch_prompt(half, lead_chars);
+            let half_tokens = dedup::stage1_batch_max_tokens(half.len());
+            match execute_stage1_call(
+                http,
+                state,
+                &half_resolved,
+                &half_prompt,
+                half_tokens,
+                &half_ids,
+                cancel,
+            )
+            .await?
+            {
+                Stage1BatchOutcome::Clusters(c) => {
+                    any_half_ok = true;
+                    combined.extend(c);
+                }
+                Stage1BatchOutcome::Cancelled => return Ok(Stage1BatchOutcome::Cancelled),
+                Stage1BatchOutcome::BudgetExceeded => break,
+                Stage1BatchOutcome::ParseOrIncomplete(_) => {}
+            }
+        }
+        if any_half_ok {
+            return Ok(Stage1BatchOutcome::Clusters(combined));
+        }
+    }
+
+    let _ = first_err;
+    Ok(Stage1BatchOutcome::ParseOrIncomplete(retry_err))
+}
+
 /// Run the full hybrid AI deduplication pipeline for either desktop or web.
 ///
 /// The caller owns the single-flight `dedup_running` guard and `register_ai_run`
@@ -358,8 +578,13 @@ pub(crate) async fn run_dedup_job(
         return Ok(());
     }
 
-    let plan =
-        dedup::plan_stage1_batches(&candidates, &vectors, &dedup::PreclusterConfig::default());
+    let precluster_cfg = dedup::PreclusterConfig::default();
+    let (plan, candidates) =
+        plan_stage1_batches_blocking(candidates, vectors, precluster_cfg.clone()).await?;
+    if cancel.is_cancelled() {
+        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+        return Ok(());
+    }
     if plan.batches.is_empty() {
         // Every candidate was pruned locally as a high-confidence singleton —
         // zero Stage 1 LLM tokens spent, zero merges needed.
@@ -452,6 +677,8 @@ pub(crate) async fn run_dedup_job(
     let mut batch_clusters: Vec<Vec<dedup::ValidatedCluster>> =
         Vec::with_capacity(plan.batches.len());
     let mut first_resolved = Some(first_stage1_resolved);
+    let mut succeeded_batches = 0usize;
+    let mut last_parse_err: Option<AppError> = None;
 
     for (batch_idx, batch) in plan.batches.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -475,113 +702,139 @@ pub(crate) async fn run_dedup_job(
             continue;
         }
 
-        // Re-resolve per batch so monthly budget caps are enforced across all
-        // Stage 1 batches (a mid-run budget cap stops further Stage 1 batches
-        // without discarding clusters already verified in earlier batches).
-        let stage1_resolved = if let Some(r) = first_resolved.take() {
-            r
-        } else {
-            let app_db = app.clone();
-            match state
-                .db
-                .read(move |conn| {
-                    resolve_for_ui(&app_db, conn, AiTaskKind::DedupCluster, bypass_budget_once)
-                })
-                .await
-            {
-                Ok(r) => r,
-                Err(e) if e.code_str() == "aiBudgetExceeded" && batch_idx > 0 => break,
-                Err(e) => {
-                    let run_id_w = run_id.clone();
-                    state
-                        .db
-                        .write(move |conn| {
-                            let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-                        })
-                        .await;
-                    return Err(e);
-                }
-            }
-        };
-
-        let stage1_stamp = UsageStamp::new(&stage1_resolved);
-        let stage1_outcome = match ai::complete_chat_cancellable(
+        match verify_stage1_batch_with_recovery(
+            &app,
+            &state,
             &http,
-            &stage1_resolved.cfg,
-            dedup::STAGE1_SYSTEM_PROMPT,
-            &dedup::build_stage1_batch_prompt(&batch_sources, batch.lead_chars),
-            dedup::stage1_batch_max_tokens(batch_sources.len()),
-            Some(cancel.as_ref()),
+            &batch_sources,
+            batch.lead_chars,
+            bypass_budget_once,
+            cancel.as_ref(),
+            &mut first_resolved,
         )
         .await
         {
-            Ok(outcome) => {
-                let status = usage_status(outcome.completed, cancel.is_cancelled());
-                stage1_stamp
-                    .record_pool(&state.db, outcome.usage, status)
+            Ok(Stage1BatchOutcome::Clusters(parsed)) => {
+                succeeded_batches += 1;
+                batch_clusters.push(parsed);
+            }
+            Ok(Stage1BatchOutcome::Cancelled) => {
+                let run_id_w = run_id.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
+                    })
                     .await;
-                outcome
+                sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+                return Ok(());
+            }
+            Ok(Stage1BatchOutcome::BudgetExceeded) => {
+                if batch_idx > 0 {
+                    break;
+                }
+                let run_id_w = run_id.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
+                    })
+                    .await;
+                return Err(AppError::code("aiBudgetExceeded"));
+            }
+            Ok(Stage1BatchOutcome::ParseOrIncomplete(e)) => {
+                last_parse_err = Some(e);
             }
             Err(e) => {
                 let run_id_w = run_id.clone();
                 state
                     .db
                     .write(move |conn| {
-                        stage1_stamp.record(conn, ai::TokenUsage::default(), "error");
                         let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
                     })
                     .await;
                 return Err(e);
             }
-        };
-
-        let stage1_cancelled = cancel.is_cancelled();
-        if stage1_cancelled || !stage1_outcome.completed {
-            let status = if stage1_cancelled {
-                "cancelled"
-            } else {
-                "failed"
-            };
-            let run_id_w = run_id.clone();
-            state
-                .db
-                .write(move |conn| {
-                    let _ = db::finish_dedup_run(conn, &run_id_w, status, 0, 0);
-                })
-                .await;
-            sink.on_done(
-                &state,
-                &run_id,
-                candidate_count,
-                0,
-                0,
-                if stage1_cancelled { 0 } else { 1 },
-                stage1_cancelled,
-                None,
-                !stage1_cancelled,
-            );
-            return Ok(());
         }
+    }
 
-        let batch_valid_ids: HashSet<i64> = batch_sources.iter().map(|c| c.id).collect();
-        let parsed =
-            match dedup::parse_and_validate_clusters(&stage1_outcome.text, &batch_valid_ids) {
-                Ok(c) => c,
-                Err(e) => {
+    if succeeded_batches == 0 {
+        let err = last_parse_err.unwrap_or_else(|| AppError::code("aiDedupParseError"));
+        let run_id_w = run_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
+            })
+            .await;
+        return Err(err);
+    }
+
+    let initial_clusters = dedup::merge_validated_clusters(batch_clusters);
+
+    // ── Stage 1.5: cross-batch reconciliation for multi-batch runs ───────────
+    let clusters = if plan.batches.len() > 1 && !cancel.is_cancelled() {
+        let recon_plan = dedup::plan_cross_batch_reconciliation_batches(
+            &plan.batches,
+            &stage1_by_id,
+            &initial_clusters,
+            &precluster_cfg,
+        );
+        let mut recon_clusters: Vec<dedup::ValidatedCluster> = Vec::new();
+        for batch in &recon_plan.batches {
+            if cancel.is_cancelled() {
+                let run_id_w = run_id.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
+                    })
+                    .await;
+                sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+                return Ok(());
+            }
+            let batch_sources: Vec<db::DedupStage1Candidate> = batch
+                .article_ids
+                .iter()
+                .filter_map(|id| recon_plan.candidates.get(id).cloned())
+                .collect();
+            if batch_sources.len() < 2 {
+                continue;
+            }
+            match verify_stage1_batch_with_recovery(
+                &app,
+                &state,
+                &http,
+                &batch_sources,
+                batch.lead_chars,
+                bypass_budget_once,
+                cancel.as_ref(),
+                &mut None,
+            )
+            .await
+            {
+                Ok(Stage1BatchOutcome::Clusters(c)) => recon_clusters.extend(c),
+                Ok(Stage1BatchOutcome::Cancelled) => {
                     let run_id_w = run_id.clone();
                     state
                         .db
                         .write(move |conn| {
-                            let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
+                            let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
                         })
                         .await;
-                    return Err(e);
+                    sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+                    return Ok(());
                 }
-            };
-        batch_clusters.push(parsed);
-    }
-
-    let clusters = dedup::merge_validated_clusters(batch_clusters);
+                Ok(Stage1BatchOutcome::BudgetExceeded) => break,
+                Ok(Stage1BatchOutcome::ParseOrIncomplete(_)) | Err(_) => {
+                    // Best-effort reconciliation: keep all Stage 1 clusters intact.
+                }
+            }
+        }
+        dedup::apply_cross_batch_reconciliation(initial_clusters, recon_clusters)
+    } else {
+        initial_clusters
+    };
     // Stage 1 is over: retain only the shortlisted scan-time identities and
     // drop the lightweight projection before Stage 2 hydration.
     let (shortlisted_ids, stage1_identities) =
@@ -902,5 +1155,100 @@ mod tests {
         .await;
         assert!(res.unwrap().is_none());
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_stage1_batches_blocking_matches_sync_plan_without_blocking_runtime() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Build 260 synthetic candidates with 384-dim narrow-cone vectors so
+        // `plan_stage1_batches` performs ~33k pairwise 384-dim dot products.
+        let n = 260i64;
+        let dim = 384usize;
+        let mut candidates = Vec::with_capacity(n as usize);
+        let mut vectors = HashMap::with_capacity(n as usize);
+        for id in 1..=n {
+            let (title, body) = if id == 1 || id == 2 {
+                (
+                    "OpenAI launches GPT-5 with 256k context".to_string(),
+                    "Unified reasoning model released today.".to_string(),
+                )
+            } else {
+                (
+                    format!("Synthetic dispatch item zx{id:04} m{}", id * 17),
+                    format!("Independent news story body k{id} q{}.", id * 23),
+                )
+            };
+            candidates.push(db::DedupCandidateRow {
+                id,
+                guid: format!("guid-{id}"),
+                feed_id: id,
+                feed_url: format!("https://example.com/feed-{id}.xml"),
+                folder_id: None,
+                feed_title: format!("Feed {id}"),
+                title,
+                url: Some(format!("https://example.com/post/{id}")),
+                published_at: Some("2026-11-28T09:00:00+00:00".to_string()),
+                effective_date: "2026-11-28 09:00:00".to_string(),
+                content_html: Some(format!("<p>{body}</p>")),
+                extracted_html: None,
+                summary: None,
+                body_text: body,
+                image_url: None,
+            });
+            let mut v = vec![0.0f32; dim];
+            v[0] = 0.92;
+            if id == 1 || id == 2 {
+                v[1] = 0.36;
+                v[2] = if id == 1 { 0.08 } else { 0.05 };
+            } else {
+                let slot = 3 + ((id as usize) % (dim - 3));
+                v[slot] = 0.39;
+            }
+            embeddings::l2_normalize(&mut v);
+            vectors.insert(id, v);
+        }
+
+        let cfg = dedup::PreclusterConfig::default();
+        let expected = dedup::plan_stage1_batches(&candidates, &vectors, &cfg);
+
+        // Run a concurrent 1ms timer on this single-threaded runtime while
+        // `plan_stage1_batches_blocking` executes on the blocking pool.
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done_t = Arc::clone(&done);
+        let ticks_t = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            while !done_t.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                ticks_t.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // Yield once so the ticker task starts before pre-clustering runs.
+        tokio::task::yield_now().await;
+
+        let (plan, returned_candidates) = plan_stage1_batches_blocking(candidates, vectors, cfg)
+            .await
+            .expect("blocking precluster succeeds");
+        done.store(true, Ordering::Relaxed);
+        let _ = ticker.await;
+
+        assert_eq!(returned_candidates.len(), n as usize);
+        assert_eq!(plan.used_vector_pruning, expected.used_vector_pruning);
+        assert_eq!(plan.embedded_count, expected.embedded_count);
+        assert_eq!(plan.edge_count, expected.edge_count);
+        assert_eq!(plan.pruned_singleton_ids, expected.pruned_singleton_ids);
+        assert_eq!(plan.batches.len(), expected.batches.len());
+        for (actual, exp) in plan.batches.iter().zip(expected.batches.iter()) {
+            assert_eq!(actual.article_ids, exp.article_ids);
+            assert_eq!(actual.lead_chars, exp.lead_chars);
+            assert_eq!(actual.has_cross_lingual, exp.has_cross_lingual);
+            assert_eq!(actual.from_fallback, exp.from_fallback);
+        }
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "concurrent timer on current_thread runtime must keep ticking while pre-clustering runs"
+        );
     }
 }
