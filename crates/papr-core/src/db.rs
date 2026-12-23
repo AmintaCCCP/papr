@@ -8634,28 +8634,31 @@ pub fn save_ai_chat_turn(
     Ok(())
 }
 
+const AI_BRIEFING_SELECT: &str =
+    "SELECT id, title, scope_label, days, article_count, content, created_at,
+            schedule_id, scheduled_date
+     FROM ai_briefings";
+
+fn row_to_ai_briefing(r: &rusqlite::Row<'_>) -> rusqlite::Result<AiBriefing> {
+    Ok(AiBriefing {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        scope_label: r.get(2)?,
+        days: r.get(3)?,
+        article_count: r.get(4)?,
+        content: r.get(5)?,
+        created_at: r.get(6)?,
+        schedule_id: r.get(7)?,
+        scheduled_date: r.get(8)?,
+    })
+}
+
 pub fn list_ai_briefings(conn: &Connection, limit: i64) -> AppResult<Vec<AiBriefing>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, title, scope_label, days, article_count, content, created_at,
-                schedule_id, scheduled_date
-         FROM ai_briefings
-         ORDER BY datetime(created_at) DESC, id DESC
-         LIMIT ?1",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "{AI_BRIEFING_SELECT} ORDER BY datetime(created_at) DESC, id DESC LIMIT ?1"
+    ))?;
     let rows = stmt
-        .query_map(params![limit.clamp(1, 100)], |r| {
-            Ok(AiBriefing {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                scope_label: r.get(2)?,
-                days: r.get(3)?,
-                article_count: r.get(4)?,
-                content: r.get(5)?,
-                created_at: r.get(6)?,
-                schedule_id: r.get(7)?,
-                scheduled_date: r.get(8)?,
-            })
-        })?
+        .query_map(params![limit.clamp(1, 100)], row_to_ai_briefing)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -8706,47 +8709,14 @@ pub fn save_ai_briefing_with_schedule(
         ],
     )?;
     let id = conn.last_insert_rowid();
-    let row = conn.query_row(
-        "SELECT id, title, scope_label, days, article_count, content, created_at,
-                schedule_id, scheduled_date
-         FROM ai_briefings WHERE id = ?1",
-        params![id],
-        |r| {
-            Ok(AiBriefing {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                scope_label: r.get(2)?,
-                days: r.get(3)?,
-                article_count: r.get(4)?,
-                content: r.get(5)?,
-                created_at: r.get(6)?,
-                schedule_id: r.get(7)?,
-                scheduled_date: r.get(8)?,
-            })
-        },
-    )?;
-    Ok(row)
+    get_ai_briefing(conn, id)
 }
 
 pub fn get_ai_briefing(conn: &Connection, id: i64) -> AppResult<AiBriefing> {
     conn.query_row(
-        "SELECT id, title, scope_label, days, article_count, content, created_at,
-                schedule_id, scheduled_date
-         FROM ai_briefings WHERE id = ?1",
+        &format!("{AI_BRIEFING_SELECT} WHERE id = ?1"),
         params![id],
-        |r| {
-            Ok(AiBriefing {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                scope_label: r.get(2)?,
-                days: r.get(3)?,
-                article_count: r.get(4)?,
-                content: r.get(5)?,
-                created_at: r.get(6)?,
-                schedule_id: r.get(7)?,
-                scheduled_date: r.get(8)?,
-            })
-        },
+        row_to_ai_briefing,
     )
     .map_err(Into::into)
 }
@@ -8868,10 +8838,22 @@ pub fn get_briefing_schedule(conn: &Connection, id: i64) -> AppResult<Option<Bri
     Ok(row)
 }
 
-pub fn create_briefing_schedule(
-    conn: &Connection,
+struct NormalizedBriefingScheduleInput {
+    name: String,
+    cadence: String,
+    time_of_day: String,
+    day_of_week: Option<i64>,
+    scope_kind: String,
+    scope_label: String,
+    days: i64,
+    backfill_days: i64,
+    webhook_ids_json: String,
+    email_to: String,
+}
+
+fn normalize_briefing_schedule_input(
     input: &BriefingScheduleInput,
-) -> AppResult<BriefingSchedule> {
+) -> AppResult<NormalizedBriefingScheduleInput> {
     let (cadence, time_of_day, day_of_week, scope_kind, days, backfill_days) =
         validate_briefing_schedule_input(input)?;
     let name = if input.name.trim().is_empty() {
@@ -8887,6 +8869,25 @@ pub fn create_briefing_schedule(
     let webhook_ids_json =
         serde_json::to_string(&input.webhook_ids).unwrap_or_else(|_| "[]".into());
     let email_to = input.email_to.trim().to_string();
+    Ok(NormalizedBriefingScheduleInput {
+        name,
+        cadence,
+        time_of_day,
+        day_of_week,
+        scope_kind,
+        scope_label,
+        days,
+        backfill_days,
+        webhook_ids_json,
+        email_to,
+    })
+}
+
+pub fn create_briefing_schedule(
+    conn: &Connection,
+    input: &BriefingScheduleInput,
+) -> AppResult<BriefingSchedule> {
+    let normalized = normalize_briefing_schedule_input(input)?;
 
     conn.execute(
         "INSERT INTO briefing_schedules(
@@ -8894,20 +8895,20 @@ pub fn create_briefing_schedule(
              scope_label, days, enabled, backfill_days, auto_backfill, webhook_ids, email_to
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
-            name,
-            cadence,
-            time_of_day,
-            day_of_week,
-            scope_kind,
+            normalized.name,
+            normalized.cadence,
+            normalized.time_of_day,
+            normalized.day_of_week,
+            normalized.scope_kind,
             input.folder_id,
             input.feed_id,
-            scope_label,
-            days,
+            normalized.scope_label,
+            normalized.days,
             i64::from(input.enabled),
-            backfill_days,
+            normalized.backfill_days,
             i64::from(input.auto_backfill),
-            webhook_ids_json,
-            email_to,
+            normalized.webhook_ids_json,
+            normalized.email_to,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -8920,21 +8921,7 @@ pub fn update_briefing_schedule(
     id: i64,
     input: &BriefingScheduleInput,
 ) -> AppResult<BriefingSchedule> {
-    let (cadence, time_of_day, day_of_week, scope_kind, days, backfill_days) =
-        validate_briefing_schedule_input(input)?;
-    let name = if input.name.trim().is_empty() {
-        format!("{} · {}d", input.scope_label.trim(), days)
-    } else {
-        input.name.trim().to_string()
-    };
-    let scope_label = if input.scope_label.trim().is_empty() {
-        scope_kind.clone()
-    } else {
-        input.scope_label.trim().to_string()
-    };
-    let webhook_ids_json =
-        serde_json::to_string(&input.webhook_ids).unwrap_or_else(|_| "[]".into());
-    let email_to = input.email_to.trim().to_string();
+    let normalized = normalize_briefing_schedule_input(input)?;
 
     let changed = conn.execute(
         "UPDATE briefing_schedules
@@ -8944,20 +8931,20 @@ pub fn update_briefing_schedule(
              webhook_ids = ?13, email_to = ?14, updated_at = datetime('now')
          WHERE id = ?15",
         params![
-            name,
-            cadence,
-            time_of_day,
-            day_of_week,
-            scope_kind,
+            normalized.name,
+            normalized.cadence,
+            normalized.time_of_day,
+            normalized.day_of_week,
+            normalized.scope_kind,
             input.folder_id,
             input.feed_id,
-            scope_label,
-            days,
+            normalized.scope_label,
+            normalized.days,
             i64::from(input.enabled),
-            backfill_days,
+            normalized.backfill_days,
             i64::from(input.auto_backfill),
-            webhook_ids_json,
-            email_to,
+            normalized.webhook_ids_json,
+            normalized.email_to,
             id,
         ],
     )?;
@@ -9213,6 +9200,114 @@ pub fn get_briefing_run(conn: &Connection, run_id: i64) -> AppResult<Option<Brie
     Ok(row)
 }
 
+const TOOL_ARTICLE_HIT_SELECT: &str = "SELECT a.id, a.feed_id, f.title, a.title, a.author, a.url,
+            COALESCE(a.published_at, a.fetched_at), a.is_read, a.is_starred,
+            substr(a.body_text, 1, 360)
+     FROM articles a
+     JOIN feeds f ON f.id = a.feed_id";
+
+fn row_to_tool_article_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<ToolArticleHit> {
+    Ok(ToolArticleHit {
+        id: r.get(0)?,
+        feed_id: r.get(1)?,
+        feed_title: r.get(2)?,
+        title: r.get(3)?,
+        author: r.get(4)?,
+        url: r.get(5)?,
+        published_at: r.get(6)?,
+        is_read: r.get::<_, i64>(7)? != 0,
+        is_starred: r.get::<_, i64>(8)? != 0,
+        snippet: r.get(9)?,
+    })
+}
+
+enum ToolArticleTimeFilter<'a> {
+    RelativeDays(Option<i64>),
+    Window { days: i64, until_utc: &'a str },
+}
+
+struct ToolArticleQuery<'a> {
+    fts: Option<String>,
+    feed_id: Option<i64>,
+    folder_id: Option<i64>,
+    tag_id: Option<i64>,
+    unread_only: bool,
+    starred_only: bool,
+    read_later_only: bool,
+    time_filter: ToolArticleTimeFilter<'a>,
+    limit: i64,
+}
+
+fn query_tool_articles(
+    conn: &Connection,
+    q: ToolArticleQuery<'_>,
+) -> AppResult<Vec<ToolArticleHit>> {
+    let mut sql = String::from(TOOL_ARTICLE_HIT_SELECT);
+    let mut vals: Vec<Value> = Vec::new();
+    let is_fts = q.fts.is_some();
+    if let Some(fts) = q.fts {
+        sql.push_str(" JOIN articles_fts fts ON fts.rowid = a.id WHERE articles_fts MATCH ?");
+        vals.push(Value::Text(fts));
+    } else {
+        sql.push_str(" WHERE 1 = 1");
+    }
+    if let Some(fid) = q.feed_id {
+        sql.push_str(" AND a.feed_id = ?");
+        vals.push(Value::Integer(fid));
+    }
+    if let Some(foid) = q.folder_id {
+        sql.push_str(" AND f.folder_id = ?");
+        vals.push(Value::Integer(foid));
+    }
+    if let Some(tid) = q.tag_id {
+        sql.push_str(" AND EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.tag_id = ?)");
+        vals.push(Value::Integer(tid));
+    }
+    if q.unread_only {
+        sql.push_str(" AND a.is_read = 0");
+    }
+    if q.starred_only {
+        sql.push_str(" AND a.is_starred = 1");
+    }
+    if q.read_later_only {
+        sql.push_str(" AND a.read_later = 1");
+    }
+    match q.time_filter {
+        ToolArticleTimeFilter::RelativeDays(days) => {
+            if let Some(d) = days.filter(|&d| d > 0) {
+                sql.push_str(
+                    " AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)",
+                );
+                vals.push(Value::Text(format!("-{d} days")));
+            }
+        }
+        ToolArticleTimeFilter::Window { days, until_utc } => {
+            let d = days.clamp(1, 30);
+            sql.push_str(
+                " AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime(?, ?)
+                  AND datetime(COALESCE(a.published_at, a.fetched_at)) <= datetime(?)",
+            );
+            vals.push(Value::Text(until_utc.to_string()));
+            vals.push(Value::Text(format!("-{d} days")));
+            vals.push(Value::Text(until_utc.to_string()));
+        }
+    }
+    if is_fts {
+        sql.push_str(" ORDER BY fts.rank LIMIT ?");
+    } else {
+        sql.push_str(
+            " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
+        );
+    }
+    vals.push(Value::Integer(q.limit));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(vals), row_to_tool_article_hit)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tool_search_articles(
     conn: &Connection,
@@ -9240,62 +9335,20 @@ pub fn tool_search_articles(
             limit,
         );
     }
-    let mut sql = String::from(
-        "SELECT a.id, a.feed_id, f.title, a.title, a.author, a.url,
-                COALESCE(a.published_at, a.fetched_at), a.is_read, a.is_starred,
-                substr(a.body_text, 1, 360)
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         JOIN articles_fts fts ON fts.rowid = a.id
-         WHERE articles_fts MATCH ?",
-    );
-    let mut vals: Vec<Value> = vec![Value::Text(fts)];
-    if let Some(fid) = feed_id {
-        sql.push_str(" AND a.feed_id = ?");
-        vals.push(Value::Integer(fid));
-    }
-    if let Some(foid) = folder_id {
-        sql.push_str(" AND f.folder_id = ?");
-        vals.push(Value::Integer(foid));
-    }
-    if let Some(tid) = tag_id {
-        sql.push_str(" AND EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.tag_id = ?)");
-        vals.push(Value::Integer(tid));
-    }
-    if unread_only {
-        sql.push_str(" AND a.is_read = 0");
-    }
-    if starred_only {
-        sql.push_str(" AND a.is_starred = 1");
-    }
-    if read_later_only {
-        sql.push_str(" AND a.read_later = 1");
-    }
-    if let Some(d) = days.filter(|&d| d > 0) {
-        sql.push_str(" AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)");
-        vals.push(Value::Text(format!("-{d} days")));
-    }
-    sql.push_str(" ORDER BY fts.rank LIMIT ?");
-    vals.push(Value::Integer(limit.clamp(1, 30)));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(vals), |r| {
-            Ok(ToolArticleHit {
-                id: r.get(0)?,
-                feed_id: r.get(1)?,
-                feed_title: r.get(2)?,
-                title: r.get(3)?,
-                author: r.get(4)?,
-                url: r.get(5)?,
-                published_at: r.get(6)?,
-                is_read: r.get::<_, i64>(7)? != 0,
-                is_starred: r.get::<_, i64>(8)? != 0,
-                snippet: r.get(9)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_tool_articles(
+        conn,
+        ToolArticleQuery {
+            fts: Some(fts),
+            feed_id,
+            folder_id,
+            tag_id,
+            unread_only,
+            starred_only,
+            read_later_only,
+            time_filter: ToolArticleTimeFilter::RelativeDays(days),
+            limit: limit.clamp(1, 30),
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9310,63 +9363,20 @@ pub fn tool_list_recent_articles(
     days: Option<i64>,
     limit: i64,
 ) -> AppResult<Vec<ToolArticleHit>> {
-    let mut sql = String::from(
-        "SELECT a.id, a.feed_id, f.title, a.title, a.author, a.url,
-                COALESCE(a.published_at, a.fetched_at), a.is_read, a.is_starred,
-                substr(a.body_text, 1, 360)
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE 1 = 1",
-    );
-    let mut vals: Vec<Value> = Vec::new();
-    if let Some(fid) = feed_id {
-        sql.push_str(" AND a.feed_id = ?");
-        vals.push(Value::Integer(fid));
-    }
-    if let Some(foid) = folder_id {
-        sql.push_str(" AND f.folder_id = ?");
-        vals.push(Value::Integer(foid));
-    }
-    if let Some(tid) = tag_id {
-        sql.push_str(" AND EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.tag_id = ?)");
-        vals.push(Value::Integer(tid));
-    }
-    if unread_only {
-        sql.push_str(" AND a.is_read = 0");
-    }
-    if starred_only {
-        sql.push_str(" AND a.is_starred = 1");
-    }
-    if read_later_only {
-        sql.push_str(" AND a.read_later = 1");
-    }
-    if let Some(d) = days.filter(|&d| d > 0) {
-        sql.push_str(" AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)");
-        vals.push(Value::Text(format!("-{d} days")));
-    }
-    sql.push_str(
-        " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
-    );
-    vals.push(Value::Integer(limit.clamp(1, 40)));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(vals), |r| {
-            Ok(ToolArticleHit {
-                id: r.get(0)?,
-                feed_id: r.get(1)?,
-                feed_title: r.get(2)?,
-                title: r.get(3)?,
-                author: r.get(4)?,
-                url: r.get(5)?,
-                published_at: r.get(6)?,
-                is_read: r.get::<_, i64>(7)? != 0,
-                is_starred: r.get::<_, i64>(8)? != 0,
-                snippet: r.get(9)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_tool_articles(
+        conn,
+        ToolArticleQuery {
+            fts: None,
+            feed_id,
+            folder_id,
+            tag_id,
+            unread_only,
+            starred_only,
+            read_later_only,
+            time_filter: ToolArticleTimeFilter::RelativeDays(days),
+            limit: limit.clamp(1, 40),
+        },
+    )
 }
 
 /// Like [`tool_list_recent_articles`], but anchored to an explicit UTC upper
@@ -9383,60 +9393,20 @@ pub fn tool_list_articles_window(
     until_utc: &str,
     limit: i64,
 ) -> AppResult<Vec<ToolArticleHit>> {
-    let mut sql = String::from(
-        "SELECT a.id, a.feed_id, f.title, a.title, a.author, a.url,
-                COALESCE(a.published_at, a.fetched_at), a.is_read, a.is_starred,
-                substr(a.body_text, 1, 360)
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE 1 = 1",
-    );
-    let mut vals: Vec<Value> = Vec::new();
-    if let Some(fid) = feed_id {
-        sql.push_str(" AND a.feed_id = ?");
-        vals.push(Value::Integer(fid));
-    }
-    if let Some(foid) = folder_id {
-        sql.push_str(" AND f.folder_id = ?");
-        vals.push(Value::Integer(foid));
-    }
-    if unread_only {
-        sql.push_str(" AND a.is_read = 0");
-    }
-    if starred_only {
-        sql.push_str(" AND a.is_starred = 1");
-    }
-    let d = days.clamp(1, 30);
-    sql.push_str(
-        " AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime(?, ?)
-          AND datetime(COALESCE(a.published_at, a.fetched_at)) <= datetime(?)",
-    );
-    vals.push(Value::Text(until_utc.to_string()));
-    vals.push(Value::Text(format!("-{d} days")));
-    vals.push(Value::Text(until_utc.to_string()));
-    sql.push_str(
-        " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
-    );
-    vals.push(Value::Integer(limit.clamp(1, 40)));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(vals), |r| {
-            Ok(ToolArticleHit {
-                id: r.get(0)?,
-                feed_id: r.get(1)?,
-                feed_title: r.get(2)?,
-                title: r.get(3)?,
-                author: r.get(4)?,
-                url: r.get(5)?,
-                published_at: r.get(6)?,
-                is_read: r.get::<_, i64>(7)? != 0,
-                is_starred: r.get::<_, i64>(8)? != 0,
-                snippet: r.get(9)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_tool_articles(
+        conn,
+        ToolArticleQuery {
+            fts: None,
+            feed_id,
+            folder_id,
+            tag_id: None,
+            unread_only,
+            starred_only,
+            read_later_only: false,
+            time_filter: ToolArticleTimeFilter::Window { days, until_utc },
+            limit: limit.clamp(1, 40),
+        },
+    )
 }
 
 pub fn tool_search_highlights(
@@ -10057,6 +10027,22 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
     Ok(merged_id)
 }
 
+fn restore_articles_and_enqueue_sync(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> AppResult<()> {
+    for id in ids {
+        tx.execute("UPDATE articles SET is_read = 0 WHERE id = ?1", params![id])?;
+    }
+    if is_freshrss_connected(tx) {
+        for id in ids {
+            tx.execute(
+                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 0)
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 0",
+                params![id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Undo one merge: delete the digest and restore its originals to unread.
 /// Restores *before* deleting — the provenance rows cascade away with the
 /// merged article, so the source ids must be collected first.
@@ -10076,18 +10062,7 @@ pub fn undo_dedup_merge(conn: &Connection, merged_article_id: i64) -> AppResult<
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    for id in &restored {
-        tx.execute("UPDATE articles SET is_read = 0 WHERE id = ?1", params![id])?;
-    }
-    if is_freshrss_connected(&tx) {
-        for id in &restored {
-            tx.execute(
-                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 0)
-                 ON CONFLICT(article_id, field) DO UPDATE SET value = 0",
-                params![id],
-            )?;
-        }
-    }
+    restore_articles_and_enqueue_sync(&tx, &restored)?;
     let removed = tx.execute(
         "DELETE FROM articles WHERE id = ?1 AND article_kind = 'ai_merged'",
         params![merged_article_id],
@@ -10132,18 +10107,7 @@ pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupRes
         rows
     };
     // 3. Restore unread + queue the sync before the deletes cascade.
-    for id in &restored {
-        tx.execute("UPDATE articles SET is_read = 0 WHERE id = ?1", params![id])?;
-    }
-    if is_freshrss_connected(&tx) {
-        for id in &restored {
-            tx.execute(
-                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 0)
-                 ON CONFLICT(article_id, field) DO UPDATE SET value = 0",
-                params![id],
-            )?;
-        }
-    }
+    restore_articles_and_enqueue_sync(&tx, &restored)?;
     // 4. Delete the digests — `article_kind` guard makes a wrong id a no-op.
     let mut removed = 0usize;
     for id in &merged_ids {
@@ -21972,5 +21936,278 @@ mod tests {
         let missing_err =
             upsert_playback_position(&conn, 999_999, 60.0, Some(600.0), 4_000).unwrap_err();
         assert!(missing_err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn tool_article_queries_cover_search_recent_and_window_filters() {
+        let conn = test_conn();
+        let folder_a = create_folder(&conn, "Tech").unwrap();
+        let folder_b = create_folder(&conn, "News").unwrap();
+        let feed_a = insert_feed(
+            &conn,
+            "https://tech.example/rss",
+            None,
+            "Tech Feed",
+            None,
+            SourceType::Rss,
+            Some(folder_a),
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://news.example/rss",
+            None,
+            "News Feed",
+            None,
+            SourceType::Rss,
+            Some(folder_b),
+        )
+        .unwrap();
+        let tag_rust = create_tag(&conn, "rust").unwrap();
+
+        let insert_with_ts = |feed_id: i64, guid: &str, title: &str, body: &str, ts: &str| -> i64 {
+            upsert_article(
+                &conn,
+                feed_id,
+                &NewArticle {
+                    guid: guid.into(),
+                    url: Some(format!("https://example.com/{guid}")),
+                    title: title.into(),
+                    author: Some("Alice".into()),
+                    body_text: body.into(),
+                    published_at: Some(ts.into()),
+                    ..Default::default()
+                },
+                false,
+                &[],
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, guid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let recent_ts: String = conn
+            .query_row("SELECT datetime('now', '-1 day')", [], |r| r.get(0))
+            .unwrap();
+        let old_ts = "2025-01-10 12:00:00";
+        let mid_ts = "2025-01-15 12:00:00";
+
+        let a1 = insert_with_ts(
+            feed_a,
+            "t1",
+            "Rust compiler update",
+            "Rust async borrow checker notes",
+            &recent_ts,
+        );
+        let a2 = insert_with_ts(
+            feed_b,
+            "t2",
+            "Rust weekly roundup",
+            "Rust ecosystem highlights",
+            mid_ts,
+        );
+        let a3 = insert_with_ts(
+            feed_a,
+            "t3",
+            "Database indexing",
+            "SQLite B-tree deep dive",
+            old_ts,
+        );
+
+        set_article_tag(&conn, a1, tag_rust, true).unwrap();
+        set_starred(&conn, a1, true).unwrap();
+        set_read_later(&conn, a1, true).unwrap();
+        set_read(&conn, a2, true).unwrap();
+
+        // FTS search with combined filters matches only a1.
+        let hits = tool_search_articles(
+            &conn,
+            "Rust",
+            Some(feed_a),
+            Some(folder_a),
+            Some(tag_rust),
+            true,
+            true,
+            true,
+            Some(7),
+            10,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, a1);
+        assert_eq!(hits[0].feed_title, "Tech Feed");
+        assert!(hits[0].is_starred);
+        assert!(!hits[0].is_read);
+
+        // Blank search falls back to tool_list_recent_articles ordering.
+        let fallback = tool_search_articles(
+            &conn, "   ", None, None, None, false, false, false, None, 10,
+        )
+        .unwrap();
+        let recent =
+            tool_list_recent_articles(&conn, None, None, None, false, false, false, None, 10)
+                .unwrap();
+        let fallback_ids: Vec<i64> = fallback.iter().map(|h| h.id).collect();
+        let recent_ids: Vec<i64> = recent.iter().map(|h| h.id).collect();
+        assert_eq!(fallback_ids, recent_ids);
+        assert_eq!(recent_ids, vec![a1, a2, a3]);
+
+        // Window query returns only articles inside [until_utc - days, until_utc].
+        let windowed = tool_list_articles_window(
+            &conn,
+            None,
+            None,
+            false,
+            false,
+            3,
+            "2025-01-16 00:00:00",
+            10,
+        )
+        .unwrap();
+        assert_eq!(windowed.len(), 1);
+        assert_eq!(windowed[0].id, a2);
+        assert!(windowed[0].is_read);
+    }
+
+    #[test]
+    fn ai_briefings_and_schedule_normalization_round_trip() {
+        let (conn, _feed_id) = test_db();
+
+        // Empty name & scope_label fall back to normalized defaults on create and update.
+        let created = create_briefing_schedule(
+            &conn,
+            &BriefingScheduleInput {
+                name: "   ".into(),
+                cadence: "weekly".into(),
+                time_of_day: "8:05".into(),
+                day_of_week: Some(2),
+                scope_kind: "starred".into(),
+                folder_id: None,
+                feed_id: None,
+                scope_label: "  ".into(),
+                days: 99,
+                enabled: true,
+                backfill_days: 99,
+                auto_backfill: false,
+                webhook_ids: vec!["wh-a".into()],
+                email_to: "  digest@example.com  ".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.name, " · 30d");
+        assert_eq!(created.scope_label, "starred");
+        assert_eq!(created.time_of_day, "08:05");
+        assert_eq!(created.days, 30);
+        assert_eq!(created.backfill_days, 7);
+        assert_eq!(created.email_to, "digest@example.com");
+
+        let updated = update_briefing_schedule(
+            &conn,
+            created.id,
+            &BriefingScheduleInput {
+                name: "  ".into(),
+                cadence: "daily".into(),
+                time_of_day: "09:15".into(),
+                day_of_week: Some(5),
+                scope_kind: "unread".into(),
+                folder_id: None,
+                feed_id: None,
+                scope_label: "  My Unread  ".into(),
+                days: 3,
+                enabled: false,
+                backfill_days: 2,
+                auto_backfill: true,
+                webhook_ids: vec![],
+                email_to: " ".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.name, "My Unread · 3d");
+        assert_eq!(updated.scope_label, "My Unread");
+        assert_eq!(updated.day_of_week, None);
+        assert_eq!(updated.email_to, "");
+
+        // Save, fetch, and list AI briefings via shared selector and row mapper.
+        let b1 = save_ai_briefing(&conn, "Daily Brief", "All", 1, 4, "Body 1").unwrap();
+        let b2 = save_ai_briefing_with_schedule(
+            &conn,
+            "Scheduled Brief",
+            "My Unread",
+            3,
+            7,
+            "Body 2",
+            Some(created.id),
+            Some("2026-05-11"),
+        )
+        .unwrap();
+        let fetched = get_ai_briefing(&conn, b2.id).unwrap();
+        assert_eq!(fetched.title, "Scheduled Brief");
+        assert_eq!(fetched.schedule_id, Some(created.id));
+        assert_eq!(fetched.scheduled_date.as_deref(), Some("2026-05-11"));
+        assert_eq!(fetched.article_count, 7);
+
+        let listed = list_ai_briefings(&conn, 10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, b2.id);
+        assert_eq!(listed[1].id, b1.id);
+    }
+
+    #[test]
+    fn undo_dedup_run_enqueues_freshrss_sync_only_when_connected() {
+        let conn = test_conn();
+        let folder = create_folder(&conn, "SyncTest").unwrap();
+        let feed = insert_feed(
+            &conn,
+            "https://sync.example/rss",
+            None,
+            "Sync Feed",
+            None,
+            SourceType::Rss,
+            Some(folder),
+        )
+        .unwrap();
+        add_article(&conn, feed, "s1", "Item One", "Body one");
+        add_article(&conn, feed, "s2", "Item Two", "Body two");
+
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, 20).unwrap();
+        assert_eq!(candidates.len(), 2);
+        create_dedup_run(&conn, "run-sync", "folder", Some(folder), 72, 2).unwrap();
+        commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-sync".into(),
+                cluster_index: 1,
+                query: ArticleQuery::Folder(folder),
+                title: "Merged".into(),
+                reason: "dup".into(),
+                published_at: None,
+                content_html: "<p>m</p>".into(),
+                summary: None,
+                body_text: "m".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates,
+            },
+        )
+        .unwrap();
+
+        set_setting(&conn, "freshrss_url", "https://fresh.example.com").unwrap();
+        let res = undo_dedup_run(&conn, "run-sync").unwrap();
+        assert_eq!(res.removed_merged_count, 1);
+        assert_eq!(res.restored_article_ids.len(), 2);
+
+        let queued_unread: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_queue WHERE field = 'read' AND value = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_unread, 2);
     }
 }
