@@ -247,7 +247,6 @@ async fn plan_stage1_batches_blocking(
     .map_err(|e| AppError::other(format!("dedup precluster task failed: {e}")))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn resolve_stage1_config(
     app: &AppHandle,
     state: &AppState,

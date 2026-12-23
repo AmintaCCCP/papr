@@ -1880,6 +1880,8 @@ fn extract_string_field(map: &serde_json::Map<String, serde_json::Value>, keys: 
 fn extract_cluster_entries(val: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
     match val {
         serde_json::Value::Array(arr) => Some(arr.iter().collect()),
+        // A bare `null` reply is an explicit "no clusters" answer.
+        serde_json::Value::Null => Some(Vec::new()),
         serde_json::Value::Object(map) => {
             for key in ["clusters", "groups", "duplicates", "result", "data"] {
                 if let Some(v) = map.get(key) {
@@ -1905,14 +1907,15 @@ fn extract_cluster_entries(val: &serde_json::Value) -> Option<Vec<&serde_json::V
             {
                 return Some(vec![val]);
             }
-            // Empty object `{}` means no clusters; explicit error object fails
-            // so retry logic can recover.
+            // Only an explicitly empty `{}` is a "no clusters" reply. Every
+            // other unrecognised shape — an error object, a prose-ish
+            // `{"answer":"no duplicates"}`, a wrapper with a different key —
+            // is ambiguous, so it must fail parsing and let the runner retry
+            // instead of reporting "0 clusters" and discarding the whole batch.
             if map.is_empty() {
                 Some(Vec::new())
-            } else if map.contains_key("error") {
-                None
             } else {
-                Some(Vec::new())
+                None
             }
         }
         _ => None,
@@ -2369,8 +2372,9 @@ pub fn plan_cross_batch_reconciliation_batches(
 
 /// Apply Stage 1.5 cross-batch reconciliation clusters onto `initial_clusters`
 /// using union-find transitive merging:
-/// - Linked initial clusters merge into a single cluster (capped at
-///   [`MAX_CLUSTER_SIZE`]).
+/// - Linked initial clusters merge; a merged group larger than
+///   [`MAX_CLUSTER_SIZE`] is split into balanced chunks so that no member is
+///   dropped.
 /// - Unclustered articles linked to a cluster representative join that cluster.
 /// - Newly discovered cross-batch pairs of unclustered articles become new
 ///   clusters.
@@ -2467,6 +2471,7 @@ pub fn apply_cross_batch_reconciliation(
     for root in root_order {
         let members = &groups[&root];
         let mut ids: Vec<i64> = Vec::new();
+        let mut in_group: HashSet<i64> = HashSet::new();
         let mut topic = String::new();
         let mut reason = String::new();
 
@@ -2480,10 +2485,7 @@ pub fn apply_cross_batch_reconciliation(
                     reason = c.reason.clone();
                 }
                 for &id in &c.article_ids {
-                    if ids.len() >= MAX_CLUSTER_SIZE {
-                        break;
-                    }
-                    if !claimed.contains(&id) && !ids.contains(&id) {
+                    if !claimed.contains(&id) && in_group.insert(id) {
                         ids.push(id);
                     }
                 }
@@ -2497,7 +2499,7 @@ pub fn apply_cross_batch_reconciliation(
                         reason = rr.clone();
                     }
                 }
-                if ids.len() < MAX_CLUSTER_SIZE && !claimed.contains(&id) && !ids.contains(&id) {
+                if !claimed.contains(&id) && in_group.insert(id) {
                     ids.push(id);
                 }
             }
@@ -2505,12 +2507,27 @@ pub fn apply_cross_batch_reconciliation(
         if ids.len() < 2 {
             continue;
         }
-        claimed.extend(ids.iter().copied());
-        out.push(ValidatedCluster {
-            topic,
-            reason,
-            article_ids: ids,
-        });
+        // A merged group can exceed `MAX_CLUSTER_SIZE`. Truncating with a
+        // `break` dropped the overflow, and because those articles belonged to
+        // nodes already consumed by this group they vanished from every output
+        // cluster. Split the group into balanced chunks instead:
+        // `chunks = ceil(len / MAX)` bounds each chunk, and since
+        // `len > MAX * (chunks - 1)` every chunk still gets >= 2 members.
+        let chunk_count = ids.len().div_ceil(MAX_CLUSTER_SIZE);
+        let base = ids.len() / chunk_count;
+        let remainder = ids.len() % chunk_count;
+        let mut cursor = 0usize;
+        for chunk_idx in 0..chunk_count {
+            let size = base + usize::from(chunk_idx < remainder);
+            let chunk = ids[cursor..cursor + size].to_vec();
+            cursor += size;
+            claimed.extend(chunk.iter().copied());
+            out.push(ValidatedCluster {
+                topic: topic.clone(),
+                reason: reason.clone(),
+                article_ids: chunk,
+            });
+        }
     }
     out
 }
@@ -4591,5 +4608,99 @@ mod tests {
         assert_eq!(final_clusters.len(), 2);
         assert_eq!(final_clusters[0].article_ids, vec![100, 101, 350, 351, 399]);
         assert_eq!(final_clusters[1].article_ids, vec![24, 25]);
+    }
+
+    #[test]
+    fn parse_and_validate_clusters_rejects_unknown_shapes_but_accepts_explicit_empty() {
+        let ids: HashSet<i64> = [1, 2, 3, 4].into_iter().collect();
+
+        // A non-empty object with no recognized wrapper key and no member key is
+        // ambiguous. It must fail so the runner retries / sub-splits instead of
+        // reading it as "the model found 0 clusters" and discarding the batch.
+        for raw in [
+            r#"{"answer":"no duplicates found"}"#,
+            r#"{"error":"model overloaded"}"#,
+            r#"{"meta":{"n":0}}"#,
+            r#"{"result":{"note":"nothing to merge"}}"#,
+            r#"{"clusters_found":[]}"#,
+            r#"{"pairs":[]}"#,
+        ] {
+            let err = parse_and_validate_clusters(raw, &ids)
+                .err()
+                .unwrap_or_else(|| panic!("`{raw}` must not parse as 0 clusters"));
+            assert_eq!(err.code_str(), "aiDedupParseError", "raw={raw}");
+        }
+
+        // Only an explicitly empty container means "no clusters" and must not
+        // error — otherwise a genuinely clean batch would burn a retry.
+        for raw in [
+            "[]",
+            "{}",
+            "null",
+            r#"{"clusters":[]}"#,
+            r#"{"groups":[]}"#,
+            r#"{"duplicates":null}"#,
+            r#"{"result":{}}"#,
+        ] {
+            let clusters = parse_and_validate_clusters(raw, &ids)
+                .unwrap_or_else(|e| panic!("`{raw}` is an explicit empty reply but errored: {e}"));
+            assert!(clusters.is_empty(), "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn apply_cross_batch_reconciliation_keeps_every_member_of_an_oversized_group() {
+        // A 9-article group and a 20-article group both exceed `MAX_CLUSTER_SIZE`.
+        // The old `break`-on-overflow truncation dropped the excess articles from
+        // every output cluster; every input id must now survive exactly once.
+        let cases: Vec<(Vec<Vec<i64>>, Vec<i64>)> = vec![
+            (
+                vec![vec![10, 11, 12], vec![20, 21, 22], vec![30, 31, 32]],
+                vec![10, 20, 30],
+            ),
+            (
+                (0..5)
+                    .map(|g| (0..4).map(|i| 100 + g * 4 + i).collect())
+                    .collect(),
+                (0..5).map(|g| 100 + g * 4).collect(),
+            ),
+        ];
+
+        for (initial_ids, bridge_ids) in cases {
+            let input: HashSet<i64> = initial_ids.iter().flatten().copied().collect();
+            let initial_clusters: Vec<ValidatedCluster> = initial_ids
+                .iter()
+                .map(|ids| ValidatedCluster {
+                    topic: "Big event".into(),
+                    reason: "same story".into(),
+                    article_ids: ids.clone(),
+                })
+                .collect();
+            let recon_clusters = vec![ValidatedCluster {
+                topic: "Big event".into(),
+                reason: "same story".into(),
+                article_ids: bridge_ids,
+            }];
+
+            let merged = apply_cross_batch_reconciliation(initial_clusters, recon_clusters);
+
+            let mut seen: Vec<i64> = Vec::new();
+            for cluster in &merged {
+                assert!(
+                    (2..=MAX_CLUSTER_SIZE).contains(&cluster.article_ids.len()),
+                    "cluster size {} outside 2..={MAX_CLUSTER_SIZE}",
+                    cluster.article_ids.len()
+                );
+                seen.extend(cluster.article_ids.iter().copied());
+            }
+            let unique: HashSet<i64> = seen.iter().copied().collect();
+            assert_eq!(
+                unique,
+                input,
+                "truncation dropped articles: missing {:?}",
+                input.difference(&unique).collect::<Vec<_>>()
+            );
+            assert_eq!(seen.len(), input.len(), "an article was emitted twice");
+        }
     }
 }

@@ -567,6 +567,11 @@ impl Embedder for BuiltinE5Embedder {
     }
 }
 
+/// Items per `/api/embed` request. Ollama rejects oversized batches, and one
+/// rejected request used to fan out into a long chain of serial single-item
+/// calls, so batches are split into fixed small chunks instead.
+const OLLAMA_EMBED_CHUNK_SIZE: usize = 16;
+
 /// An Ollama-hosted embedding model. No model download is managed here — the
 /// user pulls it with `ollama pull`.
 pub struct OllamaEmbedder {
@@ -644,54 +649,65 @@ impl Embedder for OllamaEmbedder {
         }
 
         let endpoint = format!("{}/api/embed", self.url);
-        let response = self
-            .http
-            .post(&endpoint)
-            .json(&serde_json::json!({ "model": self.model, "input": texts }))
-            .send()
-            .await?;
+        // Stage 0.5 can hand in a full batch of long article bodies, and Ollama
+        // rejects oversized `/api/embed` requests. Sending one giant POST made
+        // the whole batch degrade into a long serial chain of single-item
+        // retries, so requests are split into fixed small chunks instead.
+        // Chunks are sent and appended in order, keeping the result positionally
+        // aligned with `texts`; a chunk that answers with the wrong count is an
+        // error, never a silently shortened result.
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(OLLAMA_EMBED_CHUNK_SIZE) {
+            let response = self
+                .http
+                .post(&endpoint)
+                .json(&serde_json::json!({ "model": self.model, "input": chunk }))
+                .send()
+                .await?;
 
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            let legacy = self.embed_batch_legacy(texts).await?;
-            self.use_legacy_endpoint.store(true, Ordering::Relaxed);
-            return Ok(legacy);
-        }
-        if !response.status().is_success() {
-            return Err(AppError::other(format!(
-                "Ollama embedding request failed: HTTP {}",
-                response.status()
-            )));
-        }
-
-        let body: serde_json::Value = response.json().await?;
-        let raw_embeddings = match body["embeddings"].as_array() {
-            Some(arr) => arr.clone(),
-            None if texts.len() == 1 && body["embedding"].is_array() => {
-                vec![body["embedding"].clone()]
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                // `/api/embed` is missing (older Ollama): fall back for the whole
+                // batch so every input still gets exactly one vector.
+                let legacy = self.embed_batch_legacy(texts).await?;
+                self.use_legacy_endpoint.store(true, Ordering::Relaxed);
+                return Ok(legacy);
             }
-            None => return Err(AppError::other("Ollama returned no embeddings")),
-        };
-        if raw_embeddings.len() != texts.len() {
-            return Err(AppError::other(format!(
-                "Ollama returned {} embeddings for {} inputs",
-                raw_embeddings.len(),
-                texts.len()
-            )));
-        }
-
-        let mut out = Vec::with_capacity(texts.len());
-        for item in raw_embeddings {
-            let mut vec: Vec<f32> = item
-                .as_array()
-                .ok_or_else(|| AppError::other("Ollama returned a malformed embedding"))?
-                .iter()
-                .filter_map(|v| v.as_f64().map(|n| n as f32))
-                .collect();
-            if vec.is_empty() {
-                return Err(AppError::other("Ollama returned an empty embedding"));
+            if !response.status().is_success() {
+                return Err(AppError::other(format!(
+                    "Ollama embedding request failed: HTTP {}",
+                    response.status()
+                )));
             }
-            l2_normalize(&mut vec);
-            out.push(vec);
+
+            let body: serde_json::Value = response.json().await?;
+            let raw_embeddings: &[serde_json::Value] = match body["embeddings"].as_array() {
+                Some(arr) => arr.as_slice(),
+                None if chunk.len() == 1 && body["embedding"].is_array() => {
+                    std::slice::from_ref(&body["embedding"])
+                }
+                None => return Err(AppError::other("Ollama returned no embeddings")),
+            };
+            if raw_embeddings.len() != chunk.len() {
+                return Err(AppError::other(format!(
+                    "Ollama returned {} embeddings for {} inputs",
+                    raw_embeddings.len(),
+                    chunk.len()
+                )));
+            }
+
+            for item in raw_embeddings {
+                let mut vec: Vec<f32> = item
+                    .as_array()
+                    .ok_or_else(|| AppError::other("Ollama returned a malformed embedding"))?
+                    .iter()
+                    .filter_map(|v| v.as_f64().map(|n| n as f32))
+                    .collect();
+                if vec.is_empty() {
+                    return Err(AppError::other("Ollama returned an empty embedding"));
+                }
+                l2_normalize(&mut vec);
+                out.push(vec);
+            }
         }
         Ok(out)
     }
@@ -2809,6 +2825,102 @@ mod tests {
         mode.store(2, Ordering::SeqCst);
         let err = embedder.embed_batch(&texts).await.unwrap_err();
         assert!(err.to_string().contains("400"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_chunks_oversized_batches_preserving_order() {
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let chunk_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let embed_calls_c = Arc::clone(&embed_calls);
+        let chunk_sizes_c = Arc::clone(&chunk_sizes);
+
+        // Each request answers one vector per input, encoding the global index
+        // parsed out of the `passage <n>` text, so positional drift is visible.
+        let (url, server) = spawn_mock_ollama_server(move |path, body| match path.as_str() {
+            "/api/embed" => {
+                embed_calls_c.fetch_add(1, Ordering::SeqCst);
+                let inputs = body["input"].as_array().expect("input array");
+                chunk_sizes_c.lock().unwrap().push(inputs.len());
+                let embeddings: Vec<Vec<f32>> = inputs
+                    .iter()
+                    .map(|item| {
+                        let text = item.as_str().expect("input string");
+                        let idx: f32 = text
+                            .trim_start_matches("passage ")
+                            .parse()
+                            .expect("passage index");
+                        vec![idx + 1.0, 1.0]
+                    })
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({ "embeddings": embeddings }).to_string(),
+                )
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+        let texts: Vec<String> = (0..40).map(|i| format!("passage {i}")).collect();
+
+        let vecs = embedder
+            .embed_batch(&texts)
+            .await
+            .expect("chunked embed ok");
+        assert_eq!(vecs.len(), 40);
+        assert_eq!(
+            embed_calls.load(Ordering::SeqCst),
+            3,
+            "40 inputs must split into 16 + 16 + 8 requests"
+        );
+        assert_eq!(
+            *chunk_sizes.lock().unwrap(),
+            vec![OLLAMA_EMBED_CHUNK_SIZE, OLLAMA_EMBED_CHUNK_SIZE, 8]
+        );
+        for (idx, v) in vecs.iter().enumerate() {
+            // `l2_normalize` keeps the ratio, so this recovers the source index.
+            let recovered = v[0] / v[1];
+            assert!(
+                (recovered - (idx + 1) as f32).abs() < 1e-5,
+                "position {idx} holds the vector for index {recovered}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_embed_batch_chunk_count_mismatch_is_an_error() {
+        let (url, server) = spawn_mock_ollama_server(move |path, body| match path.as_str() {
+            "/api/embed" => {
+                let inputs = body["input"].as_array().expect("input array");
+                // Short every chunk by one vector instead of silently accepting it.
+                let embeddings = vec![vec![1.0f32, 2.0]; inputs.len().saturating_sub(1)];
+                (
+                    200,
+                    serde_json::json!({ "embeddings": embeddings }).to_string(),
+                )
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let embedder = OllamaEmbedder::new(&url, "nomic-embed-text", http);
+        let texts: Vec<String> = (0..20).map(|i| format!("passage {i}")).collect();
+
+        let err = embedder
+            .embed_batch(&texts)
+            .await
+            .expect_err("a short chunk must fail, not drop entries");
+        assert!(
+            err.to_string().contains("15 embeddings for 16 inputs"),
+            "unexpected error: {err}"
+        );
 
         server.abort();
     }
