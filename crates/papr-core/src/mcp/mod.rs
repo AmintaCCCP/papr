@@ -81,6 +81,17 @@ impl McpState {
         embeddings: Option<Arc<EmbeddingManager>>,
         db_pool: Option<db::DbPool>,
     ) -> Self {
+        // Read-only mode must keep SQLite's own guard, not just the
+        // `is_write_tool` name list. The desktop app hands in its read/write
+        // `DbPool` (`DbPool::open`, `read_only == false`), so `try_write`
+        // succeeds on it and no connection carries `PRAGMA query_only`; the
+        // name list would be the single point of enforcement, losing the
+        // connection-level backstop the stdio server gets from
+        // `agent_helpers::open_ro`. Dropping the shared pool here makes
+        // `db_pool()` lazily open `DbPool::open_read_only` instead, whose every
+        // connection is opened by `open_reader` with `query_only = ON` — so a
+        // write that slips past the name list still fails in SQLite.
+        let db_pool = if config.read_only { None } else { db_pool };
         Self {
             config,
             embeddings: Mutex::new(embeddings),

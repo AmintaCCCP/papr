@@ -1119,6 +1119,28 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON ai_chat_sessions(updated_at);
             "#,
         ),
+        // v47 — normalise cloud-synced highlight `created_at` to the one format
+        // the local write path uses. v11 defaults the column to `datetime('now')`
+        // (`2024-01-15 10:30:00`, space separated), but the cloud-sync import
+        // stored the record's `updated_at` whenever the incoming `created_at`
+        // was empty, and `export_highlights` produces that from
+        // `strftime('%Y-%m-%dT%H:%M:%fZ', …)` — RFC 3339 with a `T` and
+        // milliseconds. Highlight listing orders on the raw column (served by
+        // `idx_highlights_created`, v46), so under byte comparison `T` (0x54)
+        // sorts after a space (0x20): a `T`-form row looked newer than every
+        // local row of the same second. This is the mixed-format trap v12
+        // documented for `articles`. Instead of wrapping the sort in
+        // `datetime()` — which would stop the index from serving the ORDER BY —
+        // keep one stored format: this migration rewrites the historical `T`
+        // rows and `apply_highlights` normalises every new one on import.
+        M::up(
+            r#"
+            UPDATE highlights
+               SET created_at = strftime('%Y-%m-%d %H:%M:%S', created_at)
+             WHERE instr(created_at, 'T') > 0
+               AND strftime('%Y-%m-%d %H:%M:%S', created_at) IS NOT NULL;
+            "#,
+        ),
     ])
 });
 
@@ -12354,7 +12376,7 @@ mod tests {
             .unwrap();
         // `to_latest` now includes v46 (ordering indexes for highlights and ai_chat_sessions);
         // v29's own tables are asserted below.
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -12384,7 +12406,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -12471,7 +12493,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -12560,7 +12582,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
 
         let old_index: i64 = conn
             .query_row(
@@ -12725,7 +12747,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -12746,7 +12768,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -12786,7 +12808,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -12973,7 +12995,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -12992,7 +13014,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -13021,7 +13043,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -13068,7 +13090,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
 
         let before = get_article(&conn, article_id).unwrap();
         assert_eq!(before.chapters_url, None);
@@ -13110,7 +13132,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare(
                 "SELECT article_id, position_secs, duration_secs, updated_at
@@ -13130,7 +13152,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
@@ -13177,7 +13199,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         let feed = feed_by_id(&conn, 1).unwrap().unwrap();
         assert_eq!(feed.title, "Existing");
         assert_eq!(feed.consecutive_failures, 0);
@@ -13196,7 +13218,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         assert!(
             conn.prepare(
                 "SELECT domain, record_key, deleted_at FROM cloud_sync_tombstones LIMIT 0"
@@ -13250,7 +13272,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 46);
+        assert!(version >= 46);
         let idx_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -13261,6 +13283,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_count, 2);
+    }
+
+    #[test]
+    fn migration_v47_normalises_highlight_created_at_to_one_format() {
+        // v47 keeps `highlights.created_at` in one format so the v46 raw-column
+        // sort (`ORDER BY created_at DESC, id DESC`) stays chronological.
+        // Build the pre-v47 state: one cloud-synced row carrying the RFC 3339
+        // `T` form that `export_highlights`' `strftime('%Y-%m-%dT%H:%M:%fZ')`
+        // produces, and one local row in the `datetime('now')` space form.
+        // Under byte comparison `T` (0x54) sorts after a space (0x20), so the
+        // earlier `08:00` cloud row would have been listed *above* the later
+        // `09:00` local row.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 46).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/f.xml', 'F')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title) VALUES (1, 'g1', 'A')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO highlights(article_id, quote, created_at)
+             VALUES (1, 'cloud', '2024-01-15T08:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO highlights(article_id, quote, created_at)
+             VALUES (1, 'local', '2024-01-15 09:00:00')",
+            [],
+        )
+        .unwrap();
+
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert!(version >= 47, "v47 must have applied, got {version}");
+
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT quote, created_at FROM highlights ORDER BY created_at DESC, id DESC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("local".to_string(), "2024-01-15 09:00:00".to_string()),
+                ("cloud".to_string(), "2024-01-15 08:00:00".to_string()),
+            ],
+            "v47 must normalise the T form so raw-column ordering is chronological"
+        );
     }
 
     #[test]

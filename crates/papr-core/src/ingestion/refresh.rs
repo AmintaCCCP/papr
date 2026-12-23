@@ -1516,6 +1516,17 @@ fn migrate_x_feed_title_if_needed(
 /// the write transaction so already-stored tweets skip `upsert_article_*` and
 /// go straight to `refresh_parser_article_*`, tombstoned tweets are skipped
 /// completely, and only unseen tweets run `upsert_article_*`.
+///
+/// Known GUIDs are **not** filtered out here. `refresh_parser_article_*` is a
+/// real content refresh of an existing row: its `UPDATE articles SET title,
+/// summary, content_html, body_text, image_url, published_at, url …` in
+/// `refresh_parser_article_with_status_inner` rewrites a timeline stub into the
+/// full article once the detail fetch lands and backfills a missing permalink.
+/// So every stored tweet still goes through that refresh path, exactly like
+/// `origin/main`'s per-article upsert-then-refresh loop. The podcast
+/// `ArticlePodcastNullFlags::needs_backfill` gate that drops unchanged episodes
+/// must not be applied here: X tweets leave every podcast column `NULL`, so it
+/// would report "nothing to backfill" and stop refreshing tweets forever.
 async fn commit_x_parser_tweets(
     db: &DbPool,
     feed_id: i64,
