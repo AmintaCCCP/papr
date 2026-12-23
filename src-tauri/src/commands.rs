@@ -155,11 +155,42 @@ struct PersistSubscription<'a> {
     articles: &'a [db::NewArticle],
     check_duplicate: bool,
     defer_topic_matching: bool,
+    respect_dedup_setting: bool,
+    newsletter_config: Option<&'a NewsletterConfig>,
 }
 
 struct PersistedSubscription {
     feed: Feed,
     post_effects: Vec<db::PostCommitRuleEffect>,
+}
+
+fn build_feed_response(
+    feed_id: i64,
+    input: PersistSubscription<'_>,
+    unread_count: i64,
+    last_fetched_at: Option<String>,
+) -> Feed {
+    Feed {
+        id: feed_id,
+        feed_url: input.feed_url,
+        site_url: input.site_url,
+        title: input.title,
+        description: input.description,
+        favicon_url: input.favicon_url,
+        folder_id: input.folder_id,
+        source_type: input.source_type.as_str().to_string(),
+        last_fetched_at: last_fetched_at.clone(),
+        fetch_error: None,
+        unread_count,
+        refresh_interval_min: None,
+        auto_translate: false,
+        open_mode: None,
+        consecutive_failures: 0,
+        last_success_at: last_fetched_at,
+        last_error_class: None,
+        next_retry_at: None,
+        auto_paused_at: None,
+    }
 }
 
 fn persist_subscription<F>(
@@ -168,95 +199,116 @@ fn persist_subscription<F>(
     on_before_commit: F,
 ) -> AppResult<PersistedSubscription>
 where
-    F: FnOnce(&rusqlite::Transaction<'_>, i64),
+    F: FnOnce(&rusqlite::Transaction<'_>, i64) -> AppResult<()>,
 {
-    let tx = conn.unchecked_transaction()?;
-    if input.check_duplicate && db::find_feed_by_url(&tx, &input.feed_url)?.is_some() {
-        return Err(AppError::code("alreadySubscribed"));
-    }
-    let feed_id = db::insert_feed(
-        &tx,
-        &input.feed_url,
-        input.site_url.as_deref(),
-        &input.title,
-        input.description.as_deref(),
-        input.source_type,
-        input.folder_id,
-    )?;
-    if let Some(fav) = &input.favicon_url {
-        db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
-    }
-    let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-    let rules = db::active_rules(&tx).unwrap_or_default();
-
-    let (landed, post_effects) = if input.defer_topic_matching {
-        let (mut landed, mut post_effects) = (Vec::new(), Vec::new());
-        for article in input.articles {
-            let Some(effects) = db::article_precheck(&tx, feed_id, article, dedup, &rules)? else {
-                continue;
-            };
-            if let Some(id) = db::insert_article_with_effects(&tx, feed_id, article, &effects)? {
-                landed.push(id);
-                if let Some(p) =
-                    db::PostCommitRuleEffect::from_effects(id, &article.title, &effects)
-                {
-                    post_effects.push(p);
-                }
-            }
+    // `db::insert_newsletter_source` manages its own transaction, so for
+    // newsletter sources it must execute before we open `tx`. If anything
+    // inside `tx` fails afterward, clean up the inserted feed row (which
+    // cascades to `newsletter_sources`).
+    let preinserted_newsletter_id = if let Some(cfg) = input.newsletter_config {
+        if input.check_duplicate && db::find_feed_by_url(conn, &input.feed_url)?.is_some() {
+            return Err(AppError::code("alreadySubscribed"));
         }
-        (landed, post_effects)
+        Some(db::insert_newsletter_source(
+            conn,
+            &input.feed_url,
+            &input.title,
+            cfg,
+        )?)
     } else {
-        let s = db::upsert_articles_in_tx(
-            &tx,
-            feed_id,
-            input.articles,
-            dedup,
-            &rules,
-            db::BatchErrorMode::FailFast,
-        )?;
-        (Vec::new(), s.post_effects)
+        None
     };
 
-    on_before_commit(&tx, feed_id);
+    let persist_result =
+        (|| -> AppResult<(i64, i64, Option<String>, Vec<db::PostCommitRuleEffect>)> {
+            let tx = conn.unchecked_transaction()?;
+            let feed_id = if let Some(id) = preinserted_newsletter_id {
+                id
+            } else {
+                if input.check_duplicate && db::find_feed_by_url(&tx, &input.feed_url)?.is_some() {
+                    return Err(AppError::code("alreadySubscribed"));
+                }
+                db::insert_feed(
+                    &tx,
+                    &input.feed_url,
+                    input.site_url.as_deref(),
+                    &input.title,
+                    input.description.as_deref(),
+                    input.source_type,
+                    input.folder_id,
+                )?
+            };
+            if let Some(fav) = &input.favicon_url {
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
+            }
+            let dedup =
+                input.respect_dedup_setting && db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
 
-    let (unread, last_fetched_at) = if input.defer_topic_matching {
-        tx.commit()?;
-        for id in &landed {
-            let _ = topics::match_single_article_all_topics(conn, *id);
+            let (landed, post_effects) = if input.defer_topic_matching {
+                let (mut landed, mut post_effects) = (Vec::new(), Vec::new());
+                for article in input.articles {
+                    let Some(effects) = db::article_precheck(&tx, feed_id, article, dedup, &rules)?
+                    else {
+                        continue;
+                    };
+                    if let Some(id) =
+                        db::insert_article_with_effects(&tx, feed_id, article, &effects)?
+                    {
+                        landed.push(id);
+                        if let Some(p) =
+                            db::PostCommitRuleEffect::from_effects(id, &article.title, &effects)
+                        {
+                            post_effects.push(p);
+                        }
+                    }
+                }
+                (landed, post_effects)
+            } else {
+                let s = db::upsert_articles_in_tx(
+                    &tx,
+                    feed_id,
+                    input.articles,
+                    dedup,
+                    &rules,
+                    db::BatchErrorMode::FailFast,
+                )?;
+                (Vec::new(), s.post_effects)
+            };
+
+            on_before_commit(&tx, feed_id)?;
+
+            let (unread, last_fetched_at) = if input.defer_topic_matching {
+                tx.commit()?;
+                for id in &landed {
+                    let _ = topics::match_single_article_all_topics(conn, *id);
+                }
+                let unread = db::count_feed_unread(conn, feed_id)?;
+                let _ = db::touch_feed(conn, feed_id);
+                (unread, db::feed_last_fetched(conn, feed_id).ok().flatten())
+            } else {
+                let _ = db::touch_feed(&tx, feed_id);
+                let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+                let unread = db::count_feed_unread(&tx, feed_id)?;
+                tx.commit()?;
+                (unread, last_fetched_at)
+            };
+
+            Ok((feed_id, unread, last_fetched_at, post_effects))
+        })();
+
+    let (feed_id, unread, last_fetched_at, post_effects) = match persist_result {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(id) = preinserted_newsletter_id {
+                let _ = db::delete_feed(conn, id);
+            }
+            return Err(err);
         }
-        let unread = db::count_feed_unread(conn, feed_id)?;
-        let _ = db::touch_feed(conn, feed_id);
-        (unread, db::feed_last_fetched(conn, feed_id).ok().flatten())
-    } else {
-        let _ = db::touch_feed(&tx, feed_id);
-        let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-        let unread = db::count_feed_unread(&tx, feed_id)?;
-        tx.commit()?;
-        (unread, last_fetched_at)
     };
 
     Ok(PersistedSubscription {
-        feed: Feed {
-            id: feed_id,
-            feed_url: input.feed_url,
-            site_url: input.site_url,
-            title: input.title,
-            description: input.description,
-            favicon_url: input.favicon_url,
-            folder_id: input.folder_id,
-            source_type: input.source_type.as_str().to_string(),
-            last_fetched_at: last_fetched_at.clone(),
-            fetch_error: None,
-            unread_count: unread,
-            refresh_interval_min: None,
-            auto_translate: false,
-            open_mode: None,
-            consecutive_failures: 0,
-            last_success_at: last_fetched_at,
-            last_error_class: None,
-            next_retry_at: None,
-            auto_paused_at: None,
-        },
+        feed: build_feed_response(feed_id, input, unread, last_fetched_at),
         post_effects,
     })
 }
@@ -332,8 +384,10 @@ pub async fn add_feed(
                                 articles: &parsed.articles,
                                 check_duplicate: true,
                                 defer_topic_matching: false,
+                                respect_dedup_setting: true,
+                                newsletter_config: None,
                             },
-                            |_, _| {},
+                            |_, _| Ok(()),
                         )
                     })
                     .await?;
@@ -418,8 +472,10 @@ pub async fn add_feed(
                     articles: &parsed.articles,
                     check_duplicate: true,
                     defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
                 },
-                |_, _| {},
+                |_, _| Ok(()),
             )
         })
         .await?;
@@ -516,65 +572,35 @@ pub async fn add_html_selector_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url,
-                site_url.as_deref(),
-                &feed_title,
-                None,
-                SourceType::HtmlSelector,
-                folder_id,
-            )?;
-            db::upsert_html_selector_recipe(&tx, feed_id, &normalized)?;
-            if let Some(fav) = &favicon {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &extracted.articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            db::set_feed_fetch_state(
-                &tx,
-                feed_id,
-                etag.as_deref(),
-                last_modified.as_deref(),
-                None,
-            )?;
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
-                feed_url,
-                site_url,
-                title: feed_title,
-                description: None,
-                favicon_url: favicon,
-                folder_id,
-                source_type: SourceType::HtmlSelector.as_str().to_string(),
-                last_fetched_at: last_fetched_at.clone(),
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-                consecutive_failures: 0,
-                last_success_at: last_fetched_at,
-                last_error_class: None,
-                next_retry_at: None,
-                auto_paused_at: None,
-            })
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    feed_url,
+                    site_url,
+                    title: feed_title,
+                    description: None,
+                    favicon_url: favicon,
+                    source_type: SourceType::HtmlSelector,
+                    folder_id,
+                    articles: &extracted.articles,
+                    check_duplicate: true,
+                    defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
+                },
+                |tx, feed_id| {
+                    db::upsert_html_selector_recipe(tx, feed_id, &normalized)?;
+                    db::set_feed_fetch_state(
+                        tx,
+                        feed_id,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        None,
+                    )?;
+                    Ok(())
+                },
+            )
+            .map(|p| p.feed)
         })
         .await
 }
@@ -708,59 +734,28 @@ pub async fn add_custom_script_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url,
-                site_url.as_deref(),
-                &feed_title,
-                description.as_deref(),
-                SourceType::CustomScript,
-                folder_id,
-            )?;
-            db::upsert_custom_script_config(&tx, feed_id, &normalized)?;
-            if let Some(fav) = &favicon {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            db::set_feed_fetch_state(&tx, feed_id, None, None, None)?;
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
-                feed_url,
-                site_url,
-                title: feed_title,
-                description,
-                favicon_url: favicon,
-                folder_id,
-                source_type: SourceType::CustomScript.as_str().to_string(),
-                last_fetched_at: last_fetched_at.clone(),
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-                consecutive_failures: 0,
-                last_success_at: last_fetched_at,
-                last_error_class: None,
-                next_retry_at: None,
-                auto_paused_at: None,
-            })
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    feed_url,
+                    site_url,
+                    title: feed_title,
+                    description,
+                    favicon_url: favicon,
+                    source_type: SourceType::CustomScript,
+                    folder_id,
+                    articles: &articles,
+                    check_duplicate: true,
+                    defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
+                },
+                |tx, feed_id| {
+                    db::upsert_custom_script_config(tx, feed_id, &normalized)?;
+                    Ok(())
+                },
+            )
+            .map(|p| p.feed)
         })
         .await
 }
@@ -867,8 +862,13 @@ async fn add_x_feed(
                     articles: &articles,
                     check_duplicate: false,
                     defer_topic_matching: true,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
                 },
-                |tx, _| parser_state.save(tx),
+                |tx, _| {
+                    parser_state.save(tx);
+                    Ok(())
+                },
             )
         })
         .await?;
@@ -1017,6 +1017,8 @@ async fn add_xiaohongshu_feed(
                     articles: &articles,
                     check_duplicate: false,
                     defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
                 },
                 |tx, feed_id| {
                     if !deferred.is_empty() {
@@ -1026,6 +1028,7 @@ async fn add_xiaohongshu_feed(
                         }
                         st.save(tx);
                     }
+                    Ok(())
                 },
             )
             .map(|p| p.feed)
@@ -1085,8 +1088,10 @@ async fn add_kuaishou_feed(
                     articles: &articles,
                     check_duplicate: false,
                     defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
                 },
-                |_, _| {},
+                |_, _| Ok(()),
             )
             .map(|p| p.feed)
         })
@@ -1425,8 +1430,10 @@ async fn add_rsshub_feed(
                     articles: &parsed.articles,
                     check_duplicate: false,
                     defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
                 },
-                |_, _| {},
+                |_, _| Ok(()),
             )
             .map(|p| p.feed)
         })
@@ -5091,17 +5098,28 @@ pub async fn ai_summarize(
     // structured output — a custom prompt decides its own shape.
     let user = summary_user_turn(&title, &body);
 
+    if let Some(text) =
+        stream_ai_with_usage(&state, &resolved, &system, &user, &on_token, ai::MAX_TOKENS).await?
+    {
+        state
+            .db
+            .write(move |conn| db::set_ai_summary(conn, article_id, &text))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn stream_ai_with_usage(
+    state: &AppState,
+    resolved: &ResolvedAiCall,
+    system: &str,
+    user: &str,
+    on_token: &Channel<AiEvent>,
+    max_tokens: u32,
+) -> AppResult<Option<String>> {
     let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result = stream_to_channel(
-        &http,
-        &resolved.cfg,
-        &system,
-        &user,
-        &on_token,
-        ai::MAX_TOKENS,
-    )
-    .await;
+    let stamp = UsageStamp::new(resolved);
+    let result = stream_to_channel(&http, &resolved.cfg, system, user, on_token, max_tokens).await;
     let outcome = match result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
@@ -5115,18 +5133,14 @@ pub async fn ai_summarize(
             return Err(e);
         }
     };
-    // Persist only a summary that streamed to completion. If the user closed
+    // Persist only output that streamed to completion. If the user closed
     // the AI panel mid-stream the channel was dropped and `outcome.text` holds
     // just a truncated fragment — caching that would make the next open show a
     // broken half-summary with no way to regenerate it.
     if outcome.completed && !outcome.text.trim().is_empty() {
-        let text = outcome.text.trim().to_string();
-        state
-            .db
-            .write(move |conn| db::set_ai_summary(conn, article_id, &text))
-            .await?;
+        return Ok(Some(outcome.text.trim().to_string()));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[derive(Clone, Copy)]
@@ -5224,32 +5238,9 @@ async fn run_podcast_study_generation(
         PodcastStudyKind::DeepRead => 4096,
     };
 
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result = stream_to_channel(
-        &http,
-        &resolved.cfg,
-        &system,
-        &context,
-        &on_token,
-        max_tokens,
-    )
-    .await;
-    let outcome = match result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-            outcome
-        }
-        Err(e) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-            return Err(e);
-        }
-    };
-    if outcome.completed && !outcome.text.trim().is_empty() {
-        let text = outcome.text.trim().to_string();
+    if let Some(text) =
+        stream_ai_with_usage(&state, &resolved, &system, &context, &on_token, max_tokens).await?
+    {
         state
             .db
             .write(move |conn| match kind {
@@ -8005,6 +7996,28 @@ fn validate_rule_conditions(conditions: &[Vec<RuleCondition>]) -> AppResult<()> 
     validate_conditions(conditions).map_err(AppError::code)
 }
 
+fn normalize_and_validate_rule(
+    conditions: &[Vec<RuleCondition>],
+    action: &str,
+    rewrites: &[RuleRewrite],
+    expires_at: Option<String>,
+    action_config: Option<RuleActionConfig>,
+) -> AppResult<(Option<String>, Option<RuleActionConfig>)> {
+    let expires_at = expires_at
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let action_config = normalize_rule_action_config(action, action_config);
+    validate_rule_parts(
+        conditions,
+        action,
+        rewrites,
+        action_config.as_ref(),
+        expires_at.as_deref(),
+    )
+    .map_err(AppError::code)?;
+    Ok((expires_at, action_config))
+}
+
 #[tauri::command]
 pub async fn list_rules(state: State<'_, AppState>) -> AppResult<Vec<Rule>> {
     state.db.read(db::list_rules).await
@@ -8022,18 +8035,8 @@ pub async fn create_rule(
     expires_at: Option<String>,
     action_config: Option<RuleActionConfig>,
 ) -> AppResult<i64> {
-    let expires_at = expires_at
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let action_config = normalize_rule_action_config(&action, action_config);
-    validate_rule_parts(
-        &conditions,
-        &action,
-        &rewrites,
-        action_config.as_ref(),
-        expires_at.as_deref(),
-    )
-    .map_err(AppError::code)?;
+    let (expires_at, action_config) =
+        normalize_and_validate_rule(&conditions, &action, &rewrites, expires_at, action_config)?;
     state
         .db
         .write(move |conn| {
@@ -8065,18 +8068,8 @@ pub async fn update_rule(
     expires_at: Option<String>,
     action_config: Option<RuleActionConfig>,
 ) -> AppResult<()> {
-    let expires_at = expires_at
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let action_config = normalize_rule_action_config(&action, action_config);
-    validate_rule_parts(
-        &conditions,
-        &action,
-        &rewrites,
-        action_config.as_ref(),
-        expires_at.as_deref(),
-    )
-    .map_err(AppError::code)?;
+    let (expires_at, action_config) =
+        normalize_and_validate_rule(&conditions, &action, &rewrites, expires_at, action_config)?;
     state
         .db
         .write(move |conn| {
@@ -8304,60 +8297,30 @@ pub async fn add_newsletter_source(
         .iter()
         .filter_map(|raw| newsletter::email_to_article(raw).map(|parsed| parsed.article))
         .collect();
-    let feed_url_db = feed_url.clone();
-    let title_db = title.clone();
-    let (feed_id, unread, last_fetched_at) = state
+    state
         .db
-        .write(move |conn| -> AppResult<(i64, i64, Option<String>)> {
-            let tx = conn.unchecked_transaction()?;
-            let feed_id = db::insert_newsletter_source(&tx, &feed_url_db, &title_db, &cfg)?;
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            // `summary.inserted` counts only genuinely new *unread* rows, so
-            // articles a `read` rule pre-marked read are correctly excluded from the
-            // returned `unread_count` (matching the sidebar's `list_feeds` count).
-            let summary = db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &articles,
-                false,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            let unread = summary.inserted as i64;
-            // Record that the mailbox was just polled. The IMAP fetch above is a
-            // genuine, successful refresh of this source — without this the feed's
-            // `last_fetched_at` stays NULL and the sidebar reads it as "never
-            // refreshed" until the next scheduler tick (up to the refresh interval
-            // away). Mirrors `touch_feed` in `scheduler::poll_newsletters` for the
-            // background poll, and the same handling `add_feed` applies.
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-            Ok((feed_id, unread, last_fetched_at))
+        .write(move |conn| {
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    feed_url,
+                    site_url: None,
+                    title,
+                    description: None,
+                    favicon_url: None,
+                    source_type: SourceType::Newsletter,
+                    folder_id: None,
+                    articles: &articles,
+                    check_duplicate: false,
+                    defer_topic_matching: false,
+                    respect_dedup_setting: false,
+                    newsletter_config: Some(&cfg),
+                },
+                |_, _| Ok(()),
+            )
+            .map(|p| p.feed)
         })
-        .await?;
-
-    Ok(Feed {
-        id: feed_id,
-        feed_url,
-        site_url: None,
-        title,
-        description: None,
-        favicon_url: None,
-        folder_id: None,
-        source_type: SourceType::Newsletter.as_str().to_string(),
-        last_fetched_at: last_fetched_at.clone(),
-        fetch_error: None,
-        unread_count: unread,
-        refresh_interval_min: None,
-        auto_translate: false,
-        open_mode: None,
-        consecutive_failures: 0,
-        last_success_at: last_fetched_at,
-        last_error_class: None,
-        next_retry_at: None,
-        auto_paused_at: None,
-    })
+        .await
 }
 
 // ─────────────────────────── highlights (F7) ───────────────────────────
@@ -10129,6 +10092,8 @@ mod tests {
             articles,
             check_duplicate: false,
             defer_topic_matching: false,
+            respect_dedup_setting: true,
+            newsletter_config: None,
         }
     }
 
@@ -10195,7 +10160,9 @@ mod tests {
 
         let mut input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &articles);
         input.check_duplicate = true;
-        let std_feed = persist_subscription(&conn, input, |_, _| {}).unwrap().feed;
+        let std_feed = persist_subscription(&conn, input, |_, _| Ok(()))
+            .unwrap()
+            .feed;
         assert_eq!(std_feed.unread_count, 2);
         assert!(std_feed.last_fetched_at.is_some());
         assert_eq!(
@@ -10206,7 +10173,7 @@ mod tests {
         let mut dup_input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &[]);
         dup_input.check_duplicate = true;
         assert_eq!(
-            persist_subscription(&conn, dup_input, |_, _| {})
+            persist_subscription(&conn, dup_input, |_, _| Ok(()))
                 .err()
                 .unwrap()
                 .code_str(),
@@ -10216,7 +10183,7 @@ mod tests {
         let mut rh_input = sample_sub("rsshub://demo/route", SourceType::Rsshub, &articles[..1]);
         rh_input.site_url = None;
         rh_input.favicon_url = None;
-        let rh = persist_subscription(&conn, rh_input, |_, _| {})
+        let rh = persist_subscription(&conn, rh_input, |_, _| Ok(()))
             .unwrap()
             .feed;
         assert_eq!(
@@ -10241,6 +10208,7 @@ mod tests {
         let x_feed = persist_subscription(&conn, x_input, |tx, fid| {
             hook_fid = Some(fid);
             parsers::x::XState::load(tx).save(tx);
+            Ok(())
         })
         .unwrap()
         .feed;
@@ -10264,6 +10232,7 @@ mod tests {
                 },
             );
             st.save(tx);
+            Ok(())
         })
         .unwrap()
         .feed;
@@ -10273,6 +10242,212 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn persist_subscription_rolls_back_when_hook_fails() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let articles = vec![sample_article("rb1", "Should roll back")];
+
+        let input = sample_sub(
+            "https://example.com/rollback.xml",
+            SourceType::Rss,
+            &articles,
+        );
+        let err = persist_subscription(&conn, input, |_, _| Err(AppError::code("hookFailed")))
+            .err()
+            .unwrap();
+        assert_eq!(err.code_str(), "hookFailed");
+        assert!(
+            db::find_feed_by_url(&conn, "https://example.com/rollback.xml")
+                .unwrap()
+                .is_none()
+        );
+
+        let nl_cfg = NewsletterConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            username: "reader@example.com".into(),
+            password: "secret".into(),
+            folder: "INBOX".into(),
+        };
+        let mut nl_input = sample_sub(
+            "imap://imap.example.com/reader@example.com/INBOX",
+            SourceType::Newsletter,
+            &articles,
+        );
+        nl_input.respect_dedup_setting = false;
+        nl_input.newsletter_config = Some(&nl_cfg);
+        let nl_err =
+            persist_subscription(&conn, nl_input, |_, _| Err(AppError::code("nlHookFail")))
+                .err()
+                .unwrap();
+        assert_eq!(nl_err.code_str(), "nlHookFail");
+        assert!(
+            db::find_feed_by_url(&conn, "imap://imap.example.com/reader@example.com/INBOX")
+                .unwrap()
+                .is_none()
+        );
+        assert!(db::list_newsletter_sources(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn persist_subscription_supports_html_selector_custom_script_and_newsletter() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let html_articles = vec![sample_article("h1", "HTML item")];
+        let recipe = HtmlSelectorRecipe {
+            target_url: "https://example.com/blog".into(),
+            item_selector: "article".into(),
+            title_selector: "h2".into(),
+            link_selector: Some("a".into()),
+            summary_selector: None,
+            date_selector: None,
+            image_selector: None,
+            link_attr: None,
+        };
+        let mut html_input = sample_sub(
+            "https://example.com/blog",
+            SourceType::HtmlSelector,
+            &html_articles,
+        );
+        html_input.check_duplicate = true;
+        let html_feed = persist_subscription(&conn, html_input, |tx, fid| {
+            db::upsert_html_selector_recipe(tx, fid, &recipe)?;
+            db::set_feed_fetch_state(tx, fid, Some("\"etag-1\""), Some("Wed, 21 Oct 2026"), None)?;
+            Ok(())
+        })
+        .unwrap()
+        .feed;
+        assert_eq!(html_feed.source_type, "html_selector");
+        assert_eq!(html_feed.unread_count, 1);
+        assert!(html_feed.last_fetched_at.is_some());
+        assert_eq!(
+            db::get_html_selector_recipe(&conn, html_feed.id)
+                .unwrap()
+                .unwrap()
+                .item_selector,
+            "article"
+        );
+        let (etag, last_mod): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT etag, last_modified FROM feeds WHERE id = ?1",
+                rusqlite::params![html_feed.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(etag.as_deref(), Some("\"etag-1\""));
+        assert_eq!(last_mod.as_deref(), Some("Wed, 21 Oct 2026"));
+
+        let script_articles = vec![sample_article("s1", "Script item")];
+        let script_cfg = CustomScriptConfig {
+            script_name: "fetch.py".into(),
+            args: Some("--limit 10".into()),
+            timeout_secs: 30,
+        };
+        let mut script_input = sample_sub(
+            "script://fetch.py",
+            SourceType::CustomScript,
+            &script_articles,
+        );
+        script_input.check_duplicate = true;
+        let script_feed = persist_subscription(&conn, script_input, |tx, fid| {
+            db::upsert_custom_script_config(tx, fid, &script_cfg)?;
+            Ok(())
+        })
+        .unwrap()
+        .feed;
+        assert_eq!(script_feed.source_type, "custom_script");
+        assert_eq!(script_feed.unread_count, 1);
+        assert_eq!(
+            db::get_custom_script_config(&conn, script_feed.id)
+                .unwrap()
+                .unwrap()
+                .script_name,
+            "fetch.py"
+        );
+
+        // Newsletter path must honor `respect_dedup_setting = false` even when
+        // global `dedup_enabled` is turned on.
+        db::set_setting(&conn, "dedup_enabled", "true").unwrap();
+        let nl_cfg = NewsletterConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            username: "news@example.com".into(),
+            password: "pw".into(),
+            folder: "Newsletters".into(),
+        };
+        let nl_articles = vec![
+            sample_article("n1", "HTML item"),
+            sample_article("n2", "Digest #2"),
+        ];
+        let mut nl_input = sample_sub(
+            "imap://imap.example.com/news@example.com/Newsletters",
+            SourceType::Newsletter,
+            &nl_articles,
+        );
+        nl_input.site_url = None;
+        nl_input.description = None;
+        nl_input.favicon_url = None;
+        nl_input.respect_dedup_setting = false;
+        nl_input.newsletter_config = Some(&nl_cfg);
+        let nl_feed = persist_subscription(&conn, nl_input, |_, _| Ok(()))
+            .unwrap()
+            .feed;
+        assert_eq!(nl_feed.source_type, "newsletter");
+        assert_eq!(nl_feed.unread_count, 2);
+        assert!(nl_feed.last_fetched_at.is_some());
+        let sources = db::list_newsletter_sources(&conn).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].feed_id, nl_feed.id);
+        assert_eq!(sources[0].folder, "Newsletters");
+    }
+
+    #[test]
+    fn normalize_and_validate_rule_trims_normalizes_and_maps_errors() {
+        let conds = vec![vec![RuleCondition {
+            field: "title".into(),
+            operator: "contains".into(),
+            value: "rust".into(),
+        }]];
+
+        let (expires, cfg) = normalize_and_validate_rule(
+            &conds,
+            "tag",
+            &[],
+            Some("  2027-01-01T00:00:00Z  ".into()),
+            Some(RuleActionConfig {
+                tag_name: Some("  Systems  ".into()),
+                webhook_id: Some("ignored".into()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(expires.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(
+            cfg,
+            Some(RuleActionConfig {
+                tag_name: Some("Systems".into()),
+                webhook_id: None,
+            })
+        );
+
+        let (blank_expires, dropped_cfg) = normalize_and_validate_rule(
+            &conds,
+            "star",
+            &[],
+            Some("   ".into()),
+            Some(RuleActionConfig {
+                tag_name: Some("unused".into()),
+                webhook_id: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(blank_expires, None);
+        assert_eq!(dropped_cfg, None);
+
+        let err = normalize_and_validate_rule(&conds, "invalid_action", &[], None, None)
+            .err()
+            .unwrap();
+        assert!(!err.code_str().is_empty());
     }
 
     #[test]
