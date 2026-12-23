@@ -2,6 +2,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import {
+  BRIEFING_DAY_OPTIONS,
+  formatBriefingScopeKey,
+  resolveBriefingScope,
+} from "../lib/briefingScope";
 import { parseIntegrations } from "../lib/integrations";
 import {
   consumeSettingsScrollTarget,
@@ -14,12 +19,11 @@ import type {
   BriefingCadence,
   BriefingSchedule,
   BriefingScheduleInput,
-  BriefingScopeKind,
   BriefingSmtpConfig,
 } from "../types";
+import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
 
-const DAY_OPTIONS = [1, 3, 7] as const;
 const WEEKDAY_KEYS = [
   "briefing.weekdays.sun",
   "briefing.weekdays.mon",
@@ -69,16 +73,6 @@ export function computeNextRunLabel(
   if (isTomorrow) return t("briefing.schedule.nextTomorrow", { time });
   const wd = t(WEEKDAY_KEYS[candidate.getDay()] ?? WEEKDAY_KEYS[0]);
   return t("briefing.schedule.nextWeekday", { weekday: wd, time });
-}
-
-function scopeKeyFromSchedule(s: BriefingSchedule): string {
-  if (s.scopeKind === "folder" && s.folderId != null) {
-    return `folder:${s.folderId}`;
-  }
-  if (s.scopeKind === "feed" && s.feedId != null) {
-    return `feed:${s.feedId}`;
-  }
-  return s.scopeKind || "all";
 }
 
 interface BriefingSchedulesPanelProps {
@@ -180,60 +174,13 @@ export default function BriefingSchedulesPanel({
     dispatchOpenSettings("ai");
   };
 
-  const resolveScope = (
-    key: string,
-  ): {
-    scopeKind: BriefingScopeKind;
-    folderId: number | null;
-    feedId: number | null;
-    scopeLabel: string;
-  } => {
-    if (key === "unread") {
-      return {
-        scopeKind: "unread",
-        folderId: null,
-        feedId: null,
-        scopeLabel: t("smart.unread"),
-      };
-    }
-    if (key === "starred") {
-      return {
-        scopeKind: "starred",
-        folderId: null,
-        feedId: null,
-        scopeLabel: t("smart.starred"),
-      };
-    }
-    if (key.startsWith("folder:")) {
-      const fid = Number(key.slice(7));
-      const f = (folders.data ?? []).find((x) => x.id === fid);
-      return {
-        scopeKind: "folder",
-        folderId: fid,
-        feedId: null,
-        scopeLabel: f?.name ?? t("smart.all"),
-      };
-    }
-    if (key.startsWith("feed:")) {
-      const fid = Number(key.slice(5));
-      const f = (feeds.data ?? []).find((x) => x.id === fid);
-      return {
-        scopeKind: "feed",
-        folderId: null,
-        feedId: fid,
-        scopeLabel: f?.title ?? t("smart.all"),
-      };
-    }
-    return {
-      scopeKind: "all",
-      folderId: null,
-      feedId: null,
-      scopeLabel: t("smart.all"),
-    };
-  };
-
   const openNewForm = () => {
-    const resolved = resolveScope(defaultScopeKey);
+    const resolved = resolveBriefingScope(
+      defaultScopeKey,
+      folders.data ?? [],
+      feeds.data ?? [],
+      t,
+    );
     setEditingId("new");
     setName(`${resolved.scopeLabel} · ${defaultDays}d`);
     setCadence("daily");
@@ -253,7 +200,7 @@ export default function BriefingSchedulesPanel({
     setCadence(s.cadence === "weekly" ? "weekly" : "daily");
     setTimeOfDay(s.timeOfDay);
     setDayOfWeek(s.dayOfWeek ?? 0);
-    setScopeKey(scopeKeyFromSchedule(s));
+    setScopeKey(formatBriefingScopeKey(s));
     setDays(s.days);
     setBackfillDays(s.backfillDays);
     setAutoBackfill(s.autoBackfill);
@@ -270,7 +217,12 @@ export default function BriefingSchedulesPanel({
   const saveSchedule = async () => {
     setSaving(true);
     try {
-      const scope = resolveScope(scopeKey);
+      const scope = resolveBriefingScope(
+        scopeKey,
+        folders.data ?? [],
+        feeds.data ?? [],
+        t,
+      );
       const existing =
         typeof editingId === "number"
           ? (schedules.data ?? []).find((x) => x.id === editingId)
@@ -466,19 +418,11 @@ export default function BriefingSchedulesPanel({
                 value={scopeKey}
                 onChange={(e) => setScopeKey(e.target.value)}
               >
-                <option value="all">{t("smart.all")}</option>
-                <option value="unread">{t("smart.unread")}</option>
-                <option value="starred">{t("smart.starred")}</option>
-                {(folders.data ?? []).map((f) => (
-                  <option key={`folder-${f.id}`} value={`folder:${f.id}`}>
-                    {f.name}
-                  </option>
-                ))}
-                {(feeds.data ?? []).map((f) => (
-                  <option key={`feed-${f.id}`} value={`feed:${f.id}`}>
-                    {f.title}
-                  </option>
-                ))}
+                <BriefingScopeOptions
+                  folders={folders.data ?? []}
+                  feeds={feeds.data ?? []}
+                  t={t}
+                />
               </select>
             </label>
 
@@ -489,7 +433,7 @@ export default function BriefingSchedulesPanel({
                 value={days}
                 onChange={(e) => setDays(Number(e.target.value))}
               >
-                {DAY_OPTIONS.map((d) => (
+                {BRIEFING_DAY_OPTIONS.map((d) => (
                   <option key={d} value={d}>
                     {t(`briefing.days${d}`)}
                   </option>

@@ -5,6 +5,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
+import {
+  BRIEFING_DAY_OPTIONS,
+  resolveBriefingScope,
+} from "../lib/briefingScope";
 import { errorCode, errorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -27,10 +31,9 @@ import type { AiBriefing, BriefingRun } from "../types";
 import BriefingSchedulesPanel, {
   computeNextRunLabel,
 } from "./BriefingSchedulesPanel";
+import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
-
-const DAY_OPTIONS = [1, 3, 7] as const;
 
 const UI_LANG_TO_BCP47: Record<string, string> = {
   zh: "zh-CN",
@@ -314,65 +317,14 @@ export default function AIBriefingView() {
     };
   }, []);
 
-  const resolveScope = (): {
-    folderId: number | null;
-    feedId: number | null;
-    unreadOnly: boolean;
-    starredOnly: boolean;
-    label: string;
-  } => {
-    if (scopeKey === "unread") {
-      return {
-        folderId: null,
-        feedId: null,
-        unreadOnly: true,
-        starredOnly: false,
-        label: t("smart.unread"),
-      };
-    }
-    if (scopeKey === "starred") {
-      return {
-        folderId: null,
-        feedId: null,
-        unreadOnly: false,
-        starredOnly: true,
-        label: t("smart.starred"),
-      };
-    }
-    if (scopeKey.startsWith("folder:")) {
-      const fid = Number(scopeKey.slice(7));
-      const f = (folders.data ?? []).find((x) => x.id === fid);
-      return {
-        folderId: fid,
-        feedId: null,
-        unreadOnly: false,
-        starredOnly: false,
-        label: f?.name ?? t("smart.all"),
-      };
-    }
-    if (scopeKey.startsWith("feed:")) {
-      const fid = Number(scopeKey.slice(5));
-      const f = (feeds.data ?? []).find((x) => x.id === fid);
-      return {
-        folderId: null,
-        feedId: fid,
-        unreadOnly: false,
-        starredOnly: false,
-        label: f?.title ?? t("smart.all"),
-      };
-    }
-    return {
-      folderId: null,
-      feedId: null,
-      unreadOnly: false,
-      starredOnly: false,
-      label: t("smart.all"),
-    };
-  };
-
   const generate = async () => {
     if (streaming) return;
-    const scope = resolveScope();
+    const scope = resolveBriefingScope(
+      scopeKey,
+      folders.data ?? [],
+      feeds.data ?? [],
+      t,
+    );
     const runId = `briefing-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     runIdRef.current = runId;
     setStreaming(true);
@@ -391,7 +343,7 @@ export default function AIBriefingView() {
           feedId: scope.feedId,
           unreadOnly: scope.unreadOnly,
           starredOnly: scope.starredOnly,
-          scopeLabel: scope.label,
+          scopeLabel: scope.scopeLabel,
         },
         (ev) => {
           if (runIdRef.current !== runId) return;
@@ -663,7 +615,7 @@ export default function AIBriefingView() {
             role="group"
             aria-label={t("briefing.timeRange")}
           >
-            {DAY_OPTIONS.map((d) => (
+            {BRIEFING_DAY_OPTIONS.map((d) => (
               <button
                 key={d}
                 type="button"
@@ -683,19 +635,11 @@ export default function AIBriefingView() {
             aria-label={t("briefing.scope")}
             onChange={(e) => setScopeKey(e.target.value)}
           >
-            <option value="all">{t("smart.all")}</option>
-            <option value="unread">{t("smart.unread")}</option>
-            <option value="starred">{t("smart.starred")}</option>
-            {(folders.data ?? []).map((f) => (
-              <option key={`folder-${f.id}`} value={`folder:${f.id}`}>
-                {f.name}
-              </option>
-            ))}
-            {(feeds.data ?? []).map((f) => (
-              <option key={`feed-${f.id}`} value={`feed:${f.id}`}>
-                {f.title}
-              </option>
-            ))}
+            <BriefingScopeOptions
+              folders={folders.data ?? []}
+              feeds={feeds.data ?? []}
+              t={t}
+            />
           </select>
 
           <button
