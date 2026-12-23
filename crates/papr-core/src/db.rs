@@ -2522,19 +2522,28 @@ pub struct NewsletterSourceRow {
 /// Insert a newsletter source: a `feeds` row (source_type = 'newsletter') plus
 /// its IMAP credentials in `newsletter_sources`. Both land in one transaction
 /// so a failure cannot leave a feed with no credentials. Returns the feed id.
+///
+/// Joins a transaction the caller already has open instead of opening its own,
+/// so callers that must keep the source atomic with its first batch of articles
+/// (see `commands::persist_subscription`) commit both together.
 pub fn insert_newsletter_source(
     conn: &Connection,
     feed_url: &str,
     title: &str,
     cfg: &crate::ingestion::newsletter::NewsletterConfig,
 ) -> AppResult<i64> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let feed_id = insert_newsletter_source(&tx, feed_url, title, cfg)?;
+        tx.commit()?;
+        return Ok(feed_id);
+    }
+    conn.execute(
         "INSERT INTO feeds(feed_url, title, source_type) VALUES (?1, ?2, 'newsletter')",
         params![feed_url, title],
     )?;
-    let feed_id = tx.last_insert_rowid();
-    tx.execute(
+    let feed_id = conn.last_insert_rowid();
+    conn.execute(
         "INSERT INTO newsletter_sources(feed_id, host, port, username, password, folder)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
@@ -2546,7 +2555,6 @@ pub fn insert_newsletter_source(
             cfg.folder
         ],
     )?;
-    tx.commit()?;
     Ok(feed_id)
 }
 
