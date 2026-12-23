@@ -1,7 +1,9 @@
-// Pure helpers for filtering, grouping, and exporting reading highlights
-// to clean Markdown (clipboard, local .md file, or Obsidian vault).
+// Helpers for filtering, grouping, and exporting reading highlights
+// to clean Markdown (clipboard, local .md file, Obsidian vault, Notion, SiYuan).
 
+import * as api from "../api";
 import type { HighlightWithArticle } from "../types";
+import type { BuiltinConfig } from "./integrations";
 
 export interface HighlightFilters {
   query: string;
@@ -191,4 +193,120 @@ export function defaultHighlightsFilename(options?: {
     if (stem) return `${stem} - Highlights.md`;
   }
   return `Papr Highlights ${date}.md`;
+}
+
+export type HighlightExportTranslator = (
+  key: string,
+  options?: Record<string, unknown>,
+) => string;
+
+export interface NotionHighlightExportOptions {
+  config: BuiltinConfig | null | undefined;
+  title: string;
+  content: string;
+  count: number;
+  url?: string | null;
+  t: HighlightExportTranslator;
+  onToast?: (msg: string) => void;
+  onError: (err: unknown) => void;
+}
+
+export interface SiYuanHighlightExportOptions {
+  config: BuiltinConfig | null | undefined;
+  title: string;
+  content: string;
+  count: number;
+  t: HighlightExportTranslator;
+  onToast?: (msg: string) => void;
+  onError: (err: unknown) => void;
+}
+
+/** Check whether Notion credentials required for highlight export are present. */
+export function isNotionExportReady(
+  config: Pick<BuiltinConfig, "token" | "databaseId"> | null | undefined,
+): boolean {
+  return Boolean(config?.token?.trim() && config?.databaseId?.trim());
+}
+
+/** Check whether SiYuan credentials required for highlight export are present. */
+export function isSiyuanExportReady(
+  config: Pick<BuiltinConfig, "token" | "notebookId"> | null | undefined,
+): boolean {
+  return Boolean(config?.token?.trim() && config?.notebookId?.trim());
+}
+
+/** Export formatted highlights to Notion, emitting a localized toast or forwarding errors. */
+export async function exportHighlightsToNotion({
+  config,
+  title,
+  content,
+  count,
+  url,
+  t,
+  onToast,
+  onError,
+}: NotionHighlightExportOptions): Promise<void> {
+  if (!isNotionExportReady(config) || !config?.token || !config?.databaseId) {
+    onToast?.(t("highlights.notionNotConfigured"));
+    return;
+  }
+  try {
+    const payload: Parameters<typeof api.exportHighlightsNotion>[0] = {
+      token: config.token,
+      databaseId: config.databaseId,
+      title,
+      content,
+      fieldMapping: config.fieldMapping as
+        | Record<string, string | undefined>
+        | undefined,
+    };
+    if (url !== undefined) {
+      payload.url = url;
+    }
+    const outcome = await api.exportHighlightsNotion(payload);
+    onToast?.(
+      outcome.url
+        ? t("highlights.exportNotionDoneWithLink", {
+            count,
+            url: outcome.url,
+          })
+        : t("highlights.exportNotionDone", { count }),
+    );
+  } catch (e) {
+    onError(e);
+  }
+}
+
+/** Export formatted highlights to SiYuan, emitting a localized toast or forwarding errors. */
+export async function exportHighlightsToSiYuan({
+  config,
+  title,
+  content,
+  count,
+  t,
+  onToast,
+  onError,
+}: SiYuanHighlightExportOptions): Promise<void> {
+  if (!isSiyuanExportReady(config) || !config?.token || !config?.notebookId) {
+    onToast?.(t("highlights.siyuanNotConfigured"));
+    return;
+  }
+  try {
+    const docPath = await api.exportHighlightsSiyuan({
+      endpoint: config.endpoint ?? null,
+      token: config.token,
+      notebookId: config.notebookId,
+      folderPath: config.folderPath ?? null,
+      title,
+      content,
+    });
+    onToast?.(
+      t("highlights.exportSiyuanDone", {
+        count,
+        path: docPath,
+      }),
+    );
+  } catch (e) {
+    onError(e);
+  }
 }
