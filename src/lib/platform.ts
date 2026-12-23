@@ -10,10 +10,9 @@ export const isMac =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
 
-// The primary modifier glyph for the current platform. Shown in <kbd> chips,
+// Modifier glyphs for the current platform. Shown in <kbd> chips,
 // command-palette hints, the shortcuts cheat sheet — anywhere a label sits
 // next to (or instead of) the actual key.
-export const modKey = isMac ? "⌘" : "Ctrl";
 export const altKey = isMac ? "⌥" : "Alt";
 export const shiftKey = isMac ? "⇧" : "Shift";
 

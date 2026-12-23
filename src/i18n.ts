@@ -52,7 +52,7 @@ const localeBackend: BackendModule = {
 };
 
 /** Resolve the startup language: saved choice → system locale → English. */
-export function detectLanguage(): Language {
+function detectLanguage(): Language {
   const saved = localStorage.getItem(STORAGE_KEY);
   if (saved && SUPPORTED.includes(saved as Language)) return saved as Language;
   const sys = (navigator.language || "en").toLowerCase();

@@ -40,7 +40,7 @@ const MIME_TO_EXT: Record<string, string> = {
 };
 
 /** Whether the app is currently running inside the Tauri desktop shell. */
-export function isTauriRuntime(): boolean {
+function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
