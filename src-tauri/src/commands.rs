@@ -201,110 +201,88 @@ fn persist_subscription<F>(
 where
     F: FnOnce(&rusqlite::Transaction<'_>, i64) -> AppResult<()>,
 {
-    // `db::insert_newsletter_source` manages its own transaction, so for
-    // newsletter sources it must execute before we open `tx`. If anything
-    // inside `tx` fails afterward, clean up the inserted feed row (which
-    // cascades to `newsletter_sources`).
-    let preinserted_newsletter_id = if let Some(cfg) = input.newsletter_config {
-        if input.check_duplicate && db::find_feed_by_url(conn, &input.feed_url)?.is_some() {
-            return Err(AppError::code("alreadySubscribed"));
-        }
-        Some(db::insert_newsletter_source(
-            conn,
-            &input.feed_url,
-            &input.title,
-            cfg,
-        )?)
+    let tx = conn.unchecked_transaction()?;
+    // `db::insert_newsletter_source` joins this transaction (it only opens one
+    // of its own outside a transaction), so the source's `feeds` /
+    // `newsletter_sources` rows and its first batch of articles commit
+    // together: readers never observe an empty newsletter feed, and a failure
+    // leaves nothing behind that would make a retry hit `alreadySubscribed`.
+    if input.check_duplicate && db::find_feed_by_url(&tx, &input.feed_url)?.is_some() {
+        return Err(AppError::code("alreadySubscribed"));
+    }
+    let feed_id = if let Some(cfg) = input.newsletter_config {
+        db::insert_newsletter_source(&tx, &input.feed_url, &input.title, cfg)?
     } else {
-        None
+        db::insert_feed(
+            &tx,
+            &input.feed_url,
+            input.site_url.as_deref(),
+            &input.title,
+            input.description.as_deref(),
+            input.source_type,
+            input.folder_id,
+        )?
+    };
+    if let Some(fav) = &input.favicon_url {
+        db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
+    }
+    let dedup = input.respect_dedup_setting && db::setting_flag(&tx, "dedup_enabled", false);
+    let rules = db::active_rules(&tx).unwrap_or_default();
+
+    let mut inserted_unread: Option<i64> = None;
+    let (landed, post_effects) = if input.defer_topic_matching {
+        let (mut landed, mut post_effects) = (Vec::new(), Vec::new());
+        for article in input.articles {
+            let Some(effects) = db::article_precheck(&tx, feed_id, article, dedup, &rules)? else {
+                continue;
+            };
+            if let Some(id) = db::insert_article_with_effects(&tx, feed_id, article, &effects)? {
+                landed.push(id);
+                if let Some(p) =
+                    db::PostCommitRuleEffect::from_effects(id, &article.title, &effects)
+                {
+                    post_effects.push(p);
+                }
+            }
+        }
+        (landed, post_effects)
+    } else {
+        let s = db::upsert_articles_in_tx(
+            &tx,
+            feed_id,
+            input.articles,
+            dedup,
+            &rules,
+            db::BatchErrorMode::FailFast,
+        )?;
+        if input.newsletter_config.is_some() {
+            // `inserted` counts only genuinely new *unread* rows, so articles a
+            // `read` rule pre-marked read stay out of the returned
+            // `unread_count` (matching the sidebar's `list_feeds` count).
+            inserted_unread = Some(s.inserted as i64);
+        }
+        (Vec::new(), s.post_effects)
     };
 
-    let persist_result =
-        (|| -> AppResult<(i64, i64, Option<String>, Vec<db::PostCommitRuleEffect>)> {
-            let tx = conn.unchecked_transaction()?;
-            let feed_id = if let Some(id) = preinserted_newsletter_id {
-                id
-            } else {
-                if input.check_duplicate && db::find_feed_by_url(&tx, &input.feed_url)?.is_some() {
-                    return Err(AppError::code("alreadySubscribed"));
-                }
-                db::insert_feed(
-                    &tx,
-                    &input.feed_url,
-                    input.site_url.as_deref(),
-                    &input.title,
-                    input.description.as_deref(),
-                    input.source_type,
-                    input.folder_id,
-                )?
-            };
-            if let Some(fav) = &input.favicon_url {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
-            }
-            let dedup =
-                input.respect_dedup_setting && db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
+    on_before_commit(&tx, feed_id)?;
 
-            let (landed, post_effects) = if input.defer_topic_matching {
-                let (mut landed, mut post_effects) = (Vec::new(), Vec::new());
-                for article in input.articles {
-                    let Some(effects) = db::article_precheck(&tx, feed_id, article, dedup, &rules)?
-                    else {
-                        continue;
-                    };
-                    if let Some(id) =
-                        db::insert_article_with_effects(&tx, feed_id, article, &effects)?
-                    {
-                        landed.push(id);
-                        if let Some(p) =
-                            db::PostCommitRuleEffect::from_effects(id, &article.title, &effects)
-                        {
-                            post_effects.push(p);
-                        }
-                    }
-                }
-                (landed, post_effects)
-            } else {
-                let s = db::upsert_articles_in_tx(
-                    &tx,
-                    feed_id,
-                    input.articles,
-                    dedup,
-                    &rules,
-                    db::BatchErrorMode::FailFast,
-                )?;
-                (Vec::new(), s.post_effects)
-            };
-
-            on_before_commit(&tx, feed_id)?;
-
-            let (unread, last_fetched_at) = if input.defer_topic_matching {
-                tx.commit()?;
-                for id in &landed {
-                    let _ = topics::match_single_article_all_topics(conn, *id);
-                }
-                let unread = db::count_feed_unread(conn, feed_id)?;
-                let _ = db::touch_feed(conn, feed_id);
-                (unread, db::feed_last_fetched(conn, feed_id).ok().flatten())
-            } else {
-                let _ = db::touch_feed(&tx, feed_id);
-                let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-                let unread = db::count_feed_unread(&tx, feed_id)?;
-                tx.commit()?;
-                (unread, last_fetched_at)
-            };
-
-            Ok((feed_id, unread, last_fetched_at, post_effects))
-        })();
-
-    let (feed_id, unread, last_fetched_at, post_effects) = match persist_result {
-        Ok(res) => res,
-        Err(err) => {
-            if let Some(id) = preinserted_newsletter_id {
-                let _ = db::delete_feed(conn, id);
-            }
-            return Err(err);
+    let (unread, last_fetched_at) = if input.defer_topic_matching {
+        tx.commit()?;
+        for id in &landed {
+            let _ = topics::match_single_article_all_topics(conn, *id);
         }
+        let unread = db::count_feed_unread(conn, feed_id)?;
+        let _ = db::touch_feed(conn, feed_id);
+        (unread, db::feed_last_fetched(conn, feed_id).ok().flatten())
+    } else {
+        let _ = db::touch_feed(&tx, feed_id);
+        let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+        let unread = match inserted_unread {
+            Some(inserted) => inserted,
+            None => db::count_feed_unread(&tx, feed_id)?,
+        };
+        tx.commit()?;
+        (unread, last_fetched_at)
     };
 
     Ok(PersistedSubscription {
