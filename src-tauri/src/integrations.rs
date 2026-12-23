@@ -790,6 +790,28 @@ fn naive_iso(ts: &str) -> Option<String> {
         .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+/// Append a `\n\n## Highlights\n` Markdown section when `highlights` is non-empty.
+fn append_highlights_markdown(out: &mut String, highlights: &[Highlight]) {
+    if highlights.is_empty() {
+        return;
+    }
+    out.push_str("\n\n## Highlights\n");
+    for hl in highlights {
+        out.push('\n');
+        for line in hl.quote.lines() {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        let trimmed_note = hl.note.trim();
+        if !trimmed_note.is_empty() {
+            out.push('\n');
+            out.push_str(trimmed_note);
+            out.push('\n');
+        }
+    }
+}
+
 // ─────────────────────────── placeholder engine ───────────────────────────
 
 /// Context a custom template interpolates from.
@@ -1059,6 +1081,45 @@ fn require<'a>(value: &'a Option<String>, _what: &str) -> AppResult<&'a str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::code("integrationNotConfigured"))
+}
+
+enum EndpointUrlError {
+    InvalidUrl,
+    InvalidScheme,
+}
+
+/// Trim an optional endpoint string, fall back to `default_endpoint`, parse it
+/// with `url::Url::parse`, and require an `http://` or `https://` scheme with a
+/// host. Returns `(trimmed_raw, parsed)` so callers can format the URL and map
+/// errors to their own connector-specific error codes.
+fn parse_http_endpoint<'a>(
+    endpoint: Option<&'a str>,
+    default_endpoint: &'a str,
+) -> Result<(&'a str, url::Url), EndpointUrlError> {
+    let raw = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_endpoint);
+    let parsed = url::Url::parse(raw).map_err(|_| EndpointUrlError::InvalidUrl)?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(EndpointUrlError::InvalidScheme);
+    }
+    Ok((raw, parsed))
+}
+
+/// Build a proxy-bypassing `reqwest::Client` with `timeout_secs` when `url`
+/// targets a loopback interface, falling back to `fallback` otherwise (or if
+/// client construction fails).
+fn loopback_or_shared_client(fallback: &Client, url: &str, timeout_secs: u64) -> Client {
+    if is_loopback_url(url) {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .build()
+            .unwrap_or_else(|_| fallback.clone())
+    } else {
+        fallback.clone()
+    }
 }
 
 // ─────────────────────────── built-in senders ───────────────────────────
@@ -1419,23 +1480,7 @@ fn obsidian_note(ctx: &ArticleContext, use_ai_summary: bool) -> String {
     }
     fm.push_str("---\n");
     let mut note = format!("{fm}\n# {}\n\n{}", ctx.title, ctx.markdown);
-    if !ctx.highlights.is_empty() {
-        note.push_str("\n\n## Highlights\n");
-        for hl in &ctx.highlights {
-            note.push('\n');
-            for line in hl.quote.lines() {
-                note.push_str("> ");
-                note.push_str(line);
-                note.push('\n');
-            }
-            let trimmed_note = hl.note.trim();
-            if !trimmed_note.is_empty() {
-                note.push('\n');
-                note.push_str(trimmed_note);
-                note.push('\n');
-            }
-        }
-    }
+    append_highlights_markdown(&mut note, &ctx.highlights);
     note
 }
 
@@ -1546,17 +1591,13 @@ pub struct AnkiExportResult {
 }
 
 fn validate_ankiconnect_endpoint(endpoint: Option<&str>) -> AppResult<String> {
-    let raw = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(ANKICONNECT_DEFAULT_ENDPOINT);
-    let parsed =
-        url::Url::parse(raw).map_err(|_| AppError::other("Invalid AnkiConnect endpoint URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-        return Err(AppError::other(
-            "AnkiConnect endpoint must use http:// or https://",
-        ));
-    }
+    let (_, parsed) =
+        parse_http_endpoint(endpoint, ANKICONNECT_DEFAULT_ENDPOINT).map_err(|err| match err {
+            EndpointUrlError::InvalidUrl => AppError::other("Invalid AnkiConnect endpoint URL"),
+            EndpointUrlError::InvalidScheme => {
+                AppError::other("AnkiConnect endpoint must use http:// or https://")
+            }
+        })?;
     Ok(parsed.to_string())
 }
 
@@ -1703,15 +1744,8 @@ pub async fn export_highlights_ankiconnect(
         .unwrap_or(ANKICONNECT_DEFAULT_NOTE_TYPE);
 
     let payload = build_ankiconnect_add_notes_payload(deck, model, &highlights);
-    let client = if is_loopback_url(&url) {
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(ANKICONNECT_TIMEOUT_SECS))
-            .build()
-            .unwrap_or_else(|_| state.http())
-    } else {
-        state.http()
-    };
+    let shared_client = state.http();
+    let client = loopback_or_shared_client(&shared_client, &url, ANKICONNECT_TIMEOUT_SECS);
 
     let resp = client
         .post(&url)
@@ -1763,18 +1797,15 @@ const EAGLE_TIMEOUT_SECS: u64 = 10;
 
 /// Normalize and validate the Eagle API endpoint, appending `/api/item/addFromURLs`.
 fn eagle_add_from_urls_endpoint(endpoint: Option<&str>) -> AppResult<String> {
-    let raw = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(EAGLE_DEFAULT_ENDPOINT);
-    let parsed = url::Url::parse(raw)
-        .map_err(|_| AppError::coded_detail("eagleFailed", "invalid Eagle endpoint URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-        return Err(AppError::coded_detail(
-            "eagleFailed",
-            "Eagle endpoint must use http:// or https://",
-        ));
-    }
+    let (raw, _) =
+        parse_http_endpoint(endpoint, EAGLE_DEFAULT_ENDPOINT).map_err(|err| match err {
+            EndpointUrlError::InvalidUrl => {
+                AppError::coded_detail("eagleFailed", "invalid Eagle endpoint URL")
+            }
+            EndpointUrlError::InvalidScheme => {
+                AppError::coded_detail("eagleFailed", "Eagle endpoint must use http:// or https://")
+            }
+        })?;
     let base = raw.trim_end_matches('/');
     Ok(format!("{base}/api/item/addFromURLs"))
 }
@@ -1910,16 +1941,7 @@ fn parse_eagle_response(body: &str) -> AppResult<()> {
 /// POST a prepared payload to Eagle's `/api/item/addFromURLs` endpoint.
 async fn send_to_eagle(client: &Client, endpoint: Option<&str>, payload: &Value) -> AppResult<()> {
     let url = eagle_add_from_urls_endpoint(endpoint)?;
-    let local_client = if is_loopback_url(&url) {
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(EAGLE_TIMEOUT_SECS))
-            .build()
-            .ok()
-    } else {
-        None
-    };
-    let http = local_client.as_ref().unwrap_or(client);
+    let http = loopback_or_shared_client(client, &url, EAGLE_TIMEOUT_SECS);
     let resp = http
         .post(&url)
         .header(CONTENT_TYPE, "application/json")
@@ -2508,6 +2530,26 @@ fn parse_notion_database_schema(db: &Value) -> std::collections::HashMap<String,
     map
 }
 
+/// Fetch and parse a Notion database's `(name -> property_type)` schema,
+/// returning `None` if the lookup fails.
+async fn fetch_notion_database_schema(
+    client: &Client,
+    token: &str,
+    database_id: &str,
+) -> Option<std::collections::HashMap<String, String>> {
+    let encoded_db: String = utf8_percent_encode(database_id, NON_ALPHANUMERIC).to_string();
+    notion_api_request(
+        client,
+        Method::GET,
+        &format!("/databases/{encoded_db}"),
+        token,
+        None,
+    )
+    .await
+    .ok()
+    .map(|db| parse_notion_database_schema(&db))
+}
+
 /// Create a Notion page in `database_id` with `properties` and chunked `blocks`.
 /// Returns the created page URL when present.
 async fn create_notion_page(
@@ -2573,17 +2615,7 @@ async fn notion(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::code("noNotionPage"))?;
 
-    let encoded_db: String = utf8_percent_encode(database_id, NON_ALPHANUMERIC).to_string();
-    let db_schema = notion_api_request(
-        client,
-        Method::GET,
-        &format!("/databases/{encoded_db}"),
-        token,
-        None,
-    )
-    .await
-    .ok()
-    .map(|db| parse_notion_database_schema(&db));
+    let db_schema = fetch_notion_database_schema(client, token, database_id).await;
 
     let description = ctx.description_with(use_ai_summary);
     let author_val = non_empty(&ctx.author);
@@ -2602,23 +2634,7 @@ async fn notion(
         build_notion_properties(&fields, config.field_mapping.as_ref(), db_schema.as_ref());
 
     let mut body_md = ctx.markdown.clone();
-    if !ctx.highlights.is_empty() {
-        body_md.push_str("\n\n## Highlights\n");
-        for hl in &ctx.highlights {
-            body_md.push('\n');
-            for line in hl.quote.lines() {
-                body_md.push_str("> ");
-                body_md.push_str(line);
-                body_md.push('\n');
-            }
-            let trimmed_note = hl.note.trim();
-            if !trimmed_note.is_empty() {
-                body_md.push('\n');
-                body_md.push_str(trimmed_note);
-                body_md.push('\n');
-            }
-        }
-    }
+    append_highlights_markdown(&mut body_md, &ctx.highlights);
 
     let blocks = markdown_to_notion_blocks(&body_md);
     create_notion_page(client, token, database_id, properties, blocks).await
@@ -2682,17 +2698,7 @@ pub async fn export_highlights_notion(
         return Err(AppError::code("noNotionPage"));
     }
     let client = state.http();
-    let encoded_db: String = utf8_percent_encode(database_id, NON_ALPHANUMERIC).to_string();
-    let db_schema = notion_api_request(
-        &client,
-        Method::GET,
-        &format!("/databases/{encoded_db}"),
-        token,
-        None,
-    )
-    .await
-    .ok()
-    .map(|db| parse_notion_database_schema(&db));
+    let db_schema = fetch_notion_database_schema(&client, token, database_id).await;
 
     let tags = vec!["papr".to_string(), "highlights".to_string()];
     let title_val = non_empty(&title);
@@ -2720,18 +2726,16 @@ const SIYUAN_TIMEOUT_SECS: u64 = 15;
 /// Normalize and validate the SiYuan API endpoint, allowing only `http://` and
 /// `https://` schemes with a host. Never echoes the raw URL in error messages.
 fn siyuan_api_url(endpoint: Option<&str>, path: &str) -> AppResult<String> {
-    let raw = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(SIYUAN_DEFAULT_ENDPOINT);
-    let parsed = url::Url::parse(raw)
-        .map_err(|_| AppError::coded_detail("siyuanFailed", "invalid SiYuan endpoint URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-        return Err(AppError::coded_detail(
-            "siyuanFailed",
-            "SiYuan endpoint must use http:// or https://",
-        ));
-    }
+    let (raw, _) =
+        parse_http_endpoint(endpoint, SIYUAN_DEFAULT_ENDPOINT).map_err(|err| match err {
+            EndpointUrlError::InvalidUrl => {
+                AppError::coded_detail("siyuanFailed", "invalid SiYuan endpoint URL")
+            }
+            EndpointUrlError::InvalidScheme => AppError::coded_detail(
+                "siyuanFailed",
+                "SiYuan endpoint must use http:// or https://",
+            ),
+        })?;
     let base = raw.trim_end_matches('/');
     let suffix = path.trim_start_matches('/');
     Ok(format!("{base}/{suffix}"))
@@ -2791,16 +2795,7 @@ async fn siyuan_post(
     payload: &Value,
 ) -> AppResult<Value> {
     let url = siyuan_api_url(endpoint, path)?;
-    let local_client = if is_loopback_url(&url) {
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(SIYUAN_TIMEOUT_SECS))
-            .build()
-            .ok()
-    } else {
-        None
-    };
-    let http = local_client.as_ref().unwrap_or(client);
+    let http = loopback_or_shared_client(client, &url, SIYUAN_TIMEOUT_SECS);
     let resp = http
         .post(&url)
         .header("Authorization", format!("Token {token}"))
@@ -2858,23 +2853,7 @@ fn siyuan_note(ctx: &ArticleContext, use_ai_summary: bool) -> String {
         out.push_str(&ctx.markdown);
     }
 
-    if !ctx.highlights.is_empty() {
-        out.push_str("\n\n## Highlights\n");
-        for hl in &ctx.highlights {
-            out.push('\n');
-            for line in hl.quote.lines() {
-                out.push_str("> ");
-                out.push_str(line);
-                out.push('\n');
-            }
-            let trimmed_note = hl.note.trim();
-            if !trimmed_note.is_empty() {
-                out.push('\n');
-                out.push_str(trimmed_note);
-                out.push('\n');
-            }
-        }
-    }
+    append_highlights_markdown(&mut out, &ctx.highlights);
     out
 }
 
@@ -3851,5 +3830,96 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("deck was not found"));
+    }
+
+    #[test]
+    fn append_highlights_markdown_handles_empty_multiline_and_trimmed_notes() {
+        let mut empty_out = String::from("body");
+        append_highlights_markdown(&mut empty_out, &[]);
+        assert_eq!(empty_out, "body");
+
+        let highlights = vec![
+            Highlight {
+                id: 1,
+                article_id: 10,
+                quote: "Line one\nLine two".into(),
+                prefix: "".into(),
+                suffix: "".into(),
+                text_offset: 0,
+                color: "yellow".into(),
+                note: "  trimmed reflection  ".into(),
+                created_at: "2026-12-19T00:00:00Z".into(),
+                stability: None,
+                difficulty: None,
+                reps: None,
+                lapses: None,
+                state: None,
+                last_reviewed_at: None,
+                due_at: None,
+                review_suspended: None,
+            },
+            Highlight {
+                id: 2,
+                article_id: 10,
+                quote: "Solo quote".into(),
+                prefix: "".into(),
+                suffix: "".into(),
+                text_offset: 12,
+                color: "blue".into(),
+                note: "   \n\t ".into(),
+                created_at: "2026-12-19T00:01:00Z".into(),
+                stability: None,
+                difficulty: None,
+                reps: None,
+                lapses: None,
+                state: None,
+                last_reviewed_at: None,
+                due_at: None,
+                review_suspended: None,
+            },
+        ];
+        let mut out = String::from("body");
+        append_highlights_markdown(&mut out, &highlights);
+        assert_eq!(
+            out,
+            "body\n\n## Highlights\n\n> Line one\n> Line two\n\ntrimmed reflection\n\n> Solo quote\n"
+        );
+    }
+
+    #[test]
+    fn endpoint_validators_preserve_connector_specific_errors() {
+        let anki_bad_url = validate_ankiconnect_endpoint(Some("not-a-url")).unwrap_err();
+        assert_eq!(anki_bad_url.to_string(), "Invalid AnkiConnect endpoint URL");
+        let anki_bad_scheme =
+            validate_ankiconnect_endpoint(Some("ftp://127.0.0.1:8765")).unwrap_err();
+        assert_eq!(
+            anki_bad_scheme.to_string(),
+            "AnkiConnect endpoint must use http:// or https://"
+        );
+
+        let eagle_bad_url = eagle_add_from_urls_endpoint(Some("not-a-url")).unwrap_err();
+        assert_eq!(eagle_bad_url.code_str(), "eagleFailed");
+        assert!(eagle_bad_url
+            .to_string()
+            .contains("invalid Eagle endpoint URL"));
+        let eagle_bad_scheme =
+            eagle_add_from_urls_endpoint(Some("ftp://localhost:41595")).unwrap_err();
+        assert_eq!(eagle_bad_scheme.code_str(), "eagleFailed");
+        assert!(eagle_bad_scheme
+            .to_string()
+            .contains("Eagle endpoint must use http:// or https://"));
+
+        let siyuan_bad_url =
+            siyuan_api_url(Some("not-a-url"), "/api/notebook/lsNotebooks").unwrap_err();
+        assert_eq!(siyuan_bad_url.code_str(), "siyuanFailed");
+        assert!(siyuan_bad_url
+            .to_string()
+            .contains("invalid SiYuan endpoint URL"));
+        let siyuan_bad_scheme =
+            siyuan_api_url(Some("ftp://127.0.0.1:6806"), "/api/notebook/lsNotebooks").unwrap_err();
+        assert_eq!(siyuan_bad_scheme.code_str(), "siyuanFailed");
+        assert!(siyuan_bad_scheme
+            .to_string()
+            .contains("SiYuan endpoint must use http:// or https://"));
     }
 }
