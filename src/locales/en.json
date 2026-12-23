@@ -84,7 +84,7 @@
   },
   "addFeed": {
     "title": "Add source",
-    "hint": "Paste a feed URL, a website URL, or a YouTube / Reddit / Mastodon link — Papr figures out the rest.",
+    "hint": "Paste a feed URL, a website URL, or a YouTube / Reddit / Mastodon / Bluesky / GitHub / ArXiv / Bilibili link — Papr figures out the rest.",
     "urlLabel": "Feed or site URL",
     "folderLabel": "Folder",
     "noFolder": "No folder",

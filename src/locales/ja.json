@@ -84,7 +84,7 @@
   },
   "addFeed": {
     "title": "ソースを追加",
-    "hint": "フィードURL、ウェブサイトURL、または YouTube / Reddit / Mastodon のリンクを貼り付けてください — Papr が自動で処理します。",
+    "hint": "フィードURL、ウェブサイトURL、または YouTube / Reddit / Mastodon / Bluesky / GitHub / ArXiv / Bilibili のリンクを貼り付けてください — Papr が自動で処理します。",
     "urlLabel": "フィードまたはサイトの URL",
     "folderLabel": "フォルダ",
     "noFolder": "フォルダなし",
