@@ -188,11 +188,6 @@ pub fn home_dir() -> Result<PathBuf, String> {
     Err("could not resolve HOME".to_string())
 }
 
-/// Collapse a path's leading `$HOME` prefix to `~` for display.
-pub fn collapse_home_path(p: &Path) -> String {
-    collapse_path_with_home(p, home_dir().ok().as_deref())
-}
-
 fn collapse_path_with_home(p: &Path, home: Option<&Path>) -> String {
     let s = p.display().to_string();
     if let Some(h) = home {
@@ -216,12 +211,6 @@ pub fn client_config_path_at(target: ClientTarget, home: &Path) -> PathBuf {
         ClientTarget::Codex => home.join(".codex/hooks.json"),
         ClientTarget::OpenCode => home.join(".config/opencode/plugin/papr.js"),
     }
-}
-
-/// Resolve the config file path for a given client using the current environment.
-pub fn client_config_path(target: ClientTarget) -> Result<PathBuf, String> {
-    let home = home_dir()?;
-    Ok(client_config_path_at(target, &home))
 }
 
 fn claude_desktop_config_path_at(home: &Path) -> PathBuf {
@@ -287,33 +276,12 @@ pub fn mcp_config_snippet_pretty(
     serde_json::to_string_pretty(&snippet).map_err(|e| format!("serialize mcp config: {e}"))
 }
 
-/// Format the canonical local MCP Streamable HTTP endpoint URL.
-pub fn mcp_http_url(host: &str, port: u16) -> String {
-    crate::mcp::http::format_endpoint_url(host, port)
-}
-
 /// Build the `mcpServers.papr` JSON entry for a Streamable HTTP MCP client.
 pub fn mcp_http_server_entry(url: &str) -> Value {
     json!({
         "type": "http",
         "url": url,
     })
-}
-
-/// Build the copyable `{ "mcpServers": { "papr": { "type": "http", "url": ... } } }`
-/// JSON object for connecting MCP clients over Streamable HTTP.
-pub fn mcp_http_config_snippet(url: &str) -> Value {
-    json!({
-        "mcpServers": {
-            "papr": mcp_http_server_entry(url)
-        }
-    })
-}
-
-/// Format the copyable Streamable HTTP MCP JSON snippet as pretty-printed JSON.
-pub fn mcp_http_config_snippet_pretty(url: &str) -> Result<String, String> {
-    let snippet = mcp_http_config_snippet(url);
-    serde_json::to_string_pretty(&snippet).map_err(|e| format!("serialize mcp http config: {e}"))
 }
 
 // ─────────────────────────── Binary Detection ───────────────────────────
@@ -463,11 +431,6 @@ fn is_configured_command_valid(
 
 // ────────────────────────── Read-Only Detection ──────────────────────────
 
-/// Inspect all six supported AI clients without mutating any files.
-pub fn inspect_clients() -> Result<McpSetupStatus, String> {
-    inspect_clients_for_http(None)
-}
-
 /// Inspect all six supported AI clients using optional local HTTP server context
 /// so HTTP entries are validated against the active or saved port and reflect
 /// the server's `allow_writes` permission mode.
@@ -482,17 +445,6 @@ pub fn inspect_clients_for_http(http: Option<&LocalHttpContext>) -> Result<McpSe
         true,
         http,
     ))
-}
-
-/// Testable read-only client inspector parameterized by home dir, detected CLI,
-/// `PATH`, and whether to probe OS application bundles (e.g. `/Applications`).
-pub fn inspect_clients_with(
-    home: &Path,
-    cli_path: Option<&str>,
-    path_env: Option<&OsStr>,
-    check_system_apps: bool,
-) -> McpSetupStatus {
-    inspect_clients_with_http(home, cli_path, path_env, check_system_apps, None)
 }
 
 /// Testable read-only client inspector with optional local HTTP server context.
@@ -1177,14 +1129,6 @@ pub fn install_mcp_http_client_at(
     }
 }
 
-/// Merge a Streamable HTTP `mcpServers.papr` entry into a JSON MCP client config
-/// file, preserving every other key, other servers, and any existing `headers`
-/// object on `mcpServers.papr`.
-pub fn install_mcp_http_json(file: &Path, url: &str) -> Result<String, String> {
-    let home = home_dir().ok();
-    install_mcp_http_json_at(file, home.as_deref(), url).map(|r| r.detail)
-}
-
 fn install_mcp_http_json_at(
     file: &Path,
     home: Option<&Path>,
@@ -1242,19 +1186,6 @@ fn install_mcp_http_json_at(
         detail: format!("{action} → {collapsed}"),
         config_path: collapsed,
     })
-}
-
-/// Merge a `mcpServers.papr` entry into a JSON MCP client config file,
-/// preserving every other key and server. Re-running repairs a stale binary
-/// path or updated args in place.
-pub fn install_mcp_json(
-    file: &Path,
-    bin: &str,
-    allow_writes: bool,
-    db_override: Option<&Path>,
-) -> Result<String, String> {
-    let home = home_dir().ok();
-    install_mcp_json_at(file, home.as_deref(), bin, allow_writes, db_override).map(|r| r.detail)
 }
 
 fn install_mcp_json_at(
@@ -1397,8 +1328,8 @@ mod tests {
         .unwrap();
 
         // First install inserts `papr` without clobbering `other` or `theme`.
-        let status1 = install_mcp_json(&file, "/old/path/papr", false, None).unwrap();
-        assert!(status1.starts_with("installed → "));
+        let status1 = install_mcp_json_at(&file, None, "/old/path/papr", false, None).unwrap();
+        assert!(status1.detail.starts_with("installed → "));
         let parsed1: Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(parsed1["theme"], "dark");
@@ -1410,8 +1341,8 @@ mod tests {
         );
 
         // Second run repairs the stale binary path and updates args.
-        let status2 = install_mcp_json(&file, "/new/bin/papr", true, None).unwrap();
-        assert!(status2.starts_with("updated → "));
+        let status2 = install_mcp_json_at(&file, None, "/new/bin/papr", true, None).unwrap();
+        assert!(status2.detail.starts_with("updated → "));
         let parsed2: Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(parsed2["mcpServers"]["other"]["command"], "other-mcp");
@@ -1459,7 +1390,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         // OpenCode: not installed at all.
 
-        let report = inspect_clients_with(home, Some(&cli_str), None, false);
+        let report = inspect_clients_with_http(home, Some(&cli_str), None, false, None);
         assert!(report.cli_detected);
         assert_eq!(report.cli_path.as_deref(), Some(cli_str.as_str()));
         assert_eq!(report.clients.len(), 6);
@@ -1511,7 +1442,7 @@ mod tests {
         let cli_str = fake_cli.display().to_string();
 
         install_client_at(home, ClientTarget::Codex, &cli_str, false, None).unwrap();
-        let report1 = inspect_clients_with(home, Some(&cli_str), None, false);
+        let report1 = inspect_clients_with_http(home, Some(&cli_str), None, false, None);
         let codex1 = report1
             .clients
             .iter()
@@ -1525,7 +1456,7 @@ mod tests {
             "[features]\nhooks = false\n",
         )
         .unwrap();
-        let report2 = inspect_clients_with(home, Some(&cli_str), None, false);
+        let report2 = inspect_clients_with_http(home, Some(&cli_str), None, false, None);
         let codex2 = report2
             .clients
             .iter()
@@ -1545,7 +1476,7 @@ mod tests {
         let cli_str = fake_cli.display().to_string();
 
         install_client_at(home, ClientTarget::OpenCode, &cli_str, false, None).unwrap();
-        let report1 = inspect_clients_with(home, Some(&cli_str), None, false);
+        let report1 = inspect_clients_with_http(home, Some(&cli_str), None, false, None);
         let oc1 = report1
             .clients
             .iter()
@@ -1555,7 +1486,7 @@ mod tests {
         assert_eq!(oc1.configured_command.as_deref(), Some(cli_str.as_str()));
 
         install_client_at(home, ClientTarget::OpenCode, "/stale/papr", false, None).unwrap();
-        let report2 = inspect_clients_with(home, Some(&cli_str), None, false);
+        let report2 = inspect_clients_with_http(home, Some(&cli_str), None, false, None);
         let oc2 = report2
             .clients
             .iter()
@@ -1586,7 +1517,8 @@ mod tests {
         assert!(err.contains("not valid JSON"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
 
-        let report = inspect_clients_with(home, Some("/usr/local/bin/papr"), None, false);
+        let report =
+            inspect_clients_with_http(home, Some("/usr/local/bin/papr"), None, false, None);
         let cursor = report
             .clients
             .iter()
@@ -1620,26 +1552,14 @@ mod tests {
 
     #[test]
     fn http_snippet_and_url_generation() {
-        let url = mcp_http_url("127.0.0.1", 14321);
-        assert_eq!(url, "http://127.0.0.1:14321/mcp");
-        assert_eq!(mcp_http_url("::1", 14321), "http://[::1]:14321/mcp");
-
-        let snippet = mcp_http_config_snippet(&url);
+        let entry = mcp_http_server_entry("http://127.0.0.1:14321/mcp");
         assert_eq!(
-            snippet,
+            entry,
             json!({
-                "mcpServers": {
-                    "papr": {
-                        "type": "http",
-                        "url": "http://127.0.0.1:14321/mcp"
-                    }
-                }
+                "type": "http",
+                "url": "http://127.0.0.1:14321/mcp"
             })
         );
-
-        let pretty = mcp_http_config_snippet_pretty(&url).unwrap();
-        assert!(pretty.contains("\"type\": \"http\""));
-        assert!(pretty.contains("\"url\": \"http://127.0.0.1:14321/mcp\""));
     }
 
     #[test]
