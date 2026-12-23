@@ -36,7 +36,7 @@ Biome (`biome.json`) checks TypeScript/JavaScript in `src/**`, `extension/**`, a
 
 ### Type-check, Build & Test
 
-- **Run TypeScript type-checking (`tsconfig.json` and `tsconfig.node.json`, including `src/**/*.test.ts` and `vitest.config.ts`):**
+- **Run TypeScript type-checking (`tsconfig.json` and `tsconfig.node.json`, including `src/**/*.test.ts`, `extension/test`, and `vitest.config.ts`):**
   ```bash
   pnpm typecheck
   ```
@@ -55,6 +55,7 @@ The `frontend` job in `.github/workflows/ci.yml` executes:
 
 ```bash
 python3 scripts/check-workflow-pinning.py
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
 pnpm install --frozen-lockfile
 pnpm check
 pnpm check:tokens
@@ -64,7 +65,7 @@ pnpm test
 
 ## Rust Workspace Quality Checks (CI Parity)
 
-The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `crates/papr-core`, and `crates/papr-cli`. Run these commands from the repository root before committing or opening a pull request. The GitHub Actions `rust` job in `.github/workflows/ci.yml` enforces these checks across all workspace members.
+The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `crates/papr-core`, and `crates/papr-cli`. Run these commands from the repository root before committing or opening a pull request. The GitHub Actions `rust` and `rust-windows` jobs in `.github/workflows/ci.yml` enforce these checks across the workspace.
 
 ### Format & Lint (rustfmt + Clippy)
 
@@ -78,33 +79,44 @@ The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `cr
   ```
 - **Run Clippy across all workspace crates and targets (treating warnings as errors):**
   ```bash
-  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --locked --workspace --all-targets -- -D warnings
   ```
 
 ### Compile & Test
 
 - **Type-check and compile all targets across the workspace (binaries, libraries, tests, examples):**
   ```bash
-  cargo check --workspace --all-targets
+  cargo check --locked --workspace --all-targets
   ```
 - **Run all default-active tests across the workspace:**
   ```bash
-  cargo test --workspace
+  cargo test --locked --workspace
   ```
 
 ### CI Command Sequence
 
-The `rust` job in `.github/workflows/ci.yml` executes (Clippy type-checks and compiles all targets, so no separate `cargo check` step is needed):
+The `rust` job in `.github/workflows/ci.yml` executes on `ubuntu-latest`:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo check --locked -p papr-core --all-targets --features builtin-embeddings
+cargo clippy --locked -p papr-core --all-targets --features builtin-embeddings -- -D warnings
+cargo test --locked -p papr-core --features builtin-embeddings
+```
+
+The `rust-windows` job in `.github/workflows/ci.yml` executes on `windows-latest`:
+
+```bash
+cargo check --locked -p papr-core -p papr-cli --all-targets
+cargo test --locked -p papr-cli
 ```
 
 Notes:
 - Do not pass `--ignored` in CI or standard local verification; `#[ignore]` tests require live network access, Bun downloads, or AI credentials.
-- Do not enable the `builtin-embeddings` feature on Linux (`src-tauri` and `crates/papr-cli` disable it on Linux and Intel macOS, and `crates/papr-core` keeps `default = []`).
+- `src-tauri` and `crates/papr-cli` disable `builtin-embeddings` on Linux (for Ubuntu 22.04 packaging compatibility, since `ort` 2.0.0-rc.15 requires glibc >= 2.38) and Intel macOS, while `crates/papr-core` keeps `default = []`. Linux hosts with glibc >= 2.38 (including `ubuntu-latest` / Ubuntu 24.04 in CI) must check, lint, and test `papr-core --features builtin-embeddings`. Contributors on older Linux distributions with glibc < 2.38 cannot link `ort` 2.0.0-rc.15 locally, though CI still enforces these checks on Ubuntu 24.04.
+- Whenever dependencies change, update `Cargo.lock` so `--locked` Cargo commands pass locally and in CI.
 
 ## Pre-commit Hook
 
