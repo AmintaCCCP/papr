@@ -300,6 +300,88 @@ fn match_podcast_item_meta<'a>(
     None
 }
 
+/// Extract an ArXiv paper identifier from an `arxiv.org/abs/<id>`,
+/// `/pdf/<id>`, or `/html/<id>` URL (supports both modern `YYMM.NNNN[N][vN]`
+/// and legacy `<archive>/<YYMMNNN>[vN]` IDs, stripping an optional `.pdf`
+/// suffix).
+pub(crate) fn extract_arxiv_id(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "arxiv.org" && !host.ends_with(".arxiv.org") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if !matches!(segments.first().copied(), Some("abs" | "pdf" | "html")) {
+        return None;
+    }
+    match &segments[1..] {
+        [raw] => {
+            let id = strip_pdf_suffix(raw);
+            is_new_arxiv_id(id).then(|| id.to_string())
+        }
+        [archive, raw] => {
+            let num = strip_pdf_suffix(raw);
+            (is_old_arxiv_archive(archive) && is_old_arxiv_number(num))
+                .then(|| format!("{archive}/{num}"))
+        }
+        _ => None,
+    }
+}
+
+fn strip_pdf_suffix(s: &str) -> &str {
+    s.strip_suffix(".pdf")
+        .or_else(|| s.strip_suffix(".PDF"))
+        .unwrap_or(s)
+}
+
+fn strip_arxiv_version(id: &str) -> &str {
+    if let Some((base, ver)) = id.rsplit_once('v') {
+        if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    id
+}
+
+fn is_new_arxiv_id(id: &str) -> bool {
+    let base = strip_arxiv_version(id);
+    let Some((yymm, seq)) = base.split_once('.') else {
+        return false;
+    };
+    yymm.len() == 4
+        && yymm.bytes().all(|b| b.is_ascii_digit())
+        && (seq.len() == 4 || seq.len() == 5)
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_old_arxiv_archive(archive: &str) -> bool {
+    !archive.is_empty()
+        && archive
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && archive
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn is_old_arxiv_number(num: &str) -> bool {
+    let base = strip_arxiv_version(num);
+    base.len() == 7 && base.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn arxiv_paper_links_html(id: &str) -> String {
+    let pdf = format!(r#"<a href="https://arxiv.org/pdf/{id}">PDF</a>"#);
+    // Hugging Face Papers only indexes modern `YYMM.NNNNN` ids — a legacy
+    // `<archive>/<YYMMNNN>` id has no page there, so the link would 404.
+    let hf = is_new_arxiv_id(id).then(|| {
+        let hf_id = strip_arxiv_version(id);
+        format!(r#" · <a href="https://huggingface.co/papers/{hf_id}">Hugging Face Papers</a>"#)
+    });
+    let hf = hf.as_deref().unwrap_or("");
+    format!("<p><strong>arXiv:{id}</strong> · {pdf}{hf}</p>")
+}
+
 fn map_entry_with_meta(
     e: &Entry,
     meta: EntryMeta,
@@ -322,10 +404,21 @@ fn map_entry_with_meta(
             None => ("", false),
         },
     };
-    let content_html = if raw_html.is_empty() {
-        None
-    } else {
-        Some(sanitizer.sanitize(raw_html))
+    let arxiv_links = url
+        .as_deref()
+        .and_then(extract_arxiv_id)
+        .map(|id| arxiv_paper_links_html(&id));
+    let content_html = match (raw_html.is_empty(), arxiv_links) {
+        (true, None) => None,
+        (false, None) => Some(sanitizer.sanitize(raw_html)),
+        (true, Some(links)) => Some(sanitizer.sanitize(&links)),
+        (false, Some(links)) => {
+            let mut combined = String::with_capacity(raw_html.len() + links.len() + 1);
+            combined.push_str(raw_html);
+            combined.push('\n');
+            combined.push_str(&links);
+            Some(sanitizer.sanitize(&combined))
+        }
     };
     let body_text = if raw_html.is_empty() {
         String::new()
@@ -842,6 +935,129 @@ mod tests {
         assert_eq!(
             super::refine_source_type(SourceType::Rss, &parsed, "https://example.com/pod.xml"),
             SourceType::Podcast
+        );
+    }
+
+    #[test]
+    fn extract_arxiv_id_matches_abs_pdf_and_html_urls() {
+        assert_eq!(
+            super::extract_arxiv_id("https://arxiv.org/abs/2401.12345").as_deref(),
+            Some("2401.12345")
+        );
+        assert_eq!(
+            super::extract_arxiv_id("https://arxiv.org/abs/2401.12345v2").as_deref(),
+            Some("2401.12345v2")
+        );
+        assert_eq!(
+            super::extract_arxiv_id("https://arxiv.org/pdf/2401.12345.pdf").as_deref(),
+            Some("2401.12345")
+        );
+        assert_eq!(
+            super::extract_arxiv_id("https://arxiv.org/html/2401.12345v1").as_deref(),
+            Some("2401.12345v1")
+        );
+        assert_eq!(
+            super::extract_arxiv_id("https://arxiv.org/abs/hep-th/9901001").as_deref(),
+            Some("hep-th/9901001")
+        );
+        assert_eq!(
+            super::extract_arxiv_id("https://export.arxiv.org/pdf/math.GT/0309136v1.pdf")
+                .as_deref(),
+            Some("math.GT/0309136v1")
+        );
+    }
+
+    #[test]
+    fn extract_arxiv_id_rejects_non_paper_urls() {
+        for url in [
+            "https://arxiv.org/list/cs.AI/recent",
+            "https://rss.arxiv.org/rss/cs.AI",
+            "https://notarxiv.org/abs/2401.12345",
+            "https://arxiv.org/abs/not-an-id",
+            "https://example.com/post/123",
+        ] {
+            assert_eq!(super::extract_arxiv_id(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn parse_feed_enriches_arxiv_entries_with_sanitized_paper_links() {
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>arXiv cs.AI</title>
+              <item>
+                <guid>oai:arXiv.org:2401.12345v2</guid>
+                <title>Attention Is Still All You Need</title>
+                <link>https://arxiv.org/abs/2401.12345v2</link>
+                <description><![CDATA[<p>Abstract text.</p><script>alert(1)</script>]]></description>
+              </item>
+              <item>
+                <guid>non-arxiv</guid>
+                <title>Regular Post</title>
+                <link>https://example.com/blog/post</link>
+                <description><![CDATA[<p>Regular body.</p>]]></description>
+              </item>
+            </channel></rss>"#;
+
+        let parsed = super::parse_feed(rss, "https://rss.arxiv.org/rss/cs.AI").unwrap();
+        assert_eq!(parsed.articles.len(), 2);
+
+        let paper = &parsed.articles[0];
+        let html = paper
+            .content_html
+            .as_deref()
+            .expect("arxiv entry should have content_html");
+        assert!(html.contains("Abstract text."), "html: {html}");
+        assert!(
+            !html.contains("<script>"),
+            "script must be sanitized: {html}"
+        );
+        assert!(html.contains("arXiv:2401.12345v2"), "html: {html}");
+        assert!(
+            html.contains(r#"href="https://arxiv.org/pdf/2401.12345v2""#),
+            "html: {html}"
+        );
+        assert!(
+            html.contains(r#"href="https://huggingface.co/papers/2401.12345""#),
+            "html: {html}"
+        );
+        assert!(
+            html.contains(r#"rel="noopener noreferrer nofollow""#),
+            "links must pass through sanitizer: {html}"
+        );
+
+        let regular = &parsed.articles[1];
+        let regular_html = regular.content_html.as_deref().unwrap();
+        assert!(!regular_html.contains("huggingface.co/papers"));
+        assert!(!regular_html.contains("arxiv.org/pdf"));
+    }
+
+    #[test]
+    fn parse_feed_omits_hf_link_for_legacy_arxiv_ids() {
+        // Hugging Face Papers has no page for a legacy `<archive>/<YYMMNNN>`
+        // id — the link would 404, so it must be omitted.
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>arXiv hep-th</title>
+              <item>
+                <guid>oai:arXiv.org:hep-th/9901001</guid>
+                <title>Legacy Paper</title>
+                <link>https://arxiv.org/abs/hep-th/9901001</link>
+                <description><![CDATA[<p>Abstract text.</p>]]></description>
+              </item>
+            </channel></rss>"#;
+
+        let parsed = super::parse_feed(rss, "https://rss.arxiv.org/rss/hep-th").unwrap();
+        let html = parsed.articles[0]
+            .content_html
+            .as_deref()
+            .expect("arxiv entry should have content_html");
+        assert!(html.contains("arXiv:hep-th/9901001"), "html: {html}");
+        assert!(
+            html.contains(r#"href="https://arxiv.org/pdf/hep-th/9901001""#),
+            "html: {html}"
+        );
+        assert!(
+            !html.contains("huggingface.co/papers"),
+            "legacy ids have no HF Papers page: {html}"
         );
     }
 

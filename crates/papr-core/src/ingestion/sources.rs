@@ -167,6 +167,30 @@ pub fn normalize_source(input: &str) -> Normalized {
             },
         };
     }
+    if let Some(feed) = normalize_bluesky(&host, &path) {
+        return Normalized::Feed {
+            url: feed,
+            source_type: SourceType::Bluesky,
+        };
+    }
+    if let Some(feed) = normalize_github(&host, &path) {
+        return Normalized::Feed {
+            url: feed,
+            source_type: SourceType::Rss,
+        };
+    }
+    if let Some(feed) = normalize_arxiv(&host, &path) {
+        return Normalized::Feed {
+            url: feed,
+            source_type: SourceType::Rss,
+        };
+    }
+    if let Some(feed) = normalize_bilibili(&host, &path) {
+        return Normalized::Feed {
+            url: feed,
+            source_type: SourceType::Rsshub,
+        };
+    }
 
     Normalized::Untouched
 }
@@ -324,6 +348,208 @@ fn normalize_mastodon(full_url: &str, path: &str) -> Option<String> {
     let host = base.host_str()?;
     let scheme = base.scheme();
     Some(format!("{scheme}://{host}/{handle}.rss"))
+}
+
+/// Recognize a Bluesky profile URL (`https://bsky.app/profile/<handle>`) and
+/// rewrite it to its native `/rss` feed endpoint.
+fn normalize_bluesky(host: &str, path: &str) -> Option<String> {
+    if host != "bsky.app" && host != "www.bsky.app" {
+        return None;
+    }
+    let segments = path_segments(path);
+    // Only bare profile URLs (`/profile/<handle>`). Subpaths like
+    // `/profile/<handle>/rss` (already a feed) or `/profile/<handle>/post/<id>`
+    // (a single post) are left untouched.
+    if segments.len() != 2 || segments[0] != "profile" {
+        return None;
+    }
+    let handle = segments[1].trim_start_matches('@');
+    if handle.is_empty()
+        || handle.ends_with(".rss")
+        || !handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return None;
+    }
+    Some(format!("https://bsky.app/profile/{handle}/rss"))
+}
+
+/// Top-level GitHub routes that are site pages, not user or organization profiles.
+fn is_github_reserved_owner(owner: &str) -> bool {
+    matches!(
+        owner.to_ascii_lowercase().as_str(),
+        "about"
+            | "account"
+            | "actions"
+            | "apps"
+            | "blog"
+            | "codespaces"
+            | "collections"
+            | "contact"
+            | "copilot"
+            | "customer-stories"
+            | "dashboard"
+            | "developer"
+            | "discussions"
+            | "downloads"
+            | "enterprise"
+            | "events"
+            | "explore"
+            | "features"
+            | "feed"
+            | "feeds"
+            | "gist"
+            | "help"
+            | "home"
+            | "issues"
+            | "join"
+            | "login"
+            | "marketplace"
+            | "mobile"
+            | "new"
+            | "notifications"
+            | "oauth"
+            | "organizations"
+            | "orgs"
+            | "pricing"
+            | "pulls"
+            | "readme"
+            | "resources"
+            | "search"
+            | "security"
+            | "session"
+            | "settings"
+            | "signup"
+            | "site"
+            | "solutions"
+            | "sponsors"
+            | "stars"
+            | "status"
+            | "support"
+            | "team"
+            | "topics"
+            | "trending"
+            | "users"
+            | "watching"
+            | "why-github"
+    )
+}
+
+fn is_github_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && !is_github_reserved_owner(owner)
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_github_repo(repo: &str) -> bool {
+    !repo.is_empty()
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A pasted clone URL (`github.com/<owner>/<repo>.git`) must not carry the
+/// `.git` suffix into the `.atom` path — GitHub 404s on `<repo>.git/releases.atom`.
+fn github_repo_segment(repo: &str) -> Option<&str> {
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    is_github_repo(repo).then_some(repo)
+}
+
+/// Recognize GitHub user, repository, releases, tags, and commits URLs and
+/// rewrite them to their built-in `.atom` feeds.
+fn normalize_github(host: &str, path: &str) -> Option<String> {
+    if host != "github.com" && host != "www.github.com" {
+        return None;
+    }
+    let lower_path = path.to_ascii_lowercase();
+    if lower_path.ends_with(".atom") || lower_path.ends_with(".rss") {
+        return None;
+    }
+    let segments = path_segments(path);
+    match segments.as_slice() {
+        [owner] if is_github_owner(owner) => Some(format!("https://github.com/{owner}.atom")),
+        [owner, repo] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
+            Some(format!("https://github.com/{owner}/{repo}/releases.atom"))
+        }
+        [owner, repo, "releases"] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
+            Some(format!("https://github.com/{owner}/{repo}/releases.atom"))
+        }
+        [owner, repo, "tags"] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
+            Some(format!("https://github.com/{owner}/{repo}/tags.atom"))
+        }
+        [owner, repo, "commits"] if is_github_owner(owner) && is_github_repo(repo) => {
+            let repo = github_repo_segment(repo)?;
+            Some(format!("https://github.com/{owner}/{repo}/commits.atom"))
+        }
+        [owner, repo, "commits", rest @ ..]
+            if !rest.is_empty() && is_github_owner(owner) && is_github_repo(repo) =>
+        {
+            let repo = github_repo_segment(repo)?;
+            let branch = rest.join("/");
+            Some(format!(
+                "https://github.com/{owner}/{repo}/commits/{branch}.atom"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Recognize an ArXiv category listing URL (`arxiv.org/list/<category>`,
+/// optionally followed by `/recent` or `/new`) and rewrite it to its RSS feed.
+fn normalize_arxiv(host: &str, path: &str) -> Option<String> {
+    if host != "arxiv.org" && host != "www.arxiv.org" {
+        return None;
+    }
+    let segments = path_segments(path);
+    let category = match segments.as_slice() {
+        ["list", cat] | ["list", cat, "recent"] | ["list", cat, "new"] => *cat,
+        _ => return None,
+    };
+    if category.is_empty()
+        || !category
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        || !category.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(format!("https://rss.arxiv.org/rss/{category}"))
+}
+
+fn is_bilibili_uid(uid: &str) -> bool {
+    !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Recognize Bilibili creator space URLs (`space.bilibili.com/<uid>` with
+/// optional `/video` or `/dynamic`, and `m.bilibili.com/space/<uid>`) and
+/// rewrite them to the corresponding local RSSHub route.
+fn normalize_bilibili(host: &str, path: &str) -> Option<String> {
+    let segments = path_segments(path);
+    let (uid, kind) = if host == "space.bilibili.com" {
+        match segments.as_slice() {
+            [uid] | [uid, "video"] => (*uid, "video"),
+            [uid, "dynamic"] => (*uid, "dynamic"),
+            _ => return None,
+        }
+    } else if host == "m.bilibili.com" {
+        match segments.as_slice() {
+            ["space", uid] | ["space", uid, "video"] => (*uid, "video"),
+            ["space", uid, "dynamic"] => (*uid, "dynamic"),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if !is_bilibili_uid(uid) {
+        return None;
+    }
+    Some(format!("rsshub:///bilibili/user/{kind}/{uid}"))
 }
 
 /// Pull a YouTube channel id (`UC…`) out of a channel page's HTML.
@@ -793,6 +1019,224 @@ mod tests {
                 assert_eq!(short_url, "https://v.kuaishou.com/KoHZ7psH");
             }
             other => panic!("expected NeedsKuaishouResolution, got {other:?}"),
+        }
+    }
+
+    // ── Bluesky ───────────────────────────────────────────────────────
+
+    #[test]
+    fn bluesky_profile_rewrites_to_rss() {
+        for input in [
+            "https://bsky.app/profile/jay.bsky.team",
+            "https://bsky.app/profile/jay.bsky.team/",
+            "bsky.app/profile/jay.bsky.team",
+            "https://www.bsky.app/profile/jay.bsky.team",
+        ] {
+            let (url, st) = feed(normalize_source(input));
+            assert_eq!(url, "https://bsky.app/profile/jay.bsky.team/rss", "{input}");
+            assert_eq!(st, SourceType::Bluesky, "{input}");
+        }
+    }
+
+    #[test]
+    fn bluesky_did_profile_rewrites_to_rss() {
+        let (url, st) = feed(normalize_source(
+            "https://bsky.app/profile/did:plc:z72i7hdynmk6r22z27h6tvur",
+        ));
+        assert_eq!(
+            url,
+            "https://bsky.app/profile/did:plc:z72i7hdynmk6r22z27h6tvur/rss"
+        );
+        assert_eq!(st, SourceType::Bluesky);
+    }
+
+    #[test]
+    fn bluesky_existing_rss_and_post_subpaths_untouched() {
+        for input in [
+            "https://bsky.app/profile/jay.bsky.team/rss",
+            "https://bsky.app/profile/jay.bsky.team/post/3k2abcd1234",
+            "https://bsky.app/profile/jay.bsky.team/feed/whats-hot",
+            "https://bsky.app/",
+        ] {
+            assert_eq!(normalize_source(input), Normalized::Untouched, "{input}");
+        }
+    }
+
+    // ── GitHub ────────────────────────────────────────────────────────
+
+    #[test]
+    fn github_repo_and_subroutes_rewrite_to_atom() {
+        let cases = [
+            (
+                "https://github.com/rust-lang/rust",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "github.com/rust-lang/rust",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/releases",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/releases/",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/tags",
+                "https://github.com/rust-lang/rust/tags.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/commits",
+                "https://github.com/rust-lang/rust/commits.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/commits/main",
+                "https://github.com/rust-lang/rust/commits/main.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust/commits/release/v1.0",
+                "https://github.com/rust-lang/rust/commits/release/v1.0.atom",
+            ),
+            (
+                "https://github.com/torvalds",
+                "https://github.com/torvalds.atom",
+            ),
+            ("github.com/torvalds/", "https://github.com/torvalds.atom"),
+            // A clone URL must not carry `.git` into the feed path.
+            (
+                "https://github.com/rust-lang/rust.git",
+                "https://github.com/rust-lang/rust/releases.atom",
+            ),
+            (
+                "https://github.com/rust-lang/rust.git/commits/main",
+                "https://github.com/rust-lang/rust/commits/main.atom",
+            ),
+        ];
+        for (input, expected) in cases {
+            let (url, st) = feed(normalize_source(input));
+            assert_eq!(url, expected, "{input}");
+            assert_eq!(st, SourceType::Rss, "{input}");
+        }
+    }
+
+    #[test]
+    fn github_existing_atom_and_non_feed_paths_untouched() {
+        for input in [
+            "https://github.com/rust-lang/rust/releases.atom",
+            "https://github.com/rust-lang/rust/commits/main.atom",
+            "https://github.com/torvalds.atom",
+            "https://github.com/rust-lang/rust/issues/123",
+            "https://github.com/rust-lang/rust/pull/456",
+            "https://github.com/rust-lang/rust/blob/main/README.md",
+            "https://github.com/explore",
+            "https://github.com/trending",
+            "https://github.com/topics/rust",
+            "https://github.com/",
+            // Site pages that are not user/org profiles.
+            "https://github.com/gist",
+            "https://github.com/blog",
+            "https://github.com/developer",
+            "https://github.com/users",
+            "https://github.com/status",
+            "https://github.com/account",
+            "https://github.com/session",
+            "https://github.com/home",
+            "https://github.com/help",
+            "https://github.com/support",
+            "https://github.com/downloads",
+            "https://github.com/oauth",
+            // Already-subscribed owner feeds must stay untouched.
+            "https://github.com/gist.atom",
+            "https://github.com/users.atom",
+        ] {
+            assert_eq!(normalize_source(input), Normalized::Untouched, "{input}");
+        }
+    }
+
+    // ── ArXiv ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn arxiv_category_list_rewrites_to_rss() {
+        for input in [
+            "https://arxiv.org/list/cs.AI/recent",
+            "https://arxiv.org/list/cs.AI/recent/",
+            "https://arxiv.org/list/cs.AI/new",
+            "https://arxiv.org/list/cs.AI",
+            "arxiv.org/list/cs.AI/recent",
+            "https://www.arxiv.org/list/cs.AI",
+        ] {
+            let (url, st) = feed(normalize_source(input));
+            assert_eq!(url, "https://rss.arxiv.org/rss/cs.AI", "{input}");
+            assert_eq!(st, SourceType::Rss, "{input}");
+        }
+
+        let (url, st) = feed(normalize_source("https://arxiv.org/list/hep-th/new"));
+        assert_eq!(url, "https://rss.arxiv.org/rss/hep-th");
+        assert_eq!(st, SourceType::Rss);
+    }
+
+    #[test]
+    fn arxiv_existing_rss_and_paper_urls_untouched() {
+        for input in [
+            "https://rss.arxiv.org/rss/cs.AI",
+            "https://arxiv.org/abs/2401.12345",
+            "https://arxiv.org/pdf/2401.12345.pdf",
+            "https://arxiv.org/html/2401.12345v1",
+            "https://arxiv.org/list/cs.AI/2024-01",
+            "https://arxiv.org/",
+        ] {
+            assert_eq!(normalize_source(input), Normalized::Untouched, "{input}");
+        }
+    }
+
+    // ── Bilibili ──────────────────────────────────────────────────────
+
+    #[test]
+    fn bilibili_space_urls_rewrite_to_rsshub() {
+        let video_cases = [
+            "https://space.bilibili.com/2267573",
+            "https://space.bilibili.com/2267573/",
+            "space.bilibili.com/2267573",
+            "https://space.bilibili.com/2267573/video",
+            "https://space.bilibili.com/2267573/video/",
+            "https://m.bilibili.com/space/2267573",
+            "https://m.bilibili.com/space/2267573/video",
+        ];
+        for input in video_cases {
+            let (url, st) = feed(normalize_source(input));
+            assert_eq!(url, "rsshub:///bilibili/user/video/2267573", "{input}");
+            assert_eq!(st, SourceType::Rsshub, "{input}");
+        }
+
+        let dynamic_cases = [
+            "https://space.bilibili.com/2267573/dynamic",
+            "https://space.bilibili.com/2267573/dynamic/",
+            "space.bilibili.com/2267573/dynamic",
+            "https://m.bilibili.com/space/2267573/dynamic",
+        ];
+        for input in dynamic_cases {
+            let (url, st) = feed(normalize_source(input));
+            assert_eq!(url, "rsshub:///bilibili/user/dynamic/2267573", "{input}");
+            assert_eq!(st, SourceType::Rsshub, "{input}");
+        }
+    }
+
+    #[test]
+    fn bilibili_non_space_or_invalid_urls_untouched() {
+        for input in [
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://space.bilibili.com/notanumber",
+            "https://space.bilibili.com/2267573/favlist",
+            "https://m.bilibili.com/video/BV1xx411c7mD",
+            "https://space.bilibili.com/",
+        ] {
+            assert_eq!(normalize_source(input), Normalized::Untouched, "{input}");
         }
     }
 }
