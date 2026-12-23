@@ -26,15 +26,14 @@ use crate::commands::{
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
 use crate::models::{AiBriefing, ArticleQuery};
+use crate::server_lifecycle::{self, HasManagedServerHandle, ManagedServerHandle};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use crate::{ai, db};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use papr_core::http_server::{serve_http1, Http1ServerConfig};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,7 +41,7 @@ use std::collections::HashMap;
 #[cfg(not(unix))]
 use std::net::UdpSocket;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -59,8 +58,6 @@ const MAX_CONNECTIONS: usize = 64;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
-
 const INDEX_HTML: &str = include_str!("../mobile-web/index.html");
 const STYLES_CSS: &str = include_str!("../mobile-web/styles.css");
 const APP_JS: &str = include_str!("../mobile-web/app.js");
@@ -71,12 +68,19 @@ const ICON_128_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 const ICON_512_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 pub struct WebServerHandle {
-    pub id: u64,
-    pub port: u16,
+    pub managed: ManagedServerHandle,
     pub token: String,
     pub pair_code: std::sync::Mutex<Option<(String, Instant)>>,
-    shutdown: watch::Sender<bool>,
-    join: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl HasManagedServerHandle for WebServerHandle {
+    fn managed(&self) -> &ManagedServerHandle {
+        &self.managed
+    }
+
+    fn into_managed(self) -> ManagedServerHandle {
+        self.managed
+    }
 }
 
 /// Loopback-only HTTP server dedicated to serving cached offline podcast audio
@@ -100,12 +104,7 @@ pub struct WebServerStatus {
 }
 
 pub(crate) fn read_saved_port(conn: &rusqlite::Connection) -> u16 {
-    db::get_setting(conn, "web_server_port")
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p >= 1024)
-        .unwrap_or(DEFAULT_PORT)
+    server_lifecycle::read_saved_port_setting(conn, "web_server_port", DEFAULT_PORT)
 }
 
 fn random_code(len: usize) -> String {
@@ -310,7 +309,7 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
     {
         let guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
-            if existing.port == port {
+            if existing.managed.port == port {
                 let mut pc = existing.pair_code.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 let pair =
@@ -351,94 +350,41 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
 
     stop_server_await(app).await;
 
-    let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = watch::channel(false);
+    let server_id = server_lifecycle::next_server_id();
+    let (tx, rx) = watch::channel(false);
     let app_clone = app.clone();
     let token_clone = token.clone();
-    let conn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let server_cfg = Http1ServerConfig {
+        name: "mobile web",
+        max_connections: MAX_CONNECTIONS,
+        header_read_timeout: HEADER_READ_TIMEOUT,
+        max_consecutive_accept_errors: 8,
+    };
 
     let join = tauri::async_runtime::spawn(async move {
-        let mut consecutive_errs: u32 = 0;
-        loop {
-            tokio::select! {
-                changed = rx.changed() => {
-                    if changed.is_err() || *rx.borrow() {
-                        break;
-                    }
-                }
-                accept_res = listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _)) => {
-                            consecutive_errs = 0;
-                            let permit = match conn_slots.clone().try_acquire_owned() {
-                                Ok(permit) => permit,
-                                Err(_) => {
-                                    log::debug!(
-                                        "mobile web connection limit reached; dropping socket"
-                                    );
-                                    drop(stream);
-                                    continue;
-                                }
-                            };
-                            let io = TokioIo::new(stream);
-                            let app_req = app_clone.clone();
-                            let tok_req = token_clone.clone();
-                            let mut conn_rx = rx.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let _permit = permit; // released when the connection ends
-                                let svc = service_fn(move |req| {
-                                    handle_request(app_req.clone(), tok_req.clone(), req)
-                                });
-                                let conn = http1::Builder::new()
-                                    // hyper requires a timer before it accepts any
-                                    // timeout; without one, setting a timeout panics
-                                    // on the first connection.
-                                    .timer(hyper_util::rt::TokioTimer::new())
-                                    .header_read_timeout(HEADER_READ_TIMEOUT)
-                                    .serve_connection(io, svc);
-                                tokio::select! {
-                                    res = conn => {
-                                        if let Err(err) = res {
-                                            log::debug!("mobile web connection closed: {err}");
-                                        }
-                                    }
-                                    _ = conn_rx.changed() => {}
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            consecutive_errs += 1;
-                            log::warn!("mobile web accept error ({consecutive_errs}): {err}");
-                            if consecutive_errs >= 8 {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50 * u64::from(consecutive_errs))).await;
-                        }
-                    }
-                }
-            }
+        let app_req = app_clone.clone();
+        if let Err(err) = serve_http1(listener, rx, server_cfg, move |req, _shutdown| {
+            handle_request(app_req.clone(), token_clone.clone(), req)
+        })
+        .await
+        {
+            log::warn!("mobile web server on port {port} exited with error: {err}");
         }
         // Clear stale handle only if it still belongs to this listener instance.
         let st = app_clone.state::<AppState>();
-        let mut guard = st.web_server.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|h| h.id == server_id) {
-            guard.take();
-        }
+        server_lifecycle::clear_if_matching_id(&st.web_server, server_id);
         log::info!("mobile web server on port {port} stopped");
     });
 
     {
         let mut guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(WebServerHandle {
-            id: server_id,
-            port,
+            managed: ManagedServerHandle::new(server_id, port, tx, join),
             token: token.clone(),
             pair_code: std::sync::Mutex::new(Some((
                 pair_code.clone(),
                 Instant::now() + PAIR_CODE_TTL,
             ))),
-            shutdown: tx,
-            join: Some(join),
         });
     }
 
@@ -451,25 +397,13 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
 }
 
 async fn stop_server_await(app: &AppHandle) {
-    let handle = {
-        let state = app.state::<AppState>();
-        let mut guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
-    };
-    if let Some(mut h) = handle {
-        let _ = h.shutdown.send(true);
-        if let Some(join) = h.join.take() {
-            let _ = join.await;
-        }
-    }
+    let state = app.state::<AppState>();
+    server_lifecycle::stop_handle_await(&state.web_server).await;
 }
 
 pub fn stop_server_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let mut guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(h) = guard.take() {
-        let _ = h.shutdown.send(true);
-    }
+    server_lifecycle::stop_handle_sync(&state.web_server);
 }
 
 #[tauri::command]
@@ -479,7 +413,7 @@ pub async fn web_server_status(state: State<'_, AppState>) -> AppResult<WebServe
         guard.as_ref().map(|h| {
             let pc = h.pair_code.lock().unwrap_or_else(|e| e.into_inner());
             let pair = active_pair_code(&pc, Instant::now());
-            (h.port, h.token.clone(), pair)
+            (h.managed.port, h.token.clone(), pair)
         })
     };
     if let Some((port, token, pair)) = running {
@@ -499,7 +433,7 @@ pub async fn web_server_refresh_pair_code(
         guard.as_ref().map(|h| {
             let mut pc = h.pair_code.lock().unwrap_or_else(|e| e.into_inner());
             let pair = mint_pair_code(&mut pc, Instant::now());
-            (h.port, h.token.clone(), pair)
+            (h.managed.port, h.token.clone(), pair)
         })
     };
     if let Some((port, token, pair)) = refreshed {
@@ -515,7 +449,7 @@ pub async fn web_server_start(
     state: State<'_, AppState>,
     port: Option<u16>,
 ) -> AppResult<WebServerStatus> {
-    let port = port.filter(|&p| p >= 1024).unwrap_or(DEFAULT_PORT);
+    let port = server_lifecycle::resolve_port(port, DEFAULT_PORT);
     let _op = state.web_server_lock.lock().await;
     start_server_locked(&app, port).await
 }
@@ -2105,34 +2039,23 @@ pub(crate) async fn ensure_local_media_server(app: &AppHandle) -> AppResult<(u16
         .map_err(|e| AppError::other(format!("Local media server addr: {e}")))?
         .port();
     let token = random_code(24);
-    let (tx, mut rx) = watch::channel(false);
+    let (tx, rx) = watch::channel(false);
     let app_clone = app.clone();
     let token_clone = token.clone();
+    let server_cfg = Http1ServerConfig {
+        name: "local media",
+        max_connections: MAX_CONNECTIONS,
+        header_read_timeout: HEADER_READ_TIMEOUT,
+        max_consecutive_accept_errors: 8,
+    };
 
     tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
-                        break;
-                    }
-                }
-                accept = listener.accept() => {
-                    let Ok((stream, _)) = accept else { continue };
-                    let app_req = app_clone.clone();
-                    let tok_req = token_clone.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let io = TokioIo::new(stream);
-                        let service = service_fn(move |req| {
-                            handle_local_media_request(app_req.clone(), tok_req.clone(), req)
-                        });
-                        let _ = http1::Builder::new()
-                            .header_read_timeout(HEADER_READ_TIMEOUT)
-                            .serve_connection(io, service)
-                            .await;
-                    });
-                }
-            }
+        if let Err(err) = serve_http1(listener, rx, server_cfg, move |req, _shutdown| {
+            handle_local_media_request(app_clone.clone(), token_clone.clone(), req)
+        })
+        .await
+        {
+            log::warn!("local media server on port {port} exited with error: {err}");
         }
     });
 

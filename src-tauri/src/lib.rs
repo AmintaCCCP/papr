@@ -26,6 +26,7 @@ mod page_view;
 // The tauri-coupled refresh scheduler (progress channels, AppHandle) — built on
 // top of `papr_core::ingestion`. Was `ingestion::scheduler` before the split.
 mod scheduler;
+mod server_lifecycle;
 mod state;
 mod translate;
 mod tray;

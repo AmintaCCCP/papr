@@ -15,14 +15,12 @@ use super::{
     JSONRPC_PARSE_ERROR,
 };
 use crate::embeddings::EmbeddingManager;
+use crate::http_server::{serve_http1, Http1ServerConfig};
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
 use rand::Rng;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -190,74 +188,18 @@ impl BoundMcpHttpServer {
     }
 
     /// Serve incoming HTTP connections until `shutdown` transitions to `true`.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
-        let conn_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-        let mut consecutive_errs: u32 = 0;
-
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accept_res = self.listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _peer)) => {
-                            consecutive_errs = 0;
-                            let permit = match conn_slots.clone().try_acquire_owned() {
-                                Ok(permit) => permit,
-                                Err(_) => {
-                                    drop(stream);
-                                    continue;
-                                }
-                            };
-                            let io = TokioIo::new(stream);
-                            let state = Arc::clone(&self.state);
-                            let mut conn_shutdown = shutdown.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let svc_shutdown = conn_shutdown.clone();
-                                let svc = service_fn(move |req| {
-                                    handle_http_request(
-                                        Arc::clone(&state),
-                                        svc_shutdown.clone(),
-                                        req,
-                                    )
-                                });
-                                let conn = http1::Builder::new()
-                                    .timer(TokioTimer::new())
-                                    .header_read_timeout(HEADER_READ_TIMEOUT)
-                                    .serve_connection(io, svc);
-                                tokio::select! {
-                                    res = conn => {
-                                        if let Err(err) = res {
-                                            log::debug!("mcp http connection closed: {err}");
-                                        }
-                                    }
-                                    _ = conn_shutdown.changed() => {}
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            consecutive_errs += 1;
-                            log::warn!("mcp http accept error ({consecutive_errs}): {err}");
-                            if consecutive_errs >= 8 {
-                                return Err(format!("mcp http accept loop failed: {err}"));
-                            }
-                            tokio::time::sleep(Duration::from_millis(
-                                50 * u64::from(consecutive_errs),
-                            ))
-                            .await;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), String> {
+        let state = self.state;
+        let config = Http1ServerConfig {
+            name: "mcp http",
+            max_connections: MAX_CONNECTIONS,
+            header_read_timeout: HEADER_READ_TIMEOUT,
+            max_consecutive_accept_errors: 8,
+        };
+        serve_http1(self.listener, shutdown, config, move |req, svc_shutdown| {
+            handle_http_request(Arc::clone(&state), svc_shutdown, req)
+        })
+        .await
     }
 }
 

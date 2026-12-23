@@ -7,13 +7,13 @@
 
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::server_lifecycle::{self, HasManagedServerHandle, ManagedServerHandle};
 use crate::state::AppState;
 use papr_core::mcp::http::{
     bind_http, format_endpoint_url, McpHttpConfig, DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT,
 };
 use papr_core::mcp::McpConfig;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::watch;
@@ -21,14 +21,19 @@ use tokio::sync::watch;
 pub const DEFAULT_PORT: u16 = DEFAULT_HTTP_PORT;
 pub const DEFAULT_HOST: &str = DEFAULT_HTTP_HOST;
 
-static NEXT_MCP_SERVER_ID: AtomicU64 = AtomicU64::new(1);
-
 pub struct McpHttpServerHandle {
-    pub id: u64,
-    pub port: u16,
+    pub managed: ManagedServerHandle,
     pub allow_writes: bool,
-    shutdown: watch::Sender<bool>,
-    join: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl HasManagedServerHandle for McpHttpServerHandle {
+    fn managed(&self) -> &ManagedServerHandle {
+        &self.managed
+    }
+
+    fn into_managed(self) -> ManagedServerHandle {
+        self.managed
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,7 +82,7 @@ pub(crate) fn get_last_error(state: &AppState) -> Option<String> {
 pub(crate) async fn local_http_context(state: &AppState) -> papr_core::mcp_setup::LocalHttpContext {
     let running = {
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|h| (h.port, h.allow_writes))
+        guard.as_ref().map(|h| (h.managed.port, h.allow_writes))
     };
     if let Some((port, allow_writes)) = running {
         return papr_core::mcp_setup::LocalHttpContext {
@@ -102,12 +107,7 @@ pub(crate) fn read_saved_config(conn: &rusqlite::Connection) -> (bool, u16, bool
         .flatten()
         .as_deref()
         == Some("1");
-    let port = db::get_setting(conn, "mcp_http_port")
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p >= 1024)
-        .unwrap_or(DEFAULT_PORT);
+    let port = server_lifecycle::read_saved_port_setting(conn, "mcp_http_port", DEFAULT_PORT);
     let allow_writes = db::get_setting(conn, "mcp_http_allow_writes")
         .ok()
         .flatten()
@@ -127,11 +127,11 @@ pub(crate) async fn start_server_locked(
     {
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
-            if existing.port == port && existing.allow_writes == allow_writes {
+            if existing.managed.port == port && existing.allow_writes == allow_writes {
                 set_last_error(&state, None);
                 return Ok(build_status(
                     true,
-                    existing.port,
+                    existing.managed.port,
                     existing.allow_writes,
                     None,
                 ));
@@ -156,7 +156,7 @@ pub(crate) async fn start_server_locked(
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .as_ref()
-            .is_some_and(|h| h.port == port && h.allow_writes != allow_writes)
+            .is_some_and(|h| h.managed.port == port && h.allow_writes != allow_writes)
     };
     if same_port_reconfigure {
         stop_server_await(app).await;
@@ -192,7 +192,7 @@ pub(crate) async fn start_server_locked(
 
     stop_server_await(app).await;
 
-    let server_id = NEXT_MCP_SERVER_ID.fetch_add(1, Ordering::Relaxed);
+    let server_id = server_lifecycle::next_server_id();
     let (tx, rx) = watch::channel(false);
     let app_clone = app.clone();
 
@@ -203,21 +203,15 @@ pub(crate) async fn start_server_locked(
             log::warn!("MCP HTTP server on port {port} exited with error: {err}");
             set_last_error(&st, Some(err));
         }
-        let mut guard = st.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|h| h.id == server_id) {
-            guard.take();
-        }
+        server_lifecycle::clear_if_matching_id(&st.mcp_server, server_id);
         log::info!("MCP HTTP server on port {port} stopped");
     });
 
     {
         let mut guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(McpHttpServerHandle {
-            id: server_id,
-            port,
+            managed: ManagedServerHandle::new(server_id, port, tx, join),
             allow_writes,
-            shutdown: tx,
-            join: Some(join),
         });
     }
 
@@ -226,32 +220,20 @@ pub(crate) async fn start_server_locked(
 }
 
 async fn stop_server_await(app: &AppHandle) {
-    let handle = {
-        let state = app.state::<AppState>();
-        let mut guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
-    };
-    if let Some(mut h) = handle {
-        let _ = h.shutdown.send(true);
-        if let Some(join) = h.join.take() {
-            let _ = join.await;
-        }
-    }
+    let state = app.state::<AppState>();
+    server_lifecycle::stop_handle_await(&state.mcp_server).await;
 }
 
 pub fn stop_server_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let mut guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(h) = guard.take() {
-        let _ = h.shutdown.send(true);
-    }
+    server_lifecycle::stop_handle_sync(&state.mcp_server);
 }
 
 #[tauri::command]
 pub async fn mcp_http_status(state: State<'_, AppState>) -> AppResult<McpHttpServerStatus> {
     let running = {
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|h| (h.port, h.allow_writes))
+        guard.as_ref().map(|h| (h.managed.port, h.allow_writes))
     };
     let last_error = get_last_error(&state);
     if let Some((port, allow_writes)) = running {
@@ -268,7 +250,7 @@ pub async fn mcp_http_start(
     port: Option<u16>,
     allow_writes: bool,
 ) -> AppResult<McpHttpServerStatus> {
-    let port = port.filter(|&p| p >= 1024).unwrap_or(DEFAULT_PORT);
+    let port = server_lifecycle::resolve_port(port, DEFAULT_PORT);
     let _op = state.mcp_server_lock.lock().await;
     start_server_locked(&app, port, allow_writes).await
 }
