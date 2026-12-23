@@ -2910,4 +2910,49 @@ mod tests {
             .contains("WebDAV password is required"));
         assert!(build_transport_from_input(&webdav_no_pass, Some("saved-pass"), &http).is_ok());
     }
+
+    fn highlight_record(created_at: &str, updated_at: &str) -> HighlightSyncRecord {
+        HighlightSyncRecord {
+            sync_key: "k".into(),
+            feed_url: "https://example.com/feed".into(),
+            article_key: "https://example.com/a".into(),
+            article_url: None,
+            guid: None,
+            quote: "quote".into(),
+            prefix: String::new(),
+            suffix: String::new(),
+            text_offset: 0,
+            color: "yellow".into(),
+            note: String::new(),
+            created_at: created_at.into(),
+            updated_at: updated_at.into(),
+            deleted: false,
+        }
+    }
+
+    /// `highlights.created_at` is ordered on its raw column so the v46 index can
+    /// serve the sort, which only works when every row stores one format. The
+    /// cloud-sync import used to store `updated_at` (RFC 3339 with a `T` and
+    /// milliseconds) whenever the incoming `created_at` was empty, and `T`
+    /// (0x54) sorts after a space (0x20) under byte comparison.
+    #[test]
+    fn normalise_highlight_created_at_uses_one_space_separated_format() {
+        let rec = highlight_record("2024-01-15T08:30:12.456Z", "2024-01-16T00:00:00.000Z");
+        assert_eq!(normalise_highlight_created_at(&rec), "2024-01-15 08:30:12");
+
+        // An empty `created_at` falls back to `updated_at`, which must still be
+        // normalised instead of leaking the RFC 3339 shape.
+        let rec = highlight_record("", "2024-01-16T09:00:00.000Z");
+        assert_eq!(normalise_highlight_created_at(&rec), "2024-01-16 09:00:00");
+
+        // Already-canonical values pass through untouched.
+        let rec = highlight_record("2024-01-15 10:30:00", "2024-01-16T00:00:00.000Z");
+        assert_eq!(normalise_highlight_created_at(&rec), "2024-01-15 10:30:00");
+
+        // Unparseable values never leak a foreign format into the column.
+        let rec = highlight_record("not-a-date", "2024-01-16T00:00:00.000Z");
+        let out = normalise_highlight_created_at(&rec);
+        assert_eq!(out.len(), 19, "fallback must be canonical: {out}");
+        assert_eq!(out.as_bytes()[10], b' ');
+    }
 }
