@@ -529,10 +529,6 @@ function getCustomHighlightRegistry(): CustomHighlightRegistry | null {
   return highlights;
 }
 
-export function supportsCustomHighlight(): boolean {
-  return getCustomHighlightRegistry() !== null;
-}
-
 /**
  * Apply or clear the active TTS sentence highlight using the CSS Custom
  * Highlight API (`::highlight(papr-tts-sentence)`). Returns `true` if handled

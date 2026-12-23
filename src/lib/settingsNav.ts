@@ -37,7 +37,7 @@ export interface SettingsGroupMeta {
 
 export const SETTINGS_OPEN_EVENT = "papr:open-settings";
 
-export const DEFAULT_SETTINGS_SECTION: SettingsSectionId = "general";
+const DEFAULT_SETTINGS_SECTION: SettingsSectionId = "general";
 
 export const SETTINGS_GROUPS: readonly SettingsGroupMeta[] = [
   { id: "reading", labelKey: "settings.group.reading" },
@@ -380,13 +380,11 @@ const SECTION_BY_ID: Record<SettingsSectionId, SettingsSectionMeta> =
     SettingsSectionMeta
   >;
 
-export const SETTINGS_SECTION_ALIASES: Readonly<
-  Record<string, SettingsSectionId>
-> = {
+const SETTINGS_SECTION_ALIASES: Readonly<Record<string, SettingsSectionId>> = {
   search: "semantic",
 };
 
-export function isSettingsSectionId(raw: string): raw is SettingsSectionId {
+function isSettingsSectionId(raw: string): raw is SettingsSectionId {
   return Object.hasOwn(SECTION_BY_ID, raw);
 }
 
