@@ -479,23 +479,70 @@ fn decode_single_entity(token: &str) -> Option<String> {
     Some(s.to_string())
 }
 
-fn clean_cue_text(raw: &str) -> String {
+pub(crate) fn clean_cue_text(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Group short caption cues into readable timestamped paragraphs.
-pub fn group_cues_into_paragraphs(cues: &[CaptionCue]) -> Vec<TranscriptParagraph> {
-    const GAP_BREAK_MS: u64 = 2_000;
-    const SOFT_CHAR_LIMIT: usize = 240;
-    const SOFT_DURATION_MS: u64 = 35_000;
-    const HARD_CHAR_LIMIT: usize = 480;
-    const HARD_DURATION_MS: u64 = 60_000;
+/// Timestamp abstraction for shared cue grouping so YouTube can preserve exact
+/// `u64` millisecond arithmetic while Podcast uses `f64` seconds.
+pub(crate) trait CueTime: Copy + PartialOrd {
+    fn saturating_delta(self, earlier: Self) -> Self;
+    fn max_time(self, other: Self) -> Self;
+}
 
-    let mut paragraphs: Vec<TranscriptParagraph> = Vec::new();
-    let mut cur_start_ms: Option<u64> = None;
-    let mut prev_end_ms: u64 = 0;
+impl CueTime for u64 {
+    fn saturating_delta(self, earlier: Self) -> Self {
+        self.saturating_sub(earlier)
+    }
+
+    fn max_time(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
+impl CueTime for f64 {
+    fn saturating_delta(self, earlier: Self) -> Self {
+        (self - earlier).max(0.0)
+    }
+
+    fn max_time(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
+pub(crate) struct CueGroupingConfig<T> {
+    pub gap_break: T,
+    pub soft_char_limit: usize,
+    pub soft_duration: T,
+    pub hard_char_limit: usize,
+    pub hard_duration: T,
+    pub break_on_speaker_change: bool,
+}
+
+pub(crate) struct GroupableCue<'a, T> {
+    pub start: T,
+    pub end: T,
+    pub speaker: Option<&'a str>,
+    pub text: &'a str,
+}
+
+pub(crate) struct GroupedCue<T> {
+    pub start: T,
+    pub end: T,
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+/// Group short transcript cues into readable timestamped blocks according to
+/// pause-gap, soft/hard length and duration limits, optional speaker-change
+/// breaks, and CJK-aware spacing.
+pub(crate) fn group_cues<'a, T: CueTime>(
+    cues: impl IntoIterator<Item = GroupableCue<'a, T>>,
+    config: &CueGroupingConfig<T>,
+) -> Vec<GroupedCue<T>> {
+    let mut out: Vec<GroupedCue<T>> = Vec::new();
+    let mut cur: Option<GroupedCue<T>> = None;
     let mut prev_text = String::new();
-    let mut buf = String::new();
 
     for cue in cues {
         let text = cue.text.trim();
@@ -504,63 +551,108 @@ pub fn group_cues_into_paragraphs(cues: &[CaptionCue]) -> Vec<TranscriptParagrap
         }
         // Auto-captions occasionally emit consecutive identical cues.
         if !prev_text.is_empty() && text == prev_text {
-            prev_end_ms = prev_end_ms.max(cue.start_ms.saturating_add(cue.dur_ms));
+            if let Some(ref mut active) = cur {
+                active.end = active.end.max_time(cue.end);
+            }
             continue;
         }
 
-        if let Some(start_ms) = cur_start_ms {
-            let gap = cue.start_ms.saturating_sub(prev_end_ms);
-            let elapsed = cue.start_ms.saturating_sub(start_ms);
-            let ends_sentence = ends_with_sentence_punct(&buf);
-            let should_break = gap >= GAP_BREAK_MS
-                || (ends_sentence
-                    && (buf.chars().count() >= SOFT_CHAR_LIMIT || elapsed >= SOFT_DURATION_MS))
-                || buf.chars().count() >= HARD_CHAR_LIMIT
-                || elapsed >= HARD_DURATION_MS;
+        let should_break = match cur.as_ref() {
+            None => false,
+            Some(active) => {
+                let speaker_changed = config.break_on_speaker_change
+                    && match (active.speaker.as_deref(), cue.speaker) {
+                        (Some(a), Some(b)) => a != b,
+                        (None, Some(_)) => true,
+                        // If a subsequent cue omits speaker in WebVTT, keep current speaker
+                        // unless there's a long pause.
+                        _ => false,
+                    };
+                let gap = cue.start.saturating_delta(active.end);
+                let elapsed = cue.start.saturating_delta(active.start);
+                let chars = active.text.chars().count();
+                let ends_sentence = ends_with_sentence_punct(&active.text);
 
-            if should_break && !buf.is_empty() {
-                paragraphs.push(TranscriptParagraph {
-                    start_sec: ms_to_sec(start_ms),
-                    text: std::mem::take(&mut buf),
-                });
-                cur_start_ms = None;
+                speaker_changed
+                    || gap >= config.gap_break
+                    || (ends_sentence
+                        && (chars >= config.soft_char_limit || elapsed >= config.soft_duration))
+                    || chars >= config.hard_char_limit
+                    || elapsed >= config.hard_duration
+            }
+        };
+
+        if should_break {
+            if let Some(finished) = cur.take() {
+                out.push(finished);
             }
         }
 
-        if cur_start_ms.is_none() {
-            cur_start_ms = Some(cue.start_ms);
+        match cur.as_mut() {
+            None => {
+                cur = Some(GroupedCue {
+                    start: cue.start,
+                    end: cue.end.max_time(cue.start),
+                    speaker: cue.speaker.map(str::to_owned),
+                    text: text.to_string(),
+                });
+            }
+            Some(active) => {
+                if needs_space_between(&active.text, text) {
+                    active.text.push(' ');
+                }
+                active.text.push_str(text);
+                active.end = active.end.max_time(cue.end);
+            }
         }
-        if !buf.is_empty() && needs_space_between(&buf, text) {
-            buf.push(' ');
-        }
-        buf.push_str(text);
-        prev_end_ms = cue.start_ms.saturating_add(cue.dur_ms);
         prev_text.clear();
         prev_text.push_str(text);
     }
 
-    if let Some(start_ms) = cur_start_ms {
-        if !buf.is_empty() {
-            paragraphs.push(TranscriptParagraph {
-                start_sec: ms_to_sec(start_ms),
-                text: buf,
-            });
-        }
+    if let Some(finished) = cur {
+        out.push(finished);
     }
+    out
+}
 
-    paragraphs
+/// Group short caption cues into readable timestamped paragraphs.
+pub fn group_cues_into_paragraphs(cues: &[CaptionCue]) -> Vec<TranscriptParagraph> {
+    const CONFIG: CueGroupingConfig<u64> = CueGroupingConfig {
+        gap_break: 2_000,
+        soft_char_limit: 240,
+        soft_duration: 35_000,
+        hard_char_limit: 480,
+        hard_duration: 60_000,
+        break_on_speaker_change: false,
+    };
+
+    group_cues(
+        cues.iter().map(|cue| GroupableCue {
+            start: cue.start_ms,
+            end: cue.start_ms.saturating_add(cue.dur_ms),
+            speaker: None,
+            text: &cue.text,
+        }),
+        &CONFIG,
+    )
+    .into_iter()
+    .map(|g| TranscriptParagraph {
+        start_sec: ms_to_sec(g.start),
+        text: g.text,
+    })
+    .collect()
 }
 
 fn ms_to_sec(ms: u64) -> u32 {
     (ms / 1000).min(u32::MAX as u64) as u32
 }
 
-fn ends_with_sentence_punct(s: &str) -> bool {
+pub(crate) fn ends_with_sentence_punct(s: &str) -> bool {
     let trimmed = s.trim_end_matches(['"', '\'', '”', '’', ')', ']', '」', '』']);
     trimmed.ends_with(['.', '!', '?', '。', '！', '？'])
 }
 
-fn needs_space_between(left: &str, right: &str) -> bool {
+pub(crate) fn needs_space_between(left: &str, right: &str) -> bool {
     let Some(last) = left.chars().last() else {
         return false;
     };
@@ -570,7 +662,7 @@ fn needs_space_between(left: &str, right: &str) -> bool {
     !(is_cjk(last) && is_cjk(first))
 }
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
         0x3000..=0x303F
@@ -1093,5 +1185,124 @@ mod tests {
             image.as_deref(),
             Some("https://i.ytimg.com/vi/abc12345678/hqdefault.jpg")
         );
+    }
+
+    #[test]
+    fn group_cues_handles_cjk_spacing_and_deduplicates_consecutive_cues() {
+        let cues = vec![
+            CaptionCue {
+                start_ms: 0,
+                dur_ms: 1_000,
+                text: "   ".into(),
+            },
+            CaptionCue {
+                start_ms: 1_000,
+                dur_ms: 1_500,
+                text: "今天我们来".into(),
+            },
+            // Consecutive duplicate extends previous end from 2_500ms to 4_500ms.
+            CaptionCue {
+                start_ms: 2_600,
+                dur_ms: 1_900,
+                text: "今天我们来".into(),
+            },
+            // Starts at 5_500ms (gap = 1_000ms < 2_000ms thanks to dedup end extension).
+            CaptionCue {
+                start_ms: 5_500,
+                dur_ms: 1_500,
+                text: "聊聊Rust".into(),
+            },
+            CaptionCue {
+                start_ms: 7_100,
+                dur_ms: 1_500,
+                text: "编译器".into(),
+            },
+        ];
+
+        let paragraphs = group_cues_into_paragraphs(&cues);
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(paragraphs[0].start_sec, 1);
+        // CJK + CJK joins without space; Latin ('t') + CJK ('编') inserts a space.
+        assert_eq!(paragraphs[0].text, "今天我们来聊聊Rust 编译器");
+    }
+
+    #[test]
+    fn group_cues_respects_soft_and_hard_char_and_duration_limits() {
+        // Soft char limit (240) breaks on sentence-ending punctuation (including closing quote).
+        let soft_sentence = format!("{}。」", "汉".repeat(238));
+        assert_eq!(soft_sentence.chars().count(), 240);
+        let soft_cues = vec![
+            CaptionCue {
+                start_ms: 0,
+                dur_ms: 1_000,
+                text: soft_sentence.clone(),
+            },
+            CaptionCue {
+                start_ms: 1_200,
+                dur_ms: 1_000,
+                text: "下一段开始。".into(),
+            },
+        ];
+        let soft_paragraphs = group_cues_into_paragraphs(&soft_cues);
+        assert_eq!(soft_paragraphs.len(), 2);
+        assert_eq!(soft_paragraphs[0].text, soft_sentence);
+        assert_eq!(soft_paragraphs[1].start_sec, 1);
+        assert_eq!(soft_paragraphs[1].text, "下一段开始。");
+
+        // Without sentence punctuation, stays merged past soft limit until hard char limit (480).
+        let mid_chunk = "a".repeat(250);
+        let second_chunk = "b".repeat(235);
+        let hard_cues = vec![
+            CaptionCue {
+                start_ms: 0,
+                dur_ms: 1_000,
+                text: mid_chunk.clone(),
+            },
+            CaptionCue {
+                start_ms: 1_100,
+                dur_ms: 1_000,
+                text: second_chunk.clone(),
+            },
+            CaptionCue {
+                start_ms: 2_200,
+                dur_ms: 1_000,
+                text: "overflow".into(),
+            },
+        ];
+        let hard_paragraphs = group_cues_into_paragraphs(&hard_cues);
+        assert_eq!(hard_paragraphs.len(), 2);
+        assert_eq!(
+            hard_paragraphs[0].text,
+            format!("{mid_chunk} {second_chunk}")
+        );
+        assert_eq!(hard_paragraphs[1].start_sec, 2);
+        assert_eq!(hard_paragraphs[1].text, "overflow");
+
+        // Soft duration limit (35_000ms) breaks on sentence end; hard duration (60_000ms) breaks without it.
+        let dur_cues = vec![
+            CaptionCue {
+                start_ms: 0,
+                dur_ms: 35_000,
+                text: "First sentence.".into(),
+            },
+            CaptionCue {
+                start_ms: 35_000,
+                dur_ms: 1_000,
+                text: "No punctuation yet".into(),
+            },
+            CaptionCue {
+                start_ms: 95_000,
+                dur_ms: 1_000,
+                text: "Forced break".into(),
+            },
+        ];
+        let dur_paragraphs = group_cues_into_paragraphs(&dur_cues);
+        assert_eq!(dur_paragraphs.len(), 3);
+        assert_eq!(dur_paragraphs[0].start_sec, 0);
+        assert_eq!(dur_paragraphs[0].text, "First sentence.");
+        assert_eq!(dur_paragraphs[1].start_sec, 35);
+        assert_eq!(dur_paragraphs[1].text, "No punctuation yet");
+        assert_eq!(dur_paragraphs[2].start_sec, 95);
+        assert_eq!(dur_paragraphs[2].text, "Forced break");
     }
 }
