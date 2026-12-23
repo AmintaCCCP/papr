@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpListener;
@@ -560,62 +560,113 @@ fn is_global_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn validate_and_resolve_public_url(
-    raw: &str,
-) -> AppResult<(url::Url, String, Vec<SocketAddr>)> {
+fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<(), std::io::Error> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No addresses resolved for image host",
+        ));
+    }
+    for addr in addrs {
+        if !is_global_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Resolved private IP blocked",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Custom DNS resolver for the shared LAN image-proxy client that rejects
+/// empty answers and any non-global IP (loopback, private, link-local, CGNAT,
+/// IPv4-mapped IPv6) before hyper opens a socket.
+struct PublicDnsResolver;
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            validate_resolved_addrs(&addrs)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn shared_image_client() -> AppResult<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            // `PublicDnsResolver` only validates DNS answers resolved inside
+            // this process; an HTTP proxy from the environment would re-resolve
+            // the host elsewhere, so proxied images must connect directly.
+            .no_proxy()
+            .cookie_store(false)
+            .dns_resolver(Arc::new(PublicDnsResolver))
+            .build()
+            .map_err(|e| format!("image client: {e}"))
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(AppError::other(msg.clone())),
+    }
+}
+
+/// Validates that an image URL uses `http`/`https`, is not a local hostname,
+/// and (for literal IPs, which bypass `reqwest::dns::Resolve` in hyper) refers
+/// to a globally routable IP address.
+fn validate_public_url(raw: &str) -> AppResult<url::Url> {
     let parsed = url::Url::parse(raw).map_err(|_| AppError::other("Invalid image URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::other("Unsupported image URL scheme"));
     }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| AppError::other("Image URL missing host"))?
-        .to_string();
-    if host.eq_ignore_ascii_case("localhost")
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-    {
-        return Err(AppError::other("Localhost image URL blocked"));
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_global_ip(ip) {
-            return Err(AppError::other("Private IP image URL blocked"));
+    match parsed.host() {
+        None => return Err(AppError::other("Image URL missing host")),
+        Some(url::Host::Ipv4(v4)) => {
+            if !is_global_ip(IpAddr::V4(v4)) {
+                return Err(AppError::other("Private IP image URL blocked"));
+            }
         }
-        return Ok((parsed, host, vec![SocketAddr::new(ip, port)]));
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| AppError::other("Failed to resolve image host"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(AppError::other("No addresses resolved for image host"));
-    }
-    for addr in &addrs {
-        if !is_global_ip(addr.ip()) {
-            return Err(AppError::other("Resolved private IP blocked"));
+        Some(url::Host::Ipv6(v6)) => {
+            if !is_global_ip(IpAddr::V6(v6)) {
+                return Err(AppError::other("Private IP image URL blocked"));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+                return Err(AppError::other("Localhost image URL blocked"));
+            }
         }
     }
-    Ok((parsed, host, addrs))
+    Ok(parsed)
 }
 
-/// SSRF-safe image proxy fetch: disables automatic redirects, pins DNS
-/// resolution to the validated public `SocketAddr`s on each hop, and streams
-/// chunks up to `MAX_IMAGE_BYTES`.
+/// SSRF-safe image proxy fetch: disables automatic redirects, validates each
+/// hop URL before sending through a shared `reqwest::Client` whose DNS
+/// resolver pins to globally routable IPs, and streams chunks up to
+/// `MAX_IMAGE_BYTES`.
 async fn fetch_public_image_bytes(raw_url: &str, page_url: Option<&str>) -> AppResult<Vec<u8>> {
+    let client = shared_image_client()?;
+    fetch_public_image_bytes_with_client(client, raw_url, page_url).await
+}
+
+async fn fetch_public_image_bytes_with_client(
+    client: &reqwest::Client,
+    raw_url: &str,
+    page_url: Option<&str>,
+) -> AppResult<Vec<u8>> {
     let mut current_url = raw_url.to_string();
     for _hop in 0..=MAX_IMAGE_REDIRECTS {
-        let (parsed, host, addrs) = validate_and_resolve_public_url(&current_url).await?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            // `resolve_to_addrs` binds only this client's DNS answer; an HTTP
-            // proxy from the environment would re-resolve the host elsewhere,
-            // so the pinned addresses must connect directly.
-            .no_proxy()
-            .resolve_to_addrs(&host, &addrs)
-            .build()
-            .map_err(|e| AppError::other(format!("image client: {e}")))?;
+        let parsed = validate_public_url(&current_url)?;
 
         let mut redirected_to: Option<String> = None;
         let mut last_err = AppError::code("badImageUrl");
@@ -2505,6 +2556,9 @@ async fn api_translate(
 mod tests {
     use super::*;
     use crate::dedup;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
 
     #[test]
     fn detect_lan_ips_returns_non_empty() {
@@ -3159,5 +3213,213 @@ mod tests {
             "siyuan",
             &json!({ "enabled": true, "token": "t" })
         ));
+    }
+
+    #[test]
+    fn validate_public_url_blocks_ssrf_targets() {
+        let blocked = [
+            "http://localhost/img.png",
+            "https://LOCALHOST./img.png",
+            "http://sub.localhost/img.png",
+            "http://printer.local/img.png",
+            "http://127.0.0.1/img.png",
+            "http://10.0.0.1/img.png",
+            "http://172.16.0.1/img.png",
+            "http://192.168.1.1/img.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/img.png",
+            "http://0.0.0.0/img.png",
+            "http://[::1]/img.png",
+            "http://[fe80::1]/img.png",
+            "http://[fc00::1]/img.png",
+            "http://[::ffff:127.0.0.1]/img.png",
+            "http://[::ffff:10.0.0.1]/img.png",
+            "http://[::ffff:100.64.0.1]/img.png",
+            "file:///etc/passwd",
+            "ftp://example.com/img.png",
+        ];
+        for raw in blocked {
+            assert!(
+                validate_public_url(raw).is_err(),
+                "expected SSRF target to be blocked: {raw}"
+            );
+        }
+
+        let allowed = [
+            "https://example.com/a.png",
+            "http://1.1.1.1/a.png",
+            "https://[2606:4700:4700::1111]/a.png",
+        ];
+        for raw in allowed {
+            assert!(
+                validate_public_url(raw).is_ok(),
+                "expected public URL to be allowed: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_dns_resolver_rejects_empty_and_non_global_ips() {
+        use std::net::Ipv6Addr;
+
+        // Empty answer must be rejected.
+        assert!(validate_resolved_addrs(&[]).is_err());
+
+        // Mixed public + private/loopback/CGNAT/IPv4-mapped-IPv6 answers must fail the whole lookup.
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0);
+        let non_globals = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 0),
+        ];
+        for bad in non_globals {
+            assert!(
+                validate_resolved_addrs(&[public, bad]).is_err(),
+                "expected mixed answer containing {bad} to fail"
+            );
+        }
+        assert!(validate_resolved_addrs(&[public]).is_ok());
+
+        // End-to-end PublicDnsResolver check via reqwest::dns::Resolve on `localhost`.
+        let resolver = PublicDnsResolver;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let res = reqwest::dns::Resolve::resolve(&resolver, name).await;
+        assert!(res.is_err(), "PublicDnsResolver must reject localhost");
+    }
+
+    struct LoopbackTestResolver {
+        addr: SocketAddr,
+    }
+
+    impl reqwest::dns::Resolve for LoopbackTestResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addr = self.addr;
+            Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(std::iter::once(addr));
+                Ok(iter)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_public_image_bytes_blocks_redirect_to_private_ip() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_srv = Arc::clone(&secret_hits);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let hits = Arc::clone(&secret_hits_srv);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let hits = Arc::clone(&hits);
+                async move {
+                    if req.uri().path() == "/secret" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        return Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"secret")))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(header::LOCATION, format!("http://{addr}/secret"))
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .cookie_store(false)
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+
+        let url = format!("http://img.example.test:{}/redirect", addr.port());
+        let err = fetch_public_image_bytes_with_client(&client, &url, None)
+            .await
+            .expect_err("redirect to loopback IP must be blocked");
+        assert!(
+            err.to_string().contains("Private IP"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_public_image_bytes_reuses_tcp_connection_across_20_requests() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let png_bytes: &'static [u8] = b"\x89PNG\r\n\x1a\nfake-image-payload";
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| async move {
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "image/png")
+                                .header(header::CONNECTION, "keep-alive")
+                                .body(Full::new(Bytes::from_static(png_bytes)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .cookie_store(false)
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+
+        for i in 0..20 {
+            let url = format!("http://img.example.test:{}/img-{i}.png", addr.port());
+            let body = fetch_public_image_bytes_with_client(&client, &url, None)
+                .await
+                .unwrap();
+            assert_eq!(body.as_slice(), png_bytes);
+        }
+
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "expected all 20 sequential image fetches to reuse 1 TCP connection"
+        );
+        server.abort();
     }
 }

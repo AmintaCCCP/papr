@@ -847,4 +847,149 @@ describe("mobile-web reader navigation stack, return pill, and merged banner", (
     expect(readerScroll.scrollTop).toBe(260);
     expect(returnBar.classList.contains("hidden")).toBe(true);
   });
+
+  it("updates toolbar buttons in place without rebuilding reader DOM on read, star, translate, and summarize toggles", async () => {
+    const server = createServer("en");
+    bootMobileApp(server);
+    await flushMicrotasks();
+
+    let resolveTranslate: ((res: Response) => void) | null = null;
+    let resolveSummarize: ((res: Response) => void) | null = null;
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+        if (url === "/api/articles/3/highlights" && method === "GET") {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 501,
+                articleId: 3,
+                quote: "Benchmark details.",
+                prefix: "",
+                suffix: "",
+                textOffset: 0,
+                color: "yellow",
+                note: "",
+                createdAt: "2026-12-19T12:00:00Z",
+              },
+            ]),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        if (url === "/api/articles/3/starred" && method === "POST") {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/articles/3/translate" && method === "POST") {
+          return await new Promise<Response>((resolve) => {
+            resolveTranslate = resolve;
+          });
+        }
+        if (url === "/api/articles/3/summarize" && method === "POST") {
+          return await new Promise<Response>((resolve) => {
+            resolveSummarize = resolve;
+          });
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    (
+      document.querySelector('.article-card[data-id="3"]') as HTMLElement
+    ).click();
+    await flushMicrotasks();
+
+    const initialTitle = document.querySelector(".reader-title");
+    const initialContent = document.querySelector(".reader-content");
+    const initialMark = document.querySelector("mark.papr-hl");
+    expect(initialTitle).toBeTruthy();
+    expect(initialContent).toBeTruthy();
+    expect(initialMark).toBeTruthy();
+
+    // 1. Toggle read state -> button updates in place, reader DOM untouched.
+    const readBtn = document.getElementById(
+      "reader-read-btn",
+    ) as HTMLButtonElement;
+    expect(readBtn.classList.contains("is-active")).toBe(false);
+    readBtn.click();
+    expect(readBtn.classList.contains("is-active")).toBe(true);
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+    await flushMicrotasks();
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+
+    // 2. Toggle star state -> button updates in place, reader DOM untouched.
+    const starBtn = document.getElementById("btn-star") as HTMLButtonElement;
+    expect(starBtn.classList.contains("is-starred")).toBe(false);
+    starBtn.click();
+    expect(starBtn.classList.contains("is-starred")).toBe(true);
+    expect(starBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+    await flushMicrotasks();
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+
+    // 3. Translate pending -> loading state updates in place; error restores button without rebuilding DOM.
+    const trBtn = document.getElementById("btn-translate") as HTMLButtonElement;
+    trBtn.click();
+    expect(trBtn.disabled).toBe(true);
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+    resolveTranslate!(
+      new Response(JSON.stringify({ error: "Upstream error" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flushMicrotasks();
+    expect(trBtn.disabled).toBe(false);
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+
+    // 4. Summarize pending -> loading state updates in place; error restores button without rebuilding DOM.
+    const sumBtn = document.getElementById(
+      "btn-summarize",
+    ) as HTMLButtonElement;
+    sumBtn.click();
+    expect(sumBtn.disabled).toBe(true);
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+    resolveSummarize!(
+      new Response(JSON.stringify({ error: "Summary failed" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flushMicrotasks();
+    expect(sumBtn.disabled).toBe(false);
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+
+    // 5. Summarize success -> DOES re-render reader to display the new AI summary card.
+    sumBtn.click();
+    resolveSummarize!(
+      new Response(JSON.stringify({ summary: "Key benchmark takeaway." }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flushMicrotasks();
+    expect(document.querySelector(".ai-summary-card")?.textContent).toContain(
+      "Key benchmark takeaway.",
+    );
+  });
 });
