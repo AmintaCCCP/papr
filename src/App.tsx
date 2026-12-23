@@ -20,11 +20,9 @@ import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import type { CommandAction } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import Icon from "./components/Icon";
-import PlayerBar from "./components/PlayerBar";
 import Reader from "./components/Reader";
 import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
-import WelcomeCanvas from "./components/WelcomeCanvas";
 import { useArticleActions } from "./hooks/articleActions";
 import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
@@ -35,7 +33,6 @@ import {
   SETTINGS_OPEN_EVENT,
   type SettingsSectionId,
 } from "./lib/settingsNav";
-import { checkForUpdates } from "./lib/updater";
 import { usePlayer } from "./player";
 import {
   setPodcastAsrQueryClient,
@@ -60,9 +57,11 @@ const CommandPalette = lazy(() => import("./components/CommandPalette"));
 const EditFeedDialog = lazy(() => import("./components/EditFeedDialog"));
 const FeedHealthDialog = lazy(() => import("./components/FeedHealthDialog"));
 const HighlightsView = lazy(() => import("./components/HighlightsView"));
+const PlayerBar = lazy(() => import("./components/PlayerBar"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
 const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
+const WelcomeCanvas = lazy(() => import("./components/WelcomeCanvas"));
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
 // `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
@@ -515,7 +514,9 @@ export default function App() {
   // `silent` keeps a missing release feed (or a dev build) from raising noise.
   useEffect(() => {
     const id = window.setTimeout(() => {
-      void checkForUpdates({ silent: true });
+      void import("./lib/updater").then(({ checkForUpdates }) =>
+        checkForUpdates({ silent: true }),
+      );
     }, 4000);
     return () => window.clearTimeout(id);
   }, []);
@@ -1075,10 +1076,12 @@ export default function App() {
           </SidebarBoundary>
           {isZeroFeed ? (
             <ErrorBoundary variant="pane" resetKeys={[isZeroFeed]}>
-              <WelcomeCanvas
-                onOpenExplore={handleExplore}
-                onToast={showToast}
-              />
+              <Suspense fallback={null}>
+                <WelcomeCanvas
+                  onOpenExplore={handleExplore}
+                  onToast={showToast}
+                />
+              </Suspense>
             </ErrorBoundary>
           ) : briefingOpen ? (
             <ErrorBoundary variant="pane" resetKeys={[briefingOpen]}>
@@ -1150,7 +1153,9 @@ export default function App() {
           )}
         </div>
         <PlayerBarBoundary>
-          <PlayerBar />
+          <Suspense fallback={null}>
+            <PlayerBar />
+          </Suspense>
         </PlayerBarBoundary>
       </div>
 
@@ -1379,7 +1384,7 @@ function PlayerBarBoundary({ children }: { children: React.ReactNode }) {
       resetKeys={[track?.kind ?? null, track?.articleId ?? null, trackKey]}
       onDismiss={() => usePlayer.getState().close()}
     >
-      {children}
+      {track !== null ? children : null}
     </ErrorBoundary>
   );
 }

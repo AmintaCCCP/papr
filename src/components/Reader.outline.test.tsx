@@ -116,6 +116,14 @@ function setScrollMetrics(
   });
 }
 
+async function flushScrollRaf() {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => resolve());
+    });
+  });
+}
+
 function renderReader() {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -182,6 +190,7 @@ describe("Reader scroll progress and back-to-top", () => {
       scrollTop: 500,
     });
     fireEvent.scroll(scroller);
+    await flushScrollRaf();
     expect(progressbar.getAttribute("aria-valuenow")).toBe("0");
     expect(screen.queryByRole("button", { name: "Back to top" })).toBeNull();
 
@@ -192,6 +201,7 @@ describe("Reader scroll progress and back-to-top", () => {
       scrollTop: 300,
     });
     fireEvent.scroll(scroller);
+    await flushScrollRaf();
     expect(progressbar.getAttribute("aria-valuenow")).toBe("30");
     expect(screen.queryByRole("button", { name: "Back to top" })).toBeNull();
 
@@ -202,6 +212,7 @@ describe("Reader scroll progress and back-to-top", () => {
       scrollTop: 500,
     });
     fireEvent.scroll(scroller);
+    await flushScrollRaf();
     expect(progressbar.getAttribute("aria-valuenow")).toBe("50");
     const backBtn = screen.getByRole("button", { name: "Back to top" });
     expect(backBtn).toBeTruthy();
@@ -224,6 +235,7 @@ describe("Reader scroll progress and back-to-top", () => {
       scrollTop: 1200,
     });
     fireEvent.scroll(scroller);
+    await flushScrollRaf();
     expect(progressbar.getAttribute("aria-valuenow")).toBe("100");
     fireEvent.click(screen.getByRole("button", { name: "Back to top" }));
     expect(scrollToSpy).toHaveBeenLastCalledWith({
@@ -319,6 +331,7 @@ describe("Reader article outline", () => {
       scrollTop: 700,
     });
     fireEvent.scroll(scroller);
+    await flushScrollRaf();
     fireEvent.click(screen.getByRole("button", { name: "Outline" }));
 
     expect(

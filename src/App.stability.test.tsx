@@ -227,10 +227,12 @@ describe("App modalOpen guard and pane-level ErrorBoundary isolation", () => {
     expect(screen.getByTestId("mock-article-list")).toBeTruthy();
     expect(screen.getByTestId("mock-reader")).toBeTruthy();
 
-    const alert = container.querySelector(
-      '.pane-error.pane-error--player[role="alert"]',
-    );
-    expect(alert).toBeTruthy();
+    await waitFor(() => {
+      const alert = container.querySelector(
+        '.pane-error.pane-error--player[role="alert"]',
+      );
+      expect(alert).toBeTruthy();
+    });
     expect(screen.queryByTestId("mock-player-bar")).toBeNull();
 
     // Retry recovers PlayerBar when the failure clears.

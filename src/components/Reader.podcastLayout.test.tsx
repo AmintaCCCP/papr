@@ -246,11 +246,13 @@ describe("Reader podcast layout & deduplicated playback controls", () => {
     fireEvent.click(transcriptTab);
 
     // Empty transcript container sits inside .podcast-transcript-body > .podcast-transcript-shell.
-    expect(
-      container.querySelector(
-        ".podcast-transcript-body .podcast-transcript-shell .podcast-asr-empty",
-      ),
-    ).toBeTruthy();
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          ".podcast-transcript-body .podcast-transcript-shell .podcast-asr-empty",
+        ),
+      ).toBeTruthy();
+    });
 
     const loadBtns = screen.getAllByRole("button", {
       name: "Load transcript",

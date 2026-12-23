@@ -145,8 +145,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
     fireEvent.click(aaBtn);
 
-    const dialog = screen.getByRole("dialog");
-    expect(dialog).toBeTruthy();
+    const dialog = await screen.findByRole("dialog");
 
     // Switch to custom font and enter a font family
     const customBtn = dialog.querySelector(
@@ -222,7 +221,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
     fireEvent.click(aaBtn);
 
-    const dialog = screen.getByRole("dialog");
+    const dialog = await screen.findByRole("dialog");
     const customBtn = dialog.querySelector(
       'button[data-font="custom"]',
     ) as HTMLButtonElement;

@@ -301,6 +301,39 @@ export function findActiveCueIndex(
 }
 
 /**
+ * Binary-search the active chapter index for `currentTime` (in seconds).
+ * Returns `-1` when `chapters` is empty, `currentTime` is non-finite/negative,
+ * or `currentTime` precedes the first chapter.
+ */
+export function findActiveChapterIndex(
+  chapters: readonly PodcastChapter[],
+  currentTime: number,
+): number {
+  if (
+    chapters.length === 0 ||
+    !Number.isFinite(currentTime) ||
+    currentTime < 0
+  ) {
+    return -1;
+  }
+  if (currentTime < chapters[0].startSec) return -1;
+
+  let lo = 0;
+  let hi = chapters.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (chapters[mid].startSec <= currentTime) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
  * Parse cached `.podcast-transcript` HTML (produced by Rust `render_transcript_html`)
  * back into structured `PodcastTranscriptCue[]`. Returns `[]` if `html` is not a
  * podcast transcript.
