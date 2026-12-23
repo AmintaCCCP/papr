@@ -1,11 +1,33 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HighlightWithArticle } from "../types";
 import {
   defaultHighlightsFilename,
+  exportHighlightsToNotion,
+  exportHighlightsToSiYuan,
   filterHighlights,
   formatHighlightsMarkdown,
   groupHighlightsByArticle,
+  isNotionExportReady,
+  isSiyuanExportReady,
 } from "./highlightExport";
+
+const apiMock = vi.hoisted(() => ({
+  exportHighlightsNotion: vi.fn(),
+  exportHighlightsSiyuan: vi.fn(),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    exportHighlightsNotion: apiMock.exportHighlightsNotion,
+    exportHighlightsSiyuan: apiMock.exportHighlightsSiyuan,
+  };
+});
+
+function mockT(key: string, options?: Record<string, unknown>): string {
+  return options ? `${key}:${JSON.stringify(options)}` : key;
+}
 
 function makeHl(
   overrides: Partial<HighlightWithArticle>,
@@ -174,5 +196,292 @@ describe("defaultHighlightsFilename", () => {
     expect(
       defaultHighlightsFilename({ articleTitle: "A/B: Testing *Notes*" }),
     ).toBe("A_B_ Testing _Notes_ - Highlights.md");
+  });
+});
+
+describe("isNotionExportReady", () => {
+  it("checks only non-empty token and databaseId without requiring enabled", () => {
+    expect(isNotionExportReady(null)).toBe(false);
+    expect(isNotionExportReady(undefined)).toBe(false);
+    expect(isNotionExportReady({ token: "   ", databaseId: "db-1" })).toBe(
+      false,
+    );
+    expect(isNotionExportReady({ token: "ntn_1", databaseId: "   " })).toBe(
+      false,
+    );
+    expect(
+      isNotionExportReady({
+        token: "ntn_1",
+        databaseId: "db-1",
+      }),
+    ).toBe(true);
+    expect(
+      isNotionExportReady({
+        enabled: false,
+        token: "ntn_1",
+        databaseId: "db-1",
+      } as { enabled: boolean; token: string; databaseId: string }),
+    ).toBe(true);
+  });
+});
+
+describe("isSiyuanExportReady", () => {
+  it("checks only non-empty token and notebookId without requiring enabled", () => {
+    expect(isSiyuanExportReady(null)).toBe(false);
+    expect(isSiyuanExportReady(undefined)).toBe(false);
+    expect(isSiyuanExportReady({ token: "   ", notebookId: "nb-1" })).toBe(
+      false,
+    );
+    expect(isSiyuanExportReady({ token: "sy_1", notebookId: "   " })).toBe(
+      false,
+    );
+    expect(
+      isSiyuanExportReady({
+        token: "sy_1",
+        notebookId: "nb-1",
+      }),
+    ).toBe(true);
+    expect(
+      isSiyuanExportReady({
+        enabled: false,
+        token: "sy_1",
+        notebookId: "nb-1",
+      } as { enabled: boolean; token: string; notebookId: string }),
+    ).toBe(true);
+  });
+});
+
+describe("exportHighlightsToNotion", () => {
+  beforeEach(() => {
+    apiMock.exportHighlightsNotion.mockReset();
+  });
+
+  it("skips API call and emits unconfigured toast when credentials are missing", async () => {
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToNotion({
+      config: { enabled: true, token: "ntn_1", databaseId: "   " },
+      title: "Papr Highlights",
+      content: "> quote",
+      count: 2,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(apiMock.exportHighlightsNotion).not.toHaveBeenCalled();
+    expect(onToast).toHaveBeenCalledWith("highlights.notionNotConfigured");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("exports with url and fieldMapping and formats link toast when outcome includes url", async () => {
+    apiMock.exportHighlightsNotion.mockResolvedValue({
+      url: "https://notion.so/page-123",
+    });
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToNotion({
+      config: {
+        enabled: false,
+        token: "ntn_tok",
+        databaseId: "db-42",
+        fieldMapping: { title: "Name" },
+      },
+      title: "Article - Highlights",
+      content: "> quote",
+      count: 3,
+      url: "https://example.com/article",
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(apiMock.exportHighlightsNotion).toHaveBeenCalledWith({
+      token: "ntn_tok",
+      databaseId: "db-42",
+      title: "Article - Highlights",
+      content: "> quote",
+      url: "https://example.com/article",
+      fieldMapping: { title: "Name" },
+    });
+    expect(onToast).toHaveBeenCalledWith(
+      'highlights.exportNotionDoneWithLink:{"count":3,"url":"https://notion.so/page-123"}',
+    );
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("formats plain completion toast when outcome has no url and omits undefined input url", async () => {
+    apiMock.exportHighlightsNotion.mockResolvedValue({});
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToNotion({
+      config: {
+        enabled: true,
+        token: "ntn_tok",
+        databaseId: "db-42",
+      },
+      title: "Papr Highlights 2026-12-23",
+      content: "> quote",
+      count: 1,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(apiMock.exportHighlightsNotion).toHaveBeenCalledWith({
+      token: "ntn_tok",
+      databaseId: "db-42",
+      title: "Papr Highlights 2026-12-23",
+      content: "> quote",
+      fieldMapping: undefined,
+    });
+    expect(onToast).toHaveBeenCalledWith(
+      'highlights.exportNotionDone:{"count":1}',
+    );
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("forwards thrown errors to onError without emitting a toast", async () => {
+    const err = new Error("Notion API failed");
+    apiMock.exportHighlightsNotion.mockRejectedValue(err);
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToNotion({
+      config: {
+        enabled: true,
+        token: "ntn_tok",
+        databaseId: "db-42",
+      },
+      title: "Papr Highlights",
+      content: "> quote",
+      count: 2,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(onError).toHaveBeenCalledWith(err);
+    expect(onToast).not.toHaveBeenCalled();
+  });
+});
+
+describe("exportHighlightsToSiYuan", () => {
+  beforeEach(() => {
+    apiMock.exportHighlightsSiyuan.mockReset();
+  });
+
+  it("skips API call and emits unconfigured toast when credentials are missing", async () => {
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToSiYuan({
+      config: null,
+      title: "Papr Highlights",
+      content: "> quote",
+      count: 2,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(apiMock.exportHighlightsSiyuan).not.toHaveBeenCalled();
+    expect(onToast).toHaveBeenCalledWith("highlights.siyuanNotConfigured");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("exports with endpoint and folderPath normalized to null when omitted and formats path toast", async () => {
+    apiMock.exportHighlightsSiyuan.mockResolvedValue("/Papr/Highlights");
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToSiYuan({
+      config: {
+        enabled: false,
+        token: "sy_tok",
+        notebookId: "nb-1",
+      },
+      title: "Papr Highlights 2026-12-23",
+      content: "> quote",
+      count: 4,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(apiMock.exportHighlightsSiyuan).toHaveBeenCalledWith({
+      endpoint: null,
+      token: "sy_tok",
+      notebookId: "nb-1",
+      folderPath: null,
+      title: "Papr Highlights 2026-12-23",
+      content: "> quote",
+    });
+    expect(onToast).toHaveBeenCalledWith(
+      'highlights.exportSiyuanDone:{"count":4,"path":"/Papr/Highlights"}',
+    );
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("forwards explicit endpoint and folderPath when configured", async () => {
+    apiMock.exportHighlightsSiyuan.mockResolvedValue("/Custom/Doc");
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToSiYuan({
+      config: {
+        enabled: true,
+        endpoint: "http://127.0.0.1:6806",
+        token: "sy_tok",
+        notebookId: "nb-1",
+        folderPath: "/Custom",
+      },
+      title: "Article - Highlights",
+      content: "> quote",
+      count: 1,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(apiMock.exportHighlightsSiyuan).toHaveBeenCalledWith({
+      endpoint: "http://127.0.0.1:6806",
+      token: "sy_tok",
+      notebookId: "nb-1",
+      folderPath: "/Custom",
+      title: "Article - Highlights",
+      content: "> quote",
+    });
+    expect(onToast).toHaveBeenCalledWith(
+      'highlights.exportSiyuanDone:{"count":1,"path":"/Custom/Doc"}',
+    );
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("forwards thrown errors to onError without emitting a toast", async () => {
+    const err = new Error("SiYuan unreachable");
+    apiMock.exportHighlightsSiyuan.mockRejectedValue(err);
+    const onToast = vi.fn();
+    const onError = vi.fn();
+
+    await exportHighlightsToSiYuan({
+      config: {
+        enabled: true,
+        token: "sy_tok",
+        notebookId: "nb-1",
+      },
+      title: "Papr Highlights",
+      content: "> quote",
+      count: 2,
+      t: mockT,
+      onToast,
+      onError,
+    });
+
+    expect(onError).toHaveBeenCalledWith(err);
+    expect(onToast).not.toHaveBeenCalled();
   });
 });

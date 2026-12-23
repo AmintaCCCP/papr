@@ -22,7 +22,11 @@ import {
 } from "../lib/highlightDom";
 import {
   defaultHighlightsFilename,
+  exportHighlightsToNotion,
+  exportHighlightsToSiYuan,
   formatHighlightsMarkdown,
+  isNotionExportReady,
+  isSiyuanExportReady,
 } from "../lib/highlightExport";
 import { type BuiltinConfig, parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -550,73 +554,34 @@ export default function HighlightLayer({
     }
   };
 
-  const notionReady = Boolean(
-    notionCfg?.token?.trim() && notionCfg?.databaseId?.trim(),
-  );
-  const siyuanReady = Boolean(
-    siyuanCfg?.token?.trim() && siyuanCfg?.notebookId?.trim(),
-  );
+  const notionReady = isNotionExportReady(notionCfg);
+  const siyuanReady = isSiyuanExportReady(siyuanCfg);
 
   const handleNotionArticleHighlights = async () => {
     setExportOpen(false);
-    if (!notionReady || !notionCfg?.token || !notionCfg?.databaseId) {
-      onToast?.(t("highlights.notionNotConfigured"));
-      return;
-    }
-    try {
-      const outcome = await api.exportHighlightsNotion({
-        token: notionCfg.token,
-        databaseId: notionCfg.databaseId,
-        title: articleTitle
-          ? `${articleTitle} - Highlights`
-          : "Papr Highlights",
-        content: buildArticleMarkdown(),
-        url: articleUrl,
-        fieldMapping: notionCfg.fieldMapping as
-          | Record<string, string | undefined>
-          | undefined,
-      });
-      onToast?.(
-        outcome.url
-          ? t("highlights.exportNotionDoneWithLink", {
-              count: visibleHighlights.length,
-              url: outcome.url,
-            })
-          : t("highlights.exportNotionDone", {
-              count: visibleHighlights.length,
-            }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
+    await exportHighlightsToNotion({
+      config: notionCfg,
+      title: articleTitle ? `${articleTitle} - Highlights` : "Papr Highlights",
+      content: buildArticleMarkdown(),
+      count: visibleHighlights.length,
+      url: articleUrl,
+      t,
+      onToast,
+      onError: reportError,
+    });
   };
 
   const handleSiyuanArticleHighlights = async () => {
     setExportOpen(false);
-    if (!siyuanReady || !siyuanCfg?.token || !siyuanCfg?.notebookId) {
-      onToast?.(t("highlights.siyuanNotConfigured"));
-      return;
-    }
-    try {
-      const docPath = await api.exportHighlightsSiyuan({
-        endpoint: siyuanCfg.endpoint ?? null,
-        token: siyuanCfg.token,
-        notebookId: siyuanCfg.notebookId,
-        folderPath: siyuanCfg.folderPath ?? null,
-        title: articleTitle
-          ? `${articleTitle} - Highlights`
-          : "Papr Highlights",
-        content: buildArticleMarkdown(),
-      });
-      onToast?.(
-        t("highlights.exportSiyuanDone", {
-          count: visibleHighlights.length,
-          path: docPath,
-        }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
+    await exportHighlightsToSiYuan({
+      config: siyuanCfg,
+      title: articleTitle ? `${articleTitle} - Highlights` : "Papr Highlights",
+      content: buildArticleMarkdown(),
+      count: visibleHighlights.length,
+      t,
+      onToast,
+      onError: reportError,
+    });
   };
 
   const askAiSelection = () => {
