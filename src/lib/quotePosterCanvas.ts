@@ -351,7 +351,7 @@ export const POSTER_TEMPLATES: readonly PosterTemplate[] = [
   },
 ];
 
-export function getPosterTemplate(id: string): PosterTemplate {
+function getPosterTemplate(id: string): PosterTemplate {
   return POSTER_TEMPLATES.find((t) => t.id === id) ?? POSTER_TEMPLATES[0];
 }
 

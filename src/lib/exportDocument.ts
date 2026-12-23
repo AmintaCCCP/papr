@@ -26,7 +26,7 @@ export interface PrintableChatMessage {
   content: string;
 }
 
-export function escapeHtml(raw: string): string {
+function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")

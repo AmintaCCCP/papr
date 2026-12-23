@@ -9,7 +9,6 @@
 // `lib/highlightDom.ts`. This component is the glue that calls them and the
 // `create_highlight` / export Tauri commands.
 
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
@@ -23,7 +22,11 @@ import {
 } from "../lib/highlightDom";
 import {
   defaultHighlightsFilename,
+  exportHighlightsToNotion,
+  exportHighlightsToSiYuan,
   formatHighlightsMarkdown,
+  isNotionExportReady,
+  isSiyuanExportReady,
 } from "../lib/highlightExport";
 import { type BuiltinConfig, parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -31,7 +34,7 @@ import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
 import { clampAxis } from "../lib/viewport";
 import { useUi } from "../store";
-import { reportError, useToasts, withUndo } from "../toast";
+import { reportError, withUndo } from "../toast";
 import type { Highlight, HighlightWithArticle } from "../types";
 import Icon from "./Icon";
 import QuotePosterModal from "./QuotePosterModal";
@@ -571,16 +574,8 @@ export default function HighlightLayer({
     });
   };
 
-  const notionReady = Boolean(
-    notionCfg?.enabled &&
-      notionCfg.token?.trim() &&
-      notionCfg.databaseId?.trim(),
-  );
-  const siyuanReady = Boolean(
-    siyuanCfg?.enabled &&
-      siyuanCfg.token?.trim() &&
-      siyuanCfg.notebookId?.trim(),
-  );
+  const notionReady = isNotionExportReady(notionCfg);
+  const siyuanReady = isSiyuanExportReady(siyuanCfg);
 
   const exportNoteTitle = articleTitle
     ? t("highlights.exportNoteTitle", { title: articleTitle })
@@ -588,74 +583,32 @@ export default function HighlightLayer({
 
   const handleNotionArticleHighlights = async () => {
     setExportOpen(false);
-    if (!notionReady || !notionCfg?.token || !notionCfg?.databaseId) {
-      onToast?.(t("highlights.notionNotConfigured"));
-      return;
-    }
     await runExport(async () => {
-      try {
-        const outcome = await api.exportHighlightsNotion({
-          token: notionCfg.token ?? "",
-          databaseId: notionCfg.databaseId ?? "",
-          title: exportNoteTitle,
-          content: buildArticleMarkdown(),
-          url: articleUrl,
-          fieldMapping: notionCfg.fieldMapping as
-            | Record<string, string | undefined>
-            | undefined,
-        });
-        if (outcome.url) {
-          const url = outcome.url;
-          useToasts.getState().push({
-            text: t("highlights.exportNotionDone", {
-              count: visibleHighlights.length,
-            }),
-            tone: "default",
-            priority: "info",
-            duration: 6000,
-            action: {
-              label: t("common.open"),
-              run: () => void openUrl(url).catch(() => {}),
-            },
-          });
-        } else {
-          onToast?.(
-            t("highlights.exportNotionDone", {
-              count: visibleHighlights.length,
-            }),
-          );
-        }
-      } catch (e) {
-        reportError(e);
-      }
+      await exportHighlightsToNotion({
+        config: notionCfg,
+        title: exportNoteTitle,
+        content: buildArticleMarkdown(),
+        count: visibleHighlights.length,
+        url: articleUrl,
+        t,
+        onToast,
+        onError: reportError,
+      });
     });
   };
 
   const handleSiyuanArticleHighlights = async () => {
     setExportOpen(false);
-    if (!siyuanReady || !siyuanCfg?.token || !siyuanCfg?.notebookId) {
-      onToast?.(t("highlights.siyuanNotConfigured"));
-      return;
-    }
     await runExport(async () => {
-      try {
-        const docPath = await api.exportHighlightsSiyuan({
-          endpoint: siyuanCfg.endpoint ?? null,
-          token: siyuanCfg.token ?? "",
-          notebookId: siyuanCfg.notebookId ?? "",
-          folderPath: siyuanCfg.folderPath ?? null,
-          title: exportNoteTitle,
-          content: buildArticleMarkdown(),
-        });
-        onToast?.(
-          t("highlights.exportSiyuanDone", {
-            count: visibleHighlights.length,
-            path: docPath,
-          }),
-        );
-      } catch (e) {
-        reportError(e);
-      }
+      await exportHighlightsToSiYuan({
+        config: siyuanCfg,
+        title: exportNoteTitle,
+        content: buildArticleMarkdown(),
+        count: visibleHighlights.length,
+        t,
+        onToast,
+        onError: reportError,
+      });
     });
   };
 

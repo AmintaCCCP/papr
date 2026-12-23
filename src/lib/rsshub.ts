@@ -508,43 +508,6 @@ export function paramsFromExample(
   return values;
 }
 
-/** Mirror of the Rust `template_matches`: true when a concrete route path
- *  instantiates the template (`:seg` matches any non-empty segment; a
- *  `:seg{regex}` catch-all consumes the rest). A `?query` / `#fragment` on
- *  the concrete link travels to the engine but never participates in
- *  matching. Inner empty segments are preserved — an empty concrete segment
- *  matches an optional parameter, mirroring the Rust implementation. */
-export function templateMatches(concrete: string, template: string): boolean {
-  const path = (concrete.split(/[?#]/)[0] ?? "").replace(/^\/+|\/+$/g, "");
-  const c = path === "" ? [""] : path.split("/");
-  const t = splitTemplateSegments(template.replace(/^\/+|\/+$/g, ""));
-  let i = 0;
-  for (; i < t.length; i++) {
-    const seg = t[i];
-    if (!seg.startsWith(":")) {
-      if (c[i] !== seg) return false;
-      continue;
-    }
-    // A regex-constrained param spans slashes — it eats the rest of the
-    // concrete path (at least one segment unless optional).
-    if (seg.includes("{")) {
-      if (i < c.length) return true;
-      return seg.endsWith("?");
-    }
-    if (c[i] === undefined) {
-      // The concrete path ended mid-template: only optional segments may
-      // remain unmatched.
-      return t.slice(i).every((s) => s.endsWith("?"));
-    }
-    if (c[i] === "" && !seg.endsWith("?")) {
-      return false; // a required param segment must have content
-    }
-  }
-  // Every remaining concrete segment must have been consumed — a concrete
-  // path deeper than the template does not match.
-  return i === c.length;
-}
-
 /** The env variables a route requires — an empty array when `requireConfig`
  *  is `false` (or not a non-empty list). Optional ones carry `optional`. */
 export function requiredEnv(features: RsshubRouteFeatures): RsshubConfigItem[] {

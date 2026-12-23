@@ -2,16 +2,19 @@
 // filtering, editing, and exporting reading highlights & notes.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import {
   defaultHighlightsFilename,
+  exportHighlightsToNotion,
+  exportHighlightsToSiYuan,
   filterHighlights,
   formatHighlightsMarkdown,
   groupHighlightsByArticle,
+  isNotionExportReady,
+  isSiyuanExportReady,
 } from "../lib/highlightExport";
 import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
@@ -147,16 +150,8 @@ export default function HighlightsView({ onToast }: Props) {
     parsedIntegrations.builtins.obsidian.vaultPath?.trim() ?? "";
   const notionCfg = parsedIntegrations.builtins.notion;
   const siyuanCfg = parsedIntegrations.builtins.siyuan;
-  const notionReady = Boolean(
-    notionCfg.enabled &&
-      notionCfg.token?.trim() &&
-      notionCfg.databaseId?.trim(),
-  );
-  const siyuanReady = Boolean(
-    siyuanCfg.enabled &&
-      siyuanCfg.token?.trim() &&
-      siyuanCfg.notebookId?.trim(),
-  );
+  const notionReady = isNotionExportReady(notionCfg);
+  const siyuanReady = isSiyuanExportReady(siyuanCfg);
   const ankiConfig = parsedIntegrations.builtins.ankiconnect;
 
   // Refetch when highlights are mutated from Reader's HighlightLayer.
@@ -530,43 +525,17 @@ export default function HighlightsView({ onToast }: Props) {
   const handleExportNotion = async () => {
     if (exportTargets.length === 0) return;
     setExportOpen(false);
-    if (!notionReady || !notionCfg.token || !notionCfg.databaseId) {
-      onToast(t("highlights.notionNotConfigured"));
-      return;
-    }
     setExporting(true);
     try {
-      const md = formatHighlightsMarkdown(exportTargets);
-      const outcome = await api.exportHighlightsNotion({
-        token: notionCfg.token,
-        databaseId: notionCfg.databaseId,
+      await exportHighlightsToNotion({
+        config: notionCfg,
         title: defaultHighlightsFilename().replace(/\.md$/i, ""),
-        content: md,
-        fieldMapping: notionCfg.fieldMapping as
-          | Record<string, string | undefined>
-          | undefined,
+        content: formatHighlightsMarkdown(exportTargets),
+        count: exportTargets.length,
+        t,
+        onToast,
+        onError: reportError,
       });
-      if (outcome.url) {
-        const url = outcome.url;
-        useToasts.getState().push({
-          text: t("highlights.exportNotionDone", {
-            count: exportTargets.length,
-          }),
-          tone: "default",
-          priority: "info",
-          duration: 6000,
-          action: {
-            label: t("common.open"),
-            run: () => void openUrl(url).catch(() => {}),
-          },
-        });
-      } else {
-        onToast(
-          t("highlights.exportNotionDone", { count: exportTargets.length }),
-        );
-      }
-    } catch (e) {
-      reportError(e);
     } finally {
       setExporting(false);
     }
@@ -575,29 +544,17 @@ export default function HighlightsView({ onToast }: Props) {
   const handleExportSiyuan = async () => {
     if (exportTargets.length === 0) return;
     setExportOpen(false);
-    if (!siyuanReady || !siyuanCfg.token || !siyuanCfg.notebookId) {
-      onToast(t("highlights.siyuanNotConfigured"));
-      return;
-    }
     setExporting(true);
     try {
-      const md = formatHighlightsMarkdown(exportTargets);
-      const docPath = await api.exportHighlightsSiyuan({
-        endpoint: siyuanCfg.endpoint ?? null,
-        token: siyuanCfg.token,
-        notebookId: siyuanCfg.notebookId,
-        folderPath: siyuanCfg.folderPath ?? null,
+      await exportHighlightsToSiYuan({
+        config: siyuanCfg,
         title: defaultHighlightsFilename().replace(/\.md$/i, ""),
-        content: md,
+        content: formatHighlightsMarkdown(exportTargets),
+        count: exportTargets.length,
+        t,
+        onToast,
+        onError: reportError,
       });
-      onToast(
-        t("highlights.exportSiyuanDone", {
-          count: exportTargets.length,
-          path: docPath,
-        }),
-      );
-    } catch (e) {
-      reportError(e);
     } finally {
       setExporting(false);
     }
