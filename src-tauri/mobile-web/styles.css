@@ -380,7 +380,6 @@ html.is-standalone .app-shell {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 0 0 calc(20px + var(--safe-bottom));
 }
 
@@ -568,7 +567,6 @@ html.is-standalone .app-shell {
 .drawer-content {
   flex: 1;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 10px 10px calc(24px + var(--safe-bottom))
     calc(10px + var(--safe-left));
 }
@@ -773,7 +771,6 @@ html.is-standalone .app-shell {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   /* The bottom bar is a flex sibling, so the scroll box already ends above
      it, and the bar's own padding carries --safe-bottom. Adding the inset here
      again left a dead strip above the bar on notched devices. */
@@ -1553,7 +1550,6 @@ html.is-standalone .app-shell {
   display: flex;
   gap: 8px;
   overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 10px calc(12px + var(--safe-right)) 10px
     calc(12px + var(--safe-left));
   border-bottom: 1px solid var(--border);
@@ -1597,7 +1593,6 @@ html.is-standalone .app-shell {
 .briefing-content {
   flex: 1;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 16px calc(20px + var(--safe-right)) calc(28px + var(--safe-bottom))
     calc(20px + var(--safe-left));
   font-family: var(--serif);
@@ -1655,7 +1650,6 @@ html.is-standalone .app-shell {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 12px calc(16px + var(--safe-right)) calc(28px + var(--safe-bottom))
     calc(16px + var(--safe-left));
   display: flex;
@@ -1898,7 +1892,6 @@ html.is-standalone .app-shell {
   margin-bottom: 14px;
   max-height: 55vh;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
 }
 
 .hl-note-item {
