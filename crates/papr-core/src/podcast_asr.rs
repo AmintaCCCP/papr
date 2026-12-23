@@ -201,6 +201,19 @@ pub fn cloud_asr_preset(id: &str) -> &'static CloudAsrPreset {
         .unwrap_or(&CLOUD_ASR_PRESETS[0])
 }
 
+/// Maximum number of concurrent cloud ASR chunk uploads for a provider preset.
+///
+/// SiliconFlow uses 20 s chunks (up to 180 chunks per hour), so allowing 4
+/// concurrent uploads materially cuts end-to-end latency without overwhelming
+/// rate limits or WAV memory; larger-chunk providers stay capped at 3.
+pub fn cloud_asr_max_concurrency(preset: &CloudAsrPreset) -> usize {
+    if preset.id.eq_ignore_ascii_case("siliconflow") {
+        4
+    } else {
+        3
+    }
+}
+
 /// Persisted ASR configuration read from SQLite `settings`.
 ///
 /// Implements a custom [`fmt::Debug`] that redacts `api_key` so secrets are
@@ -2716,16 +2729,89 @@ pub async fn transcribe_cloud_samples(
         preset.chunk_secs,
         MAX_CLOUD_CHUNK_BYTES,
     );
-    let total = chunks.len().max(1);
-    let mut all_cues = Vec::new();
-    for (idx, (offset, dur, s_idx, e_idx)) in chunks.into_iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(AppError::code("asrCancelled"));
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cancel.is_cancelled() {
+        return Err(AppError::code("asrCancelled"));
+    }
+
+    let total = chunks.len();
+    let max_concurrency = cloud_asr_max_concurrency(preset).max(1);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
+    let local_cancel = Arc::new(CancelSignal::new());
+    let mut set: tokio::task::JoinSet<(usize, AppResult<Vec<PodcastTranscriptCue>>)> =
+        tokio::task::JoinSet::new();
+    let mut pending = chunks.into_iter().enumerate().peekable();
+    let mut chunk_results: Vec<Option<Vec<PodcastTranscriptCue>>> = vec![None; total];
+    let mut completed = 0usize;
+
+    while pending.peek().is_some() || !set.is_empty() {
+        while pending.peek().is_some() {
+            if cancel.is_cancelled() {
+                local_cancel.cancel();
+                set.abort_all();
+                return Err(AppError::code("asrCancelled"));
+            }
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                break;
+            };
+            let Some((idx, (offset, dur, s_idx, e_idx))) = pending.next() else {
+                drop(permit);
+                break;
+            };
+            // Encode after acquiring the semaphore permit so peak WAV memory
+            // stays bounded to `max_concurrency` buffers while `samples`
+            // remains borrowed in this task.
+            let wav = encode_wav_16k_bytes(&samples[s_idx..e_idx], ASR_SAMPLE_RATE);
+            let client_c = client.clone();
+            let cfg_c = cfg.clone();
+            let local_cancel_c = Arc::clone(&local_cancel);
+            set.spawn(async move {
+                let _permit = permit;
+                let res =
+                    recognize_cloud_chunk(&client_c, &cfg_c, wav, offset, dur, &local_cancel_c)
+                        .await;
+                (idx, res)
+            });
         }
-        let wav = encode_wav_16k_bytes(&samples[s_idx..e_idx], ASR_SAMPLE_RATE);
-        let cues = recognize_cloud_chunk(client, cfg, wav, offset, dur, cancel).await?;
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                local_cancel.cancel();
+                set.abort_all();
+                return Err(AppError::code("asrCancelled"));
+            }
+            joined = set.join_next(), if !set.is_empty() => {
+                match joined {
+                    Some(Ok((idx, Ok(cues)))) => {
+                        chunk_results[idx] = Some(cues);
+                        completed += 1;
+                        on_progress(completed as f64 / total as f64);
+                    }
+                    Some(Ok((_, Err(e)))) => {
+                        local_cancel.cancel();
+                        set.abort_all();
+                        return Err(e);
+                    }
+                    Some(Err(e)) => {
+                        local_cancel.cancel();
+                        set.abort_all();
+                        return Err(AppError::coded_detail(
+                            "asrCloudFailed",
+                            format!("cloud asr chunk task failed: {e}"),
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    let mut all_cues = Vec::new();
+    for cues in chunk_results.into_iter().flatten() {
         all_cues.extend(cues);
-        on_progress((idx + 1) as f64 / total as f64);
     }
     all_cues.sort_by(|a, b| {
         a.start_sec
@@ -3701,5 +3787,271 @@ mod tests {
         assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 7);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         assert!(!part_path_for(&dest).exists());
+    }
+
+    async fn drain_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 64 * 1024 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body_read = buf.len().saturating_sub(header_end);
+        while body_read < content_len {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body_read += n;
+        }
+        header_str
+    }
+
+    fn test_cloud_asr_config(provider: &str, base_url: String) -> PodcastAsrConfig {
+        PodcastAsrConfig {
+            mode: "cloud".to_string(),
+            language: "en".to_string(),
+            cloud_provider: provider.to_string(),
+            cloud_base_url: base_url,
+            cloud_api_key: "test-key".to_string(),
+            cloud_model: "whisper-1".to_string(),
+            has_cloud_api_key: true,
+        }
+    }
+
+    #[test]
+    fn cloud_asr_max_concurrency_matches_presets() {
+        assert_eq!(
+            cloud_asr_max_concurrency(cloud_asr_preset("siliconflow")),
+            4
+        );
+        assert_eq!(cloud_asr_max_concurrency(cloud_asr_preset("doubao")), 3);
+        assert_eq!(cloud_asr_max_concurrency(cloud_asr_preset("groq")), 3);
+        assert_eq!(cloud_asr_max_concurrency(cloud_asr_preset("openai")), 3);
+        assert_eq!(cloud_asr_max_concurrency(cloud_asr_preset("custom")), 3);
+    }
+
+    #[tokio::test]
+    async fn transcribe_cloud_samples_empty_returns_empty_without_progress() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cfg = test_cloud_asr_config("siliconflow", "http://127.0.0.1:1/v1".to_string());
+        let cancel = CancelSignal::new();
+        let mut progress_calls = 0usize;
+        let cues = transcribe_cloud_samples(&client, &cfg, &[], &cancel, |_| {
+            progress_calls += 1;
+        })
+        .await
+        .unwrap();
+        assert!(cues.is_empty());
+        assert_eq!(progress_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn transcribe_cloud_samples_bounded_concurrency_and_out_of_order_sorting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let req_seq = Arc::new(AtomicUsize::new(0));
+
+        let active_srv = Arc::clone(&active);
+        let peak_srv = Arc::clone(&peak_active);
+        let seq_srv = Arc::clone(&req_seq);
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let active_c = Arc::clone(&active_srv);
+                let peak_c = Arc::clone(&peak_srv);
+                let seq_c = Arc::clone(&seq_srv);
+                tokio::spawn(async move {
+                    let _ = drain_http_request(&mut sock).await;
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(cur, Ordering::SeqCst);
+                    let id = seq_c.fetch_add(1, Ordering::SeqCst);
+                    // Stagger delays so later requests finish out of order while
+                    // keeping multiple requests concurrently in flight.
+                    let delay_ms = match id % 4 {
+                        0 => 110,
+                        1 => 85,
+                        2 => 65,
+                        _ => 45,
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let body = format!(
+                        r#"{{"segments":[{{"start":1.0,"end":2.0,"text":"chunk-{id}"}}]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        // 8 chunks of 20 s at 16 kHz for siliconflow (max_concurrency = 4).
+        let samples = vec![0.0f32; (ASR_SAMPLE_RATE as usize) * 20 * 8];
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cfg = test_cloud_asr_config("siliconflow", format!("http://{addr}/v1"));
+        let cancel = CancelSignal::new();
+        let mut progress = Vec::new();
+        let started = Instant::now();
+        let cues = transcribe_cloud_samples(&client, &cfg, &samples, &cancel, |p| {
+            progress.push(p);
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        server.await.unwrap();
+
+        let peak = peak_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&peak),
+            "expected bounded concurrency in 2..=4, got peak={peak} (elapsed={elapsed:?})"
+        );
+        assert_eq!(progress.len(), 8);
+        for (i, p) in progress.iter().enumerate() {
+            let expected = (i + 1) as f64 / 8.0;
+            assert!(
+                (*p - expected).abs() < 1e-9,
+                "expected monotonic progress {expected} at step {i}, got {p}"
+            );
+        }
+        assert_eq!(cues.len(), 8);
+        for pair in cues.windows(2) {
+            assert!(
+                pair[0].start_sec <= pair[1].start_sec,
+                "cues must be sorted by start_sec: {} > {}",
+                pair[0].start_sec,
+                pair[1].start_sec
+            );
+        }
+        assert!((cues[0].start_sec - 1.0).abs() < 1e-6);
+        assert!((cues[7].start_sec - 141.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn transcribe_cloud_samples_propagates_cancellation_and_aborts_inflight() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Arc::new(CancelSignal::new());
+        let cancel_srv = Arc::clone(&cancel);
+
+        let _server = tokio::spawn(async move {
+            let mut accepted = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted += 1;
+                let cancel_c = Arc::clone(&cancel_srv);
+                tokio::spawn(async move {
+                    let _ = drain_http_request(&mut sock).await;
+                    if accepted == 1 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        cancel_c.cancel();
+                    }
+                    // Hold socket open so the test verifies prompt abort on cancel.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let samples = vec![0.0f32; (ASR_SAMPLE_RATE as usize) * 20 * 6];
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cfg = test_cloud_asr_config("siliconflow", format!("http://{addr}/v1"));
+        let started = Instant::now();
+        let err = transcribe_cloud_samples(&client, &cfg, &samples, &cancel, |_| {})
+            .await
+            .expect_err("expected cancellation error");
+        assert!(
+            matches!(err, AppError::Coded("asrCancelled")),
+            "expected asrCancelled, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation should abort in-flight uploads promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_cloud_samples_fail_fast_aborts_remaining_chunks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_srv = Arc::clone(&seen);
+
+        let _server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = seen_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = drain_http_request(&mut sock).await;
+                    if idx == 0 {
+                        let body = r#"{"error":"invalid api key"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    } else {
+                        // Other in-flight chunks stall; fail-fast must abort them immediately.
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+
+        let samples = vec![0.0f32; (ASR_SAMPLE_RATE as usize) * 20 * 6];
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cfg = test_cloud_asr_config("siliconflow", format!("http://{addr}/v1"));
+        let cancel = CancelSignal::new();
+        let started = Instant::now();
+        let err = transcribe_cloud_samples(&client, &cfg, &samples, &cancel, |_| {})
+            .await
+            .expect_err("expected auth failure");
+        assert!(
+            matches!(err, AppError::CodedDetail("asrAuthFailed", _)),
+            "expected asrAuthFailed, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fail-fast should abort remaining chunks promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

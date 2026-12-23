@@ -773,4 +773,115 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
     expect(putCalls[putCalls.length - 1].body.positionSecs).toBe(640);
     expect(syncEl.textContent).toBe("Synced");
   });
+
+  it("preserves inline player, title, and cached show-notes DOM across study tab switches", async () => {
+    await bootMobilePodcastApp();
+
+    // Inject an inline highlight for episode 101 so we can verify <mark class="papr-hl"> survives tab round-trips.
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/articles/101/highlights") {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 901,
+                articleId: 101,
+                quote: "foundry history",
+                prefix: "covering ",
+                suffix: ".",
+                textOffset: 0,
+                color: "yellow",
+                note: "",
+                createdAt: "2026-12-19T12:00:00Z",
+              },
+            ]),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+
+    const initialPlayer = document.getElementById("podcast-inline-player");
+    const initialTitle = document.querySelector(".reader-title");
+    const initialContent = document.querySelector(".reader-content");
+    const initialMark = document.querySelector("mark.papr-hl");
+    expect(initialPlayer).toBeTruthy();
+    expect(initialTitle).toBeTruthy();
+    expect(initialContent).toBeTruthy();
+    expect(initialMark).toBeTruthy();
+
+    // Switch to Episode Guide -> player and title stay identical; only Episode Guide pills mounted.
+    const guideTab = document.querySelector(
+      '.podcast-study-tab[data-podcast-tab="episode-guide"]',
+    ) as HTMLButtonElement;
+    guideTab.click();
+    expect(document.getElementById("podcast-inline-player")).toBe(
+      initialPlayer,
+    );
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBeNull();
+    expect(guideTab.classList.contains("is-active")).toBe(true);
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    const guidePanel = document.querySelector(
+      '.podcast-study-body[data-study-panel="episode-guide"]',
+    );
+    expect(guidePanel).toBeTruthy();
+    expect(
+      Array.from(document.querySelectorAll(".podcast-ts-pill")).map(
+        (p) => p.textContent,
+      ),
+    ).toEqual(["14:20", "38:12"]);
+
+    // Switch to Deep Read -> player and title stay identical; only Deep Read pills mounted.
+    const deepTab = document.querySelector(
+      '.podcast-study-tab[data-podcast-tab="deep-read"]',
+    ) as HTMLButtonElement;
+    deepTab.click();
+    expect(document.getElementById("podcast-inline-player")).toBe(
+      initialPlayer,
+    );
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(
+      document.querySelector(
+        '.podcast-study-body[data-study-panel="episode-guide"]',
+      ),
+    ).toBeNull();
+    expect(
+      Array.from(document.querySelectorAll(".podcast-ts-pill")).map(
+        (p) => p.textContent,
+      ),
+    ).toEqual(["1:05:10"]);
+
+    // Switch back to Show Notes -> cached .reader-content and mark.papr-hl nodes are restored verbatim.
+    const notesTab = document.querySelector(
+      '.podcast-study-tab[data-podcast-tab="show-notes"]',
+    ) as HTMLButtonElement;
+    notesTab.click();
+    expect(document.getElementById("podcast-inline-player")).toBe(
+      initialPlayer,
+    );
+    expect(document.querySelector(".reader-title")).toBe(initialTitle);
+    expect(document.querySelector(".reader-content")).toBe(initialContent);
+    expect(document.querySelector("mark.papr-hl")).toBe(initialMark);
+
+    // Switch back to Episode Guide -> cached guide panel node is reused.
+    guideTab.click();
+    expect(
+      document.querySelector(
+        '.podcast-study-body[data-study-panel="episode-guide"]',
+      ),
+    ).toBe(guidePanel);
+  });
 });

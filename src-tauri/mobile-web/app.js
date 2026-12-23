@@ -3600,16 +3600,108 @@
     sheet.classList.remove("hidden");
   }
 
+  let readerBodyCache = {
+    articleId: null,
+    bodyHtml: "",
+    audioEnc: false,
+    panels: Object.create(null),
+  };
+
+  function resetReaderBodyCache() {
+    readerBodyCache = {
+      articleId: null,
+      bodyHtml: "",
+      audioEnc: false,
+      panels: Object.create(null),
+    };
+  }
+
+  function getOrBuildReaderBodyPanel(a, tabKey) {
+    if (readerBodyCache.panels[tabKey]) {
+      return readerBodyCache.panels[tabKey];
+    }
+    const panel = document.createElement("div");
+    const hasGuide = Boolean(a.podcastGuide && a.podcastGuide.trim());
+    const hasDeepRead = Boolean(a.podcastDeepRead && a.podcastDeepRead.trim());
+    if (tabKey === "episode-guide" && hasGuide) {
+      panel.className = "podcast-study-body";
+      panel.setAttribute("data-study-panel", "episode-guide");
+      panel.innerHTML = linkifyTimestampsInHtml(renderMarkdown(a.podcastGuide));
+    } else if (tabKey === "deep-read" && hasDeepRead) {
+      panel.className = "podcast-study-body";
+      panel.setAttribute("data-study-panel", "deep-read");
+      panel.innerHTML = linkifyTimestampsInHtml(
+        renderMarkdown(a.podcastDeepRead),
+      );
+    } else {
+      panel.className = "reader-content";
+      const finalBodyHtml = readerBodyCache.audioEnc
+        ? linkifyTimestampsInHtml(readerBodyCache.bodyHtml)
+        : readerBodyCache.bodyHtml;
+      panel.innerHTML = finalBodyHtml;
+      if (state.articleHighlights.length > 0) {
+        applyInlineHighlights(panel, state.articleHighlights);
+      }
+    }
+    readerBodyCache.panels[tabKey] = panel;
+    return panel;
+  }
+
+  function syncHighlightFallbackForPanel(panelEl) {
+    const contentEl =
+      panelEl &&
+      panelEl.classList &&
+      panelEl.classList.contains("reader-content")
+        ? panelEl
+        : null;
+    if (
+      state.unmatchedHighlightId != null &&
+      contentEl &&
+      findHighlightMark(contentEl, state.unmatchedHighlightId)
+    ) {
+      hideHighlightFallback();
+    } else if (state.unmatchedHighlightId != null) {
+      updateHighlightFallbackAction();
+    }
+  }
+
+  function switchPodcastStudyTab(nextTab) {
+    const a = state.currentArticle;
+    if (!a) return;
+    const articleEl = $("reader-article");
+    const slot = articleEl && articleEl.querySelector(".reader-body-slot");
+    if (!slot || readerBodyCache.articleId !== a.id) {
+      state.podcastTab = nextTab;
+      renderReader();
+      return;
+    }
+    const hasGuide = Boolean(a.podcastGuide && a.podcastGuide.trim());
+    const hasDeepRead = Boolean(a.podcastDeepRead && a.podcastDeepRead.trim());
+    let resolvedTab = nextTab || "show-notes";
+    if (resolvedTab === "episode-guide" && !hasGuide)
+      resolvedTab = "show-notes";
+    if (resolvedTab === "deep-read" && !hasDeepRead) resolvedTab = "show-notes";
+    state.podcastTab = resolvedTab;
+
+    articleEl
+      .querySelectorAll(".podcast-study-tab[data-podcast-tab]")
+      .forEach((btn) => {
+        const isActive = btn.getAttribute("data-podcast-tab") === resolvedTab;
+        btn.classList.toggle("is-active", isActive);
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      });
+
+    const panelEl = getOrBuildReaderBodyPanel(a, resolvedTab);
+    slot.replaceChildren(panelEl);
+    syncHighlightFallbackForPanel(panelEl);
+    updateReaderScrollUi();
+  }
+
   function renderReader() {
     const a = state.currentArticle;
     if (!a) return;
 
     $("reader-feed-name").textContent = a.feedTitle || "";
-    const readBtn = $("reader-read-btn");
-    readBtn.classList.toggle("is-active", !a.isRead);
-    readBtn.innerHTML = a.isRead
-      ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" /></svg>`
-      : `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="6" /></svg>`;
 
     const blocksMap = buildTranslatedBlocksMap(a.translatedBlocks);
     const hasBlocks = Object.keys(blocksMap).length > 0;
@@ -3783,17 +3875,12 @@
         .join("")}</nav>`;
     }
 
-    let mainContentHtml = "";
-    if (activeTab === "episode-guide" && hasGuide) {
-      mainContentHtml = `<div class="podcast-study-body" data-study-panel="episode-guide">${linkifyTimestampsInHtml(renderMarkdown(a.podcastGuide))}</div>`;
-    } else if (activeTab === "deep-read" && hasDeepRead) {
-      mainContentHtml = `<div class="podcast-study-body" data-study-panel="deep-read">${linkifyTimestampsInHtml(renderMarkdown(a.podcastDeepRead))}</div>`;
-    } else {
-      const finalBodyHtml = audioEnc
-        ? linkifyTimestampsInHtml(bodyHtml)
-        : bodyHtml;
-      mainContentHtml = `<div class="reader-content">${finalBodyHtml}</div>`;
-    }
+    readerBodyCache = {
+      articleId: a.id,
+      bodyHtml,
+      audioEnc: Boolean(audioEnc),
+      panels: Object.create(null),
+    };
 
     $("reader-article").innerHTML = `
       ${titleHtml}
@@ -3802,24 +3889,18 @@
       ${mergedBannerHtml}
       ${summaryHtml}
       ${studyTabsHtml}
-      ${mainContentHtml}
+      <div class="reader-body-slot"></div>
     `;
+
+    const slot = $("reader-article").querySelector(".reader-body-slot");
+    const activePanel = getOrBuildReaderBodyPanel(a, activeTab);
+    if (slot) {
+      slot.replaceChildren(activePanel);
+    }
 
     updateInlinePodcastPlayerUi();
     updateMiniPlayerUi();
-    const contentEl = $("reader-article").querySelector(".reader-content");
-    if (contentEl && state.articleHighlights.length > 0) {
-      applyInlineHighlights(contentEl, state.articleHighlights);
-    }
-    if (
-      state.unmatchedHighlightId != null &&
-      contentEl &&
-      findHighlightMark(contentEl, state.unmatchedHighlightId)
-    ) {
-      hideHighlightFallback();
-    } else if (state.unmatchedHighlightId != null) {
-      updateHighlightFallbackAction();
-    }
+    syncHighlightFallbackForPanel(activePanel);
 
     updateReaderBarLabels();
     updateReaderNav();
@@ -3830,6 +3911,13 @@
   function updateReaderBarLabels() {
     const a = state.currentArticle;
     if (!a) return;
+    const readBtn = $("reader-read-btn");
+    if (readBtn) {
+      readBtn.classList.toggle("is-active", !a.isRead);
+      readBtn.innerHTML = a.isRead
+        ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" /></svg>`
+        : `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="6" /></svg>`;
+    }
     const mode = state.translationMode;
     const trBtn = $("btn-translate");
     const trActive = mode !== "original";
@@ -4278,6 +4366,7 @@
   }
 
   function renderReaderError(id, msg, options) {
+    resetReaderBodyCache();
     state.readerError = msg;
     state.currentArticle = null;
     state.articleHighlights = [];
@@ -4433,7 +4522,7 @@
             if (readMutSeq.get(id) === mutSeq) {
               patchLocalArticle(id, { isRead: false });
               if (state.currentArticle && state.currentArticle.id === id)
-                renderReader();
+                updateReaderBarLabels();
               if (!e.authCancelled) showToast(formatApiError(e));
             }
           });
@@ -6111,8 +6200,7 @@
         if (tabBtn) {
           const nextTab = tabBtn.getAttribute("data-podcast-tab");
           if (nextTab && nextTab !== state.podcastTab) {
-            state.podcastTab = nextTab;
-            renderReader();
+            switchPodcastStudyTab(nextTab);
           }
           return;
         }
@@ -6301,7 +6389,7 @@
       const mutSeq = (readMutSeq.get(targetId) || 0) + 1;
       readMutSeq.set(targetId, mutSeq);
       patchLocalArticle(targetId, { isRead: next });
-      renderReader();
+      updateReaderBarLabels();
       try {
         await apiFetch(`/api/articles/${targetId}/read`, {
           method: "POST",
@@ -6312,7 +6400,7 @@
         if (readMutSeq.get(targetId) === mutSeq) {
           patchLocalArticle(targetId, { isRead: prev });
           if (state.currentArticle && state.currentArticle.id === targetId)
-            renderReader();
+            updateReaderBarLabels();
         }
         if (!e.authCancelled) showToast(formatApiError(e));
       }
@@ -6361,7 +6449,8 @@
       // translations (translatedHtml null) simply translate normally.
       const upgradeLegacy = Boolean(a.translatedHtml);
       state.translating = true;
-      renderReader();
+      updateReaderBarLabels();
+      let didUpdateContent = false;
       try {
         const res = await apiFetch(`/api/articles/${targetId}/translate`, {
           method: "POST",
@@ -6385,6 +6474,7 @@
         state.translationMode = hasTranslatedBlocks(state.currentArticle)
           ? "bilingual"
           : "translation";
+        didUpdateContent = true;
       } catch (e) {
         if (
           state.currentArticle &&
@@ -6396,7 +6486,11 @@
       } finally {
         if (state.currentArticle && state.currentArticle.id === targetId) {
           state.translating = false;
-          renderReader();
+          if (didUpdateContent) {
+            renderReader();
+          } else {
+            updateReaderBarLabels();
+          }
         }
       }
     });
@@ -6410,7 +6504,8 @@
         return;
       }
       state.summarizing = true;
-      renderReader();
+      updateReaderBarLabels();
+      let didUpdateSummary = false;
       try {
         const res = await apiFetch(`/api/articles/${targetId}/summarize`, {
           method: "POST",
@@ -6419,6 +6514,7 @@
         if (!state.currentArticle || state.currentArticle.id !== targetId)
           return;
         state.currentArticle.aiSummary = res.summary;
+        didUpdateSummary = true;
         $("reader-scroll").scrollTo({ top: 0, behavior: "smooth" });
       } catch (e) {
         if (
@@ -6431,7 +6527,11 @@
       } finally {
         if (state.currentArticle && state.currentArticle.id === targetId) {
           state.summarizing = false;
-          renderReader();
+          if (didUpdateSummary) {
+            renderReader();
+          } else {
+            updateReaderBarLabels();
+          }
         }
       }
     });
@@ -6445,7 +6545,7 @@
       const mutSeq = (starMutSeq.get(targetId) || 0) + 1;
       starMutSeq.set(targetId, mutSeq);
       patchLocalArticle(targetId, { isStarred: next });
-      renderReader();
+      updateReaderBarLabels();
       try {
         await apiFetch(`/api/articles/${targetId}/starred`, {
           method: "POST",
@@ -6456,7 +6556,7 @@
         if (starMutSeq.get(targetId) === mutSeq) {
           patchLocalArticle(targetId, { isStarred: prev });
           if (state.currentArticle && state.currentArticle.id === targetId)
-            renderReader();
+            updateReaderBarLabels();
         }
         if (!e.authCancelled) showToast(formatApiError(e));
       }
