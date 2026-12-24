@@ -453,13 +453,31 @@ pub async fn add_feed(
             }
             return Err(AppError::code("noFeedFound"));
         };
-        let (fb, _, _) = fetch::get(&client, &candidate).await?;
+        let (fb, _, _) = match fetch::get(&client, &candidate).await {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(page_url) = xiaoyuzhou_fallback {
+                    return add_xiaoyuzhou_podcast_feed(&app, state, &client, page_url, folder_id)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         (candidate, fb)
     };
 
     // Step 3: parse and classify. A normalization step that already pinned a
     // source type (YouTube / Reddit / Mastodon) wins over heuristic detection.
-    let parsed = parse::parse_feed(&feed_bytes, &feed_url)?;
+    let parsed = match parse::parse_feed(&feed_bytes, &feed_url) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if let Some(page_url) = xiaoyuzhou_fallback {
+                return add_xiaoyuzhou_podcast_feed(&app, state, &client, page_url, folder_id)
+                    .await;
+            }
+            return Err(err);
+        }
+    };
     let source_type = match forced_type {
         Some(t) => t,
         None => parse::refine_source_type(parse::detect_source_type(&feed_url), &parsed, &feed_url),

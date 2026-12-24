@@ -220,6 +220,7 @@ pub async fn resolve_apple_podcasts_target(
 ) -> AppResult<ApplePodcastLookup> {
     let countries = apple_storefront_sequence(country);
     let mut best_without_fallback: Option<ApplePodcastLookup> = None;
+    let mut best_storefront: Option<String> = None;
 
     for cc in countries {
         let lookup_url = format!(
@@ -239,13 +240,14 @@ pub async fn resolve_apple_podcasts_target(
         }
         if best_without_fallback.is_none() {
             best_without_fallback = Some(target);
+            best_storefront = Some(cc);
         }
     }
 
     if let Some(mut target) = best_without_fallback {
         // Last-resort check: scrape the Apple Podcasts web page for an embedded
         // Xiaoyuzhou podcast ID (for shows whose iTunes lookup omitted episodes).
-        let page_url = canonical_apple_podcasts_url(id, country);
+        let page_url = canonical_apple_podcasts_url(id, best_storefront.as_deref());
         if let Ok((bytes, ct, _)) = fetch::get(client, &page_url).await {
             let html = fetch::decode_html(&bytes, ct.as_deref());
             if let Some(pid) = extract_xiaoyuzhou_podcast_id_from_text(&html) {
