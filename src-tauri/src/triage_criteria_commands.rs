@@ -262,18 +262,46 @@ mod tests {
     use crate::db::NewArticle;
     use crate::models::SourceType;
 
+    struct TempDb {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDb {
+        fn open() -> (Self, rusqlite::Connection) {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "papr_triage_criteria_test_{}_{}.db",
+                std::process::id(),
+                unique
+            ));
+            let conn = db::open(&path).unwrap();
+            (Self { path }, conn)
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
     #[test]
     fn collect_reading_footprint_gathers_folders_feeds_stars_and_highlights() {
-        let conn = db::test_conn();
+        let (_tmp, conn) = TempDb::open();
         let folder_id = db::create_folder(&conn, "系统与存储").unwrap();
         let feed_id = db::insert_feed(
             &conn,
             "https://example.com/feed.xml",
             None,
             "Ink & Switch",
-            Some(folder_id),
-            SourceType::Rss,
             None,
+            SourceType::Rss,
+            Some(folder_id),
         )
         .unwrap();
 
