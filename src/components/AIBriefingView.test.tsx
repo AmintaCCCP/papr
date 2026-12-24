@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -779,5 +780,88 @@ describe("AIBriefingView", () => {
       expect(historyBtn.getAttribute("aria-disabled")).toBe("false");
     });
     await i18n.changeLanguage("en");
+  });
+
+  it("separates the briefing header title block from direct action buttons and preserves all three actions", async () => {
+    await i18n.changeLanguage("zh");
+    const saved: AiBriefing = {
+      id: 55,
+      title: "AI 每日精选简报 · 科技与工程深度动态汇总",
+      scopeLabel: "全部",
+      days: 1,
+      content: "## 今日要点\n- 要点一",
+      articleCount: 12,
+      createdAt: "2026-12-24 08:00:00",
+      scheduleId: 1,
+      scheduledDate: "2026-12-24",
+    };
+    h.aiListBriefings.mockResolvedValue([saved]);
+
+    const { container } = renderBriefingView();
+    await waitFor(() => {
+      expect(
+        container.querySelector(".briefing-article-title-block .article-title"),
+      ).not.toBeNull();
+    });
+
+    const head = container.querySelector(".briefing-article-head");
+    const titleBlock = head?.querySelector(".briefing-article-title-block");
+    const actions = head?.querySelector(".briefing-article-actions");
+    expect(head).not.toBeNull();
+    expect(titleBlock?.querySelector("h1.article-title")?.textContent).toBe(
+      saved.title,
+    );
+    expect(actions).not.toBeNull();
+    expect(titleBlock?.contains(actions ?? null)).toBe(false);
+
+    const actionLabels = Array.from(
+      actions?.querySelectorAll("button") ?? [],
+    ).map((btn) => btn.textContent?.trim());
+    expect(actionLabels).toEqual([
+      i18n.t("briefing.listen"),
+      i18n.t("briefing.exportAudio"),
+      i18n.t("briefing.askFollowUp"),
+    ]);
+
+    // History item exposes full title via tooltip and renders metadata spans
+    const historyTitle = container.querySelector(".briefing-history-title");
+    expect(historyTitle?.getAttribute("title")).toBe(saved.title);
+    expect(
+      container.querySelectorAll(".briefing-history-meta > span").length,
+    ).toBeGreaterThanOrEqual(3);
+
+    await i18n.changeLanguage("en");
+  });
+
+  it("enforces isolated briefingUi.css rules for stacked header, symmetric list gutters, and single-pane schedule modal", () => {
+    const css = readFileSync("src/briefingUi.css", "utf8");
+    const viewSource = readFileSync(
+      "src/components/AIBriefingView.tsx",
+      "utf8",
+    );
+    expect(viewSource).toContain('import "../briefingUi.css";');
+
+    // 1. Header stacks vertically so action buttons never squeeze the title
+    expect(css).toMatch(
+      /\.briefing-article-head\s*\{[^}]*flex-direction:\s*column/,
+    );
+    expect(css).toMatch(
+      /\.briefing-article-title-block\s*\{[^}]*min-width:\s*0/,
+    );
+
+    // 2. History list keeps symmetric scrollbar gutters, balanced padding, and single-line metadata
+    expect(css).toMatch(
+      /\.briefing-history-list\s*\{[^}]*scrollbar-gutter:\s*stable\s+both-edges/,
+    );
+    expect(css).toMatch(
+      /\.briefing-history-select\s*\{[^}]*padding:\s*8px\s+10px/,
+    );
+    expect(css).toMatch(/\.briefing-history-meta\s*\{[^}]*flex-wrap:\s*nowrap/);
+    expect(css).toMatch(/\.briefing-history-del\s*\{[^}]*position:\s*absolute/);
+
+    // 3. Schedule modal overrides .settings-window's 230px two-column grid with single-pane flex
+    expect(css).toMatch(
+      /\.settings-window\.briefing-schedule-modal\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*height:\s*auto/s,
+    );
   });
 });
