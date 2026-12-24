@@ -616,7 +616,7 @@ describe("PodcastTranscriptView", () => {
     ).toBe("2");
   });
 
-  it("debounces search filtering by 150ms and clears results immediately on empty query", () => {
+  it("debounces search filtering by 150ms without flickering 0/0 and clears results immediately on empty query", () => {
     vi.useFakeTimers();
     try {
       const scrollRef = createRef<HTMLDivElement>();
@@ -635,19 +635,217 @@ describe("PodcastTranscriptView", () => {
 
       const search = screen.getByRole("searchbox");
       fireEvent.change(search, { target: { value: "synchronized" } });
-      // Before 150ms debounce elapses, search count has not matched yet.
-      expect(screen.getByText("0/0")).toBeTruthy();
+      // Before 150ms debounce elapses, do not flicker "0/0" and keep step buttons disabled.
+      expect(screen.queryByText("0/0")).toBeNull();
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Previous match",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Next match",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
 
       act(() => {
         vi.advanceTimersByTime(150);
       });
       expect(screen.getByText("1/1")).toBeTruthy();
 
+      // Genuine no-match shows "0/0" only after debounce settles.
+      fireEvent.change(search, { target: { value: "nonexistent-term" } });
+      expect(screen.queryByText("0/0")).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.getByText("0/0")).toBeTruthy();
+
       // Clicking Clear resets query and match count immediately without waiting 150ms.
       fireEvent.click(screen.getByRole("button", { name: "Clear" }));
       expect((search as HTMLInputElement).value).toBe("");
-      expect(screen.queryByText("1/1")).toBeNull();
+      expect(screen.queryByText("0/0")).toBeNull();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates scrollMargin when ResizeObserver detects height change on the .article wrapper above transcript", () => {
+    const originalRO = globalThis.ResizeObserver;
+    const observers: Array<{
+      cb: ResizeObserverCallback;
+      targets: Element[];
+    }> = [];
+
+    class MockResizeObserver {
+      entry: { cb: ResizeObserverCallback; targets: Element[] };
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = { cb, targets: [] };
+        observers.push(this.entry);
+      }
+      observe(target: Element) {
+        this.entry.targets.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+
+    globalThis.ResizeObserver =
+      MockResizeObserver as unknown as typeof ResizeObserver;
+
+    const scroller = document.createElement("div");
+    scroller.className = "reader-scroll";
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      value: 600,
+    });
+    Object.defineProperty(scroller, "offsetHeight", {
+      configurable: true,
+      value: 600,
+    });
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        left: 0,
+        right: 700,
+        bottom: 600,
+        width: 700,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    document.body.appendChild(scroller);
+
+    let listTop = 120;
+    const scrollRef = { current: scroller };
+
+    try {
+      const { container } = render(
+        <article className="article reader-content">
+          <PodcastTranscriptView
+            articleId={501}
+            cues={cues}
+            audioTrack={track}
+            translationMode="original"
+            translatedBlocks={{}}
+            scrollContainerRef={scrollRef}
+          />
+        </article>,
+        { container: scroller },
+      );
+
+      const articleEl = container.querySelector(".article")!;
+      const marginObserver = observers.find((o) =>
+        o.targets.includes(articleEl),
+      );
+      expect(marginObserver).toBeDefined();
+
+      const listEl = container.querySelector<HTMLDivElement>(
+        ".podcast-transcript-list",
+      )!;
+      const getRectSpy = vi.fn(
+        () =>
+          ({
+            top: listTop,
+            left: 0,
+            right: 700,
+            bottom: listTop + 400,
+            width: 700,
+            height: 400,
+            x: 0,
+            y: listTop,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+      listEl.getBoundingClientRect = getRectSpy;
+
+      // Simulate AI summary expanding above the transcript (+200px).
+      listTop = 320;
+      act(() => {
+        marginObserver?.cb([], {} as ResizeObserver);
+      });
+
+      expect(getRectSpy).toHaveBeenCalled();
+      // Virtualized first row should stay aligned at translateY(0px) after scrollMargin updates.
+      const firstRowWrap =
+        container.querySelector<HTMLDivElement>('[data-index="0"]');
+      expect(firstRowWrap?.style.transform).toBe("translateY(0px)");
+    } finally {
+      scroller.remove();
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
+
+  it("pauses followPlaying on search navigation and lets user resume via Back to playing", () => {
+    vi.useFakeTimers();
+    const scrollToMock = vi.fn();
+    const scroller = document.createElement("div");
+    scroller.scrollTo = scrollToMock;
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      value: 600,
+    });
+    Object.defineProperty(scroller, "offsetHeight", {
+      configurable: true,
+      value: 600,
+    });
+    document.body.appendChild(scroller);
+    const scrollRef = { current: scroller };
+
+    try {
+      render(
+        <PodcastTranscriptView
+          articleId={501}
+          cues={cues}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+        />,
+        { container: scroller },
+      );
+
+      // Initially following playback — "Back to playing" pill is hidden.
+      expect(
+        screen.queryByRole("button", { name: /Back to playing/i }),
+      ).toBeNull();
+
+      // Search for "Bob" (matches cues 1 & 2) and step to next match.
+      const search = screen.getByRole("searchbox");
+      fireEvent.change(search, { target: { value: "Bob" } });
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.getByText("1/2")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+      expect(screen.getByText("2/2")).toBeTruthy();
+
+      // followPlaying is now paused, so "Back to playing" pill is visible.
+      const followPill = screen.getByRole("button", {
+        name: /Back to playing/i,
+      });
+      expect(followPill).toBeTruthy();
+
+      // Subsequent activeIndex changes must not auto-scroll while paused.
+      scrollToMock.mockClear();
+      act(() => {
+        usePlayer.setState({ currentTime: 25 });
+      });
+      expect(scrollToMock).not.toHaveBeenCalled();
+
+      // Clicking "Back to playing" resumes followPlaying and hides the pill.
+      fireEvent.click(followPill);
+      expect(
+        screen.queryByRole("button", { name: /Back to playing/i }),
+      ).toBeNull();
+    } finally {
+      scroller.remove();
       vi.useRealTimers();
     }
   });
