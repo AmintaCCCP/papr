@@ -7086,6 +7086,84 @@ pub async fn dedup_undo_run(
     Ok(result)
 }
 
+/// Permanently delete a single AI-merged digest article without restoring its
+/// source articles to unread.
+#[tauri::command]
+pub async fn dedup_delete_digest(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    merged_article_id: i64,
+) -> AppResult<usize> {
+    let removed = state
+        .db
+        .write(move |conn| db::delete_dedup_digest(conn, merged_article_id))
+        .await?;
+    if removed > 0 {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(removed)
+}
+
+/// Bulk-clean AI-merged digest articles (`read` / `expired` / `all`), always
+/// preserving starred, read-later, highlighted, and topic-milestone digests.
+#[tauri::command]
+pub async fn dedup_cleanup_digests(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: DedupCleanupMode,
+    days: Option<i64>,
+    read_only: Option<bool>,
+) -> AppResult<DedupCleanupResult> {
+    // The renderer (and any other IPC caller) is untrusted: reject a window that
+    // would silently turn into "delete everything" instead of guessing.
+    if let Some(d) = days {
+        if !(1..=crate::dedup::MAX_DEDUP_RETENTION_DAYS).contains(&d) {
+            return Err(AppError::other(format!(
+                "invalid dedup retention window: {d} (expected 1..={})",
+                crate::dedup::MAX_DEDUP_RETENTION_DAYS
+            )));
+        }
+    }
+    let result = state
+        .db
+        .write(move |conn| {
+            let effective_days = match mode {
+                DedupCleanupMode::Expired => {
+                    let resolved = match days {
+                        Some(d) => Some(d),
+                        None => {
+                            let raw = db::get_setting(conn, "dedup_retention_days").ok().flatten();
+                            crate::dedup::retention_days(raw.as_deref())
+                        }
+                    };
+                    // Nothing configured (or explicitly disabled) => no-op, never
+                    // an unbounded delete of every expired digest.
+                    let Some(d) = resolved else {
+                        return Ok(DedupCleanupResult::default());
+                    };
+                    Some(d)
+                }
+                _ => None,
+            };
+            let effective_read_only = read_only
+                .unwrap_or_else(|| db::setting_flag(conn, "dedup_retention_read_only", false));
+            db::cleanup_dedup_digests(conn, mode, effective_days, effective_read_only)
+        })
+        .await?;
+    if result.removed_count > 0 {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(result)
+}
+
+/// Summary counts of AI-merged digest articles currently stored in the library.
+#[tauri::command]
+pub async fn dedup_digest_stats(state: State<'_, AppState>) -> AppResult<DedupDigestStats> {
+    state.db.read(db::dedup_digest_stats).await
+}
+
 // ─────────────────────────── AI dedup & merge ───────────────────────────
 
 /// Merge similar unread articles in the current view into AI-synthesised

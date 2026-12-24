@@ -87,12 +87,14 @@ export function Select<T extends string>({
   value,
   options,
   onChange,
+  disabled,
   id,
   "aria-label": ariaLabel,
 }: {
   value: T;
   options: readonly { value: T; label: string }[];
   onChange: (v: T) => void;
+  disabled?: boolean;
   id?: string;
   "aria-label"?: string;
 }) {
@@ -101,6 +103,7 @@ export function Select<T extends string>({
       className="s-select"
       id={id}
       value={value}
+      disabled={disabled}
       aria-label={ariaLabel}
       onChange={(e) => onChange(e.target.value as T)}
     >
