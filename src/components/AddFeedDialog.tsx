@@ -49,19 +49,16 @@ interface Props {
   onOpenEngineSettings?: () => void;
 }
 
-/** The IMAP port `add_newsletter_source` falls back to (implicit-TLS IMAP). */
-const DEFAULT_IMAP_PORT = 993;
-
-/**
- * Coerce the free-text port field into a valid TCP port. The backend command
- * argument is typed `u16`, so a value the user typed that is out of the
- * 1–65535 range (an extra digit) or non-integer (`993.5`) would otherwise fail
- * Tauri's argument deserialization with a cryptic, non-localised error before
- * `add_newsletter_source` even runs. Anything invalid falls back to 993.
- */
-function parsePort(raw: string): number {
-  const n = Number(raw.trim());
-  if (!Number.isInteger(n) || n < 1 || n > 65535) return DEFAULT_IMAP_PORT;
+/** Parse a strict integer within [min, max]; returns null when invalid. */
+function parseStrictIntInRange(
+  raw: string,
+  min: number,
+  max: number,
+): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < min || n > max) return null;
   return n;
 }
 
@@ -233,16 +230,15 @@ export default function AddFeedDialog({
     },
   });
 
-  const parseScriptTimeout = (raw: string): number => {
-    const n = Number(raw.trim());
-    if (!Number.isInteger(n) || n < 1 || n > 60) return 30;
-    return n;
-  };
+  const parsedNlPort = parseStrictIntInRange(nlPort, 1, 65535);
+  const nlPortValid = parsedNlPort != null;
+  const parsedScriptTimeout = parseStrictIntInRange(scriptTimeout, 1, 60);
+  const scriptTimeoutValid = parsedScriptTimeout != null;
 
   const buildScriptConfig = (): CustomScriptConfig => ({
     scriptName: scriptName.trim(),
     args: scriptArgs.trim() || null,
-    timeoutSecs: parseScriptTimeout(scriptTimeout),
+    timeoutSecs: parsedScriptTimeout ?? 30,
   });
 
   const previewScript = useMutation({
@@ -428,7 +424,7 @@ export default function AddFeedDialog({
       api.addNewsletterSource({
         title: nlTitle.trim() || null,
         host: nlHost.trim(),
-        port: parsePort(nlPort),
+        port: parsedNlPort ?? 993,
         username: nlUser.trim(),
         password: nlPass,
         folder: nlFolder.trim() || "INBOX",
@@ -559,8 +555,7 @@ export default function AddFeedDialog({
         });
       }
     } else if (tab === "newsletter") {
-      if (nlHost.trim() && nlUser.trim() && nlPass && !addNewsletter.isPending)
-        addNewsletter.mutate();
+      if (newsletterReady && !addNewsletter.isPending) addNewsletter.mutate();
     } else if (tab === "webpage") {
       if (htmlCanSubscribe) {
         addHtmlFeed.mutate();
@@ -607,7 +602,10 @@ export default function AddFeedDialog({
   );
 
   const newsletterReady =
-    nlHost.trim() !== "" && nlUser.trim() !== "" && nlPass !== "";
+    nlHost.trim() !== "" &&
+    nlUser.trim() !== "" &&
+    nlPass !== "" &&
+    nlPortValid;
 
   const htmlCanSubscribe =
     htmlUrl.trim() !== "" &&
@@ -622,6 +620,7 @@ export default function AddFeedDialog({
   const scriptCanSubscribe =
     Boolean(customScripts.data?.enabled) &&
     scriptName.trim() !== "" &&
+    scriptTimeoutValid &&
     !previewScript.isPending &&
     !addScriptFeed.isPending;
 
@@ -659,9 +658,16 @@ export default function AddFeedDialog({
           </button>
         </div>
 
-        {/* Five-tab segmented bar: Feed / URL, Explore, RSSHub, Newsletter, Import */}
-        <div className="add-source-tabs">
-          <div className="seg add-source-seg" role="tablist">
+        {/* Eight-tab segmented bar: Feed / URL, Explore, RSSHub, Newsletter, Import, Web Page, Script, Podcasts */}
+        <div
+          className="add-source-tabs"
+          style={{ overflowX: "auto", maxWidth: "100%" }}
+        >
+          <div
+            className="seg add-source-seg"
+            role="tablist"
+            style={{ maxWidth: "100%", overflowX: "auto" }}
+          >
             <button
               type="button"
               role="tab"
@@ -1300,9 +1306,11 @@ export default function AddFeedDialog({
                       disabled={
                         !customScripts.data?.enabled ||
                         !scriptName.trim() ||
+                        !scriptTimeoutValid ||
                         previewScript.isPending
                       }
                       onClick={() => {
+                        if (!scriptTimeoutValid) return;
                         addScriptFeed.reset();
                         previewScript.mutate(buildScriptConfig());
                       }}
@@ -1391,6 +1399,7 @@ export default function AddFeedDialog({
                           type="number"
                           min={1}
                           max={60}
+                          aria-invalid={!scriptTimeoutValid}
                           value={scriptTimeout}
                           onChange={(e) => {
                             setScriptTimeout(e.target.value);
@@ -1398,9 +1407,15 @@ export default function AddFeedDialog({
                             addScriptFeed.reset();
                           }}
                         />
-                        <span className="script-field-hint">
-                          {t("addFeed.scriptTimeoutHint")}
-                        </span>
+                        {scriptTimeoutValid ? (
+                          <span className="script-field-hint">
+                            {t("addFeed.scriptTimeoutHint")}
+                          </span>
+                        ) : (
+                          <div className="modal-error" role="alert">
+                            {t("addFeed.scriptTimeoutHint")}
+                          </div>
+                        )}
                       </label>
 
                       {previewScript.isError && (
@@ -1461,72 +1476,106 @@ export default function AddFeedDialog({
           <div className="add-source-form-body">
             <div className="add-source-form-inner">
               <p className="modal-hint">{t("addFeed.newsletterHint")}</p>
-              <input
-                className="modal-input"
-                type="text"
-                // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-                autoFocus
-                placeholder={t("addFeed.nlTitlePlaceholder")}
-                aria-label={t("addFeed.nlTitleLabel")}
-                {...NO_AUTOCORRECT}
-                value={nlTitle}
-                onChange={(e) => setNlTitle(e.target.value)}
-                onKeyDown={nlKeyDown}
-              />
+              <label className="html-field">
+                <span className="html-field-label">
+                  {t("addFeed.nlTitleLabel")}
+                </span>
+                <input
+                  className="modal-input"
+                  type="text"
+                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                  autoFocus
+                  placeholder={t("addFeed.nlTitlePlaceholder")}
+                  aria-label={t("addFeed.nlTitleLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={nlTitle}
+                  onChange={(e) => setNlTitle(e.target.value)}
+                  onKeyDown={nlKeyDown}
+                />
+              </label>
               <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  className="modal-input"
-                  type="text"
-                  style={{ flex: 2 }}
-                  placeholder={t("addFeed.nlHostPlaceholder")}
-                  aria-label={t("addFeed.nlHostLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={nlHost}
-                  onChange={(e) => setNlHost(e.target.value)}
-                  onKeyDown={nlKeyDown}
-                />
-                <input
-                  className="modal-input"
-                  type="text"
-                  style={{ flex: 1 }}
-                  placeholder="993"
-                  aria-label={t("addFeed.nlPortLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={nlPort}
-                  onChange={(e) => setNlPort(e.target.value)}
-                  onKeyDown={nlKeyDown}
-                />
+                <label className="html-field" style={{ flex: 2 }}>
+                  <span className="html-field-label">
+                    {t("addFeed.nlHostLabel")}
+                  </span>
+                  <input
+                    className="modal-input"
+                    type="text"
+                    placeholder={t("addFeed.nlHostPlaceholder")}
+                    aria-label={t("addFeed.nlHostLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={nlHost}
+                    onChange={(e) => setNlHost(e.target.value)}
+                    onKeyDown={nlKeyDown}
+                  />
+                </label>
+                <label className="html-field" style={{ flex: 1 }}>
+                  <span className="html-field-label">
+                    {t("addFeed.nlPortLabel")}
+                  </span>
+                  <input
+                    className="modal-input"
+                    type="text"
+                    placeholder="993"
+                    aria-label={t("addFeed.nlPortLabel")}
+                    aria-invalid={!nlPortValid}
+                    {...NO_AUTOCORRECT}
+                    value={nlPort}
+                    onChange={(e) => setNlPort(e.target.value)}
+                    onKeyDown={nlKeyDown}
+                  />
+                </label>
               </div>
-              <input
-                className="modal-input"
-                type="text"
-                placeholder={t("addFeed.nlUserPlaceholder")}
-                aria-label={t("addFeed.nlUserLabel")}
-                {...NO_AUTOCORRECT}
-                value={nlUser}
-                onChange={(e) => setNlUser(e.target.value)}
-                onKeyDown={nlKeyDown}
-              />
-              <input
-                className="modal-input"
-                type="password"
-                placeholder={t("addFeed.nlPassPlaceholder")}
-                aria-label={t("addFeed.nlPassLabel")}
-                {...NO_AUTOCORRECT}
-                value={nlPass}
-                onChange={(e) => setNlPass(e.target.value)}
-                onKeyDown={nlKeyDown}
-              />
-              <input
-                className="modal-input"
-                type="text"
-                placeholder="INBOX"
-                aria-label={t("addFeed.nlFolderLabel")}
-                {...NO_AUTOCORRECT}
-                value={nlFolder}
-                onChange={(e) => setNlFolder(e.target.value)}
-                onKeyDown={nlKeyDown}
-              />
+              {!nlPortValid && (
+                <div className="modal-error" role="alert">
+                  {t("addFeed.nlPortLabel")}: 1–65535
+                </div>
+              )}
+              <label className="html-field">
+                <span className="html-field-label">
+                  {t("addFeed.nlUserLabel")}
+                </span>
+                <input
+                  className="modal-input"
+                  type="text"
+                  placeholder={t("addFeed.nlUserPlaceholder")}
+                  aria-label={t("addFeed.nlUserLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={nlUser}
+                  onChange={(e) => setNlUser(e.target.value)}
+                  onKeyDown={nlKeyDown}
+                />
+              </label>
+              <label className="html-field">
+                <span className="html-field-label">
+                  {t("addFeed.nlPassLabel")}
+                </span>
+                <input
+                  className="modal-input"
+                  type="password"
+                  placeholder={t("addFeed.nlPassPlaceholder")}
+                  aria-label={t("addFeed.nlPassLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={nlPass}
+                  onChange={(e) => setNlPass(e.target.value)}
+                  onKeyDown={nlKeyDown}
+                />
+              </label>
+              <label className="html-field">
+                <span className="html-field-label">
+                  {t("addFeed.nlFolderLabel")}
+                </span>
+                <input
+                  className="modal-input"
+                  type="text"
+                  placeholder="INBOX"
+                  aria-label={t("addFeed.nlFolderLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={nlFolder}
+                  onChange={(e) => setNlFolder(e.target.value)}
+                  onKeyDown={nlKeyDown}
+                />
+              </label>
               {addNewsletter.isError && (
                 <div className="modal-error">
                   {errorText(addNewsletter.error)}

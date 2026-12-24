@@ -173,7 +173,6 @@ export default function TriageDedupSettingsSection({
             max={9}
             step={0.5}
             disabled={!seeded}
-            showValue={false}
             onChange={(v) => {
               const next = Math.min(9, Math.max(6, v));
               setHigh(next);
@@ -192,7 +191,6 @@ export default function TriageDedupSettingsSection({
             max={5.5}
             step={0.5}
             disabled={!seeded}
-            showValue={false}
             onChange={(v) => {
               const next = Math.min(high - 1, Math.max(2, v));
               setLow(next);
@@ -298,9 +296,17 @@ export default function TriageDedupSettingsSection({
         >
           <Toggle
             checked={dedupEnabled}
+            disabled={!dedupCapLoaded}
             onChange={(v) => {
+              const prev = dedupEnabled;
               setDedupEnabled(v);
-              api.setSetting("dedup_enabled", v ? "1" : "0").catch(() => {});
+              void persist(
+                "dedup_enabled",
+                v ? "1" : "0",
+                t("settings.advanced.dedup"),
+              ).then((ok) => {
+                if (!ok) setDedupEnabled(prev);
+              });
             }}
           />
         </Row>
