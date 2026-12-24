@@ -5341,6 +5341,14 @@
     return tr("dedupFailed");
   }
 
+  function dedupClusterErrorText(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    if (/\bnoAiKey\b/.test(trimmed)) return tr("errNoAiKey");
+    if (/\baiBudgetExceeded\b/.test(trimmed)) return tr("errAiBudget");
+    return trimmed;
+  }
+
   function setDedupBar(text) {
     const bar = $("dedup-bar");
     if (!text) {
@@ -5426,7 +5434,10 @@
       // Clusters found but every merge failed: reporting "no similar articles"
       // would hide a synthesis failure.
       if (merged === 0 && (s.failedCount || 0) > 0) {
-        showToast(tr("dedupFailed"));
+        const reason = dedupClusterErrorText(s.lastError);
+        showToast(
+          reason ? `${tr("dedupFailed")}: ${reason}` : tr("dedupFailed"),
+        );
       } else {
         showToast(
           merged > 0

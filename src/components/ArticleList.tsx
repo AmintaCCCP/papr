@@ -2235,6 +2235,7 @@ const DedupStatusBar = memo(function DedupStatusBar({
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
   const [undoingRun, setUndoingRun] = useState(false);
+  const [detailsRunId, setDetailsRunId] = useState<string | null>(null);
 
   if (dedup.phase === "idle") return null;
 
@@ -2243,10 +2244,25 @@ const DedupStatusBar = memo(function DedupStatusBar({
   // article (if any) isn't one of them; "next" then starts at the first.
   const mergedIds = dedup.mergedArticleIds;
   const mergedIdx = selectedId == null ? -1 : mergedIds.indexOf(selectedId);
+  const hasClusterFailures = dedup.phase === "done" && dedup.failedCount > 0;
+  const detailsOpen =
+    detailsRunId !== null && detailsRunId === (dedup.runId ?? "__active__");
+  const primaryFailureReason =
+    dedup.clusterErrors.find((entry) => entry.error.trim().length > 0)?.error ??
+    "";
+  const showErrorTone =
+    dedup.phase === "error" ||
+    (hasClusterFailures && dedup.clusterCount === 0 && !dedup.cancelled);
 
   return (
-    <div className="list-dedup-bar" role="status">
-      <span className="list-dedup-bar-text">
+    <div
+      className={`list-dedup-bar${showErrorTone ? " is-error" : ""}`}
+      role="status"
+    >
+      <span
+        className="list-dedup-bar-text"
+        title={primaryFailureReason || undefined}
+      >
         {dedup.phase === "scanning" &&
           t("dedup.scanning", { count: dedup.candidateCount })}
         {dedup.phase === "merging" &&
@@ -2264,12 +2280,18 @@ const DedupStatusBar = memo(function DedupStatusBar({
           (dedup.cancelled
             ? t("dedup.doneCancelled", { clusters: dedup.clusterCount })
             : dedup.clusterCount > 0
-              ? t("dedup.doneSummary", {
+              ? `${t("dedup.doneSummary", {
                   sources: dedup.mergedSourceCount,
                   clusters: dedup.clusterCount,
-                })
+                })}${
+                  dedup.failedCount > 0
+                    ? t("dedup.donePartialFailed", { count: dedup.failedCount })
+                    : ""
+                }${primaryFailureReason ? ` — ${primaryFailureReason}` : ""}`
               : dedup.failedCount > 0
-                ? t("dedup.doneAllFailed", { count: dedup.failedCount })
+                ? `${t("dedup.doneAllFailed", { count: dedup.failedCount })}${
+                    primaryFailureReason ? ` — ${primaryFailureReason}` : ""
+                  }`
                 : t("dedup.noDuplicates"))}
         {dedup.phase === "error" && (dedup.errorMessage || t("error.unknown"))}
       </span>
@@ -2281,6 +2303,19 @@ const DedupStatusBar = memo(function DedupStatusBar({
           onClick={() => dedup.cancel()}
         >
           {t("dedup.cancel")}
+        </button>
+      )}
+
+      {hasClusterFailures && dedup.clusterErrors.length > 0 && (
+        <button
+          type="button"
+          className="list-dedup-bar-action"
+          aria-expanded={detailsOpen}
+          onClick={() =>
+            setDetailsRunId(detailsOpen ? null : (dedup.runId ?? "__active__"))
+          }
+        >
+          {detailsOpen ? t("dedup.hideDetails") : t("dedup.showDetails")}
         </button>
       )}
 
@@ -2368,6 +2403,28 @@ const DedupStatusBar = memo(function DedupStatusBar({
         >
           <Icon name="x" size={11} />
         </button>
+      )}
+
+      {hasClusterFailures && detailsOpen && dedup.clusterErrors.length > 0 && (
+        <ul className="list-dedup-bar-details">
+          {dedup.clusterErrors.map((entry) => (
+            <li
+              key={
+                entry.index != null
+                  ? `cluster-${entry.index}`
+                  : `${entry.topic}-${entry.error}`
+              }
+              className="list-dedup-bar-detail-item"
+            >
+              {entry.topic && (
+                <span className="list-dedup-bar-detail-topic">
+                  {entry.topic}
+                </span>
+              )}
+              <span className="list-dedup-bar-detail-error">{entry.error}</span>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );

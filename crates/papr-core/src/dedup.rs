@@ -2722,11 +2722,16 @@ pub fn assemble_merged_html(
     images: &[ImageEntry],
     references_heading: &str,
 ) -> Option<MergedArticle> {
+    // 0. Strip `<think>` / `<thinking>` / `<reasoning>` blocks emitted by
+    //    reasoning models so chain-of-thought never breaks `TITLE:` extraction
+    //    or leaks into the merged article body.
+    let stripped_output = strip_reasoning_blocks(raw_output);
+
     // 1. Title extraction — only the first non-empty line may carry `TITLE:`.
     let mut title: Option<String> = None;
     let mut body_md = String::new();
     let mut first_non_empty_seen = false;
-    for line in raw_output.lines() {
+    for line in stripped_output.lines() {
         let trimmed = line.trim();
         if !first_non_empty_seen {
             if trimmed.is_empty() {
@@ -3823,6 +3828,34 @@ mod tests {
         )
         .expect("prose present");
         assert!(merged.html.contains("Real paragraph"));
+    }
+
+    #[test]
+    fn assemble_merged_html_strips_reasoning_blocks_before_title_and_body() {
+        let sources = vec![candidate(402, "Original Headline", "<p>Body</p>")];
+        let cluster = ValidatedCluster {
+            topic: "Fallback Topic".to_string(),
+            reason: String::new(),
+            article_ids: vec![402],
+        };
+        let raw = concat!(
+            "<think>\nLet me analyze the sources carefully.\nTITLE: Not the real title\n</think>\n",
+            "TITLE: Verified Merged Headline\n\n",
+            "Key takeaway from the report [1].\n"
+        );
+        let merged =
+            assemble_merged_html(raw, &cluster, &sources, &[], "Sources").expect("valid merge");
+        assert_eq!(merged.title, "Verified Merged Headline");
+        assert!(merged.html.contains("Key takeaway from the report"));
+        assert!(!merged.html.contains("Let me analyze"));
+        assert!(!merged.html.contains("Not the real title"));
+
+        let stray_close = "internal chain of thought</thinking>\nTITLE: After Close\n\nClean body.";
+        let merged2 = assemble_merged_html(stray_close, &cluster, &sources, &[], "Sources")
+            .expect("valid merge after stray closing tag");
+        assert_eq!(merged2.title, "After Close");
+        assert!(merged2.html.contains("Clean body."));
+        assert!(!merged2.html.contains("internal chain of thought"));
     }
 
     // --- end-to-end pipeline over a loopback mock (no real network). ---

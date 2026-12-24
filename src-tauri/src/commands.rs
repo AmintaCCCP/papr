@@ -4785,7 +4785,8 @@ pub(crate) fn resolve_ai_for_task(
         .map(|s| AiTier::parse(s))
         .unwrap_or_else(|| task.default_tier());
 
-    let mut cfg = if tier == AiTier::Fast && db::setting_flag(conn, "ai_fast_enabled", false) {
+    let fast_enabled = db::setting_flag(conn, "ai_fast_enabled", false);
+    let mut cfg = if tier == AiTier::Fast && fast_enabled {
         // An unusable Fast slot (missing key, remote with no credentials)
         // falls back to Strong rather than failing the task.
         match read_ai_slot(conn, "ai_fast_") {
@@ -4793,7 +4794,20 @@ pub(crate) fn resolve_ai_for_task(
             Err(_) => read_ai_slot(conn, "")?,
         }
     } else {
-        read_ai_slot(conn, "")?
+        // Symmetrically, if the Strong slot has no API key configured yet but
+        // the user explicitly enabled a usable Fast slot (e.g. local Ollama or
+        // a single configured model), fall back to Fast instead of failing all
+        // Strong-tier tasks such as Stage 2 dedup merges.
+        match read_ai_slot(conn, "") {
+            Ok(strong) => strong,
+            Err(err) if err.code_str() == "noAiKey" && fast_enabled => {
+                match read_ai_slot(conn, "ai_fast_") {
+                    Ok(fast) => fast,
+                    Err(_) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
     };
 
     let limit_usd = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
@@ -9974,6 +9988,30 @@ mod tests {
 
         let got = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
         assert_eq!(got.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn a_missing_strong_key_falls_back_to_an_enabled_fast_slot() {
+        let conn = routing_conn();
+        // Strong slot has no API key configured.
+        db::set_setting(&conn, "ai_provider", "openai").unwrap();
+        db::set_setting(&conn, "ai_api_key", "").unwrap();
+        // Fast slot is enabled and usable.
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_fast_ai_model", "gpt-4o-mini").unwrap();
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::DedupMerge, false).unwrap();
+        assert_eq!(got.cfg.tier(), AiTier::Fast);
+        assert_eq!(got.cfg.model(), "gpt-4o-mini");
+
+        // When Fast is disabled, Strong still fails with noAiKey.
+        db::set_setting(&conn, "ai_fast_enabled", "false").unwrap();
+        let err = match resolve_ai_for_task(&conn, AiTaskKind::DedupMerge, false) {
+            Ok(_) => panic!("expected noAiKey when both Strong is empty and Fast is disabled"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code_str(), "noAiKey");
     }
 
     #[test]
