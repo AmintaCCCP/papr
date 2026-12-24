@@ -143,18 +143,33 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
     },
   });
 
+  const [pendingCuratedUrls, setPendingCuratedUrls] = useState<Set<string>>(
+    () => new Set(),
+  );
+
   const subscribeCurated = useMutation({
     mutationFn: (feedUrl: string) => api.addFeed(feedUrl, null),
+    onMutate: (feedUrl) => {
+      setPendingCuratedUrls((prev) => {
+        const next = new Set(prev);
+        next.add(feedUrl);
+        return next;
+      });
+    },
     onSuccess: (feed) => {
       actions.refreshAfterBulk();
       onToast(t("addFeed.subscribed", { title: feed.title }));
     },
     onError: (e) => reportError(e),
+    onSettled: (_data, _error, feedUrl) => {
+      setPendingCuratedUrls((prev) => {
+        if (!prev.has(feedUrl)) return prev;
+        const next = new Set(prev);
+        next.delete(feedUrl);
+        return next;
+      });
+    },
   });
-
-  const pendingCuratedUrl = subscribeCurated.isPending
-    ? (subscribeCurated.variables ?? null)
-    : null;
 
   const handleSubmitUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -281,11 +296,24 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
               <div className="welcome-list-state">{t("explore.loading")}</div>
             )}
             {directory.isError && (
-              <div className="welcome-list-state">{t("explore.error")}</div>
+              <div className="welcome-list-state" role="alert">
+                <span>{t("explore.error")}</span>
+                <button
+                  type="button"
+                  className="welcome-subscribe"
+                  style={{ marginLeft: 10 }}
+                  disabled={directory.isFetching}
+                  onClick={() => void directory.refetch()}
+                >
+                  {directory.isFetching
+                    ? t("common.loading")
+                    : t("common.retry")}
+                </button>
+              </div>
             )}
             {directory.isSuccess &&
               starterFeeds.map((entry) => {
-                const isPending = pendingCuratedUrl === entry.feedUrl;
+                const isPending = pendingCuratedUrls.has(entry.feedUrl);
                 return (
                   <div key={entry.feedUrl} className="welcome-row">
                     <div className="welcome-row-info">
@@ -314,7 +342,10 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
                       type="button"
                       className="welcome-subscribe"
                       disabled={isPending}
-                      onClick={() => subscribeCurated.mutate(entry.feedUrl)}
+                      onClick={() => {
+                        if (pendingCuratedUrls.has(entry.feedUrl)) return;
+                        subscribeCurated.mutate(entry.feedUrl);
+                      }}
                     >
                       {isPending ? t("addFeed.adding") : t("welcome.subscribe")}
                     </button>

@@ -196,7 +196,7 @@ describe("TopicHealthDialog", () => {
     const { findByRole, getByText } = renderDialog();
     const slider = await findByRole("slider", { name: "Sensitivity" });
     expect(slider.getAttribute("aria-valuemin")).toBe("0.84");
-    expect(slider.getAttribute("aria-valuemax")).toBe("0.9");
+    expect(slider.getAttribute("aria-valuemax")).toBe("0.88");
     expect(slider.getAttribute("aria-valuenow")).toBe("0.86");
     expect(slider.getAttribute("aria-valuetext")).toContain("Balanced");
 

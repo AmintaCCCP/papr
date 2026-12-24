@@ -111,6 +111,9 @@ export default function TriageDedupSettingsSection({
   const savedDedupCap = useRef("");
   const dedupCapEdited = useRef(false);
   const dedupSaveChain = useRef<Promise<void>>(Promise.resolve());
+  const savedDedupEnabled = useRef(false);
+  const dedupEnabledSeq = useRef(0);
+  const dedupEnabledSaveChain = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     Promise.all([
@@ -119,7 +122,9 @@ export default function TriageDedupSettingsSection({
     ])
       .then(([enabled, cap]) => {
         if (enabled != null && enabled !== "") {
-          setDedupEnabled(enabled === "1");
+          const next = enabled === "1";
+          setDedupEnabled(next);
+          savedDedupEnabled.current = next;
         }
         if (cap) {
           setDedupCap(cap);
@@ -173,7 +178,6 @@ export default function TriageDedupSettingsSection({
             max={9}
             step={0.5}
             disabled={!seeded}
-            showValue={false}
             onChange={(v) => {
               const next = Math.min(9, Math.max(6, v));
               setHigh(next);
@@ -192,7 +196,6 @@ export default function TriageDedupSettingsSection({
             max={5.5}
             step={0.5}
             disabled={!seeded}
-            showValue={false}
             onChange={(v) => {
               const next = Math.min(high - 1, Math.max(2, v));
               setLow(next);
@@ -298,9 +301,24 @@ export default function TriageDedupSettingsSection({
         >
           <Toggle
             checked={dedupEnabled}
+            disabled={!dedupCapLoaded}
             onChange={(v) => {
+              const seq = dedupEnabledSeq.current + 1;
+              dedupEnabledSeq.current = seq;
               setDedupEnabled(v);
-              api.setSetting("dedup_enabled", v ? "1" : "0").catch(() => {});
+              dedupEnabledSaveChain.current =
+                dedupEnabledSaveChain.current.then(async () => {
+                  const ok = await persist(
+                    "dedup_enabled",
+                    v ? "1" : "0",
+                    t("settings.advanced.dedup"),
+                  );
+                  if (ok) {
+                    savedDedupEnabled.current = v;
+                  } else if (dedupEnabledSeq.current === seq) {
+                    setDedupEnabled(savedDedupEnabled.current);
+                  }
+                });
             }}
           />
         </Row>

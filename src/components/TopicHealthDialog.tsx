@@ -10,6 +10,25 @@ import { useUi } from "../store";
 import { reportError } from "../toast";
 import type { TopicHealthReport } from "../types";
 import Icon from "./Icon";
+import {
+  clampTopicThreshold,
+  sensitivityKeyForThreshold,
+  TOPIC_SENSITIVITY_DEFAULT,
+  TOPIC_SENSITIVITY_MAX,
+  TOPIC_SENSITIVITY_MIN,
+  TOPIC_SENSITIVITY_STEP,
+} from "./TopicEditorDialog";
+
+const SLIDER_KEYS = new Set([
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
 
 interface Props {
   topicId: number;
@@ -323,13 +342,10 @@ export default function TopicHealthDialog({
                 )}
 
                 {(() => {
-                  const currentThreshold = threshold ?? 0.86;
-                  const levelKey =
-                    currentThreshold <= 0.845
-                      ? "loose"
-                      : currentThreshold < 0.875
-                        ? "balanced"
-                        : "strict";
+                  const currentThreshold = clampTopicThreshold(
+                    threshold ?? TOPIC_SENSITIVITY_DEFAULT,
+                  );
+                  const levelKey = sensitivityKeyForThreshold(currentThreshold);
                   const currentLabel =
                     levelKey === "loose"
                       ? t("topics.sensitivityLoose")
@@ -350,29 +366,36 @@ export default function TopicHealthDialog({
                       <input
                         id="topic-health-sensitivity"
                         type="range"
-                        min={0.84}
-                        max={0.9}
-                        step={0.02}
+                        min={TOPIC_SENSITIVITY_MIN}
+                        max={TOPIC_SENSITIVITY_MAX}
+                        step={TOPIC_SENSITIVITY_STEP}
                         value={currentThreshold}
                         aria-label={t("topics.sensitivityLabel")}
-                        aria-valuemin={0.84}
-                        aria-valuemax={0.9}
+                        aria-valuemin={TOPIC_SENSITIVITY_MIN}
+                        aria-valuemax={TOPIC_SENSITIVITY_MAX}
                         aria-valuenow={currentThreshold}
                         aria-valuetext={`${currentLabel} (${currentThreshold.toFixed(2)})`}
                         disabled={!thresholdReady}
                         onChange={(e) =>
-                          setThresholdDraft(Number(e.target.value))
-                        }
-                        onMouseUp={(e) =>
-                          commitThreshold(
-                            Number((e.target as HTMLInputElement).value),
+                          setThresholdDraft(
+                            clampTopicThreshold(Number(e.target.value)),
                           )
                         }
-                        onKeyUp={(e) =>
+                        onPointerUp={(e) =>
                           commitThreshold(
-                            Number((e.target as HTMLInputElement).value),
+                            clampTopicThreshold(
+                              Number((e.target as HTMLInputElement).value),
+                            ),
                           )
                         }
+                        onKeyUp={(e) => {
+                          if (!SLIDER_KEYS.has(e.key)) return;
+                          commitThreshold(
+                            clampTopicThreshold(
+                              Number((e.target as HTMLInputElement).value),
+                            ),
+                          );
+                        }}
                       />
                       <div
                         className="topic-sensitivity-scale"
