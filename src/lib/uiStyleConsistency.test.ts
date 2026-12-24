@@ -1,0 +1,179 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+const stylesCss = readFileSync(
+  new URL("../styles.css", import.meta.url),
+  "utf8",
+);
+
+/**
+ * Extract the declaration block for an exact top-level CSS selector.
+ * Matches only the rule whose selector equals `selector` verbatim (ignoring
+ * leading/trailing whitespace), so `.art` does not accidentally match `.art.active`.
+ */
+function getRuleBody(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, "m");
+  const match = stylesCss.match(re);
+  return match?.[1] ?? "";
+}
+
+describe("UI style consistency & list selection symmetry", () => {
+  it("declares shared radius and segmented-control design tokens in :root", () => {
+    const rootBody = getRuleBody(":root");
+    for (const token of [
+      "--radius-xs",
+      "--radius-sm",
+      "--radius-md",
+      "--radius-lg",
+      "--radius-xl",
+      "--radius-pill",
+      "--seg-bg",
+      "--seg-active-bg",
+      "--seg-active-shadow",
+    ]) {
+      expect(rootBody, `missing token ${token}`).toContain(`${token}:`);
+    }
+  });
+
+  it("reserves symmetric scrollbar gutters on scrollable list panes to prevent right-only empty margins", () => {
+    const scrollContainers = [
+      ".list-scroll",
+      ".sidebar-scroll",
+      ".highlights-scroll",
+      ".briefing-history-list",
+      ".topic-timeline-scroll",
+      ".reader-outline-list",
+      ".cp-list",
+      ".settings-nav-list",
+    ];
+    for (const sel of scrollContainers) {
+      const body = getRuleBody(sel);
+      expect(body, `${sel} should exist`).not.toBe("");
+      expect(
+        body,
+        `${sel} must reserve symmetric left/right scrollbar gutters`,
+      ).toMatch(/scrollbar-gutter:\s*stable\s+both-edges\b/);
+    }
+  });
+
+  it("gives article list rows symmetric horizontal padding, rounded selection corners, and inset accent indicators", () => {
+    const artBody = getRuleBody(".art");
+    expect(artBody).toMatch(
+      /padding:\s*var\(--row-py\)\s+calc\(var\(--list-px\)\s*-\s*4px\)/,
+    );
+    expect(artBody).toMatch(/border-radius:\s*var\(--radius-md\)/);
+
+    const listScrollBody = getRuleBody(".list-scroll");
+    expect(listScrollBody).toMatch(/padding:\s*4px\s+2px/);
+
+    const listHeaderBody = getRuleBody(".list-header");
+    expect(listHeaderBody).toMatch(
+      /padding:\s*14px\s+calc\(var\(--list-px\)\s*\+\s*4px\)\s+8px/,
+    );
+
+    const darkIndicator = getRuleBody(
+      '[data-palette="paper"][data-mode="dark"] .art.active::before',
+    );
+    expect(darkIndicator).toMatch(/top:\s*6px/);
+    expect(darkIndicator).toMatch(/bottom:\s*6px/);
+    expect(darkIndicator).toMatch(/border-radius:\s*0\s+3px\s+3px\s+0/);
+  });
+
+  it("unifies all segmented tab controls onto shared track and active-pill tokens", () => {
+    const segmentedTracks = [
+      ".s-seg",
+      ".seg",
+      ".tr-seg",
+      ".podcast-view-seg",
+      ".briefing-days",
+      ".hl-lib-group-toggle",
+      ".cp-mode-tabs",
+      ".feed-health-window-pills",
+    ];
+    for (const sel of segmentedTracks) {
+      const body = getRuleBody(sel);
+      expect(body, `${sel} should exist`).not.toBe("");
+      expect(body, `${sel} track bg`).toContain("var(--seg-bg)");
+      expect(body, `${sel} track border`).toContain("var(--control-border)");
+      expect(body, `${sel} track radius`).toContain("var(--radius-md)");
+    }
+
+    const activeItems = [
+      ".s-seg button.on",
+      ".seg-btn.active",
+      ".tr-seg button.on",
+      ".podcast-view-seg button.on",
+      ".briefing-pill.active",
+      ".hl-lib-group-toggle button.active",
+      ".cp-mode-tab.on",
+      ".feed-health-pill-btn.active",
+    ];
+    for (const sel of activeItems) {
+      const body = getRuleBody(sel);
+      expect(body, `${sel} should exist`).not.toBe("");
+      expect(body, `${sel} active bg`).toContain("var(--seg-active-bg)");
+      expect(body, `${sel} active shadow`).toContain(
+        "var(--seg-active-shadow)",
+      );
+      expect(body, `${sel} active weight`).toMatch(/font-weight:\s*600/);
+    }
+  });
+
+  it("enforces WCAG 1.4.11 control borders and focus-visible rings on tabs and common controls", () => {
+    for (const sel of [
+      ".feed-health-tab",
+      ".quote-poster-tab",
+      ".quote-poster-tpl",
+      ".hl-group-tab",
+      ".explore-chip",
+      ".hl-lib-pill",
+      ".episode-action-btn",
+    ]) {
+      const body = getRuleBody(sel);
+      expect(body, `${sel} should use --control-border`).toContain(
+        "var(--control-border)",
+      );
+    }
+
+    for (const sel of [
+      ".s-btn:focus-visible",
+      ".s-select:focus-visible",
+      ".s-toggle:focus-visible",
+      ".icon-btn:focus-visible",
+      ".icon-btn-sm:focus-visible",
+      ".s-seg button:focus-visible",
+      ".seg-btn:focus-visible",
+      ".tr-seg button:focus-visible",
+      ".briefing-pill:focus-visible",
+      ".cp-mode-tab:focus-visible",
+      ".hl-lib-group-toggle button:focus-visible",
+      ".feed-health-tab:focus-visible",
+      ".feed-health-pill-btn:focus-visible",
+      ".quote-poster-tab:focus-visible",
+      ".explore-chip:focus-visible",
+      ".hl-lib-pill:focus-visible",
+    ]) {
+      const body = getRuleBody(sel);
+      expect(body, `${sel} should define a focus-visible outline`).toMatch(
+        /outline:\s*2px\s+solid\s+var\(--accent\)/,
+      );
+    }
+  });
+
+  it("preserves 6px idle-auto-hide scrollbars and single-pane .settings-window flex overrides", () => {
+    const scrollbarBody = getRuleBody("*::-webkit-scrollbar");
+    expect(scrollbarBody).toMatch(/width:\s*6px/);
+    expect(scrollbarBody).toMatch(/height:\s*6px/);
+
+    const thumbBody = getRuleBody("*::-webkit-scrollbar-thumb");
+    expect(thumbBody).toMatch(/background-color:\s*transparent/);
+
+    for (const sel of [".feed-health-window", ".quote-poster-window"]) {
+      const body = getRuleBody(sel);
+      expect(body).toMatch(/display:\s*flex/);
+      expect(body).toMatch(/flex-direction:\s*column/);
+      expect(body).toMatch(/height:\s*auto/);
+    }
+  });
+});
