@@ -1216,6 +1216,41 @@ pub struct UndoDedupResult {
     pub restored_article_ids: Vec<i64>,
 }
 
+/// Bulk cleanup mode for AI-deduped digest articles (`article_kind = 'ai_merged'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DedupCleanupMode {
+    /// Delete read AI-merged digests (starred, read-later, highlighted, and pinned
+    /// topic-milestone digests are preserved).
+    Read,
+    /// Delete AI-merged digests older than the configured retention window
+    /// (starred, read-later, highlighted, and pinned topic-milestone digests are
+    /// preserved).
+    Expired,
+    /// Delete all unprotected AI-merged digests (starred, read-later, highlighted,
+    /// and pinned topic-milestone digests are preserved).
+    All,
+}
+
+/// Result of a bulk AI-merged digest cleanup pass, including the deleted article
+/// IDs so the frontend can prune selection, back-stack, and active banner state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupCleanupResult {
+    pub removed_count: usize,
+    pub removed_article_ids: Vec<i64>,
+}
+
+/// Summary counts of AI-merged digest articles currently stored in the library.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupDigestStats {
+    pub total: i64,
+    pub unread: i64,
+    pub read: i64,
+    pub protected: i64,
+}
+
 // ─────────────────────────── AI routing / budget ───────────────────────────
 
 /// Which of the two configured model slots a task is routed to. `Fast` is the

@@ -313,6 +313,83 @@ pub async fn run_auto_mark_read(app: &AppHandle) -> usize {
     marked
 }
 
+/// Settings key storing the Unix timestamp (seconds) of the last automatic
+/// AI-merged digest retention pass.
+const DEDUP_RETENTION_LAST_RUN_KEY: &str = "dedup_retention_last_run";
+/// Minimum interval (seconds) between automatic AI-merged digest retention passes.
+const DEDUP_RETENTION_INTERVAL_SECS: i64 = 86_400;
+
+/// Execute one throttled, idempotent AI-merged digest retention pass directly
+/// on `conn` at Unix timestamp `now`. Returns `Ok(Some(result))` when the pass
+/// ran, or `Ok(None)` when disabled or not yet due.
+pub(crate) fn run_dedup_digest_retention_on_conn(
+    conn: &rusqlite::Connection,
+    now: i64,
+) -> AppResult<Option<crate::models::DedupCleanupResult>> {
+    let raw_days = db::get_setting(conn, "dedup_retention_days").ok().flatten();
+    let Some(days) = crate::dedup::retention_days(raw_days.as_deref()) else {
+        return Ok(None);
+    };
+    let last_run = db::setting_parsed::<i64>(conn, DEDUP_RETENTION_LAST_RUN_KEY, 0);
+    if now - last_run < DEDUP_RETENTION_INTERVAL_SECS {
+        return Ok(None);
+    }
+    let read_only = db::setting_flag(conn, "dedup_retention_read_only", false);
+    let result = db::cleanup_dedup_digests(
+        conn,
+        crate::models::DedupCleanupMode::Expired,
+        Some(days),
+        read_only,
+    )?;
+    let _ = db::set_setting(conn, DEDUP_RETENTION_LAST_RUN_KEY, &now.to_string());
+    Ok(Some(result))
+}
+
+/// Run one throttled automatic AI-merged digest retention pass if enabled and
+/// due (at most once every 24 hours). Never blocks the UI thread; preserves
+/// starred, read-later, highlighted, and topic-milestone digests.
+pub async fn run_dedup_digest_retention(app: &AppHandle) -> usize {
+    let state = app.state::<AppState>();
+    let now = chrono::Utc::now().timestamp();
+    let due = state
+        .db
+        .read(move |conn| {
+            let raw_days = db::get_setting(conn, "dedup_retention_days").ok().flatten();
+            if crate::dedup::retention_days(raw_days.as_deref()).is_none() {
+                return false;
+            }
+            let last_run = db::setting_parsed::<i64>(conn, DEDUP_RETENTION_LAST_RUN_KEY, 0);
+            now - last_run >= DEDUP_RETENTION_INTERVAL_SECS
+        })
+        .await;
+    if !due {
+        return 0;
+    }
+
+    let outcome = match state
+        .db
+        .write(move |conn| run_dedup_digest_retention_on_conn(conn, now))
+        .await
+    {
+        Ok(Some(res)) => res,
+        Ok(None) => return 0,
+        Err(e) => {
+            log::warn!("AI dedup digest retention failed: {e}");
+            return 0;
+        }
+    };
+
+    if outcome.removed_count > 0 {
+        log::info!(
+            "AI dedup digest retention: removed {} expired digest(s)",
+            outcome.removed_count
+        );
+        let _ = app.emit("feeds-updated", 0);
+        state.flush_unread_surfaces(app).await;
+    }
+    outcome.removed_count
+}
+
 /// Spawn the background refresh loop. The app must stay resident (tray) for this
 /// to run — macOS does not execute the process after the app is quit.
 pub fn spawn_scheduler(app: AppHandle) {
@@ -323,6 +400,7 @@ pub fn spawn_scheduler(app: AppHandle) {
                 log::warn!("scheduled refresh failed: {e}");
             }
             let _ = run_auto_mark_read(&app).await;
+            let _ = run_dedup_digest_retention(&app).await;
             crate::briefing_scheduler::spawn_due_briefings(&app);
             tokio::time::sleep(SCHEDULER_TICK).await;
         }
@@ -953,5 +1031,55 @@ mod tests {
         // Second request to host-a must wait ~60ms.
         pacer.pace("https://host-a.example/2.png").await;
         assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn dedup_digest_retention_honors_settings_throttle_and_idempotency() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        let vfeed = db::ensure_dedup_virtual_feed(&conn, None, "AI Merged").unwrap();
+        conn.execute(
+            "INSERT INTO articles
+                (feed_id, guid, title, body_text, published_at, is_read, article_kind)
+             VALUES (?1, 'd-old-unread', 'Old Unread', 'body', datetime('now', '-40 days'), 0, 'ai_merged'),
+                    (?1, 'd-old-read', 'Old Read', 'body', datetime('now', '-40 days'), 1, 'ai_merged'),
+                    (?1, 'd-fresh', 'Fresh', 'body', datetime('now', '-2 days'), 1, 'ai_merged')",
+            rusqlite::params![vfeed],
+        )
+        .unwrap();
+
+        // Disabled ("forever") does nothing and does not stamp last_run.
+        db::set_setting(&conn, "dedup_retention_days", "forever").unwrap();
+        assert_eq!(
+            run_dedup_digest_retention_on_conn(&conn, 100_000).unwrap(),
+            None
+        );
+
+        // Enable 30d with read_only = 1: removes only the old read digest.
+        db::set_setting(&conn, "dedup_retention_days", "30").unwrap();
+        db::set_setting(&conn, "dedup_retention_read_only", "1").unwrap();
+        let first = run_dedup_digest_retention_on_conn(&conn, 100_000)
+            .unwrap()
+            .expect("retention pass should run");
+        assert_eq!(first.removed_count, 1);
+
+        // Calling again within 24h is throttled (no-op).
+        assert_eq!(
+            run_dedup_digest_retention_on_conn(&conn, 100_000 + 3600).unwrap(),
+            None
+        );
+
+        // After 24h with read_only = 0: removes the old unread digest, keeps fresh.
+        db::set_setting(&conn, "dedup_retention_read_only", "0").unwrap();
+        let second = run_dedup_digest_retention_on_conn(&conn, 100_000 + 86_400)
+            .unwrap()
+            .expect("retention pass should run after 24h");
+        assert_eq!(second.removed_count, 1);
+
+        // Subsequent pass after another 24h is idempotent (0 removed).
+        let third = run_dedup_digest_retention_on_conn(&conn, 100_000 + 2 * 86_400)
+            .unwrap()
+            .expect("retention pass should run idempotently");
+        assert_eq!(third.removed_count, 0);
+        assert_eq!(db::dedup_digest_stats(&conn).unwrap().total, 1);
     }
 }

@@ -56,6 +56,32 @@ pub fn candidate_cap(raw: Option<&str>) -> i64 {
         .unwrap_or(MAX_CANDIDATES)
         .clamp(MIN_CANDIDATES, MAX_CANDIDATES_LIMIT)
 }
+
+/// Default retention window (days) for automatic AI-merged digest cleanup.
+pub const DEFAULT_DEDUP_RETENTION_DAYS: i64 = 30;
+/// Maximum allowed retention window (days) for AI-merged digests.
+pub const MAX_DEDUP_RETENTION_DAYS: i64 = 3650;
+
+/// Resolve the configured automatic retention window for AI-merged digests.
+///
+/// - Absent or empty setting -> `Some(DEFAULT_DEDUP_RETENTION_DAYS)` (30 days).
+/// - `"forever"`, `"off"`, or any non-positive integer (`<= 0`) -> `None`
+///   (automatic cleanup disabled).
+/// - Positive integer -> `Some(days.clamp(1, MAX_DEDUP_RETENTION_DAYS))`.
+/// - Unrecognized non-empty value -> `Some(DEFAULT_DEDUP_RETENTION_DAYS)`.
+pub fn retention_days(raw: Option<&str>) -> Option<i64> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_DEDUP_RETENTION_DAYS);
+    };
+    if trimmed.eq_ignore_ascii_case("forever") || trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    match trimmed.parse::<i64>() {
+        Ok(days) if days <= 0 => None,
+        Ok(days) => Some(days.clamp(1, MAX_DEDUP_RETENTION_DAYS)),
+        Err(_) => Some(DEFAULT_DEDUP_RETENTION_DAYS),
+    }
+}
 /// A cluster may fold at most 8 articles; bigger groups are truncated (and
 /// anything left with fewer than 2 is dropped outright).
 pub const MAX_CLUSTER_SIZE: usize = 8;
@@ -4702,5 +4728,30 @@ mod tests {
             );
             assert_eq!(seen.len(), input.len(), "an article was emitted twice");
         }
+    }
+
+    #[test]
+    fn retention_days_parses_defaults_disabled_and_clamps() {
+        assert_eq!(retention_days(None), Some(DEFAULT_DEDUP_RETENTION_DAYS));
+        assert_eq!(retention_days(Some("")), Some(DEFAULT_DEDUP_RETENTION_DAYS));
+        assert_eq!(
+            retention_days(Some("   ")),
+            Some(DEFAULT_DEDUP_RETENTION_DAYS)
+        );
+        assert_eq!(retention_days(Some("forever")), None);
+        assert_eq!(retention_days(Some("FOREVER")), None);
+        assert_eq!(retention_days(Some("off")), None);
+        assert_eq!(retention_days(Some("0")), None);
+        assert_eq!(retention_days(Some("-7")), None);
+        assert_eq!(retention_days(Some("7")), Some(7));
+        assert_eq!(retention_days(Some("90")), Some(90));
+        assert_eq!(
+            retention_days(Some("99999")),
+            Some(MAX_DEDUP_RETENTION_DAYS)
+        );
+        assert_eq!(
+            retention_days(Some("invalid")),
+            Some(DEFAULT_DEDUP_RETENTION_DAYS)
+        );
     }
 }

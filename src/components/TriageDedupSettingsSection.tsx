@@ -2,10 +2,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useDedupJob } from "../dedup";
 import { isComposingKey } from "../lib/ime";
+import { useUi } from "../store";
 import { reportError } from "../toast";
+import type { DedupCleanupMode } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
-import { Row, Slider, Toggle } from "./SettingsControls";
+import { Row, Select, Slider, Toggle } from "./SettingsControls";
 
 /** Dedicated Triage & Dedup settings section: AI triage thresholds,
  *  Interest Profile tag weights, and Smart Deduplication controls
@@ -104,23 +107,43 @@ export default function TriageDedupSettingsSection({
     }
   };
 
-  // ── Smart deduplication (`dedup_enabled` + `dedup_max_candidates`) ──
+  // ── Smart deduplication (`dedup_enabled`, `dedup_max_candidates`, digest retention) ──
   const [dedupEnabled, setDedupEnabled] = useState(false);
   const [dedupCap, setDedupCap] = useState("100");
+  const [dedupRetention, setDedupRetention] = useState("30");
+  const [dedupRetentionReadOnly, setDedupRetentionReadOnly] = useState(false);
   const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
+  const [cleaningDigests, setCleaningDigests] = useState(false);
+  const [confirmCleanupMode, setConfirmCleanupMode] =
+    useState<DedupCleanupMode | null>(null);
   const savedDedupCap = useRef("");
   const dedupCapEdited = useRef(false);
   const dedupSaveChain = useRef<Promise<void>>(Promise.resolve());
   const savedDedupEnabled = useRef(false);
   const dedupEnabledSeq = useRef(0);
   const dedupEnabledSaveChain = useRef<Promise<void>>(Promise.resolve());
+  const savedDedupRetention = useRef("30");
+  const dedupRetentionSeq = useRef(0);
+  const dedupRetentionSaveChain = useRef<Promise<void>>(Promise.resolve());
+  const savedDedupRetentionReadOnly = useRef(false);
+  const dedupRetentionReadOnlySeq = useRef(0);
+  const dedupRetentionReadOnlySaveChain = useRef<Promise<void>>(
+    Promise.resolve(),
+  );
+
+  const digestStatsQ = useQuery({
+    queryKey: ["dedup-digest-stats"],
+    queryFn: api.dedupDigestStats,
+  });
 
   useEffect(() => {
     Promise.all([
       api.getSetting("dedup_enabled"),
       api.getSetting("dedup_max_candidates"),
+      api.getSetting("dedup_retention_days"),
+      api.getSetting("dedup_retention_read_only"),
     ])
-      .then(([enabled, cap]) => {
+      .then(([enabled, cap, retention, readOnly]) => {
         if (enabled != null && enabled !== "") {
           const next = enabled === "1";
           setDedupEnabled(next);
@@ -130,10 +153,79 @@ export default function TriageDedupSettingsSection({
           setDedupCap(cap);
           savedDedupCap.current = cap;
         }
+        if (retention != null && retention !== "") {
+          const normalized =
+            retention === "7" ||
+            retention === "14" ||
+            retention === "30" ||
+            retention === "90" ||
+            retention === "forever"
+              ? retention
+              : "30";
+          setDedupRetention(normalized);
+          savedDedupRetention.current = normalized;
+        }
+        if (readOnly != null && readOnly !== "") {
+          const next = readOnly === "1";
+          setDedupRetentionReadOnly(next);
+          savedDedupRetentionReadOnly.current = next;
+        }
       })
       .catch(reportError)
       .finally(() => setDedupCapLoaded(true));
   }, []);
+
+  const runDigestCleanup = async (mode: DedupCleanupMode) => {
+    if (cleaningDigests) return;
+    setCleaningDigests(true);
+    try {
+      const opts =
+        mode === "expired"
+          ? {
+              days:
+                dedupRetention === "forever"
+                  ? undefined
+                  : Number(dedupRetention),
+              readOnly: dedupRetentionReadOnly,
+            }
+          : undefined;
+      const res = await api.dedupCleanupDigests(mode, opts);
+      if (res.removedCount > 0) {
+        useDedupJob.getState().mergedDigestsRemoved(res.removedArticleIds);
+        useUi.getState().removeBackStackEntries(res.removedArticleIds);
+        const selectedId = useUi.getState().selectedArticleId;
+        if (selectedId != null && res.removedArticleIds.includes(selectedId)) {
+          useUi.getState().openArticle(null);
+        }
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: ["articles"] }),
+          qc.invalidateQueries({ queryKey: ["counts"] }),
+          qc.invalidateQueries({ queryKey: ["feeds"] }),
+          qc.invalidateQueries({ queryKey: ["folders"] }),
+          qc.invalidateQueries({ queryKey: ["dedup-digest-stats"] }),
+          qc.invalidateQueries({ queryKey: ["storage-stats"] }),
+        ]);
+        onToast(t("dedup.cleanupDoneToast", { count: res.removedCount }));
+      } else {
+        onToast(t("dedup.cleanupNoneToast"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setCleaningDigests(false);
+    }
+  };
+
+  const digestStats = digestStatsQ.data;
+  const cleanupDesc =
+    digestStats && digestStats.total > 0
+      ? t("dedup.cleanupStats", {
+          total: digestStats.total,
+          unread: digestStats.unread,
+          protected: digestStats.protected,
+        })
+      : t("dedup.cleanupEmpty");
+  const hasDigests = (digestStats?.total ?? 0) > 0;
 
   return (
     <>
@@ -372,7 +464,130 @@ export default function TriageDedupSettingsSection({
             }}
           />
         </Row>
+        <Row label={t("dedup.retentionLabel")} desc={t("dedup.retentionDesc")}>
+          <Select
+            value={dedupRetention}
+            disabled={!dedupCapLoaded}
+            options={[
+              { value: "7", label: t("dedup.retention7") },
+              { value: "14", label: t("dedup.retention14") },
+              { value: "30", label: t("dedup.retention30") },
+              { value: "90", label: t("dedup.retention90") },
+              { value: "forever", label: t("dedup.retentionForever") },
+            ]}
+            onChange={(v) => {
+              const seq = dedupRetentionSeq.current + 1;
+              dedupRetentionSeq.current = seq;
+              setDedupRetention(v);
+              dedupRetentionSaveChain.current =
+                dedupRetentionSaveChain.current.then(async () => {
+                  const ok = await persist(
+                    "dedup_retention_days",
+                    v,
+                    t("dedup.retentionLabel"),
+                  );
+                  if (ok) {
+                    savedDedupRetention.current = v;
+                  } else if (dedupRetentionSeq.current === seq) {
+                    setDedupRetention(savedDedupRetention.current);
+                  }
+                });
+            }}
+          />
+        </Row>
+        <Row
+          label={t("dedup.retentionReadOnlyLabel")}
+          desc={t("dedup.retentionReadOnlyDesc")}
+        >
+          <Toggle
+            checked={dedupRetentionReadOnly}
+            disabled={!dedupCapLoaded || dedupRetention === "forever"}
+            onChange={(v) => {
+              const seq = dedupRetentionReadOnlySeq.current + 1;
+              dedupRetentionReadOnlySeq.current = seq;
+              setDedupRetentionReadOnly(v);
+              dedupRetentionReadOnlySaveChain.current =
+                dedupRetentionReadOnlySaveChain.current.then(async () => {
+                  const ok = await persist(
+                    "dedup_retention_read_only",
+                    v ? "1" : "0",
+                    t("dedup.retentionReadOnlyLabel"),
+                  );
+                  if (ok) {
+                    savedDedupRetentionReadOnly.current = v;
+                  } else if (dedupRetentionReadOnlySeq.current === seq) {
+                    setDedupRetentionReadOnly(
+                      savedDedupRetentionReadOnly.current,
+                    );
+                  }
+                });
+            }}
+          />
+        </Row>
+        <Row label={t("dedup.cleanupLabel")} desc={cleanupDesc}>
+          <div className="dedup-cleanup-actions">
+            <button
+              type="button"
+              className="s-btn"
+              disabled={cleaningDigests || !hasDigests}
+              onClick={() => setConfirmCleanupMode("read")}
+            >
+              {t("dedup.cleanReadBtn")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={
+                cleaningDigests || !hasDigests || dedupRetention === "forever"
+              }
+              onClick={() => setConfirmCleanupMode("expired")}
+            >
+              {t("dedup.cleanExpiredBtn")}
+            </button>
+            <button
+              type="button"
+              className="s-btn danger"
+              disabled={cleaningDigests || !hasDigests}
+              onClick={() => setConfirmCleanupMode("all")}
+            >
+              {t("dedup.cleanAllBtn")}
+            </button>
+          </div>
+        </Row>
       </div>
+      {confirmCleanupMode && (
+        <ConfirmDialog
+          title={
+            confirmCleanupMode === "read"
+              ? t("dedup.cleanReadConfirmTitle")
+              : confirmCleanupMode === "expired"
+                ? t("dedup.cleanExpiredConfirmTitle")
+                : t("dedup.cleanAllConfirmTitle")
+          }
+          message={
+            confirmCleanupMode === "read"
+              ? t("dedup.cleanReadConfirmMessage")
+              : confirmCleanupMode === "expired"
+                ? t("dedup.cleanExpiredConfirmMessage", {
+                    days: dedupRetention,
+                  })
+                : t("dedup.cleanAllConfirmMessage")
+          }
+          confirmLabel={
+            confirmCleanupMode === "read"
+              ? t("dedup.cleanReadBtn")
+              : confirmCleanupMode === "expired"
+                ? t("dedup.cleanExpiredBtn")
+                : t("dedup.cleanAllBtn")
+          }
+          onClose={() => setConfirmCleanupMode(null)}
+          onConfirm={() => {
+            const mode = confirmCleanupMode;
+            setConfirmCleanupMode(null);
+            void runDigestCleanup(mode);
+          }}
+        />
+      )}
     </>
   );
 }

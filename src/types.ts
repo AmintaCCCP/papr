@@ -975,6 +975,23 @@ export interface UndoDedupResult {
   restoredArticleIds: number[];
 }
 
+/** Bulk cleanup mode for AI-merged digests (mirrors models::DedupCleanupMode). */
+export type DedupCleanupMode = "read" | "expired" | "all";
+
+/** Result of bulk AI-merged digest cleanup (mirrors models::DedupCleanupResult). */
+export interface DedupCleanupResult {
+  removedCount: number;
+  removedArticleIds: number[];
+}
+
+/** Summary counts of AI-merged digests (mirrors models::DedupDigestStats). */
+export interface DedupDigestStats {
+  total: number;
+  unread: number;
+  read: number;
+  protected: number;
+}
+
 // ── AI routing, budget & usage (mirrors models::{AiSlotConfig, AiRoutingConfigDto, …}) ──
 
 export type AiProvider = "anthropic" | "openai" | "deepseek" | "ollama";
