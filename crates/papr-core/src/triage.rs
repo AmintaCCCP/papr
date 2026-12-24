@@ -168,20 +168,28 @@ impl TriageCriteriaConfig {
     pub fn sanitized(&self) -> Self {
         let reader_profile = sanitize_criteria_text(&self.reader_profile, MAX_READER_PROFILE_CHARS);
         let sanitize_overrides = |map: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-            map.iter()
-                .filter_map(|(k, v)| {
-                    let key = k.trim();
-                    if key.is_empty() || key.parse::<i64>().is_err() {
-                        return None;
-                    }
-                    let val = sanitize_criteria_text(v, MAX_SCOPE_OVERRIDE_CHARS);
-                    if val.is_empty() {
-                        None
-                    } else {
-                        Some((key.to_string(), val))
-                    }
-                })
+            let mut by_id: BTreeMap<i64, String> = BTreeMap::new();
+            for (k, v) in map {
+                let trimmed = k.trim();
+                let Ok(id) = trimmed.parse::<i64>() else {
+                    continue;
+                };
+                if id <= 0 {
+                    continue;
+                }
+                let val = sanitize_criteria_text(v, MAX_SCOPE_OVERRIDE_CHARS);
+                if val.is_empty() {
+                    continue;
+                }
+                let canonical = id.to_string();
+                if trimmed == canonical || !by_id.contains_key(&id) {
+                    by_id.insert(id, val);
+                }
+            }
+            by_id
+                .into_iter()
                 .take(MAX_OVERRIDE_ENTRIES)
+                .map(|(id, val)| (id.to_string(), val))
                 .collect()
         };
         let folder_overrides = sanitize_overrides(&self.folder_overrides);
@@ -457,11 +465,15 @@ impl AdaptiveRevoteState {
 
     /// Aggregate collected votes using anti-FOMO rules.
     pub fn aggregate(&self) -> RevoteOutcome {
-        let valid_votes = self.votes.len();
-        let Some(best) = self
+        let finite: Vec<&ParsedTriageItem> = self
             .votes
             .iter()
             .filter(|v| v.base_score.is_finite())
+            .collect();
+        let valid_votes = finite.len();
+        let saw_non_finite = valid_votes < self.votes.len();
+        let Some(best) = finite
+            .into_iter()
             .max_by(|a, b| a.base_score.total_cmp(&b.base_score))
             .cloned()
         else {
@@ -484,8 +496,9 @@ impl AdaptiveRevoteState {
         }
 
         // All valid votes are Low. Only confirm Low when we have at least
-        // MIN_VOTES_FOR_LOW unanimous valid votes and no revote error.
-        if valid_votes >= MIN_VOTES_FOR_LOW && !self.had_error {
+        // MIN_VOTES_FOR_LOW unanimous finite valid votes and no revote error
+        // or non-finite vote.
+        if valid_votes >= MIN_VOTES_FOR_LOW && !self.had_error && !saw_non_finite {
             return RevoteOutcome {
                 item: Some(best),
                 final_band: RevoteBand::Low,
@@ -2046,23 +2059,50 @@ mod tests {
         assert_eq!(outcome.final_band, RevoteBand::Normal);
         assert!(outcome.item.is_none());
 
-        // A NaN revote must not beat a real finite score via `total_cmp`.
+        // A NaN revote must not beat a real finite score or count as a valid
+        // Low vote under finite thresholds.
         let mut mixed = AdaptiveRevoteState::new(
             Some(parsed(2.5, "low")),
             DEFAULT_HIGH_THRESHOLD,
-            f64::NAN,
+            DEFAULT_LOW_THRESHOLD,
             &cfg,
         );
         mixed.record_vote(Ok(parsed(f64::NAN, "nan")));
         let mixed_outcome = mixed.aggregate();
-        assert_eq!(mixed_outcome.item.unwrap().base_score, 2.5);
+        assert!(mixed_outcome.fail_open);
+        assert_eq!(mixed_outcome.final_band, RevoteBand::Normal);
+        assert_eq!(mixed_outcome.valid_votes, 1);
+        assert_eq!(
+            mixed_outcome.item.unwrap().base_score,
+            DEFAULT_LOW_THRESHOLD
+        );
+
+        // Even with two finite Low votes plus a NaN revote, fail open.
+        let mut mixed_three = AdaptiveRevoteState::new(
+            Some(parsed(2.5, "low")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        mixed_three.record_vote(Ok(parsed(2.9, "low")));
+        mixed_three.record_vote(Ok(parsed(f64::INFINITY, "inf")));
+        let three_outcome = mixed_three.aggregate();
+        assert!(three_outcome.fail_open);
+        assert_eq!(three_outcome.final_band, RevoteBand::Normal);
+        assert_eq!(three_outcome.valid_votes, 2);
     }
 
     #[test]
     fn criteria_config_drops_invalid_keys_and_bounds_entries() {
         let mut folder_overrides = BTreeMap::new();
         folder_overrides.insert("not-an-id".to_string(), "junk".to_string());
-        for i in 0..(MAX_OVERRIDE_ENTRIES + 25) {
+        folder_overrides.insert("0".to_string(), "zero".to_string());
+        folder_overrides.insert("-5".to_string(), "neg".to_string());
+        folder_overrides.insert(" 1 ".to_string(), "padded".to_string());
+        folder_overrides.insert("01".to_string(), "leading-zero".to_string());
+        folder_overrides.insert("+1".to_string(), "plus".to_string());
+        folder_overrides.insert("1".to_string(), "canonical".to_string());
+        for i in 2..=(MAX_OVERRIDE_ENTRIES + 25) {
             folder_overrides.insert(i.to_string(), "rule".to_string());
         }
         let cfg = TriageCriteriaConfig {
@@ -2071,6 +2111,22 @@ mod tests {
         }
         .sanitized();
         assert!(!cfg.folder_overrides.contains_key("not-an-id"));
+        assert!(!cfg.folder_overrides.contains_key("0"));
+        assert!(!cfg.folder_overrides.contains_key("-5"));
+        assert!(!cfg.folder_overrides.contains_key(" 1 "));
+        assert!(!cfg.folder_overrides.contains_key("01"));
+        assert!(!cfg.folder_overrides.contains_key("+1"));
+        assert_eq!(
+            cfg.folder_overrides.get("1").map(String::as_str),
+            Some("canonical")
+        );
         assert_eq!(cfg.folder_overrides.len(), MAX_OVERRIDE_ENTRIES);
+        assert!(cfg.folder_overrides.contains_key("2"));
+        assert!(cfg
+            .folder_overrides
+            .contains_key(&MAX_OVERRIDE_ENTRIES.to_string()));
+        assert!(!cfg
+            .folder_overrides
+            .contains_key(&(MAX_OVERRIDE_ENTRIES + 1).to_string()));
     }
 }
