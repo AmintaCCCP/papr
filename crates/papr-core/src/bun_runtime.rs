@@ -910,3 +910,548 @@ pub async fn wait_healthy(port: u16, budget: Duration) -> bool {
         tokio::time::sleep(PROBE_INTERVAL).await;
     }
 }
+
+/// Result of querying an npm registry for the latest package version and
+/// comparing it against an optionally installed local version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpmUpdateCheck {
+    pub current_version: Option<String>,
+    pub latest_version: String,
+    pub update_available: bool,
+}
+
+/// Query the configured npm registry (`use_cn_mirror` toggles npmmirror) for
+/// `package_name`'s `latest` version and compute whether an update is available.
+pub async fn check_npm_update(
+    client: &reqwest::Client,
+    use_cn_mirror: bool,
+    package_name: &str,
+    current_version: Option<String>,
+    label: &str,
+) -> AppResult<NpmUpdateCheck> {
+    let registry = npm_registry_url(use_cn_mirror);
+    let url = format!("{registry}/{package_name}/latest");
+    check_npm_update_from_url(client, &url, package_name, current_version, label).await
+}
+
+/// Query a specific npm registry `.../latest` URL for `package_name` and
+/// compare it against `current_version`.
+pub async fn check_npm_update_from_url(
+    client: &reqwest::Client,
+    url: &str,
+    package_name: &str,
+    current_version: Option<String>,
+    label: &str,
+) -> AppResult<NpmUpdateCheck> {
+    let latest_version = fetch_npm_latest_version(client, url, label, package_name).await?;
+    let update_available = match current_version.as_deref() {
+        None => true,
+        Some(cur) => compare_npm_versions(&latest_version, cur) == Ordering::Greater,
+    };
+    Ok(NpmUpdateCheck {
+        current_version,
+        latest_version,
+        update_available,
+    })
+}
+
+/// Static configuration for a locally managed Bun loopback process.
+#[derive(Debug, Clone)]
+pub struct BunProcessConfig {
+    pub root: PathBuf,
+    pub label: &'static str,
+    pub start_error_code: &'static str,
+    pub start_budget: Duration,
+    pub ping_budget: Duration,
+    pub idle_timeout: Duration,
+    pub idle_check_interval: Duration,
+}
+
+struct RunningProcess {
+    child: tokio::process::Child,
+    port: u16,
+    last_used: Instant,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+/// Composable lifecycle controller for a local Bun loopback engine process.
+///
+/// Coordinates `running`, `spawn_lock`, and `install_lock` so:
+/// - `probe_running` never blocks on cold starts or long downloads;
+/// - `ensure_with` performs double-checked locking, health probing with zombie
+///   reaping, dual-handle `engine.log` redirection, concurrent cold-start
+///   winner reuse, and idle watchdog supervision;
+/// - `install_lock` serializes installs/updates without blocking `ensure_with`,
+///   taking `spawn_lock` only during the brief stop-and-publish step;
+/// - `uninstall_preserving_log` acquires `install_lock` then `spawn_lock`,
+///   stops the running process, and removes everything under `root` except
+///   `engine.log`.
+pub struct BunProcessController {
+    config: BunProcessConfig,
+    running: std::sync::Arc<tokio::sync::Mutex<Option<RunningProcess>>>,
+    spawn_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    install_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl BunProcessController {
+    pub fn new(config: BunProcessConfig) -> Self {
+        Self {
+            config,
+            running: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            spawn_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            install_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.config.root
+    }
+
+    pub async fn lock_install(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.install_lock.lock().await
+    }
+
+    pub async fn lock_spawn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.spawn_lock.lock().await
+    }
+
+    /// Non-blocking liveness probe of the tracked child process and its port.
+    pub async fn probe_running(&self) -> (bool, Option<u16>) {
+        let mut guard = self.running.lock().await;
+        match guard.as_mut() {
+            Some(r) => (
+                r.child.try_wait().map(|s| s.is_none()).unwrap_or(false),
+                Some(r.port),
+            ),
+            None => (false, None),
+        }
+    }
+
+    /// Ensure a healthy process is running and return its loopback port.
+    pub async fn ensure_with<F, M>(&self, build_cmd: F, map_spawn_err: M) -> AppResult<u16>
+    where
+        F: FnOnce(u16) -> AppResult<tokio::process::Command>,
+        M: FnOnce(&std::io::Error) -> AppError,
+    {
+        if let Some(port) = self.try_running().await {
+            return Ok(port);
+        }
+        let _spawn = self.spawn_lock.lock().await;
+        if let Some(port) = self.try_running().await {
+            return Ok(port);
+        }
+        self.cold_start_with(self.config.start_budget, build_cmd, map_spawn_err)
+            .await
+    }
+
+    async fn try_running(&self) -> Option<u16> {
+        let mut guard = self.running.lock().await;
+        let r = guard.as_mut()?;
+        let alive = r.child.try_wait().map(|s| s.is_none()).unwrap_or(false);
+        if alive && wait_healthy(r.port, self.config.ping_budget).await {
+            r.last_used = Instant::now();
+            return Some(r.port);
+        }
+        log::info!("{}: not healthy; restarting", self.config.label);
+        if let Some(mut dead) = guard.take() {
+            dead.watcher.abort();
+            let _ = dead.child.kill().await;
+            // Reap so the killed process cannot linger as a zombie.
+            let _ = dead.child.wait().await;
+        }
+        None
+    }
+
+    /// Cold-start a new process using a custom startup health-check `budget`.
+    pub async fn cold_start_with<F, M>(
+        &self,
+        budget: Duration,
+        build_cmd: F,
+        map_spawn_err: M,
+    ) -> AppResult<u16>
+    where
+        F: FnOnce(u16) -> AppResult<tokio::process::Command>,
+        M: FnOnce(&std::io::Error) -> AppError,
+    {
+        let label = self.config.label;
+        let port =
+            free_port().map_err(|e| AppError::other(format!("{label}: no free port: {e}")))?;
+        let mut cmd = build_cmd(port)?;
+
+        let log_path = self.config.root.join("engine.log");
+        // The log file is opened twice (stdout + stderr share it in append
+        // mode), so a run's output interleaves into one chronological tail.
+        let log_out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| AppError::other(format!("{label}: open log: {e}")))?;
+        let log_err = log_out
+            .try_clone()
+            .map_err(|e| AppError::other(format!("{label}: open log: {e}")))?;
+
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::from(log_out))
+            .stderr(std::process::Stdio::from(log_err))
+            .kill_on_drop(true);
+
+        log::info!(
+            "{label}: starting {} on 127.0.0.1:{port}",
+            cmd.as_std().get_program().to_string_lossy()
+        );
+        let mut child = cmd.spawn().map_err(|e| map_spawn_err(&e))?;
+
+        if wait_healthy(port, budget).await {
+            let mut guard = self.running.lock().await;
+            if let Some(existing) = guard.as_mut() {
+                if existing
+                    .child
+                    .try_wait()
+                    .map(|s| s.is_none())
+                    .unwrap_or(false)
+                {
+                    log::info!("{label}: another ensure() already started it");
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    existing.last_used = Instant::now();
+                    return Ok(existing.port);
+                }
+            }
+            let watcher = spawn_idle_watcher(
+                self.running.clone(),
+                label,
+                self.config.idle_check_interval,
+                self.config.idle_timeout,
+            );
+            *guard = Some(RunningProcess {
+                child,
+                port,
+                last_used: Instant::now(),
+                watcher,
+            });
+            return Ok(port);
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        log::error!("{label}: did not become healthy within budget; see engine.log");
+        Err(AppError::code(self.config.start_error_code))
+    }
+
+    /// Refresh the idle timer after a successful request.
+    pub async fn touch(&self) {
+        if let Some(r) = self.running.lock().await.as_mut() {
+            r.last_used = Instant::now();
+        }
+    }
+
+    /// Stop and reap the running process, if any.
+    pub async fn shutdown(&self) {
+        let running = self.running.lock().await.take();
+        if let Some(mut r) = running {
+            log::info!("{}: shutting down", self.config.label);
+            r.watcher.abort();
+            let _ = r.child.kill().await;
+            let _ = r.child.wait().await;
+        }
+    }
+
+    /// Stop any running process and remove everything under `root` except
+    /// `engine.log`. Acquires `install_lock` then `spawn_lock` before shutdown.
+    pub async fn uninstall_preserving_log(&self) -> AppResult<()> {
+        let _install = self.install_lock.lock().await;
+        let _spawn = self.spawn_lock.lock().await;
+        self.shutdown().await;
+        let root = self.config.root.clone();
+        let label = self.config.label;
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            std::fs::create_dir_all(&root)
+                .map_err(|e| AppError::other(format!("{label}: create root: {e}")))?;
+            for entry in std::fs::read_dir(&root)
+                .map_err(|e| AppError::other(format!("{label}: read root: {e}")))?
+            {
+                let path = entry
+                    .map_err(|e| AppError::other(format!("{label}: read root: {e}")))?
+                    .path();
+                if matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("engine.log")
+                ) {
+                    continue;
+                }
+                let _ = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::other(format!("{label}: uninstall task: {e}")))?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inject_running_for_test(&self, child: tokio::process::Child, port: u16) {
+        let mut guard = self.running.lock().await;
+        if let Some(mut prev) = guard.take() {
+            prev.watcher.abort();
+            let _ = prev.child.kill().await;
+            let _ = prev.child.wait().await;
+        }
+        *guard = Some(RunningProcess {
+            child,
+            port,
+            last_used: Instant::now(),
+            watcher: tokio::spawn(async {}),
+        });
+    }
+}
+
+fn spawn_idle_watcher(
+    running: std::sync::Arc<tokio::sync::Mutex<Option<RunningProcess>>>,
+    label: &'static str,
+    check_interval: Duration,
+    idle_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(check_interval).await;
+            let mut guard = running.lock().await;
+            match guard.as_mut() {
+                Some(r) => {
+                    if r.last_used.elapsed() >= idle_timeout {
+                        log::info!("{label}: idle for a while — stopping");
+                        if let Some(mut r) = guard.take() {
+                            let _ = r.child.kill().await;
+                            let _ = r.child.wait().await;
+                        }
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-bun-runtime-test-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_controller(root: PathBuf) -> BunProcessController {
+        BunProcessController::new(BunProcessConfig {
+            root,
+            label: "test bun engine",
+            start_error_code: "testEngineStart",
+            start_budget: Duration::from_secs(5),
+            ping_budget: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(60),
+            idle_check_interval: Duration::from_secs(10),
+        })
+    }
+
+    #[cfg(unix)]
+    fn http_server_command(port: u16) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.arg("-c").arg(
+            "import os,http.server\n\
+             class H(http.server.BaseHTTPRequestHandler):\n\
+             \x20 def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n\
+             \x20 def log_message(self, *a): pass\n\
+             http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()",
+        )
+        .env("PORT", port.to_string());
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_running_tracks_alive_exited_and_shutdown_states() {
+        let root = temp_root("probe");
+        let ctrl = test_controller(root.clone());
+
+        assert_eq!(ctrl.probe_running().await, (false, None));
+
+        let port = ctrl
+            .ensure_with(
+                |p| Ok(http_server_command(p)),
+                |e| AppError::other(e.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl.probe_running().await, (true, Some(port)));
+
+        // Second ensure_with reuses the already-running healthy process.
+        let reused = ctrl
+            .ensure_with(
+                |_p| Err(AppError::other("should not cold start")),
+                |e| AppError::other(e.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused, port);
+
+        ctrl.shutdown().await;
+        assert_eq!(ctrl.probe_running().await, (false, None));
+
+        // Inject an already-exited child and verify probe_running reports (false, Some(port)).
+        let mut exited = tokio::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let _ = exited.wait().await;
+        ctrl.inject_running_for_test(exited, 45678).await;
+        assert_eq!(ctrl.probe_running().await, (false, Some(45678)));
+
+        ctrl.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_start_race_reuses_existing_winner_and_kills_loser() {
+        let root = temp_root("race");
+        let ctrl = test_controller(root.clone());
+
+        let winner_port = ctrl
+            .ensure_with(
+                |p| Ok(http_server_command(p)),
+                |e| AppError::other(e.to_string()),
+            )
+            .await
+            .unwrap();
+
+        // Simulate a concurrent cold start finishing while `winner_port` is already tracked.
+        let returned_port = ctrl
+            .cold_start_with(
+                Duration::from_secs(5),
+                |p| Ok(http_server_command(p)),
+                |e| AppError::other(e.to_string()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(returned_port, winner_port);
+        assert_eq!(ctrl.probe_running().await, (true, Some(winner_port)));
+
+        ctrl.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_start_timeout_returns_configured_error_code_and_clears_slot() {
+        let root = temp_root("timeout");
+        let ctrl = test_controller(root.clone());
+
+        let err = ctrl
+            .cold_start_with(
+                Duration::from_millis(600),
+                |_p| {
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.args(["-c", "exit 1"]);
+                    Ok(cmd)
+                },
+                |e| AppError::other(e.to_string()),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code_str(), "testEngineStart");
+        assert_eq!(ctrl.probe_running().await, (false, None));
+        assert!(root.join("engine.log").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uninstall_preserving_log_stops_process_and_keeps_only_engine_log() {
+        let root = temp_root("uninstall");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app").join("server.mjs"), "// server").unwrap();
+        std::fs::write(root.join("engine.json"), "{}").unwrap();
+        std::fs::write(root.join("engine.log"), "existing-log\n").unwrap();
+
+        let ctrl = test_controller(root.clone());
+        let port = ctrl
+            .ensure_with(
+                |p| Ok(http_server_command(p)),
+                |e| AppError::other(e.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl.probe_running().await, (true, Some(port)));
+
+        ctrl.uninstall_preserving_log().await.unwrap();
+        assert_eq!(ctrl.probe_running().await, (false, None));
+        assert!(!root.join("app").exists());
+        assert!(!root.join("engine.json").exists());
+        assert!(root.join("engine.log").is_file());
+        assert!(std::fs::read_to_string(root.join("engine.log"))
+            .unwrap()
+            .contains("existing-log"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn check_npm_update_from_url_compares_versions() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"name":"demo","version":"2.5.0"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/demo/latest");
+
+        let none = check_npm_update_from_url(&client, &url, "demo", None, "test")
+            .await
+            .unwrap();
+        assert!(none.update_available);
+        assert_eq!(none.latest_version, "2.5.0");
+
+        let older = check_npm_update_from_url(&client, &url, "demo", Some("2.4.0".into()), "test")
+            .await
+            .unwrap();
+        assert!(older.update_available);
+
+        let same = check_npm_update_from_url(&client, &url, "demo", Some("2.5.0".into()), "test")
+            .await
+            .unwrap();
+        assert!(!same.update_available);
+
+        let newer = check_npm_update_from_url(&client, &url, "demo", Some("2.6.0".into()), "test")
+            .await
+            .unwrap();
+        assert!(!newer.update_available);
+
+        handle.join().unwrap();
+    }
+}

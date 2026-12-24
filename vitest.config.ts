@@ -12,7 +12,7 @@ export default defineConfig({
       "extension/test/**/*.test.{js,ts}",
       "src/*.test.{ts,tsx}",
       "src/lib/**/*.test.ts",
-      "src/hooks/**/*.test.ts",
+      "src/hooks/**/*.test.{ts,tsx}",
       "src/components/**/*.test.tsx",
     ],
     environment: "node",

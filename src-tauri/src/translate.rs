@@ -453,25 +453,7 @@ pub fn splice_translated_blocks(source_html: &str, translated: &HashMap<String, 
 /// reproduces the source's block sequence (minus any unwrapped wrappers).
 pub fn chunk_blocks(html: &str, budget: usize) -> Vec<String> {
     let frag = Html::parse_fragment(html);
-    let mut nodes: Vec<_> = frag.root_element().children().collect();
-
-    // Unwrap nested single generic containers so their children can be batched.
-    loop {
-        let elems: Vec<_> = nodes
-            .iter()
-            .filter(|n| n.value().as_element().is_some())
-            .copied()
-            .collect();
-        match elems.as_slice() {
-            [only] => match only.value().as_element() {
-                Some(el) if UNWRAP_TAGS.contains(&el.name()) => {
-                    nodes = only.children().collect();
-                }
-                _ => break,
-            },
-            _ => break,
-        }
-    }
+    let nodes = unwrapped_root_children(&frag);
 
     // Serialize each top-level node, dropping whitespace-only text between blocks.
     let mut pieces: Vec<String> = Vec::new();

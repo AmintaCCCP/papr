@@ -19,18 +19,15 @@
 //!   always passes `webxtract`'s HTML through [`crate::sanitize::sanitize`].
 
 use crate::bun_runtime::{
-    self, EngineProxyMode, BUN_INSTALL_BUDGET, BUN_PROBE_BUDGET, NPM_REGISTRY_CN,
-    NPM_REGISTRY_DEFAULT,
+    self, BunProcessConfig, BunProcessController, EngineProxyMode, BUN_INSTALL_BUDGET,
+    BUN_PROBE_BUDGET,
 };
 use crate::error::{AppError, AppResult};
 use crate::sanitize;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use tokio::process::Child;
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use std::time::Duration;
 
 pub const CODE_WEBXTRACT_MISSING: &str = "webxtractEngineMissing";
 pub const CODE_WEBXTRACT_START: &str = "webxtractEngineStart";
@@ -180,20 +177,11 @@ pub struct WebxtractOutput {
     pub description: Option<String>,
 }
 
-struct Running {
-    child: Child,
-    port: u16,
-    last_used: Instant,
-    watcher: JoinHandle<()>,
-}
-
 /// Manages the optional local Bun + `webxtract` extraction engine.
 pub struct WebxtractEngineManager {
     root: PathBuf,
     shared_bun_bins: Vec<PathBuf>,
-    running: std::sync::Arc<Mutex<Option<Running>>>,
-    spawn_lock: std::sync::Arc<Mutex<()>>,
-    install_lock: std::sync::Arc<Mutex<()>>,
+    process: BunProcessController,
 }
 
 impl WebxtractEngineManager {
@@ -201,12 +189,19 @@ impl WebxtractEngineManager {
     /// sibling Bun binaries (such as `<app_data_dir>/rsshub-engine/bin/bun`)
     /// to reuse before downloading Bun locally.
     pub fn new(root: PathBuf, shared_bun_bins: Vec<PathBuf>) -> Self {
+        let process = BunProcessController::new(BunProcessConfig {
+            root: root.clone(),
+            label: LABEL,
+            start_error_code: CODE_WEBXTRACT_START,
+            start_budget: START_BUDGET,
+            ping_budget: PING_BUDGET,
+            idle_timeout: IDLE_TIMEOUT,
+            idle_check_interval: IDLE_CHECK_INTERVAL,
+        });
         Self {
             root,
             shared_bun_bins,
-            running: std::sync::Arc::new(Mutex::new(None)),
-            spawn_lock: std::sync::Arc::new(Mutex::new(())),
-            install_lock: std::sync::Arc::new(Mutex::new(())),
+            process,
         }
     }
 
@@ -262,16 +257,7 @@ impl WebxtractEngineManager {
             .map(|i| i.shared_bun)
             .or_else(|| self.resolve_bun_bin().map(|(_, shared)| shared))
             .unwrap_or(false);
-        let (running, port) = {
-            let mut guard = self.running.lock().await;
-            match guard.as_mut() {
-                Some(r) => (
-                    r.child.try_wait().map(|s| s.is_none()).unwrap_or(false),
-                    Some(r.port),
-                ),
-                None => (false, None),
-            }
-        };
+        let (running, port) = self.process.probe_running().await;
         WebxtractEngineStatus {
             installed: info.is_some(),
             running,
@@ -287,33 +273,39 @@ impl WebxtractEngineManager {
         client: &reqwest::Client,
         use_cn_mirror: bool,
     ) -> AppResult<WebxtractUpdateInfo> {
-        let registry = if use_cn_mirror {
-            NPM_REGISTRY_CN
-        } else {
-            NPM_REGISTRY_DEFAULT
-        };
-        let url = format!("{registry}/{PACKAGE_NAME}/latest");
-        self.check_update_from_url(client, &url).await
+        let check = bun_runtime::check_npm_update(
+            client,
+            use_cn_mirror,
+            PACKAGE_NAME,
+            self.info().map(|i| i.webxtract_version),
+            LABEL,
+        )
+        .await?;
+        Ok(WebxtractUpdateInfo {
+            current_version: check.current_version,
+            latest_version: check.latest_version,
+            update_available: check.update_available,
+        })
     }
 
+    #[cfg(test)]
     pub(crate) async fn check_update_from_url(
         &self,
         client: &reqwest::Client,
         url: &str,
     ) -> AppResult<WebxtractUpdateInfo> {
-        let latest_version =
-            bun_runtime::fetch_npm_latest_version(client, url, LABEL, PACKAGE_NAME).await?;
-        let current_version = self.info().map(|i| i.webxtract_version);
-        let update_available = match current_version.as_deref() {
-            None => true,
-            Some(cur) => {
-                bun_runtime::compare_npm_versions(&latest_version, cur) == Ordering::Greater
-            }
-        };
+        let check = bun_runtime::check_npm_update_from_url(
+            client,
+            url,
+            PACKAGE_NAME,
+            self.info().map(|i| i.webxtract_version),
+            LABEL,
+        )
+        .await?;
         Ok(WebxtractUpdateInfo {
-            current_version,
-            latest_version,
-            update_available,
+            current_version: check.current_version,
+            latest_version: check.latest_version,
+            update_available: check.update_available,
         })
     }
 
@@ -326,7 +318,7 @@ impl WebxtractEngineManager {
         proxy: &EngineProxyMode,
         target_version: Option<&str>,
     ) -> AppResult<WebxtractEngineInfo> {
-        let _install = self.install_lock.lock().await;
+        let _install = self.process.lock_install().await;
 
         std::fs::create_dir_all(&self.root)
             .map_err(|e| AppError::other(format!("{LABEL}: create root: {e}")))?;
@@ -432,7 +424,7 @@ impl WebxtractEngineManager {
                 shared_bun: resolved_bun.shared,
             };
 
-            let _spawn = self.spawn_lock.lock().await;
+            let _spawn = self.process.lock_spawn().await;
             self.shutdown().await;
             publish_staged_install(&self.root, &staging_app, &info, &stamp)?;
             Ok(info)
@@ -447,105 +439,32 @@ impl WebxtractEngineManager {
 
     /// Ensure the loopback `webxtract` worker is running and return its port.
     pub async fn ensure(&self) -> AppResult<u16> {
-        if let Some(port) = self.try_running().await {
-            return Ok(port);
-        }
-        let _spawn = self.spawn_lock.lock().await;
-        if let Some(port) = self.try_running().await {
-            return Ok(port);
-        }
-        self.cold_start(START_BUDGET).await
-    }
+        self.process
+            .ensure_with(
+                |port| {
+                    let _info = self
+                        .info()
+                        .ok_or_else(|| AppError::code(CODE_WEBXTRACT_MISSING))?;
+                    let (bun_bin, _) = self
+                        .resolve_bun_bin()
+                        .ok_or_else(|| AppError::code(CODE_WEBXTRACT_MISSING))?;
+                    let server_mjs = Self::server_mjs(&self.root);
+                    let app_dir = Self::app_dir(&self.root);
+                    if !bun_runtime::is_regular_file(&server_mjs) {
+                        return Err(AppError::code(CODE_WEBXTRACT_MISSING));
+                    }
 
-    async fn try_running(&self) -> Option<u16> {
-        let mut guard = self.running.lock().await;
-        let r = guard.as_mut()?;
-        let alive = r.child.try_wait().map(|s| s.is_none()).unwrap_or(false);
-        if alive && bun_runtime::wait_healthy(r.port, PING_BUDGET).await {
-            r.last_used = Instant::now();
-            return Some(r.port);
-        }
-        log::info!("{LABEL}: worker not healthy; restarting");
-        if let Some(mut dead) = guard.take() {
-            dead.watcher.abort();
-            let _ = dead.child.kill().await;
-            let _ = dead.child.wait().await;
-        }
-        None
-    }
-
-    async fn cold_start(&self, budget: Duration) -> AppResult<u16> {
-        let _info = self
-            .info()
-            .ok_or_else(|| AppError::code(CODE_WEBXTRACT_MISSING))?;
-        let (bun_bin, _) = self
-            .resolve_bun_bin()
-            .ok_or_else(|| AppError::code(CODE_WEBXTRACT_MISSING))?;
-        let server_mjs = Self::server_mjs(&self.root);
-        let app_dir = Self::app_dir(&self.root);
-        if !bun_runtime::is_regular_file(&server_mjs) {
-            return Err(AppError::code(CODE_WEBXTRACT_MISSING));
-        }
-
-        let port = bun_runtime::free_port()
-            .map_err(|e| AppError::other(format!("{LABEL}: no free port: {e}")))?;
-        let log_path = self.root.join("engine.log");
-        let log_out = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| AppError::other(format!("{LABEL}: open log: {e}")))?;
-        let log_err = log_out
-            .try_clone()
-            .map_err(|e| AppError::other(format!("{LABEL}: open log: {e}")))?;
-
-        let mut cmd = bun_runtime::bun_command(&bun_bin, Some(&app_dir), &EngineProxyMode::None);
-        cmd.arg("run")
-            .arg(&server_mjs)
-            .env("PORT", port.to_string())
-            .env("NODE_ENV", "production")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::from(log_out))
-            .stderr(std::process::Stdio::from(log_err));
-
-        log::info!(
-            "{LABEL}: starting {} on 127.0.0.1:{port}",
-            bun_bin.display()
-        );
-        let child = cmd
-            .spawn()
-            .map_err(|e| AppError::other(format!("{LABEL}: spawn: {e}")))?;
-
-        if bun_runtime::wait_healthy(port, budget).await {
-            let mut guard = self.running.lock().await;
-            if let Some(existing) = guard.as_mut() {
-                if existing
-                    .child
-                    .try_wait()
-                    .map(|s| s.is_none())
-                    .unwrap_or(false)
-                {
-                    let mut loser = child;
-                    let _ = loser.kill().await;
-                    existing.last_used = Instant::now();
-                    return Ok(existing.port);
-                }
-            }
-            let watcher = spawn_idle_watcher(self.running.clone());
-            *guard = Some(Running {
-                child,
-                port,
-                last_used: Instant::now(),
-                watcher,
-            });
-            return Ok(port);
-        }
-
-        let mut child = child;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        log::error!("{LABEL}: did not become healthy within budget; see engine.log");
-        Err(AppError::code(CODE_WEBXTRACT_START))
+                    let mut cmd =
+                        bun_runtime::bun_command(&bun_bin, Some(&app_dir), &EngineProxyMode::None);
+                    cmd.arg("run")
+                        .arg(&server_mjs)
+                        .env("PORT", port.to_string())
+                        .env("NODE_ENV", "production");
+                    Ok(cmd)
+                },
+                |e| AppError::other(format!("{LABEL}: spawn: {e}")),
+            )
+            .await
     }
 
     /// Run `webxtract` on `(html, url)` and return its raw output.
@@ -594,53 +513,17 @@ impl WebxtractEngineManager {
     }
 
     pub async fn touch(&self) {
-        if let Some(r) = self.running.lock().await.as_mut() {
-            r.last_used = Instant::now();
-        }
+        self.process.touch().await;
     }
 
     pub async fn shutdown(&self) {
-        let running = self.running.lock().await.take();
-        if let Some(mut r) = running {
-            log::info!("{LABEL}: shutting down");
-            r.watcher.abort();
-            let _ = r.child.kill().await;
-            let _ = r.child.wait().await;
-        }
+        self.process.shutdown().await;
     }
 
     /// Remove the installed `webxtract` engine under `<root>` (keeping
     /// `engine.log`). Never touches any shared Bun binary owned by RSSHub.
     pub async fn uninstall(&self) -> AppResult<()> {
-        let _install = self.install_lock.lock().await;
-        let _spawn = self.spawn_lock.lock().await;
-        self.shutdown().await;
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            std::fs::create_dir_all(&root)
-                .map_err(|e| AppError::other(format!("{LABEL}: create root: {e}")))?;
-            for entry in std::fs::read_dir(&root)
-                .map_err(|e| AppError::other(format!("{LABEL}: read root: {e}")))?
-            {
-                let path = entry
-                    .map_err(|e| AppError::other(format!("{LABEL}: read root: {e}")))?
-                    .path();
-                if matches!(
-                    path.file_name().and_then(|n| n.to_str()),
-                    Some("engine.log")
-                ) {
-                    continue;
-                }
-                let _ = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| AppError::other(format!("{LABEL}: uninstall task: {e}")))?
+        self.process.uninstall_preserving_log().await
     }
 }
 
@@ -674,28 +557,6 @@ fn publish_staged_install(
         let _ = std::fs::remove_dir_all(&backup_app);
     }
     Ok(())
-}
-
-fn spawn_idle_watcher(running: std::sync::Arc<Mutex<Option<Running>>>) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(IDLE_CHECK_INTERVAL).await;
-            let mut guard = running.lock().await;
-            match guard.as_mut() {
-                Some(r) => {
-                    if r.last_used.elapsed() >= IDLE_TIMEOUT {
-                        log::info!("{LABEL}: idle for a while — stopping");
-                        if let Some(mut r) = guard.take() {
-                            let _ = r.child.kill().await;
-                            let _ = r.child.wait().await;
-                        }
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-    })
 }
 
 #[cfg(test)]
@@ -894,13 +755,7 @@ exit 0
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let watcher = tokio::spawn(async {});
-        *mgr.running.lock().await = Some(Running {
-            child,
-            port,
-            last_used: Instant::now(),
-            watcher,
-        });
+        mgr.process.inject_running_for_test(child, port).await;
 
         let out = mgr
             .extract_sanitized("<html><body>raw</body></html>", "https://site.test/post")
@@ -996,12 +851,7 @@ exit 0
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        *mgr.running.lock().await = Some(Running {
-            child,
-            port,
-            last_used: Instant::now(),
-            watcher: tokio::spawn(async {}),
-        });
+        mgr.process.inject_running_for_test(child, port).await;
 
         // Empty JS shell that fails native Readability.
         let empty_spa = "<html><body><div id=\"root\"></div></body></html>";

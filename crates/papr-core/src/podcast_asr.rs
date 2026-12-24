@@ -2347,16 +2347,6 @@ fn generate_uuid_v4() -> String {
     )
 }
 
-/// Split 16 kHz mono PCM samples into `(offset_sec, duration_sec, start_idx, end_idx)`
-/// chunks bounded by `chunk_secs`.
-pub fn chunk_pcm_samples(
-    samples: &[f32],
-    sample_rate: u32,
-    chunk_secs: f64,
-) -> Vec<(f64, f64, usize, usize)> {
-    chunk_pcm_samples_bounded(samples, sample_rate, chunk_secs, usize::MAX)
-}
-
 fn chunk_pcm_samples_bounded(
     samples: &[f32],
     sample_rate: u32,

@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useDismiss } from "../hooks/useDismiss";
 import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import {
   defaultHighlightsFilename,
@@ -18,7 +19,7 @@ import {
 } from "../lib/highlightExport";
 import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
-import { hasActiveOverlay, registerOverlayEscape } from "../lib/overlay";
+import { hasActiveOverlay } from "../lib/overlay";
 import { isMac } from "../lib/platform";
 import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
@@ -163,20 +164,10 @@ export default function HighlightsView({ onToast }: Props) {
   }, [highlightsRevision, qc]);
 
   // Dismiss export dropdown on outside click or Escape.
-  useEffect(() => {
-    if (!exportOpen) return;
-    const unregisterEscape = registerOverlayEscape(() => setExportOpen(false));
-    const onDown = (e: MouseEvent) => {
-      if (!exportWrapRef.current?.contains(e.target as Node)) {
-        setExportOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      unregisterEscape();
-    };
-  }, [exportOpen]);
+  useDismiss(exportWrapRef, () => setExportOpen(false), {
+    enabled: exportOpen,
+    defer: false,
+  });
 
   const allItems = useMemo(() => {
     const raw = highlightsQ.data ?? [];

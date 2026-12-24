@@ -493,6 +493,82 @@ async fn check_translation_budget(
     Ok(())
 }
 
+struct TranslationCallContext<'a> {
+    app: &'a AppHandle,
+    state: &'a AppState,
+    http: &'a reqwest::Client,
+    budget: TranslateBudgetPolicy,
+    target: &'a str,
+}
+
+async fn record_translation_batch_outcome<T>(
+    db: &db::DbPool,
+    batch_stamp: Option<UsageStamp>,
+    res: AppResult<(T, Option<ai::TokenUsage>)>,
+) -> AppResult<T> {
+    let (value, usage) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(s) = &batch_stamp {
+                s.record_pool(db, ai::TokenUsage::default(), "error").await;
+            }
+            return Err(e);
+        }
+    };
+    if let (Some(s), Some(u)) = (&batch_stamp, usage) {
+        s.record_pool(db, u, "ok").await;
+    }
+    Ok(value)
+}
+
+async fn translate_html_batch_budgeted(
+    ctx: &TranslationCallContext<'_>,
+    backend: &mut translate::Backend,
+    stamp: &mut Option<UsageStamp>,
+    system: &str,
+    batch: &str,
+) -> AppResult<String> {
+    check_translation_budget(ctx.app, ctx.state, ctx.budget, backend, stamp).await?;
+    let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+    let res = backend
+        .translate_batch_usage(ctx.http, system, batch, ctx.target)
+        .await;
+    record_translation_batch_outcome(&ctx.state.db, batch_stamp, res).await
+}
+
+async fn translate_block_batch_budgeted(
+    ctx: &TranslationCallContext<'_>,
+    backend: &mut translate::Backend,
+    stamp: &mut Option<UsageStamp>,
+    system: &str,
+    batch: &translate::BlockBatch,
+) -> AppResult<translate::BlockBatchTranslation> {
+    check_translation_budget(ctx.app, ctx.state, ctx.budget, backend, stamp).await?;
+    let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+    let res = backend
+        .translate_block_batch_usage(ctx.http, system, batch, ctx.target)
+        .await;
+    record_translation_batch_outcome(&ctx.state.db, batch_stamp, res).await
+}
+
+async fn persist_translation_blocks_checkpoint(
+    state: &AppState,
+    article_id: i64,
+    target: &str,
+    source_hash: &str,
+    blocks: &[TranslatedBlock],
+) -> AppResult<()> {
+    let target_cp = target.to_string();
+    let hash_cp = source_hash.to_string();
+    let blocks_cp = blocks.to_vec();
+    state
+        .db
+        .write(move |conn| {
+            db::upsert_translation_blocks(conn, article_id, &target_cp, &hash_cp, &blocks_cp)
+        })
+        .await
+}
+
 pub(crate) async fn run_translation(
     app: &AppHandle,
     req: TranslateRequest,
@@ -717,50 +793,42 @@ pub(crate) async fn run_translation(
     let mut full = String::new();
     let mut bodies: Vec<String> = Vec::new();
 
+    let call_ctx = TranslationCallContext {
+        app,
+        state: &state,
+        http: &http,
+        budget,
+        target: &target,
+    };
+
     if is_card {
         for (i, batch) in card_batches.iter().enumerate() {
             let key = format!("t{i}");
             let clean = if let Some(cached) = cached_blocks.get(&key) {
                 cached.clone()
             } else {
-                check_translation_budget(app, &state, budget, &mut backend, &mut stamp).await?;
-                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-                let (raw, usage) = match backend
-                    .translate_batch_usage(&http, &system, batch, &target)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(s) = &batch_stamp {
-                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
-                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
+                let raw = translate_html_batch_budgeted(
+                    &call_ctx,
+                    &mut backend,
+                    &mut stamp,
+                    &system,
+                    batch,
+                )
+                .await?;
                 let sanitized = sanitize::sanitize_parser(raw.trim(), None);
                 if use_indexed_blocks {
-                    let checkpoint = vec![TranslatedBlock {
+                    let checkpoint = [TranslatedBlock {
                         key: key.clone(),
                         html: sanitized.clone(),
                     }];
-                    let target_cp = target.clone();
-                    let hash_cp = source_hash.clone();
-                    state
-                        .db
-                        .write(move |conn| {
-                            db::upsert_translation_blocks(
-                                conn,
-                                article_id,
-                                &target_cp,
-                                &hash_cp,
-                                &checkpoint,
-                            )
-                        })
-                        .await?;
+                    persist_translation_blocks_checkpoint(
+                        &state,
+                        article_id,
+                        &target,
+                        &source_hash,
+                        &checkpoint,
+                    )
+                    .await?;
                 }
                 sanitized
             };
@@ -795,24 +863,14 @@ pub(crate) async fn run_translation(
                     })
                     .collect()
             } else {
-                check_translation_budget(app, &state, budget, &mut backend, &mut stamp).await?;
-                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-                let (result, usage) = match backend
-                    .translate_block_batch_usage(&http, &block_system, batch, &target)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(s) = &batch_stamp {
-                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
-                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
+                let result = translate_block_batch_budgeted(
+                    &call_ctx,
+                    &mut backend,
+                    &mut stamp,
+                    &block_system,
+                    batch,
+                )
+                .await?;
                 let pairs: Vec<TranslatedBlock> = match result {
                     translate::BlockBatchTranslation::Aligned(raw_pairs) => raw_pairs
                         .into_iter()
@@ -842,17 +900,14 @@ pub(crate) async fn run_translation(
                             .collect()
                     }
                 };
-                let pairs_cp = pairs.clone();
-                let target_cp = target.clone();
-                let hash_cp = source_hash.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        db::upsert_translation_blocks(
-                            conn, article_id, &target_cp, &hash_cp, &pairs_cp,
-                        )
-                    })
-                    .await?;
+                persist_translation_blocks_checkpoint(
+                    &state,
+                    article_id,
+                    &target,
+                    &source_hash,
+                    &pairs,
+                )
+                .await?;
                 pairs
             };
 
@@ -875,24 +930,9 @@ pub(crate) async fn run_translation(
         }
     } else {
         for (i, batch) in legacy_batches.iter().enumerate() {
-            check_translation_budget(app, &state, budget, &mut backend, &mut stamp).await?;
-            let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-            let (raw, usage) = match backend
-                .translate_batch_usage(&http, &system, batch, &target)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(s) = &batch_stamp {
-                        s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                            .await;
-                    }
-                    return Err(e);
-                }
-            };
-            if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                s.record_pool(&state.db, u, "ok").await;
-            }
+            let raw =
+                translate_html_batch_budgeted(&call_ctx, &mut backend, &mut stamp, &system, batch)
+                    .await?;
             let clean = sanitize::sanitize(raw.trim(), None);
             full.push_str(&clean);
             full.push('\n');
