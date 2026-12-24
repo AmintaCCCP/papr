@@ -313,7 +313,9 @@ async fn execute_schedule_slot(
             }
         }
         Ok(BriefingOutcome::Incomplete) => {
-            let reason = "AI response was incomplete".to_string();
+            let reason = briefing_outcome_error_code(&BriefingOutcome::Incomplete)
+                .unwrap_or("aiIncompleteResponse")
+                .to_string();
             let date_db = date_str.clone();
             let reason_db = reason.clone();
             state
@@ -327,8 +329,10 @@ async fn execute_schedule_slot(
             emit_briefings_updated(app, sid, &date_str, None, "failed");
             notify::notify_briefing_failed(app, &schedule.name, &reason).await;
         }
-        Ok(BriefingOutcome::Empty | BriefingOutcome::Cancelled) => {
-            let reason = "AI returned an empty briefing".to_string();
+        Ok(outcome @ (BriefingOutcome::Empty | BriefingOutcome::Cancelled)) => {
+            let reason = briefing_outcome_error_code(&outcome)
+                .unwrap_or("aiEmptyResponse")
+                .to_string();
             let date_db = date_str.clone();
             let reason_db = reason.clone();
             state
@@ -368,6 +372,16 @@ async fn execute_schedule_slot(
         .db
         .read(move |conn| db::get_briefing_run(conn, run_id))
         .await
+}
+
+/// Map non-stream failure `BriefingOutcome` variants to standard i18n error codes
+/// persisted in `briefing_runs.error_message` and `briefing_schedules.last_error`.
+fn briefing_outcome_error_code(outcome: &BriefingOutcome) -> Option<&'static str> {
+    match outcome {
+        BriefingOutcome::Incomplete => Some("aiIncompleteResponse"),
+        BriefingOutcome::Empty | BriefingOutcome::Cancelled => Some("aiEmptyResponse"),
+        BriefingOutcome::Saved(_) | BriefingOutcome::StreamError(_) => None,
+    }
 }
 
 /// Spawn a non-blocking background evaluation of all due briefing schedules
@@ -670,6 +684,22 @@ mod tests {
         assert_eq!(
             slots[0].scheduled_date,
             NaiveDate::from_ymd_opt(2026, 5, 10).unwrap()
+        );
+    }
+
+    #[test]
+    fn briefing_outcome_error_codes_use_standard_i18n_keys() {
+        assert_eq!(
+            briefing_outcome_error_code(&BriefingOutcome::Incomplete),
+            Some("aiIncompleteResponse")
+        );
+        assert_eq!(
+            briefing_outcome_error_code(&BriefingOutcome::Empty),
+            Some("aiEmptyResponse")
+        );
+        assert_eq!(
+            briefing_outcome_error_code(&BriefingOutcome::Cancelled),
+            Some("aiEmptyResponse")
         );
     }
 }

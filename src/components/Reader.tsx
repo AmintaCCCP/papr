@@ -20,7 +20,7 @@ import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
-import { errorCode, errorText } from "../lib/errors";
+import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
 import { probeHighlightVariant } from "../lib/highlightProbe";
 import { imageDataUrl } from "../lib/imageBytes";
@@ -6112,7 +6112,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
           else if (ev.type === "error") {
             sawErrorEvent = true;
             setFailed(true);
-            toast.error(ev.data);
+            toast.error(persistedErrorText(ev.data));
           }
         },
         // A "Allow Once" from the budget banner bypasses the cap for this run.

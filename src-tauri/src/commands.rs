@@ -1509,13 +1509,202 @@ pub async fn test_parser(
     }
 }
 
+/// Build a readable platform title for a `Normalized::Feed` discovery candidate.
+fn normalized_feed_title(url: &str, source_type: SourceType) -> String {
+    let parsed = url::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let segments: Vec<&str> = parsed
+        .as_ref()
+        .map(|u| u.path().split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    match source_type {
+        SourceType::Youtube => {
+            if let Some(u) = parsed.as_ref() {
+                if let Some((_, id)) = u
+                    .query_pairs()
+                    .find(|(k, _)| k == "channel_id" || k == "playlist_id")
+                {
+                    if !id.is_empty() {
+                        return format!("YouTube — {id}");
+                    }
+                }
+            }
+            "YouTube".to_string()
+        }
+        SourceType::Reddit => {
+            if segments.len() >= 2 && segments[0] == "r" {
+                format!("Reddit — r/{}", segments[1])
+            } else {
+                "Reddit".to_string()
+            }
+        }
+        SourceType::Mastodon => {
+            if let Some(handle) = segments.first().map(|s| s.trim_end_matches(".rss")) {
+                if !host.is_empty() {
+                    return format!("Mastodon — {handle}@{host}");
+                }
+                return format!("Mastodon — {handle}");
+            }
+            "Mastodon".to_string()
+        }
+        SourceType::Bluesky => {
+            if segments.len() >= 2 && segments[0] == "profile" {
+                format!("Bluesky — @{}", segments[1])
+            } else {
+                "Bluesky".to_string()
+            }
+        }
+        SourceType::Podcast => {
+            if !host.is_empty() {
+                format!("Podcast — {host}")
+            } else {
+                "Podcast".to_string()
+            }
+        }
+        SourceType::X => {
+            if let Some(handle) = segments.first() {
+                format!("X — @{handle}")
+            } else {
+                "X".to_string()
+            }
+        }
+        SourceType::Xiaohongshu => {
+            if let Some(uid) = segments.last() {
+                format!("Xiaohongshu — {uid}")
+            } else {
+                "Xiaohongshu".to_string()
+            }
+        }
+        SourceType::Kuaishou => {
+            if let Some(uid) = segments.last() {
+                format!("Kuaishou — {uid}")
+            } else {
+                "Kuaishou".to_string()
+            }
+        }
+        SourceType::Rsshub => {
+            let route = url.get(9..).unwrap_or(url).trim_matches('/');
+            if !route.is_empty() {
+                format!("RSSHub — {route}")
+            } else {
+                "RSSHub".to_string()
+            }
+        }
+        SourceType::Rss => {
+            if host == "github.com" || host == "www.github.com" {
+                if segments.len() >= 2 {
+                    return format!("GitHub — {}/{}", segments[0], segments[1]);
+                }
+                if let Some(owner) = segments.first() {
+                    return format!("GitHub — {}", owner.trim_end_matches(".atom"));
+                }
+                return "GitHub".to_string();
+            }
+            if host == "rss.arxiv.org" || host == "arxiv.org" || host == "www.arxiv.org" {
+                if let Some(cat) = segments.last() {
+                    return format!("ArXiv — {cat}");
+                }
+                return "ArXiv".to_string();
+            }
+            if !host.is_empty() {
+                format!("RSS — {host}")
+            } else {
+                "RSS".to_string()
+            }
+        }
+        other => other.as_str().to_string(),
+    }
+}
+
+/// Pure helper that pre-normalizes a URL-like discovery query through
+/// `sources::normalize_source` and maps recognized multi-source / special
+/// platform inputs into an immediate `DiscoveryResult` without network fetches.
+///
+/// Returns `None` only for `Normalized::Untouched`, signaling the caller to
+/// fall back to live HTML `<link rel="alternate">` discovery.
+fn normalized_discovery_candidate(query: &str) -> Option<DiscoveryResult> {
+    match sources::normalize_source(query) {
+        Normalized::Feed { url, source_type } => {
+            let title = normalized_feed_title(&url, source_type);
+            let description = Some(url.clone());
+            Some(DiscoveryResult {
+                title,
+                feed_url: url,
+                site_url: None,
+                category: None,
+                description,
+                from_directory: false,
+            })
+        }
+        Normalized::NeedsYoutubeResolution { page_url } => {
+            let suffix = url::Url::parse(&page_url).ok().and_then(|u| {
+                let segs: Vec<&str> = u.path().split('/').filter(|s| !s.is_empty()).collect();
+                if segs.is_empty() {
+                    None
+                } else {
+                    Some(segs.join("/"))
+                }
+            });
+            let title = match suffix {
+                Some(s) => format!("YouTube — {s}"),
+                None => "YouTube".to_string(),
+            };
+            Some(DiscoveryResult {
+                title,
+                feed_url: page_url.clone(),
+                site_url: Some(page_url.clone()),
+                category: None,
+                description: Some(page_url),
+                from_directory: false,
+            })
+        }
+        Normalized::NeedsXiaoyuzhouResolution { page_url } => Some(DiscoveryResult {
+            title: "Xiaoyuzhou Podcast".to_string(),
+            feed_url: page_url.clone(),
+            site_url: Some(page_url.clone()),
+            category: None,
+            description: Some(page_url),
+            from_directory: false,
+        }),
+        Normalized::NeedsKuaishouResolution { short_url } => Some(DiscoveryResult {
+            title: "Kuaishou".to_string(),
+            feed_url: short_url.clone(),
+            site_url: Some(short_url.clone()),
+            category: None,
+            description: Some(short_url),
+            from_directory: false,
+        }),
+        Normalized::NeedsApplePodcastsResolution { id, .. } => {
+            let normalized_url = discovery::normalize_query_url(query);
+            Some(DiscoveryResult {
+                title: format!("Apple Podcasts — id{id}"),
+                feed_url: normalized_url.clone(),
+                site_url: Some(normalized_url.clone()),
+                category: None,
+                description: Some(normalized_url),
+                from_directory: false,
+            })
+        }
+        Normalized::Untouched => None,
+    }
+}
+
 /// Feed discovery (feature F6). Searches the bundled curated directory for
 /// entries matching `query`, scoped to `lang` (the user's UI language) so the
 /// recommendations are in a language they read. When `query` looks like a URL
-/// or bare domain we ALSO fetch that page and run `parse::discover_feeds` over
-/// it, so the same box doubles as smart URL handling. Live page-scrape results
-/// are returned first (most specific to what the user typed), then the
-/// directory matches.
+/// or bare domain we first run `sources::normalize_source` so known multi-source
+/// platforms (YouTube, Reddit, Mastodon, Bluesky, GitHub, ArXiv, Bilibili,
+/// X, Xiaohongshu, Kuaishou, Apple Podcasts, Xiaoyuzhou, `rsshub://`) produce
+/// an immediate candidate without triggering a page scrape. Only when the URL
+/// is `Normalized::Untouched` do we fetch the page and run
+/// `parse::discover_feeds` over it. Normalized / live page-scrape results are
+/// returned first (most specific to what the user typed), then the directory
+/// matches.
 ///
 /// A failed page fetch is non-fatal — the directory results are still
 /// returned — so a typo or an offline site does not break discovery.
@@ -1527,28 +1716,34 @@ pub async fn search_feed_directory(
 ) -> AppResult<Vec<DiscoveryResult>> {
     let mut results: Vec<DiscoveryResult> = Vec::new();
 
-    // Live page scrape — only when the query genuinely looks like a URL.
+    // Multi-source normalization or live page scrape — only when the query
+    // genuinely looks like a URL.
     if discovery::looks_like_url(&query) {
-        let target = discovery::normalize_query_url(&query);
-        let client = state.http();
-        if let Ok((bytes, ct, final_url)) = fetch::get(&client, &target).await {
-            if parse::looks_like_feed(&bytes) {
-                // The pasted URL is itself a feed — surface it directly.
-                let title = parse::parse_feed(&bytes, &final_url)
-                    .ok()
-                    .and_then(|p| p.title);
-                results.push(DiscoveryResult::from_scrape(final_url, title));
-            } else {
-                let html = fetch::decode_html(&bytes, ct.as_deref());
-                for feed_url in parse::discover_feeds(&html, &final_url) {
-                    results.push(DiscoveryResult::from_scrape(feed_url, None));
+        if let Some(candidate) = normalized_discovery_candidate(&query) {
+            results.push(candidate);
+        } else {
+            let target = discovery::normalize_query_url(&query);
+            let client = state.http();
+            if let Ok((bytes, ct, final_url)) = fetch::get(&client, &target).await {
+                if parse::looks_like_feed(&bytes) {
+                    // The pasted URL is itself a feed — surface it directly.
+                    let title = parse::parse_feed(&bytes, &final_url)
+                        .ok()
+                        .and_then(|p| p.title);
+                    results.push(DiscoveryResult::from_scrape(final_url, title));
+                } else {
+                    let html = fetch::decode_html(&bytes, ct.as_deref());
+                    for feed_url in parse::discover_feeds(&html, &final_url) {
+                        results.push(DiscoveryResult::from_scrape(feed_url, None));
+                    }
                 }
             }
         }
     }
 
-    // Curated directory matches (deduplicated against the scrape results),
-    // scoped to the user's UI language so the recommendations read natively.
+    // Curated directory matches (deduplicated against the normalized/scrape
+    // results), scoped to the user's UI language so the recommendations read
+    // natively.
     for hit in discovery::search_directory(&query, &lang) {
         if !results.iter().any(|r| r.feed_url == hit.feed_url) {
             results.push(hit);
@@ -10479,5 +10674,177 @@ mod tests {
         assert!(md.contains("# Designing \"Quiet\" Systems"));
         assert!(md.contains("**world**"));
         assert!(md.contains("fn main() {}"));
+    }
+
+    #[test]
+    fn normalized_discovery_candidate_covers_supported_platforms_and_fallback() {
+        // Bluesky profile
+        let bsky = normalized_discovery_candidate("https://bsky.app/profile/jay.bsky.team")
+            .expect("Bluesky profile should normalize");
+        assert_eq!(bsky.feed_url, "https://bsky.app/profile/jay.bsky.team/rss");
+        assert!(!bsky.from_directory);
+        assert_eq!(bsky.category, None);
+        assert!(bsky.title.contains("Bluesky"));
+
+        // Bilibili space -> rsshub://
+        let bili = normalized_discovery_candidate("https://space.bilibili.com/946974")
+            .expect("Bilibili space should normalize");
+        assert_eq!(bili.feed_url, "rsshub:///bilibili/user/video/946974");
+        assert!(!bili.from_directory);
+        assert_eq!(bili.category, None);
+        assert!(bili.title.contains("RSSHub"));
+        assert_eq!(
+            sources::normalize_source(&bili.feed_url),
+            Normalized::Feed {
+                url: "rsshub:///bilibili/user/video/946974".to_string(),
+                source_type: SourceType::Rsshub,
+            }
+        );
+
+        // Direct rsshub:// route
+        let rsshub = normalized_discovery_candidate("rsshub://github/trending/daily/rust")
+            .expect("Direct rsshub:// should normalize");
+        assert_eq!(rsshub.feed_url, "rsshub://github/trending/daily/rust");
+        assert!(!rsshub.from_directory);
+        assert_eq!(rsshub.category, None);
+        assert!(rsshub.title.contains("RSSHub"));
+
+        // GitHub repository
+        let gh = normalized_discovery_candidate("https://github.com/rust-lang/rust")
+            .expect("GitHub repo should normalize");
+        assert_eq!(
+            gh.feed_url,
+            "https://github.com/rust-lang/rust/releases.atom"
+        );
+        assert!(!gh.from_directory);
+        assert_eq!(gh.category, None);
+        assert!(gh.title.contains("GitHub"));
+
+        // ArXiv category
+        let arxiv = normalized_discovery_candidate("https://arxiv.org/list/cs.AI/recent")
+            .expect("ArXiv category should normalize");
+        assert_eq!(arxiv.feed_url, "https://rss.arxiv.org/rss/cs.AI");
+        assert!(!arxiv.from_directory);
+        assert_eq!(arxiv.category, None);
+        assert!(arxiv.title.contains("ArXiv"));
+
+        // YouTube channel ID
+        let yt_chan = normalized_discovery_candidate(
+            "https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw",
+        )
+        .expect("YouTube channel should normalize");
+        assert_eq!(
+            yt_chan.feed_url,
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC_x5XG1OV2P6uZZ5FSM9Ttw"
+        );
+        assert!(!yt_chan.from_directory);
+        assert_eq!(yt_chan.category, None);
+        assert!(yt_chan.title.contains("YouTube"));
+
+        // YouTube @handle (NeedsYoutubeResolution)
+        let yt_handle = normalized_discovery_candidate("https://www.youtube.com/@mkbhd")
+            .expect("YouTube @handle should produce candidate");
+        assert_eq!(yt_handle.feed_url, "https://www.youtube.com/@mkbhd");
+        assert!(!yt_handle.from_directory);
+        assert_eq!(yt_handle.category, None);
+        assert!(yt_handle.title.contains("YouTube"));
+        assert!(matches!(
+            sources::normalize_source(&yt_handle.feed_url),
+            Normalized::NeedsYoutubeResolution { .. }
+        ));
+
+        // Reddit subreddit
+        let reddit = normalized_discovery_candidate("https://www.reddit.com/r/rust")
+            .expect("Reddit subreddit should normalize");
+        assert_eq!(reddit.feed_url, "https://www.reddit.com/r/rust/.rss");
+        assert!(!reddit.from_directory);
+        assert_eq!(reddit.category, None);
+        assert!(reddit.title.contains("Reddit"));
+
+        // Mastodon profile
+        let masto = normalized_discovery_candidate("https://mastodon.social/@rustlang")
+            .expect("Mastodon profile should normalize");
+        assert_eq!(masto.feed_url, "https://mastodon.social/@rustlang.rss");
+        assert!(!masto.from_directory);
+        assert_eq!(masto.category, None);
+        assert!(masto.title.contains("Mastodon"));
+
+        // X profile
+        let x = normalized_discovery_candidate("https://x.com/rustlang")
+            .expect("X profile should normalize");
+        assert_eq!(x.feed_url, "https://x.com/rustlang");
+        assert!(!x.from_directory);
+        assert_eq!(x.category, None);
+        assert!(x.title.contains("X"));
+
+        // Xiaohongshu profile
+        let xhs = normalized_discovery_candidate(
+            "https://www.xiaohongshu.com/user/profile/5f3c1a2b0000000001001234",
+        )
+        .expect("Xiaohongshu profile should normalize");
+        assert_eq!(
+            xhs.feed_url,
+            "https://www.xiaohongshu.com/user/profile/5f3c1a2b0000000001001234"
+        );
+        assert!(!xhs.from_directory);
+        assert_eq!(xhs.category, None);
+        assert!(xhs.title.contains("Xiaohongshu"));
+
+        // Kuaishou short link (NeedsKuaishouResolution)
+        let ks_short = normalized_discovery_candidate("https://v.kuaishou.com/abc123")
+            .expect("Kuaishou short link should produce candidate");
+        assert_eq!(ks_short.feed_url, "https://v.kuaishou.com/abc123");
+        assert!(!ks_short.from_directory);
+        assert_eq!(ks_short.category, None);
+        assert!(ks_short.title.contains("Kuaishou"));
+        assert!(matches!(
+            sources::normalize_source(&ks_short.feed_url),
+            Normalized::NeedsKuaishouResolution { .. }
+        ));
+
+        // Apple Podcasts (bare domain without scheme -> normalized with https://)
+        let apple = normalized_discovery_candidate(
+            "podcasts.apple.com/us/podcast/example-show/id123456789",
+        )
+        .expect("Apple Podcasts link should produce candidate");
+        assert_eq!(
+            apple.feed_url,
+            "https://podcasts.apple.com/us/podcast/example-show/id123456789"
+        );
+        assert!(!apple.from_directory);
+        assert_eq!(apple.category, None);
+        assert!(apple.title.contains("Apple Podcasts"));
+        assert!(apple.title.contains("123456789"));
+        assert!(matches!(
+            sources::normalize_source(&apple.feed_url),
+            Normalized::NeedsApplePodcastsResolution { ref id, .. } if id == "123456789"
+        ));
+
+        // Xiaoyuzhou podcast (NeedsXiaoyuzhouResolution)
+        let xyz = normalized_discovery_candidate(
+            "https://www.xiaoyuzhoufm.com/podcast/6021f949a789fca4eff4492c",
+        )
+        .expect("Xiaoyuzhou podcast link should produce candidate");
+        assert_eq!(
+            xyz.feed_url,
+            "https://www.xiaoyuzhoufm.com/podcast/6021f949a789fca4eff4492c"
+        );
+        assert!(!xyz.from_directory);
+        assert_eq!(xyz.category, None);
+        assert!(xyz.title.contains("Xiaoyuzhou"));
+        assert!(matches!(
+            sources::normalize_source(&xyz.feed_url),
+            Normalized::NeedsXiaoyuzhouResolution { .. }
+        ));
+
+        // Untouched fallback path (plain blog & standard RSS)
+        assert_eq!(
+            normalized_discovery_candidate("https://example.com/blog"),
+            None
+        );
+        assert_eq!(
+            normalized_discovery_candidate("https://example.com/feed.xml"),
+            None
+        );
     }
 }

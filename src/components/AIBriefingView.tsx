@@ -9,7 +9,7 @@ import {
   BRIEFING_DAY_OPTIONS,
   resolveBriefingScope,
 } from "../lib/briefingScope";
-import { errorCode, errorText } from "../lib/errors";
+import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
 import { registerOverlayEscape } from "../lib/overlay";
 import { isMac } from "../lib/platform";
@@ -34,6 +34,19 @@ import BriefingSchedulesPanel, {
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
+
+const LEGACY_BRIEFING_ERROR_CODES: Record<string, string> = {
+  "AI response was incomplete": "aiIncompleteResponse",
+  "AI returned an empty briefing": "aiEmptyResponse",
+};
+
+function formatBriefingError(
+  raw: string,
+  translate: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  const mapped = LEGACY_BRIEFING_ERROR_CODES[raw.trim()] ?? raw;
+  return persistedErrorText(mapped, translate);
+}
 
 const UI_LANG_TO_BCP47: Record<string, string> = {
   zh: "zh-CN",
@@ -375,7 +388,7 @@ export default function AIBriefingView() {
           } else if (ev.type === "error") {
             deltaRun.flush();
             sawError = true;
-            toast.error(ev.data);
+            toast.error(persistedErrorText(ev.data));
           }
         },
         // A "Allow Once" from the budget banner bypasses the cap for this run.
@@ -784,14 +797,21 @@ export default function AIBriefingView() {
                           {t("briefing.schedule.statusError")}
                         </span>
                       </span>
-                      {run.errorMessage && (
-                        <span
-                          className="briefing-failed-reason"
-                          title={run.errorMessage}
-                        >
-                          {run.errorMessage}
-                        </span>
-                      )}
+                      {run.errorMessage &&
+                        (() => {
+                          const localizedError = formatBriefingError(
+                            run.errorMessage,
+                            t,
+                          );
+                          return (
+                            <span
+                              className="briefing-failed-reason"
+                              title={localizedError}
+                            >
+                              {localizedError}
+                            </span>
+                          );
+                        })()}
                     </div>
                     <button
                       type="button"
@@ -814,6 +834,8 @@ export default function AIBriefingView() {
                     <button
                       type="button"
                       className="briefing-history-select"
+                      disabled={streaming}
+                      aria-disabled={streaming}
                       onClick={() => selectBriefing(b.id)}
                     >
                       <span className="briefing-history-title">{b.title}</span>
