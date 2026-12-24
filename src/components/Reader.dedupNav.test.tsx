@@ -115,6 +115,7 @@ const h = vi.hoisted(() => {
       removedMergedCount: 1,
       restoredArticleIds: [202],
     })),
+    dedupDeleteDigest: vi.fn(async () => 1),
     listArticles: vi.fn(),
   };
 });
@@ -131,6 +132,7 @@ vi.mock("../api", async (importOriginal) => {
     extractFulltext: vi.fn(),
     markRead: vi.fn(async () => {}),
     dedupUndoMerge: h.dedupUndoMerge,
+    dedupDeleteDigest: h.dedupDeleteDigest,
     listArticles: h.listArticles,
     articleIndex: vi.fn(async () => null),
     markAllRead: vi.fn(async () => [] as number[]),
@@ -348,5 +350,39 @@ describe("Reader dedup navigation (citations, back stack, unread-only guard)", (
     });
     expect(guardedSpy).not.toHaveBeenCalled();
     expect(useUi.getState().unreadOnly).toBe(true);
+  });
+
+  it("confirms and deletes a single AI-merged digest from the reader banner", async () => {
+    h.dedupDeleteDigest.mockClear().mockResolvedValue(1);
+    h.getArticle.mockImplementation(async (id: number) =>
+      id === 101 ? h.mergedArticle : h.originalArticle,
+    );
+    useUi.setState({ selectedArticleId: 101, readerBackStack: [] });
+    const onToast = vi.fn();
+
+    const { getByRole, queryByRole } = renderWithQc(
+      <Reader onToast={onToast} />,
+    );
+
+    const deleteBtn = await waitFor(() =>
+      getByRole("button", { name: i18n.t("dedup.deleteDigest") }),
+    );
+    fireEvent.click(deleteBtn);
+
+    const dialog = getByRole("alertdialog");
+    expect(dialog).toBeTruthy();
+
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent === i18n.t("dedup.deleteDigest"),
+    );
+    expect(confirmBtn).toBeTruthy();
+    fireEvent.click(confirmBtn!);
+
+    await waitFor(() => {
+      expect(h.dedupDeleteDigest).toHaveBeenCalledWith(101);
+      expect(useUi.getState().selectedArticleId).toBeNull();
+      expect(onToast).toHaveBeenCalledWith(i18n.t("dedup.deletedToast"));
+      expect(queryByRole("alertdialog")).toBeNull();
+    });
   });
 });

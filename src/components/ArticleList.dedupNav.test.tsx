@@ -24,6 +24,10 @@ const h = vi.hoisted(() => ({
   articleIndex: vi.fn(async () => null),
   markAllRead: vi.fn(async () => [] as number[]),
   setSetting: vi.fn(async () => {}),
+  dedupCleanupDigests: vi.fn(async () => ({
+    removedCount: 2,
+    removedArticleIds: [11, 12],
+  })),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -36,6 +40,7 @@ vi.mock("../api", async (importOriginal) => {
     articleIndex: h.articleIndex,
     markAllRead: h.markAllRead,
     setSetting: h.setSetting,
+    dedupCleanupDigests: h.dedupCleanupDigests,
   };
 });
 
@@ -131,5 +136,50 @@ describe("ArticleList dedup banner prev/next", () => {
     act(() => useUi.setState({ selectedArticleId: 999 }));
     fireEvent.click(getByText(i18n.t("dedup.next")));
     expect(useUi.getState().selectedArticleId).toBe(11);
+  });
+
+  it("shows Clean read in aiDedup view toolbar and prunes deleted digests after confirmation", async () => {
+    h.dedupCleanupDigests.mockClear().mockResolvedValue({
+      removedCount: 2,
+      removedArticleIds: [11, 12],
+    });
+    act(() =>
+      useUi.setState({
+        query: { kind: "aiDedup" },
+        queryLabel: "AI Merged",
+        selectedArticleId: 12,
+      }),
+    );
+
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <ArticleList onToast={onToast} />
+      </QueryClientProvider>,
+    );
+
+    const cleanBtn = await waitFor(() =>
+      getByRole("button", { name: i18n.t("dedup.cleanReadBtn") }),
+    );
+    fireEvent.click(cleanBtn);
+
+    const dialog = getByRole("alertdialog");
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent === i18n.t("dedup.cleanReadBtn"),
+    );
+    expect(confirmBtn).toBeTruthy();
+    fireEvent.click(confirmBtn!);
+
+    await waitFor(() => {
+      expect(h.dedupCleanupDigests).toHaveBeenCalledWith("read");
+      expect(useUi.getState().selectedArticleId).toBeNull();
+      expect(useDedupJob.getState().mergedArticleIds).toEqual([13]);
+      expect(onToast).toHaveBeenCalledWith(
+        i18n.t("dedup.cleanupDoneToast", { count: 2 }),
+      );
+    });
   });
 });

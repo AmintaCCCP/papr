@@ -9772,7 +9772,14 @@ svg.spinning {
   color: var(--ink-2);
   font-size: 12.5px;
 }
-.reader-merged-undo {
+.reader-merged-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.reader-merged-undo,
+.reader-merged-delete {
   padding: 3px 9px;
   border-radius: 4px;
   border: 1px solid var(--control-border);
@@ -9781,9 +9788,26 @@ svg.spinning {
   font-size: 12px;
   cursor: pointer;
 }
-.reader-merged-undo:hover {
+.reader-merged-undo:hover:not(:disabled) {
   border-color: var(--accent);
   color: var(--accent-ink);
+}
+.reader-merged-delete:hover:not(:disabled) {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.reader-merged-undo:disabled,
+.reader-merged-delete:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.dedup-cleanup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 /* ── AI Dedup: body figures, inline citations & bottom sources ── */

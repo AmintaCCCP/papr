@@ -42,9 +42,11 @@ export interface DedupJobState {
     scopeLabel: string,
     onMutated: () => void,
   ) => Promise<void>;
-  /** One digest was undone (reader / row menu): keep the completion bar's
+  /** One digest was undone or deleted (reader / row menu): keep the completion bar's
    *  "open first" target and id list pointing only at surviving digests. */
   mergedDigestRemoved: (mergedArticleId: number) => void;
+  /** Multiple digests were bulk-cleaned: prune all removed ids from banner state. */
+  mergedDigestsRemoved: (mergedArticleIds: number[]) => void;
   cancel: () => void;
   dismissBanner: () => void;
 }
@@ -192,6 +194,24 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
         // it at the first surviving one, or hide it when none are left.
         firstMergedArticleId:
           s.firstMergedArticleId === mergedArticleId
+            ? (remaining[0] ?? null)
+            : s.firstMergedArticleId,
+      };
+    }),
+
+  mergedDigestsRemoved: (mergedArticleIds) =>
+    set((s) => {
+      if (mergedArticleIds.length === 0 || s.mergedArticleIds.length === 0) {
+        return {};
+      }
+      const removedSet = new Set(mergedArticleIds);
+      const remaining = s.mergedArticleIds.filter((x) => !removedSet.has(x));
+      if (remaining.length === s.mergedArticleIds.length) return {};
+      return {
+        mergedArticleIds: remaining,
+        firstMergedArticleId:
+          s.firstMergedArticleId != null &&
+          removedSet.has(s.firstMergedArticleId)
             ? (remaining[0] ?? null)
             : s.firstMergedArticleId,
       };

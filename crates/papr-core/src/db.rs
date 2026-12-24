@@ -10385,6 +10385,161 @@ pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupRes
     })
 }
 
+/// Shared protection predicate for bulk/automatic AI-merged digest cleanup:
+/// never auto-delete digests that the user has starred, saved for read-later,
+/// highlighted, or pinned as a topic milestone.
+const UNPROTECTED_DEDUP_DIGEST_WHERE: &str = "article_kind = 'ai_merged'
+       AND is_starred = 0
+       AND read_later = 0
+       AND NOT EXISTS (SELECT 1 FROM highlights WHERE article_id = articles.id)
+       AND NOT EXISTS (SELECT 1 FROM topic_milestones WHERE article_id = articles.id)";
+
+/// Prune finished/non-running `dedup_runs` rows that no longer have any
+/// surviving `dedup_merges` referencing them. Active (`status = 'running'`)
+/// runs are never touched so in-flight dedup jobs cannot be disrupted.
+fn prune_orphaned_dedup_runs(tx: &rusqlite::Transaction<'_>) -> AppResult<usize> {
+    Ok(tx.execute(
+        "DELETE FROM dedup_runs
+         WHERE status <> 'running'
+           AND NOT EXISTS (SELECT 1 FROM dedup_merges dm WHERE dm.run_id = dedup_runs.id)",
+        [],
+    )?)
+}
+
+/// Permanently delete a single AI-merged digest article (`article_kind = 'ai_merged'`).
+///
+/// Unlike [`undo_dedup_merge`], deleting a digest intentionally leaves its
+/// original source articles untouched (`is_read = 1`, never deleting originals
+/// or their stars/highlights). Because [`list_dedup_candidates`] only selects
+/// unread standard articles (`is_read = 0 AND article_kind = 'standard'`),
+/// deleting a digest will not cause subsequent AI dedup runs to re-merge the
+/// same old originals.
+///
+/// Deleting the digest cascades (`ON DELETE CASCADE`) through `dedup_merges`,
+/// `dedup_merge_sources`, `article_embeddings`, `article_tags`, `highlights`,
+/// and fires the FTS delete triggers (`articles_fts_ad`,
+/// `articles_fts_trigram_ad`). Orphaned non-running `dedup_runs` rows are also
+/// pruned inside the same transaction.
+pub fn delete_dedup_digest(conn: &Connection, merged_article_id: i64) -> AppResult<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let removed = tx.execute(
+        "DELETE FROM articles WHERE id = ?1 AND article_kind = 'ai_merged'",
+        params![merged_article_id],
+    )?;
+    if removed > 0 {
+        prune_orphaned_dedup_runs(&tx)?;
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Bulk-clean AI-merged digest articles according to `mode`, always preserving
+/// starred, read-later, highlighted, and topic-milestone-pinned digests.
+///
+/// - [`DedupCleanupMode::Read`]: removes unprotected read digests (`is_read = 1`).
+/// - [`DedupCleanupMode::Expired`]: removes unprotected digests older than
+///   `days` (if `days` is `None` or `<= 0`, returns an empty no-op). When
+///   `read_only` is `true`, only read expired digests are removed.
+/// - [`DedupCleanupMode::All`]: removes all unprotected digests regardless of
+///   read status or age.
+///
+/// Like [`delete_dedup_digest`], source articles remain `is_read = 1` and are
+/// never deleted or re-queued for deduplication.
+pub fn cleanup_dedup_digests(
+    conn: &Connection,
+    mode: DedupCleanupMode,
+    days: Option<i64>,
+    read_only: bool,
+) -> AppResult<DedupCleanupResult> {
+    let (where_sql, modifier) = match mode {
+        DedupCleanupMode::Read => (
+            format!("{UNPROTECTED_DEDUP_DIGEST_WHERE} AND is_read = 1"),
+            None,
+        ),
+        DedupCleanupMode::Expired => {
+            let Some(d) = days.filter(|&d| d > 0) else {
+                return Ok(DedupCleanupResult::default());
+            };
+            let read_clause = if read_only { " AND is_read = 1" } else { "" };
+            (
+                format!(
+                    "{UNPROTECTED_DEDUP_DIGEST_WHERE}{read_clause}
+                     AND datetime(COALESCE(published_at, fetched_at)) < datetime('now', ?1)"
+                ),
+                Some(format!("-{d} days")),
+            )
+        }
+        DedupCleanupMode::All => (UNPROTECTED_DEDUP_DIGEST_WHERE.to_string(), None),
+    };
+
+    let tx = conn.unchecked_transaction()?;
+    let ids: Vec<i64> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM articles WHERE {where_sql} ORDER BY id ASC"
+        ))?;
+        let rows = if let Some(ref m) = modifier {
+            stmt.query_map(params![m], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        rows
+    };
+
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(DedupCleanupResult::default());
+    }
+
+    let removed = if let Some(ref m) = modifier {
+        tx.execute(
+            &format!("DELETE FROM articles WHERE {where_sql}"),
+            params![m],
+        )?
+    } else {
+        tx.execute(&format!("DELETE FROM articles WHERE {where_sql}"), [])?
+    };
+
+    if removed > 0 {
+        prune_orphaned_dedup_runs(&tx)?;
+    }
+    tx.commit()?;
+
+    Ok(DedupCleanupResult {
+        removed_count: removed,
+        removed_article_ids: ids,
+    })
+}
+
+/// Summary counts of AI-merged digest articles currently in the library.
+pub fn dedup_digest_stats(conn: &Connection) -> AppResult<DedupDigestStats> {
+    let stats = conn.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN is_read = 1 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE
+                 WHEN is_starred = 1
+                   OR read_later = 1
+                   OR EXISTS (SELECT 1 FROM highlights WHERE article_id = articles.id)
+                   OR EXISTS (SELECT 1 FROM topic_milestones WHERE article_id = articles.id)
+                 THEN 1 ELSE 0 END), 0)
+         FROM articles
+         WHERE article_kind = 'ai_merged'",
+        [],
+        |r| {
+            Ok(DedupDigestStats {
+                total: r.get(0)?,
+                unread: r.get(1)?,
+                read: r.get(2)?,
+                protected: r.get(3)?,
+            })
+        },
+    )?;
+    Ok(stats)
+}
+
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
 
 /// One article's result ready to persist. `ai_tags` carries display strings;
@@ -23143,5 +23298,239 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn delete_dedup_digest_cascades_provenance_fts_embeddings_and_keeps_sources_read() {
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/rss",
+            None,
+            "Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed, "g1", "Launch One", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed, "g2", "Launch Two", "-2 hours", false);
+        let candidates = list_dedup_candidates(&conn, &ArticleQuery::All, 72, 100).unwrap();
+        create_dedup_run(&conn, "run-del-1", "all", None, 72, candidates.len()).unwrap();
+        let merged_id = commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-del-1".into(),
+                cluster_index: 0,
+                query: ArticleQuery::All,
+                title: "Merged Launch".into(),
+                reason: "same launch".into(),
+                published_at: None,
+                content_html: "<p>UniqueTokenZeta merged digest body</p>".into(),
+                summary: None,
+                body_text: "UniqueTokenZeta merged digest body".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates,
+            },
+        )
+        .unwrap();
+        finish_dedup_run(&conn, "run-del-1", "completed", 1, 2).unwrap();
+
+        // Attach an embedding to the digest to verify ON DELETE CASCADE cleans it up.
+        conn.execute(
+            "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+             VALUES (?1, 'test-model', 2, 'hash', X'0000803F00000000')",
+            params![merged_id],
+        )
+        .unwrap();
+
+        // Non-digest article ID must be rejected as a safe no-op.
+        assert_eq!(delete_dedup_digest(&conn, id1).unwrap(), 0);
+        let still_there: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                params![id1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_there, 1);
+
+        // Delete the digest itself.
+        assert_eq!(delete_dedup_digest(&conn, merged_id).unwrap(), 1);
+        // Idempotent second delete.
+        assert_eq!(delete_dedup_digest(&conn, merged_id).unwrap(), 0);
+
+        // Digest, dedup_merges, dedup_merge_sources, embeddings, FTS, and orphan run are gone.
+        let digest_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                params![merged_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(digest_rows, 0);
+        let merge_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dedup_merges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merge_rows, 0);
+        let source_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dedup_merge_sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(source_rows, 0);
+        let emb_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM article_embeddings WHERE article_id = ?1",
+                params![merged_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(emb_rows, 0);
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts WHERE articles_fts MATCH 'UniqueTokenZeta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 0);
+        let orphan_runs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dedup_runs WHERE id = 'run-del-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_runs, 0);
+
+        // Originals remain present and marked read, so the next dedup run does NOT re-merge them.
+        for src_id in [id1, id2] {
+            let is_read: i64 = conn
+                .query_row(
+                    "SELECT is_read FROM articles WHERE id = ?1",
+                    params![src_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(is_read, 1);
+        }
+        let next_candidates = list_dedup_candidates(&conn, &ArticleQuery::All, 72, 100).unwrap();
+        assert!(
+            next_candidates.is_empty(),
+            "deleting a digest must not re-expose read originals as unread dedup candidates"
+        );
+    }
+
+    #[test]
+    fn cleanup_dedup_digests_modes_protection_and_stats() {
+        let conn = test_conn();
+        let vfeed = ensure_dedup_virtual_feed(&conn, None, "AI Merged").unwrap();
+        let insert_digest = |guid: &str,
+                             age_modifier: &str,
+                             is_read: i64,
+                             is_starred: i64,
+                             read_later: i64|
+         -> i64 {
+            conn.execute(
+                "INSERT INTO articles
+                    (feed_id, guid, title, body_text, published_at, is_read, is_starred, read_later, article_kind)
+                 VALUES (?1, ?2, ?2, 'body', datetime('now', ?3), ?4, ?5, ?6, 'ai_merged')",
+                params![vfeed, guid, age_modifier, is_read, is_starred, read_later],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        // 1. Standard article (must never be touched by dedup digest cleanup)
+        let normal_feed = insert_feed(
+            &conn,
+            "https://example.com/normal",
+            None,
+            "Normal",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let normal_id = seed_dedup_article(&conn, normal_feed, "norm", "Normal", "-100 days", true);
+
+        // 2. Digests covering every state & protection flag:
+        let old_read = insert_digest("d-old-read", "-45 days", 1, 0, 0);
+        let old_unread = insert_digest("d-old-unread", "-45 days", 0, 0, 0);
+        let fresh_read = insert_digest("d-fresh-read", "-5 days", 1, 0, 0);
+        let fresh_unread = insert_digest("d-fresh-unread", "-5 days", 0, 0, 0);
+        let starred_old = insert_digest("d-starred", "-60 days", 1, 1, 0);
+        let later_old = insert_digest("d-later", "-60 days", 1, 0, 1);
+        let highlighted_old = insert_digest("d-highlighted", "-60 days", 1, 0, 0);
+        conn.execute(
+            "INSERT INTO highlights(article_id, quote, color) VALUES (?1, 'key quote', 'yellow')",
+            params![highlighted_old],
+        )
+        .unwrap();
+
+        let stats = dedup_digest_stats(&conn).unwrap();
+        assert_eq!(stats.total, 7);
+        assert_eq!(stats.unread, 2);
+        assert_eq!(stats.read, 5);
+        assert_eq!(stats.protected, 3);
+
+        // Expired with non-positive / None days is a safe no-op.
+        assert_eq!(
+            cleanup_dedup_digests(&conn, DedupCleanupMode::Expired, None, false)
+                .unwrap()
+                .removed_count,
+            0
+        );
+        assert_eq!(
+            cleanup_dedup_digests(&conn, DedupCleanupMode::Expired, Some(0), false)
+                .unwrap()
+                .removed_count,
+            0
+        );
+
+        // Expired (30d, read_only = true): only `old_read` is removed.
+        let exp_read =
+            cleanup_dedup_digests(&conn, DedupCleanupMode::Expired, Some(30), true).unwrap();
+        assert_eq!(exp_read.removed_count, 1);
+        assert_eq!(exp_read.removed_article_ids, vec![old_read]);
+
+        // Expired (30d, read_only = false): now removes `old_unread`, keeps fresh & protected.
+        let exp_all =
+            cleanup_dedup_digests(&conn, DedupCleanupMode::Expired, Some(30), false).unwrap();
+        assert_eq!(exp_all.removed_count, 1);
+        assert_eq!(exp_all.removed_article_ids, vec![old_unread]);
+        // Idempotent repeat.
+        assert_eq!(
+            cleanup_dedup_digests(&conn, DedupCleanupMode::Expired, Some(30), false)
+                .unwrap()
+                .removed_count,
+            0
+        );
+
+        // Mode Read: removes `fresh_read`, keeps `fresh_unread` and all 3 protected digests.
+        let read_res = cleanup_dedup_digests(&conn, DedupCleanupMode::Read, None, false).unwrap();
+        assert_eq!(read_res.removed_count, 1);
+        assert_eq!(read_res.removed_article_ids, vec![fresh_read]);
+
+        // Mode All: removes `fresh_unread`, still preserves starred / read-later / highlighted.
+        let all_res = cleanup_dedup_digests(&conn, DedupCleanupMode::All, None, false).unwrap();
+        assert_eq!(all_res.removed_count, 1);
+        assert_eq!(all_res.removed_article_ids, vec![fresh_unread]);
+
+        let final_stats = dedup_digest_stats(&conn).unwrap();
+        assert_eq!(final_stats.total, 3);
+        assert_eq!(final_stats.protected, 3);
+
+        // Verify the standard article and all 3 protected digests survived untouched.
+        for alive_id in [normal_id, starred_old, later_old, highlighted_old] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                    params![alive_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1);
+        }
     }
 }

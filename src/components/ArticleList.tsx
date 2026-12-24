@@ -1000,6 +1000,11 @@ function ArticleList({ onToast }: Props) {
 
   const [markingAll, setMarkingAll] = useState(false);
   const [confirmMarkAll, setConfirmMarkAll] = useState(false);
+  const [confirmDeleteDigestId, setConfirmDeleteDigestId] = useState<
+    number | null
+  >(null);
+  const [confirmCleanReadDigests, setConfirmCleanReadDigests] = useState(false);
+  const [cleaningDigests, setCleaningDigests] = useState(false);
   const markingAllRef = useRef(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const bulkBusyRef = useRef(false);
@@ -1228,6 +1233,12 @@ function ArticleList({ onToast }: Props) {
                 reportError(e);
               }
             },
+          },
+          {
+            icon: "trash",
+            label: t("dedup.deleteDigest"),
+            danger: true,
+            onClick: () => setConfirmDeleteDigestId(a.id),
           },
           { separator: true },
         ] as MenuEntry[])
@@ -1568,6 +1579,19 @@ function ArticleList({ onToast }: Props) {
                   ? t("dedup.runningShort")
                   : t("dedup.buttonShort")}
               </span>
+            </button>
+          )}
+          {query.kind === "aiDedup" && (
+            <button
+              type="button"
+              className="list-action-btn"
+              disabled={cleaningDigests}
+              title={t("dedup.cleanReadConfirmTitle")}
+              aria-label={t("dedup.cleanReadBtn")}
+              onClick={() => setConfirmCleanReadDigests(true)}
+            >
+              <Icon name="trash" size={11} />
+              <span>{t("dedup.cleanReadBtn")}</span>
             </button>
           )}
           {!timelineMode && (
@@ -2054,6 +2078,82 @@ function ArticleList({ onToast }: Props) {
           danger={false}
           onConfirm={() => void markAll()}
           onClose={() => setConfirmMarkAll(false)}
+        />
+      )}
+
+      {confirmDeleteDigestId != null && (
+        <ConfirmDialog
+          title={t("dedup.deleteConfirmTitle")}
+          message={t("dedup.deleteConfirmMessage")}
+          confirmLabel={t("dedup.deleteDigest")}
+          onConfirm={() => {
+            const targetId = confirmDeleteDigestId;
+            void (async () => {
+              try {
+                const removed = await api.dedupDeleteDigest(targetId);
+                if (removed > 0) {
+                  actions.refreshAfterBulk();
+                  void qc.invalidateQueries({
+                    queryKey: ["dedup-digest-stats"],
+                  });
+                  useDedupJob.getState().mergedDigestRemoved(targetId);
+                  useUi.getState().removeBackStackEntries([targetId]);
+                  if (useUi.getState().selectedArticleId === targetId) {
+                    openArticle(null);
+                  }
+                  onToast(t("dedup.deletedToast"));
+                }
+              } catch (e) {
+                reportError(e);
+              }
+            })();
+          }}
+          onClose={() => setConfirmDeleteDigestId(null)}
+        />
+      )}
+
+      {confirmCleanReadDigests && (
+        <ConfirmDialog
+          title={t("dedup.cleanReadConfirmTitle")}
+          message={t("dedup.cleanReadConfirmMessage")}
+          confirmLabel={t("dedup.cleanReadBtn")}
+          onConfirm={() => {
+            void (async () => {
+              setCleaningDigests(true);
+              try {
+                const res = await api.dedupCleanupDigests("read");
+                if (res.removedCount > 0) {
+                  actions.refreshAfterBulk();
+                  void qc.invalidateQueries({
+                    queryKey: ["dedup-digest-stats"],
+                  });
+                  useDedupJob
+                    .getState()
+                    .mergedDigestsRemoved(res.removedArticleIds);
+                  useUi
+                    .getState()
+                    .removeBackStackEntries(res.removedArticleIds);
+                  const selectedId = useUi.getState().selectedArticleId;
+                  if (
+                    selectedId != null &&
+                    res.removedArticleIds.includes(selectedId)
+                  ) {
+                    openArticle(null);
+                  }
+                  onToast(
+                    t("dedup.cleanupDoneToast", { count: res.removedCount }),
+                  );
+                } else {
+                  onToast(t("dedup.cleanupNoneToast"));
+                }
+              } catch (e) {
+                reportError(e);
+              } finally {
+                setCleaningDigests(false);
+              }
+            })();
+          }}
+          onClose={() => setConfirmCleanReadDigests(false)}
         />
       )}
 

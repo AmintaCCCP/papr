@@ -1,0 +1,290 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { EINK_BOUNDS, type EinkAmbientPreset, useEinkMode } from "../einkMode";
+import { registerOverlayEscape } from "../lib/overlay";
+import { clampAxis } from "../lib/viewport";
+
+const POPOVER_WIDTH = 312;
+const VIEWPORT_MARGIN = 10;
+
+export default function EinkControlPopover() {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const brightnessId = useId();
+  const warmthId = useId();
+
+  const enabled = useEinkMode((s) => s.enabled);
+  const ambient = useEinkMode((s) => s.ambient);
+  const brightness = useEinkMode((s) => s.brightness);
+  const warmth = useEinkMode((s) => s.warmth);
+  const monoImages = useEinkMode((s) => s.monoImages);
+
+  const toggleEnabled = useEinkMode((s) => s.toggleEnabled);
+  const setEnabled = useEinkMode((s) => s.setEnabled);
+  const setAmbient = useEinkMode((s) => s.setAmbient);
+  const setBrightness = useEinkMode((s) => s.setBrightness);
+  const setWarmth = useEinkMode((s) => s.setWarmth);
+  const setMonoImages = useEinkMode((s) => s.setMonoImages);
+  const reset = useEinkMode((s) => s.reset);
+
+  const [pos, setPos] = useState<{ left: number; top: number }>(() => ({
+    left: VIEWPORT_MARGIN,
+    top: 52,
+  }));
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const updatePosition = () => {
+      const anchor = anchorRef.current;
+      const pop = popRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const width = pop?.offsetWidth || POPOVER_WIDTH;
+      const height = pop?.offsetHeight || 360;
+      const left = clampAxis(
+        rect.right - width,
+        width,
+        window.innerWidth,
+        VIEWPORT_MARGIN,
+      );
+      const top = clampAxis(
+        rect.bottom + 8,
+        height,
+        window.innerHeight,
+        VIEWPORT_MARGIN,
+      );
+      setPos({ left, top });
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    const pop = popRef.current;
+    const ro =
+      typeof ResizeObserver !== "undefined" && pop
+        ? new ResizeObserver(updatePosition)
+        : null;
+    if (ro && pop) ro.observe(pop);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      ro?.disconnect();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const unregisterEscape = registerOverlayEscape(() => {
+      setOpen(false);
+      anchorRef.current?.focus();
+    });
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popRef.current?.contains(target)) return;
+      if (anchorRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown, true);
+    return () => {
+      unregisterEscape();
+      document.removeEventListener("mousedown", onPointerDown, true);
+    };
+  }, [open]);
+
+  const ambientOptions: Array<{
+    value: EinkAmbientPreset;
+    label: string;
+    hint: string;
+  }> = [
+    {
+      value: "window",
+      label: t("eink.ambientWindow"),
+      hint: t("eink.ambientWindowHint"),
+    },
+    {
+      value: "sunlight",
+      label: t("eink.ambientSunlight"),
+      hint: t("eink.ambientSunlightHint"),
+    },
+    {
+      value: "lamp",
+      label: t("eink.ambientLamp"),
+      hint: t("eink.ambientLampHint"),
+    },
+  ];
+
+  const handleSelectAmbient = (preset: EinkAmbientPreset) => {
+    if (!enabled) setEnabled(true);
+    setAmbient(preset);
+  };
+
+  return (
+    <>
+      <button
+        ref={anchorRef}
+        type="button"
+        className={`tb-btn tb-eink ${open || enabled ? "on" : ""}`}
+        title={t("eink.toolbarButton")}
+        aria-label={t("eink.toolbarButton")}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        data-eink-active={enabled ? "true" : "false"}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <svg
+          width={16}
+          height={16}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <rect x="4" y="3" width="16" height="18" rx="2.5" />
+          <line x1="8" y1="8" x2="16" y2="8" />
+          <line x1="8" y1="12" x2="16" y2="12" />
+          <line x1="8" y1="16" x2="13" y2="16" />
+        </svg>
+        {enabled && <span className="eink-btn-dot" aria-hidden="true" />}
+      </button>
+
+      {open && (
+        <div
+          ref={popRef}
+          className="eink-pop"
+          data-papr-overlay="popover"
+          role="dialog"
+          aria-label={t("eink.popoverTitle")}
+          style={{ left: pos.left, top: pos.top }}
+        >
+          <div className="eink-pop-head">
+            <div className="eink-pop-title-wrap">
+              <span className="eink-pop-title">{t("eink.popoverTitle")}</span>
+              <span className="eink-pop-subtitle">
+                {t("eink.popoverSubtitle")}
+              </span>
+            </div>
+            <button type="button" className="eink-pop-reset" onClick={reset}>
+              {t("eink.reset")}
+            </button>
+          </div>
+
+          <div className="eink-switch-row">
+            <div className="eink-switch-copy">
+              <span className="eink-switch-label">{t("eink.enableLabel")}</span>
+              <span className="eink-switch-hint">{t("eink.enableHint")}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enabled}
+              aria-label={t("eink.enableLabel")}
+              className="eink-switch"
+              onClick={toggleEnabled}
+            >
+              <span className="eink-switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className={`eink-section ${enabled ? "" : "is-muted"}`}>
+            <div className="eink-label-row">
+              <span>{t("eink.ambientLabel")}</span>
+            </div>
+            <div className="eink-presets">
+              {ambientOptions.map((opt) => {
+                const active = ambient === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    data-eink-ambient-btn={opt.value}
+                    aria-pressed={active}
+                    title={opt.hint}
+                    className={`eink-preset-btn ${active ? "on" : ""}`}
+                    onClick={() => handleSelectAmbient(opt.value)}
+                  >
+                    <span
+                      className="eink-preset-swatch"
+                      data-swatch={opt.value}
+                      aria-hidden="true"
+                    />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className={`eink-section ${enabled ? "" : "is-muted"}`}>
+            <label htmlFor={brightnessId} className="eink-label-row">
+              <span>{t("eink.frontlightBrightness")}</span>
+              <span className="eink-val">{brightness}%</span>
+            </label>
+            <input
+              id={brightnessId}
+              type="range"
+              className="eink-range"
+              aria-label={t("eink.frontlightBrightness")}
+              min={EINK_BOUNDS.brightness.min}
+              max={EINK_BOUNDS.brightness.max}
+              step={1}
+              value={brightness}
+              onChange={(e) => {
+                if (!enabled) setEnabled(true);
+                setBrightness(Number(e.target.value));
+              }}
+            />
+          </div>
+
+          <div className={`eink-section ${enabled ? "" : "is-muted"}`}>
+            <label htmlFor={warmthId} className="eink-label-row">
+              <span>{t("eink.frontlightWarmth")}</span>
+              <span className="eink-val">{warmth}%</span>
+            </label>
+            <input
+              id={warmthId}
+              type="range"
+              className="eink-range"
+              aria-label={t("eink.frontlightWarmth")}
+              min={EINK_BOUNDS.warmth.min}
+              max={EINK_BOUNDS.warmth.max}
+              step={1}
+              value={warmth}
+              onChange={(e) => {
+                if (!enabled) setEnabled(true);
+                setWarmth(Number(e.target.value));
+              }}
+            />
+            <div className="eink-scale-hints" aria-hidden="true">
+              <span>{t("eink.warmthCool")}</span>
+              <span>{t("eink.warmthWarm")}</span>
+            </div>
+          </div>
+
+          <div className={`eink-switch-row ${enabled ? "" : "is-muted"}`}>
+            <div className="eink-switch-copy">
+              <span className="eink-switch-label">
+                {t("eink.monoImagesLabel")}
+              </span>
+              <span className="eink-switch-hint">
+                {t("eink.monoImagesHint")}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={monoImages}
+              aria-label={t("eink.monoImagesLabel")}
+              className="eink-switch"
+              onClick={() => setMonoImages(!monoImages)}
+            >
+              <span className="eink-switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
