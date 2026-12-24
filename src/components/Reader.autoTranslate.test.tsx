@@ -514,4 +514,74 @@ describe("Reader auto-translate switching and completion stability", () => {
       "中文译文。",
     );
   });
+
+  it("recovers to translated mode when Channel done lands after the grace window", async () => {
+    h.articles.set(
+      1,
+      h.makeArticle(1, "Article One", "<p>Original English text.</p>"),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(deferredJobs.has(1)).toBe(true);
+    });
+    const job = deferredJobs.get(1);
+    expect(job).toBeDefined();
+    if (!job) return;
+
+    await act(async () => {
+      job.emit({ type: "start", data: { total: 1 } });
+      job.emit({
+        type: "batch",
+        data: {
+          done: 1,
+          html: "<p>迟到的英文译文。</p>",
+          blocks: [{ key: "b0", html: "<p>迟到的英文译文。</p>" }],
+        },
+      });
+    });
+
+    // invoke resolves before Channel `done`; wait past the grace window so the
+    // job leaves `translating` without a terminal error.
+    await act(async () => {
+      job.resolve();
+      await new Promise((r) => setTimeout(r, 260));
+    });
+
+    await act(async () => {
+      h.articles.set(
+        1,
+        h.makeArticle(1, "Article One", "<p>Original English text.</p>", {
+          translatedHtml: "<p>迟到的英文译文。</p>",
+          translatedLang: "zh",
+          translatedTitle: "文章一",
+          translatedBlocks: [{ key: "b0", html: "<p>迟到的英文译文。</p>" }],
+        }),
+      );
+      job.emit({
+        type: "done",
+        data: {
+          html: "<p>迟到的英文译文。</p>",
+          blocks: [{ key: "b0", html: "<p>迟到的英文译文。</p>" }],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector(".article-body")?.textContent).toContain(
+        "迟到的英文译文。",
+      );
+      const buttons = container.querySelectorAll(".tr-seg button");
+      expect(buttons[1]?.getAttribute("aria-pressed")).toBe("true");
+    });
+  });
 });

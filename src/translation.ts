@@ -10,7 +10,11 @@ import { useUi } from "./store";
 import { reportError } from "./toast";
 import type { TranslatedBlock } from "./types";
 
-export type JobStatus = "translating" | "done" | "error";
+/** `"aborted"` is a non-terminal state: the IPC call returned without a `done`
+ *  event yet, so the reader stops waiting — but a late `done` may still arrive
+ *  and flip the job back to `"done"`. Only a rejected call or a `discarded`
+ *  event is a terminal `"error"`. */
+export type JobStatus = "translating" | "done" | "error" | "aborted";
 
 export interface TranslationJob {
   status: JobStatus;
@@ -185,9 +189,14 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
             settleTimer = setTimeout(() => {
               settleTimer = null;
               if (settled) return;
+              // `invoke` resolving without a `done` event means the channel
+              // hasn't drained *yet* — the run may still finish, so this is not
+              // terminal. Mark the job "aborted" (the reader leaves the
+              // translating state) while keeping the job record alive so a late
+              // `done` can still land its html and flip it back to "done".
               patchIfCurrent(articleId, token, (j) =>
                 j.status === "translating"
-                  ? { ...j, html: "", blocks: {}, title: "", status: "error" }
+                  ? { ...j, html: "", blocks: {}, title: "", status: "aborted" }
                   : j,
               );
             }, 200);

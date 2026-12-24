@@ -2499,7 +2499,7 @@ function Reader({ onToast }: Props) {
       setTranslationMode("original");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, job?.status, jobForTarget?.status]);
+  }, [id, job?.status, jobForTarget?.status, cachedValid]);
 
   // With an "extracted" open mode in effect, a summary-only feed item is
   // upgraded to the full page the moment it's opened, so the reader never

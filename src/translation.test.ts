@@ -113,7 +113,7 @@ describe("useTranslationJobs completion ordering", () => {
     unsub();
   });
 
-  it("marks the job as error after the grace window if invoke resolves without done or discarded", async () => {
+  it("leaves the job recoverable after the grace window if invoke resolves without done or discarded", async () => {
     useTranslationJobs.getState().translate(43, "zh", "llm");
     const call = h.calls[0];
     call.emit({
@@ -128,10 +128,42 @@ describe("useTranslationJobs completion ordering", () => {
 
     vi.advanceTimersByTime(250);
     const job = useTranslationJobs.getState().jobs[43];
-    expect(job?.status).toBe("error");
+    // Non-terminal: the reader stops waiting, but a late `done` can still land.
+    expect(job?.status).toBe("aborted");
     expect(job?.html).toBe("");
     expect(job?.blocks).toEqual({});
     expect(job?.title).toBe("");
+
+    call.emit({
+      type: "title",
+      data: { title: "迟到的标题" },
+    });
+    call.emit({
+      type: "done",
+      data: {
+        html: "<p>迟到的译文</p>",
+        blocks: [{ key: "b0", html: "<p>迟到的译文</p>" }],
+      },
+    });
+    const recovered = useTranslationJobs.getState().jobs[43];
+    expect(recovered?.status).toBe("done");
+    expect(recovered?.title).toBe("迟到的标题");
+    expect(recovered?.html).toBe("<p>迟到的译文</p>");
+    expect(recovered?.blocks).toEqual({ b0: "<p>迟到的译文</p>" });
+  });
+
+  it("treats a rejected call or discarded run as terminal error", async () => {
+    useTranslationJobs.getState().translate(45, "zh", "llm");
+    const rejected = h.calls[0];
+    rejected.reject(new Error("boom"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useTranslationJobs.getState().jobs[45]?.status).toBe("error");
+
+    useTranslationJobs.getState().translate(46, "zh", "llm");
+    const discarded = h.calls[1];
+    discarded.emit({ type: "discarded" });
+    expect(useTranslationJobs.getState().jobs[46]?.status).toBe("error");
   });
 
   it("ignores a stale grace timer when a forced re-translation supersedes the run", async () => {
