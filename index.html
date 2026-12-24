@@ -13,31 +13,9 @@
          boot splash on screen for the whole timeout. -->
 
     <!-- Apply the saved theme before the first paint so startup never
-         flashes the wrong colours while the app bundle loads. -->
-    <script>
-      (function () {
-        try {
-          var d = document.documentElement;
-          // Resolve the boot-splash light/dark. Prefer the current `mode`
-          // (light | dark | system), falling back to the legacy `theme` key,
-          // and default to "system" for a fresh install. "system" follows the
-          // OS via prefers-color-scheme so a dark-OS user never flashes light.
-          var mode =
-            localStorage.getItem("mode") ||
-            localStorage.getItem("theme") ||
-            "system";
-          var dark =
-            mode === "dark" ||
-            (mode === "system" &&
-              !!window.matchMedia &&
-              window.matchMedia("(prefers-color-scheme: dark)").matches);
-          d.dataset.theme = dark ? "dark" : "light";
-          d.dataset.density = localStorage.getItem("density") || "cozy";
-          var lng = localStorage.getItem("language");
-          if (lng) d.lang = lng;
-        } catch (e) {}
-      })();
-    </script>
+         flashes the wrong colours while the app bundle loads. Served as a
+         same-origin static script to comply with strict `script-src 'self'`. -->
+    <script src="/boot-theme.js"></script>
     <!-- Boot styles: a themed splash shown until React has mounted. They
          exist before the app stylesheet loads, so there is no FOUC. -->
     <style>
