@@ -24,6 +24,9 @@ import type {
   CustomScriptConfig,
   CustomScriptListResponse,
   CustomScriptPreviewResponse,
+  DedupCleanupMode,
+  DedupCleanupResult,
+  DedupDigestStats,
   DedupEvent,
   DiscoveryResult,
   EmbeddingIndexStatus,
@@ -89,6 +92,9 @@ import type {
   TriageFilter,
   TriageProgressEvent,
   UndoDedupResult,
+  WebxtractEngineInfo,
+  WebxtractEngineStatus,
+  WebxtractEngineUpdateInfo,
 } from "./types";
 
 // ── folders ──
@@ -796,6 +802,30 @@ export function dedupUndoRun(runId: string): Promise<UndoDedupResult> {
   return invoke("dedup_undo_run", { runId });
 }
 
+/** Permanently delete a single AI-merged digest article without restoring its
+ *  original sources to unread. */
+export function dedupDeleteDigest(mergedArticleId: number): Promise<number> {
+  return invoke("dedup_delete_digest", { mergedArticleId });
+}
+
+/** Bulk-clean AI-merged digests (`read` / `expired` / `all`), always keeping
+ *  starred, read-later, highlighted, and topic-milestone digests. */
+export function dedupCleanupDigests(
+  mode: DedupCleanupMode,
+  opts?: { days?: number; readOnly?: boolean },
+): Promise<DedupCleanupResult> {
+  return invoke("dedup_cleanup_digests", {
+    mode,
+    days: opts?.days ?? null,
+    readOnly: opts?.readOnly ?? null,
+  });
+}
+
+/** Summary counts of AI-merged digest articles currently stored in the library. */
+export function dedupDigestStats(): Promise<DedupDigestStats> {
+  return invoke("dedup_digest_stats");
+}
+
 /** Translate the article body into `lang` using `engine` (`llm` / `google` /
  *  `deepl` / `bing`). Progress is reported per batch over `onEvent` (start →
  *  batch* → done); the full result is also persisted and returned via the final
@@ -874,6 +904,25 @@ export const engineInstallBrowser = () =>
 export const engineUninstallBrowser = () =>
   invoke<RsshubEngineInfo>("engine_uninstall_browser");
 export const engineUninstall = () => invoke<void>("engine_uninstall");
+
+export const webxtractEngineStatus = () =>
+  invoke<WebxtractEngineStatus>("webxtract_engine_status");
+export const webxtractEngineCheckUpdate = (useCnMirror: boolean) =>
+  invoke<WebxtractEngineUpdateInfo>("webxtract_engine_check_update", {
+    useCnMirror,
+  });
+export const webxtractEngineInstallOrUpdate = (
+  useCnMirror: boolean,
+  targetVersion?: string,
+) =>
+  invoke<WebxtractEngineInfo>("webxtract_engine_install_or_update", {
+    useCnMirror,
+    targetVersion: targetVersion ?? null,
+  });
+export const webxtractEngineUninstall = () =>
+  invoke<void>("webxtract_engine_uninstall");
+export const extractFulltextDeep = (articleId: number) =>
+  invoke<string>("extract_fulltext_deep", { articleId });
 
 // ── settings ──
 export const getSetting = (key: string) =>

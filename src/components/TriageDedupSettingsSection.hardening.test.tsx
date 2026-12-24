@@ -9,6 +9,16 @@ const h = vi.hoisted(() => ({
   getSetting: vi.fn<(k: string) => Promise<string | null>>(async () => null),
   setSetting: vi.fn<(k: string, v: string) => Promise<void>>(async () => {}),
   triageListInterestSignals: vi.fn(async () => []),
+  dedupDigestStats: vi.fn(async () => ({
+    total: 0,
+    unread: 0,
+    read: 0,
+    protected: 0,
+  })),
+  dedupCleanupDigests: vi.fn(async () => ({
+    removedCount: 0,
+    removedArticleIds: [] as number[],
+  })),
   reportError: vi.fn(),
   invoke: vi.fn(async () => ({
     version: 1,
@@ -31,6 +41,8 @@ vi.mock("../api", async (importOriginal) => {
     getSetting: h.getSetting,
     setSetting: h.setSetting,
     triageListInterestSignals: h.triageListInterestSignals,
+    dedupDigestStats: h.dedupDigestStats,
+    dedupCleanupDigests: h.dedupCleanupDigests,
     listFolders: vi.fn(async () => []),
     listFeeds: vi.fn(async () => []),
     refreshTray: vi.fn(async () => {}),
@@ -41,6 +53,8 @@ vi.mock("../toast", () => ({
   reportError: h.reportError,
 }));
 
+import { useDedupJob } from "../dedup";
+import { useUi } from "../store";
 import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
 
 describe("TriageDedupSettingsSection hardening", () => {
@@ -49,6 +63,16 @@ describe("TriageDedupSettingsSection hardening", () => {
     h.getSetting.mockReset().mockResolvedValue(null);
     h.setSetting.mockReset().mockResolvedValue(undefined);
     h.triageListInterestSignals.mockReset().mockResolvedValue([]);
+    h.dedupDigestStats.mockReset().mockResolvedValue({
+      total: 0,
+      unread: 0,
+      read: 0,
+      protected: 0,
+    });
+    h.dedupCleanupDigests.mockReset().mockResolvedValue({
+      removedCount: 0,
+      removedArticleIds: [],
+    });
     h.reportError.mockReset();
   });
 
@@ -208,5 +232,128 @@ describe("TriageDedupSettingsSection hardening", () => {
     } finally {
       window.removeEventListener("papr:open-triage-criteria", onOpen);
     }
+  });
+
+  it("persists AI digest retention settings, disables read-only on forever, and rolls back on error", async () => {
+    h.getSetting.mockImplementation(async (key) => {
+      if (key === "dedup_retention_days") return "14";
+      if (key === "dedup_retention_read_only") return "1";
+      return null;
+    });
+    h.dedupDigestStats.mockResolvedValue({
+      total: 5,
+      unread: 2,
+      read: 3,
+      protected: 1,
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const retentionSelect = getByLabelText(
+      i18n.t("dedup.retentionLabel"),
+    ) as HTMLSelectElement;
+    const readOnlyToggle = getByLabelText(
+      i18n.t("dedup.retentionReadOnlyLabel"),
+    ) as HTMLInputElement;
+
+    await waitFor(() => {
+      expect(retentionSelect.disabled).toBe(false);
+      expect(retentionSelect.value).toBe("14");
+      expect(readOnlyToggle.checked).toBe(true);
+    });
+
+    // Switch to "forever" -> persists and disables read-only toggle & clean-expired button.
+    fireEvent.change(retentionSelect, { target: { value: "forever" } });
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "dedup_retention_days",
+        "forever",
+      );
+      expect(readOnlyToggle.disabled).toBe(true);
+      expect(
+        (
+          getByRole("button", {
+            name: i18n.t("dedup.cleanExpiredBtn"),
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+    });
+
+    // Persistence failure rolls back to last saved value ("forever").
+    h.setSetting.mockRejectedValueOnce(new Error("io error"));
+    fireEvent.change(retentionSelect, { target: { value: "7" } });
+    await waitFor(() => {
+      expect(h.reportError).toHaveBeenCalledTimes(1);
+      expect(retentionSelect.value).toBe("forever");
+    });
+  });
+
+  it("confirms and executes bulk AI digest cleanup, pruning selection and toasting count", async () => {
+    h.dedupDigestStats.mockResolvedValue({
+      total: 4,
+      unread: 1,
+      read: 3,
+      protected: 1,
+    });
+    h.dedupCleanupDigests.mockResolvedValue({
+      removedCount: 2,
+      removedArticleIds: [501, 502],
+    });
+    useUi.setState({ selectedArticleId: 501, readerBackStack: [] });
+    useDedupJob.setState({
+      phase: "done",
+      runId: "r-clean",
+      firstMergedArticleId: 501,
+      mergedArticleIds: [501, 502, 503],
+    });
+
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole, queryByRole } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={onToast} />
+      </QueryClientProvider>,
+    );
+
+    const cleanReadBtn = getByRole("button", {
+      name: i18n.t("dedup.cleanReadBtn"),
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(cleanReadBtn.disabled).toBe(false));
+
+    // Open ConfirmDialog and cancel -> no IPC call.
+    fireEvent.click(cleanReadBtn);
+    expect(getByRole("alertdialog")).toBeTruthy();
+    fireEvent.click(getByRole("button", { name: i18n.t("common.cancel") }));
+    expect(queryByRole("alertdialog")).toBeNull();
+    expect(h.dedupCleanupDigests).not.toHaveBeenCalled();
+
+    // Open ConfirmDialog again and confirm -> runs cleanup and updates UI state.
+    fireEvent.click(cleanReadBtn);
+    const dialog = getByRole("alertdialog");
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent === i18n.t("dedup.cleanReadBtn"),
+    );
+    expect(confirmBtn).toBeTruthy();
+    fireEvent.click(confirmBtn!);
+
+    await waitFor(() => {
+      expect(h.dedupCleanupDigests).toHaveBeenCalledWith("read", undefined);
+      expect(useUi.getState().selectedArticleId).toBeNull();
+      expect(useDedupJob.getState().mergedArticleIds).toEqual([503]);
+      expect(useDedupJob.getState().firstMergedArticleId).toBe(503);
+      expect(onToast).toHaveBeenCalledWith(
+        i18n.t("dedup.cleanupDoneToast", { count: 2 }),
+      );
+    });
+    useDedupJob.getState().dismissBanner();
   });
 });

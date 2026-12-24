@@ -111,6 +111,7 @@ import type {
   RuleOperator,
   RulePreview,
   RuleRewrite,
+  WebxtractEngineUpdateInfo,
 } from "../types";
 import {
   RULE_ACTIONS,
@@ -2715,6 +2716,282 @@ function RsshubEngineGroup() {
           )}
         </Row>
       )}
+    </div>
+  );
+}
+
+const WEBXTRACT_CN_MIRROR_KEY = "papr-webxtract-cn-mirror";
+
+type WebxtractAction = null | "install" | "update" | "check" | "uninstall";
+
+let webxtractPendingAction: WebxtractAction = null;
+const webxtractActionListeners = new Set<() => void>();
+
+function setWebxtractPendingAction(next: WebxtractAction) {
+  webxtractPendingAction = next;
+  for (const fn of webxtractActionListeners) fn();
+}
+
+const subscribeWebxtractPendingAction = (fn: () => void) => {
+  webxtractActionListeners.add(fn);
+  return () => {
+    webxtractActionListeners.delete(fn);
+  };
+};
+const getWebxtractPendingAction = () => webxtractPendingAction;
+
+function useWebxtractPendingAction(): WebxtractAction {
+  return useSyncExternalStore(
+    subscribeWebxtractPendingAction,
+    getWebxtractPendingAction,
+    getWebxtractPendingAction,
+  );
+}
+
+type WebxtractUpdateResult = {
+  mirror: boolean;
+  info: WebxtractEngineUpdateInfo;
+} | null;
+
+let webxtractUpdateResult: WebxtractUpdateResult = null;
+const webxtractUpdateListeners = new Set<() => void>();
+
+function setWebxtractUpdateResult(next: WebxtractUpdateResult) {
+  webxtractUpdateResult = next;
+  for (const fn of webxtractUpdateListeners) fn();
+}
+
+const subscribeWebxtractUpdateResult = (fn: () => void) => {
+  webxtractUpdateListeners.add(fn);
+  return () => {
+    webxtractUpdateListeners.delete(fn);
+  };
+};
+const getWebxtractUpdateResult = () => webxtractUpdateResult;
+
+function useWebxtractUpdateResult(): WebxtractUpdateResult {
+  return useSyncExternalStore(
+    subscribeWebxtractUpdateResult,
+    getWebxtractUpdateResult,
+    getWebxtractUpdateResult,
+  );
+}
+
+function WebxtractEngineGroup() {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const status = useQuery({
+    queryKey: ["webxtract-engine"],
+    queryFn: api.webxtractEngineStatus,
+  });
+  const enabledSetting = usePersistedSetting<boolean>({
+    settingKey: "webxtract_enabled",
+    defaultValue: false,
+    parse: (raw) => {
+      const v = raw.trim().toLowerCase();
+      return v === "true" || v === "1" || v === "yes" || v === "on";
+    },
+    serialize: (val) => (val ? "true" : "false"),
+  });
+  const [cnMirror, setCnMirror] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(WEBXTRACT_CN_MIRROR_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const updateResult = useWebxtractUpdateResult();
+  const busyAction = useWebxtractPendingAction();
+
+  const info = status.data?.info ?? null;
+  const installed = status.data?.installed ?? false;
+  const busy = busyAction !== null;
+  const updateInfo =
+    updateResult?.mirror === cnMirror ? updateResult.info : null;
+
+  const refresh = () =>
+    qc.invalidateQueries({ queryKey: ["webxtract-engine"] });
+
+  const toggleCnMirror = (next: boolean) => {
+    setCnMirror(next);
+    setWebxtractUpdateResult(null);
+    try {
+      localStorage.setItem(WEBXTRACT_CN_MIRROR_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const runAction = async (
+    kind: NonNullable<typeof busyAction>,
+    fn: () => Promise<void>,
+  ) => {
+    if (webxtractPendingAction !== null) return;
+    setWebxtractPendingAction(kind);
+    try {
+      await fn();
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setWebxtractPendingAction(null);
+    }
+  };
+
+  const installOrUpdate = () => {
+    if (!status.isSuccess) return;
+    void runAction(installed ? "update" : "install", async () => {
+      await api.webxtractEngineInstallOrUpdate(
+        cnMirror,
+        updateInfo?.latestVersion,
+      );
+      setWebxtractUpdateResult(null);
+      await refresh();
+    });
+  };
+
+  const checkUpdate = () =>
+    runAction("check", async () => {
+      const res = await api.webxtractEngineCheckUpdate(cnMirror);
+      setWebxtractUpdateResult({ mirror: cnMirror, info: res });
+    });
+
+  const uninstall = () =>
+    runAction("uninstall", async () => {
+      await api.webxtractEngineUninstall();
+      setWebxtractUpdateResult(null);
+      await refresh();
+    });
+
+  const engineDesc = (() => {
+    if (busyAction === "install" || busyAction === "update") {
+      return t("settings.webxtract.installingHint");
+    }
+    if (status.isError) return t("settings.webxtract.statusError");
+    if (status.isPending) return t("settings.webxtract.statusLoading");
+    if (!installed) return t("settings.webxtract.notInstalledDesc");
+    const state = t(
+      status.data?.running
+        ? "settings.webxtract.running"
+        : "settings.webxtract.idle",
+    );
+    return info?.sharedBun
+      ? `${state} · ${t("settings.webxtract.sharedBunTag")}`
+      : state;
+  })();
+
+  return (
+    <div className="settings-group" style={{ marginBottom: 18 }}>
+      <h3 className="settings-group-title">{t("settings.webxtract.title")}</h3>
+      <p className="settings-group-desc">{t("settings.webxtract.desc")}</p>
+      <Row
+        label={t("settings.webxtract.enableLabel")}
+        desc={t("settings.webxtract.enableDesc")}
+      >
+        <Toggle
+          checked={enabledSetting.value}
+          disabled={enabledSetting.saving}
+          onChange={(next) => void enabledSetting.commit(next)}
+        />
+      </Row>
+      <Row
+        label={
+          installed
+            ? t("settings.webxtract.version", {
+                webxtract: info?.webxtractVersion ?? "",
+                bun: info?.bunVersion ?? "",
+              })
+            : t("settings.webxtract.notInstalled")
+        }
+        desc={engineDesc}
+      >
+        <div
+          style={{
+            display: "flex",
+            gap: 8,
+            alignItems: "center",
+            flexWrap: "wrap",
+            justifyContent: "flex-end",
+          }}
+        >
+          {installed ? (
+            <>
+              {updateInfo && !updateInfo.updateAvailable && (
+                <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                  {t("settings.webxtract.upToDate")}
+                </span>
+              )}
+              {updateInfo?.updateAvailable && (
+                <button
+                  type="button"
+                  className="s-btn primary"
+                  disabled={busy}
+                  onClick={installOrUpdate}
+                >
+                  <Icon name="arrow-down" size={12} />
+                  {t(
+                    busyAction === "update"
+                      ? "settings.webxtract.updating"
+                      : "settings.webxtract.updateTo",
+                    { version: updateInfo.latestVersion },
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                className="s-btn"
+                disabled={busy}
+                onClick={checkUpdate}
+              >
+                <Icon name="refresh" size={12} />
+                {t(
+                  busyAction === "check"
+                    ? "settings.webxtract.checking"
+                    : "settings.webxtract.checkUpdate",
+                )}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                title={t("settings.webxtract.uninstall")}
+                aria-label={t("settings.webxtract.uninstall")}
+                disabled={busy}
+                onClick={uninstall}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </>
+          ) : status.isError ? (
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => void status.refetch()}
+            >
+              <Icon name="refresh" size={12} />
+              {t("settings.webxtract.statusRetry")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="s-btn primary"
+              disabled={busy || status.isPending}
+              onClick={installOrUpdate}
+            >
+              <Icon name="arrow-down" size={12} />
+              {t(
+                busyAction === "install"
+                  ? "settings.webxtract.installing"
+                  : "settings.webxtract.install",
+              )}
+            </button>
+          )}
+        </div>
+      </Row>
+      <Row
+        label={t("settings.webxtract.cnMirrorLabel")}
+        desc={t("settings.webxtract.cnMirrorDesc")}
+      >
+        <Toggle checked={cnMirror} disabled={busy} onChange={toggleCnMirror} />
+      </Row>
     </div>
   );
 }
@@ -5395,6 +5672,7 @@ function ParsersSection({
         </div>
       </div>
       <RsshubEngineGroup />
+      <WebxtractEngineGroup />
       {configuring && (
         <ParserSettingsModal
           parserKey={configuring}

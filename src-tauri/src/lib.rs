@@ -135,8 +135,13 @@ pub fn run() {
             // The local RSSHub engine root lives next to the database; the
             // route marketplace installs engine archives into it and the
             // refresh scheduler spawns the engine from here.
+            let rsshub_root = app.path().app_data_dir()?.join("rsshub-engine");
             let engine = std::sync::Arc::new(ingestion::rsshub::engine::EngineManager::new(
-                app.path().app_data_dir()?.join("rsshub-engine"),
+                rsshub_root.clone(),
+            ));
+            let webxtract = std::sync::Arc::new(extraction::WebxtractEngineManager::new(
+                app.path().app_data_dir()?.join("webxtract-engine"),
+                vec![papr_core::bun_runtime::bun_bin(&rsshub_root)],
             ));
             // Snapshot the state the tray menu needs (read before the
             // connection moves behind the async mutex).
@@ -181,6 +186,7 @@ pub fn run() {
                 scripts_dir,
                 http,
                 engine,
+                webxtract,
                 embeddings,
                 media_cache,
             ));
@@ -483,6 +489,9 @@ pub fn run() {
             commands::ai_dedup_articles,
             commands::dedup_undo_merge,
             commands::dedup_undo_run,
+            commands::dedup_delete_digest,
+            commands::dedup_cleanup_digests,
+            commands::dedup_digest_stats,
             commands::ai_translate,
             commands::translate_article_preview,
             commands::storage_stats,
@@ -571,6 +580,11 @@ pub fn run() {
             commands::engine_install_browser,
             commands::engine_uninstall_browser,
             commands::engine_uninstall,
+            commands::webxtract_engine_status,
+            commands::webxtract_engine_check_update,
+            commands::webxtract_engine_install_or_update,
+            commands::webxtract_engine_uninstall,
+            commands::extract_fulltext_deep,
             commands::mcp_get_status,
             commands::mcp_connect_client,
             commands::mcp_get_config_snippet,
@@ -613,7 +627,11 @@ pub fn run() {
                 mcp_server::stop_server_sync(app_handle);
                 yt_embed::stop_server_sync(app_handle);
                 let engine = app_handle.state::<AppState>().engine.clone();
-                tauri::async_runtime::block_on(engine.shutdown());
+                let webxtract = app_handle.state::<AppState>().webxtract.clone();
+                tauri::async_runtime::block_on(async move {
+                    engine.shutdown().await;
+                    webxtract.shutdown().await;
+                });
             }
         });
 }

@@ -3083,6 +3083,32 @@ function Reader({ onToast }: Props) {
     }
   }, [a, undoingMerge, actions, onToast, t]);
 
+  // Permanently delete this merged digest without restoring its originals to unread.
+  const [deletingDigest, setDeletingDigest] = useState(false);
+  const [confirmDeleteDigest, setConfirmDeleteDigest] = useState(false);
+  const handleDeleteDigest = useCallback(async () => {
+    if (!a || deletingDigest) return;
+    const digestId = a.id;
+    setDeletingDigest(true);
+    try {
+      const removed = await api.dedupDeleteDigest(digestId);
+      if (removed > 0) {
+        actions.refreshAfterBulk();
+        void qc.invalidateQueries({ queryKey: ["dedup-digest-stats"] });
+        useDedupJob.getState().mergedDigestRemoved(digestId);
+        useUi.getState().removeBackStackEntries([digestId]);
+        if (useUi.getState().selectedArticleId === digestId) {
+          useUi.getState().openArticle(null);
+        }
+        onToast(t("dedup.deletedToast"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setDeletingDigest(false);
+    }
+  }, [a, deletingDigest, actions, qc, onToast, t]);
+
   const ytUrlId = extractYoutubeId(a?.url ?? null);
   const ytId = a?.sourceType === "youtube" ? ytUrlId : null;
   const isYoutubeArticle = Boolean(ytId || ytUrlId);
@@ -4864,14 +4890,25 @@ function Reader({ onToast }: Props) {
                   <Icon name="layers" size={13} />{" "}
                   {t("dedup.mergedBanner", { count: a.mergedSources.length })}
                 </span>
-                <button
-                  type="button"
-                  className="reader-merged-undo"
-                  disabled={undoingMerge}
-                  onClick={handleUndoMerge}
-                >
-                  {t("dedup.undoMerge")}
-                </button>
+                <div className="reader-merged-actions">
+                  <button
+                    type="button"
+                    className="reader-merged-undo"
+                    disabled={undoingMerge || deletingDigest}
+                    onClick={handleUndoMerge}
+                  >
+                    {t("dedup.undoMerge")}
+                  </button>
+                  <button
+                    type="button"
+                    className="reader-merged-delete"
+                    disabled={undoingMerge || deletingDigest}
+                    aria-label={t("dedup.deleteDigest")}
+                    onClick={() => setConfirmDeleteDigest(true)}
+                  >
+                    {t("dedup.deleteDigest")}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -5746,6 +5783,18 @@ function Reader({ onToast }: Props) {
             deletePodcastDownloadMut.mutate(confirmDeleteDownload.articleId);
           }}
           onClose={() => setConfirmDeleteDownload(null)}
+        />
+      )}
+
+      {confirmDeleteDigest && (
+        <ConfirmDialog
+          title={t("dedup.deleteConfirmTitle")}
+          message={t("dedup.deleteConfirmMessage")}
+          confirmLabel={t("dedup.deleteDigest")}
+          onConfirm={() => {
+            void handleDeleteDigest();
+          }}
+          onClose={() => setConfirmDeleteDigest(false)}
         />
       )}
 

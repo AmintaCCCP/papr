@@ -172,6 +172,27 @@ export interface RsshubEngineUpdateInfo {
   updateAvailable: boolean;
 }
 
+/** What webxtract_engine_status reports (mirrors extraction::WebxtractEngineStatus). */
+export interface WebxtractEngineInfo {
+  version: string;
+  webxtractVersion: string;
+  bunVersion: string;
+  installedAt: string;
+  sharedBun: boolean;
+}
+export interface WebxtractEngineStatus {
+  installed: boolean;
+  running: boolean;
+  port: number | null;
+  sharedBun: boolean;
+  info: WebxtractEngineInfo | null;
+}
+export interface WebxtractEngineUpdateInfo {
+  currentVersion: string | null;
+  latestVersion: string;
+  updateAvailable: boolean;
+}
+
 /** Payload for add_newsletter_source (mirrors commands::NewsletterInput). */
 export interface NewsletterInput {
   title: string | null;
@@ -973,6 +994,23 @@ export type DedupEvent =
 export interface UndoDedupResult {
   removedMergedCount: number;
   restoredArticleIds: number[];
+}
+
+/** Bulk cleanup mode for AI-merged digests (mirrors models::DedupCleanupMode). */
+export type DedupCleanupMode = "read" | "expired" | "all";
+
+/** Result of bulk AI-merged digest cleanup (mirrors models::DedupCleanupResult). */
+export interface DedupCleanupResult {
+  removedCount: number;
+  removedArticleIds: number[];
+}
+
+/** Summary counts of AI-merged digests (mirrors models::DedupDigestStats). */
+export interface DedupDigestStats {
+  total: number;
+  unread: number;
+  read: number;
+  protected: number;
 }
 
 // ── AI routing, budget & usage (mirrors models::{AiSlotConfig, AiRoutingConfigDto, …}) ──
