@@ -720,4 +720,64 @@ describe("AIBriefingView", () => {
       useToasts.getState().toasts.some((t) => /resurface/i.test(t.text)),
     ).toBe(true);
   });
+
+  it("localizes coded stream errors and disables history selection buttons while streaming", async () => {
+    await i18n.changeLanguage("zh");
+    const saved: AiBriefing = {
+      id: 41,
+      title: "Morning Digest · 1d",
+      scopeLabel: "All",
+      days: 1,
+      content: "## Existing Briefing",
+      articleCount: 2,
+      createdAt: "2026-12-22 08:00:00",
+    };
+    h.aiListBriefings.mockResolvedValue([saved]);
+
+    let emit!: (e: { type: string; data?: string }) => void;
+    let resolveRun!: (v: AiBriefing | null) => void;
+    h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+      emit = onToken;
+      return new Promise<AiBriefing | null>((res) => {
+        resolveRun = res;
+      });
+    });
+
+    const { container } = renderBriefingView();
+    await waitFor(() =>
+      expect(
+        container.querySelector(".briefing-history-select"),
+      ).not.toBeNull(),
+    );
+
+    const historyBtn = container.querySelector(
+      ".briefing-history-select",
+    ) as HTMLButtonElement;
+    expect(historyBtn.disabled).toBe(false);
+    expect(historyBtn.getAttribute("aria-disabled")).toBe("false");
+
+    const genBtn = container.querySelector(
+      ".briefing-controls .s-btn.primary",
+    ) as HTMLButtonElement;
+    fireEvent.click(genBtn);
+    await waitFor(() => expect(emit).toBeDefined());
+
+    // History button is disabled during streaming
+    expect(historyBtn.disabled).toBe(true);
+    expect(historyBtn.getAttribute("aria-disabled")).toBe("true");
+
+    await act(async () => {
+      emit({ type: "error", data: "aiIncompleteResponse" });
+      resolveRun(null);
+    });
+
+    await waitFor(() => {
+      expect(h.toastError).toHaveBeenCalledWith(
+        i18n.t("error.aiIncompleteResponse"),
+      );
+      expect(historyBtn.disabled).toBe(false);
+      expect(historyBtn.getAttribute("aria-disabled")).toBe("false");
+    });
+    await i18n.changeLanguage("en");
+  });
 });
