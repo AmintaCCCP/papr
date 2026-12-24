@@ -37,13 +37,13 @@
 <br />
 
 > [!NOTE]
-> **关于本仓库**：本仓库是开源项目 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 的个人维护衍生版本，在原版基线上持续打造面向个人阅读、听播客与知识沉淀的完整体验。欢迎自由下载、使用与二次修改；**本仓库仅供个人维护，暂不接收外部 Issue 与 PR**，通用问题与建议请前往上游仓库反馈。
+> **Fork 声明**：本仓库是 [Papr](https://github.com/l0ng-ai/papr) 的个人 fork，基于上游 v0.16.1 构建，定位为 Folo 等付费阅读器高级功能的自托管、独立替代方案。欢迎自由使用、fork 与二次修改。**本 fork 仅供个人维护，不接收外部 Issue 与 PR**——通用 Bug 与功能建议请前往上游仓库 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 反馈。
 
 ---
 
 ## 为什么选择 Papr
 
-信息越来越多，但安静阅读的地方越来越少。Papr 希望重新把专注与掌控感交还给读者：
+信息越来越多，但安静阅读的地方越来越少。上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新，本 fork 在同一基线上持续活跃构建，希望重新把专注与掌控感交还给读者：
 
 - **数据始终属于你** —— 所有订阅、文章、划线与笔记保存在本地 SQLite 数据库，无需注册账号，断网也能畅读。
 - **跨设备无缝协同** —— 桌面原生客户端、手机扫码即用的局域网 PWA、浏览器订阅扩展与 AI 助手共享同一座本地资料库。
@@ -55,6 +55,8 @@
 | **移动端 Web + PWA** | 手机扫码直连桌面本地库，随时双语阅读、划线批注、听播客精读并实时同步播放进度。 |
 | **浏览器扩展** | 零权限自动嗅探网页 RSS/Atom/JSON 源与 YouTube/Reddit/Mastodon，一键唤起桌面端订阅。 |
 | **AI 客户端 & CLI** | 通过内置 MCP 服务与 `papr` 命令行，让 Claude、Cursor、Codex 等 AI 工具直接帮你查阅订阅库。 |
+
+**继承自上游（v0.16.1 基线）、开箱即用的能力**：订阅源与文件夹（OPML）、Smart Views 智能视图、自动打标、全文提取、内联 AI 摘要 / 问文章 / digest、音频播放器、FreshRSS / Miniflux / Google Reader 同步、按链接去重、浏览器扩展，以及面向 Agent 的 `papr-cli`。在此基线之上，本 fork 持续扩展了下方各项核心体验。
 
 ---
 
@@ -171,6 +173,30 @@
 
 ---
 
+## Fork vs 上游
+
+本 fork 完整继承上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（v0.16.1）的全部能力，下表汇总关键新增与增强：
+
+| 能力 | 上游 l0ng-ai/papr | 本 fork |
+| --- | --- | --- |
+| 桌面阅读器、Smart Views、自动打标、全文提取、同步、CLI、浏览器扩展 | ✅ | ✅ 完整继承并持续打磨 |
+| 阅读视觉、主题与正文提取（5 套精选主题、独立墨水屏模式、双语对照、本地字体、升级提取 + 可选 `webxtract`） | ⚠️ 仅基础主题与提取 | ✅ 全面升级 |
+| 播客发现、结构化章节、离线下载缓存、双语字幕、精读工作台、本地/云端 ASR 与 Cloud TTS 朗读 | ⚠️ 仅基础音频播放 | ✅ 完整听读与朗读体验 |
+| YouTube 字幕提取、内联文稿栏、停靠迷你播放器与原生子窗口播放 | ❌ | ✅ 内置支持 |
+| 高亮库、FSRS 间隔复习、离线金句海报工坊、PDF / Markdown 导出与图片一键保存 | ❌ | ✅ 内置支持 |
+| AI 去重合并（语义级 + 跨语言预聚类 + 摘要删除/批量清理/自动保留策略） | ❌（仅按链接去重） | ✅ 智能合并与摘要管理 |
+| 关注话题、四层标准无损 AI 分诊（含低分自适应复核）与批量分诊工具栏 | ❌ | ✅ 内置支持 |
+| 混合语义搜索（CJK trigram FTS5 + ONNX / Ollama RRF） | ⚠️ 仅基础 FTS | ✅ 混合语义检索 |
+| 定时/语音 AI 简报（漏日补跑 / Webhook 与邮件投递）、全局助手、Ollama 与预算护栏 | ⚠️ 仅基础摘要/问答 | ✅ 全面增强 |
+| 八标签添加源、Bluesky / GitHub / ArXiv / Bilibili 智能网址识别、CSS 选择器抓源、自定义脚本、健康审计与规则引擎 | ❌ | ✅ 内置支持 |
+| X / 小红书 / 快手内置解析器、本地 RSSHub 引擎与路由市场 | ❌ | ✅ 内置支持 |
+| 11 项内置导出连接器（Notion / SiYuan / AnkiConnect / Obsidian / Eagle 等）与自定义 Webhook | ❌ | ✅ 内置支持 |
+| 离线媒体缓存、后台全文预取与零服务器 WebDAV / 云文件夹增量同步 | ❌ | ✅ 内置支持 |
+| 局域网移动端 Web + PWA（双语对照、高亮批注、播客精读同步、AI 简报/去重） | ❌ | ✅ 内置支持 |
+| AI 客户端一键接入与内置 MCP 服务器（`stdio` + Streamable HTTP） | ❌ | ✅ 内置支持 |
+
+---
+
 ## 快速上手
 
 ### 1. 下载安装
@@ -272,8 +298,10 @@ npx skills add https://github.com/AmintaCCCP/papr/tree/main/skills/papr-rss
 
 ---
 
-## 致谢与许可证
+## 致谢
 
-本仓库基于上游开源项目 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT）持续构建，衷心感谢上游作者打下的出色基础。
+本 fork 基于上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT）v0.16.1 构建，感谢上游作者打造的出色底座。
 
-本项目基于 [MIT License](LICENSE) 开源。
+## 许可证
+
+[MIT](LICENSE)

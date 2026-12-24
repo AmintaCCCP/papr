@@ -37,13 +37,13 @@ Bring your articles, podcasts, videos, research papers, and daily briefings into
 <br />
 
 > [!NOTE]
-> **About this fork**: This repository is a personally maintained fork of [l0ng-ai/papr](https://github.com/l0ng-ai/papr), continuously evolving on top of the original baseline into a complete, self-hosted reading, podcast, and knowledge companion. You are welcome to download, use, fork, and adapt it freely. **This fork is maintained for personal use only — external issues and pull requests are not accepted.** For general bugs or feature ideas, please visit the upstream repository.
+> **Fork Notice**: This repository is a personal fork of [Papr](https://github.com/l0ng-ai/papr), built on upstream v0.16.1 as a self-hosted, independent alternative to premium features of paid readers such as Folo. You are welcome to use, fork, and adapt it for your own workflow. **This fork is maintained for personal use only — external issues and pull requests are not accepted.** For general bugs or feature suggestions, please head to the upstream repository [l0ng-ai/papr](https://github.com/l0ng-ai/papr).
 
 ---
 
 ## Why Papr
 
-There has never been more to read — and fewer calm places to read it. Papr is built to give you back focus and ownership:
+There has never been more to read — and fewer calm places to read it. Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) stopped updating after v0.16.1, and this fork continues actively building on that same baseline to give you back focus and ownership:
 
 - **Your library stays yours** — Every feed, article, highlight, and note lives in a local SQLite database on your machine. No account, no mandatory cloud, and smooth offline reading.
 - **Seamless across your devices** — A native desktop app, a QR-paired mobile PWA over LAN, a zero-permission browser extension, and AI companions all share the exact same local library.
@@ -55,6 +55,8 @@ There has never been more to read — and fewer calm places to read it. Papr is 
 | **Mobile Web + PWA** | Scan a QR code from your phone to read, highlight, study podcasts with synced playback progress, and catch up on AI briefings straight from your desktop library. |
 | **Browser Extension** | Zero-permission feed detector for RSS/Atom/JSON, YouTube, Reddit, and Mastodon with one-click subscribe into Papr. |
 | **AI Clients & CLI** | Built-in MCP server and token-efficient `papr` CLI so Claude, Cursor, Codex, and other AI tools can search and read your feeds on demand. |
+
+**Inherited from upstream (v0.16.1 baseline), out of the box**: feeds & folders (OPML), Smart Views, auto-tagging, full-text extraction, inline AI summary / ask-the-article / digest, an audio player, FreshRSS / Miniflux / Google Reader sync, link-based dedup, a browser extension, and the agent-facing `papr-cli`. On top of that foundation, this fork adds the core experiences below.
 
 ---
 
@@ -171,6 +173,30 @@ From blogs and newsletters to social feeds, preprints, and custom scripts, gathe
 
 ---
 
+## Fork vs Upstream
+
+This fork fully inherits every capability from upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (v0.16.1). The table below summarizes the key additions and upgrades:
+
+| Capability | Upstream l0ng-ai/papr | This fork |
+| --- | --- | --- |
+| Desktop reader, Smart Views, auto-tagging, full-text extraction, sync, CLI, browser extension | ✅ | ✅ Fully inherited & refined |
+| Themes, reading & extraction (5 curated themes, optional E-Ink mode, bilingual view, local font picker, upgraded extraction + optional `webxtract`) | ⚠️ Basic themes & extraction | ✅ Upgraded end to end |
+| Podcast discovery, structured RSS chapters, offline cache, bilingual subtitles, study workspace, local/cloud ASR & Cloud TTS read-aloud | ⚠️ Basic audio player only | ✅ Full listen-and-read & TTS |
+| YouTube caption extractor, inline transcript bar, docked mini-player & native Webview player | ❌ | ✅ Built in |
+| Highlights library, FSRS spaced repetition, offline Quote Poster Studio, PDF / Markdown export & image save | ❌ | ✅ Built in |
+| AI dedup & merge (semantic + cross-lingual pre-clustering + digest deletion, batch cleanup & auto-retention) | ❌ (link-based dedup only) | ✅ Smart merge & management |
+| Topics, 4-layer non-destructive AI triage (with adaptive low-score revote) & bulk triage toolbar | ❌ | ✅ Built in |
+| Hybrid semantic search (CJK trigram FTS5 + ONNX / Ollama RRF) | ⚠️ Basic FTS only | ✅ Hybrid semantic search |
+| Scheduled & spoken AI briefings (backfill / Webhook & email delivery), global assistant, Ollama & budget guardrails | ⚠️ Basic summary / Q&A | ✅ Enhanced end to end |
+| 8-tab Add Source, Bluesky / GitHub / ArXiv / Bilibili URL normalizers, CSS selector feeds, custom scripts, feed health & rule engine | ❌ | ✅ Built in |
+| Built-in X / Xiaohongshu / Kuaishou parsers, local RSSHub engine & route marketplace | ❌ | ✅ Built in |
+| 11 built-in export connectors (Notion / SiYuan / AnkiConnect / Obsidian / Eagle, etc.) & custom webhooks | ❌ | ✅ Built in |
+| Offline media cache, background full-text prefetch & zero-server WebDAV / cloud-folder delta sync | ❌ | ✅ Built in |
+| LAN Mobile Web + PWA (bilingual mode, highlights, podcast study sync, AI briefing/dedup) | ❌ | ✅ Built in |
+| One-click AI Clients setup & built-in MCP server (`stdio` + Streamable HTTP) | ❌ | ✅ Built in |
+
+---
+
 ## Quick Start
 
 ### 1. Download & Install
@@ -272,8 +298,10 @@ For crate layout, module responsibilities, and data flows, see [docs/architectur
 
 ---
 
-## Acknowledgments & License
+## Acknowledgments
 
-Built on top of the open-source [l0ng-ai/papr](https://github.com/l0ng-ai/papr) project (MIT) — many thanks to the upstream author for the solid foundation.
+This fork is built on upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (MIT), baselined at v0.16.1 — thanks to the upstream author for the excellent foundation.
 
-Licensed under the [MIT License](LICENSE).
+## License
+
+[MIT](LICENSE)
