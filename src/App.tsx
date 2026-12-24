@@ -47,6 +47,7 @@ import {
   systemPrefersDark,
   useUi,
 } from "./store";
+import { getThemePreset } from "./themes";
 import { reportError, toast as toastApi, useToasts } from "./toast";
 import type { ArticleQuery, ArticleSummary, Feed } from "./types";
 
@@ -111,6 +112,66 @@ const ACCENTS: Record<
       ink: "#8CC4FF",
     },
   },
+  "ink-workbench": {
+    light: {
+      accent: "#111111",
+      soft: "rgba(17, 17, 17, 0.06)",
+      ink: "#111111",
+    },
+    dark: {
+      accent: "#E8E8E4",
+      soft: "rgba(232, 232, 228, 0.11)",
+      ink: "#F0F0EC",
+    },
+  },
+  "frosted-bento": {
+    light: {
+      accent: "#2563EB",
+      soft: "rgba(37, 99, 235, 0.11)",
+      ink: "#1D4ED8",
+    },
+    dark: {
+      accent: "#60A5FA",
+      soft: "rgba(96, 165, 250, 0.18)",
+      ink: "#93C5FD",
+    },
+  },
+  "broadsheet-print": {
+    light: {
+      accent: "#9A3B26",
+      soft: "rgba(154, 59, 38, 0.10)",
+      ink: "#7D2C1B",
+    },
+    dark: {
+      accent: "#DF7A5E",
+      soft: "rgba(223, 122, 94, 0.18)",
+      ink: "#F0A28B",
+    },
+  },
+  "botanical-study": {
+    light: {
+      accent: "#2D6A4F",
+      soft: "rgba(45, 106, 79, 0.11)",
+      ink: "#1E4D38",
+    },
+    dark: {
+      accent: "#6AC298",
+      soft: "rgba(106, 194, 152, 0.16)",
+      ink: "#96DBB8",
+    },
+  },
+  "obsidian-nocturne": {
+    light: {
+      accent: "#8C5819",
+      soft: "rgba(140, 88, 25, 0.11)",
+      ink: "#6E4310",
+    },
+    dark: {
+      accent: "#D99B52",
+      soft: "rgba(217, 155, 82, 0.16)",
+      ink: "#E8B87D",
+    },
+  },
 };
 
 // Native window backing per (palette, mode). The webview is made non-opaque in
@@ -118,11 +179,16 @@ const ACCENTS: Record<
 // the strip the webview hasn't repainted yet. Each mirrors that theme's
 // `--reader` (the widest pane, and the edge a resize is dragged from) so the
 // strip blends. Keep in lockstep with `--reader` / `--resize-backing` in
-// styles.css and the cold-start match in lib.rs.
+// styles.css / themePresets.css and the cold-start match in lib.rs.
 const BACKING: Record<Palette, Record<ResolvedMode, string>> = {
   paper: { light: "#FBF9F3", dark: "#1D1E1F" },
   frost: { light: "#FFFFFF", dark: "#1D1F23" },
   contrast: { light: "#FFFFFF", dark: "#000000" },
+  "ink-workbench": { light: "#F7F7F6", dark: "#161615" },
+  "frosted-bento": { light: "#EAEFF6", dark: "#10151F" },
+  "broadsheet-print": { light: "#FAF6EE", dark: "#211C17" },
+  "botanical-study": { light: "#FCFDFB", dark: "#19231E" },
+  "obsidian-nocturne": { light: "#F6F2EA", dark: "#1C2026" },
 };
 
 // "#RRGGBB" → [r, g, b]. Used to hand the native backing colour to the
@@ -155,9 +221,11 @@ export default function App() {
   const effectiveMode: ResolvedMode =
     mode === "system" ? (systemDark ? "dark" : "light") : mode;
   const readerFont = useUi((s) => s.readerFont);
+  const readerFontCustomized = useUi((s) => s.readerFontCustomized);
   const readerCustomFont = useUi((s) => s.readerCustomFont);
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
+  const readerLeadingCustomized = useUi((s) => s.readerLeadingCustomized);
   const readerWidth = useUi((s) => s.readerWidth);
   const readerParagraphGap = useUi((s) => s.readerParagraphGap);
   const readerLetterSpacing = useUi((s) => s.readerLetterSpacing);
@@ -246,6 +314,7 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.palette = palette;
+    root.dataset.themePreset = palette;
     root.dataset.mode = effectiveMode;
     root.dataset.density = density;
     // Keep the backend's pre-paint copy on the *resolved* mode, so an OS scheme
@@ -338,14 +407,23 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement.style;
-    const font = READER_FONTS[readerFont];
+    const preset = getThemePreset(palette);
+    const effectiveFont =
+      !readerFontCustomized && preset.recommendedTypography?.readerFont
+        ? preset.recommendedTypography.readerFont
+        : readerFont;
+    const effectiveLeading =
+      !readerLeadingCustomized && preset.recommendedTypography?.readerLeading
+        ? preset.recommendedTypography.readerLeading
+        : readerLeading;
+    const font = READER_FONTS[effectiveFont];
     root.setProperty(
       "--reader-font",
-      resolveReaderFontStack(readerFont, readerCustomFont),
+      resolveReaderFontStack(effectiveFont, readerCustomFont),
     );
     root.setProperty("--reader-font-adjust", font.adjust);
     root.setProperty("--reader-size", `${readerSize}px`);
-    root.setProperty("--reader-leading", String(readerLeading / 100));
+    root.setProperty("--reader-leading", String(effectiveLeading / 100));
     root.setProperty("--reader-width", `${readerWidth}px`);
     root.setProperty(
       "--reader-paragraph-gap",
@@ -361,10 +439,13 @@ export default function App() {
       readerAlign === "justify" ? "auto" : "manual",
     );
   }, [
+    palette,
     readerFont,
+    readerFontCustomized,
     readerCustomFont,
     readerSize,
     readerLeading,
+    readerLeadingCustomized,
     readerWidth,
     readerParagraphGap,
     readerLetterSpacing,

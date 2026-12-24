@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STYLES_PATH = path.join(ROOT, "src/styles.css");
+const EXTRA_STYLES_PATHS = [path.join(ROOT, "src/themePresets.css")];
 const SRC_DIR = path.join(ROOT, "src");
 
 // Valid CSS hex color lengths: #RGB, #RGBA, #RRGGBB, #RRGGBBAA. Requiring a
@@ -52,6 +53,7 @@ const RUNTIME_VARS = new Set([
 // (palette surface definitions) and `src/lib/qrcode.ts` (QR quiet zone).
 const RAW_HEX_ALLOWLIST = new Set([
   "src/App.tsx",
+  "src/themes.ts",
   "src/lib/qrcode.ts",
   "src/lib/feedMeta.ts",
   "src/lib/integrations.ts",
@@ -59,7 +61,11 @@ const RAW_HEX_ALLOWLIST = new Set([
   "src/lib/quotePosterCanvas.ts",
 ]);
 
-const WHITE_HEX_ALLOWLIST = new Set(["src/App.tsx", "src/lib/qrcode.ts"]);
+const WHITE_HEX_ALLOWLIST = new Set([
+  "src/App.tsx",
+  "src/themes.ts",
+  "src/lib/qrcode.ts",
+]);
 
 // Third-party brand logo badge hex colors in SettingsDialog.tsx (Feedly,
 // Inoreader, FreshRSS, Miniflux, RSSHub) — never `#fff` or semantic status colors.
@@ -452,46 +458,58 @@ function walkSourceFiles(dir) {
 export function analyzeDesignTokens({
   css,
   cssPath = "src/styles.css",
+  extraStyles = [],
   files,
 }) {
   const errors = [];
 
-  const cleanCss = stripCssComments(css);
-  const themeRanges = findThemeDefinitionRanges(cleanCss);
-  const cssLineAt = lineLocator(cleanCss);
+  const stylesheets = [
+    { path: cssPath, clean: stripCssComments(css) },
+    ...extraStyles.map((s) => ({
+      path: s.cssPath,
+      clean: stripCssComments(s.css),
+    })),
+  ];
 
-  // 1. Collect all declared CSS custom properties from styles.css. Only match
-  // actual declaration positions (start of file, after `{` or `;`) so BEM-style
-  // selectors like `.foo--bar:hover` cannot masquerade as token declarations.
+  // 1. Collect all declared CSS custom properties from all stylesheets. Only
+  // match actual declaration positions (start of file, after `{` or `;`) so
+  // BEM-style selectors like `.foo--bar:hover` cannot masquerade as tokens.
   const declaredVars = new Set();
-  for (const match of cleanCss.matchAll(
-    /(?:^|[;{])\s*(--[a-zA-Z0-9-]+)\s*:/g,
-  )) {
-    declaredVars.add(match[1]);
-  }
-
-  // 2. Check styles.css for undefined var(--*) and disallowed hex literals
-  for (const match of cleanCss.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
-    const name = match[1];
-    if (!declaredVars.has(name) && !RUNTIME_VARS.has(name)) {
-      errors.push(
-        `${cssPath}:${cssLineAt(match.index)}: undefined CSS custom property ${name}`,
-      );
+  for (const sheet of stylesheets) {
+    for (const match of sheet.clean.matchAll(
+      /(?:^|[;{])\s*(--[a-zA-Z0-9-]+)\s*:/g,
+    )) {
+      declaredVars.add(match[1]);
     }
   }
-  for (const match of hexMatches(cleanCss)) {
-    if (isIndexInRanges(themeRanges, match.index)) continue;
-    const hex = match[0];
-    const lower = hex.toLowerCase();
-    const lineNo = cssLineAt(match.index);
-    if (isWhiteHex(lower)) {
-      errors.push(
-        `${cssPath}:${lineNo}: hardcoded ${hex} outside theme definitions (use var(--on-accent) or var(--favicon-surface))`,
-      );
-    } else {
-      errors.push(
-        `${cssPath}:${lineNo}: hardcoded hex color ${hex} outside theme definitions`,
-      );
+
+  // 2. Check each stylesheet for undefined var(--*) and disallowed hex literals
+  for (const sheet of stylesheets) {
+    const themeRanges = findThemeDefinitionRanges(sheet.clean);
+    const cssLineAt = lineLocator(sheet.clean);
+
+    for (const match of sheet.clean.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
+      const name = match[1];
+      if (!declaredVars.has(name) && !RUNTIME_VARS.has(name)) {
+        errors.push(
+          `${sheet.path}:${cssLineAt(match.index)}: undefined CSS custom property ${name}`,
+        );
+      }
+    }
+    for (const match of hexMatches(sheet.clean)) {
+      if (isIndexInRanges(themeRanges, match.index)) continue;
+      const hex = match[0];
+      const lower = hex.toLowerCase();
+      const lineNo = cssLineAt(match.index);
+      if (isWhiteHex(lower)) {
+        errors.push(
+          `${sheet.path}:${lineNo}: hardcoded ${hex} outside theme definitions (use var(--on-accent) or var(--favicon-surface))`,
+        );
+      } else {
+        errors.push(
+          `${sheet.path}:${lineNo}: hardcoded hex color ${hex} outside theme definitions`,
+        );
+      }
     }
   }
 
@@ -563,15 +581,22 @@ export function analyzeDesignTokens({
 
 export function checkDesignTokens({
   stylesPath = STYLES_PATH,
+  extraStylesPaths = EXTRA_STYLES_PATHS,
   srcDir = SRC_DIR,
 } = {}) {
   const css = fs.readFileSync(stylesPath, "utf8");
   const cssPath = path.relative(ROOT, stylesPath).split(path.sep).join("/");
+  const extraStyles = extraStylesPaths
+    .filter((p) => fs.existsSync(p))
+    .map((p) => ({
+      css: fs.readFileSync(p, "utf8"),
+      cssPath: path.relative(ROOT, p).split(path.sep).join("/"),
+    }));
   const files = walkSourceFiles(srcDir).map((filePath) => ({
     rel: path.relative(ROOT, filePath).split(path.sep).join("/"),
     content: fs.readFileSync(filePath, "utf8"),
   }));
-  return analyzeDesignTokens({ css, cssPath, files });
+  return analyzeDesignTokens({ css, cssPath, extraStyles, files });
 }
 
 function isDirectInvocation() {
