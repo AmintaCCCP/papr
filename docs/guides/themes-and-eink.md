@@ -1,0 +1,116 @@
+# 精选阅读主题与 E-Ink 墨水屏模式指南（Themes & E-Ink）
+
+本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制，以及 300 PPI Carta 墨水屏阅读模式：
+1. **三套经典主题与五套精选阅读主题（Curated Themes）**（`src/themes.ts`）
+2. **macOS 原生窗口背板同步（`set_native_backing`）**（`src-tauri/src/backing.rs`）
+3. **E-Ink 墨水屏光学仿真模式与悬浮控制面板**（`src/einkMode.ts`、`src/components/EinkControlPopover.tsx`）
+
+---
+
+## 1. 概述与设计原则
+
+- **零闪烁、零割裂的阅读环境**：精选主题不仅替换配色变量，还同步协同字族（无衬线 / 衬线）、行高、正文容器布局与 macOS 原生窗口底色，避免窗口缩放或切换明暗模式时出现刺眼白边。
+- **物理级 E-Ink 光学调光**：E-Ink 模式并非简单的「灰度滤镜」，而是通过环境光预设、前光亮度（Brightness）、色温（Warmth）、微纸纹颗粒（Grain）与哑光单色配图（Monochrome Images）的组合 CSS 光学层，还原 300 PPI Carta 电子纸的柔和观感。
+
+---
+
+## 2. 主题切换与 E-Ink 光学渲染链路
+
+```mermaid
+flowchart LR
+    subgraph ThemeFlow["主题与原生背板同步（themes.ts + backing.rs）"]
+        PICK["用户选择主题<br/>3 套经典 + 5 套精选"] --> VARS["写入 CSS Token<br/>floor / sidebar / list / reader<br/>accent / ink / hair / layout"]
+        VARS --> MAC{"运行在 macOS？"}
+        MAC -->|"是"| BACK["调用 set_native_backing(hex)<br/>WKWebView drawsBackground=false / setOpaque=false<br/>setUnderPageBackgroundColor + CALayer + NSWindow.backgroundColor"]
+        MAC -->|"否"| NOOP["跨平台安全空操作（No-op）"]
+    end
+
+    subgraph EinkFlow["E-Ink 光学模型（einkMode.ts + EinkControlPopover.tsx）"]
+        STATE["持久化状态 papr-eink-mode-v1<br/>enabled / ambient / brightness(0..100)<br/>warmth(0..100) / monoImages"] --> CALC["computeEinkOpticalVars()"]
+        CALC --> CSS["注入 7 个光学 CSS 变量<br/>--eink-frontlight-brightness / warmth<br/>--eink-dim-opacity / --eink-boost-opacity<br/>--eink-warm-opacity / --eink-cool-opacity<br/>--eink-grain-opacity"]
+        CALC --> ATTRS["同步根元素属性<br/>data-eink='on'<br/>data-eink-ambient='window|sunlight|lamp'<br/>data-eink-mono-images"]
+    end
+```
+
+---
+
+## 3. 经典主题与 5 套精选阅读主题（`src/themes.ts`）
+
+Papr 提供 **3 套经典主题**（`paper`、`frost`、`contrast`）以及 **5 套精选阅读主题（Curated Themes）**。每套主题通过 `ThemePreviewSwatch` 描述完整 8 维预览令牌（`floor`、`sidebar`、`list`、`reader`、`accent`、`ink`、`hair`、`layout`）：
+
+| 主题 ID | 布局风格（`layout`） | 排版特征 | 明暗倾向 | 适用阅读场景 |
+| --- | --- | --- | --- | --- |
+| **`ink-workbench`** | `cards` | 无衬线（Sans）· 基准字重 `185` | 浅色优先 | 卡片式工作台，适合高频信息流筛选与多栏快速扫读 |
+| **`frosted-bento`** | `bento` | 无衬线（Sans）· 基准字重 `170` | 浅色优先 | 现代便当盒分区与轻磨砂层次，兼顾列表密度与阅读专注 |
+| **`broadsheet-print`** | `broadsheet` | 衬线（Serif）· 基准字重 `175` | 浅色优先 | 传统大报印刷版式，适合深度长文、评论专栏与周报阅读 |
+| **`botanical-study`** | `botanical` | 衬线（Serif）· 基准字重 `175` | 浅色优先 | 温润暖纸与自然绿意点缀，降低长时间阅读的视觉疲劳 |
+| **`obsidian-nocturne`** | `nocturne` | 衬线（Serif）· 基准字重 `175` | **`darkFirst: true`**（深色优先） | 夜间低眩光沉浸阅读，柔和对比度保护暗光环境视力 |
+
+### 3.1 macOS 原生窗口背板同步（`src-tauri/src/backing.rs`）
+
+在 macOS 上调整窗口尺寸时，如果 `WKWebView` 与底层 `NSWindow` 底色不一致，窗口边缘容易出现白色撕裂或闪烁。Papr 在主题切换时调用 `set_native_backing` 完成多层原生背景同步：
+
+1. 将 `WKWebView` 的 `drawsBackground` 设为 `false`、`setOpaque` 设为 `false`，并设置 `setUnderPageBackgroundColor`；
+2. 沿视图层级向上同步 `CALayer.backgroundColor` 直至 `contentView`（显式止步于 `NSThemeFrame` 之前，不破坏系统标题栏与圆角阴影）；
+3. 同步更新 `NSWindow.backgroundColor` 为当前主题主底色。
+4. 在 Windows 与 Linux 平台上，该命令安全降级为无副作用空操作（No-op）。
+
+---
+
+## 4. E-Ink 墨水屏阅读模式（`src/einkMode.ts`）
+
+### 4.1 持久化状态与环境光预设
+
+E-Ink 模式配置保存在 `localStorage` 的 **`EINK_STORAGE_KEY = "papr-eink-mode-v1"`** 键下，默认状态为：
+
+```ts
+DEFAULT_EINK_STATE = {
+  enabled: false,
+  ambient: "window", // 可选: "window" | "sunlight" | "lamp"
+  brightness: 80,    // 范围: 0..100
+  warmth: 25,        // 范围: 0..100
+  monoImages: true,  // 哑光单色配图
+}
+```
+
+三种环境光预设对应不同的纸纹颗粒强度（`--eink-grain-opacity`）：
+
+| 预设值（`ambient`） | 纸纹颗粒不透明度（`grain`） | 视觉观感 |
+| --- | --- | --- |
+| **`window`**（自然窗光，默认） | `0.052` | 柔和日光散射，均衡纸感与清晰度 |
+| **`sunlight`**（强日光） | `0.048` | 高对比度清晰文字，更轻的颗粒叠加 |
+| **`lamp`**（夜间台灯） | `0.056` | 偏暖护眼纸面质感，适合暗光环境 |
+
+### 4.2 光学变量数学模型（`computeEinkOpticalVars`）
+
+`computeEinkOpticalVars(state)` 将用户的亮度与色温滑块实时映射为 **7 个 CSS 自定义属性**，并通过 `data-eink="on"`、`data-eink-ambient` 和 `data-eink-mono-images` 挂载到文档根元素：
+
+- **基础前光变量**：`--eink-frontlight-brightness` 与 `--eink-frontlight-warmth`，并计算亮度衰减因子 `brightnessFactor = 0.55 + (brightness / 100) * 0.45`。
+- **前光亮度双段曲线（以 `75%` 为枢轴）**：
+  - `brightness <= 75`：计算压暗遮罩 `--eink-dim-opacity`（上限 `0.24`），`--eink-boost-opacity = 0`；
+  - `brightness > 75`：计算提亮高光 `--eink-boost-opacity`（上限 `0.14`），`--eink-dim-opacity = 0`。
+- **冷暖色温双段曲线（以 `30%` 为枢轴）**：
+  - `warmth > 30`：计算暖色前光 `--eink-warm-opacity`（上限 `0.22 * brightnessFactor`），`--eink-cool-opacity = 0`；
+  - `warmth < 30`：计算冷色前光 `--eink-cool-opacity`（上限 `0.085 * brightnessFactor`），`--eink-warm-opacity = 0`。
+- **纸面微颗粒**：`--eink-grain-opacity` 取自当前 `ambient` 预设值。
+
+### 4.3 快捷控制面板（`EinkControlPopover.tsx`）
+
+点击顶部工具栏的墨水屏图标可展开悬浮控制面板，无需离开当前阅读文章即可实时调节：
+- **总开关（Enable）**：一键开启或退出 E-Ink 光学层；
+- **环境光预设（Ambient Presets）**：在 `window` / `sunlight` / `lamp` 之间切换；
+- **前光亮度与色温滑块（`0..100`）**：实时驱动 `computeEinkOpticalVars` 无卡顿预览；
+- **哑光单色配图（Monochrome Images）**：开启后将文章插图转为柔和单色纸面反差；
+- **重置（Reset）**：一键恢复至 `DEFAULT_EINK_STATE` 推荐值。
+
+---
+
+## 5. 常见故障排查
+
+| 症状 | 常见原因 | 排查与解决方法 |
+| --- | --- | --- |
+| 开启 E-Ink 模式后文章插图变成黑白，想临时看原图颜色 | 默认开启了 `monoImages: true`（哑光单色配图） | 打开顶部工具栏的 E-Ink 控制面板，关闭「哑光单色配图」开关即可恢复彩色插图 |
+| E-Ink 模式下画面过暗或偏黄 | 亮度滑块低于 `75%`（压暗层生效）或色温高于 `30%`（暖光层生效） | 在 `EinkControlPopover` 中将亮度回调至 `80`、色温回调至 `25`，或直接点击 **Reset** 恢复默认值 |
+| 切换到 `obsidian-nocturne` 后感觉整体变暗 | 该精选主题声明了 `darkFirst: true`（深色优先设计） | 属于预期设计；如需浅色衬线印刷体验，可切换至 `broadsheet-print` 或 `botanical-study` |
+| macOS 拖拽窗口边缘时短暂看到旧底色 | 系统主题切换刚完成尚未重绘 | 正常情况下 `set_native_backing` 会在切换瞬间同步 `WKWebView` 与 `NSWindow` 底色；若系统刚从休眠恢复，重新切换一次主题即可强制刷新原生背板 |
+| 重启应用后 E-Ink 自定义设置未保留 | 浏览器/WebView 本地存储被清理 | 检查 `localStorage` 中 `papr-eink-mode-v1` 键是否可正常读写 |

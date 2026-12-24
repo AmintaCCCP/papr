@@ -2,6 +2,8 @@
 
 This document records the benchmark methodology, the measurement boundaries, and the embedding-model evaluation for Papr's hybrid cross-lingual AI deduplication pipeline (**Stage 0.5 local pre-clustering + batched Stage 1 LLM verification**).
 
+> **Pipeline scope note.** This benchmark specifically evaluates **Stage 0.5** (local embedding/lexical blocking) and **Stage 1** (batched clustering). Beyond what is measured here, the production deduplication pipeline in `src-tauri/src/dedup_runner.rs` and `src-tauri/src/commands.rs` also implements **Stage 2** transient-error (`1200ms` bounded delay) and incomplete-response compact recovery retries, as well as merged digest lifecycle management (`dedup_delete_digest`, `dedup_cleanup_digests`, `dedup_digest_stats`, and opt-in auto-retention policies). See [`docs/guides/triage-and-dedup.md`](guides/triage-and-dedup.md) for the full production workflow.
+
 > **Measured vs. oracle-simulated — read this first.** The evaluation harness never
 > calls an LLM. `simulate_stage1_batch` groups each article by its gold
 > `truth_cluster` label (an oracle) and applies scripted baseline/hybrid "success
