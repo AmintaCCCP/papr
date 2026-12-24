@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
 import TriageCriteriaDialog, {
   type ResolvedTriagePrompt,
   type TriageCriteriaConfig,
@@ -67,7 +68,8 @@ function renderDialog(qc?: QueryClient) {
   return { ...utils, qc: client, onClose };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await i18n.changeLanguage("zh");
   invokeMock.mockReset();
   listFoldersMock.mockReset();
   listFeedsMock.mockReset();
@@ -269,5 +271,101 @@ describe("TriageCriteriaDialog", () => {
     fireEvent.change(search, { target: { value: "no-such-feed" } });
     await waitFor(() => expect(getByText("未找到匹配的订阅源。")).toBeTruthy());
     expect(queryByLabelText("订阅源覆盖判据")).toBeNull();
+  });
+
+  it("hides clear override and disables preview when filteredFeeds is empty", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "triage_criteria_get_config") return savedConfig;
+      if (cmd === "triage_criteria_preview_prompt") {
+        return {
+          systemPrompt: "FEED_PREVIEW",
+          charCount: 12,
+          activeLayers: ["base", "feed"],
+          precedenceNote: "",
+        };
+      }
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    const { getByLabelText, getByRole, queryByRole, getByText, queryByText } =
+      renderDialog();
+    await waitFor(() => getByRole("button", { name: /订阅源覆盖/ }));
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+
+    // Initially feed 10 is selected and has an override configured.
+    expect(getByRole("button", { name: "清空此覆盖" })).toBeTruthy();
+    const previewBtn = getByRole("button", {
+      name: "预览生效提示词",
+    }) as HTMLButtonElement;
+    expect(previewBtn.disabled).toBe(false);
+
+    fireEvent.click(previewBtn);
+    await waitFor(() => expect(getByText("FEED_PREVIEW")).toBeTruthy());
+
+    // Filtering to zero matches must hide stale clear button, disable preview, and clear preview panel.
+    fireEvent.change(getByLabelText("筛选订阅源"), {
+      target: { value: "no-such-feed" },
+    });
+    await waitFor(() => expect(getByText("未找到匹配的订阅源。")).toBeTruthy());
+    expect(queryByRole("button", { name: "清空此覆盖" })).toBeNull();
+    expect(previewBtn.disabled).toBe(true);
+    expect(queryByText("FEED_PREVIEW")).toBeNull();
+  });
+
+  it("does not clear preview on profile tab when feeds load initially", async () => {
+    const feedsDeferred =
+      deferred<
+        Array<{ id: number; title: string; folderId: number; url: string }>
+      >();
+    listFeedsMock.mockReturnValueOnce(feedsDeferred.promise);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "triage_criteria_get_config") return savedConfig;
+      if (cmd === "triage_criteria_preview_prompt") {
+        return {
+          systemPrompt: "PROFILE_PREVIEW",
+          charCount: 15,
+          activeLayers: ["base", "profile"],
+          precedenceNote: "",
+        };
+      }
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    const { getByRole, getByText } = renderDialog();
+    await waitFor(() => getByRole("button", { name: "预览生效提示词" }));
+    fireEvent.click(getByRole("button", { name: "预览生效提示词" }));
+    await waitFor(() => expect(getByText("PROFILE_PREVIEW")).toBeTruthy());
+
+    feedsDeferred.resolve([
+      {
+        id: 10,
+        title: "Ink & Switch",
+        folderId: 1,
+        url: "https://example.com/10",
+      },
+    ]);
+    await waitFor(() => expect(listFeedsMock).toHaveBeenCalled());
+    // Preview on the profile tab must stay open when feeds arrive.
+    expect(getByText("PROFILE_PREVIEW")).toBeTruthy();
+  });
+
+  it("renders English strings without raw i18n keys and sets modal overlay stacking", async () => {
+    await i18n.changeLanguage("en");
+    invokeMock.mockResolvedValue(savedConfig);
+    const { container, getByRole, getByLabelText } = renderDialog();
+
+    const backdrop = container.querySelector(".modal-backdrop") as HTMLElement;
+    expect(backdrop.getAttribute("data-papr-overlay")).toBe("modal");
+    expect(backdrop.style.zIndex).toBe("160");
+
+    await waitFor(() =>
+      expect(
+        getByLabelText("Global reader profile Markdown editor"),
+      ).toBeTruthy(),
+    );
+    expect(getByRole("button", { name: "Save criteria" })).toBeTruthy();
+    expect(getByRole("button", { name: "Reset defaults" })).toBeTruthy();
+    expect(getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(container.textContent).not.toContain("triage.criteria.");
   });
 });

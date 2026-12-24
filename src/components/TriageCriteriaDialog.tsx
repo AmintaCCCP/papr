@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -110,6 +111,7 @@ interface Props {
 }
 
 export default function TriageCriteriaDialog({ onClose }: Props) {
+  const { t } = useTranslation();
   const qc = useQueryClient();
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef);
@@ -208,10 +210,15 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       (selectedFeedId === null ||
         !filteredFeeds.some((f) => f.id === selectedFeedId))
     ) {
+      const prevFeedId = selectedFeedId;
       setSelectedFeedId(filteredFeeds[0].id);
+      if (tab === "feeds" && prevFeedId !== null) {
+        clearPreview();
+      }
+    } else if (tab === "feeds" && filteredFeeds.length === 0 && previewOpen) {
       clearPreview();
     }
-  }, [filteredFeeds, selectedFeedId, clearPreview]);
+  }, [filteredFeeds, selectedFeedId, tab, previewOpen, clearPreview]);
 
   const folderOverrideCount = useMemo(
     () => countNonEmptyEntries(draft.folderOverrides),
@@ -232,7 +239,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
 
   const activeFolderKey =
     selectedFolderId !== null ? String(selectedFolderId) : null;
-  const activeFeedKey = selectedFeedId !== null ? String(selectedFeedId) : null;
+  const hasVisibleFeed =
+    selectedFeedId !== null &&
+    filteredFeeds.some((f) => f.id === selectedFeedId);
+  const activeFeedKey = hasVisibleFeed ? String(selectedFeedId) : null;
 
   const activeFolderRule = activeFolderKey
     ? (draft.folderOverrides[activeFolderKey] ?? "")
@@ -287,11 +297,11 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       );
       if (!mountedRef.current) return;
       if (result.draft.trim().length === 0) {
-        setDraftNote("生成的草稿为空，已保留当前读者画像内容");
+        setDraftNote(t("triage.criteria.draftEmptyKept"));
         return;
       }
       if (profileEditSeqRef.current !== editSeqAtStart) {
-        setDraftNote("生成期间内容已变更，已保留你的当前编辑");
+        setDraftNote(t("triage.criteria.draftConcurrentEditKept"));
         return;
       }
       setDraft((prev) => ({
@@ -301,8 +311,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       clearPreview();
       setDraftNote(
         result.mergedWithExisting
-          ? `已结合 ${result.feedCount} 个订阅源、${result.starredCount} 篇星标与 ${result.highlightCount} 条划线温和融合画像草稿`
-          : `已基于 ${result.feedCount} 个订阅源、${result.starredCount} 篇星标与 ${result.highlightCount} 条划线生成草稿`,
+          ? t("triage.criteria.draftMergedNote", {
+              feeds: result.feedCount,
+              starred: result.starredCount,
+              highlights: result.highlightCount,
+            })
+          : t("triage.criteria.draftGeneratedNote", {
+              feeds: result.feedCount,
+              starred: result.starredCount,
+              highlights: result.highlightCount,
+            }),
       );
     } catch (e) {
       if (!mountedRef.current) return;
@@ -329,7 +347,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       if (!mountedRef.current) return;
       setDraft(normalized);
       useToasts.getState().push({
-        text: "分诊标准与读者画像已保存",
+        text: t("triage.criteria.savedToast"),
         tone: "default",
         duration: 3000,
       });
@@ -349,7 +367,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     profileEditSeqRef.current += 1;
     setDraft(DEFAULT_CONFIG);
     clearPreview();
-    setDraftNote("已恢复默认配置，点击「保存配置」生效");
+    setDraftNote(t("triage.criteria.resetDefaultsNote"));
   };
 
   const setFolderOverride = (folderId: number, value: string) => {
@@ -507,9 +525,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
           }}
         >
           <span>
-            生效层级预览
+            {t("triage.criteria.previewHeader")}
             {previewData
-              ? ` · ${previewData.activeLayers.join(" -> ")} · ${previewData.charCount} 字符`
+              ? ` · ${previewData.activeLayers.join(" -> ")} · ${t("triage.criteria.previewCharCount", { count: previewData.charCount })}`
               : ""}
           </span>
           <button
@@ -523,12 +541,12 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               fontSize: "11.5px",
             }}
           >
-            收起
+            {t("triage.criteria.previewCollapse")}
           </button>
         </div>
         {previewLoading ? (
           <div style={{ fontSize: "12px", color: "var(--muted)" }}>
-            正在解析生效提示词…
+            {t("triage.criteria.previewLoading")}
           </div>
         ) : (
           <pre
@@ -555,8 +573,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
   return (
     <div
       className="modal-backdrop"
+      data-papr-overlay="modal"
       {...backdropProps}
-      style={{ padding: "24px" }}
+      style={{ padding: "24px", zIndex: 160 }}
     >
       <div
         ref={dialogRef}
@@ -587,11 +606,11 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               color: "var(--ink)",
             }}
           >
-            AI 分诊标准与读者画像
+            {t("triage.criteria.dialogTitle")}
           </h2>
           <button
             type="button"
-            aria-label="关闭"
+            aria-label={t("triage.criteria.close")}
             onClick={onClose}
             style={{
               border: "none",
@@ -613,7 +632,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
         <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
           {/* Left Navigation Sidebar */}
           <aside
-            aria-label="分诊标准作用域"
+            aria-label={t("triage.criteria.scopeAria")}
             style={{
               width: "208px",
               flexShrink: 0,
@@ -631,7 +650,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               style={navBtnStyle(tab === "profile")}
               onClick={() => switchTab("profile")}
             >
-              全局读者画像
+              {t("triage.criteria.tabProfile")}
             </button>
             <button
               type="button"
@@ -639,7 +658,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               style={navBtnStyle(tab === "revote")}
               onClick={() => switchTab("revote")}
             >
-              复核策略
+              {t("triage.criteria.tabRevote")}
             </button>
             <button
               type="button"
@@ -647,7 +666,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               style={navBtnStyle(tab === "folders")}
               onClick={() => switchTab("folders")}
             >
-              文件夹覆盖 ({folderOverrideCount})
+              {t("triage.criteria.tabFolders", { count: folderOverrideCount })}
             </button>
             <button
               type="button"
@@ -655,7 +674,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               style={navBtnStyle(tab === "feeds")}
               onClick={() => switchTab("feeds")}
             >
-              订阅源覆盖 ({feedOverrideCount})
+              {t("triage.criteria.tabFeeds", { count: feedOverrideCount })}
             </button>
           </aside>
 
@@ -681,7 +700,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     color: "var(--muted)",
                   }}
                 >
-                  正在加载分诊标准与读者画像…
+                  {t("triage.criteria.loading")}
                 </div>
               )}
 
@@ -700,13 +719,13 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     gap: "12px",
                   }}
                 >
-                  <span>无法加载当前分诊配置，请重试后再编辑保存。</span>
+                  <span>{t("triage.criteria.loadError")}</span>
                   <button
                     type="button"
                     style={outlinedBtnStyle}
                     onClick={() => void configQuery.refetch()}
                   >
-                    重试
+                    {t("triage.criteria.retry")}
                   </button>
                 </div>
               )}
@@ -731,7 +750,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           color: "var(--ink)",
                         }}
                       >
-                        全局读者画像
+                        {t("triage.criteria.profileHeading")}
                       </h3>
                       <p
                         style={{
@@ -740,7 +759,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           color: "var(--muted)",
                         }}
                       >
-                        描述你的关注领域与排除方向，与各分类判据解耦
+                        {t("triage.criteria.profileDesc")}
                       </p>
                     </div>
                     <button
@@ -753,7 +772,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                       aria-busy={generating}
                       onClick={() => void handleGenerateDraft()}
                     >
-                      {generating ? "正在生成草稿…" : "从阅读足迹生成草稿"}
+                      {generating
+                        ? t("triage.criteria.generatingDraft")
+                        : t("triage.criteria.generateDraft")}
                     </button>
                   </div>
 
@@ -781,13 +802,11 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     }}
                   >
                     <textarea
-                      aria-label="全局读者画像 Markdown 编辑器"
+                      aria-label={t("triage.criteria.profileEditorAria")}
                       style={textareaStyle}
                       value={draft.readerProfile}
                       maxLength={MAX_READER_PROFILE_CHARS}
-                      placeholder={
-                        "## 关注方向\n- 分布式存储、SQLite 与本地优先软件架构\n- AI 工程实践与深度评测\n\n## 降权与不想看\n- 标题党营销号、重复转发的公关通稿"
-                      }
+                      placeholder={t("triage.criteria.profilePlaceholder")}
                       onChange={(e) => {
                         profileEditSeqRef.current += 1;
                         setDraft((prev) => ({
@@ -810,8 +829,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         pointerEvents: "none",
                       }}
                     >
-                      {countChars(draft.readerProfile)} /{" "}
-                      {MAX_READER_PROFILE_CHARS} 字
+                      {t("triage.criteria.charCount", {
+                        count: countChars(draft.readerProfile),
+                        max: MAX_READER_PROFILE_CHARS,
+                      })}
                     </div>
                   </div>
 
@@ -829,8 +850,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     }}
                   >
                     <span style={{ fontSize: "12px", color: "var(--muted)" }}>
-                      底座 -&gt; 读者画像 -&gt; 文件夹 -&gt;
-                      单源（冲突时单源优先）
+                      {t("triage.criteria.layersSummaryProfile")}
                     </span>
                     <button
                       type="button"
@@ -845,7 +865,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         flexShrink: 0,
                       }}
                     >
-                      预览生效提示词
+                      {t("triage.criteria.previewBtn")}
                     </button>
                   </div>
 
@@ -862,13 +882,13 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     }}
                   >
                     <span style={{ fontSize: "13px", color: "var(--ink)" }}>
-                      低分边界自动触发单篇复核投票（全票低分才入抽屉，异常自动放行）
+                      {t("triage.criteria.inlineRevoteLabel")}
                     </span>
                     <button
                       type="button"
                       role="switch"
                       aria-checked={draft.revote.enabled}
-                      aria-label="低分边界自动触发单篇复核投票"
+                      aria-label={t("triage.criteria.inlineRevoteAria")}
                       style={switchTrackStyle(draft.revote.enabled)}
                       onClick={() =>
                         setDraft((prev) => ({
@@ -897,7 +917,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         fontWeight: 600,
                       }}
                     >
-                      复核策略
+                      {t("triage.criteria.revoteHeading")}
                     </h3>
                     <p
                       style={{
@@ -906,7 +926,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         color: "var(--muted)",
                       }}
                     >
-                      消除批量打分的批内对比漂移，仅在低分及低分边界样本上触发单篇独立复核
+                      {t("triage.criteria.revoteDesc")}
                     </p>
                   </div>
 
@@ -931,7 +951,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     >
                       <div>
                         <div style={{ fontSize: "13.5px", fontWeight: 600 }}>
-                          启用低分边界单篇自适应复核
+                          {t("triage.criteria.revoteToggleTitle")}
                         </div>
                         <div
                           style={{
@@ -940,15 +960,14 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             marginTop: "2px",
                           }}
                         >
-                          出现正常或高分票即提前停票；全票低分且有效票 ≥ 2
-                          才入低相关抽屉；报错自动 fail-open 放行
+                          {t("triage.criteria.revoteToggleDesc")}
                         </div>
                       </div>
                       <button
                         type="button"
                         role="switch"
                         aria-checked={draft.revote.enabled}
-                        aria-label="启用低分边界单篇自适应复核"
+                        aria-label={t("triage.criteria.revoteToggleAria")}
                         style={switchTrackStyle(draft.revote.enabled)}
                         onClick={() =>
                           setDraft((prev) => ({
@@ -979,7 +998,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           htmlFor="revote-boundary-margin"
                           style={{ fontSize: "13px", fontWeight: 500 }}
                         >
-                          低分边界容差窗口（+分值）
+                          {t("triage.criteria.marginLabel")}
                         </label>
                         <div
                           style={{
@@ -988,9 +1007,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             marginTop: "2px",
                           }}
                         >
-                          首轮得分低于「低分阈值 +{" "}
-                          {draft.revote.boundaryMargin.toFixed(1)}
-                          」的文章将触发单篇独立复核
+                          {t("triage.criteria.marginDesc", {
+                            margin: draft.revote.boundaryMargin.toFixed(1),
+                          })}
                         </div>
                       </div>
                       <div
@@ -1046,7 +1065,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           htmlFor="revote-max-extra"
                           style={{ fontSize: "13px", fontWeight: 500 }}
                         >
-                          单篇最大追加复核次数
+                          {t("triage.criteria.maxExtraLabel")}
                         </label>
                         <div
                           style={{
@@ -1055,8 +1074,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             marginTop: "2px",
                           }}
                         >
-                          控制额外 Token 消耗，总计最多{" "}
-                          {1 + draft.revote.maxExtraVotes} 票
+                          {t("triage.criteria.maxExtraDesc", {
+                            total: 1 + draft.revote.maxExtraVotes,
+                          })}
                         </div>
                       </div>
                       <select
@@ -1082,8 +1102,18 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           fontSize: "12.5px",
                         }}
                       >
-                        <option value={1}>1 次（总计 2 票）</option>
-                        <option value={2}>2 次（总计 3 票）</option>
+                        <option value={1}>
+                          {t("triage.criteria.maxExtraOption", {
+                            count: 1,
+                            total: 2,
+                          })}
+                        </option>
+                        <option value={2}>
+                          {t("triage.criteria.maxExtraOption", {
+                            count: 2,
+                            total: 3,
+                          })}
+                        </option>
                       </select>
                     </div>
                   </div>
@@ -1101,7 +1131,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         fontWeight: 600,
                       }}
                     >
-                      文件夹覆盖判据
+                      {t("triage.criteria.foldersHeading")}
                     </h3>
                     <p
                       style={{
@@ -1110,7 +1140,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         color: "var(--muted)",
                       }}
                     >
-                      为指定订阅分类补充或覆盖初筛标准（优先级高于全局读者画像）
+                      {t("triage.criteria.foldersDesc")}
                     </p>
                   </div>
 
@@ -1125,7 +1155,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         color: "var(--muted)",
                       }}
                     >
-                      暂无订阅文件夹。创建文件夹后可在此配置分类级覆盖判据。
+                      {t("triage.criteria.foldersEmpty")}
                     </div>
                   ) : (
                     <>
@@ -1137,7 +1167,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         }}
                       >
                         <select
-                          aria-label="选择文件夹"
+                          aria-label={t("triage.criteria.selectFolderAria")}
                           value={selectedFolderId ?? ""}
                           onChange={(e) => {
                             setSelectedFolderId(Number(e.target.value));
@@ -1161,7 +1191,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             return (
                               <option key={folder.id} value={folder.id}>
                                 {folder.name}
-                                {hasRule ? "（已配置）" : ""}
+                                {hasRule
+                                  ? t("triage.criteria.configuredSuffix")
+                                  : ""}
                               </option>
                             );
                           })}
@@ -1174,7 +1206,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                               setFolderOverride(selectedFolderId, "")
                             }
                           >
-                            清空此覆盖
+                            {t("triage.criteria.clearOverride")}
                           </button>
                         )}
                       </div>
@@ -1190,11 +1222,11 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           }}
                         >
                           <textarea
-                            aria-label="文件夹覆盖判据"
+                            aria-label={t("triage.criteria.folderEditorAria")}
                             style={textareaStyle}
                             value={activeFolderRule}
                             maxLength={MAX_SCOPE_OVERRIDE_CHARS}
-                            placeholder="例如：该分类为行业快讯，仅保留含一手基准数据、架构复盘或重大版本发布的条目；纯融资通稿与二次转述降权。"
+                            placeholder={t("triage.criteria.folderPlaceholder")}
                             onChange={(e) =>
                               setFolderOverride(
                                 selectedFolderId,
@@ -1213,8 +1245,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                               pointerEvents: "none",
                             }}
                           >
-                            {countChars(activeFolderRule)} /{" "}
-                            {MAX_SCOPE_OVERRIDE_CHARS} 字
+                            {t("triage.criteria.charCount", {
+                              count: countChars(activeFolderRule),
+                              max: MAX_SCOPE_OVERRIDE_CHARS,
+                            })}
                           </div>
                         </div>
                       )}
@@ -1233,7 +1267,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         <span
                           style={{ fontSize: "12px", color: "var(--muted)" }}
                         >
-                          生效顺序：底座 -&gt; 读者画像 -&gt; 当前文件夹覆盖
+                          {t("triage.criteria.layersSummaryFolder")}
                         </span>
                         <button
                           type="button"
@@ -1249,7 +1283,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             cursor: "pointer",
                           }}
                         >
-                          预览生效提示词
+                          {t("triage.criteria.previewBtn")}
                         </button>
                       </div>
 
@@ -1270,7 +1304,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         fontWeight: 600,
                       }}
                     >
-                      订阅源覆盖判据
+                      {t("triage.criteria.feedsHeading")}
                     </h3>
                     <p
                       style={{
@@ -1279,7 +1313,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         color: "var(--muted)",
                       }}
                     >
-                      为单个订阅源设置最高优先级判据，冲突时覆盖文件夹与全局画像
+                      {t("triage.criteria.feedsDesc")}
                     </p>
                   </div>
 
@@ -1294,7 +1328,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         color: "var(--muted)",
                       }}
                     >
-                      暂无订阅源。添加订阅源后可在此配置单源覆盖判据。
+                      {t("triage.criteria.feedsEmpty")}
                     </div>
                   ) : (
                     <>
@@ -1307,8 +1341,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                       >
                         <input
                           type="search"
-                          aria-label="筛选订阅源"
-                          placeholder="搜索订阅源…"
+                          aria-label={t("triage.criteria.filterFeedsAria")}
+                          placeholder={t(
+                            "triage.criteria.filterFeedsPlaceholder",
+                          )}
                           value={feedSearch}
                           onChange={(e) => setFeedSearch(e.target.value)}
                           style={{
@@ -1323,13 +1359,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           }}
                         />
                         <select
-                          aria-label="选择订阅源"
+                          aria-label={t("triage.criteria.selectFeedAria")}
                           disabled={filteredFeeds.length === 0}
-                          value={
-                            filteredFeeds.some((f) => f.id === selectedFeedId)
-                              ? (selectedFeedId ?? "")
-                              : ""
-                          }
+                          value={hasVisibleFeed ? (selectedFeedId ?? "") : ""}
                           onChange={(e) => {
                             setSelectedFeedId(Number(e.target.value));
                             clearPreview();
@@ -1357,18 +1389,20 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                               <option key={feed.id} value={feed.id}>
                                 {feed.title}
                                 {folderLabel ? ` · ${folderLabel}` : ""}
-                                {hasRule ? "（已配置）" : ""}
+                                {hasRule
+                                  ? t("triage.criteria.configuredSuffix")
+                                  : ""}
                               </option>
                             );
                           })}
                         </select>
-                        {selectedFeedId !== null && activeFeedRule && (
+                        {hasVisibleFeed && activeFeedRule && (
                           <button
                             type="button"
                             style={outlinedBtnStyle}
                             onClick={() => setFeedOverride(selectedFeedId, "")}
                           >
-                            清空此覆盖
+                            {t("triage.criteria.clearOverride")}
                           </button>
                         )}
                       </div>
@@ -1384,10 +1418,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             color: "var(--muted)",
                           }}
                         >
-                          未找到匹配的订阅源。
+                          {t("triage.criteria.feedsNoMatch")}
                         </div>
                       ) : (
-                        selectedFeedId !== null && (
+                        hasVisibleFeed && (
                           <div
                             style={{
                               position: "relative",
@@ -1398,11 +1432,11 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             }}
                           >
                             <textarea
-                              aria-label="订阅源覆盖判据"
+                              aria-label={t("triage.criteria.feedEditorAria")}
                               style={textareaStyle}
                               value={activeFeedRule}
                               maxLength={MAX_SCOPE_OVERRIDE_CHARS}
-                              placeholder="例如：该独立作者的深度长文默认放宽初筛标准，即使篇幅较短的随笔也避免归入低相关抽屉。"
+                              placeholder={t("triage.criteria.feedPlaceholder")}
                               onChange={(e) =>
                                 setFeedOverride(selectedFeedId, e.target.value)
                               }
@@ -1418,8 +1452,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                                 pointerEvents: "none",
                               }}
                             >
-                              {countChars(activeFeedRule)} /{" "}
-                              {MAX_SCOPE_OVERRIDE_CHARS} 字
+                              {t("triage.criteria.charCount", {
+                                count: countChars(activeFeedRule),
+                                max: MAX_SCOPE_OVERRIDE_CHARS,
+                              })}
                             </div>
                           </div>
                         )
@@ -1439,26 +1475,31 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         <span
                           style={{ fontSize: "12px", color: "var(--muted)" }}
                         >
-                          生效顺序：底座 -&gt; 读者画像 -&gt; 所属文件夹 -&gt;
-                          当前单源（最高优先级）
+                          {t("triage.criteria.layersSummaryFeed")}
                         </span>
                         <button
                           type="button"
-                          onClick={() => void loadPreview(null, selectedFeedId)}
+                          disabled={!hasVisibleFeed}
+                          onClick={() => {
+                            if (hasVisibleFeed) {
+                              void loadPreview(null, selectedFeedId);
+                            }
+                          }}
                           style={{
                             border: "none",
                             background: "transparent",
                             color: "var(--accent)",
                             fontSize: "12px",
                             fontWeight: 500,
-                            cursor: "pointer",
+                            cursor: hasVisibleFeed ? "pointer" : "default",
+                            opacity: hasVisibleFeed ? 1 : 0.45,
                           }}
                         >
-                          预览生效提示词
+                          {t("triage.criteria.previewBtn")}
                         </button>
                       </div>
 
-                      {renderPreviewPanel()}
+                      {hasVisibleFeed && renderPreviewPanel()}
                     </>
                   )}
                 </>
@@ -1492,7 +1533,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                   padding: "6px 4px",
                 }}
               >
-                重置默认
+                {t("triage.criteria.resetDefaults")}
               </button>
               <div
                 style={{ display: "flex", alignItems: "center", gap: "10px" }}
@@ -1502,7 +1543,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                   style={outlinedBtnStyle}
                   onClick={onClose}
                 >
-                  取消
+                  {t("triage.criteria.cancel")}
                 </button>
                 <button
                   type="button"
@@ -1520,7 +1561,9 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                   aria-busy={saving}
                   onClick={() => void handleSave()}
                 >
-                  {saving ? "保存中…" : "保存配置"}
+                  {saving
+                    ? t("triage.criteria.saving")
+                    : t("triage.criteria.save")}
                 </button>
               </div>
             </footer>

@@ -232,7 +232,7 @@ export default function TriageDrawer({
             }}
             onClick={() => setCriteriaOpen(true)}
           >
-            分诊标准
+            {t("triage.criteria.openBtn")}
           </button>
           <button
             type="button"

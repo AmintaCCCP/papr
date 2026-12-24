@@ -17,6 +17,18 @@ const h = vi.hoisted(() => ({
   listLow: vi.fn(),
   dismiss: vi.fn(async () => 1),
   rescue: vi.fn(async () => ["木工"]),
+  invoke: vi.fn(async () => ({
+    version: 1,
+    baseRulesVersion: "v1",
+    readerProfile: "",
+    folderOverrides: {},
+    feedOverrides: {},
+    revote: { enabled: true, boundaryMargin: 1.0, maxExtraVotes: 2 },
+  })),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: h.invoke,
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -26,6 +38,10 @@ vi.mock("../api", async (importOriginal) => {
     triageListLowReview: h.listLow,
     triageDismissLowBatch: h.dismiss,
     triageRescueArticle: h.rescue,
+    listFolders: vi.fn(async () => []),
+    listFeeds: vi.fn(async () => []),
+    setSetting: vi.fn(async () => undefined),
+    refreshTray: vi.fn(async () => undefined),
   };
 });
 
@@ -164,5 +180,21 @@ describe("TriageDrawer", () => {
     const toastText = useToasts.getState().toasts.at(-1)?.text ?? "";
     expect(toastText).not.toContain("[object Object]");
     expect(toastText).toContain("database is locked");
+  });
+
+  it("renders localized triage criteria button and opens the dialog", async () => {
+    const { getByRole } = renderDrawer();
+    const btn = getByRole("button", { name: "Triage criteria" });
+    fireEvent.click(btn);
+    await waitFor(() => expect(getByRole("dialog")).toBeTruthy());
+    expect(
+      getByRole("heading", { name: "AI Triage Criteria & Reader Profile" }),
+    ).toBeTruthy();
+
+    // Switching language updates the button label.
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(getByRole("button", { name: "分诊标准" })).toBeTruthy();
   });
 });
