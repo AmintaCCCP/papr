@@ -2123,7 +2123,7 @@
       "revoteHeading": "复核策略",
       "revoteDesc": "消除批量打分的批内对比漂移，仅在低分及低分边界样本上触发单篇独立复核",
       "revoteToggleTitle": "启用低分边界单篇自适应复核",
-      "revoteToggleDesc": "出现正常或高分票即提前停票；全票低分且有效票 ≥ 2 才入低相关抽屉；报错自动 fail-open 放行",
+      "revoteToggleDesc": "出现正常或高分票即提前停票；全部所需票数（1 + 最多额外复核次数）均为低分才入低相关抽屉；报错自动 fail-open 放行",
       "revoteToggleAria": "启用低分边界单篇自适应复核",
       "marginLabel": "低分边界容差窗口（+分值）",
       "marginDesc": "首轮得分低于「低分阈值 + {{margin}}」的文章将触发单篇独立复核",

@@ -8864,9 +8864,12 @@ pub(crate) async fn run_triage_batch_inner(
                 HashMap::new()
             }
         };
-        let mut protected_non_low: HashSet<i64> = HashSet::new();
+        let mut extras = triage::TriageApplyExtras::default();
+        let mut confirmed_low_ids: HashSet<i64> = HashSet::new();
+        let mut revote_low_th: Option<f64> = None;
         if criteria_cfg.revote.enabled && !parsed.is_empty() {
             let (high_th, low_th) = state.db.read(triage::triage_thresholds).await;
+            revote_low_th = Some(low_th);
             for item in &batch {
                 let Some(initial) = parsed.get(&item.id).cloned() else {
                     continue;
@@ -8883,6 +8886,7 @@ pub(crate) async fn run_triage_batch_inner(
                     low_th,
                     &criteria_cfg.revote,
                 );
+                let mut vote_models = vec![model.clone()];
                 let item_scope = article_scopes.get(&item.id).unwrap_or(&scope);
                 if budget_paused {
                     revote_state.record_vote(Err(()));
@@ -8940,7 +8944,12 @@ pub(crate) async fn run_triage_batch_inner(
                                 }
                                 let expected_one: HashSet<i64> = HashSet::from([item.id]);
                                 let one = triage::parse_triage_llm_json(&o.text, &expected_one);
-                                revote_state.record_vote(one.get(&item.id).cloned().ok_or(()));
+                                if let Some(vote_item) = one.get(&item.id).cloned() {
+                                    vote_models.push(revote_resolved.cfg.model().to_string());
+                                    revote_state.record_vote(Ok(vote_item));
+                                } else {
+                                    revote_state.record_vote(Err(()));
+                                }
                             }
                             Err(e) => {
                                 log::debug!("triage revote failed for article {}: {e}", item.id);
@@ -8956,8 +8965,20 @@ pub(crate) async fn run_triage_batch_inner(
                     break;
                 }
                 let outcome = revote_state.aggregate();
-                if outcome.final_band != triage::RevoteBand::Low {
-                    protected_non_low.insert(item.id);
+                if let Some(winning_model) = revote_state
+                    .winning_vote_index()
+                    .and_then(|i| vote_models.get(i))
+                {
+                    if winning_model != &model {
+                        extras
+                            .model_overrides
+                            .insert(item.id, winning_model.clone());
+                    }
+                }
+                if outcome.fail_open {
+                    extras.fail_open_ids.insert(item.id);
+                } else if outcome.final_band == triage::RevoteBand::Low {
+                    confirmed_low_ids.insert(item.id);
                 }
                 if let Some(final_item) = outcome.item {
                     parsed.insert(item.id, final_item);
@@ -8969,23 +8990,38 @@ pub(crate) async fn run_triage_batch_inner(
         }
         let batch_len = batch.len();
         let batch_db = batch;
+        let revote_enabled = criteria_cfg.revote.enabled;
         let stats = state
             .db
             .write(move |conn| {
                 // Read the thresholds at apply time: the user may have moved them
                 // in Settings while this batch was in flight.
-                let (high_th, low_th) = triage::triage_thresholds(conn);
-                if low_th.is_finite() && !protected_non_low.is_empty() {
-                    let safe_floor = triage::ceil1_clamped(low_th);
-                    for id in &protected_non_low {
-                        if let Some(entry) = parsed.get_mut(id) {
-                            if entry.base_score < safe_floor {
-                                entry.base_score = safe_floor;
+                let (apply_high_th, apply_low_th) = triage::triage_thresholds(conn);
+                if revote_enabled && apply_low_th.is_finite() {
+                    if let Some(prev_low_th) = revote_low_th {
+                        if prev_low_th.is_finite() && apply_low_th > prev_low_th {
+                            let safe_floor = triage::ceil1_clamped(apply_low_th);
+                            for (&id, entry) in parsed.iter_mut() {
+                                if !confirmed_low_ids.contains(&id)
+                                    && entry.base_score.is_finite()
+                                    && entry.base_score < apply_low_th
+                                {
+                                    entry.base_score = safe_floor;
+                                    extras.fail_open_ids.insert(id);
+                                }
                             }
                         }
                     }
                 }
-                triage::apply_triage_results(conn, &batch_db, &parsed, &model, high_th, low_th)
+                triage::apply_triage_results_with_extras(
+                    conn,
+                    &batch_db,
+                    &parsed,
+                    &model,
+                    apply_high_th,
+                    apply_low_th,
+                    &extras,
+                )
             })
             .await?;
         done += batch_len;

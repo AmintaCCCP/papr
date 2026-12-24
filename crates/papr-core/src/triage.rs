@@ -490,14 +490,15 @@ pub struct RevoteOutcome {
 /// Deterministic adaptive revote state machine (inspired by Diting's
 /// `votes_done` / `aggregate_level` anti-FOMO voting):
 /// - Any `Normal` or `High` vote stops immediately and wins (highest score).
-/// - Confirming `Low` requires at least [`MIN_VOTES_FOR_LOW`] (2) valid votes,
-///   all unanimous `Low`, with no revote error.
-/// - Fewer than 2 valid votes or any revote error fails open to `Normal`.
+/// - Confirming `Low` requires `required_low_votes` (= `max_total_votes.max(MIN_VOTES_FOR_LOW)`)
+///   unanimous finite `Low` votes with no revote error or non-finite vote.
+/// - Fewer valid votes, any non-finite vote, or any revote error fails open to `Normal`.
 #[derive(Debug, Clone)]
 pub struct AdaptiveRevoteState {
     votes: Vec<ParsedTriageItem>,
     attempts: usize,
     max_total_votes: usize,
+    required_low_votes: usize,
     high_th: f64,
     low_th: f64,
     boundary_margin: f64,
@@ -513,6 +514,8 @@ impl AdaptiveRevoteState {
         revote_cfg: &TriageRevoteConfig,
     ) -> Self {
         let clean_cfg = revote_cfg.sanitized();
+        let max_total_votes = clean_cfg.max_total_votes();
+        let required_low_votes = max_total_votes.max(MIN_VOTES_FOR_LOW);
         let mut votes = Vec::new();
         let mut attempts = 0;
         if let Some(v) = initial_vote {
@@ -522,7 +525,8 @@ impl AdaptiveRevoteState {
         Self {
             votes,
             attempts,
-            max_total_votes: clean_cfg.max_total_votes(),
+            max_total_votes,
+            required_low_votes,
             high_th,
             low_th,
             boundary_margin: clean_cfg.boundary_margin,
@@ -545,6 +549,17 @@ impl AdaptiveRevoteState {
 
     pub fn attempts(&self) -> usize {
         self.attempts
+    }
+
+    /// Return the index (within recorded `Ok` votes) of the vote selected by
+    /// [`Self::aggregate`], using the exact same finite-vote tie-break.
+    pub fn winning_vote_index(&self) -> Option<usize> {
+        self.votes
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.base_score.is_finite())
+            .max_by(|(_, a), (_, b)| a.base_score.total_cmp(&b.base_score))
+            .map(|(idx, _)| idx)
     }
 
     /// True when no further single-article revote LLM calls should be issued.
@@ -570,7 +585,7 @@ impl AdaptiveRevoteState {
             }) {
                 return true;
             }
-            if self.votes.len() >= MIN_VOTES_FOR_LOW {
+            if self.votes.len() >= self.required_low_votes {
                 return true;
             }
         }
@@ -579,18 +594,13 @@ impl AdaptiveRevoteState {
 
     /// Aggregate collected votes using anti-FOMO rules.
     pub fn aggregate(&self) -> RevoteOutcome {
-        let finite: Vec<&ParsedTriageItem> = self
+        let valid_votes = self
             .votes
             .iter()
             .filter(|v| v.base_score.is_finite())
-            .collect();
-        let valid_votes = finite.len();
+            .count();
         let saw_non_finite = valid_votes < self.votes.len();
-        let Some(best) = finite
-            .into_iter()
-            .max_by(|a, b| a.base_score.total_cmp(&b.base_score))
-            .cloned()
-        else {
+        let Some(best_idx) = self.winning_vote_index() else {
             return RevoteOutcome {
                 item: None,
                 final_band: RevoteBand::Normal,
@@ -598,6 +608,7 @@ impl AdaptiveRevoteState {
                 fail_open: true,
             };
         };
+        let best = self.votes[best_idx].clone();
 
         let best_band = classify_score_band(best.base_score, self.high_th, self.low_th);
         if best_band != RevoteBand::Low {
@@ -610,9 +621,9 @@ impl AdaptiveRevoteState {
         }
 
         // All valid votes are Low. Only confirm Low when we have at least
-        // MIN_VOTES_FOR_LOW unanimous finite valid votes and no revote error
+        // `required_low_votes` unanimous finite valid votes and no revote error
         // or non-finite vote.
-        if valid_votes >= MIN_VOTES_FOR_LOW && !self.had_error && !saw_non_finite {
+        if valid_votes >= self.required_low_votes && !self.had_error && !saw_non_finite {
             return RevoteOutcome {
                 item: Some(best),
                 final_band: RevoteBand::Low,
@@ -972,6 +983,17 @@ pub fn parse_triage_llm_json(
     out
 }
 
+/// Per-article overrides supplied when persisting a triage batch.
+#[derive(Debug, Default, Clone)]
+pub struct TriageApplyExtras {
+    /// Articles that failed open or must remain protected from unconfirmed
+    /// Low demotion: post-blend `final_score` is floored at `ceil1_clamped(low_th)`.
+    pub fail_open_ids: HashSet<i64>,
+    /// Per-article winning model override (e.g., when a fallback revote
+    /// model produced the winning vote).
+    pub model_overrides: HashMap<i64, String>,
+}
+
 /// Persist one batch's model output. Ids in `expected` that are absent from
 /// `parsed` are written as `failed`. Never touches `articles.is_read`.
 pub fn apply_triage_results(
@@ -981,6 +1003,29 @@ pub fn apply_triage_results(
     model_used: &str,
     high_th: f64,
     low_th: f64,
+) -> AppResult<TriageBatchStats> {
+    apply_triage_results_with_extras(
+        conn,
+        expected,
+        parsed,
+        model_used,
+        high_th,
+        low_th,
+        &TriageApplyExtras::default(),
+    )
+}
+
+/// Persist one batch's model output with optional per-article fail-open floors
+/// and winning-model overrides. Ids in `expected` that are absent from `parsed`
+/// are written as `failed`. Never touches `articles.is_read`.
+pub fn apply_triage_results_with_extras(
+    conn: &rusqlite::Connection,
+    expected: &[TriageArticleInput],
+    parsed: &HashMap<i64, ParsedTriageItem>,
+    default_model_used: &str,
+    high_th: f64,
+    low_th: f64,
+    extras: &TriageApplyExtras,
 ) -> AppResult<TriageBatchStats> {
     if expected.is_empty() {
         return Ok(TriageBatchStats::default());
@@ -1023,18 +1068,33 @@ pub fn apply_triage_results(
                 .collect();
             let topic_bonus =
                 matcher.pinned_topic_bonus_for_tags(&tx, article.id, &topic_tag_norms);
-            let (interest_delta, final_score) = compute_final_score(
+            let (interest_delta, mut final_score) = compute_final_score(
                 item.base_score,
                 &item.tags,
                 &signals,
                 feed_bonus,
                 topic_bonus,
             );
+            if extras.fail_open_ids.contains(&article.id) {
+                let floor = if low_th.is_finite() {
+                    ceil1_clamped(low_th)
+                } else {
+                    DEFAULT_LOW_THRESHOLD
+                };
+                if final_score < floor {
+                    final_score = floor;
+                }
+            }
             // A user rescue is sticky: never let a retry relabel it `low`.
             let rescued = db::article_triage_meta(&tx, article.id)?
                 .map(|m| m.user_rescued)
                 .unwrap_or(false);
             let status = resolve_triage_status(final_score, rescued, high_th, low_th);
+            let article_model = extras
+                .model_overrides
+                .get(&article.id)
+                .map(String::as_str)
+                .unwrap_or(default_model_used);
             let mut seen: HashSet<String> = HashSet::new();
             let tags: Vec<(String, String)> = item
                 .tags
@@ -1052,7 +1112,7 @@ pub fn apply_triage_results(
                     final_score: Some(final_score),
                     ai_tags: item.tags.clone(),
                     reason: &item.reason,
-                    model_used,
+                    model_used: article_model,
                 },
                 &tags,
                 &mut matcher,
@@ -2115,7 +2175,10 @@ mod tests {
 
     #[test]
     fn adaptive_revote_requires_two_unanimous_low_votes() {
-        let cfg = TriageRevoteConfig::default();
+        let cfg = TriageRevoteConfig {
+            max_extra_votes: 1,
+            ..Default::default()
+        };
         // Only 1 valid low vote -> never confirmed low, fails open to Normal.
         let single_vote = AdaptiveRevoteState::new(
             Some(parsed(2.5, "promo")),
@@ -2138,6 +2201,162 @@ mod tests {
         assert_eq!(confirmed.final_band, RevoteBand::Low);
         assert_eq!(confirmed.valid_votes, 2);
         assert_eq!(confirmed.item.unwrap().base_score, 2.9);
+    }
+
+    #[test]
+    fn adaptive_revote_max_extra_two_requires_three_unanimous_low_votes() {
+        let cfg = TriageRevoteConfig {
+            enabled: true,
+            boundary_margin: 1.0,
+            max_extra_votes: 2,
+        };
+        // 2 unanimous Low votes -> still not done; premature aggregate fails open.
+        let mut two_low = AdaptiveRevoteState::new(
+            Some(parsed(2.5, "promo")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        assert!(!two_low.is_done());
+        two_low.record_vote(Ok(parsed(2.9, "promo")));
+        assert!(!two_low.is_done());
+        assert_eq!(two_low.attempts(), 2);
+        let premature = two_low.aggregate();
+        assert!(premature.fail_open);
+        assert_eq!(premature.final_band, RevoteBand::Normal);
+        assert_eq!(premature.valid_votes, 2);
+        assert_eq!(premature.item.unwrap().base_score, DEFAULT_LOW_THRESHOLD);
+
+        // 3rd unanimous Low vote -> done & confirmed Low.
+        let mut three_low = two_low.clone();
+        three_low.record_vote(Ok(parsed(2.7, "promo")));
+        assert!(three_low.is_done());
+        let confirmed = three_low.aggregate();
+        assert!(!confirmed.fail_open);
+        assert_eq!(confirmed.final_band, RevoteBand::Low);
+        assert_eq!(confirmed.valid_votes, 3);
+        assert_eq!(three_low.winning_vote_index(), Some(1));
+        assert_eq!(confirmed.item.unwrap().base_score, 2.9);
+
+        // 2 Low + 1 Normal -> done & wins Normal.
+        let mut two_low_one_normal = two_low.clone();
+        two_low_one_normal.record_vote(Ok(parsed(4.6, "promo")));
+        assert!(two_low_one_normal.is_done());
+        assert_eq!(two_low_one_normal.winning_vote_index(), Some(2));
+        let normal_win = two_low_one_normal.aggregate();
+        assert!(!normal_win.fail_open);
+        assert_eq!(normal_win.final_band, RevoteBand::Normal);
+        assert_eq!(normal_win.item.unwrap().base_score, 4.6);
+
+        // 2 Low + 1 High -> done & wins High.
+        let mut two_low_one_high = two_low;
+        two_low_one_high.record_vote(Ok(parsed(8.2, "promo")));
+        assert!(two_low_one_high.is_done());
+        assert_eq!(two_low_one_high.winning_vote_index(), Some(2));
+        let high_win = two_low_one_high.aggregate();
+        assert!(!high_win.fail_open);
+        assert_eq!(high_win.final_band, RevoteBand::High);
+        assert_eq!(high_win.item.unwrap().base_score, 8.2);
+
+        // 1 Low + 1 Normal stops early without spending vote #3.
+        let mut early = AdaptiveRevoteState::new(
+            Some(parsed(2.5, "promo")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        early.record_vote(Ok(parsed(4.5, "promo")));
+        assert!(early.is_done());
+        assert_eq!(early.attempts(), 2);
+        assert_eq!(early.winning_vote_index(), Some(1));
+        assert_eq!(early.aggregate().final_band, RevoteBand::Normal);
+    }
+
+    #[test]
+    fn apply_triage_extras_floors_fail_open_and_persists_model_override() {
+        let conn = test_conn();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/extras",
+            None,
+            "Extras",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let a_fail_open = add_article(&conn, feed, "fo-1", "Fail Open Article");
+        let a_normal = add_article(&conn, feed, "nm-1", "Normal Article");
+        db::upsert_manual_interest_signal(&conn, "crypto", "crypto", -2.0).unwrap();
+
+        let mut map = HashMap::new();
+        map.insert(a_fail_open, parsed(4.0, "crypto"));
+        map.insert(a_normal, parsed(4.0, "crypto"));
+
+        let mut extras = TriageApplyExtras::default();
+        extras.fail_open_ids.insert(a_fail_open);
+        extras
+            .model_overrides
+            .insert(a_fail_open, "fallback-revote-model".to_string());
+
+        let stats = apply_triage_results_with_extras(
+            &conn,
+            &[
+                input(a_fail_open, "Fail Open Article"),
+                input(a_normal, "Normal Article"),
+            ],
+            &map,
+            "primary-model",
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &extras,
+        )
+        .unwrap();
+
+        assert_eq!(stats.done, 2);
+        assert_eq!(stats.low, 1);
+
+        let model_used = |id: i64| -> String {
+            conn.query_row(
+                "SELECT model_used FROM article_triage WHERE article_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let fo_meta = triage_meta(&conn, a_fail_open);
+        assert_eq!(fo_meta.status, "normal");
+        assert_eq!(fo_meta.final_score, Some(DEFAULT_LOW_THRESHOLD));
+        assert_eq!(model_used(a_fail_open), "fallback-revote-model");
+
+        let nm_meta = triage_meta(&conn, a_normal);
+        assert_eq!(nm_meta.status, "low");
+        assert_eq!(nm_meta.final_score, Some(2.0));
+        assert_eq!(model_used(a_normal), "primary-model");
+    }
+
+    #[test]
+    fn adaptive_revote_winning_vote_index_matches_aggregate_tie_break() {
+        let cfg = TriageRevoteConfig {
+            enabled: true,
+            boundary_margin: 1.0,
+            max_extra_votes: 2,
+        };
+        let mut v0 = parsed(2.5, "first");
+        v0.reason = "first".into();
+        let mut v1 = parsed(2.5, "second");
+        v1.reason = "second".into();
+        let mut state = AdaptiveRevoteState::new(
+            Some(v0),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        state.record_vote(Ok(v1));
+        let idx = state.winning_vote_index().expect("winner index");
+        assert_eq!(idx, 1);
+        assert_eq!(state.aggregate().item.unwrap().reason, "second");
     }
 
     #[test]

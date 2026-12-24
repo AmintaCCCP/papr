@@ -200,6 +200,16 @@ export default function App() {
   const [editFeed, setEditFeed] = useState<Feed | null>(null);
   const [feedHealthOpen, setFeedHealthOpen] = useState(false);
   const [triageCriteriaOpen, setTriageCriteriaOpen] = useState(false);
+  const triageCriteriaRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (triageCriteriaRafRef.current !== null) {
+        cancelAnimationFrame(triageCriteriaRafRef.current);
+        triageCriteriaRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Mirror "any covering modal is open" into the store. The reader's
   // original-page view is a native child webview that floats above the whole
@@ -808,7 +818,16 @@ export default function App() {
         dispatchToList("papr:triage-rescue");
         break;
       case "triage-criteria":
-        setTriageCriteriaOpen(true);
+        // Let CommandPalette finish unmounting and restoring focus to the
+        // pre-palette control before TriageCriteriaDialog's focus trap
+        // captures document.activeElement.
+        if (triageCriteriaRafRef.current !== null) {
+          cancelAnimationFrame(triageCriteriaRafRef.current);
+        }
+        triageCriteriaRafRef.current = requestAnimationFrame(() => {
+          triageCriteriaRafRef.current = null;
+          setTriageCriteriaOpen(true);
+        });
         break;
     }
   };
@@ -1189,6 +1208,7 @@ export default function App() {
           editFeed?.id ?? null,
           feedHealthOpen,
           newFolder,
+          triageCriteriaOpen,
         ]}
         onDismiss={() => {
           setCpOpen(false);
@@ -1199,6 +1219,7 @@ export default function App() {
           setEditFeed(null);
           setFeedHealthOpen(false);
           setNewFolder(false);
+          setTriageCriteriaOpen(false);
         }}
       >
         <Suspense fallback={null}>

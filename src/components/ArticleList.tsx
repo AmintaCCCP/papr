@@ -34,6 +34,7 @@ import {
 import { relTime } from "../lib/feedMeta";
 import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
+import { hasActiveOverlay } from "../lib/overlay";
 import { isMac, modCombo } from "../lib/platform";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { dispatchOpenSettings } from "../lib/settingsNav";
@@ -420,6 +421,7 @@ function ArticleList({ onToast }: Props) {
       ) {
         return;
       }
+      if (hasActiveOverlay()) return;
       const map: Record<string, TriageFilter> = {
         Digit1: "all",
         Digit2: "pick",
@@ -525,6 +527,7 @@ function ArticleList({ onToast }: Props) {
       ) {
         return;
       }
+      if (hasActiveOverlay()) return;
       e.preventDefault();
       onEmptyToggle();
     };

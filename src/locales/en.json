@@ -2123,7 +2123,7 @@
       "revoteHeading": "Review Policy",
       "revoteDesc": "Reduce batch-scoring drift by triggering independent single-article reviews only on low-score and boundary items.",
       "revoteToggleTitle": "Enable adaptive single-article revote",
-      "revoteToggleDesc": "Stops early on any normal or high vote; enters the low-relevance drawer only if all ≥ 2 valid votes are low; errors fail open.",
+      "revoteToggleDesc": "Stops early on any normal or high vote; enters the low-relevance drawer only if all required votes (1 + max extra revotes) are low; errors fail open.",
       "revoteToggleAria": "Enable adaptive single-article revote",
       "marginLabel": "Low-score boundary margin (+score)",
       "marginDesc": "Articles scoring below “low threshold + {{margin}}” trigger an independent revote.",
