@@ -4,6 +4,7 @@
 use papr_core::ai::CancelSignal;
 use papr_core::db::{self, DbPool};
 use papr_core::embeddings::EmbeddingManager;
+use papr_core::extraction::WebxtractEngineManager;
 use papr_core::ingestion::rsshub::engine::EngineManager;
 use papr_core::media_cache::MediaCache;
 use reqwest::Client;
@@ -271,6 +272,9 @@ pub struct AppState {
     /// the app data dir next to the database. Shared with the refresh
     /// scheduler so rsshub feeds poll through the same engine instance.
     pub engine: Arc<EngineManager>,
+    /// Optional local `webxtract` fallback extraction engine (Bun + npm).
+    /// Reuses RSSHub's Bun binary when installed; idle-shuts-down automatically.
+    pub webxtract: Arc<WebxtractEngineManager>,
     /// A `papr://subscribe` URL delivered before the webview registered its
     /// `deep-link-subscribe` listener — typically a cold-start launch where the
     /// link arrives during `setup()`. The frontend drains this once on mount
@@ -335,6 +339,7 @@ impl AppState {
         scripts_dir: PathBuf,
         http: Client,
         engine: Arc<EngineManager>,
+        webxtract: Arc<WebxtractEngineManager>,
         embeddings: Arc<EmbeddingManager>,
         media_cache: Arc<MediaCache>,
     ) -> Self {
@@ -348,6 +353,7 @@ impl AppState {
             refresh_lock: Mutex::new(()),
             briefing_scheduler_lock: Mutex::new(()),
             engine,
+            webxtract,
             pending_deep_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
             asr_cancels: std::sync::Mutex::new(HashMap::new()),
