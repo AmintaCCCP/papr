@@ -52,12 +52,12 @@ export function useDismiss(
       (onOutsideClickRef.current ?? onCloseRef.current)();
     const onDown = (e: MouseEvent) => {
       const el = ref.current;
-      if (el && !el.contains(e.target as Node)) handleOutsideClick();
+      if (!el || !el.contains(e.target as Node)) handleOutsideClick();
     };
     const onBlur = (e: FocusEvent) => {
       const el = ref.current;
       const next = e.relatedTarget as Node | null;
-      if (el && next && !el.contains(next)) close();
+      if (next && (!el || !el.contains(next))) close();
     };
 
     const unregisterEscape = registerOverlayEscape(close);

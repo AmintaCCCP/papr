@@ -214,7 +214,7 @@ describe("useDismiss", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("ignores outside clicks safely when ref.current is null", () => {
+  it("keeps pre-refactor fallback: outside clicks dismiss when ref.current is null", () => {
     const onClose = vi.fn();
     const { getByTestId } = render(
       <DismissHarness
@@ -225,6 +225,6 @@ describe("useDismiss", () => {
     );
 
     fireEvent.mouseDown(getByTestId("outside"));
-    expect(onClose).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
