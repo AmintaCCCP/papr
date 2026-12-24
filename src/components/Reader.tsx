@@ -94,6 +94,7 @@ import { useTranslationJobs } from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import EinkControlPopover from "./EinkControlPopover";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
@@ -4188,6 +4189,7 @@ function Reader({ onToast }: Props) {
             />
           </Suspense>
         )}
+        <EinkControlPopover />
         {a.url && (
           <button
             type="button"

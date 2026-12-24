@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
+import en from "../locales/en.json";
+import EinkControlPopover from "./EinkControlPopover";
+import EinkOverlay from "./EinkOverlay";
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string) => {
+      const parts = key.split(".");
+      let cur: unknown = en;
+      for (const p of parts) {
+        cur = (cur as Record<string, unknown> | undefined)?.[p];
+      }
+      return typeof cur === "string" ? cur : key;
+    },
+  }),
+}));
+
+describe("EinkControlPopover & EinkOverlay", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
+    useEinkMode.setState({ ...DEFAULT_EINK_STATE });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("opens popover, toggles E-Ink mode, mounts overlay, switches ambient presets, and adjusts sliders", () => {
+    render(
+      <>
+        <EinkControlPopover />
+        <EinkOverlay />
+      </>,
+    );
+
+    // Overlay is not mounted while E-Ink is off.
+    expect(screen.queryByTestId("eink-overlay")).toBeNull();
+
+    const trigger = screen.getByRole("button", {
+      name: en.eink.toolbarButton,
+    });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      screen.getByRole("dialog", { name: en.eink.popoverTitle }),
+    ).toBeTruthy();
+
+    // Master switch enables E-Ink mode and renders the non-interactive overlay.
+    const masterSwitch = screen.getByRole("switch", {
+      name: en.eink.enableLabel,
+    });
+    expect(masterSwitch.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(masterSwitch);
+    expect(masterSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(document.documentElement.dataset.eink).toBe("on");
+    expect(screen.getByTestId("eink-overlay")).toBeTruthy();
+
+    // Switch ambient preset to Warm Desk Lamp.
+    const lampBtn = screen.getByRole("button", { name: en.eink.ambientLamp });
+    fireEvent.click(lampBtn);
+    expect(lampBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(document.documentElement.dataset.einkAmbient).toBe("lamp");
+
+    // Adjust frontlight brightness & warmth sliders.
+    const brightnessSlider = screen.getByRole("slider", {
+      name: en.eink.frontlightBrightness,
+    });
+    fireEvent.change(brightnessSlider, { target: { value: "55" } });
+    expect(useEinkMode.getState().brightness).toBe(55);
+    expect(
+      document.documentElement.style.getPropertyValue(
+        "--eink-frontlight-brightness",
+      ),
+    ).toBe("55%");
+
+    const warmthSlider = screen.getByRole("slider", {
+      name: en.eink.frontlightWarmth,
+    });
+    fireEvent.change(warmthSlider, { target: { value: "90" } });
+    expect(useEinkMode.getState().warmth).toBe(90);
+    expect(
+      document.documentElement.style.getPropertyValue(
+        "--eink-frontlight-warmth",
+      ),
+    ).toBe("90%");
+
+    // Toggle matte monochrome images switch.
+    const monoSwitch = screen.getByRole("switch", {
+      name: en.eink.monoImagesLabel,
+    });
+    expect(monoSwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(monoSwitch);
+    expect(monoSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(document.documentElement.dataset.einkMonoImages).toBe("off");
+
+    // Reset restores ambient & sliders while keeping E-Ink enabled.
+    fireEvent.click(screen.getByRole("button", { name: en.eink.reset }));
+    expect(useEinkMode.getState().enabled).toBe(true);
+    expect(useEinkMode.getState().ambient).toBe(DEFAULT_EINK_STATE.ambient);
+    expect(useEinkMode.getState().brightness).toBe(
+      DEFAULT_EINK_STATE.brightness,
+    );
+    expect(useEinkMode.getState().warmth).toBe(DEFAULT_EINK_STATE.warmth);
+    expect(useEinkMode.getState().monoImages).toBe(
+      DEFAULT_EINK_STATE.monoImages,
+    );
+
+    // Pressing Escape closes the popover cleanly.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", { name: en.eink.popoverTitle }),
+    ).toBeNull();
+  });
+
+  it("auto-enables E-Ink mode when selecting an ambient preset while currently off", () => {
+    render(<EinkControlPopover />);
+    fireEvent.click(
+      screen.getByRole("button", { name: en.eink.toolbarButton }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: en.eink.ambientSunlight }),
+    );
+    expect(useEinkMode.getState().enabled).toBe(true);
+    expect(useEinkMode.getState().ambient).toBe("sunlight");
+    expect(document.documentElement.dataset.eink).toBe("on");
+    expect(document.documentElement.dataset.einkAmbient).toBe("sunlight");
+  });
+});

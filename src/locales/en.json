@@ -2385,5 +2385,26 @@
     "untitledTranscript": "Transcript",
     "cueCount": "{{count}} segments",
     "messageCount": "{{count}} messages"
+  },
+  "eink": {
+    "toolbarButton": "E-Ink reading mode",
+    "popoverTitle": "E-Ink Mode",
+    "popoverSubtitle": "300 PPI Carta paper & optical layer",
+    "reset": "Reset",
+    "enableLabel": "Enable E-Ink mode",
+    "enableHint": "Overlays paper texture without changing your main theme",
+    "ambientLabel": "Ambient lighting",
+    "ambientWindow": "Window",
+    "ambientWindowHint": "Soft natural skylight diffuse on crisp stone paper",
+    "ambientSunlight": "Sunlight",
+    "ambientSunlightHint": "High-reflectance bright paper for outdoor clarity",
+    "ambientLamp": "Desk Lamp",
+    "ambientLampHint": "Bright 3200K warm paper with upper-right lamp cone",
+    "frontlightBrightness": "Frontlight brightness",
+    "frontlightWarmth": "Frontlight warmth",
+    "warmthCool": "Cool white",
+    "warmthWarm": "Warm amber",
+    "monoImagesLabel": "Matte monochrome images",
+    "monoImagesHint": "Render photos and thumbnails in crisp grayscale"
   }
 }

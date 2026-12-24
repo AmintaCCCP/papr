@@ -2385,5 +2385,26 @@
     "untitledTranscript": "文字起こし",
     "cueCount": "{{count}} セグメント",
     "messageCount": "{{count}} 件のメッセージ"
+  },
+  "eink": {
+    "toolbarButton": "電子ペーパー読書モード",
+    "popoverTitle": "電子ペーパーモード",
+    "popoverSubtitle": "300 PPI Carta 紙面質感・光学レイヤー",
+    "reset": "リセット",
+    "enableLabel": "電子ペーパーモードを有効化",
+    "enableHint": "メインテーマを変更せずに紙面レイヤーを重ねます",
+    "ambientLabel": "環境光プリセット",
+    "ambientWindow": "窓辺の自然光",
+    "ambientWindowHint": "透き通る石白紙面と左上からの柔らかな自然光",
+    "ambientSunlight": "屋外の太陽光",
+    "ambientSunlightHint": "高反射の明るい紙面で強い光でもくっきり表示",
+    "ambientLamp": "暖色デスクライト",
+    "ambientLampHint": "明るい 3200K の暖色紙面と右上からの光円錐",
+    "frontlightBrightness": "フロントライト明るさ",
+    "frontlightWarmth": "フロントライト色温度",
+    "warmthCool": "クールホワイト",
+    "warmthWarm": "ウォームアンバー",
+    "monoImagesLabel": "マット白黒画像",
+    "monoImagesHint": "本文画像とサムネイルを高コントラスト白黒で表示"
   }
 }
