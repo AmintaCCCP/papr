@@ -2440,5 +2440,26 @@
     "untitledTranscript": "逐字稿",
     "cueCount": "{{count}} 段",
     "messageCount": "{{count}} 条消息"
+  },
+  "eink": {
+    "toolbarButton": "墨水屏阅读模式",
+    "popoverTitle": "墨水屏模式",
+    "popoverSubtitle": "300 PPI Carta 纸感与光学层",
+    "reset": "重置",
+    "enableLabel": "开启墨水屏模式",
+    "enableHint": "独立叠加纸面质感，不改变当前主主题预设",
+    "ambientLabel": "外部环境光",
+    "ambientWindow": "窗边自然光",
+    "ambientWindowHint": "通透浅石白纸底，左上角柔和天光漫反射",
+    "ambientSunlight": "户外阳光",
+    "ambientSunlightHint": "高反射日光纸白，斜向磨砂漫射无眩光",
+    "ambientLamp": "暖光台灯",
+    "ambientLampHint": "3200K 通透明亮暖纸白，右上方斜射台灯光锥",
+    "frontlightBrightness": "前光亮度",
+    "frontlightWarmth": "前光色温",
+    "warmthCool": "冷白",
+    "warmthWarm": "暖琥珀",
+    "monoImagesLabel": "图片哑光黑白",
+    "monoImagesHint": "正文插图与列表缩略图自动转为高对比黑白灰"
   }
 }

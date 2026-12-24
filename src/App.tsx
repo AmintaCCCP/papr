@@ -18,12 +18,15 @@ import type { AddSourceTab } from "./components/AddFeedDialog";
 import ArticleList from "./components/ArticleList";
 import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import type { CommandAction } from "./components/CommandPalette";
+import EinkOverlay from "./components/EinkOverlay";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import Icon from "./components/Icon";
 import Reader from "./components/Reader";
 import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
+import { initEinkMode } from "./einkMode";
 import { useArticleActions } from "./hooks/articleActions";
+import "./einkMode.css";
 import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
@@ -233,6 +236,10 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.reduceMotion = String(reduceMotion);
   }, [reduceMotion]);
+
+  useEffect(() => {
+    initEinkMode();
+  }, []);
 
   // Apply the startup view preference once, on first mount.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -1283,6 +1290,7 @@ export default function App() {
       </ErrorBoundary>
 
       <ToastHost />
+      <EinkOverlay />
     </>
   );
 }

@@ -1,0 +1,657 @@
+/* ===== Optional E-Ink Reading Mode (300 PPI Carta Aesthetic) =====
+   Independent optical and visual overlay layered cleanly on top of any main
+   theme preset without mutating `src/styles.css` or user theme preferences.
+   Toggling `data-eink="on"` off immediately restores the underlying palette
+   and light/dark mode. */
+
+/* ============================================================================
+   1. Base E-Ink Surface, Ink, and Flat 1px Charcoal Hairline Tokens
+   Higher selector specificity ensures E-Ink cleanly overrides both light and
+   dark palette presets while active.
+   ============================================================================ */
+:root[data-palette="paper"][data-eink="on"],
+:root[data-palette="frost"][data-eink="on"],
+:root[data-palette="contrast"][data-eink="on"],
+:root[data-palette="ink-workbench"][data-eink="on"],
+:root[data-palette="frosted-bento"][data-eink="on"],
+:root[data-palette="broadsheet-print"][data-eink="on"],
+:root[data-palette="botanical-study"][data-eink="on"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"] {
+  color-scheme: light;
+
+  /* Default: Window Daylight high-reflectance stone-paper */
+  --eink-paper: #eff1ec;
+  --eink-panel: #e6e9e2;
+  --eink-panel-2: #f3f5f0;
+  --eink-reader: #eff1ec;
+  --eink-ink: #0d0f0d;
+  --eink-ink-2: #2b2e2b;
+  --eink-muted: #4f544e;
+  --eink-muted-2: #5d625c;
+  --eink-hair: rgba(13, 15, 13, 0.16);
+  --eink-hair-strong: rgba(13, 15, 13, 0.3);
+  --eink-control-border: rgba(13, 15, 13, 0.58);
+  --eink-hover: rgba(13, 15, 13, 0.055);
+
+  /* Ambient preset preview swatches (see `.eink-preset-swatch`). */
+  --eink-swatch-window: linear-gradient(135deg, #f8faf6 0%, #e7ebe3 100%);
+  --eink-swatch-sunlight: linear-gradient(135deg, #ffffff 0%, #f1f3ec 100%);
+  --eink-swatch-lamp: linear-gradient(135deg, #fbf4e3 0%, #ebdec2 100%);
+  /* Runtime-driven frontlight/grain layer opacities. `applyEinkToDom` writes
+     them onto `:root`; declaring them here keeps the layer rules token-only. */
+  --eink-grain-opacity: 0.052;
+  --eink-boost-opacity: 0;
+  --eink-dim-opacity: 0;
+  --eink-warm-opacity: 0;
+  --eink-cool-opacity: 0;
+  --eink-selected: rgba(13, 15, 13, 0.1);
+  --eink-accent: #121512;
+  --eink-accent-soft: rgba(13, 15, 13, 0.09);
+  --eink-accent-ink: #0d0f0d;
+  --eink-on-accent: #f6f7f2;
+  --eink-dim-color: #202420;
+  --eink-boost-color: #ffffff;
+  --eink-warm-color: #d99b43;
+  --eink-cool-color: #bfd6ea;
+
+  --paper: var(--eink-paper);
+  --panel: var(--eink-panel);
+  --panel-2: var(--eink-panel-2);
+  --reader: var(--eink-reader);
+  --resize-backing: var(--eink-reader);
+
+  /* Override curated preset surface tokens so every preset flattens cleanly */
+  --wb-card: var(--eink-panel-2);
+  --wb-sheet: var(--eink-reader);
+  --wb-card-border: var(--eink-hair);
+  --wb-card-border-active: var(--eink-hair-strong);
+  --wb-card-active-bg: var(--eink-panel);
+  --wb-sheet-shadow: none;
+  --bento-glass: var(--eink-panel);
+  --bento-border: var(--eink-hair);
+  --bento-shadow: none;
+  --bento-card-glow: none;
+  --bento-quote-bg: var(--eink-panel);
+
+  --ink: var(--eink-ink);
+  --ink-2: var(--eink-ink-2);
+  --muted: var(--eink-muted);
+  --muted-2: var(--eink-muted-2);
+
+  --hair: var(--eink-hair);
+  --hair-strong: var(--eink-hair-strong);
+  --control-border: var(--eink-control-border);
+  --scrollbar-thumb: rgba(13, 15, 13, 0.24);
+  --scrollbar-thumb-hover: rgba(13, 15, 13, 0.44);
+  --hover: var(--eink-hover);
+  --selected: var(--eink-selected);
+
+  /* Accent defaults on :root; body rule below overrides App.tsx inline
+     --accent* declarations cleanly without !important. */
+  --on-accent: var(--eink-on-accent);
+  --on-solid: var(--eink-on-accent);
+  --favicon-surface: var(--eink-panel-2);
+
+  /* Monochrome status and highlight washes */
+  --danger: #262926;
+  --danger-soft: rgba(13, 15, 13, 0.08);
+  --danger-line: rgba(13, 15, 13, 0.34);
+  --danger-solid: #181b18;
+  --success: #222622;
+  --success-soft: rgba(13, 15, 13, 0.08);
+  --warn: #2c2f2c;
+  --toast-alert: #f2f4ef;
+
+  --hl-yellow-bg: rgba(13, 15, 13, 0.13);
+  --hl-green-bg: rgba(13, 15, 13, 0.11);
+  --hl-blue-bg: rgba(13, 15, 13, 0.14);
+  --hl-pink-bg: rgba(13, 15, 13, 0.12);
+  --hl-purple-bg: rgba(13, 15, 13, 0.15);
+
+  /* Zero drop shadows for authentic flat electrophoretic surface */
+  --shadow-raise: none;
+  --shadow-pop: none;
+  --shadow-modal: none;
+  --shadow-ring: 0 0 0 1px var(--eink-hair-strong);
+  --seg-bg: var(--eink-panel);
+  --seg-active-bg: var(--eink-panel-2);
+  --seg-active-shadow: none;
+
+  /* Monochrome ink-wash syntax highlighting */
+  --hljs-comment: #595e58;
+  --hljs-keyword: #0d0f0d;
+  --hljs-string: #2b2f2b;
+  --hljs-number: #1f231f;
+  --hljs-title: #0d0f0d;
+  --hljs-attr: #2f332f;
+  --hljs-builtin: #1a1d1a;
+  --hljs-meta: #494e48;
+  --hljs-addition: #141714;
+  --hljs-addition-bg: rgba(13, 15, 13, 0.08);
+  --hljs-deletion: #262926;
+  --hljs-deletion-bg: rgba(13, 15, 13, 0.13);
+}
+
+/* ============================================================================
+   2. Three Ambient Light Surface Presets
+   ============================================================================ */
+
+/* Preset A: Window Daylight (通透浅石白) */
+:root[data-palette="paper"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="frost"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="contrast"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="ink-workbench"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="frosted-bento"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="broadsheet-print"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="botanical-study"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"][data-eink-ambient="window"] {
+  --eink-paper: #eff1ec;
+  --eink-panel: #e6e9e2;
+  --eink-panel-2: #f4f6f1;
+  --eink-reader: #eff1ec;
+  --eink-ink: #0d0f0d;
+  --eink-ink-2: #2b2e2b;
+  --eink-muted: #4f544e;
+  --eink-muted-2: #5d625c;
+}
+
+/* Preset B: Outdoor Sunlight (高反射日光纸白) */
+:root[data-palette="paper"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="frost"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="contrast"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="ink-workbench"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="frosted-bento"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="broadsheet-print"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="botanical-study"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"][data-eink-ambient="sunlight"] {
+  --eink-paper: #f6f7f2;
+  --eink-panel: #eceee7;
+  --eink-panel-2: #fafbf7;
+  --eink-reader: #f6f7f2;
+  --eink-ink: #0a0c0a;
+  --eink-ink-2: #242724;
+  --eink-muted: #494e48;
+  --eink-muted-2: #575c56;
+}
+
+/* Preset C: Warm Desk Lamp (3200K 高亮通透暖纸白) */
+:root[data-palette="paper"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="frost"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="contrast"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="ink-workbench"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="frosted-bento"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="broadsheet-print"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="botanical-study"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"][data-eink-ambient="lamp"] {
+  --eink-paper: #f5eedc;
+  --eink-panel: #ece3cd;
+  --eink-panel-2: #f9f3e4;
+  --eink-reader: #f5eedc;
+  --eink-ink: #14120e;
+  --eink-ink-2: #332e26;
+  --eink-muted: #595246;
+  --eink-muted-2: #665e50;
+  --eink-hair: rgba(20, 18, 14, 0.16);
+  --eink-hair-strong: rgba(20, 18, 14, 0.3);
+  --eink-hover: rgba(20, 18, 14, 0.055);
+  --eink-selected: rgba(20, 18, 14, 0.1);
+}
+
+/* ============================================================================
+   3. Toolbar Entry Button & Base E-Ink Control Popover
+   Declared before :root[data-eink="on"] overrides so specificity ascends.
+   ============================================================================ */
+.tb-btn.tb-eink {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.tb-btn.tb-eink .eink-btn-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ink);
+}
+
+.eink-pop {
+  position: fixed;
+  z-index: 95;
+  width: 312px;
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-pop);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-family: var(--ui);
+  color: var(--ink);
+}
+
+/* ============================================================================
+   4. Flat 1px Charcoal Structural Overrides & Crisp Carbon Ink Rendering
+   Never apply blur filters or text-shadow to text; preserve sharp glyphs.
+   ============================================================================ */
+:root[data-eink="on"] body,
+:root[data-eink="on"] .app {
+  --accent: var(--eink-accent);
+  --accent-soft: var(--eink-accent-soft);
+  --accent-ink: var(--eink-accent-ink);
+  background: var(--eink-paper);
+  color: var(--eink-ink);
+  text-shadow: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+:root[data-eink="on"] .sidebar,
+:root[data-eink="on"] .list,
+:root[data-eink="on"] .reader,
+:root[data-eink="on"] .reader-tb,
+:root[data-eink="on"] .article,
+:root[data-eink="on"] .art,
+:root[data-eink="on"] .sb-item,
+:root[data-eink="on"] .reader-typo-pop,
+:root[data-eink="on"] .eink-pop,
+:root[data-eink="on"] .modal,
+:root[data-eink="on"] .cp,
+:root[data-eink="on"] .menu,
+:root[data-eink="on"] .toast,
+:root[data-eink="on"] .player-bar {
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-eink="on"] .sidebar,
+:root[data-eink="on"] .list {
+  border-right: 1px solid var(--eink-hair);
+}
+
+:root[data-eink="on"] .reader-tb {
+  background: var(--eink-reader);
+  border-bottom: 1px solid var(--eink-hair);
+}
+
+:root[data-eink="on"] .art.active,
+:root[data-eink="on"] .sb-item.active {
+  background: var(--eink-selected);
+  border-color: var(--eink-hair-strong);
+}
+
+:root[data-eink="on"] .article-body,
+:root[data-eink="on"] .article-title {
+  color: var(--eink-ink);
+  text-shadow: none;
+}
+
+:root[data-eink="on"] .article-body a {
+  color: var(--eink-ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+:root[data-eink="on"] .article-body blockquote {
+  border-left: 2px solid var(--eink-hair-strong);
+  background: var(--eink-hover);
+  color: var(--eink-ink-2);
+}
+
+:root[data-eink="on"] .article-body pre,
+:root[data-eink="on"] .article-body code {
+  background: var(--eink-panel);
+  border-color: var(--eink-hair);
+  color: var(--eink-ink);
+}
+
+:root[data-eink="on"] .reader-typo-pop,
+:root[data-eink="on"] .eink-pop,
+:root[data-eink="on"] .menu {
+  background: var(--eink-panel-2);
+  border: 1px solid var(--eink-hair-strong);
+}
+
+:root[data-eink="on"] button:focus-visible,
+:root[data-eink="on"] input:focus-visible,
+:root[data-eink="on"] [tabindex]:focus-visible {
+  outline: 2px solid var(--eink-ink);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   4. Matte Monochrome Images & Article Thumbnails
+   ============================================================================ */
+:root[data-eink="on"][data-eink-mono-images="on"] .article-body img,
+:root[data-eink="on"][data-eink-mono-images="on"] .article-body video,
+:root[data-eink="on"][data-eink-mono-images="on"] .article-hero img,
+:root[data-eink="on"][data-eink-mono-images="on"] .art-thumb,
+:root[data-eink="on"][data-eink-mono-images="on"] .art-thumb img,
+:root[data-eink="on"][data-eink-mono-images="on"] .art-card-thumb img,
+:root[data-eink="on"][data-eink-mono-images="on"] .feed-avatar img,
+:root[data-eink="on"][data-eink-mono-images="on"] .podcast-cover img {
+  filter: grayscale(100%) contrast(1.08) brightness(0.98);
+}
+
+:root[data-eink="on"][data-eink-mono-images="on"] .article-body img {
+  border: 1px solid var(--eink-hair);
+}
+
+/* ============================================================================
+   5. Global Non-Interactive Optical & Microcapsule Grain Overlay
+   ============================================================================ */
+.eink-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+.eink-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* Microcapsule paper grain (inline SVG feTurbulence) */
+.eink-layer-grain {
+  opacity: var(--eink-grain-opacity);
+  mix-blend-mode: multiply;
+}
+
+.eink-grain-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Ambient Light 1: Window Daylight — soft skylight diffuse from top-left */
+.eink-layer-ambient[data-ambient="window"] {
+  background:
+    radial-gradient(
+      ellipse 88% 72% at 14% 8%,
+      rgba(255, 255, 255, 0.36) 0%,
+      rgba(255, 255, 255, 0.1) 48%,
+      rgba(13, 15, 13, 0.035) 100%
+    ),
+    linear-gradient(
+      142deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0) 58%,
+      rgba(13, 15, 13, 0.03) 100%
+    );
+  mix-blend-mode: multiply;
+  opacity: 0.72;
+}
+
+/* Ambient Light 2: Outdoor Sunlight — high-reflectance diagonal matte sheen */
+.eink-layer-ambient[data-ambient="sunlight"] {
+  background: linear-gradient(
+    125deg,
+    rgba(255, 255, 255, 0.3) 0%,
+    rgba(255, 255, 255, 0.08) 42%,
+    rgba(246, 247, 242, 0) 68%,
+    rgba(13, 15, 13, 0.02) 100%
+  );
+  mix-blend-mode: soft-light;
+  opacity: 0.85;
+}
+
+/* Ambient Light 3: Warm Desk Lamp — bright 3200K center cone from upper-right
+   with gentle warm-gray edge falloff (center stays bright and crisp). */
+.eink-layer-ambient[data-ambient="lamp"] {
+  background:
+    radial-gradient(
+      ellipse 78% 74% at 72% 16%,
+      rgba(255, 248, 230, 0.42) 0%,
+      rgba(255, 244, 218, 0.14) 52%,
+      rgba(68, 56, 38, 0.095) 100%
+    ),
+    radial-gradient(
+      ellipse 105% 100% at 56% 42%,
+      rgba(255, 250, 238, 0) 56%,
+      rgba(52, 43, 30, 0.07) 100%
+    );
+  mix-blend-mode: multiply;
+  opacity: 0.92;
+}
+
+/* Frontlight brightness boost (when brightness > 75%) */
+.eink-layer-boost {
+  background: var(--eink-boost-color);
+  opacity: var(--eink-boost-opacity);
+  mix-blend-mode: soft-light;
+}
+
+/* Frontlight brightness attenuation (when brightness < 75%) */
+.eink-layer-dim {
+  background: var(--eink-dim-color);
+  opacity: var(--eink-dim-opacity);
+  mix-blend-mode: multiply;
+}
+
+/* Frontlight warmth tint (warmth > 30%) */
+.eink-layer-warm {
+  background: var(--eink-warm-color);
+  opacity: var(--eink-warm-opacity);
+  mix-blend-mode: multiply;
+}
+
+/* Frontlight cool daylight tint (warmth < 30%) */
+.eink-layer-cool {
+  background: var(--eink-cool-color);
+  opacity: var(--eink-cool-opacity);
+  mix-blend-mode: multiply;
+}
+
+/* ============================================================================
+   6. Control Popover Internals
+   ============================================================================ */
+.eink-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.eink-pop-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.eink-pop-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.eink-pop-subtitle {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.eink-pop-reset {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 7px;
+  border-radius: 5px;
+}
+
+.eink-pop-reset:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.eink-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+}
+
+.eink-switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.eink-switch-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.eink-switch-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.eink-switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background: var(--panel-2);
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.eink-switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.eink-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--ink);
+  transition: transform 0.14s ease;
+}
+
+.eink-switch[aria-checked="true"] .eink-switch-thumb {
+  transform: translateX(16px);
+  background: var(--on-accent);
+}
+
+.eink-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eink-section.is-muted {
+  opacity: 0.56;
+}
+
+.eink-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.eink-val {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.eink-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.eink-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: center;
+  transition:
+    border-color 0.12s ease,
+    background 0.12s ease;
+}
+
+.eink-preset-btn:hover {
+  border-color: var(--hair-strong);
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.eink-preset-btn.on {
+  border-color: var(--ink);
+  background: var(--selected);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.eink-preset-swatch {
+  width: 28px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--hair-strong);
+  display: block;
+  background: var(--eink-swatch-bg);
+}
+
+.eink-preset-swatch[data-swatch="window"] {
+  --eink-swatch-bg: var(--eink-swatch-window);
+}
+
+.eink-preset-swatch[data-swatch="sunlight"] {
+  --eink-swatch-bg: var(--eink-swatch-sunlight);
+}
+
+.eink-preset-swatch[data-swatch="lamp"] {
+  --eink-swatch-bg: var(--eink-swatch-lamp);
+}
+
+.eink-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.eink-scale-hints {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--muted-2);
+}
