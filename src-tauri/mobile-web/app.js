@@ -69,6 +69,7 @@
       briefingGenerate: "生成简报",
       briefingGenerating: "生成中…",
       briefingEmpty: "还没有简报，点上方「生成简报」",
+      briefingLoadError: "无法加载 AI 简报",
       briefingNoArticles: "所选范围内近期没有文章",
       briefingScopeAll: "全部文章",
       briefingScopeUnread: "未读",
@@ -232,6 +233,7 @@
       briefingGenerate: "Generate",
       briefingGenerating: "Generating…",
       briefingEmpty: "No briefings yet. Tap Generate above.",
+      briefingLoadError: "Couldn't load AI briefings",
       briefingNoArticles: "No recent articles in this scope",
       briefingScopeAll: "All articles",
       briefingScopeUnread: "Unread",
@@ -405,6 +407,7 @@
       briefingGenerating: "生成中…",
       briefingEmpty:
         "まだブリーフィングがありません。上の「生成」を押してください。",
+      briefingLoadError: "AI ブリーフィングを読み込めませんでした",
       briefingNoArticles: "この範囲に最近の記事がありません",
       briefingScopeAll: "すべての記事",
       briefingScopeUnread: "未読",
@@ -622,6 +625,7 @@
     articles: [],
     hasMore: false,
     loadingList: false,
+    loadingReader: false,
     currentArticle: null,
     podcastTab: "show-notes",
     articleHighlights: [],
@@ -637,6 +641,8 @@
     briefingDays: 1,
     briefingScope: "all",
     briefingBusy: false,
+    loadingBriefings: false,
+    briefingError: null,
     highlightsOpen: false,
     highlights: [],
     loadingHighlights: false,
@@ -3693,6 +3699,13 @@
 
     const panelEl = getOrBuildReaderBodyPanel(a, resolvedTab);
     slot.replaceChildren(panelEl);
+    if (
+      podcastState.track &&
+      podcastState.track.articleId === a.id &&
+      podcastState.currentTime > 0
+    ) {
+      highlightActiveTimestampPills(podcastState.currentTime);
+    }
     syncHighlightFallbackForPanel(panelEl);
     updateReaderScrollUi();
   }
@@ -3700,6 +3713,7 @@
   function renderReader() {
     const a = state.currentArticle;
     if (!a) return;
+    syncFulltextButtonState();
 
     $("reader-feed-name").textContent = a.feedTitle || "";
 
@@ -4110,6 +4124,17 @@
   let openSeq = 0;
   const readMutSeq = new Map();
   const starMutSeq = new Map();
+  let fulltextSeq = 0;
+  let fulltextInFlightId = null;
+
+  function syncFulltextButtonState() {
+    const btn = $("reader-fulltext-btn");
+    if (!btn) return;
+    const active = Boolean(
+      state.currentArticle && fulltextInFlightId === state.currentArticle.id,
+    );
+    btn.classList.toggle("spinning", active);
+  }
   const readLaterMutSeq = new Map();
 
   const READER_NAV_STACK_MAX = 10;
@@ -4283,7 +4308,9 @@
       openSeq += 1;
       closeAllSheets();
       $("reader-view").classList.remove("active");
+      state.loadingReader = false;
       state.currentArticle = null;
+      syncFulltextButtonState();
       updateReaderScrollUi();
       updateMiniPlayerUi();
       const pushed = readerEntryPushed;
@@ -4313,7 +4340,9 @@
       openSeq += 1;
       closeAllSheets();
       $("reader-view").classList.remove("active");
+      state.loadingReader = false;
       state.currentArticle = null;
+      syncFulltextButtonState();
       updateReaderScrollUi();
       updateMiniPlayerUi();
       const pushed = readerEntryPushed;
@@ -4365,17 +4394,7 @@
     }
   }
 
-  function renderReaderError(id, msg, options) {
-    resetReaderBodyCache();
-    state.readerError = msg;
-    state.currentArticle = null;
-    state.articleHighlights = [];
-    state.translating = false;
-    state.summarizing = false;
-    hideHighlightFallback();
-    closeAllSheets();
-    updateReaderNav();
-    updateReaderReturnPill();
+  function resetReaderActionButtons() {
     for (const [btnId, cls] of [
       ["btn-translate", "is-active"],
       ["btn-summarize", "is-active"],
@@ -4386,6 +4405,56 @@
       actionBtn.classList.remove(cls);
       actionBtn.setAttribute("aria-pressed", "false");
     }
+    syncFulltextButtonState();
+  }
+
+  function renderReaderLoading(id, preserveScroll = false) {
+    resetReaderBodyCache();
+    state.loadingReader = true;
+    state.readerError = null;
+    state.currentArticle = null;
+    state.articleHighlights = [];
+    state.translating = false;
+    state.summarizing = false;
+    hideHighlightFallback();
+    clearHighlightPulse();
+    closeAllSheets();
+    updateReaderNav();
+    updateReaderReturnPill();
+    resetReaderActionButtons();
+    const cached = state.articles.find((x) => x.id === id);
+    $("reader-feed-name").textContent =
+      cached && cached.feedTitle ? cached.feedTitle : "";
+    $("reader-article").innerHTML = Array.from({ length: 3 })
+      .map(
+        () => `<div class="skeleton-card" aria-hidden="true">
+          <div class="skeleton-body">
+            <div class="skeleton-line is-title"></div>
+            <div class="skeleton-line is-excerpt"></div>
+            <div class="skeleton-line is-meta"></div>
+          </div>
+        </div>`,
+      )
+      .join("");
+    if (!preserveScroll) {
+      $("reader-scroll").scrollTop = 0;
+    }
+    updateReaderScrollUi();
+  }
+
+  function renderReaderError(id, msg, options) {
+    resetReaderBodyCache();
+    state.loadingReader = false;
+    state.readerError = msg;
+    state.currentArticle = null;
+    state.articleHighlights = [];
+    state.translating = false;
+    state.summarizing = false;
+    hideHighlightFallback();
+    closeAllSheets();
+    updateReaderNav();
+    updateReaderReturnPill();
+    resetReaderActionButtons();
     const cached = state.articles.find((x) => x.id === id);
     if (cached && cached.feedTitle) {
       $("reader-feed-name").textContent = cached.feedTitle;
@@ -4422,21 +4491,43 @@
         : null;
     const targetHighlightId =
       rawTargetId != null && !Number.isNaN(rawTargetId) ? rawTargetId : null;
+    const prevId = state.currentArticle ? state.currentArticle.id : null;
+    const wasOpen = $("reader-view").classList.contains("active");
     state.lastArticleId = id;
     state.readerError = null;
-    hideHighlightFallback();
-    clearHighlightPulse();
     if (!preserveStack) {
       clearReaderNavStack();
     }
+    $("reader-view").classList.add("active");
+    // One history entry per plain reader *session*: the first open pushes,
+    // then prev/next navigate inside the same entry so system back closes
+    // the reader instead of leaving the app. Citation hops push their own
+    // entries before calling openArticle with historyMode: "pushed".
+    if (historyMode === "auto") {
+      if (!wasOpen && !readerHistoryEntry) {
+        try {
+          window.history.pushState({ paprReader: id, paprNavDepth: 0 }, "");
+          readerHistoryEntry = true;
+          readerEntryPushed = true;
+          readerHistoryDepth = 1;
+        } catch {}
+      } else if (readerHistoryEntry) {
+        // Prev/next reuses the session's entry — point it at the article now
+        // on screen, so a reload reopens this one, not the first opened.
+        try {
+          window.history.replaceState({ paprReader: id, paprNavDepth: 0 }, "");
+        } catch {}
+      }
+    }
+    renderReaderLoading(id, targetHighlightId != null);
+    updateMiniPlayerUi();
     try {
       const [detail, highlights] = await Promise.all([
         apiFetch(`/api/articles/${id}`),
         apiFetch(`/api/articles/${id}/highlights`).catch(() => []),
       ]);
       if (seq !== openSeq) return;
-      const wasOpen = $("reader-view").classList.contains("active");
-      const prevId = state.currentArticle ? state.currentArticle.id : null;
+      state.loadingReader = false;
       const shouldMarkRead = !detail.isRead;
       state.currentArticle = detail;
       if (prevId !== detail.id) {
@@ -4459,31 +4550,13 @@
       if (findAudioEnclosure(detail)) {
         void fetchAndReconcilePlaybackPosition(detail.id, detail.durationSecs);
       }
-      // One history entry per plain reader *session*: the first open pushes,
-      // then prev/next navigate inside the same entry so system back closes
-      // the reader instead of leaving the app. Citation hops push their own
-      // entries before calling openArticle with historyMode: "pushed".
-      if (historyMode === "auto") {
-        if (!wasOpen && !readerHistoryEntry) {
-          try {
-            window.history.pushState(
-              { paprReader: detail.id, paprNavDepth: 0 },
-              "",
-            );
-            readerHistoryEntry = true;
-            readerEntryPushed = true;
-            readerHistoryDepth = 1;
-          } catch {}
-        } else if (readerHistoryEntry) {
-          // Prev/next reuses the session's entry — point it at the article now
-          // on screen, so a reload reopens this one, not the first opened.
-          try {
-            window.history.replaceState(
-              { paprReader: detail.id, paprNavDepth: 0 },
-              "",
-            );
-          } catch {}
-        }
+      if (historyMode === "auto" && readerHistoryEntry) {
+        try {
+          window.history.replaceState(
+            { paprReader: detail.id, paprNavDepth: 0 },
+            "",
+          );
+        } catch {}
       }
       renderReader();
 
@@ -4528,20 +4601,14 @@
           });
       }
     } catch (e) {
-      if (seq === openSeq && !e.authCancelled) {
-        const msg = formatApiError(e);
-        const wasOpen = $("reader-view").classList.contains("active");
-        $("reader-view").classList.add("active");
-        if (historyMode === "auto" && !wasOpen && !readerHistoryEntry) {
-          try {
-            window.history.pushState({ paprReader: id, paprNavDepth: 0 }, "");
-            readerHistoryEntry = true;
-            readerEntryPushed = true;
-            readerHistoryDepth = 1;
-          } catch {}
+      if (seq === openSeq) {
+        state.loadingReader = false;
+        if (!e.authCancelled) {
+          const msg = formatApiError(e);
+          $("reader-view").classList.add("active");
+          renderReaderError(id, msg, options);
+          updateMiniPlayerUi();
         }
-        renderReaderError(id, msg, options);
-        updateMiniPlayerUi();
       }
     }
   }
@@ -4604,8 +4671,10 @@
     closeAllSheets();
     clearReaderNavStack();
     $("reader-view").classList.remove("active");
+    state.loadingReader = false;
     state.currentArticle = null;
     state.articleHighlights = [];
+    syncFulltextButtonState();
     updateMiniPlayerUi();
     updateReaderScrollUi();
     const hadEntry = readerHistoryEntry;
@@ -5223,6 +5292,12 @@
         await loadArticles(true, state.articles.length > 0, true);
       }
       lastSyncAt = Date.now();
+      if (state.briefingOpen) {
+        await loadBriefings();
+      }
+      if (state.highlightsOpen) {
+        await loadHighlights(true);
+      }
       if (
         $("reader-view").classList.contains("active") &&
         state.readerError &&
@@ -5497,16 +5572,19 @@
     $("briefing-view").classList.add("active");
     renderDrawer();
     renderBriefingControls();
-    renderBriefing();
     loadBriefings();
   }
 
   async function loadBriefings() {
     const seq = ++briefingListSeq;
+    state.loadingBriefings = true;
+    state.briefingError = null;
+    renderBriefing();
     try {
       const list = await apiFetch("/api/briefings");
       if (seq !== briefingListSeq) return;
       state.briefings = Array.isArray(list) ? list : [];
+      state.briefingError = null;
       if (!state.briefings.some((b) => b.id === state.briefingId)) {
         state.briefingId = state.briefings.length
           ? state.briefings[0].id
@@ -5514,12 +5592,20 @@
       }
     } catch (e) {
       // Keep the list already on screen (for example the briefing the POST
-      // just returned); only the newest request shows the error.
-      if (seq === briefingListSeq && !e.authCancelled)
-        showToast(formatApiError(e));
-      return;
+      // just returned); only the newest request records/shows the error.
+      if (seq === briefingListSeq && !e.authCancelled) {
+        const msg = formatApiError(e);
+        state.briefingError = msg;
+        if (state.briefings.length > 0) {
+          showToast(msg);
+        }
+      }
+    } finally {
+      if (seq === briefingListSeq) {
+        state.loadingBriefings = false;
+        renderBriefing();
+      }
     }
-    renderBriefing();
   }
 
   // The select can hold a folder/feed the desktop deleted before the next
@@ -5617,6 +5703,30 @@
       state.briefings.find((b) => b.id === state.briefingId) || null;
     const content = $("briefing-content");
     if (!active) {
+      if (state.briefingError && state.briefings.length === 0) {
+        content.innerHTML = `<div class="state-card">
+          <p class="state-card-title">${escapeHtml(tr("briefingLoadError"))}</p>
+          <p class="state-card-desc">${escapeHtml(state.briefingError)}</p>
+          <div class="state-card-actions">
+            <button id="briefing-retry-btn" type="button" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
+          </div>
+        </div>`;
+        return;
+      }
+      if (state.loadingBriefings && state.briefings.length === 0) {
+        content.innerHTML = Array.from({ length: 3 })
+          .map(
+            () => `<div class="skeleton-card" aria-hidden="true">
+              <div class="skeleton-body">
+                <div class="skeleton-line is-title"></div>
+                <div class="skeleton-line is-excerpt"></div>
+                <div class="skeleton-line is-meta"></div>
+              </div>
+            </div>`,
+          )
+          .join("");
+        return;
+      }
       content.innerHTML = `<div class="empty-state">${escapeHtml(tr("briefingEmpty"))}</div>`;
       return;
     }
@@ -5998,6 +6108,13 @@
     // `papr://article/<id>` citations jump to the article in the mobile reader
     // while keeping the briefing on `readerNavStack` so Back returns to it.
     $("briefing-content").addEventListener("click", (e) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest("#briefing-retry-btn")
+      ) {
+        loadBriefings();
+        return;
+      }
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
       const href = a.getAttribute("href") || "";
@@ -6410,6 +6527,9 @@
       const a = state.currentArticle;
       if (!a) return;
       const targetId = a.id;
+      if (fulltextInFlightId === targetId) return;
+      const seq = ++fulltextSeq;
+      fulltextInFlightId = targetId;
       const btn = $("reader-fulltext-btn");
       btn.classList.add("spinning");
       try {
@@ -6417,16 +6537,30 @@
           method: "POST",
           timeoutMs: LONG_TIMEOUT_MS,
         });
-        if (!state.currentArticle || state.currentArticle.id !== targetId)
+        if (
+          seq !== fulltextSeq ||
+          !state.currentArticle ||
+          state.currentArticle.id !== targetId
+        )
           return;
         state.currentArticle.extractedHtml = res.html;
         state.translationMode = "original";
         renderReader();
         showToast(tr("fulltextDone"));
       } catch (e) {
-        if (!e.authCancelled) showToast(formatApiError(e));
+        if (
+          seq === fulltextSeq &&
+          state.currentArticle &&
+          state.currentArticle.id === targetId &&
+          !e.authCancelled
+        ) {
+          showToast(formatApiError(e));
+        }
       } finally {
-        btn.classList.remove("spinning");
+        if (seq === fulltextSeq) {
+          fulltextInFlightId = null;
+          btn.classList.remove("spinning");
+        }
       }
     });
 
@@ -6664,6 +6798,10 @@
     // Sync with PC when returning to app/tab or periodically while visible.
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && !state.authNeeded) {
+        if (state.connection === "offline") {
+          reconnectNow();
+          return;
+        }
         if (Date.now() - lastSyncAt < VISIBILITY_SYNC_COOLDOWN_MS) return;
         syncNow(true, true);
       }
