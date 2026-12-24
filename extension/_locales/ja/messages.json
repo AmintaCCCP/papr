@@ -70,5 +70,45 @@
   "copyUrlCopied": {
     "message": "コピーしました",
     "description": "Transient confirmation label after copying a feed URL."
+  },
+  "copyUrlFailed": {
+    "message": "コピー失敗",
+    "description": "Transient error label when copying a feed URL to the clipboard fails."
+  },
+  "popupReloadSubtitle": {
+    "message": "再読み込みが必要",
+    "description": "Popup header subtitle when the active normal page needs to be reloaded for feed detection."
+  },
+  "popupReload": {
+    "message": "このタブは拡張機能の読み込み前に開かれました。フィードを検出するにはページを再読み込みしてください。",
+    "description": "Empty state body text when a regular http/https tab has not injected the content script yet."
+  },
+  "popupReloadButton": {
+    "message": "ページを再読み込み",
+    "description": "Action button label to reload the active tab."
+  },
+  "popupReloading": {
+    "message": "再読み込み中…",
+    "description": "Button label shown while reloading the active tab."
+  },
+  "popupRestrictedSubtitle": {
+    "message": "検出できないページ",
+    "description": "Popup header subtitle when the active tab is a restricted browser or extension store page."
+  },
+  "popupRestricted": {
+    "message": "ブラウザの内部ページや拡張機能ストアではフィードを検出できません。",
+    "description": "Empty state body text on restricted browser or store pages."
+  },
+  "subscribeHandoffHint": {
+    "message": "Papr に送信しました。デスクトップアプリが開かない場合は、Papr がインストール・起動しているか確認するか、「URL をコピー」をお使いください。",
+    "description": "Non-blocking guidance shown after triggering the papr:// subscribe protocol handoff."
+  },
+  "youtubeChannelTitle": {
+    "message": "YouTube チャンネル",
+    "description": "Fallback localized title for a detected YouTube channel feed."
+  },
+  "youtubePlaylistTitle": {
+    "message": "YouTube 再生リスト",
+    "description": "Fallback localized title for a detected YouTube playlist feed."
   }
 }

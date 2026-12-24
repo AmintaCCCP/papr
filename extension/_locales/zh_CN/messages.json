@@ -70,5 +70,45 @@
   "copyUrlCopied": {
     "message": "已复制",
     "description": "Transient confirmation label after copying a feed URL."
+  },
+  "copyUrlFailed": {
+    "message": "复制失败",
+    "description": "Transient error label when copying a feed URL to the clipboard fails."
+  },
+  "popupReloadSubtitle": {
+    "message": "需要刷新页面",
+    "description": "Popup header subtitle when the active normal page needs to be reloaded for feed detection."
+  },
+  "popupReload": {
+    "message": "此标签页在扩展加载前已打开，请刷新页面后再检测订阅源。",
+    "description": "Empty state body text when a regular http/https tab has not injected the content script yet."
+  },
+  "popupReloadButton": {
+    "message": "刷新页面",
+    "description": "Action button label to reload the active tab."
+  },
+  "popupReloading": {
+    "message": "正在刷新…",
+    "description": "Button label shown while reloading the active tab."
+  },
+  "popupRestrictedSubtitle": {
+    "message": "当前页面受限",
+    "description": "Popup header subtitle when the active tab is a restricted browser or extension store page."
+  },
+  "popupRestricted": {
+    "message": "浏览器内置页面或扩展商店页面受安全限制，无法检测订阅源。",
+    "description": "Empty state body text on restricted browser or store pages."
+  },
+  "subscribeHandoffHint": {
+    "message": "已向 Papr 发送订阅请求。如果桌面端未自动打开，请确认 Papr 已安装并运行，或点击「复制链接」手动添加。",
+    "description": "Non-blocking guidance shown after triggering the papr:// subscribe protocol handoff."
+  },
+  "youtubeChannelTitle": {
+    "message": "YouTube 频道",
+    "description": "Fallback localized title for a detected YouTube channel feed."
+  },
+  "youtubePlaylistTitle": {
+    "message": "YouTube 播放列表",
+    "description": "Fallback localized title for a detected YouTube playlist feed."
   }
 }

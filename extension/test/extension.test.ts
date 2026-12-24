@@ -313,13 +313,34 @@ describe("content.js", () => {
 });
 
 describe("popup.js", () => {
+  let domReadyListeners: EventListenerOrEventListenerObject[] = [];
+  let origDocAddEventListener: typeof document.addEventListener;
+
   beforeEach(() => {
     vi.useFakeTimers();
     const html = fs.readFileSync(path.join(EXT_DIR, "popup.html"), "utf8");
     document.documentElement.innerHTML = html;
+    domReadyListeners = [];
+    origDocAddEventListener = document.addEventListener.bind(document);
+    vi.spyOn(document, "addEventListener").mockImplementation(
+      (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions,
+      ) => {
+        if (type === "DOMContentLoaded") {
+          domReadyListeners.push(listener);
+        }
+        origDocAddEventListener(type, listener, options);
+      },
+    );
   });
 
   afterEach(() => {
+    for (const listener of domReadyListeners) {
+      document.removeEventListener("DOMContentLoaded", listener);
+    }
+    domReadyListeners = [];
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -419,9 +440,318 @@ describe("popup.js", () => {
 
       vi.advanceTimersByTime(1500);
       expect(copyBtns[1].textContent).toBe("复制链接");
+
+      // Protocol handoff displays accessible localized guidance
+      const handoffHint = document.getElementById("handoff-hint");
+      expect(handoffHint?.hidden).toBe(false);
+      expect(handoffHint?.getAttribute("aria-live")).toBe("polite");
+      expect(handoffHint?.textContent).toBe(
+        loadLocale("zh_CN").subscribeHandoffHint.message,
+      );
     } finally {
       g.chrome = prevChrome;
       g.PaprDetect = prevDetect;
     }
+  });
+
+  it("shows reload prompt and invokes chrome.tabs.reload on normal http/https tabs when sendMessage fails", () => {
+    const reload = vi.fn();
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: { lastError: { message: "Receiving end does not exist." } },
+        tabs: {
+          reload,
+          query: (
+            _q: unknown,
+            cb: (tabs: Array<{ id: number; url?: string }>) => void,
+          ) => cb([{ id: 42, url: "https://blog.example.com/posts/1" }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp?: unknown) => void,
+          ) => cb(undefined),
+        },
+      };
+
+      const detectCode = fs.readFileSync(
+        path.join(EXT_DIR, "src/detect.js"),
+        "utf8",
+      );
+      const popupCode = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(popupCode);
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const empty = document.getElementById("empty") as HTMLElement;
+      const reloadBtn = document.getElementById(
+        "reload-btn",
+      ) as HTMLButtonElement;
+      expect(empty.hidden).toBe(false);
+      expect(empty.dataset.state).toBe("reload");
+      expect(document.getElementById("subtitle")?.textContent).toBe(
+        loadLocale("en").popupReloadSubtitle.message,
+      );
+      expect(document.getElementById("empty-text")?.textContent).toBe(
+        loadLocale("en").popupReload.message,
+      );
+      expect(reloadBtn.hidden).toBe(false);
+
+      reloadBtn.click();
+      expect(reload).toHaveBeenCalledWith(42);
+      expect(reloadBtn.disabled).toBe(true);
+      expect(reloadBtn.textContent).toBe(
+        loadLocale("en").popupReloading.message,
+      );
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+
+  it.each([
+    "chrome://extensions",
+    "about:blank",
+    "https://chromewebstore.google.com/detail/papr/abc",
+    undefined,
+  ])(
+    "shows restricted state without reload button when sendMessage fails on %s",
+    (tabUrl) => {
+      const g = globalThis as Record<string, unknown>;
+      const prevChrome = g.chrome;
+      const prevDetect = g.PaprDetect;
+
+      try {
+        g.chrome = {
+          i18n: makeI18nMock("en"),
+          runtime: { lastError: { message: "Cannot access contents of url" } },
+          tabs: {
+            query: (
+              _q: unknown,
+              cb: (tabs: Array<{ id: number; url?: string }>) => void,
+            ) => cb([{ id: 7, url: tabUrl }]),
+            sendMessage: (
+              _id: number,
+              _msg: unknown,
+              cb: (resp?: unknown) => void,
+            ) => cb(undefined),
+          },
+        };
+
+        const detectCode = fs.readFileSync(
+          path.join(EXT_DIR, "src/detect.js"),
+          "utf8",
+        );
+        const popupCode = fs.readFileSync(
+          path.join(EXT_DIR, "popup.js"),
+          "utf8",
+        );
+        vm.runInThisContext(detectCode);
+        vm.runInThisContext(popupCode);
+        document.dispatchEvent(new Event("DOMContentLoaded"));
+
+        const empty = document.getElementById("empty") as HTMLElement;
+        const reloadBtn = document.getElementById(
+          "reload-btn",
+        ) as HTMLButtonElement;
+        expect(empty.hidden).toBe(false);
+        expect(empty.dataset.state).toBe("restricted");
+        expect(document.getElementById("subtitle")?.textContent).toBe(
+          loadLocale("en").popupRestrictedSubtitle.message,
+        );
+        expect(document.getElementById("empty-text")?.textContent).toBe(
+          loadLocale("en").popupRestricted.message,
+        );
+        expect(reloadBtn.hidden).toBe(true);
+      } finally {
+        g.chrome = prevChrome;
+        g.PaprDetect = prevDetect;
+      }
+    },
+  );
+
+  it("shows real empty state when content script returns an empty feed list", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: {},
+        tabs: {
+          query: (
+            _q: unknown,
+            cb: (tabs: Array<{ id: number; url?: string }>) => void,
+          ) => cb([{ id: 9, url: "https://example.com/" }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: { feeds: unknown[] }) => void,
+          ) => cb({ feeds: [] }),
+        },
+      };
+
+      const detectCode = fs.readFileSync(
+        path.join(EXT_DIR, "src/detect.js"),
+        "utf8",
+      );
+      const popupCode = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(popupCode);
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const empty = document.getElementById("empty") as HTMLElement;
+      const reloadBtn = document.getElementById(
+        "reload-btn",
+      ) as HTMLButtonElement;
+      expect(empty.hidden).toBe(false);
+      expect(empty.dataset.state).toBe("empty");
+      expect(document.getElementById("subtitle")?.textContent).toBe(
+        loadLocale("en").popupNoFeeds.message,
+      );
+      expect(document.getElementById("empty-text")?.textContent).toBe(
+        loadLocale("en").popupEmpty.message,
+      );
+      expect(reloadBtn.hidden).toBe(true);
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+
+  it("shows transient error feedback and resets when copying URL fails", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard denied"));
+    const prevExecCommand = (
+      document as unknown as { execCommand?: (cmd: string) => boolean }
+    ).execCommand;
+    (
+      document as unknown as { execCommand?: (cmd: string) => boolean }
+    ).execCommand = vi.fn().mockReturnValue(false);
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("ja"),
+        runtime: {},
+        tabs: {
+          query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+            cb([{ id: 3 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: {
+              feeds: Array<{ title: string; feedUrl: string; kind: string }>;
+            }) => void,
+          ) =>
+            cb({
+              feeds: [
+                {
+                  title: "Example Feed",
+                  feedUrl: "https://example.com/rss.xml",
+                  kind: "declared",
+                },
+              ],
+            }),
+        },
+      };
+
+      const detectCode = fs.readFileSync(
+        path.join(EXT_DIR, "src/detect.js"),
+        "utf8",
+      );
+      const popupCode = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(popupCode);
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const copyBtn = document.querySelector<HTMLButtonElement>("button.copy");
+      expect(copyBtn).not.toBeNull();
+      copyBtn?.click();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(copyBtn?.textContent).toBe(loadLocale("ja").copyUrlFailed.message);
+      expect(copyBtn?.classList.contains("is-error")).toBe(true);
+
+      vi.advanceTimersByTime(1500);
+      expect(copyBtn?.textContent).toBe(loadLocale("ja").copyUrlButton.message);
+      expect(copyBtn?.classList.contains("is-error")).toBe(false);
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+      (
+        document as unknown as { execCommand?: (cmd: string) => boolean }
+      ).execCommand = prevExecCommand;
+    }
+  });
+});
+
+describe("detect.js YouTube synthetic title localization", () => {
+  const detectCode = fs.readFileSync(
+    path.join(EXT_DIR, "src/detect.js"),
+    "utf8",
+  );
+  const channelUrl = "https://www.youtube.com/channel/UCHnyfMqiRRG1u-2MsSQLbXA";
+  const playlistUrl =
+    "https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab";
+
+  it("localizes YouTube channel and playlist titles in zh_CN and ja", () => {
+    for (const locale of ["zh_CN", "ja"] as const) {
+      const ctx: {
+        URL: typeof URL;
+        chrome: { i18n: ReturnType<typeof makeI18nMock> };
+        globalThis?: Record<string, unknown>;
+      } = {
+        URL,
+        chrome: { i18n: makeI18nMock(locale) },
+      };
+      ctx.globalThis = ctx as unknown as Record<string, unknown>;
+      vm.runInNewContext(detectCode, ctx);
+      const api = (
+        ctx as unknown as {
+          PaprDetect: {
+            detectWellKnown: (url: string) => { title: string } | null;
+          };
+        }
+      ).PaprDetect;
+
+      const messages = loadLocale(locale);
+      expect(api.detectWellKnown(channelUrl)?.title).toBe(
+        messages.youtubeChannelTitle.message,
+      );
+      expect(api.detectWellKnown(playlistUrl)?.title).toBe(
+        messages.youtubePlaylistTitle.message,
+      );
+    }
+  });
+
+  it("falls back to English titles when chrome.i18n is unavailable", () => {
+    const ctx: { URL: typeof URL; globalThis?: Record<string, unknown> } = {
+      URL,
+    };
+    ctx.globalThis = ctx as unknown as Record<string, unknown>;
+    vm.runInNewContext(detectCode, ctx);
+    const api = (
+      ctx as unknown as {
+        PaprDetect: {
+          detectWellKnown: (url: string) => { title: string } | null;
+        };
+      }
+    ).PaprDetect;
+
+    expect(api.detectWellKnown(channelUrl)?.title).toBe("YouTube channel");
+    expect(api.detectWellKnown(playlistUrl)?.title).toBe("YouTube playlist");
   });
 });

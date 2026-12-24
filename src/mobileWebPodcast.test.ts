@@ -884,4 +884,379 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
       ),
     ).toBe(guidePanel);
   });
+
+  it("highlights the active timestamp pill immediately after switching podcast study tabs without rebuilding the player", async () => {
+    const { setAudioTime, audio } = await bootMobilePodcastApp();
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+
+    const initialPlayer = document.getElementById("podcast-inline-player");
+    expect(initialPlayer).toBeTruthy();
+
+    // Start playback and advance to 40:00 (2400s), past 38:12 (2292s) in Episode Guide.
+    (document.querySelector(".podcast-play-btn") as HTMLButtonElement).click();
+    await flushMicrotasks(20);
+    setAudioTime(2400);
+    audio.dispatchEvent(new Event("timeupdate"));
+    await flushMicrotasks(10);
+
+    // Switch to Episode Guide -> 38:12 pill is immediately highlighted, player DOM node preserved.
+    const guideTab = document.querySelector(
+      '.podcast-study-tab[data-podcast-tab="episode-guide"]',
+    ) as HTMLButtonElement;
+    guideTab.click();
+    expect(document.getElementById("podcast-inline-player")).toBe(
+      initialPlayer,
+    );
+    const guidePills = Array.from(
+      document.querySelectorAll<HTMLElement>(".podcast-ts-pill"),
+    );
+    expect(guidePills.map((p) => p.textContent)).toEqual(["14:20", "38:12"]);
+    expect(guidePills[0].classList.contains("is-active")).toBe(false);
+    expect(guidePills[1].classList.contains("is-active")).toBe(true);
+
+    // Switch back to Show Notes -> 02:30 pill is immediately highlighted.
+    const notesTab = document.querySelector(
+      '.podcast-study-tab[data-podcast-tab="show-notes"]',
+    ) as HTMLButtonElement;
+    notesTab.click();
+    expect(document.getElementById("podcast-inline-player")).toBe(
+      initialPlayer,
+    );
+    const notesPills = Array.from(
+      document.querySelectorAll<HTMLElement>(".podcast-ts-pill"),
+    );
+    expect(notesPills).toHaveLength(1);
+    expect(notesPills[0].classList.contains("is-active")).toBe(true);
+  });
+
+  it("shows briefing skeleton while loading and inline retry card on failure", async () => {
+    await bootMobilePodcastApp();
+
+    let rejectFirst: ((err: unknown) => void) | undefined;
+    let briefingCalls = 0;
+    const origFetch = globalThis.fetch;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/briefings") {
+          briefingCalls += 1;
+          if (briefingCalls === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectFirst = reject;
+            });
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  id: 201,
+                  title: "Recovered Briefing",
+                  scopeLabel: "All articles",
+                  articleCount: 4,
+                  content: "Recovered summary body.",
+                  createdAt: "2026-12-19T09:00:00Z",
+                },
+              ]),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    // Open AI Briefing from the drawer.
+    (
+      document.querySelector('[data-nav="briefing"]') as HTMLButtonElement
+    ).click();
+    await flushMicrotasks(5);
+
+    const content = document.getElementById("briefing-content") as HTMLElement;
+    expect(content.querySelectorAll(".skeleton-card").length).toBeGreaterThan(
+      0,
+    );
+    expect(content.textContent).not.toContain("No briefings yet");
+
+    // Simulate network failure -> inline error card with #briefing-retry-btn.
+    expect(rejectFirst).toBeTypeOf("function");
+    (rejectFirst as unknown as (err: unknown) => void)(
+      new TypeError("Failed to fetch"),
+    );
+    await flushMicrotasks(20);
+
+    expect(content.querySelector(".state-card")).toBeTruthy();
+    const retryBtn = document.getElementById(
+      "briefing-retry-btn",
+    ) as HTMLButtonElement | null;
+    expect(retryBtn).toBeTruthy();
+
+    // Clicking retry reloads and renders the recovered briefing.
+    retryBtn?.click();
+    await flushMicrotasks(25);
+    expect(briefingCalls).toBe(2);
+    expect(content.querySelector(".briefing-title")?.textContent).toBe(
+      "Recovered Briefing",
+    );
+  });
+
+  it("shows reader loading skeleton immediately and discards stale openArticle responses", async () => {
+    window.history.replaceState(null, "", "/");
+    await bootMobilePodcastApp();
+
+    const resolvers = new Map<number, (resp: Response) => void>();
+    const origFetch = globalThis.fetch;
+    const pushStateSpy = vi.spyOn(window.history, "pushState");
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const m = url.match(/^\/api\/articles\/(\d+)$/);
+        if (m) {
+          const aid = Number(m[1]);
+          return new Promise<Response>((resolve) => {
+            resolvers.set(aid, resolve);
+          });
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    const pushBefore = pushStateSpy.mock.calls.length;
+
+    // Click article 101 -> reader opens immediately with skeleton.
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(5);
+
+    const readerView = document.getElementById("reader-view") as HTMLElement;
+    const readerArticle = document.getElementById(
+      "reader-article",
+    ) as HTMLElement;
+    expect(readerView.classList.contains("active")).toBe(true);
+    expect(
+      readerArticle.querySelectorAll(".skeleton-card").length,
+    ).toBeGreaterThan(0);
+    expect(pushStateSpy.mock.calls.length).toBe(pushBefore + 1);
+
+    // Rapidly click article 103 before 101 resolves -> reuses session history entry.
+    (
+      document.querySelector('.article-card[data-id="103"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(5);
+    expect(pushStateSpy.mock.calls.length).toBe(pushBefore + 1);
+    expect(replaceStateSpy).toHaveBeenCalled();
+
+    // Resolve newer article 103 first, then stale article 101.
+    resolvers.get(103)?.(
+      new Response(
+        JSON.stringify({
+          id: 103,
+          feedId: 12,
+          feedTitle: "Plain Blog",
+          sourceType: "rss",
+          title: "Written Essay",
+          url: "https://example.com/essay",
+          contentHtml: "<p>Latest essay body.</p>",
+          extractedHtml: null,
+          isRead: false,
+          isStarred: false,
+          readLater: false,
+          publishedAt: "2026-12-19T10:00:00Z",
+          enclosures: [],
+          tags: [],
+          mergedSources: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flushMicrotasks(25);
+    expect(readerArticle.querySelector(".reader-title")?.textContent).toBe(
+      "Written Essay",
+    );
+
+    resolvers.get(101)?.(
+      new Response(
+        JSON.stringify({
+          id: 101,
+          feedId: 10,
+          feedTitle: "Acquired",
+          sourceType: "podcast",
+          title: "Stale Episode",
+          url: "https://acquired.fm/episodes/tsmc",
+          contentHtml: "<p>Stale body.</p>",
+          extractedHtml: null,
+          isRead: false,
+          isStarred: false,
+          readLater: false,
+          publishedAt: "2026-12-19T12:00:00Z",
+          enclosures: [],
+          tags: [],
+          mergedSources: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flushMicrotasks(25);
+
+    // Stale response for 101 must not overwrite 103.
+    expect(readerArticle.querySelector(".reader-title")?.textContent).toBe(
+      "Written Essay",
+    );
+  });
+
+  it("refreshes active briefing/highlights on reconnectNow and bypasses visibility cooldown when offline", async () => {
+    await bootMobilePodcastApp();
+
+    let briefingsRequests = 0;
+    let highlightsRequests = 0;
+    const origFetch = globalThis.fetch;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/briefings") {
+          briefingsRequests += 1;
+          return origFetch(input, init);
+        }
+        if (url.startsWith("/api/highlights")) {
+          highlightsRequests += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  id: 501,
+                  articleId: 103,
+                  articleTitle: "Written Essay",
+                  feedTitle: "Plain Blog",
+                  quote: "Saved highlight quote",
+                  color: "yellow",
+                  note: "",
+                  createdAt: "2026-12-19T10:00:00Z",
+                },
+              ]),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    // 1. Open Briefing, go offline, click briefing banner retry -> refreshes /api/briefings.
+    (
+      document.querySelector('[data-nav="briefing"]') as HTMLButtonElement
+    ).click();
+    await flushMicrotasks(30);
+    expect(briefingsRequests).toBe(1);
+
+    window.dispatchEvent(new Event("offline"));
+    const briefingRetry = document.querySelector(
+      "#briefing-connection-banner .connection-retry-btn",
+    ) as HTMLButtonElement;
+    briefingRetry.click();
+    await flushMicrotasks(40);
+    expect(briefingsRequests).toBe(2);
+
+    // 2. Open Highlights, go offline, return via visibilitychange within <5000ms -> bypasses cooldown & refreshes /api/highlights.
+    (
+      document.querySelector('[data-nav="highlights"]') as HTMLButtonElement
+    ).click();
+    await flushMicrotasks(30);
+    expect(highlightsRequests).toBe(1);
+
+    window.dispatchEvent(new Event("offline"));
+    Object.defineProperty(document, "visibilityState", {
+      value: "visible",
+      configurable: true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushMicrotasks(40);
+    expect(highlightsRequests).toBe(2);
+  });
+
+  it("deduplicates concurrent fulltext requests and isolates stale finally blocks across article switches", async () => {
+    await bootMobilePodcastApp();
+
+    const fulltextResolvers = new Map<number, (resp: Response) => void>();
+    const fulltextCalls: number[] = [];
+    const origFetch = globalThis.fetch;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const m = url.match(/^\/api\/articles\/(\d+)\/fulltext$/);
+        if (m && (init?.method || "GET").toUpperCase() === "POST") {
+          const aid = Number(m[1]);
+          fulltextCalls.push(aid);
+          return new Promise<Response>((resolve) => {
+            fulltextResolvers.set(aid, resolve);
+          });
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    // Open article 103 and click fulltext twice rapidly -> only 1 POST issued.
+    (
+      document.querySelector('.article-card[data-id="103"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(30);
+
+    const fulltextBtn = document.getElementById(
+      "reader-fulltext-btn",
+    ) as HTMLButtonElement;
+    fulltextBtn.click();
+    fulltextBtn.click();
+    await flushMicrotasks(10);
+
+    expect(fulltextCalls).toEqual([103]);
+    expect(fulltextBtn.classList.contains("spinning")).toBe(true);
+
+    // Switch to article 101 while 103's fulltext request is still pending -> spinning clears.
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(30);
+    expect(fulltextBtn.classList.contains("spinning")).toBe(false);
+
+    // Trigger fulltext on article 101 -> second POST issued and spinning resumes.
+    fulltextBtn.click();
+    await flushMicrotasks(10);
+    expect(fulltextCalls).toEqual([103, 101]);
+    expect(fulltextBtn.classList.contains("spinning")).toBe(true);
+
+    // Resolve stale article 103 request -> must NOT clear article 101's spinning class.
+    fulltextResolvers.get(103)?.(
+      new Response(JSON.stringify({ html: "<p>Fulltext 103</p>" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flushMicrotasks(20);
+    expect(fulltextBtn.classList.contains("spinning")).toBe(true);
+
+    // Resolve current article 101 request -> spinning clears and extracted HTML renders.
+    fulltextResolvers.get(101)?.(
+      new Response(JSON.stringify({ html: "<p>Fulltext 101 body</p>" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flushMicrotasks(20);
+    expect(fulltextBtn.classList.contains("spinning")).toBe(false);
+    expect(document.getElementById("reader-article")?.textContent).toContain(
+      "Fulltext 101 body",
+    );
+  });
 });

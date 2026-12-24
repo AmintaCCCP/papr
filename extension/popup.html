@@ -209,6 +209,22 @@
         opacity: 0.92;
       }
 
+      button.reload-btn {
+        color: #fffefa;
+        background: var(--accent);
+        border: 1px solid transparent;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        button.reload-btn {
+          color: #1a1816;
+        }
+      }
+
+      button.reload-btn:hover:not(:disabled) {
+        opacity: 0.92;
+      }
+
       button.sub.is-sent,
       button.sub.is-sent:disabled {
         background: var(--accent-soft);
@@ -233,6 +249,20 @@
         background: var(--accent-soft);
       }
 
+      button.copy.is-error {
+        color: #b42318;
+        border-color: rgba(180, 35, 24, 0.35);
+        background: rgba(180, 35, 24, 0.08);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        button.copy.is-error {
+          color: #fda29b;
+          border-color: rgba(253, 162, 155, 0.35);
+          background: rgba(253, 162, 155, 0.12);
+        }
+      }
+
       .check-icon {
         width: 14px;
         height: 14px;
@@ -240,11 +270,31 @@
       }
 
       .empty {
-        padding: 26px 18px;
+        padding: 24px 18px;
         text-align: center;
         font-size: 12.5px;
         line-height: 19px;
         color: var(--muted);
+      }
+
+      .empty p {
+        margin: 0;
+      }
+
+      .empty-actions {
+        margin-top: 12px;
+        display: flex;
+        justify-content: center;
+      }
+
+      .handoff-hint {
+        margin: 0;
+        padding: 10px 16px 12px;
+        border-top: 1px solid var(--divider);
+        background: var(--accent-soft);
+        color: var(--ink-2);
+        font-size: 11.5px;
+        line-height: 17px;
       }
     </style>
   </head>
@@ -279,8 +329,22 @@
       <p id="subtitle" data-i18n="popupLooking">Looking for feeds…</p>
     </header>
     <ul id="feeds"></ul>
-    <div class="empty" id="empty" data-i18n="popupEmpty" hidden>
-      No feeds on this page. Try a blog, a YouTube channel, or a subreddit.
+    <p
+      id="handoff-hint"
+      class="handoff-hint"
+      role="status"
+      aria-live="polite"
+      hidden
+    ></p>
+    <div class="empty" id="empty" hidden>
+      <p id="empty-text" data-i18n="popupEmpty">
+        No feeds on this page. Try a blog, a YouTube channel, or a subreddit.
+      </p>
+      <div class="empty-actions" id="empty-actions" hidden>
+        <button type="button" id="reload-btn" class="reload-btn" data-i18n="popupReloadButton">
+          Reload page
+        </button>
+      </div>
     </div>
     <!-- detect.js exposes globalThis.PaprDetect for buildSubscribeLink. -->
     <script src="src/detect.js"></script>
