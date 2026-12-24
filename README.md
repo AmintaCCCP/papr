@@ -17,6 +17,7 @@
 <p>
   <a href="https://github.com/AmintaCCCP/papr/releases"><strong>立即下载</strong></a> ·
   <a href="#核心体验">核心体验</a> ·
+  <a href="#fork-vs-上游">Fork vs 上游</a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="#文档与指南">使用指南</a>
 </p>
@@ -43,7 +44,7 @@
 
 ## 为什么选择 Papr
 
-信息越来越多，但安静阅读的地方越来越少。上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新，本 fork 在同一基线上持续活跃构建，希望重新把专注与掌控感交还给读者：
+信息越来越多，但安静阅读的地方越来越少。非常感谢上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT，v0.16.1）打造出如此干净、轻快、本地优先的原生阅读器底座——正因为有了这套出色的基础，本 fork 才能在上游 v0.16.1 停止更新后沿着同一理念持续演进，把一台轻巧的 RSS 阅读器打磨成陪伴日常阅读、听播客与知识沉淀的个人书房：
 
 - **数据始终属于你** —— 所有订阅、文章、划线与笔记保存在本地 SQLite 数据库，无需注册账号，断网也能畅读。
 - **跨设备无缝协同** —— 桌面原生客户端、手机扫码即用的局域网 PWA、浏览器订阅扩展与 AI 助手共享同一座本地资料库。
@@ -56,7 +57,7 @@
 | **浏览器扩展** | 零权限自动嗅探网页 RSS/Atom/JSON 源与 YouTube/Reddit/Mastodon，一键唤起桌面端订阅。 |
 | **AI 客户端 & CLI** | 通过内置 MCP 服务与 `papr` 命令行，让 Claude、Cursor、Codex 等 AI 工具直接帮你查阅订阅库。 |
 
-**继承自上游（v0.16.1 基线）、开箱即用的能力**：订阅源与文件夹（OPML）、Smart Views 智能视图、自动打标、全文提取、内联 AI 摘要 / 问文章 / digest、音频播放器、FreshRSS / Miniflux / Google Reader 同步、按链接去重、浏览器扩展，以及面向 Agent 的 `papr-cli`。在此基线之上，本 fork 持续扩展了下方各项核心体验。
+**感谢并完整继承自上游（v0.16.1 基线）的开箱即用能力**：订阅源与文件夹（OPML）、Smart Views 智能视图、自动打标、全文提取、内联 AI 摘要 / 问文章 / digest、音频播放器、FreshRSS / Miniflux / Google Reader 同步、按链接去重、浏览器扩展，以及面向 Agent 的 `papr-cli`。在此坚实基线之上，本 fork 围绕真实日常体验持续扩展了大量能力——详见下方 [核心体验](#核心体验) 与 [Fork vs 上游](#fork-vs-上游)。
 
 ---
 
@@ -175,7 +176,17 @@
 
 ## Fork vs 上游
 
-本 fork 完整继承上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（v0.16.1）的全部能力，下表汇总关键新增与增强：
+上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（v0.16.1，MIT）打下了干净、极速、本地优先的极佳底座，我们对上游作者的开源贡献心怀感激。**在感谢上游出色底座的同时，上游已在 v0.16.1 后停止更新；如果你希望获得以下更完整、持续演进的日常体验，这个 fork 可能更适合你：**
+
+- **更护眼、更精致的阅读与视觉体验** —— 在上游基础主题与提取之上，新增 **5 套精选风格主题**、独立可选的 **300 PPI 墨水屏阅读模式**（不改主主题，支持三档环境光与前光双滑块）、一键**双语对照**、**本机系统字体选择器**，以及大幅升级的原生正文提取与可选本地 `webxtract` 兜底引擎。
+- **更懂你且防 FOMO 的 AI 情报工作流** —— 从上游基础摘要与问答跃升为**四层可定制 AI 分诊**（含可编辑读者画像与低分自适应复核）、带撤销保护的**批量分诊**、**定时与语音 AI 简报**（支持漏日补跑与 Webhook/邮件投递）、跨语言 **AI 去重合并与摘要清理/自动保留策略**、**全局 AI 助手**与**混合语义搜索**。
+- **完整的播客精读、视频字幕与自然语音朗读** —— 从上游基础音频播放扩展为**播客发现、结构化章节、离线下载缓存、本地/云端 ASR 转写与双语精读工作台**；新增 **Cloud TTS / Fish Audio** 云端朗读，以及 **YouTube 字幕提取、内联文稿栏与停靠迷你播放器**。
+- **让读过的好内容真正沉淀为知识资产** —— 新增高亮库与 **FSRS 间隔复习**、**离线金句海报工坊**、PDF / Markdown 导出，以及 **11 项内置导出连接器**（Notion、思源笔记、AnkiConnect、Obsidian、Eagle 等），告别「读完即忘」。
+- **零服务器多端同步与随时随地离线畅读** —— 新增**零服务器 WebDAV / 云盘文件夹增量同步**（自动识别 iCloud / Dropbox / OneDrive / Syncthing）、**离线媒体缓存与全文预取**，以及手机扫码即用的**局域网 Mobile Web + PWA**。
+- **万物皆可订阅与长期省心维护** —— 新增**八标签添加源**、**Bluesky / GitHub / ArXiv / Bilibili** 智能网址识别、可视化 **CSS 选择器抓源**与**沙盒化自定义脚本**、内置**本地 RSSHub 引擎**，以及**订阅源健康审计**与自动化规则引擎。
+- **开箱即用的现代 AI 生态接入** —— 在上游 `papr-cli` 之外，内置 **MCP 服务器**（同时支持 `stdio` 与本地 Streamable HTTP）及设置内**一键配置 AI 客户端**（Claude Desktop、Cursor、Windsurf、Claude Code、Codex、OpenCode）。
+
+下表按能力维度直观对比上游 v0.16.1 与本 fork 的差异：
 
 | 能力 | 上游 l0ng-ai/papr | 本 fork |
 | --- | --- | --- |
@@ -300,7 +311,7 @@ npx skills add https://github.com/AmintaCCCP/papr/tree/main/skills/papr-rss
 
 ## 致谢
 
-本 fork 基于上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT）v0.16.1 构建，感谢上游作者打造的出色底座。
+本 fork 基于上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT）v0.16.1 构建，衷心感谢上游作者打造出如此干净、极速、本地优先的出色底座，让后续所有的阅读、播客、AI 与多端扩展都得以在这片坚实土壤上自然生长。
 
 ## 许可证
 

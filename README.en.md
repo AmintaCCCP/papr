@@ -17,6 +17,7 @@ Bring your articles, podcasts, videos, research papers, and daily briefings into
 <p>
   <a href="https://github.com/AmintaCCCP/papr/releases"><strong>Download</strong></a> ·
   <a href="#core-experience">Core Experience</a> ·
+  <a href="#fork-vs-upstream">Fork vs Upstream</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#documentation--guides">Guides</a>
 </p>
@@ -43,7 +44,7 @@ Bring your articles, podcasts, videos, research papers, and daily briefings into
 
 ## Why Papr
 
-There has never been more to read — and fewer calm places to read it. Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) stopped updating after v0.16.1, and this fork continues actively building on that same baseline to give you back focus and ownership:
+There has never been more to read — and fewer calm places to read it. We are genuinely grateful to upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (MIT, v0.16.1) for building such a clean, fast, local-first native foundation. Building on that great groundwork after upstream stopped updating at v0.16.1, this fork continues evolving the same philosophy — growing a nimble RSS reader into a complete daily space for reading, listening, and capturing knowledge:
 
 - **Your library stays yours** — Every feed, article, highlight, and note lives in a local SQLite database on your machine. No account, no mandatory cloud, and smooth offline reading.
 - **Seamless across your devices** — A native desktop app, a QR-paired mobile PWA over LAN, a zero-permission browser extension, and AI companions all share the exact same local library.
@@ -56,7 +57,7 @@ There has never been more to read — and fewer calm places to read it. Upstream
 | **Browser Extension** | Zero-permission feed detector for RSS/Atom/JSON, YouTube, Reddit, and Mastodon with one-click subscribe into Papr. |
 | **AI Clients & CLI** | Built-in MCP server and token-efficient `papr` CLI so Claude, Cursor, Codex, and other AI tools can search and read your feeds on demand. |
 
-**Inherited from upstream (v0.16.1 baseline), out of the box**: feeds & folders (OPML), Smart Views, auto-tagging, full-text extraction, inline AI summary / ask-the-article / digest, an audio player, FreshRSS / Miniflux / Google Reader sync, link-based dedup, a browser extension, and the agent-facing `papr-cli`. On top of that foundation, this fork adds the core experiences below.
+**Gratefully inherited from upstream (v0.16.1 baseline), out of the box**: feeds & folders (OPML), Smart Views, auto-tagging, full-text extraction, inline AI summary / ask-the-article / digest, an audio player, FreshRSS / Miniflux / Google Reader sync, link-based dedup, a browser extension, and the agent-facing `papr-cli`. On top of that solid foundation, this fork adds substantial day-to-day upgrades — see [Core Experience](#core-experience) and [Fork vs Upstream](#fork-vs-upstream) below.
 
 ---
 
@@ -175,7 +176,17 @@ From blogs and newsletters to social feeds, preprints, and custom scripts, gathe
 
 ## Fork vs Upstream
 
-This fork fully inherits every capability from upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (v0.16.1). The table below summarizes the key additions and upgrades:
+Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (v0.16.1, MIT) laid a wonderfully clean, fast, local-first foundation, and we remain sincerely grateful to the original author for open-sourcing it. **While grateful for that solid upstream base, upstream stopped updating after v0.16.1 — this fork is built for you if you want an actively maintained, end-to-end daily reading and knowledge companion:**
+
+- **Elevated reading, themes & extraction** — Goes beyond upstream's base themes and extraction with **5 curated style themes**, a standalone **300 PPI E-Ink reading mode** (leaves your main theme untouched, with 3 ambient lighting presets and dual frontlight sliders), one-click **bilingual reading**, a **local system font picker**, and upgraded native extraction plus an optional local **`webxtract` fallback**.
+- **Smarter, non-destructive AI intelligence** — Expands upstream's basic summaries and Q&A into **4-layer AI triage** (with an editable reader profile and adaptive low-score revote), **undoable bulk triage**, **scheduled & spoken AI briefings** (with missed-day backfill and Webhook/email delivery), cross-lingual **AI dedup & digest cleanup/retention**, a **global AI assistant**, and **hybrid semantic search**.
+- **Full podcast, video & natural read-aloud experience** — Turns upstream's basic audio player into a complete **podcast workspace** (discovery, structured chapters, offline downloads, local & cloud ASR transcription, bilingual study), adds **Cloud TTS / Fish Audio** read-aloud, and brings **YouTube captions, an inline transcript bar, and a docked mini-player**.
+- **Turn reading into lasting knowledge** — Adds a dedicated Highlights library with **FSRS spaced-repetition review**, an **offline Quote Poster Studio**, PDF / Markdown export, and **11 built-in export connectors** (Notion, SiYuan, AnkiConnect, Obsidian, Eagle, and more) so great ideas never get lost after you mark an item read.
+- **Zero-server multi-device sync & offline freedom** — Adds **zero-server WebDAV & cloud-folder delta sync** (auto-detecting iCloud Drive, Dropbox, OneDrive, and Syncthing), **offline media caching & background prefetch**, and a QR-paired **LAN Mobile Web + PWA**.
+- **Smart sources & effortless upkeep** — Adds an **8-tab Add Source** flow, built-in **Bluesky / GitHub / ArXiv / Bilibili** URL normalizers, visual **CSS selector feeds** and **sandboxed custom scripts**, a built-in **local RSSHub engine**, plus the **Feed Health Auditor** and automation rule engine.
+- **Ready-to-use AI ecosystem** — Extends upstream's `papr-cli` with a built-in **MCP server** (`stdio` + Streamable HTTP) and **one-click AI Clients setup** in Settings (Claude Desktop, Cursor, Windsurf, Claude Code, Codex, OpenCode).
+
+Here is a quick side-by-side look at upstream v0.16.1 vs. this fork:
 
 | Capability | Upstream l0ng-ai/papr | This fork |
 | --- | --- | --- |
@@ -300,7 +311,7 @@ For crate layout, module responsibilities, and data flows, see [docs/architectur
 
 ## Acknowledgments
 
-This fork is built on upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (MIT), baselined at v0.16.1 — thanks to the upstream author for the excellent foundation.
+This fork is built on upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (MIT), baselined at v0.16.1 — heartfelt thanks to the upstream author for crafting such a clean, fast, local-first foundation that made every reading, podcast, AI, and multi-device extension here possible.
 
 ## License
 
