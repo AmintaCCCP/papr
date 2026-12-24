@@ -12,6 +12,7 @@ import {
 import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
 import { isMac } from "../lib/platform";
+import { isSafeExternalUrl } from "../lib/safeUrl";
 import {
   dispatchOpenSettings,
   requestSettingsScrollTarget,
@@ -103,7 +104,7 @@ function handleBriefingLinkClick(
     useUi.getState().openArticle(Number(m[1]));
     return;
   }
-  if (/^(https?:|mailto:)/i.test(link.href)) {
+  if (isSafeExternalUrl(link.href)) {
     openUrl(link.href).catch(() => {});
   }
 }

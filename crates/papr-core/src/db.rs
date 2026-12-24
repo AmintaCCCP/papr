@@ -2946,7 +2946,7 @@ fn refresh_parser_article_with_status_inner(
         a
     } else {
         let mut copy = a.clone();
-        apply_rewrites(&mut copy, &rewrites);
+        apply_rewrites_with_policy(&mut copy, &rewrites, RewriteSanitizePolicy::Parser);
         rewritten = copy;
         &rewritten
     };
@@ -3051,7 +3051,11 @@ fn refresh_parser_article_with_status_inner(
             a.title.clone()
         } else {
             let mut rewritten_stored = stored_source;
-            apply_rewrites(&mut rewritten_stored, &stored_rewrites);
+            apply_rewrites_with_policy(
+                &mut rewritten_stored,
+                &stored_rewrites,
+                RewriteSanitizePolicy::Parser,
+            );
             rewritten_stored.title
         };
         if stored_title == target_title {
@@ -4243,12 +4247,48 @@ fn upsert_article_inner(
     Ok((new_id.is_some() && !effects.read, post_effect))
 }
 
-/// Apply literal from→to replacements to an article's user-visible text:
-/// title, summary, HTML body and plain-text body. Only the text is touched —
-/// URLs and guids stay stable so dedup / tombstones keep working. Case-
-/// sensitive on purpose: it matches SQLite's `REPLACE()` used by the
-/// existing-article backfill, so a rewrite means the same thing in both paths.
-pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RewriteSanitizePolicy {
+    Standard,
+    Parser,
+    AiMerged,
+}
+
+fn is_parser_source_type(source_type: &str) -> bool {
+    matches!(source_type, "x" | "xiaohongshu" | "kuaishou")
+}
+
+fn rewrite_sanitize_policy(
+    source_type: Option<&str>,
+    article_kind: Option<&str>,
+) -> RewriteSanitizePolicy {
+    if article_kind == Some("ai_merged") || source_type == Some("ai_dedup") {
+        RewriteSanitizePolicy::AiMerged
+    } else if source_type.is_some_and(is_parser_source_type) {
+        RewriteSanitizePolicy::Parser
+    } else {
+        RewriteSanitizePolicy::Standard
+    }
+}
+
+fn sanitize_rewritten_html(
+    html: &str,
+    base_url: Option<&str>,
+    policy: RewriteSanitizePolicy,
+) -> String {
+    match policy {
+        RewriteSanitizePolicy::Standard => crate::sanitize::sanitize(html, base_url),
+        RewriteSanitizePolicy::Parser => crate::sanitize::sanitize_parser(html, base_url),
+        RewriteSanitizePolicy::AiMerged => crate::sanitize::sanitize_ai_merged(html),
+    }
+}
+
+fn apply_rewrites_with_policy(
+    a: &mut NewArticle,
+    rewrites: &[RuleRewrite],
+    policy: RewriteSanitizePolicy,
+) {
+    let mut html_changed = false;
     for rw in rewrites {
         if rw.from.is_empty() {
             // Rejected at save time; a hand-edited empty `from` must not
@@ -4263,9 +4303,30 @@ pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
         }
         a.title = a.title.replace(&rw.from, &rw.to);
         a.summary = a.summary.take().map(|s| s.replace(&rw.from, &rw.to));
-        a.content_html = a.content_html.take().map(|s| s.replace(&rw.from, &rw.to));
+        if let Some(html) = a.content_html.as_mut() {
+            if html.contains(&rw.from) {
+                *html = html.replace(&rw.from, &rw.to);
+                html_changed = true;
+            }
+        }
         a.body_text = a.body_text.replace(&rw.from, &rw.to);
     }
+    if html_changed {
+        if let Some(html) = a.content_html.as_mut() {
+            *html = sanitize_rewritten_html(html, a.url.as_deref(), policy);
+        }
+    }
+}
+
+/// Apply literal from→to replacements to an article's user-visible text:
+/// title, summary, HTML body and plain-text body. Only the text is touched —
+/// URLs and guids stay stable so dedup / tombstones keep working. Case-
+/// sensitive on purpose: it matches SQLite's `REPLACE()` used by the
+/// existing-article backfill, so a rewrite means the same thing in both paths.
+/// Whenever `content_html` changes, it is re-sanitized through `ammonia` so
+/// rewrites cannot expose disallowed URL schemes or inject disallowed markup.
+pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
+    apply_rewrites_with_policy(a, rewrites, RewriteSanitizePolicy::Standard);
 }
 
 /// The literal replacements from every matching `rewrite` rule, without the
@@ -4396,8 +4457,16 @@ pub fn insert_article_with_effects(
     let inserted = if effects.rewrites.is_empty() {
         insert_article_row_with_raw_body(tx, feed_id, a, None, effects.read, effects.starred)?
     } else {
+        let source_type: Option<String> = tx
+            .query_row(
+                "SELECT source_type FROM feeds WHERE id = ?1",
+                params![feed_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let policy = rewrite_sanitize_policy(source_type.as_deref(), None);
         let mut rewritten = a.clone();
-        apply_rewrites(&mut rewritten, &effects.rewrites);
+        apply_rewrites_with_policy(&mut rewritten, &effects.rewrites, policy);
         let raw_body = (rewritten.body_text != a.body_text).then_some(a.body_text.as_str());
         insert_article_row_with_raw_body(
             tx,
@@ -7464,7 +7533,8 @@ pub fn apply_rule_to_existing_with_config(
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(
                 "CREATE TEMP TABLE rule_hits (id INTEGER PRIMARY KEY);
-                 CREATE TEMP TABLE rule_changed (id INTEGER PRIMARY KEY);",
+                 CREATE TEMP TABLE rule_changed (id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE rule_html_changed (id INTEGER PRIMARY KEY);",
             )?;
             tx.execute(
                 &format!("INSERT INTO rule_hits(id) SELECT id FROM articles WHERE {where_sql}"),
@@ -7526,6 +7596,13 @@ pub fn apply_rule_to_existing_with_config(
                 // body_text fires the v17 preview-translation trigger for
                 // every row it touches, changed or not.
                 tx.execute(
+                    "INSERT OR IGNORE INTO rule_html_changed(id)
+                     SELECT h.id FROM rule_hits h
+                     JOIN articles a ON a.id = h.id
+                     WHERE INSTR(COALESCE(a.content_html, ''), ?1) > 0",
+                    params![rw.from],
+                )?;
+                tx.execute(
                     &format!(
                         "UPDATE articles SET
                             title        = REPLACE(title, ?1, ?2),
@@ -7539,6 +7616,51 @@ pub fn apply_rule_to_existing_with_config(
                     ),
                     params![rw.from, rw.to],
                 )?;
+            }
+            // Re-sanitize every row whose `content_html` was mutated by the
+            // SQLite `REPLACE()` pass above so literal rewrites cannot expose
+            // disallowed URL schemes or inject disallowed HTML elements.
+            struct RewrittenHtmlRow {
+                id: i64,
+                html: String,
+                url: Option<String>,
+                source_type: Option<String>,
+                article_kind: String,
+            }
+            let html_rows: Vec<RewrittenHtmlRow> = {
+                let mut stmt = tx.prepare(
+                    "SELECT a.id, a.content_html, a.url, f.source_type, a.article_kind
+                     FROM rule_html_changed c
+                     JOIN articles a ON a.id = c.id
+                     LEFT JOIN feeds f ON f.id = a.feed_id
+                     WHERE a.content_html IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(RewrittenHtmlRow {
+                            id: r.get(0)?,
+                            html: r.get(1)?,
+                            url: r.get(2)?,
+                            source_type: r.get(3)?,
+                            article_kind: r.get(4)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            if !html_rows.is_empty() {
+                let mut update_html =
+                    tx.prepare("UPDATE articles SET content_html = ?2 WHERE id = ?1")?;
+                for row in html_rows {
+                    let policy = rewrite_sanitize_policy(
+                        row.source_type.as_deref(),
+                        Some(row.article_kind.as_str()),
+                    );
+                    let sanitized = sanitize_rewritten_html(&row.html, row.url.as_deref(), policy);
+                    if sanitized != row.html {
+                        update_html.execute(params![row.id, sanitized])?;
+                    }
+                }
             }
             // No UPDATE trigger maintains articles_fts, so the changed rows'
             // entries need rebuilding — but the body column only where the
@@ -7612,7 +7734,9 @@ pub fn apply_rule_to_existing_with_config(
                     .collect::<Result<Vec<_>, _>>()?;
                 ids
             };
-            tx.execute_batch("DROP TABLE rule_changed; DROP TABLE rule_hits;")?;
+            tx.execute_batch(
+                "DROP TABLE rule_html_changed; DROP TABLE rule_changed; DROP TABLE rule_hits;",
+            )?;
             tx.commit()?;
             for id in rewritten {
                 let _ = crate::topics::match_single_article_all_topics(conn, id);
@@ -17385,6 +17509,306 @@ mod tests {
     }
 
     #[test]
+    fn insert_article_with_effects_resanitizes_rewritten_html_and_preserves_parser_classes() {
+        let conn = test_conn();
+        let rss_feed = insert_feed(
+            &conn,
+            "https://example.com/rss.xml",
+            None,
+            "Standard Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let x_feed = insert_feed(
+            &conn,
+            "https://x.com/example",
+            None,
+            "X Parser Feed",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+
+        let rewrites = vec![
+            RuleRewrite {
+                from: "https://tracker.example/go?u=".into(),
+                to: String::new(),
+            },
+            RuleRewrite {
+                from: "MARKER_FROM".into(),
+                to: r#"<svg data-inert-marker="1"></svg>"#.into(),
+            },
+        ];
+        let effects = RuleEffects {
+            rewrites,
+            ..Default::default()
+        };
+
+        let rss_article = NewArticle {
+            guid: "rss-resanitize".into(),
+            url: Some("https://example.com/post-1".into()),
+            title: "Standard Post".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<p><a href="https://tracker.example/go?u=data:text/plain,inert-scheme-marker">data</a> <a href="https://tracker.example/go?u=javascript:alert(1)">js</a> MARKER_FROM</p>"#
+                    .into(),
+            ),
+            body_text: "Standard MARKER_FROM".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: vec![],
+            duration_secs: None,
+            transcript_url: None,
+            transcript_type: None,
+            chapters_url: None,
+            chapters_json: None,
+        };
+        let rss_id = insert_article_with_effects(&conn, rss_feed, &rss_article, &effects)
+            .unwrap()
+            .unwrap();
+        let rss_html: String = conn
+            .query_row(
+                "SELECT content_html FROM articles WHERE id = ?1",
+                params![rss_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!rss_html.contains("data:text/plain"));
+        assert!(!rss_html.contains("javascript:"));
+        assert!(!rss_html.contains("<svg"));
+        assert!(!rss_html.contains("data-inert-marker"));
+
+        let parser_article = NewArticle {
+            guid: "x-resanitize".into(),
+            url: Some("https://x.com/example/status/1".into()),
+            title: "Parser Post".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://tracker.example/go?u=javascript:alert(1)" data-orig-text="t.co/abc">link</a><p>MARKER_FROM</p></div>"#
+                    .into(),
+            ),
+            body_text: "Parser MARKER_FROM".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: vec![],
+            duration_secs: None,
+            transcript_url: None,
+            transcript_type: None,
+            chapters_url: None,
+            chapters_json: None,
+        };
+        let parser_id = insert_article_with_effects(&conn, x_feed, &parser_article, &effects)
+            .unwrap()
+            .unwrap();
+        let parser_html: String = conn
+            .query_row(
+                "SELECT content_html FROM articles WHERE id = ?1",
+                params![parser_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(parser_html.contains(r#"class="x-tweet""#));
+        assert!(parser_html.contains(r#"data-orig-text="t.co/abc""#));
+        assert!(!parser_html.contains("javascript:"));
+        assert!(!parser_html.contains("<svg"));
+        assert!(!parser_html.contains("data-inert-marker"));
+    }
+
+    #[test]
+    fn apply_rule_to_existing_resanitizes_rewritten_html_for_all_policies_and_keeps_fts() {
+        let conn = test_conn();
+        let rss_feed = insert_feed(
+            &conn,
+            "https://example.com/rss.xml",
+            None,
+            "Standard Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let x_feed = insert_feed(
+            &conn,
+            "https://x.com/example",
+            None,
+            "X Parser Feed",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let ai_feed = insert_feed(
+            &conn,
+            "papr-internal://ai-dedup/test",
+            None,
+            "AI Dedup",
+            None,
+            SourceType::AiDedup,
+            None,
+        )
+        .unwrap();
+
+        let rss_id = insert_article_row(
+            &conn,
+            rss_feed,
+            &NewArticle {
+                guid: "backfill-rss".into(),
+                url: Some("https://example.com/1".into()),
+                title: "TargetAlpha RSS".into(),
+                author: None,
+                summary: None,
+                content_html: Some(
+                    r#"<p><a href="https://tracker.example/go?u=data:text/plain,inert-scheme-marker">d</a> <a href="https://tracker.example/go?u=javascript:alert(1)">j</a> MARKER_FROM</p>"#
+                        .into(),
+                ),
+                body_text: "TargetAlpha MARKER_FROM".into(),
+                image_url: None,
+                published_at: None,
+                enclosures: vec![],
+                duration_secs: None,
+                transcript_url: None,
+                transcript_type: None,
+                chapters_url: None,
+                chapters_json: None,
+            },
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        let x_id = insert_article_row(
+            &conn,
+            x_feed,
+            &NewArticle {
+                guid: "backfill-x".into(),
+                url: Some("https://x.com/example/status/2".into()),
+                title: "TargetAlpha X".into(),
+                author: None,
+                summary: None,
+                content_html: Some(
+                    r#"<div class="x-tweet"><a href="https://tracker.example/go?u=javascript:alert(1)" data-orig-text="t.co/xyz">link</a><p>MARKER_FROM</p></div>"#
+                        .into(),
+                ),
+                body_text: "TargetAlpha MARKER_FROM".into(),
+                image_url: None,
+                published_at: None,
+                enclosures: vec![],
+                duration_secs: None,
+                transcript_url: None,
+                transcript_type: None,
+                chapters_url: None,
+                chapters_json: None,
+            },
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        let ai_id = insert_article_row(
+            &conn,
+            ai_feed,
+            &NewArticle {
+                guid: "backfill-ai".into(),
+                url: None,
+                title: "TargetAlpha AI".into(),
+                author: None,
+                summary: None,
+                content_html: Some(
+                    r#"<section class="ai-refs"><a href="papr://article/42" data-ai-position="1">ref</a><a href="https://tracker.example/go?u=data:text/plain,bad">bad</a><p>MARKER_FROM</p></section>"#
+                        .into(),
+                ),
+                body_text: "TargetAlpha MARKER_FROM".into(),
+                image_url: None,
+                published_at: None,
+                enclosures: vec![],
+                duration_secs: None,
+                transcript_url: None,
+                transcript_type: None,
+                chapters_url: None,
+                chapters_json: None,
+            },
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            params![ai_id],
+        )
+        .unwrap();
+
+        let rewrites = vec![
+            RuleRewrite {
+                from: "https://tracker.example/go?u=".into(),
+                to: String::new(),
+            },
+            RuleRewrite {
+                from: "MARKER_FROM".into(),
+                to: r#"<svg data-inert-marker="1"></svg>"#.into(),
+            },
+            RuleRewrite {
+                from: "TargetAlpha".into(),
+                to: "TargetBeta".into(),
+            },
+        ];
+
+        let changed = apply_rule_to_existing(
+            &conn,
+            None,
+            &kw("title", "TargetAlpha"),
+            "rewrite",
+            &rewrites,
+        )
+        .unwrap();
+        assert_eq!(changed, 3);
+
+        let fetch_html = |id: i64| -> String {
+            conn.query_row(
+                "SELECT content_html FROM articles WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let rss_html = fetch_html(rss_id);
+        assert!(!rss_html.contains("data:text/plain"));
+        assert!(!rss_html.contains("javascript:"));
+        assert!(!rss_html.contains("<svg"));
+        assert!(!rss_html.contains("data-inert-marker"));
+
+        let x_html = fetch_html(x_id);
+        assert!(x_html.contains(r#"class="x-tweet""#));
+        assert!(x_html.contains(r#"data-orig-text="t.co/xyz""#));
+        assert!(!x_html.contains("javascript:"));
+        assert!(!x_html.contains("<svg"));
+
+        let ai_html = fetch_html(ai_id);
+        assert!(ai_html.contains(r#"<section class="ai-refs">"#));
+        assert!(ai_html.contains(r#"href="papr://article/42""#));
+        assert!(ai_html.contains(r#"data-ai-position="1""#));
+        assert!(!ai_html.contains("data:text/plain"));
+        assert!(!ai_html.contains("<svg"));
+
+        let fts_beta: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts WHERE articles_fts MATCH 'targetbeta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_beta, 3, "FTS stays in sync after rewrite + re-sanitize");
+    }
+
+    #[test]
     fn rewrite_backfill_matches_once_even_when_pairs_rewrite_the_needle() {
         // Pair 1 removes the very keyword the rule matched on; pair 2 rewrites
         // what pair 1 produced. The snapshot must be taken once — both pairs
@@ -19524,6 +19948,52 @@ mod tests {
         let env = rsshub_enabled_env(&conn);
         assert_eq!(env.get("GOOD").map(String::as_str), Some("1"));
         assert_eq!(env.len(), 1);
+    }
+
+    #[test]
+    fn rsshub_enabled_env_drops_dangerous_system_keys_from_legacy_rows() {
+        let conn = test_conn();
+        rsshub_route_upsert(&conn, "/rsshub/transform/html/:url/:routeParams").unwrap();
+        rsshub_route_set_env(
+            &conn,
+            "/rsshub/transform/html/:url/:routeParams",
+            r#"{
+                "GOOD_TOKEN":"secret",
+                "LD_PRELOAD":"/tmp/evil.so",
+                "DYLD_INSERT_LIBRARIES":"/tmp/evil.dylib",
+                "NODE_OPTIONS":"--require /tmp/evil.js",
+                "NODE_TLS_REJECT_UNAUTHORIZED":"0",
+                "PATH":"/tmp/evil-bin",
+                "path":"/tmp/evil-bin-lower",
+                "http_proxy":"http://127.0.0.1:9999",
+                "ld_preload":"/tmp/evil-lower.so"
+            }"#,
+        )
+        .unwrap();
+
+        let env = rsshub_enabled_env(&conn);
+        assert_eq!(env.get("GOOD_TOKEN").map(String::as_str), Some("secret"));
+        assert_eq!(
+            env.get("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN")
+                .map(String::as_str),
+            Some("true")
+        );
+        for blocked in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "PATH",
+            "path",
+            "http_proxy",
+            "ld_preload",
+        ] {
+            assert!(
+                !env.contains_key(blocked),
+                "expected legacy dangerous key `{blocked}` to be filtered out"
+            );
+        }
+        assert_eq!(env.len(), 2);
     }
 
     #[test]

@@ -117,7 +117,9 @@ pub fn parse_feed_raw(bytes: &[u8], base_url: &str) -> AppResult<RawParsedFeed> 
         .build()
         .parse(bytes)?;
 
-    let site_url = pick_site_url(&raw.links).or_else(|| Some(base_url.to_string()));
+    let site_url = pick_site_url(&raw.links)
+        .and_then(|u| resolve_url(&u, base_url))
+        .or_else(|| Some(base_url.to_string()));
     let effective_base = site_url.as_deref().unwrap_or(base_url);
     let mut entry_metas = Vec::with_capacity(raw.entries.len());
     let mut has_audio_enclosure = false;
@@ -154,23 +156,33 @@ fn pick_site_url(links: &[feed_rs::model::Link]) -> Option<String> {
         .map(|l| l.href.clone())
 }
 
-/// Resolve a possibly-relative link href against the feed's base URL.
+fn is_http_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+/// Resolve a possibly-relative link href against the feed's base URL,
+/// allowing only `http` and `https` URLs.
 ///
 /// `feed_rs::parser::parse` does not carry a base URI, so an Atom feed that
 /// uses relative entry links (`<link href="/posts/123">`) yields relative
-/// hrefs. Stored unresolved, such a URL breaks "open in browser", full-text
-/// extraction and sync URL-matching downstream. Joining against `base` turns
-/// it into the absolute URL the rest of the app expects; an already-absolute
-/// href is returned unchanged, and an unparseable pair falls back to the raw
-/// value rather than dropping the link.
-fn resolve_url(href: &str, base: &str) -> String {
-    match Url::parse(href) {
-        Ok(_) => href.to_string(),
+/// hrefs. Joining against an `http`/`https` `base` turns it into the absolute
+/// URL the rest of the app expects. Any URL whose resolved scheme is not
+/// `http` or `https` (such as `file://`, `javascript:`, `tauri:`, or custom
+/// schemes) — or that cannot be resolved against a valid `http`/`https` base
+/// — is rejected with `None`.
+fn resolve_url(href: &str, base: &str) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match Url::parse(trimmed) {
+        Ok(u) => is_http_url(&u).then(|| u.to_string()),
         Err(_) => Url::parse(base)
             .ok()
-            .and_then(|b| b.join(href).ok())
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| href.to_string()),
+            .filter(is_http_url)
+            .and_then(|b| b.join(trimmed).ok())
+            .filter(is_http_url)
+            .map(|u| u.to_string()),
     }
 }
 
@@ -230,7 +242,7 @@ fn extract_entry_meta(e: &Entry, base: &str) -> Option<EntryMeta> {
     // Resolve a relative entry link against the feed's base URL — see
     // `resolve_url`. Done before `guid` falls back to the URL so the dedup
     // key is the absolute form too.
-    let url = pick_site_url(&e.links).map(|u| resolve_url(&u, base));
+    let url = pick_site_url(&e.links).and_then(|u| resolve_url(&u, base));
 
     // Title / publish date are needed early so a feed without a stable id can
     // fall back to them for the dedup key (see `guid` below).
@@ -688,8 +700,25 @@ mod tests {
             resolve_url(
                 "https://other.example.com/post/1",
                 "https://feed.example.com/rss"
-            ),
-            "https://other.example.com/post/1"
+            )
+            .as_deref(),
+            Some("https://other.example.com/post/1")
+        );
+        assert_eq!(
+            resolve_url(
+                "http://other.example.com/post/2",
+                "https://feed.example.com/rss"
+            )
+            .as_deref(),
+            Some("http://other.example.com/post/2")
+        );
+        assert_eq!(
+            resolve_url(
+                "HTTPS://other.example.com/post/3",
+                "https://feed.example.com/rss"
+            )
+            .as_deref(),
+            Some("https://other.example.com/post/3")
         );
     }
 
@@ -697,18 +726,109 @@ mod tests {
     fn resolve_url_joins_relative_links_against_base() {
         // Root-relative and document-relative hrefs both resolve to absolutes.
         assert_eq!(
-            resolve_url("/posts/123", "https://blog.example.com/feed.atom"),
-            "https://blog.example.com/posts/123"
+            resolve_url("/posts/123", "https://blog.example.com/feed.atom").as_deref(),
+            Some("https://blog.example.com/posts/123")
         );
         assert_eq!(
-            resolve_url("123", "https://blog.example.com/posts/"),
-            "https://blog.example.com/posts/123"
+            resolve_url("123", "https://blog.example.com/posts/").as_deref(),
+            Some("https://blog.example.com/posts/123")
         );
     }
 
     #[test]
-    fn resolve_url_falls_back_to_raw_when_base_is_unparseable() {
-        assert_eq!(resolve_url("/posts/1", "not a url"), "/posts/1");
+    fn resolve_url_rejects_unparseable_base_and_disallowed_schemes() {
+        assert_eq!(resolve_url("/posts/1", "not a url"), None);
+        assert_eq!(resolve_url("/posts/1", "file:///tmp/"), None);
+        for bad in [
+            "file:///etc/passwd",
+            "file:///tmp/papr-scheme-canary",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "tauri://localhost/index.html",
+            "mailto:user@example.com",
+            "data:text/html,<script>alert(1)</script>",
+            "custom-scheme://inert-marker/item",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                resolve_url(bad, "https://blog.example.com/feed.xml"),
+                None,
+                "expected None for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_feed_drops_disallowed_entry_link_schemes_and_keeps_valid_ones() {
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel>
+              <title>Mixed Schemes</title>
+              <link>file:///tmp/evil-channel/</link>
+              <item>
+                <guid>g-file</guid>
+                <title>File Link</title>
+                <link>file:///tmp/papr-scheme-canary</link>
+              </item>
+              <item>
+                <title>JS Link Without Guid</title>
+                <link>javascript:alert(1)</link>
+                <pubDate>Tue, 01 Jan 2026 00:00:00 GMT</pubDate>
+              </item>
+              <item>
+                <guid>g-tauri</guid>
+                <title>Tauri Link</title>
+                <link>tauri://localhost/index.html</link>
+              </item>
+              <item>
+                <guid>g-custom</guid>
+                <title>Custom Scheme Link</title>
+                <link>custom-scheme://inert-marker/item</link>
+              </item>
+              <item>
+                <guid>g-http</guid>
+                <title>HTTP Link</title>
+                <link>http://example.com/a</link>
+              </item>
+              <item>
+                <guid>g-https</guid>
+                <title>HTTPS Link</title>
+                <link>https://example.com/b</link>
+              </item>
+              <item>
+                <guid>g-rel</guid>
+                <title>Relative Link</title>
+                <link>/posts/relative</link>
+              </item>
+            </channel></rss>"#;
+
+        let parsed = super::parse_feed(rss, "https://feed.example.com/rss.xml").unwrap();
+        assert_eq!(parsed.articles.len(), 7);
+        assert_eq!(parsed.articles[0].guid, "g-file");
+        assert_eq!(parsed.articles[0].url, None);
+        assert!(
+            parsed.articles[1]
+                .guid
+                .starts_with("JS Link Without Guid\u{1f}"),
+            "guidless item should dedup by title+date: {}",
+            parsed.articles[1].guid
+        );
+        assert_eq!(parsed.articles[1].url, None);
+        assert_eq!(parsed.articles[2].url, None);
+        assert_eq!(parsed.articles[3].url, None);
+        assert_eq!(
+            parsed.articles[4].url.as_deref(),
+            Some("http://example.com/a")
+        );
+        assert_eq!(
+            parsed.articles[5].url.as_deref(),
+            Some("https://example.com/b")
+        );
+        // Channel's `file://` site_url was rejected, so relative link resolved against feed base_url.
+        assert_eq!(
+            parsed.articles[6].url.as_deref(),
+            Some("https://feed.example.com/posts/relative")
+        );
     }
 
     #[test]

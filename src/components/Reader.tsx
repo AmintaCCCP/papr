@@ -61,6 +61,7 @@ import {
   hasCodeBlocks,
   hasMathDelimiters,
 } from "../lib/richRender";
+import { isSafeExternalUrl, isSafeWebUrl } from "../lib/safeUrl";
 import { exportArticleMarkdown } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { tagColor } from "../lib/tagColors";
@@ -352,7 +353,9 @@ function makeLinkClickHandler(
       return;
     }
 
-    openUrl(link.href).catch(() => {});
+    if (isSafeExternalUrl(link.href)) {
+      openUrl(link.href).catch(() => {});
+    }
   };
 }
 
@@ -1002,7 +1005,7 @@ function Reader({ onToast }: Props) {
         config: item.config,
         articleId,
       });
-      if (out.url) {
+      if (isSafeExternalUrl(out.url)) {
         const url = out.url;
         useToasts.getState().push({
           text: t("reader.integrationDone", { name: label }),
@@ -1230,7 +1233,7 @@ function Reader({ onToast }: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: webviewRetryTick intentionally retriggers api.openPageView on Retry
   useEffect(() => {
     const host = pageHostRef.current;
-    if (readerView !== "web" || !articleUrl || !host) return;
+    if (readerView !== "web" || !isSafeWebUrl(articleUrl) || !host) return;
 
     const bounds = () => {
       const r = host.getBoundingClientRect();
@@ -3012,7 +3015,7 @@ function Reader({ onToast }: Props) {
           const position = Number(link?.getAttribute("data-ai-position") ?? 0);
           const snapshot =
             sources.find((s) => s.position === position)?.url ?? null;
-          if (snapshot) {
+          if (isSafeExternalUrl(snapshot)) {
             openUrl(snapshot).catch(() => {});
           } else {
             onToast(t("dedup.sourceUnavailable"));
@@ -4192,7 +4195,7 @@ function Reader({ onToast }: Props) {
           </Suspense>
         )}
         <EinkControlPopover />
-        {a.url && (
+        {isSafeWebUrl(a.url) && (
           <button
             type="button"
             className={`tb-btn ${readerView === "web" ? "on" : ""}`}
@@ -4214,13 +4217,17 @@ function Reader({ onToast }: Props) {
             <Icon name="eye" size={16} />
           </button>
         )}
-        {a.url && (
+        {isSafeWebUrl(a.url) && (
           <button
             type="button"
             className="tb-btn"
             title={t("reader.tbOpenInBrowser")}
             aria-label={t("reader.tbOpenInBrowser")}
-            onClick={() => openUrl(a.url!).catch(() => {})}
+            onClick={() => {
+              if (isSafeWebUrl(a.url)) {
+                openUrl(a.url).catch(() => {});
+              }
+            }}
           >
             <Icon name="open" size={16} />
           </button>
@@ -4286,7 +4293,7 @@ function Reader({ onToast }: Props) {
 
       {backBar}
 
-      {readerView === "web" && a.url ? (
+      {readerView === "web" && isSafeWebUrl(a.url) ? (
         <div className="reader-webview">
           <div className="reader-webview-bar">
             <span className="reader-webview-url">{a.url}</span>
@@ -4318,7 +4325,11 @@ function Reader({ onToast }: Props) {
             <button
               type="button"
               className="reader-webview-open"
-              onClick={() => openUrl(a.url!).catch(() => {})}
+              onClick={() => {
+                if (isSafeWebUrl(a.url)) {
+                  openUrl(a.url).catch(() => {});
+                }
+              }}
             >
               {t("reader.tbOpenInBrowser")}
             </button>
@@ -4355,7 +4366,11 @@ function Reader({ onToast }: Props) {
                     <button
                       type="button"
                       className="reader-webview-error-btn"
-                      onClick={() => openUrl(a.url!).catch(() => {})}
+                      onClick={() => {
+                        if (isSafeWebUrl(a.url)) {
+                          openUrl(a.url).catch(() => {});
+                        }
+                      }}
                     >
                       {t("reader.tbOpenInBrowser")}
                     </button>
@@ -5896,13 +5911,19 @@ function Reader({ onToast }: Props) {
                     : []),
                   ...(ctxMenu.linkUrl
                     ? [
-                        {
-                          icon: "open" as const,
-                          label: t("reader.ctxOpenLink"),
-                          onClick: () => {
-                            openUrl(ctxMenu.linkUrl!).catch(() => {});
-                          },
-                        },
+                        ...(isSafeExternalUrl(ctxMenu.linkUrl)
+                          ? [
+                              {
+                                icon: "open" as const,
+                                label: t("reader.ctxOpenLink"),
+                                onClick: () => {
+                                  if (isSafeExternalUrl(ctxMenu.linkUrl)) {
+                                    openUrl(ctxMenu.linkUrl).catch(() => {});
+                                  }
+                                },
+                              },
+                            ]
+                          : []),
                         {
                           icon: "copy" as const,
                           label: t("reader.ctxCopyLink"),
