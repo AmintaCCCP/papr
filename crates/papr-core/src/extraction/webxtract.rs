@@ -47,6 +47,8 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(45);
 
 const APP_PACKAGE_JSON: &str = "{\"name\":\"papr-webxtract-engine\",\"private\":true}\n";
 
+const STAGING_PROBE_JS: &str = "import('webxtract').then((m) => { const ok = typeof m.extract === 'function' || typeof m.default === 'function' || typeof m.default?.extract === 'function'; if (!ok) { console.error('webxtract package does not export a callable extract function'); process.exit(1); } process.exit(0); }).catch((e) => { console.error(e); process.exit(1); });";
+
 /// Lightweight loopback HTTP server executed by Bun.
 /// Exposes:
 /// - `GET /healthz` -> 200 OK
@@ -65,6 +67,12 @@ const extractFn =
 
 if (!extractFn) {
   throw new Error("webxtract package does not export a supported extract function");
+}
+
+function nonEmpty(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 const port = Number(process.env.PORT || "0");
@@ -88,23 +96,25 @@ const server = Bun.serve({
         if (!html) {
           return Response.json({ error: "empty html" }, { status: 400 });
         }
-        const res = await extractFn(html, url ? { url } : undefined);
+        const opts = url ? { url, formats: ["html"] } : { formats: ["html"] };
+        const res = await extractFn(html, opts);
         const extractedHtml =
-          (typeof res === "string" ? res : null) ??
-          res?.content ??
-          res?.html ??
-          res?.contentHtml ??
+          (typeof res === "string" && res) ||
+          (typeof res?.html === "string" && res.html) ||
+          (typeof res?.content === "string" && res.content) ||
+          (typeof res?.contentHtml === "string" && res.contentHtml) ||
           "";
+        const authorsFallback = Array.isArray(res?.authors)
+          ? res.authors
+              .filter((a) => typeof a === "string" && a.trim())
+              .map((a) => a.trim())
+              .join(", ")
+          : "";
         return Response.json({
           html: typeof extractedHtml === "string" ? extractedHtml : "",
-          title: typeof res?.title === "string" ? res.title : null,
-          author: typeof res?.author === "string" ? res.author : null,
-          description:
-            typeof res?.description === "string"
-              ? res.description
-              : typeof res?.excerpt === "string"
-                ? res.excerpt
-                : null,
+          title: nonEmpty(res?.title),
+          author: nonEmpty(res?.author) ?? nonEmpty(authorsFallback),
+          description: nonEmpty(res?.description) ?? nonEmpty(res?.excerpt),
         });
       } catch (err) {
         return Response.json(
@@ -380,16 +390,14 @@ impl WebxtractEngineManager {
             let installed_version =
                 bun_runtime::read_installed_npm_version(&staging_app, PACKAGE_NAME, LABEL)?;
 
-            // Staging verification: probe that Bun can import `webxtract`.
+            // Staging verification: probe that Bun can import `webxtract` and it
+            // exports a callable extract function.
             let mut probe = bun_runtime::bun_command(
                 &resolved_bun.path,
                 Some(&staging_app),
                 &EngineProxyMode::None,
             );
-            probe.args([
-                "-e",
-                "import('webxtract').then(() => process.exit(0)).catch((e) => { console.error(e); process.exit(1); });",
-            ]);
+            probe.args(["-e", STAGING_PROBE_JS]);
             let probe_out =
                 bun_runtime::run_bun(probe, LABEL, "verify webxtract import", BUN_PROBE_BUDGET)
                     .await?;
@@ -1031,5 +1039,37 @@ exit 0
         mgr.shutdown().await;
         server_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn app_server_mjs_requests_html_format_and_normalizes_metadata() {
+        assert!(
+            APP_SERVER_MJS.contains(r#"formats: ["html"]"#),
+            "APP_SERVER_MJS must request html format from webxtract"
+        );
+        assert!(
+            APP_SERVER_MJS.contains(
+                "const opts = url ? { url, formats: [\"html\"] } : { formats: [\"html\"] };"
+            ),
+            "APP_SERVER_MJS must pass formats: [\"html\"] with and without url"
+        );
+        assert!(
+            APP_SERVER_MJS.contains("Array.isArray(res?.authors)"),
+            "APP_SERVER_MJS must fall back to res.authors when res.author is empty"
+        );
+        assert!(
+            APP_SERVER_MJS.contains("nonEmpty(res?.author) ?? nonEmpty(authorsFallback)"),
+            "APP_SERVER_MJS must normalize empty/whitespace author to null and fall back to authors"
+        );
+        assert!(
+            APP_SERVER_MJS.contains("nonEmpty(res?.description) ?? nonEmpty(res?.excerpt)"),
+            "APP_SERVER_MJS must normalize empty/whitespace description to null and fall back to excerpt"
+        );
+        assert!(
+            STAGING_PROBE_JS.contains("typeof m.extract === 'function'")
+                && STAGING_PROBE_JS.contains("typeof m.default === 'function'")
+                && STAGING_PROBE_JS.contains("typeof m.default?.extract === 'function'"),
+            "staging probe must verify webxtract exports a callable extract function"
+        );
     }
 }

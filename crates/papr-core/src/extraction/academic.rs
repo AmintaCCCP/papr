@@ -37,11 +37,9 @@ static MATHJAX_SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid mathjax script regex")
 });
 
-static MATHJAX_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?is)<(?:span|div)\b[^>]*\bclass\s*=\s*(?:"[^"]*\b(?:MathJax_Preview|MathJax_Display|MathJax|MJX_Assistive_MathML)\b[^"]*"|'[^']*\b(?:MathJax_Preview|MathJax_Display|MathJax|MJX_Assistive_MathML)\b[^']*')[^>]*>[\s\S]*?</(?:span|div)>"#,
-    )
-    .expect("valid mathjax noise regex")
+static MATHJAX_NOISE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(".MathJax_Preview, .MathJax_Display, .MathJax, .MJX_Assistive_MathML")
+        .expect("valid mathjax noise selector")
 });
 
 static FOOTNOTE_CONTAINER_SEL: LazyLock<Selector> = LazyLock::new(|| {
@@ -100,7 +98,7 @@ pub fn normalize_math_html(html: &str) -> String {
     //    `dom_smoothie` strips all `<script>` tags). Also remove duplicate
     //    `.MathJax_Preview` / `.MathJax` / `.MathJax_Display` sibling spans.
     if lower.contains("math/tex") {
-        out = MATHJAX_NOISE_RE.replace_all(&out, "").into_owned();
+        out = replace_selector_matches(&out, &MATHJAX_NOISE_SEL, |_| Some(String::new()));
         out = MATHJAX_SCRIPT_RE
             .replace_all(&out, |caps: &regex::Captures| {
                 let kind = caps
@@ -589,6 +587,29 @@ mod tests {
         assert!(
             !out.contains("MathJax_Preview"),
             "MathJax_Preview should be stripped: {out}"
+        );
+    }
+
+    #[test]
+    fn strips_nested_span_mathjax_v2_noise_without_dangling_tags() {
+        let html = r#"<p>Einstein: <span class="MathJax"><span class="math"><span>x</span></span></span><script type="math/tex">E=mc^2</script></p>"#;
+
+        let out = normalize_math_html(html);
+        assert!(
+            out.contains(r"\(E=mc^2\)"),
+            "inline mathjax formula should be preserved: {out}"
+        );
+        assert!(
+            !out.contains("MathJax"),
+            "MathJax wrapper should be stripped: {out}"
+        );
+        assert!(
+            !out.contains("<span>x</span>") && !out.contains(">x<"),
+            "nested MathJax span text artifact should not remain: {out}"
+        );
+        assert_eq!(
+            out, r#"<p>Einstein: <span>\(E=mc^2\)</span></p>"#,
+            "no dangling closing </span> tags or fragments should remain"
         );
     }
 

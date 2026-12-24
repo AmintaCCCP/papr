@@ -12,7 +12,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudSyncStatus } from "../api";
 import i18n from "../i18n";
 import { useToasts } from "../toast";
-import type { WebxtractEngineStatus } from "../types";
+import type {
+  WebxtractEngineStatus,
+  WebxtractEngineUpdateInfo,
+} from "../types";
 import SettingsDialog from "./SettingsDialog";
 
 const h = vi.hoisted(() => {
@@ -61,11 +64,13 @@ const h = vi.hoisted(() => {
         info: null,
       }),
     ),
-    webxtractEngineCheckUpdate: vi.fn(async () => ({
-      installedVersion: "0.4.0",
-      latestVersion: "0.5.0",
-      updateAvailable: true,
-    })),
+    webxtractEngineCheckUpdate: vi.fn(
+      async (): Promise<WebxtractEngineUpdateInfo> => ({
+        currentVersion: "0.4.0",
+        latestVersion: "0.5.0",
+        updateAvailable: true,
+      }),
+    ),
     webxtractEngineInstallOrUpdate: vi.fn(async () => ({
       version: "1",
       bunVersion: "1.2.15",
@@ -242,7 +247,7 @@ beforeEach(async () => {
     info: null,
   });
   h.webxtractEngineCheckUpdate.mockReset().mockResolvedValue({
-    installedVersion: "0.4.0",
+    currentVersion: "0.4.0",
     latestVersion: "0.5.0",
     updateAvailable: true,
   });
