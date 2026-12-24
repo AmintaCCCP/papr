@@ -10,16 +10,46 @@ const themePresetsCss = readFileSync(
   "utf8",
 );
 
-/**
- * Extract the declaration block for an exact top-level CSS selector.
- * Matches only the rule whose selector equals `selector` verbatim (ignoring
- * leading/trailing whitespace), so `.art` does not accidentally match `.art.active`.
- */
+/** Top-level CSS rules (skips @media/@supports blocks) with comments stripped.
+ *  A plain regex lookup would silently pick the first duplicate selector, even
+ *  when a later rule overrides it, so callers can assert a single match. */
+function topLevelRules(
+  css: string = stylesCss,
+): { selector: string; body: string }[] {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules: { selector: string; body: string }[] = [];
+  let i = 0;
+  let selectorStart = 0;
+  while (i < clean.length) {
+    if (clean[i] === "{") {
+      const selector = clean.slice(selectorStart, i).trim();
+      const bodyStart = i + 1;
+      let depth = 1;
+      let j = bodyStart;
+      while (j < clean.length && depth > 0) {
+        if (clean[j] === "{") depth++;
+        else if (clean[j] === "}") depth--;
+        j++;
+      }
+      rules.push({ selector, body: clean.slice(bodyStart, j - 1) });
+      i = j;
+      selectorStart = j;
+      continue;
+    }
+    i++;
+  }
+  return rules;
+}
+
+/** Exact top-level selector match — `.art` does not match `.art.active`. */
+function getRuleBodies(selector: string, css: string = stylesCss): string[] {
+  return topLevelRules(css)
+    .filter((rule) => rule.selector === selector)
+    .map((rule) => rule.body);
+}
+
 function getRuleBody(selector: string, css: string = stylesCss): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, "m");
-  const match = css.match(re);
-  return match?.[1] ?? "";
+  return getRuleBodies(selector, css)[0] ?? "";
 }
 
 describe("UI style consistency & list selection symmetry", () => {
@@ -146,6 +176,7 @@ describe("UI style consistency & list selection symmetry", () => {
       ".s-toggle:focus-visible",
       ".icon-btn:focus-visible",
       ".icon-btn-sm:focus-visible",
+      ".modal-input:focus-visible",
       ".s-seg button:focus-visible",
       ".seg-btn:focus-visible",
       ".tr-seg button:focus-visible",
@@ -159,7 +190,9 @@ describe("UI style consistency & list selection symmetry", () => {
       ".explore-chip:focus-visible",
       ".hl-lib-pill:focus-visible",
     ]) {
-      const body = getRuleBody(sel);
+      const bodies = getRuleBodies(sel);
+      expect(bodies, `${sel} should define exactly one rule`).toHaveLength(1);
+      const body = bodies[0] ?? "";
       expect(body, `${sel} should define a focus-visible outline`).toMatch(
         /outline:\s*2px\s+solid\s+var\(--accent\)/,
       );
@@ -198,6 +231,10 @@ describe("UI style consistency & list selection symmetry", () => {
     }
 
     for (const palette of ["frosted-bento", "botanical-study"]) {
+      expect(
+        getRuleBody(`[data-palette="${palette}"] .art::after`, themePresetsCss),
+        `${palette} should keep the shared .art::after divider`,
+      ).toBe("");
       const artBody = getRuleBody(
         `[data-palette="${palette}"] .art`,
         themePresetsCss,

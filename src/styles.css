@@ -5384,10 +5384,6 @@ button.art:focus-visible {
     background 0.12s,
     color 0.12s;
 }
-.icon-btn-sm:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
 .icon-btn-sm:hover {
   background: var(--hover);
   color: var(--ink-2);
@@ -6061,8 +6057,7 @@ svg.spinning {
   border-color: var(--accent);
 }
 .modal-input:focus-visible {
-  outline: 2px solid var(--accent-soft);
-  border-color: var(--accent);
+  outline: 2px solid var(--accent);
 }
 .modal-error {
   font-size: 12px;
