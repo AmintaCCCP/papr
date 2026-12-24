@@ -1,0 +1,273 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import TriageCriteriaDialog, {
+  type ResolvedTriagePrompt,
+  type TriageCriteriaConfig,
+} from "./TriageCriteriaDialog";
+
+const invokeMock = vi.hoisted(() =>
+  vi.fn<
+    (cmd: string, args?: { config?: TriageCriteriaConfig }) => Promise<unknown>
+  >(async () => undefined),
+);
+const listFoldersMock = vi.hoisted(() => vi.fn());
+const listFeedsMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    listFolders: listFoldersMock,
+    listFeeds: listFeedsMock,
+    setSetting: vi.fn(async () => undefined),
+    refreshTray: vi.fn(async () => undefined),
+  };
+});
+
+const savedConfig: TriageCriteriaConfig = {
+  version: 1,
+  baseRulesVersion: "v1",
+  readerProfile: "## 关注方向\n- SQLite 与存储引擎",
+  folderOverrides: { "1": "保留架构深挖" },
+  feedOverrides: { "10": "作者长文放宽" },
+  revote: { enabled: true, boundaryMargin: 1.0, maxExtraVotes: 2 },
+};
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function renderDialog(qc?: QueryClient) {
+  const client =
+    qc ??
+    new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+  const onClose = vi.fn();
+  const utils = render(
+    <QueryClientProvider client={client}>
+      <TriageCriteriaDialog onClose={onClose} />
+    </QueryClientProvider>,
+  );
+  return { ...utils, qc: client, onClose };
+}
+
+beforeEach(() => {
+  invokeMock.mockReset();
+  listFoldersMock.mockReset();
+  listFeedsMock.mockReset();
+  listFoldersMock.mockResolvedValue([
+    { id: 1, name: "系统架构", sortOrder: 0 },
+  ]);
+  listFeedsMock.mockResolvedValue([
+    {
+      id: 10,
+      title: "Ink & Switch",
+      folderId: 1,
+      url: "https://example.com/10",
+    },
+    {
+      id: 11,
+      title: "Rust Blog",
+      folderId: 1,
+      url: "https://example.com/11",
+    },
+  ]);
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("TriageCriteriaDialog", () => {
+  it("disables save until config hydrates and shows retry on load error", async () => {
+    const load = deferred<TriageCriteriaConfig>();
+    invokeMock.mockImplementationOnce(() => load.promise);
+
+    const { getByText, getByRole } = renderDialog();
+    const saveBtn = getByRole("button", { name: "保存配置" });
+    expect((saveBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(getByText("正在加载分诊标准与读者画像…")).toBeTruthy();
+
+    load.reject(new Error("boom"));
+    await waitFor(() => expect(getByText("重试")).toBeTruthy());
+    expect((saveBtn as HTMLButtonElement).disabled).toBe(true);
+
+    invokeMock.mockResolvedValueOnce(savedConfig);
+    fireEvent.click(getByText("重试"));
+    await waitFor(() =>
+      expect(
+        (getByRole("button", { name: "保存配置" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+  });
+
+  it("updates query cache on save so reopening does not show stale config", async () => {
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: { config?: TriageCriteriaConfig }) => {
+        if (cmd === "triage_criteria_get_config") return savedConfig;
+        if (cmd === "triage_criteria_save_config") return args?.config;
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    const { getByLabelText, getByRole, onClose } = renderDialog(qc);
+    const editor = (await waitFor(() =>
+      getByLabelText("全局读者画像 Markdown 编辑器"),
+    )) as HTMLTextAreaElement;
+    expect(editor.value).toBe(savedConfig.readerProfile);
+
+    fireEvent.change(editor, {
+      target: { value: "## 关注方向\n- 编译器与分布式" },
+    });
+    fireEvent.click(getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    const cached = qc.getQueryData<TriageCriteriaConfig>([
+      "triage-criteria-config",
+    ]);
+    expect(cached?.readerProfile).toBe("## 关注方向\n- 编译器与分布式");
+  });
+
+  it("ignores stale preview responses and clears preview when switching tabs", async () => {
+    const first = deferred<ResolvedTriagePrompt>();
+    const second = deferred<ResolvedTriagePrompt>();
+    let previewCalls = 0;
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "triage_criteria_get_config")
+        return Promise.resolve(savedConfig);
+      if (cmd === "triage_criteria_preview_prompt") {
+        previewCalls += 1;
+        return previewCalls === 1 ? first.promise : second.promise;
+      }
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    const { getByRole, getByText, queryByText } = renderDialog();
+    await waitFor(() => getByRole("button", { name: "预览生效提示词" }));
+
+    fireEvent.click(getByRole("button", { name: "预览生效提示词" }));
+    fireEvent.click(getByRole("button", { name: "预览生效提示词" }));
+
+    second.resolve({
+      systemPrompt: "NEW_PROMPT",
+      charCount: 10,
+      activeLayers: ["base"],
+      precedenceNote: "",
+    });
+    await waitFor(() => expect(getByText("NEW_PROMPT")).toBeTruthy());
+
+    first.resolve({
+      systemPrompt: "STALE_PROMPT",
+      charCount: 12,
+      activeLayers: ["base"],
+      precedenceNote: "",
+    });
+    await waitFor(() => expect(queryByText("STALE_PROMPT")).toBeNull());
+
+    fireEvent.click(getByRole("button", { name: /文件夹覆盖/ }));
+    expect(queryByText("NEW_PROMPT")).toBeNull();
+  });
+
+  it("preserves existing reader profile when generated draft is empty or edited concurrently", async () => {
+    const gen = deferred<{
+      draft: string;
+      starredCount: number;
+      highlightCount: number;
+      feedCount: number;
+      mergedWithExisting: boolean;
+    }>();
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "triage_criteria_get_config")
+        return Promise.resolve(savedConfig);
+      if (cmd === "triage_criteria_generate_profile_draft") return gen.promise;
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    const { getByLabelText, getByRole, getByText } = renderDialog();
+    const editor = (await waitFor(() =>
+      getByLabelText("全局读者画像 Markdown 编辑器"),
+    )) as HTMLTextAreaElement;
+
+    fireEvent.click(getByRole("button", { name: "从阅读足迹生成草稿" }));
+    gen.resolve({
+      draft: "   ",
+      starredCount: 1,
+      highlightCount: 0,
+      feedCount: 2,
+      mergedWithExisting: true,
+    });
+    await waitFor(() =>
+      expect(getByText("生成的草稿为空，已保留当前读者画像内容")).toBeTruthy(),
+    );
+    expect(editor.value).toBe(savedConfig.readerProfile);
+
+    // Concurrent edit while draft is in flight must not be clobbered.
+    const gen2 = deferred<{
+      draft: string;
+      starredCount: number;
+      highlightCount: number;
+      feedCount: number;
+      mergedWithExisting: boolean;
+    }>();
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "triage_criteria_get_config")
+        return Promise.resolve(savedConfig);
+      if (cmd === "triage_criteria_generate_profile_draft") return gen2.promise;
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    fireEvent.click(getByRole("button", { name: "从阅读足迹生成草稿" }));
+    fireEvent.change(editor, { target: { value: "## 关注方向\n- 手动修改" } });
+    gen2.resolve({
+      draft: "## 关注方向\n- 覆盖草稿",
+      starredCount: 1,
+      highlightCount: 0,
+      feedCount: 2,
+      mergedWithExisting: true,
+    });
+    await waitFor(() =>
+      expect(getByText("生成期间内容已变更，已保留你的当前编辑")).toBeTruthy(),
+    );
+    expect(editor.value).toBe("## 关注方向\n- 手动修改");
+  });
+
+  it("updates feed selection when search narrows results and handles zero matches", async () => {
+    invokeMock.mockResolvedValue(savedConfig);
+    const { getByLabelText, getByRole, getByText, queryByLabelText } =
+      renderDialog();
+    await waitFor(() => getByRole("button", { name: /订阅源覆盖/ }));
+
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+    const search = getByLabelText("筛选订阅源");
+    const select = getByLabelText("选择订阅源") as HTMLSelectElement;
+
+    fireEvent.change(search, { target: { value: "rust" } });
+    await waitFor(() => expect(select.value).toBe("11"));
+
+    fireEvent.change(search, { target: { value: "no-such-feed" } });
+    await waitFor(() => expect(getByText("未找到匹配的订阅源。")).toBeTruthy());
+    expect(queryByLabelText("订阅源覆盖判据")).toBeNull();
+  });
+});

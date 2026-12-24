@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import {
   type CSSProperties,
@@ -67,6 +67,16 @@ function countNonEmptyEntries(record: Record<string, string>): number {
   return Object.values(record).filter((v) => v.trim().length > 0).length;
 }
 
+function truncateChars(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const chars = Array.from(value);
+  return chars.length <= maxChars ? value : chars.slice(0, maxChars).join("");
+}
+
+function countChars(value: string): number {
+  return Array.from(value).length;
+}
+
 function normalizeCriteriaConfig(
   raw: Partial<TriageCriteriaConfig> | null | undefined,
 ): TriageCriteriaConfig {
@@ -82,7 +92,10 @@ function normalizeCriteriaConfig(
       boundaryMargin:
         typeof raw.revote?.boundaryMargin === "number" &&
         Number.isFinite(raw.revote.boundaryMargin)
-          ? raw.revote.boundaryMargin
+          ? Math.min(
+              3,
+              Math.max(0, Math.round(raw.revote.boundaryMargin * 10) / 10),
+            )
           : 1.0,
       maxExtraVotes:
         typeof raw.revote?.maxExtraVotes === "number"
@@ -97,10 +110,22 @@ interface Props {
 }
 
 export default function TriageCriteriaDialog({ onClose }: Props) {
+  const qc = useQueryClient();
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef);
   const backdropProps = useBackdropClose(onClose);
   useEffect(() => registerOverlayEscape(onClose), [onClose]);
+
+  const mountedRef = useRef(true);
+  const previewSeqRef = useRef(0);
+  const profileEditSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [tab, setTab] = useState<ScopeTab>("profile");
   const [draft, setDraft] = useState<TriageCriteriaConfig>(DEFAULT_CONFIG);
@@ -117,6 +142,21 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewData, setPreviewData] = useState<ResolvedTriagePrompt | null>(
     null,
+  );
+
+  const clearPreview = useCallback(() => {
+    previewSeqRef.current += 1;
+    setPreviewOpen(false);
+    setPreviewLoading(false);
+    setPreviewData(null);
+  }, []);
+
+  const switchTab = useCallback(
+    (next: ScopeTab) => {
+      setTab(next);
+      clearPreview();
+    },
+    [clearPreview],
   );
 
   const configQuery = useQuery({
@@ -162,6 +202,17 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     return feeds.filter((f) => f.title.toLowerCase().includes(q));
   }, [feeds, feedSearch]);
 
+  useEffect(() => {
+    if (
+      filteredFeeds.length > 0 &&
+      (selectedFeedId === null ||
+        !filteredFeeds.some((f) => f.id === selectedFeedId))
+    ) {
+      setSelectedFeedId(filteredFeeds[0].id);
+      clearPreview();
+    }
+  }, [filteredFeeds, selectedFeedId, clearPreview]);
+
   const folderOverrideCount = useMemo(
     () => countNonEmptyEntries(draft.folderOverrides),
     [draft.folderOverrides],
@@ -192,6 +243,8 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
 
   const loadPreview = useCallback(
     async (scopeFolderId: number | null, scopeFeedId: number | null) => {
+      const seq = previewSeqRef.current + 1;
+      previewSeqRef.current = seq;
       setPreviewOpen(true);
       setPreviewLoading(true);
       try {
@@ -203,18 +256,23 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
             feedId: scopeFeedId,
           },
         );
+        if (!mountedRef.current || previewSeqRef.current !== seq) return;
         setPreviewData(res);
       } catch (e) {
+        if (!mountedRef.current || previewSeqRef.current !== seq) return;
         reportError(e);
       } finally {
-        setPreviewLoading(false);
+        if (mountedRef.current && previewSeqRef.current === seq) {
+          setPreviewLoading(false);
+        }
       }
     },
     [draft],
   );
 
   const handleGenerateDraft = async () => {
-    if (generating) return;
+    if (generating || !hydrated) return;
+    const editSeqAtStart = profileEditSeqRef.current;
     setGenerating(true);
     setDraftNote(null);
     try {
@@ -227,31 +285,49 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
           bypassBudgetOnce: null,
         },
       );
+      if (!mountedRef.current) return;
+      if (result.draft.trim().length === 0) {
+        setDraftNote("生成的草稿为空，已保留当前读者画像内容");
+        return;
+      }
+      if (profileEditSeqRef.current !== editSeqAtStart) {
+        setDraftNote("生成期间内容已变更，已保留你的当前编辑");
+        return;
+      }
       setDraft((prev) => ({
         ...prev,
-        readerProfile: result.draft.slice(0, MAX_READER_PROFILE_CHARS),
+        readerProfile: truncateChars(result.draft, MAX_READER_PROFILE_CHARS),
       }));
+      clearPreview();
       setDraftNote(
         result.mergedWithExisting
           ? `已结合 ${result.feedCount} 个订阅源、${result.starredCount} 篇星标与 ${result.highlightCount} 条划线温和融合画像草稿`
           : `已基于 ${result.feedCount} 个订阅源、${result.starredCount} 篇星标与 ${result.highlightCount} 条划线生成草稿`,
       );
     } catch (e) {
+      if (!mountedRef.current) return;
       reportError(e);
     } finally {
-      setGenerating(false);
+      if (mountedRef.current) {
+        setGenerating(false);
+      }
     }
   };
 
   const handleSave = async () => {
-    if (saving) return;
+    if (saving || !hydrated || configQuery.isLoading || configQuery.isError) {
+      return;
+    }
     setSaving(true);
     try {
       const saved = await invoke<TriageCriteriaConfig>(
         "triage_criteria_save_config",
         { config: draft },
       );
-      setDraft(normalizeCriteriaConfig(saved));
+      const normalized = normalizeCriteriaConfig(saved);
+      qc.setQueryData(["triage-criteria-config"], normalized);
+      if (!mountedRef.current) return;
+      setDraft(normalized);
       useToasts.getState().push({
         text: "分诊标准与读者画像已保存",
         tone: "default",
@@ -259,16 +335,20 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       });
       onClose();
     } catch (e) {
+      if (!mountedRef.current) return;
       reportError(e);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleResetDefaults = () => {
+    if (!hydrated) return;
+    profileEditSeqRef.current += 1;
     setDraft(DEFAULT_CONFIG);
-    setPreviewOpen(false);
-    setPreviewData(null);
+    clearPreview();
     setDraftNote("已恢复默认配置，点击「保存配置」生效");
   };
 
@@ -279,7 +359,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       if (value.trim().length === 0) {
         delete next[key];
       } else {
-        next[key] = value.slice(0, MAX_SCOPE_OVERRIDE_CHARS);
+        next[key] = truncateChars(value, MAX_SCOPE_OVERRIDE_CHARS);
       }
       return { ...prev, folderOverrides: next };
     });
@@ -292,7 +372,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       if (value.trim().length === 0) {
         delete next[key];
       } else {
-        next[key] = value.slice(0, MAX_SCOPE_OVERRIDE_CHARS);
+        next[key] = truncateChars(value, MAX_SCOPE_OVERRIDE_CHARS);
       }
       return { ...prev, feedOverrides: next };
     });
@@ -364,7 +444,6 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     fontFamily: "var(--ui)",
     fontSize: "14px",
     lineHeight: 1.65,
-    outline: "none",
     boxSizing: "border-box",
   };
 
@@ -435,7 +514,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
           </span>
           <button
             type="button"
-            onClick={() => setPreviewOpen(false)}
+            onClick={clearPreview}
             style={{
               border: "none",
               background: "transparent",
@@ -548,29 +627,33 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
           >
             <button
               type="button"
+              aria-current={tab === "profile" ? "page" : undefined}
               style={navBtnStyle(tab === "profile")}
-              onClick={() => setTab("profile")}
+              onClick={() => switchTab("profile")}
             >
               全局读者画像
             </button>
             <button
               type="button"
+              aria-current={tab === "revote" ? "page" : undefined}
               style={navBtnStyle(tab === "revote")}
-              onClick={() => setTab("revote")}
+              onClick={() => switchTab("revote")}
             >
               复核策略
             </button>
             <button
               type="button"
+              aria-current={tab === "folders" ? "page" : undefined}
               style={navBtnStyle(tab === "folders")}
-              onClick={() => setTab("folders")}
+              onClick={() => switchTab("folders")}
             >
               文件夹覆盖 ({folderOverrideCount})
             </button>
             <button
               type="button"
+              aria-current={tab === "feeds" ? "page" : undefined}
               style={navBtnStyle(tab === "feeds")}
-              onClick={() => setTab("feeds")}
+              onClick={() => switchTab("feeds")}
             >
               订阅源覆盖 ({feedOverrideCount})
             </button>
@@ -587,7 +670,48 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
             }}
           >
             <div style={scrollPaneStyle}>
-              {tab === "profile" && (
+              {!hydrated && configQuery.isLoading && (
+                <div
+                  style={{
+                    padding: "24px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--hair)",
+                    background: "var(--panel)",
+                    fontSize: "13px",
+                    color: "var(--muted)",
+                  }}
+                >
+                  正在加载分诊标准与读者画像…
+                </div>
+              )}
+
+              {!hydrated && configQuery.isError && (
+                <div
+                  style={{
+                    padding: "24px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--hair-strong)",
+                    background: "var(--panel)",
+                    fontSize: "13px",
+                    color: "var(--ink)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "12px",
+                  }}
+                >
+                  <span>无法加载当前分诊配置，请重试后再编辑保存。</span>
+                  <button
+                    type="button"
+                    style={outlinedBtnStyle}
+                    onClick={() => void configQuery.refetch()}
+                  >
+                    重试
+                  </button>
+                </div>
+              )}
+
+              {hydrated && tab === "profile" && (
                 <>
                   <div
                     style={{
@@ -626,6 +750,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         opacity: generating ? 0.65 : 1,
                       }}
                       disabled={generating}
+                      aria-busy={generating}
                       onClick={() => void handleGenerateDraft()}
                     >
                       {generating ? "正在生成草稿…" : "从阅读足迹生成草稿"}
@@ -663,15 +788,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                       placeholder={
                         "## 关注方向\n- 分布式存储、SQLite 与本地优先软件架构\n- AI 工程实践与深度评测\n\n## 降权与不想看\n- 标题党营销号、重复转发的公关通稿"
                       }
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        profileEditSeqRef.current += 1;
                         setDraft((prev) => ({
                           ...prev,
-                          readerProfile: e.target.value.slice(
-                            0,
+                          readerProfile: truncateChars(
+                            e.target.value,
                             MAX_READER_PROFILE_CHARS,
                           ),
-                        }))
-                      }
+                        }));
+                      }}
                     />
                     <div
                       style={{
@@ -684,8 +810,8 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         pointerEvents: "none",
                       }}
                     >
-                      {draft.readerProfile.length} / {MAX_READER_PROFILE_CHARS}{" "}
-                      字
+                      {countChars(draft.readerProfile)} /{" "}
+                      {MAX_READER_PROFILE_CHARS} 字
                     </div>
                   </div>
 
@@ -760,7 +886,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 </>
               )}
 
-              {tab === "revote" && (
+              {hydrated && tab === "revote" && (
                 <>
                   <div>
                     <h3
@@ -964,7 +1090,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 </>
               )}
 
-              {tab === "folders" && (
+              {hydrated && tab === "folders" && (
                 <>
                   <div>
                     <h3
@@ -1013,9 +1139,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         <select
                           aria-label="选择文件夹"
                           value={selectedFolderId ?? ""}
-                          onChange={(e) =>
-                            setSelectedFolderId(Number(e.target.value))
-                          }
+                          onChange={(e) => {
+                            setSelectedFolderId(Number(e.target.value));
+                            clearPreview();
+                          }}
                           style={{
                             flex: 1,
                             height: "34px",
@@ -1086,7 +1213,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                               pointerEvents: "none",
                             }}
                           >
-                            {activeFolderRule.length} /{" "}
+                            {countChars(activeFolderRule)} /{" "}
                             {MAX_SCOPE_OVERRIDE_CHARS} 字
                           </div>
                         </div>
@@ -1132,7 +1259,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 </>
               )}
 
-              {tab === "feeds" && (
+              {hydrated && tab === "feeds" && (
                 <>
                   <div>
                     <h3
@@ -1197,10 +1324,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         />
                         <select
                           aria-label="选择订阅源"
-                          value={selectedFeedId ?? ""}
-                          onChange={(e) =>
-                            setSelectedFeedId(Number(e.target.value))
+                          disabled={filteredFeeds.length === 0}
+                          value={
+                            filteredFeeds.some((f) => f.id === selectedFeedId)
+                              ? (selectedFeedId ?? "")
+                              : ""
                           }
+                          onChange={(e) => {
+                            setSelectedFeedId(Number(e.target.value));
+                            clearPreview();
+                          }}
                           style={{
                             flex: 1,
                             height: "34px",
@@ -1240,41 +1373,56 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         )}
                       </div>
 
-                      {selectedFeedId !== null && (
+                      {filteredFeeds.length === 0 ? (
                         <div
                           style={{
-                            position: "relative",
-                            flex: 1,
-                            display: "flex",
-                            flexDirection: "column",
-                            minHeight: "190px",
+                            padding: "20px",
+                            borderRadius: "8px",
+                            border: "1px solid var(--hair)",
+                            background: "var(--panel)",
+                            fontSize: "13px",
+                            color: "var(--muted)",
                           }}
                         >
-                          <textarea
-                            aria-label="订阅源覆盖判据"
-                            style={textareaStyle}
-                            value={activeFeedRule}
-                            maxLength={MAX_SCOPE_OVERRIDE_CHARS}
-                            placeholder="例如：该独立作者的深度长文默认放宽初筛标准，即使篇幅较短的随笔也避免归入低相关抽屉。"
-                            onChange={(e) =>
-                              setFeedOverride(selectedFeedId, e.target.value)
-                            }
-                          />
+                          未找到匹配的订阅源。
+                        </div>
+                      ) : (
+                        selectedFeedId !== null && (
                           <div
                             style={{
-                              position: "absolute",
-                              bottom: "10px",
-                              right: "14px",
-                              fontSize: "11px",
-                              fontFamily: "var(--mono)",
-                              color: "var(--muted)",
-                              pointerEvents: "none",
+                              position: "relative",
+                              flex: 1,
+                              display: "flex",
+                              flexDirection: "column",
+                              minHeight: "190px",
                             }}
                           >
-                            {activeFeedRule.length} / {MAX_SCOPE_OVERRIDE_CHARS}{" "}
-                            字
+                            <textarea
+                              aria-label="订阅源覆盖判据"
+                              style={textareaStyle}
+                              value={activeFeedRule}
+                              maxLength={MAX_SCOPE_OVERRIDE_CHARS}
+                              placeholder="例如：该独立作者的深度长文默认放宽初筛标准，即使篇幅较短的随笔也避免归入低相关抽屉。"
+                              onChange={(e) =>
+                                setFeedOverride(selectedFeedId, e.target.value)
+                              }
+                            />
+                            <div
+                              style={{
+                                position: "absolute",
+                                bottom: "10px",
+                                right: "14px",
+                                fontSize: "11px",
+                                fontFamily: "var(--mono)",
+                                color: "var(--muted)",
+                                pointerEvents: "none",
+                              }}
+                            >
+                              {countChars(activeFeedRule)} /{" "}
+                              {MAX_SCOPE_OVERRIDE_CHARS} 字
+                            </div>
                           </div>
-                        </div>
+                        )
                       )}
 
                       <div
@@ -1331,6 +1479,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
             >
               <button
                 type="button"
+                disabled={!hydrated}
                 onClick={handleResetDefaults}
                 style={{
                   border: "none",
@@ -1338,7 +1487,8 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                   color: "var(--muted)",
                   fontSize: "12px",
                   fontWeight: 500,
-                  cursor: "pointer",
+                  cursor: hydrated ? "pointer" : "default",
+                  opacity: hydrated ? 1 : 0.5,
                   padding: "6px 4px",
                 }}
               >
@@ -1356,8 +1506,18 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 </button>
                 <button
                   type="button"
-                  style={{ ...primaryBtnStyle, opacity: saving ? 0.65 : 1 }}
-                  disabled={saving}
+                  style={{
+                    ...primaryBtnStyle,
+                    opacity: !hydrated || saving ? 0.65 : 1,
+                    cursor: !hydrated || saving ? "default" : "pointer",
+                  }}
+                  disabled={
+                    !hydrated ||
+                    saving ||
+                    configQuery.isLoading ||
+                    configQuery.isError
+                  }
+                  aria-busy={saving}
                   onClick={() => void handleSave()}
                 >
                   {saving ? "保存中…" : "保存配置"}

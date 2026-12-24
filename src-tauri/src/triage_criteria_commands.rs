@@ -17,6 +17,16 @@ use tauri::{AppHandle, State};
 const MAX_FOOTPRINT_STARRED: usize = 25;
 const MAX_FOOTPRINT_HIGHLIGHTS: usize = 20;
 const MAX_FOOTPRINT_FEEDS_PER_FOLDER: usize = 8;
+const MAX_FOOTPRINT_FOLDERS: usize = 30;
+
+fn clean_footprint_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
 
 /// Read-only snapshot of a user's recent reading signals used to draft an
 /// editable Chinese Markdown reader interest profile.
@@ -48,6 +58,8 @@ pub fn collect_reading_footprint(conn: &rusqlite::Connection) -> AppResult<Readi
         }
     }
     let mut folder_feeds: Vec<(String, Vec<String>)> = grouped.into_iter().collect();
+    folder_feeds.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    folder_feeds.truncate(MAX_FOOTPRINT_FOLDERS);
     folder_feeds.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut starred_stmt = conn.prepare(
@@ -80,7 +92,7 @@ pub fn collect_reading_footprint(conn: &rusqlite::Connection) -> AppResult<Readi
         .filter(|(_, text)| !text.trim().is_empty())
         .collect();
 
-    let signals = db::interest_signal_map(conn).unwrap_or_default();
+    let signals = db::interest_signal_map(conn)?;
     let mut positive_tags: Vec<(String, i64)> = signals
         .into_iter()
         .filter(|(_, (weight, _, _))| *weight > 0.25)
@@ -128,15 +140,24 @@ pub fn build_profile_generation_messages(
     let payload = serde_json::json!({
         "existingProfile": clean_existing,
         "subscriptionsByFolder": footprint.folder_feeds.iter().map(|(folder, feeds)| {
-            serde_json::json!({ "folder": folder, "feeds": feeds })
+            serde_json::json!({
+                "folder": clean_footprint_field(folder, 80),
+                "feeds": feeds.iter().map(|f| clean_footprint_field(f, 80)).collect::<Vec<_>>(),
+            })
         }).collect::<Vec<_>>(),
         "recentStarred": footprint.starred_titles.iter().map(|(title, feed)| {
-            serde_json::json!({ "title": title, "feed": feed })
+            serde_json::json!({
+                "title": clean_footprint_field(title, 160),
+                "feed": clean_footprint_field(feed, 80),
+            })
         }).collect::<Vec<_>>(),
         "recentHighlights": footprint.highlight_excerpts.iter().map(|(title, excerpt)| {
-            serde_json::json!({ "article": title, "excerpt": excerpt })
+            serde_json::json!({
+                "article": clean_footprint_field(title, 160),
+                "excerpt": clean_footprint_field(excerpt, 120),
+            })
         }).collect::<Vec<_>>(),
-        "learnedTags": footprint.top_interest_tags.iter().map(|(tag, _)| tag).collect::<Vec<_>>(),
+        "learnedTags": footprint.top_interest_tags.iter().map(|(tag, _)| clean_footprint_field(tag, 40)).collect::<Vec<_>>(),
     });
 
     (system, payload.to_string())

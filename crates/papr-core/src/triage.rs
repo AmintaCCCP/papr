@@ -31,6 +31,8 @@ pub const BASE_CRITERIA_VERSION: &str = "v1";
 pub const MAX_READER_PROFILE_CHARS: usize = 2000;
 /// Maximum character length for a single folder or feed override rule.
 pub const MAX_SCOPE_OVERRIDE_CHARS: usize = 800;
+/// Maximum number of folder or feed override entries stored in settings KV.
+pub const MAX_OVERRIDE_ENTRIES: usize = 500;
 /// Default boundary window above `low_th` that triggers single-article revote.
 pub const DEFAULT_REVOTE_BOUNDARY_MARGIN: f64 = 1.0;
 /// Minimum unanimous low votes required before an article is confirmed `low`.
@@ -165,32 +167,25 @@ pub fn sanitize_criteria_text(raw: &str, max_chars: usize) -> String {
 impl TriageCriteriaConfig {
     pub fn sanitized(&self) -> Self {
         let reader_profile = sanitize_criteria_text(&self.reader_profile, MAX_READER_PROFILE_CHARS);
-        let folder_overrides = self
-            .folder_overrides
-            .iter()
-            .filter_map(|(k, v)| {
-                let key = k.trim();
-                let val = sanitize_criteria_text(v, MAX_SCOPE_OVERRIDE_CHARS);
-                if key.is_empty() || val.is_empty() {
-                    None
-                } else {
-                    Some((key.to_string(), val))
-                }
-            })
-            .collect();
-        let feed_overrides = self
-            .feed_overrides
-            .iter()
-            .filter_map(|(k, v)| {
-                let key = k.trim();
-                let val = sanitize_criteria_text(v, MAX_SCOPE_OVERRIDE_CHARS);
-                if key.is_empty() || val.is_empty() {
-                    None
-                } else {
-                    Some((key.to_string(), val))
-                }
-            })
-            .collect();
+        let sanitize_overrides = |map: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+            map.iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim();
+                    if key.is_empty() || key.parse::<i64>().is_err() {
+                        return None;
+                    }
+                    let val = sanitize_criteria_text(v, MAX_SCOPE_OVERRIDE_CHARS);
+                    if val.is_empty() {
+                        None
+                    } else {
+                        Some((key.to_string(), val))
+                    }
+                })
+                .take(MAX_OVERRIDE_ENTRIES)
+                .collect()
+        };
+        let folder_overrides = sanitize_overrides(&self.folder_overrides);
+        let feed_overrides = sanitize_overrides(&self.feed_overrides);
         Self {
             version: 1,
             base_rules_version: BASE_CRITERIA_VERSION.to_string(),
@@ -353,9 +348,12 @@ pub enum RevoteBand {
 }
 
 pub fn classify_score_band(score: f64, high_th: f64, low_th: f64) -> RevoteBand {
-    if score >= high_th {
+    if !score.is_finite() {
+        return RevoteBand::Normal;
+    }
+    if high_th.is_finite() && score >= high_th {
         RevoteBand::High
-    } else if score < low_th {
+    } else if low_th.is_finite() && score < low_th {
         RevoteBand::Low
     } else {
         RevoteBand::Normal
@@ -463,6 +461,7 @@ impl AdaptiveRevoteState {
         let Some(best) = self
             .votes
             .iter()
+            .filter(|v| v.base_score.is_finite())
             .max_by(|a, b| a.base_score.total_cmp(&b.base_score))
             .cloned()
         else {
@@ -498,7 +497,11 @@ impl AdaptiveRevoteState {
         // Fail-open: lift base_score to `low_th` so downstream status resolution
         // keeps the article in the normal list rather than hiding it in `low`.
         let mut lifted = best;
-        lifted.base_score = round1(self.low_th);
+        lifted.base_score = if self.low_th.is_finite() {
+            round1(self.low_th)
+        } else {
+            DEFAULT_LOW_THRESHOLD
+        };
         RevoteOutcome {
             item: Some(lifted),
             final_band: RevoteBand::Normal,
@@ -2014,5 +2017,60 @@ mod tests {
         assert!(outcome.fail_open);
         assert_eq!(outcome.final_band, RevoteBand::Normal);
         assert_eq!(outcome.item.unwrap().base_score, DEFAULT_LOW_THRESHOLD);
+    }
+
+    #[test]
+    fn adaptive_revote_non_finite_scores_fail_open() {
+        assert_eq!(
+            classify_score_band(f64::NAN, DEFAULT_HIGH_THRESHOLD, DEFAULT_LOW_THRESHOLD),
+            RevoteBand::Normal
+        );
+        assert_eq!(
+            classify_score_band(
+                f64::NEG_INFINITY,
+                DEFAULT_HIGH_THRESHOLD,
+                DEFAULT_LOW_THRESHOLD
+            ),
+            RevoteBand::Normal
+        );
+        let cfg = TriageRevoteConfig::default();
+        let state = AdaptiveRevoteState::new(
+            Some(parsed(f64::NAN, "bad")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        assert!(state.is_done());
+        let outcome = state.aggregate();
+        assert!(outcome.fail_open);
+        assert_eq!(outcome.final_band, RevoteBand::Normal);
+        assert!(outcome.item.is_none());
+
+        // A NaN revote must not beat a real finite score via `total_cmp`.
+        let mut mixed = AdaptiveRevoteState::new(
+            Some(parsed(2.5, "low")),
+            DEFAULT_HIGH_THRESHOLD,
+            f64::NAN,
+            &cfg,
+        );
+        mixed.record_vote(Ok(parsed(f64::NAN, "nan")));
+        let mixed_outcome = mixed.aggregate();
+        assert_eq!(mixed_outcome.item.unwrap().base_score, 2.5);
+    }
+
+    #[test]
+    fn criteria_config_drops_invalid_keys_and_bounds_entries() {
+        let mut folder_overrides = BTreeMap::new();
+        folder_overrides.insert("not-an-id".to_string(), "junk".to_string());
+        for i in 0..(MAX_OVERRIDE_ENTRIES + 25) {
+            folder_overrides.insert(i.to_string(), "rule".to_string());
+        }
+        let cfg = TriageCriteriaConfig {
+            folder_overrides,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(!cfg.folder_overrides.contains_key("not-an-id"));
+        assert_eq!(cfg.folder_overrides.len(), MAX_OVERRIDE_ENTRIES);
     }
 }
