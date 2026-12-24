@@ -207,6 +207,7 @@ export default function AIBriefingView() {
     setSelectedId(id);
     useUi.getState().openBriefing(id);
   }, []);
+  const closeSchedules = useCallback(() => setSchedulesOpen(false), []);
 
   const list = briefings.data ?? [];
   const activeBriefing: AiBriefing | null = useMemo(() => {
@@ -724,7 +725,7 @@ export default function AIBriefingView() {
         <BriefingScheduleModal
           defaultDays={days}
           defaultScopeKey={scopeKey}
-          onClose={() => setSchedulesOpen(false)}
+          onClose={closeSchedules}
         />
       )}
 

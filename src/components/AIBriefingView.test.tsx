@@ -835,6 +835,11 @@ describe("AIBriefingView", () => {
 
   it("enforces isolated briefingUi.css rules for stacked header, symmetric list gutters, and single-pane schedule modal", () => {
     const css = readFileSync("src/briefingUi.css", "utf8");
+    const viewSource = readFileSync(
+      "src/components/AIBriefingView.tsx",
+      "utf8",
+    );
+    expect(viewSource).toContain('import "../briefingUi.css";');
 
     // 1. Header stacks vertically so action buttons never squeeze the title
     expect(css).toMatch(
