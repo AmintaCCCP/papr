@@ -568,6 +568,7 @@ export default function App() {
       }),
     [],
   );
+  const closeSettings = useCallback(() => setSettings({ open: false }), []);
   const openAddSource = useCallback(
     (tab: AddSourceTab = "feed") => setAddSource({ open: true, tab }),
     [],
@@ -1203,7 +1204,7 @@ export default function App() {
 
           {settings.open && (
             <SettingsDialog
-              onClose={() => setSettings({ open: false })}
+              onClose={closeSettings}
               onToast={showToast}
               initialSection={settings.section}
               onAddFeed={() => {

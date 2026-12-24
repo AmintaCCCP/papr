@@ -211,7 +211,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("enumerates, filters, and selects local system fonts inside the Aa popover", async () => {
+  it("keeps custom font picker collapsed by default inside the Aa popover, expands on demand, and closes dropdown before popover on Escape", async () => {
     const { container } = renderReader();
 
     await waitFor(() => {
@@ -227,10 +227,25 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     ) as HTMLButtonElement;
     fireEvent.click(customBtn);
 
+    // Collapsed by default — no listbox rendered yet
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(dialog.querySelector(".custom-font-search")).toBeNull();
+
+    // Open the font picker dropdown
+    const toggleBtn = screen.getByRole("button", { name: "Choose local font" });
+    fireEvent.click(toggleBtn);
+
     await waitFor(() => {
       expect(screen.getByRole("option", { name: "LXGW WenKai" })).toBeTruthy();
     });
 
+    // First Escape closes only the font dropdown, leaving the Aa popover open
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // Reopen, filter, and select a font — auto-collapses after selection
+    fireEvent.click(screen.getByRole("button", { name: "Choose local font" }));
     const searchInput = dialog.querySelector(
       ".custom-font-search",
     ) as HTMLInputElement;
@@ -242,5 +257,11 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
 
     fireEvent.click(screen.getByRole("option", { name: "LXGW WenKai" }));
     expect(useUi.getState().readerCustomFont).toBe("LXGW WenKai");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // Escape when font dropdown is collapsed closes the parent Aa popover
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
