@@ -7037,17 +7037,35 @@ pub async fn dedup_cleanup_digests(
     days: Option<i64>,
     read_only: Option<bool>,
 ) -> AppResult<DedupCleanupResult> {
+    // The renderer (and any other IPC caller) is untrusted: reject a window that
+    // would silently turn into "delete everything" instead of guessing.
+    if let Some(d) = days {
+        if !(1..=crate::dedup::MAX_DEDUP_RETENTION_DAYS).contains(&d) {
+            return Err(AppError::other(format!(
+                "invalid dedup retention window: {d} (expected 1..={})",
+                crate::dedup::MAX_DEDUP_RETENTION_DAYS
+            )));
+        }
+    }
     let result = state
         .db
         .write(move |conn| {
             let effective_days = match mode {
-                DedupCleanupMode::Expired => match days {
-                    Some(d) => Some(d),
-                    None => {
-                        let raw = db::get_setting(conn, "dedup_retention_days").ok().flatten();
-                        crate::dedup::retention_days(raw.as_deref())
-                    }
-                },
+                DedupCleanupMode::Expired => {
+                    let resolved = match days {
+                        Some(d) => Some(d),
+                        None => {
+                            let raw = db::get_setting(conn, "dedup_retention_days").ok().flatten();
+                            crate::dedup::retention_days(raw.as_deref())
+                        }
+                    };
+                    // Nothing configured (or explicitly disabled) => no-op, never
+                    // an unbounded delete of every expired digest.
+                    let Some(d) = resolved else {
+                        return Ok(DedupCleanupResult::default());
+                    };
+                    Some(d)
+                }
                 _ => None,
             };
             let effective_read_only = read_only

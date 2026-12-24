@@ -326,6 +326,7 @@ pub(crate) fn run_dedup_digest_retention_on_conn(
     conn: &rusqlite::Connection,
     now: i64,
 ) -> AppResult<Option<crate::models::DedupCleanupResult>> {
+    // Opt-in: an unset (or disabled) key means automatic pruning stays off.
     let raw_days = db::get_setting(conn, "dedup_retention_days").ok().flatten();
     let Some(days) = crate::dedup::retention_days(raw_days.as_deref()) else {
         return Ok(None);
@@ -1046,6 +1047,13 @@ mod tests {
             rusqlite::params![vfeed],
         )
         .unwrap();
+
+        // An unset key is opt-out: automatic pruning must never run for a
+        // profile that never chose a window.
+        assert_eq!(
+            run_dedup_digest_retention_on_conn(&conn, 100_000).unwrap(),
+            None
+        );
 
         // Disabled ("forever") does nothing and does not stamp last_run.
         db::set_setting(&conn, "dedup_retention_days", "forever").unwrap();

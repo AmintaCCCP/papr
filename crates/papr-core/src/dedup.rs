@@ -64,22 +64,27 @@ pub const MAX_DEDUP_RETENTION_DAYS: i64 = 3650;
 
 /// Resolve the configured automatic retention window for AI-merged digests.
 ///
-/// - Absent or empty setting -> `Some(DEFAULT_DEDUP_RETENTION_DAYS)` (30 days).
-/// - `"forever"`, `"off"`, or any non-positive integer (`<= 0`) -> `None`
-///   (automatic cleanup disabled).
+/// Automatic cleanup is destructive and therefore opt-in: it only ever runs for
+/// a value the user actually saved, so a profile that never opened the setting
+/// is never pruned behind its back.
+///
+/// - Absent or empty setting -> `None` (not configured, automatic cleanup off).
+/// - `"forever"`, `"off"`, `"never"`, or any non-positive integer (`<= 0`) ->
+///   `None` (automatic cleanup disabled).
 /// - Positive integer -> `Some(days.clamp(1, MAX_DEDUP_RETENTION_DAYS))`.
-/// - Unrecognized non-empty value -> `Some(DEFAULT_DEDUP_RETENTION_DAYS)`.
+/// - Unrecognized non-empty value -> `None` (treated as unconfigured rather
+///   than silently deleting with a window the user never chose).
 pub fn retention_days(raw: Option<&str>) -> Option<i64> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Some(DEFAULT_DEDUP_RETENTION_DAYS);
-    };
-    if trimmed.eq_ignore_ascii_case("forever") || trimmed.eq_ignore_ascii_case("off") {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("forever")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("never")
+    {
         return None;
     }
     match trimmed.parse::<i64>() {
-        Ok(days) if days <= 0 => None,
-        Ok(days) => Some(days.clamp(1, MAX_DEDUP_RETENTION_DAYS)),
-        Err(_) => Some(DEFAULT_DEDUP_RETENTION_DAYS),
+        Ok(days) if days > 0 => Some(days.clamp(1, MAX_DEDUP_RETENTION_DAYS)),
+        _ => None,
     }
 }
 /// A cluster may fold at most 8 articles; bigger groups are truncated (and
@@ -4731,27 +4736,28 @@ mod tests {
     }
 
     #[test]
-    fn retention_days_parses_defaults_disabled_and_clamps() {
-        assert_eq!(retention_days(None), Some(DEFAULT_DEDUP_RETENTION_DAYS));
-        assert_eq!(retention_days(Some("")), Some(DEFAULT_DEDUP_RETENTION_DAYS));
-        assert_eq!(
-            retention_days(Some("   ")),
-            Some(DEFAULT_DEDUP_RETENTION_DAYS)
-        );
+    fn retention_days_is_opt_in_and_clamps() {
+        // Unconfigured must never enable destructive pruning.
+        assert_eq!(retention_days(None), None);
+        assert_eq!(retention_days(Some("")), None);
+        assert_eq!(retention_days(Some("   ")), None);
         assert_eq!(retention_days(Some("forever")), None);
         assert_eq!(retention_days(Some("FOREVER")), None);
         assert_eq!(retention_days(Some("off")), None);
+        assert_eq!(retention_days(Some("never")), None);
         assert_eq!(retention_days(Some("0")), None);
         assert_eq!(retention_days(Some("-7")), None);
+        // Garbage is unconfigured, not a 30-day window the user never picked.
+        assert_eq!(retention_days(Some("invalid")), None);
         assert_eq!(retention_days(Some("7")), Some(7));
+        assert_eq!(
+            retention_days(Some("30")),
+            Some(DEFAULT_DEDUP_RETENTION_DAYS)
+        );
         assert_eq!(retention_days(Some("90")), Some(90));
         assert_eq!(
             retention_days(Some("99999")),
             Some(MAX_DEDUP_RETENTION_DAYS)
-        );
-        assert_eq!(
-            retention_days(Some("invalid")),
-            Some(DEFAULT_DEDUP_RETENTION_DAYS)
         );
     }
 }

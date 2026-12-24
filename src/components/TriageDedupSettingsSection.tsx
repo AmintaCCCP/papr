@@ -112,6 +112,9 @@ export default function TriageDedupSettingsSection({
   const [dedupCap, setDedupCap] = useState("100");
   const [dedupRetention, setDedupRetention] = useState("30");
   const [dedupRetentionReadOnly, setDedupRetentionReadOnly] = useState(false);
+  /** False when the retention keys could not be read, so the destructive
+   *  "clean expired" action must stay unavailable instead of guessing. */
+  const [dedupRetentionKnown, setDedupRetentionKnown] = useState(true);
   const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
   const [cleaningDigests, setCleaningDigests] = useState(false);
   const [confirmCleanupMode, setConfirmCleanupMode] =
@@ -137,13 +140,30 @@ export default function TriageDedupSettingsSection({
   });
 
   useEffect(() => {
+    // Each key settles independently: one failed read must not leave the whole
+    // section on fabricated defaults (a wrong retention window shown next to a
+    // destructive "clean expired" button is worse than an unknown state).
+    const settle = (p: Promise<string | null>) =>
+      p.then(
+        (v) => ({ ok: true as const, value: v }),
+        (e: unknown) => {
+          reportError(e);
+          return { ok: false as const, value: null };
+        },
+      );
     Promise.all([
-      api.getSetting("dedup_enabled"),
-      api.getSetting("dedup_max_candidates"),
-      api.getSetting("dedup_retention_days"),
-      api.getSetting("dedup_retention_read_only"),
+      settle(api.getSetting("dedup_enabled")),
+      settle(api.getSetting("dedup_max_candidates")),
+      settle(api.getSetting("dedup_retention_days")),
+      settle(api.getSetting("dedup_retention_read_only")),
     ])
-      .then(([enabled, cap, retention, readOnly]) => {
+      .then((results) => {
+        const [enabledR, capR, retentionR, readOnlyR] = results;
+        setDedupRetentionKnown(retentionR.ok && readOnlyR.ok);
+        const enabled = enabledR.value;
+        const cap = capR.value;
+        const retention = retentionR.value;
+        const readOnly = readOnlyR.value;
         if (enabled != null && enabled !== "") {
           const next = enabled === "1";
           setDedupEnabled(next);
@@ -171,7 +191,6 @@ export default function TriageDedupSettingsSection({
           savedDedupRetentionReadOnly.current = next;
         }
       })
-      .catch(reportError)
       .finally(() => setDedupCapLoaded(true));
   }, []);
 
@@ -538,7 +557,10 @@ export default function TriageDedupSettingsSection({
               type="button"
               className="s-btn"
               disabled={
-                cleaningDigests || !hasDigests || dedupRetention === "forever"
+                cleaningDigests ||
+                !hasDigests ||
+                !dedupRetentionKnown ||
+                dedupRetention === "forever"
               }
               onClick={() => setConfirmCleanupMode("expired")}
             >
