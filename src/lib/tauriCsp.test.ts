@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import react from "@vitejs/plugin-react";
 import { describe, expect, it } from "vitest";
 
 interface TauriConfig {
@@ -21,6 +23,13 @@ function parseCspDirectives(csp: string): Map<string, string[]> {
   }
   return directives;
 }
+
+// Vite's React plugin injects this inline module preamble into index.html in
+// dev mode; devCsp allows exactly that script by hash while keeping
+// `script-src` free of `'unsafe-inline'`.
+const reactRefreshPreambleHash = `sha256-${createHash("sha256")
+  .update(react.preambleCode.replace("__BASE__", "/"))
+  .digest("base64")}`;
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const tauriConfPath = resolve(repoRoot, "src-tauri/tauri.conf.json");
@@ -69,6 +78,7 @@ describe("Tauri CSP security configuration", () => {
       expect.arrayContaining([
         "https://www.youtube-nocookie.com",
         "http://127.0.0.1:*",
+        "http://localhost:*",
       ]),
     );
     expect(directives.get("connect-src")).toEqual(
@@ -77,6 +87,7 @@ describe("Tauri CSP security configuration", () => {
         "ipc:",
         "http://ipc.localhost",
         "http://127.0.0.1:*",
+        "http://localhost:*",
       ]),
     );
   });
@@ -85,11 +96,26 @@ describe("Tauri CSP security configuration", () => {
     expect(typeof devCsp).toBe("string");
     const directives = parseCspDirectives(devCsp ?? "");
 
-    expect(directives.get("script-src")).toEqual(["'self'"]);
+    expect(directives.get("script-src")).toEqual([
+      "'self'",
+      `'${reactRefreshPreambleHash}'`,
+    ]);
+    expect(directives.get("script-src")).not.toContain("'unsafe-inline'");
     expect(directives.get("object-src")).toEqual(["'none'"]);
     expect(devCsp).not.toContain("'unsafe-eval'");
+    expect(directives.get("frame-src")).toEqual(
+      expect.arrayContaining([
+        "https://www.youtube-nocookie.com",
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+      ]),
+    );
     expect(directives.get("connect-src")).toEqual(
-      expect.arrayContaining(["ws://localhost:1430"]),
+      expect.arrayContaining([
+        "ws://localhost:1430",
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+      ]),
     );
   });
 
