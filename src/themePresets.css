@@ -335,11 +335,6 @@
     inset 0 0 0 1px var(--bento-border);
 }
 
-[data-palette="frosted-bento"] .art-tag,
-[data-palette="frosted-bento"] .tag-pill {
-  border-radius: 999px;
-}
-
 [data-palette="frosted-bento"] .article-body blockquote {
   background: var(--bento-quote-bg);
   border-left: 3px solid var(--accent);
