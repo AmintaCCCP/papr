@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { getThemePreset } from "../themes";
 import { HIGHLIGHT_COLORS } from "./highlightColors";
 
 const readRepoFile = (relFromHere: string): string =>
   readFileSync(new URL(relFromHere, import.meta.url), "utf8");
 
 const stylesCss = readRepoFile("../styles.css");
-const appTsx = readRepoFile("../App.tsx");
 const mobileCss = readRepoFile("../../src-tauri/mobile-web/styles.css");
 const popupHtml = readRepoFile("../../extension/popup.html");
 const indexHtml = readRepoFile("../../index.html");
@@ -185,54 +185,13 @@ function extractStyleTag(html: string): string {
   return match[1];
 }
 
-function parseAppAccents(
-  source: string,
-): Record<
-  PaletteName,
-  Record<ModeName, { accent: string; soft: string; ink: string }>
-> {
-  const blockMatch = source.match(
-    /const ACCENTS\b[\s\S]*?=\s*\{([\s\S]*?)\n\};/,
-  );
-  if (!blockMatch) {
-    throw new Error("Could not locate ACCENTS table in src/App.tsx");
-  }
-  const body = blockMatch[1];
-
-  const extractPaletteMode = (palette: PaletteName, mode: ModeName) => {
-    const paletteRe = new RegExp(`${palette}:\\s*\\{([\\s\\S]*?)\\n  \\},`);
-    const pMatch = body.match(paletteRe);
-    if (!pMatch) throw new Error(`Missing ACCENTS.${palette}`);
-    const modeRe = new RegExp(`${mode}:\\s*\\{([\\s\\S]*?)\\},`);
-    const mMatch = pMatch[1].match(modeRe);
-    if (!mMatch) throw new Error(`Missing ACCENTS.${palette}.${mode}`);
-
-    const readField = (key: string) => {
-      const fMatch = mMatch[1].match(new RegExp(`${key}:\\s*"([^"]+)"`));
-      if (!fMatch) throw new Error(`Missing ACCENTS.${palette}.${mode}.${key}`);
-      return fMatch[1];
-    };
-    return {
-      accent: readField("accent"),
-      soft: readField("soft"),
-      ink: readField("ink"),
-    };
-  };
-
-  return {
-    paper: {
-      light: extractPaletteMode("paper", "light"),
-      dark: extractPaletteMode("paper", "dark"),
-    },
-    frost: {
-      light: extractPaletteMode("frost", "light"),
-      dark: extractPaletteMode("frost", "dark"),
-    },
-    contrast: {
-      light: extractPaletteMode("contrast", "light"),
-      dark: extractPaletteMode("contrast", "dark"),
-    },
-  };
+/** The runtime accent for a (palette, mode) now comes from the single source of
+ *  truth in `themes.ts`; App.tsx applies it verbatim. */
+function themeAccents(
+  palette: PaletteName,
+  mode: ModeName,
+): { accent: string; soft: string; ink: string } {
+  return getThemePreset(palette).accents[mode];
 }
 
 function resolveDesktopTokens(
@@ -268,7 +227,7 @@ function resolveDesktopTokens(
     );
   }
 
-  const accents = parseAppAccents(appTsx)[palette][mode];
+  const accents = themeAccents(palette, mode);
   tokens["--accent"] = accents.accent;
   tokens["--accent-soft"] = accents.soft;
   tokens["--accent-ink"] = accents.ink;
@@ -393,14 +352,15 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
     }
   });
 
-  it("aligns Paper light and dark --accent in styles.css with App.tsx ACCENTS", () => {
-    const accents = parseAppAccents(appTsx);
+  it("aligns Paper light and dark --accent in styles.css with the theme presets", () => {
     const rootTokens = parseCustomProps(extractRuleBlock(stylesCss, ":root"));
     const paperDarkTokens = parseCustomProps(
       extractRuleBlock(stylesCss, '[data-palette="paper"][data-mode="dark"]'),
     );
-    expect(rootTokens["--accent"]).toBe(accents.paper.light.accent);
-    expect(paperDarkTokens["--accent"]).toBe(accents.paper.dark.accent);
+    expect(rootTokens["--accent"]).toBe(themeAccents("paper", "light").accent);
+    expect(paperDarkTokens["--accent"]).toBe(
+      themeAccents("paper", "dark").accent,
+    );
   });
 
   for (const [palette, mode] of combos) {

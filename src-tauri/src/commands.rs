@@ -1291,6 +1291,59 @@ pub async fn engine_uninstall(state: State<'_, AppState>) -> AppResult<()> {
     state.engine.uninstall().await
 }
 
+// ─────────────────────── webxtract fallback engine ──────────────────────────
+
+/// Status of the optional local `webxtract` fallback extraction engine.
+#[tauri::command]
+pub async fn webxtract_engine_status(
+    state: State<'_, AppState>,
+) -> AppResult<extraction::WebxtractEngineStatus> {
+    Ok(state.webxtract.status().await)
+}
+
+/// Check npm for a newer `webxtract` package version.
+#[tauri::command]
+pub async fn webxtract_engine_check_update(
+    state: State<'_, AppState>,
+    use_cn_mirror: bool,
+) -> AppResult<extraction::WebxtractUpdateInfo> {
+    let client = state.db.read(fetch::build_client_from_settings).await;
+    state.webxtract.check_update(&client, use_cn_mirror).await
+}
+
+/// Install or update the optional local Bun + `webxtract` extraction engine.
+/// Reuses RSSHub's installed Bun binary when available.
+#[tauri::command]
+pub async fn webxtract_engine_install_or_update(
+    state: State<'_, AppState>,
+    use_cn_mirror: bool,
+    target_version: Option<String>,
+) -> AppResult<extraction::WebxtractEngineInfo> {
+    let (client, proxy) = state
+        .db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
+            (
+                fetch::build_download_client(conn),
+                rsshub::engine::EngineProxyMode::from_setting(proxy_setting.as_deref()),
+            )
+        })
+        .await;
+    state
+        .webxtract
+        .install_or_update(&client, use_cn_mirror, &proxy, target_version.as_deref())
+        .await
+}
+
+/// Remove the optional `webxtract` engine from disk (never removes RSSHub's
+/// shared Bun binary).
+#[tauri::command]
+pub async fn webxtract_engine_uninstall(state: State<'_, AppState>) -> AppResult<()> {
+    state.webxtract.uninstall().await
+}
+
 /// Probe one route through the local engine — the marketplace's "test"
 /// button. Ensures the engine is running (starting it with the user's merged
 /// route environment), fetches the route with the concrete values the
@@ -2448,16 +2501,35 @@ pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> 
 
 // ─────────────────────────── full-text extraction ───────────────────────────
 
-/// Fetch the article's source page and extract its full text (Readability).
+/// Fetch the article's source page and extract its full text (native
+/// deterministic pipeline + optional `webxtract` fallback when enabled).
 /// Stores the result so subsequent reads are instant/offline.
 #[tauri::command]
 pub async fn extract_fulltext(state: State<'_, AppState>, article_id: i64) -> AppResult<String> {
-    extract_fulltext_with_state(&state, article_id).await
+    extract_fulltext_with_options(&state, article_id, false).await
+}
+
+/// Explicitly invoke deep extraction (`webxtract` engine when enabled and
+/// installed, falling back to native extraction otherwise).
+#[tauri::command]
+pub async fn extract_fulltext_deep(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<String> {
+    extract_fulltext_with_options(&state, article_id, true).await
 }
 
 pub(crate) async fn extract_fulltext_with_state(
     state: &AppState,
     article_id: i64,
+) -> AppResult<String> {
+    extract_fulltext_with_options(state, article_id, false).await
+}
+
+async fn extract_fulltext_with_options(
+    state: &AppState,
+    article_id: i64,
+    force_webxtract: bool,
 ) -> AppResult<String> {
     // Parser feeds already deliver their final content from our own renderer
     // (an X timeline, generated card and all). Fetching the article URL to
@@ -2465,43 +2537,46 @@ pub(crate) async fn extract_fulltext_with_state(
     // logged-out landing page: "Log in or sign up", "Relevant people",
     // "What's happening", the footer — which then replaces the real post.
     // Refused here so the desktop app *and* the agent CLI are both protected.
-    let (url, is_youtube, preferred_lang, transcript_url, transcript_type) = state
-        .db
-        .read(move |conn| {
-            let source_type = db::article_feed_source_type(conn, article_id)?;
-            if source_type
-                .as_deref()
-                .is_some_and(crate::ingestion::parsers::is_parser_source_type)
-            {
-                return Err(AppError::code("parserNoExtract"));
-            }
-            let detail = db::get_article(conn, article_id)?;
-            // An AI-merged digest has no source page: its `url` is NULL by
-            // construction and its body is already the complete merged text.
-            // Refuse extraction like any url-less article — the `noArticleUrl`
-            // code is localised in all three UI languages.
-            if detail.article_kind == "ai_merged" || detail.source_type == "ai_dedup" {
-                return Err(AppError::code("noArticleUrl"));
-            }
-            let is_youtube = source_type.as_deref() == Some(SourceType::Youtube.as_str())
-                || detail.source_type == SourceType::Youtube.as_str();
-            let preferred_lang = db::get_setting(conn, "language").ok().flatten();
-            let transcript_url = detail.transcript_url.clone();
-            let transcript_type = detail.transcript_type.clone();
-            let url = match detail.url {
-                Some(u) => Some(u),
-                None if transcript_url.is_some() => None,
-                None => return Err(AppError::code("noArticleUrl")),
-            };
-            Ok::<_, AppError>((
-                url,
-                is_youtube,
-                preferred_lang,
-                transcript_url,
-                transcript_type,
-            ))
-        })
-        .await?;
+    let (url, is_youtube, preferred_lang, transcript_url, transcript_type, webxtract_enabled) =
+        state
+            .db
+            .read(move |conn| {
+                let source_type = db::article_feed_source_type(conn, article_id)?;
+                if source_type
+                    .as_deref()
+                    .is_some_and(crate::ingestion::parsers::is_parser_source_type)
+                {
+                    return Err(AppError::code("parserNoExtract"));
+                }
+                let detail = db::get_article(conn, article_id)?;
+                // An AI-merged digest has no source page: its `url` is NULL by
+                // construction and its body is already the complete merged text.
+                // Refuse extraction like any url-less article — the `noArticleUrl`
+                // code is localised in all three UI languages.
+                if detail.article_kind == "ai_merged" || detail.source_type == "ai_dedup" {
+                    return Err(AppError::code("noArticleUrl"));
+                }
+                let is_youtube = source_type.as_deref() == Some(SourceType::Youtube.as_str())
+                    || detail.source_type == SourceType::Youtube.as_str();
+                let preferred_lang = db::get_setting(conn, "language").ok().flatten();
+                let webxtract_enabled = db::setting_flag(conn, "webxtract_enabled", false);
+                let transcript_url = detail.transcript_url.clone();
+                let transcript_type = detail.transcript_type.clone();
+                let url = match detail.url {
+                    Some(u) => Some(u),
+                    None if transcript_url.is_some() => None,
+                    None => return Err(AppError::code("noArticleUrl")),
+                };
+                Ok::<_, AppError>((
+                    url,
+                    is_youtube,
+                    preferred_lang,
+                    transcript_url,
+                    transcript_type,
+                    webxtract_enabled,
+                ))
+            })
+            .await?;
 
     let http = state.http();
     let (extracted, image_url) = if let Some(t_url) = transcript_url {
@@ -2519,15 +2594,18 @@ pub(crate) async fn extract_fulltext_with_state(
         let html = fetch::decode_html(&bytes, ct.as_deref());
         let lead_image = extraction::lead_image(&html, &final_url);
 
-        // Readability is not Send — run it on the blocking pool.
-        let extraction_url = final_url.clone();
-        let extracted = tokio::task::spawn_blocking(move || {
-            extraction::extract_article(&html, &extraction_url)
-        })
-        .await
-        .map_err(|e| AppError::other(format!("extraction task: {e}")))??;
-        let image_url = sanitize::first_image(&extracted).or(lead_image);
-        (extracted, image_url)
+        let result = extraction::extract_article_with_fallback(
+            html,
+            final_url,
+            Some(&state.webxtract),
+            webxtract_enabled,
+            force_webxtract,
+        )
+        .await?;
+        let image_url = sanitize::first_image(&result.html)
+            .or(result.metadata.lead_image)
+            .or(lead_image);
+        (result.html, image_url)
     };
 
     let extracted_for_db = extracted.clone();

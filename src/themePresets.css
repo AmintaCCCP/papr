@@ -1,0 +1,1076 @@
+/* ===== Multi-Dimensional Visual Theme Presets =====
+   Extends the 6 classic themes (paper / frost / contrast × light / dark) with
+   5 curated presets that vary colour tokens, spatial skeleton, surface
+   material/radii, article list presentation, and reader semantic decorations.
+   All raw hex colours live strictly inside palette selector blocks so
+   `pnpm check:tokens` verifies every token reference. */
+
+/* ============================================================================
+   1. 素墨工坊 · Ink Workbench (ink-workbench)
+   Warm light stone floor lifting standalone white article cards and a centred
+   floating white reading sheet. Borders & dividers are intentionally ultra-
+   light and restrained (no heavy black frames).
+   ============================================================================ */
+[data-palette="ink-workbench"] {
+  --paper: #f7f7f6;
+  --panel: #f2f2f0;
+  --panel-2: #f7f7f6;
+  --reader: #f7f7f6;
+  --resize-backing: #f7f7f6;
+  --wb-card: #ffffff;
+  --wb-sheet: #ffffff;
+
+  --ink: #111111;
+  --ink-2: #383836;
+  --muted: #666662;
+  --muted-2: #6f6f6b;
+
+  /* Ultra-light, restrained hairlines per user feedback */
+  --hair: rgba(17, 17, 17, 0.075);
+  --hair-strong: rgba(17, 17, 17, 0.11);
+  --wb-card-border: rgba(17, 17, 17, 0.075);
+  --wb-card-border-active: rgba(17, 17, 17, 0.22);
+  --wb-card-active-bg: #fcfcfb;
+  --control-border: rgba(17, 17, 17, 0.5);
+  --scrollbar-thumb: rgba(17, 17, 17, 0.16);
+  --scrollbar-thumb-hover: rgba(17, 17, 17, 0.3);
+  --hover: rgba(17, 17, 17, 0.035);
+  --selected: rgba(17, 17, 17, 0.055);
+
+  --accent: #111111;
+  --accent-soft: rgba(17, 17, 17, 0.06);
+  --accent-ink: #111111;
+  --on-accent: #ffffff;
+  --on-solid: #ffffff;
+  --favicon-surface: #ffffff;
+
+  --hl-yellow-bg: rgba(17, 17, 17, 0.09);
+  --hl-green-bg: rgba(45, 106, 79, 0.15);
+  --hl-blue-bg: rgba(37, 99, 235, 0.14);
+  --hl-pink-bg: rgba(190, 24, 93, 0.13);
+  --hl-purple-bg: rgba(126, 34, 206, 0.13);
+
+  --shadow-raise: 0 1px 2px rgba(17, 17, 17, 0.04);
+  --shadow-pop: 0 10px 28px rgba(17, 17, 17, 0.09);
+  --shadow-modal: 0 22px 54px rgba(17, 17, 17, 0.14);
+  --shadow-ring: 0 0 0 1px rgba(17, 17, 17, 0.05);
+  --wb-sheet-shadow:
+    0 2px 12px rgba(17, 17, 17, 0.04), 0 1px 3px rgba(17, 17, 17, 0.03);
+}
+
+[data-palette="ink-workbench"][data-mode="dark"] {
+  --paper: #121211;
+  --panel: #151514;
+  --panel-2: #161615;
+  --reader: #161615;
+  --resize-backing: #161615;
+  --wb-card: #1e1e1c;
+  --wb-sheet: #1d1d1b;
+
+  --ink: #eeece8;
+  --ink-2: #c4c2bc;
+  --muted: #94928c;
+  --muted-2: #8a8882;
+
+  --hair: rgba(240, 238, 234, 0.075);
+  --hair-strong: rgba(240, 238, 234, 0.12);
+  --wb-card-border: rgba(240, 238, 234, 0.07);
+  --wb-card-border-active: rgba(240, 238, 234, 0.24);
+  --wb-card-active-bg: #242421;
+  --control-border: rgba(240, 238, 234, 0.38);
+  --scrollbar-thumb: rgba(240, 238, 234, 0.18);
+  --scrollbar-thumb-hover: rgba(240, 238, 234, 0.32);
+  --hover: rgba(240, 238, 234, 0.045);
+  --selected: rgba(240, 238, 234, 0.08);
+
+  --accent: #e8e8e4;
+  --accent-soft: rgba(232, 232, 228, 0.11);
+  --accent-ink: #f0f0ec;
+  --on-accent: #141413;
+  --on-solid: #ffffff;
+  --favicon-surface: #f2f2f0;
+
+  --hl-yellow-bg: rgba(232, 232, 228, 0.18);
+  --hl-green-bg: rgba(110, 196, 154, 0.24);
+  --hl-blue-bg: rgba(110, 168, 254, 0.24);
+  --hl-pink-bg: rgba(236, 132, 174, 0.24);
+  --hl-purple-bg: rgba(186, 144, 242, 0.24);
+
+  --shadow-raise: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5);
+  --shadow-modal: 0 24px 58px rgba(0, 0, 0, 0.6);
+  --shadow-ring: 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --wb-sheet-shadow: 0 4px 20px rgba(0, 0, 0, 0.24);
+}
+
+[data-palette="ink-workbench"] .sidebar,
+[data-palette="ink-workbench"] .list {
+  border-right: 1px solid var(--hair);
+}
+
+[data-palette="ink-workbench"] .sb-item {
+  border-radius: 7px;
+}
+
+[data-palette="ink-workbench"] .sb-item.active {
+  background: var(--wb-card);
+  color: var(--ink);
+  box-shadow:
+    0 0 0 1px var(--wb-card-border),
+    var(--shadow-raise);
+}
+
+[data-palette="ink-workbench"] .sb-item.active .sb-ico,
+[data-palette="ink-workbench"] .sb-item.active .sb-count {
+  color: var(--ink);
+}
+
+[data-palette="ink-workbench"] .list-scroll {
+  padding: 8px 10px 16px;
+}
+
+[data-palette="ink-workbench"] .art {
+  background: var(--wb-card);
+  border: 1px solid var(--wb-card-border);
+  border-radius: 8px;
+  margin-bottom: 8px;
+  padding: var(--row-py) 14px;
+  box-shadow: var(--shadow-raise);
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+[data-palette="ink-workbench"] .art::after {
+  display: none;
+}
+
+[data-palette="ink-workbench"] .art:hover {
+  border-color: var(--hair-strong);
+  background: var(--wb-card-active-bg);
+}
+
+[data-palette="ink-workbench"] .art.active {
+  background: var(--wb-card-active-bg);
+  border-color: var(--wb-card-border-active);
+  box-shadow: 0 2px 8px rgba(17, 17, 17, 0.05);
+}
+
+[data-palette="ink-workbench"] .reader-scroll {
+  padding: 18px 24px 40px;
+}
+
+[data-palette="ink-workbench"] .article {
+  background: var(--wb-sheet);
+  border: 1px solid var(--wb-card-border);
+  border-radius: 10px;
+  box-shadow: var(--wb-sheet-shadow);
+  padding: 36px 52px 72px;
+  max-width: calc(var(--reader-width, 680px) + 104px);
+}
+
+[data-palette="ink-workbench"] .article-body blockquote {
+  border-left: 2px solid var(--hair-strong);
+  background: transparent;
+  padding: 4px 0 4px 18px;
+  font-style: normal;
+  color: var(--ink-2);
+}
+
+[data-palette="ink-workbench"] .article-body pre {
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+}
+
+/* ============================================================================
+   2. 浮光玻璃 · Frosted Bento (frosted-bento)
+   Breaks the flush three-pane layout into three rounded Bento islands over a
+   cool mist floor with 8px outer margin & gaps, frosted translucent sidebar,
+   and soft cobalt-blue active glow.
+   ============================================================================ */
+[data-palette="frosted-bento"] {
+  --paper: #eaeff6;
+  --panel: #f4f7fc;
+  --panel-2: #ffffff;
+  --reader: #ffffff;
+  --resize-backing: #eaeff6;
+  --bento-glass: rgba(246, 249, 254, 0.78);
+  --bento-border: rgba(30, 58, 108, 0.09);
+  --bento-shadow:
+    0 4px 18px rgba(24, 48, 88, 0.055), 0 1px 2px rgba(24, 48, 88, 0.04);
+  --bento-card-glow: 0 2px 10px rgba(37, 99, 235, 0.1);
+  --bento-quote-bg: #f1f6fe;
+
+  --ink: #162033;
+  --ink-2: #33415c;
+  --muted: #586782;
+  --muted-2: #62718c;
+  --hair: rgba(30, 58, 108, 0.09);
+  --hair-strong: rgba(30, 58, 108, 0.16);
+  --control-border: rgba(30, 58, 108, 0.56);
+  --scrollbar-thumb: rgba(30, 58, 108, 0.18);
+  --scrollbar-thumb-hover: rgba(30, 58, 108, 0.34);
+  --hover: rgba(37, 99, 235, 0.05);
+  --selected: rgba(37, 99, 235, 0.1);
+
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.11);
+  --accent-ink: #1d4ed8;
+  --on-accent: #ffffff;
+  --on-solid: #ffffff;
+  --favicon-surface: #ffffff;
+
+  --hl-yellow-bg: rgba(250, 204, 21, 0.34);
+  --hl-green-bg: rgba(52, 211, 153, 0.3);
+  --hl-blue-bg: rgba(96, 165, 250, 0.3);
+  --hl-pink-bg: rgba(244, 114, 182, 0.28);
+  --hl-purple-bg: rgba(167, 139, 250, 0.3);
+
+  --shadow-raise: 0 1px 3px rgba(24, 48, 88, 0.08);
+  --shadow-pop: 0 14px 36px rgba(24, 48, 88, 0.14);
+  --shadow-modal: 0 24px 60px rgba(24, 48, 88, 0.2);
+  --shadow-ring: 0 0 0 1px rgba(30, 58, 108, 0.07);
+}
+
+[data-palette="frosted-bento"][data-mode="dark"] {
+  --paper: #0e131c;
+  --panel: #151c29;
+  --panel-2: #182030;
+  --reader: #1a2233;
+  --resize-backing: #10151f;
+  --bento-glass: rgba(22, 30, 44, 0.78);
+  --bento-border: rgba(164, 192, 235, 0.11);
+  --bento-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --bento-card-glow: 0 2px 12px rgba(96, 165, 250, 0.14);
+  --bento-quote-bg: rgba(96, 165, 250, 0.1);
+
+  --ink: #e5ecf6;
+  --ink-2: #b9c6da;
+  --muted: #8b9bb6;
+  --muted-2: #8494af;
+  --hair: rgba(164, 192, 235, 0.1);
+  --hair-strong: rgba(164, 192, 235, 0.18);
+  --control-border: rgba(164, 192, 235, 0.5);
+  --scrollbar-thumb: rgba(164, 192, 235, 0.2);
+  --scrollbar-thumb-hover: rgba(164, 192, 235, 0.36);
+  --hover: rgba(96, 165, 250, 0.07);
+  --selected: rgba(96, 165, 250, 0.16);
+
+  --accent: #60a5fa;
+  --accent-soft: rgba(96, 165, 250, 0.18);
+  --accent-ink: #93c5fd;
+  --on-accent: #0b1322;
+  --on-solid: #ffffff;
+  --favicon-surface: #eef4fc;
+
+  --hl-yellow-bg: rgba(234, 179, 8, 0.28);
+  --hl-green-bg: rgba(52, 211, 153, 0.26);
+  --hl-blue-bg: rgba(96, 165, 250, 0.28);
+  --hl-pink-bg: rgba(244, 114, 182, 0.26);
+  --hl-purple-bg: rgba(167, 139, 250, 0.28);
+
+  --shadow-raise: 0 2px 4px rgba(0, 0, 0, 0.4);
+  --shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.56);
+  --shadow-modal: 0 26px 64px rgba(0, 0, 0, 0.68);
+  --shadow-ring: 0 0 0 1px rgba(164, 192, 235, 0.1);
+}
+
+[data-palette="frosted-bento"] .window {
+  background: var(--paper);
+  padding: 8px;
+  gap: 8px;
+}
+
+[data-palette="frosted-bento"] .sidebar,
+[data-palette="frosted-bento"] .list,
+[data-palette="frosted-bento"] .reader,
+[data-palette="frosted-bento"] .ai-chat,
+[data-palette="frosted-bento"] .briefing,
+[data-palette="frosted-bento"] .highlights-view,
+[data-palette="frosted-bento"] .welcome {
+  border-radius: 14px;
+  border: 1px solid var(--bento-border);
+  box-shadow: var(--bento-shadow);
+  overflow: hidden;
+}
+
+[data-palette="frosted-bento"] .sidebar {
+  background: var(--bento-glass);
+  backdrop-filter: blur(20px) saturate(1.35);
+  -webkit-backdrop-filter: blur(20px) saturate(1.35);
+}
+
+[data-palette="frosted-bento"] .sb-item {
+  border-radius: 9px;
+}
+
+[data-palette="frosted-bento"] .sb-item.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px var(--bento-border);
+}
+
+[data-palette="frosted-bento"] .sb-item.active .sb-ico,
+[data-palette="frosted-bento"] .sb-item.active .sb-count {
+  color: var(--accent-ink);
+}
+
+[data-palette="frosted-bento"] .list-scroll {
+  padding: 6px 8px 14px;
+}
+
+[data-palette="frosted-bento"] .art {
+  border-radius: 10px;
+  margin-bottom: 2px;
+  padding: var(--row-py) 14px;
+}
+
+[data-palette="frosted-bento"] .art.active {
+  background: var(--accent-soft);
+  box-shadow:
+    var(--bento-card-glow),
+    inset 0 0 0 1px var(--bento-border);
+}
+
+[data-palette="frosted-bento"] .art-tag,
+[data-palette="frosted-bento"] .tag-pill {
+  border-radius: 999px;
+}
+
+[data-palette="frosted-bento"] .article-body blockquote {
+  background: var(--bento-quote-bg);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 10px 10px 0;
+  padding: 12px 18px;
+  font-style: normal;
+  color: var(--ink-2);
+}
+
+/* ============================================================================
+   3. 古典刊物 · Broadsheet Print (broadsheet-print)
+   Unbleached cotton paper 3-step scale (#EFE9DC -> #F6F1E7 -> #FAF6EE),
+   zero heavy floating shadows, crisp 2px-4px radii, newspaper index list
+   with 3px brick-red bookmark bar, double-hairline masthead rule, and
+   ornamental section divider.
+   ============================================================================ */
+[data-palette="broadsheet-print"] {
+  --paper: #e6dec9;
+  --panel: #efe9dc;
+  --panel-2: #f6f1e7;
+  --reader: #faf6ee;
+  --resize-backing: #faf6ee;
+
+  --ink: #221d17;
+  --ink-2: #3d352c;
+  --muted: #645a4d;
+  --muted-2: #6e6355;
+  --hair: rgba(54, 42, 28, 0.11);
+  --hair-strong: rgba(54, 42, 28, 0.22);
+  --control-border: rgba(54, 42, 28, 0.56);
+  --scrollbar-thumb: rgba(54, 42, 28, 0.2);
+  --scrollbar-thumb-hover: rgba(54, 42, 28, 0.36);
+  --hover: rgba(54, 42, 28, 0.045);
+  --selected: rgba(154, 59, 38, 0.075);
+
+  --accent: #9a3b26;
+  --accent-soft: rgba(154, 59, 38, 0.1);
+  --accent-ink: #7d2c1b;
+  --on-accent: #faf6ee;
+  --on-solid: #ffffff;
+  --favicon-surface: #faf6ee;
+
+  --hl-yellow-bg: rgba(224, 184, 78, 0.34);
+  --hl-green-bg: rgba(114, 168, 126, 0.3);
+  --hl-blue-bg: rgba(108, 148, 192, 0.28);
+  --hl-pink-bg: rgba(198, 114, 114, 0.26);
+  --hl-purple-bg: rgba(154, 124, 184, 0.28);
+
+  --shadow-raise: none;
+  --shadow-pop: 0 6px 20px rgba(42, 32, 20, 0.12);
+  --shadow-modal: 0 14px 38px rgba(42, 32, 20, 0.2);
+  --shadow-ring: 0 0 0 1px rgba(54, 42, 28, 0.12);
+}
+
+[data-palette="broadsheet-print"][data-mode="dark"] {
+  --paper: #130f0c;
+  --panel: #191410;
+  --panel-2: #1d1814;
+  --reader: #211c17;
+  --resize-backing: #211c17;
+
+  --ink: #eae1d3;
+  --ink-2: #cabda9;
+  --muted: #9b8e7b;
+  --muted-2: #928573;
+  --hair: rgba(234, 225, 211, 0.1);
+  --hair-strong: rgba(234, 225, 211, 0.2);
+  --control-border: rgba(234, 225, 211, 0.42);
+  --scrollbar-thumb: rgba(234, 225, 211, 0.22);
+  --scrollbar-thumb-hover: rgba(234, 225, 211, 0.36);
+  --hover: rgba(234, 225, 211, 0.05);
+  --selected: rgba(223, 122, 94, 0.12);
+
+  --accent: #df7a5e;
+  --accent-soft: rgba(223, 122, 94, 0.18);
+  --accent-ink: #f0a28b;
+  --on-accent: #191410;
+  --on-solid: #ffffff;
+  --favicon-surface: #efe9dc;
+
+  --hl-yellow-bg: rgba(212, 166, 72, 0.28);
+  --hl-green-bg: rgba(114, 174, 134, 0.26);
+  --hl-blue-bg: rgba(112, 156, 206, 0.26);
+  --hl-pink-bg: rgba(214, 126, 126, 0.26);
+  --hl-purple-bg: rgba(172, 136, 208, 0.26);
+
+  --shadow-raise: none;
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.5);
+  --shadow-modal: 0 20px 50px rgba(0, 0, 0, 0.62);
+  --shadow-ring: 0 0 0 1px rgba(234, 225, 211, 0.12);
+}
+
+[data-palette="broadsheet-print"] .sb-item {
+  border-radius: 3px;
+}
+
+[data-palette="broadsheet-print"] .sb-item.active {
+  background: var(--selected);
+  color: var(--accent-ink);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+[data-palette="broadsheet-print"] .sb-item.active .sb-ico,
+[data-palette="broadsheet-print"] .sb-item.active .sb-count {
+  color: var(--accent-ink);
+}
+
+[data-palette="broadsheet-print"] .art {
+  border-bottom: 1px solid var(--hair);
+  border-radius: 0;
+}
+
+[data-palette="broadsheet-print"] .art::after {
+  display: none;
+}
+
+[data-palette="broadsheet-print"] .art-title {
+  font-family: var(--serif);
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+[data-palette="broadsheet-print"] .art.active {
+  background: var(--selected);
+}
+
+[data-palette="broadsheet-print"] .art.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+}
+
+[data-palette="broadsheet-print"] .article-feed {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 11px;
+}
+
+[data-palette="broadsheet-print"] .article-meta {
+  padding-bottom: 18px;
+  border-bottom: 3px double var(--hair-strong);
+  margin-bottom: 30px;
+}
+
+[data-palette="broadsheet-print"] .article-body blockquote {
+  border-top: 1px solid var(--hair-strong);
+  border-bottom: 1px solid var(--hair-strong);
+  border-left: 3px solid var(--accent);
+  padding: 12px 18px;
+  margin: 1.6em 0;
+  font-style: italic;
+  color: var(--ink-2);
+}
+
+[data-palette="broadsheet-print"] .article-body pre {
+  border-radius: 3px;
+}
+
+[data-palette="broadsheet-print"] .article-body hr {
+  border: 0;
+  height: auto;
+  margin: 2.2em auto;
+  text-align: center;
+  overflow: visible;
+  background: transparent;
+}
+
+[data-palette="broadsheet-print"] .article-body hr::before {
+  content: "✦  ·  ✦";
+  display: inline-block;
+  font-size: 12px;
+  letter-spacing: 0.3em;
+  color: var(--accent-ink);
+}
+
+/* ============================================================================
+   4. 森息笔记 · Botanical Study (botanical-study)
+   Low-saturation eye-care sage/botanical scale (#EEF3EE -> #F8FAF7 -> #FCFDFB),
+   deep forest charcoal ink (#1B2620), forest emerald accent (#2D6A4F), organic
+   radii (8px-10px), warm amber highlight wash, and soft mint annotation cards.
+   ============================================================================ */
+[data-palette="botanical-study"] {
+  --paper: #e3ece5;
+  --panel: #eef3ee;
+  --panel-2: #f8faf7;
+  --reader: #fcfdfb;
+  --resize-backing: #fcfdfb;
+  --botanical-quote-bg: #f1f7f3;
+  --botanical-quote-border: rgba(45, 106, 79, 0.22);
+
+  --ink: #1b2620;
+  --ink-2: #36473d;
+  --muted: #53665b;
+  --muted-2: #5d7065;
+  --hair: #dce5df;
+  --hair-strong: #c5d4cb;
+  --control-border: rgba(27, 38, 32, 0.54);
+  --scrollbar-thumb: rgba(45, 106, 79, 0.2);
+  --scrollbar-thumb-hover: rgba(45, 106, 79, 0.36);
+  --hover: rgba(45, 106, 79, 0.055);
+  --selected: rgba(45, 106, 79, 0.1);
+
+  --accent: #2d6a4f;
+  --accent-soft: rgba(45, 106, 79, 0.11);
+  --accent-ink: #1e4d38;
+  --on-accent: #fcfdfb;
+  --on-solid: #ffffff;
+  --favicon-surface: #fcfdfb;
+
+  /* Study highlights: warm amber primary (#FEF3C7) + soft botanical tints */
+  --hl-yellow-bg: rgba(254, 243, 199, 0.88);
+  --hl-green-bg: rgba(187, 232, 206, 0.65);
+  --hl-blue-bg: rgba(191, 224, 245, 0.6);
+  --hl-pink-bg: rgba(246, 206, 220, 0.6);
+  --hl-purple-bg: rgba(220, 206, 245, 0.6);
+
+  --shadow-raise: 0 1px 2px rgba(27, 38, 32, 0.07);
+  --shadow-pop: 0 12px 32px rgba(27, 38, 32, 0.12);
+  --shadow-modal: 0 22px 54px rgba(27, 38, 32, 0.18);
+  --shadow-ring: 0 0 0 1px rgba(45, 106, 79, 0.08);
+}
+
+[data-palette="botanical-study"][data-mode="dark"] {
+  --paper: #0d1410;
+  --panel: #121a16;
+  --panel-2: #151f1a;
+  --reader: #19231e;
+  --resize-backing: #19231e;
+  --botanical-quote-bg: #1e2c24;
+  --botanical-quote-border: rgba(106, 194, 152, 0.24);
+
+  --ink: #e2ebe5;
+  --ink-2: #b9cac0;
+  --muted: #8aa094;
+  --muted-2: #82988c;
+  --hair: rgba(184, 214, 196, 0.1);
+  --hair-strong: rgba(184, 214, 196, 0.18);
+  --control-border: rgba(184, 214, 196, 0.48);
+  --scrollbar-thumb: rgba(184, 214, 196, 0.2);
+  --scrollbar-thumb-hover: rgba(184, 214, 196, 0.36);
+  --hover: rgba(106, 194, 152, 0.065);
+  --selected: rgba(106, 194, 152, 0.14);
+
+  --accent: #6ac298;
+  --accent-soft: rgba(106, 194, 152, 0.16);
+  --accent-ink: #96dbb8;
+  --on-accent: #0f1a14;
+  --on-solid: #ffffff;
+  --favicon-surface: #eef3ee;
+
+  --hl-yellow-bg: rgba(234, 189, 86, 0.3);
+  --hl-green-bg: rgba(94, 186, 138, 0.28);
+  --hl-blue-bg: rgba(104, 170, 224, 0.28);
+  --hl-pink-bg: rgba(224, 132, 168, 0.26);
+  --hl-purple-bg: rgba(172, 140, 226, 0.28);
+
+  --shadow-raise: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-pop: 0 14px 36px rgba(0, 0, 0, 0.54);
+  --shadow-modal: 0 24px 58px rgba(0, 0, 0, 0.64);
+  --shadow-ring: 0 0 0 1px rgba(106, 194, 152, 0.1);
+}
+
+[data-palette="botanical-study"] .sb-item {
+  border-radius: 9px;
+}
+
+[data-palette="botanical-study"] .sb-item.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+[data-palette="botanical-study"] .sb-item.active .sb-ico,
+[data-palette="botanical-study"] .sb-item.active .sb-count {
+  color: var(--accent-ink);
+}
+
+[data-palette="botanical-study"] .list-scroll {
+  padding: 6px 8px 14px;
+}
+
+[data-palette="botanical-study"] .art {
+  border-radius: 10px;
+  margin-bottom: 3px;
+  padding: calc(var(--row-py) + 1px) 14px;
+}
+
+[data-palette="botanical-study"] .art-dot {
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+}
+
+[data-palette="botanical-study"] .art.active {
+  background: var(--accent-soft);
+}
+
+[data-palette="botanical-study"] .article-body blockquote {
+  background: var(--botanical-quote-bg);
+  border: 1px solid var(--botanical-quote-border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 14px 18px;
+  font-style: normal;
+  color: var(--ink-2);
+}
+
+[data-palette="botanical-study"] .article-body pre {
+  border-radius: 10px;
+}
+
+/* ============================================================================
+   5. 暗夜书斋 · Obsidian Nocturne (obsidian-nocturne)
+   Native low-glare warm dark study with 4-step obsidian/graphite depth
+   (#0D0F12 -> #14171B -> #181B20 -> #1C2026), warm ivory ink (#E4DFD7), sole
+   amber-gold accent (#D99B52), raised list cards with hairline specular top
+   edge & 2px amber active bar, 2px amber reader top accent, and recessed dark
+   blockquote (#16191E). Includes a gentle warm parchment fallback if light
+   mode is explicitly chosen.
+   ============================================================================ */
+[data-palette="obsidian-nocturne"] {
+  --paper: #eae3d7;
+  --panel: #efe9df;
+  --panel-2: #f3eee6;
+  --reader: #f6f2ea;
+  --resize-backing: #f6f2ea;
+  --nocturne-card: #faf7f1;
+  --nocturne-specular: rgba(255, 255, 255, 0.7);
+  --nocturne-quote-bg: #ede6da;
+
+  --ink: #231e18;
+  --ink-2: #42392e;
+  --muted: #665c4e;
+  --muted-2: #6f6557;
+  --hair: rgba(45, 36, 24, 0.1);
+  --hair-strong: rgba(45, 36, 24, 0.18);
+  --control-border: rgba(45, 36, 24, 0.54);
+  --scrollbar-thumb: rgba(45, 36, 24, 0.2);
+  --scrollbar-thumb-hover: rgba(45, 36, 24, 0.34);
+  --hover: rgba(140, 88, 25, 0.055);
+  --selected: rgba(140, 88, 25, 0.1);
+
+  --accent: #8c5819;
+  --accent-soft: rgba(140, 88, 25, 0.11);
+  --accent-ink: #6e4310;
+  --on-accent: #faf7f1;
+  --on-solid: #ffffff;
+  --favicon-surface: #faf7f1;
+
+  --hl-yellow-bg: rgba(217, 155, 82, 0.3);
+  --hl-green-bg: rgba(114, 174, 134, 0.28);
+  --hl-blue-bg: rgba(110, 154, 206, 0.28);
+  --hl-pink-bg: rgba(206, 128, 148, 0.26);
+  --hl-purple-bg: rgba(162, 134, 204, 0.28);
+
+  --shadow-raise: 0 1px 2px rgba(45, 36, 24, 0.08);
+  --shadow-pop: 0 12px 32px rgba(45, 36, 24, 0.14);
+  --shadow-modal: 0 22px 54px rgba(45, 36, 24, 0.22);
+  --shadow-ring: 0 0 0 1px rgba(45, 36, 24, 0.08);
+}
+
+[data-palette="obsidian-nocturne"][data-mode="dark"] {
+  --paper: #0d0f12;
+  --panel: #14171b;
+  --panel-2: #181b20;
+  --reader: #1c2026;
+  --resize-backing: #1c2026;
+  --nocturne-card: #1d2128;
+  --nocturne-specular: rgba(255, 255, 255, 0.055);
+  --nocturne-quote-bg: #16191e;
+
+  --ink: #e4dfd7;
+  --ink-2: #bdb6ac;
+  --muted: #969087;
+  --muted-2: #908a81;
+  --hair: rgba(228, 223, 215, 0.08);
+  --hair-strong: rgba(228, 223, 215, 0.14);
+  --control-border: rgba(228, 223, 215, 0.4);
+  --scrollbar-thumb: rgba(228, 223, 215, 0.2);
+  --scrollbar-thumb-hover: rgba(228, 223, 215, 0.34);
+  --hover: rgba(228, 223, 215, 0.045);
+  --selected: rgba(217, 155, 82, 0.12);
+
+  --accent: #d99b52;
+  --accent-soft: rgba(217, 155, 82, 0.16);
+  --accent-ink: #e8b87d;
+  --on-accent: #14171b;
+  --on-solid: #ffffff;
+  --favicon-surface: #e4dfd7;
+
+  /* Warm translucent amber highlight wash + calibrated study tints */
+  --hl-yellow-bg: rgba(217, 155, 82, 0.28);
+  --hl-green-bg: rgba(98, 178, 134, 0.26);
+  --hl-blue-bg: rgba(108, 162, 224, 0.26);
+  --hl-pink-bg: rgba(218, 128, 158, 0.26);
+  --hl-purple-bg: rgba(172, 138, 218, 0.26);
+
+  --shadow-raise: 0 2px 5px rgba(0, 0, 0, 0.42);
+  --shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.62);
+  --shadow-modal: 0 28px 66px rgba(0, 0, 0, 0.72);
+  --shadow-ring: 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+[data-palette="obsidian-nocturne"] .sb-item {
+  border-radius: 7px;
+}
+
+[data-palette="obsidian-nocturne"] .sb-item.active {
+  background: var(--selected);
+  color: var(--ink);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+[data-palette="obsidian-nocturne"] .sb-item.active .sb-ico {
+  color: var(--accent);
+}
+
+[data-palette="obsidian-nocturne"] .sb-item.active .sb-count {
+  color: var(--muted);
+}
+
+[data-palette="obsidian-nocturne"] .list-scroll {
+  padding: 8px 10px 16px;
+}
+
+[data-palette="obsidian-nocturne"] .art {
+  background: var(--nocturne-card);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  margin-bottom: 7px;
+  padding: var(--row-py) 14px;
+  box-shadow:
+    inset 0 1px 0 var(--nocturne-specular),
+    var(--shadow-raise);
+  overflow: hidden;
+}
+
+[data-palette="obsidian-nocturne"] .art::after {
+  display: none;
+}
+
+[data-palette="obsidian-nocturne"] .art:hover {
+  border-color: var(--hair-strong);
+}
+
+[data-palette="obsidian-nocturne"] .art.active {
+  background: var(--nocturne-card);
+  border-color: var(--hair-strong);
+  box-shadow:
+    inset 2px 0 0 var(--accent),
+    inset 0 1px 0 var(--nocturne-specular),
+    var(--shadow-raise);
+}
+
+[data-palette="obsidian-nocturne"] .reader::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--accent) 22%,
+    var(--accent) 78%,
+    transparent 100%
+  );
+  opacity: 0.72;
+  pointer-events: none;
+  z-index: 9;
+}
+
+[data-palette="obsidian-nocturne"] .article-body blockquote {
+  background: var(--nocturne-quote-bg);
+  border: 1px solid var(--hair);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 14px 18px;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.22);
+  color: var(--ink-2);
+}
+
+/* ============================================================================
+   Settings Appearance — Visual Theme Gallery Cards
+   ============================================================================ */
+.theme-gallery-desc {
+  font-size: 12px;
+  color: var(--muted);
+  margin: -2px 0 8px;
+  line-height: 1.45;
+}
+
+.theme-gallery-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 6px 0 12px;
+}
+
+.theme-group-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.theme-group-heading {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  margin: 0;
+}
+
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 10px;
+}
+
+.theme-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: 10px;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.14s ease;
+}
+
+.theme-card:hover {
+  border-color: var(--ink-2);
+  background: var(--panel-2);
+}
+
+.theme-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.theme-card.active {
+  border-color: var(--accent);
+  background: var(--panel-2);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.theme-preview-mini {
+  height: 58px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  display: grid;
+  grid-template-columns: 22% 30% 1fr;
+  overflow: hidden;
+  position: relative;
+}
+
+.theme-preview-mini[data-layout="bento"] {
+  padding: 4px;
+  gap: 4px;
+}
+
+.theme-preview-mini[data-layout="bento"] .theme-preview-pane {
+  border-radius: 4px;
+  border-right: 0;
+}
+
+.theme-preview-mini[data-layout="cards"] .theme-preview-reader {
+  padding: 5px;
+}
+
+.theme-preview-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 5px;
+  min-width: 0;
+}
+
+.theme-preview-sb {
+  border-right: 1px solid transparent;
+}
+
+.theme-preview-list {
+  border-right: 1px solid transparent;
+}
+
+.theme-preview-bar {
+  height: 3px;
+  border-radius: 2px;
+  opacity: 0.35;
+}
+
+.theme-preview-bar--short {
+  width: 62%;
+}
+
+.theme-preview-bar--accent {
+  height: 4px;
+  width: 78%;
+  opacity: 0.92;
+}
+
+.theme-preview-card-item {
+  height: 11px;
+  border-radius: 3px;
+  padding: 2px 3px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.theme-preview-sheet {
+  flex: 1;
+  border-radius: 3px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.theme-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.theme-card-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.theme-badge-dark {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  white-space: nowrap;
+}
+
+.theme-card-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* ============================================================================
+   ReaderTypographyPopover (Aa) — Compact Theme Quick-Switcher
+   ============================================================================ */
+.reader-typo-themes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.reader-typo-theme-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  min-width: 0;
+  text-align: left;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.reader-typo-theme-btn:hover {
+  border-color: var(--ink-2);
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.reader-typo-theme-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.reader-typo-theme-btn.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.reader-typo-theme-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  border: 1px solid var(--hair-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.reader-typo-theme-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.reader-typo-theme-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

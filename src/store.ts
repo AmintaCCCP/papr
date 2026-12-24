@@ -5,6 +5,7 @@
 import { create } from "zustand";
 import * as api from "./api";
 import i18n from "./i18n";
+import { ALL_PALETTES, getThemePreset, type Palette } from "./themes";
 import type {
   AiBriefing,
   AiContextRef,
@@ -17,17 +18,17 @@ import type {
   TriageFilter,
 } from "./types";
 
-/** Appearance is two independent axes: a colour `Palette` (the family — warm
- *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
- *  the 6 themes; the CSS keys off `data-palette` + `data-mode` on the root.
+/** Appearance is two independent axes: a visual theme `Palette` (classic base
+ *  themes Paper / Frost / Contrast plus curated multi-dimensional presets) and
+ *  a light/dark `Mode`. The CSS keys off `data-palette` + `data-mode` on root.
  *
  *  `Mode` also carries `"system"`, which isn't a theme of its own — it follows
  *  the OS light/dark preference and resolves to one of the two concrete
  *  `ResolvedMode`s (see `resolveMode`) that the CSS + native backing key off. */
-export type Palette = "paper" | "frost" | "contrast";
+export type { Palette };
 export type Mode = "light" | "dark" | "system";
 export type ResolvedMode = "light" | "dark";
-const PALETTES: Palette[] = ["paper", "frost", "contrast"];
+const PALETTES: Palette[] = [...ALL_PALETTES];
 const MODES: Mode[] = ["light", "dark", "system"];
 
 /** Whether the OS currently prefers a dark colour scheme. Drives `"system"`
@@ -402,9 +403,11 @@ interface UiState {
   density: Density;
   viewMode: ViewMode;
   readerFont: ReaderFont;
+  readerFontCustomized: boolean;
   readerCustomFont: string;
   readerSize: number;
   readerLeading: number;
+  readerLeadingCustomized: boolean;
   readerWidth: number;
   readerParagraphGap: number;
   readerLetterSpacing: number;
@@ -747,6 +750,29 @@ function loadReaderFont(): ReaderFont {
   return localStorage.getItem("useSerif") === "0" ? "sans" : "serif";
 }
 
+/** Whether the reader typeface is an explicit user choice rather than a theme
+ *  default. The flag postdates the persisted value, so a profile that already
+ *  holds a `readerFont`/`useSerif` choice must count as customized — otherwise
+ *  the first curated theme would silently rewrite an existing reader's font. */
+function loadReaderFontCustomized(): boolean {
+  const stored = ls.get("readerFontCustomized", "");
+  if (stored !== "") return stored === "1";
+  if (localStorage.getItem("useSerif") != null) return true;
+  const font = localStorage.getItem("readerFont");
+  return font != null && font !== READER_DEFAULTS.readerFont;
+}
+
+/** Same migration for the reader line height: a persisted value that differs
+ *  from the default is an explicit choice predating `readerLeadingCustomized`. */
+function loadReaderLeadingCustomized(): boolean {
+  const stored = ls.get("readerLeadingCustomized", "");
+  if (stored !== "") return stored === "1";
+  const raw = localStorage.getItem("readerLeading");
+  if (raw == null) return false;
+  const leading = Number(raw);
+  return Number.isFinite(leading) && leading !== READER_DEFAULTS.readerLeading;
+}
+
 function loadPrefs(): Prefs {
   return {
     showSidebarCounts: ls.bool("pref.showSidebarCounts", true),
@@ -838,6 +864,7 @@ export const useUi = create<UiState>((set, get) => ({
   ),
   viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card"], "list"),
   readerFont: loadReaderFont(),
+  readerFontCustomized: loadReaderFontCustomized(),
   readerCustomFont: sanitizeCustomFont(
     ls.get("readerCustomFont", READER_DEFAULTS.readerCustomFont),
   ),
@@ -853,6 +880,7 @@ export const useUi = create<UiState>((set, get) => ({
     READER_BOUNDS.leading.min,
     READER_BOUNDS.leading.max,
   ),
+  readerLeadingCustomized: loadReaderLeadingCustomized(),
   readerWidth: ls.num(
     "readerWidth",
     READER_DEFAULTS.readerWidth,
@@ -1123,9 +1151,18 @@ export const useUi = create<UiState>((set, get) => ({
   setListAnchor: (listAnchor) => set({ listAnchor }),
 
   setPalette: (palette) => {
-    ls.set("palette", palette);
-    mirrorAppearance(palette, get().mode);
-    set({ palette });
+    const valid = PALETTES.includes(palette) ? palette : "paper";
+    const preset = getThemePreset(valid);
+    let nextMode = get().mode;
+    // Only an explicit light preference is switched; `"system"` must stay put so
+    // the user's follow-the-OS choice survives picking a dark-first theme.
+    if (preset.darkFirst && nextMode === "light") {
+      nextMode = "dark";
+      ls.set("mode", nextMode);
+    }
+    ls.set("palette", valid);
+    mirrorAppearance(valid, nextMode);
+    set({ palette: valid, mode: nextMode });
   },
   setMode: (mode) => {
     ls.set("mode", mode);
@@ -1147,7 +1184,8 @@ export const useUi = create<UiState>((set, get) => ({
       ? readerFont
       : READER_DEFAULTS.readerFont;
     ls.set("readerFont", valid);
-    set({ readerFont: valid });
+    ls.set("readerFontCustomized", "1");
+    set({ readerFont: valid, readerFontCustomized: true });
     mirrorReaderTypography(get());
   },
   setReaderCustomFont: (raw) => {
@@ -1190,6 +1228,7 @@ export const useUi = create<UiState>((set, get) => ({
         READER_BOUNDS.leading.max,
       );
       ls.set("readerLeading", next.readerLeading);
+      ls.set("readerLeadingCustomized", "1");
     }
     if (p.readerWidth != null && Number.isFinite(p.readerWidth)) {
       next.readerWidth = clamp(
@@ -1219,20 +1258,30 @@ export const useUi = create<UiState>((set, get) => ({
       ls.set("readerLetterSpacing", next.readerLetterSpacing);
     }
     if (Object.keys(next).length > 0) {
-      set(next);
+      set(
+        p.readerLeading != null && Number.isFinite(p.readerLeading)
+          ? { ...next, readerLeadingCustomized: true }
+          : next,
+      );
       mirrorReaderTypography(get());
     }
   },
   resetReaderTypography: () => {
     ls.set("readerFont", READER_DEFAULTS.readerFont);
+    ls.set("readerFontCustomized", "");
     ls.set("readerCustomFont", READER_DEFAULTS.readerCustomFont);
     ls.set("readerSize", READER_DEFAULTS.readerSize);
     ls.set("readerLeading", READER_DEFAULTS.readerLeading);
+    ls.set("readerLeadingCustomized", "");
     ls.set("readerWidth", READER_DEFAULTS.readerWidth);
     ls.set("readerParagraphGap", READER_DEFAULTS.readerParagraphGap);
     ls.set("readerLetterSpacing", READER_DEFAULTS.readerLetterSpacing);
     ls.set("readerAlign", READER_DEFAULTS.readerAlign);
-    set({ ...READER_DEFAULTS });
+    set({
+      ...READER_DEFAULTS,
+      readerFontCustomized: false,
+      readerLeadingCustomized: false,
+    });
     mirrorReaderTypography(get());
   },
   setPanel: (p) => {
