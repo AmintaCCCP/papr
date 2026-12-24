@@ -778,124 +778,133 @@ mod tests {
     #[tokio::test]
     async fn triage_burst_20_articles_benchmark_reduces_sqlite_reads_tray_rebuilds_and_ipc_latency()
     {
-        let (baseline_pool, baseline_dir) = temp_db_pool("baseline");
-        let (optimized_pool, optimized_dir) = temp_db_pool("optimized");
-        let baseline_ids = seed_unread_articles(&baseline_pool, 20).await;
-        let optimized_ids = seed_unread_articles(&optimized_pool, 20).await;
+        // Take the best of three rounds so a scheduler pause on a loaded CI
+        // runner cannot turn the wall-clock comparison into a flake. The
+        // deterministic work counts are asserted on every round.
+        let mut best_baseline = Duration::MAX;
+        let mut best_optimized = Duration::MAX;
+        for _round in 0..3 {
+            let (baseline_pool, baseline_dir) = temp_db_pool("baseline");
+            let (optimized_pool, optimized_dir) = temp_db_pool("optimized");
+            let baseline_ids = seed_unread_articles(&baseline_pool, 20).await;
+            let optimized_ids = seed_unread_articles(&optimized_pool, 20).await;
 
-        // ── Baseline: each `mark_read` awaits two separate `DbPool::read`
-        //    checkouts (`notify::update_badge` + `tray::refresh`) and a tray rebuild.
-        let baseline_count_reads = Arc::new(AtomicUsize::new(0));
-        let baseline_tray_rebuilds = Arc::new(AtomicUsize::new(0));
-        let baseline_start = Instant::now();
-        for id in baseline_ids {
-            baseline_pool
-                .write(move |conn| db::set_read(conn, id, true))
-                .await
-                .unwrap();
-            // Simulate `notify::update_badge` DB checkout.
-            let _badge = baseline_pool
-                .read(|conn| {
-                    let enabled = db::setting_flag(conn, "notify_badge", true);
-                    if enabled {
-                        db::count_unread(conn).unwrap_or(0)
-                    } else {
-                        0
-                    }
-                })
-                .await;
-            baseline_count_reads.fetch_add(1, Ordering::SeqCst);
-            // Simulate `tray::refresh` second DB checkout + main-thread menu rebuild.
-            let _tray = baseline_pool
-                .read(|conn| {
-                    (
-                        db::get_setting(conn, "language")
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default(),
-                        db::count_unread(conn).unwrap_or(0),
-                        db::latest_fetch(conn).ok().flatten(),
-                    )
-                })
-                .await;
-            baseline_count_reads.fetch_add(1, Ordering::SeqCst);
-            // Simulate minimal main-thread tray menu rebuild cost.
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            baseline_tray_rebuilds.fetch_add(1, Ordering::SeqCst);
-        }
-        let baseline_elapsed = baseline_start.elapsed();
+            // ── Baseline: each `mark_read` awaits two separate `DbPool::read`
+            //    checkouts (`notify::update_badge` + `tray::refresh`) and a tray rebuild.
+            let baseline_count_reads = Arc::new(AtomicUsize::new(0));
+            let baseline_tray_rebuilds = Arc::new(AtomicUsize::new(0));
+            let baseline_start = Instant::now();
+            for id in baseline_ids {
+                baseline_pool
+                    .write(move |conn| db::set_read(conn, id, true))
+                    .await
+                    .unwrap();
+                // Simulate `notify::update_badge` DB checkout.
+                let _badge = baseline_pool
+                    .read(|conn| {
+                        let enabled = db::setting_flag(conn, "notify_badge", true);
+                        if enabled {
+                            db::count_unread(conn).unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    })
+                    .await;
+                baseline_count_reads.fetch_add(1, Ordering::SeqCst);
+                // Simulate `tray::refresh` second DB checkout + main-thread menu rebuild.
+                let _tray = baseline_pool
+                    .read(|conn| {
+                        (
+                            db::get_setting(conn, "language")
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default(),
+                            db::count_unread(conn).unwrap_or(0),
+                            db::latest_fetch(conn).ok().flatten(),
+                        )
+                    })
+                    .await;
+                baseline_count_reads.fetch_add(1, Ordering::SeqCst);
+                // Simulate minimal main-thread tray menu rebuild cost.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                baseline_tray_rebuilds.fetch_add(1, Ordering::SeqCst);
+            }
+            let baseline_elapsed = baseline_start.elapsed();
 
-        // ── Post-fix: `mark_read` writes to SQLite and schedules coalesced refresh.
-        let coord = Arc::new(UnreadSurfaceCoordinator::new(Duration::from_millis(40)));
-        let optimized_count_reads = Arc::new(AtomicUsize::new(0));
-        let optimized_tray_rebuilds = Arc::new(AtomicUsize::new(0));
-        let final_unread = Arc::new(std::sync::Mutex::new(None::<i64>));
-        let optimized_start = Instant::now();
-        for id in optimized_ids {
-            optimized_pool
-                .write(move |conn| db::set_read(conn, id, true))
-                .await
-                .unwrap();
-            let db = optimized_pool.clone();
-            let reads = Arc::clone(&optimized_count_reads);
-            let trays = Arc::clone(&optimized_tray_rebuilds);
-            let fu = Arc::clone(&final_unread);
-            coord.schedule_with(
-                move || async move {
-                    let snap = read_unread_surface_snapshot(&db).await;
-                    reads.fetch_add(1, Ordering::SeqCst);
-                    snap
-                },
-                move |unread, _| {
-                    *fu.lock().unwrap() = Some(unread);
-                },
-                move |_, _, _| {
-                    trays.fetch_add(1, Ordering::SeqCst);
-                },
+            // ── Post-fix: `mark_read` writes to SQLite and schedules coalesced refresh.
+            let coord = Arc::new(UnreadSurfaceCoordinator::new(Duration::from_millis(40)));
+            let optimized_count_reads = Arc::new(AtomicUsize::new(0));
+            let optimized_tray_rebuilds = Arc::new(AtomicUsize::new(0));
+            let final_unread = Arc::new(std::sync::Mutex::new(None::<i64>));
+            let optimized_start = Instant::now();
+            for id in optimized_ids {
+                optimized_pool
+                    .write(move |conn| db::set_read(conn, id, true))
+                    .await
+                    .unwrap();
+                let db = optimized_pool.clone();
+                let reads = Arc::clone(&optimized_count_reads);
+                let trays = Arc::clone(&optimized_tray_rebuilds);
+                let fu = Arc::clone(&final_unread);
+                coord.schedule_with(
+                    move || async move {
+                        let snap = read_unread_surface_snapshot(&db).await;
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        snap
+                    },
+                    move |unread, _| {
+                        *fu.lock().unwrap() = Some(unread);
+                    },
+                    move |_, _, _| {
+                        trays.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+            }
+            let optimized_ipc_elapsed = optimized_start.elapsed();
+
+            // Wait for the trailing background refresh to settle once. A fixed
+            // sleep flakes on loaded CI runners when the debounce task is delayed;
+            // poll until both callbacks have run (bounded so a real failure still
+            // fails the test instead of hanging).
+            let settle_deadline = Instant::now() + Duration::from_secs(5);
+            while (final_unread.lock().unwrap().is_none()
+                || optimized_tray_rebuilds.load(Ordering::SeqCst) == 0)
+                && Instant::now() < settle_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let baseline_reads = baseline_count_reads.load(Ordering::SeqCst);
+            let optimized_reads = optimized_count_reads.load(Ordering::SeqCst);
+            let baseline_trays = baseline_tray_rebuilds.load(Ordering::SeqCst);
+            let optimized_trays = optimized_tray_rebuilds.load(Ordering::SeqCst);
+
+            assert_eq!(
+                baseline_reads, 40,
+                "baseline should run 2 unread queries per article"
             );
+            assert_eq!(
+                optimized_reads, 1,
+                "post-fix must run at most 1 combined unread query"
+            );
+            assert_eq!(
+                baseline_trays, 20,
+                "baseline should rebuild tray per article"
+            );
+            assert_eq!(
+                optimized_trays, 1,
+                "post-fix must trigger at most 1 tray rebuild"
+            );
+            assert_eq!(*final_unread.lock().unwrap(), Some(0));
+            best_baseline = best_baseline.min(baseline_elapsed);
+            best_optimized = best_optimized.min(optimized_ipc_elapsed);
+
+            let _ = std::fs::remove_dir_all(&baseline_dir);
+            let _ = std::fs::remove_dir_all(&optimized_dir);
         }
-        let optimized_ipc_elapsed = optimized_start.elapsed();
-
-        // Wait for the trailing background refresh to settle once. A fixed
-        // sleep flakes on loaded CI runners when the debounce task is delayed;
-        // poll until both callbacks have run (bounded so a real failure still
-        // fails the test instead of hanging).
-        let settle_deadline = Instant::now() + Duration::from_secs(5);
-        while (final_unread.lock().unwrap().is_none()
-            || optimized_tray_rebuilds.load(Ordering::SeqCst) == 0)
-            && Instant::now() < settle_deadline
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let baseline_reads = baseline_count_reads.load(Ordering::SeqCst);
-        let optimized_reads = optimized_count_reads.load(Ordering::SeqCst);
-        let baseline_trays = baseline_tray_rebuilds.load(Ordering::SeqCst);
-        let optimized_trays = optimized_tray_rebuilds.load(Ordering::SeqCst);
-
-        assert_eq!(
-            baseline_reads, 40,
-            "baseline should run 2 unread queries per article"
-        );
-        assert_eq!(
-            optimized_reads, 1,
-            "post-fix must run at most 1 combined unread query"
-        );
-        assert_eq!(
-            baseline_trays, 20,
-            "baseline should rebuild tray per article"
-        );
-        assert_eq!(
-            optimized_trays, 1,
-            "post-fix must trigger at most 1 tray rebuild"
-        );
-        assert_eq!(*final_unread.lock().unwrap(), Some(0));
         assert!(
-            optimized_ipc_elapsed < baseline_elapsed,
-            "expected post-fix IPC latency ({optimized_ipc_elapsed:?}) < baseline ({baseline_elapsed:?})"
+            best_optimized < best_baseline,
+            "expected best post-fix IPC latency ({best_optimized:?}) < best baseline ({best_baseline:?})"
         );
-
-        let _ = std::fs::remove_dir_all(&baseline_dir);
-        let _ = std::fs::remove_dir_all(&optimized_dir);
     }
 }
