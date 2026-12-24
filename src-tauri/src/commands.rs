@@ -1829,7 +1829,7 @@ fn normalized_discovery_candidate(query: &str) -> Option<DiscoveryResult> {
 /// returned — so a typo or an offline site does not break discovery.
 #[tauri::command]
 pub async fn search_feed_directory(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     query: String,
     lang: String,
 ) -> AppResult<Vec<DiscoveryResult>> {
