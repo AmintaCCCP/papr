@@ -255,8 +255,10 @@ fn strip_single_div_by_id(html: &str, id: &str) -> String {
             continue;
         };
         let tag_slice = &html[tag_start..];
-        let is_div = tag_slice.len() >= 4
-            && tag_slice[..4].eq_ignore_ascii_case("<div")
+        let is_div = tag_slice
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"<div"))
             && tag_slice
                 .as_bytes()
                 .get(4)
@@ -296,7 +298,11 @@ fn find_matching_div_close(html: &str, start: usize) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rest = &html[i..];
-            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("</div>") {
+            if rest
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"</div>"))
+            {
                 depth -= 1;
                 i += 6;
                 if depth == 0 {
@@ -304,8 +310,10 @@ fn find_matching_div_close(html: &str, start: usize) -> Option<usize> {
                 }
                 continue;
             }
-            if rest.len() >= 4
-                && rest[..4].eq_ignore_ascii_case("<div")
+            if rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"<div"))
                 && rest
                     .as_bytes()
                     .get(4)
@@ -393,6 +401,21 @@ mod tests {
         let out = reconstruct_streaming_ssr(html);
         assert!(out.contains("Fallback P-block content"));
         assert!(!out.contains(r#"id="P:2""#));
+    }
+
+    #[test]
+    fn handles_multibyte_text_next_to_boundary_markup() {
+        // `<é` is not 4 or 6 bytes at a char boundary; slicing the string by
+        // length used to panic. Compare on bytes instead.
+        let html = r#"<html><body>
+<main><!--$?--><template id="B:0"></template><p>Loading</p><!--/$--></main>
+<div hidden id="S:0"><p>x<ééé</p></div>
+<script>$RC("B:0","S:0")</script>
+</body></html>"#;
+
+        let out = reconstruct_streaming_ssr(html);
+        assert!(out.contains("ééé"), "missing multibyte content: {out}");
+        assert!(!out.contains("Loading"));
     }
 
     #[test]
