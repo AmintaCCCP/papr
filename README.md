@@ -1,405 +1,321 @@
-[简体中文](README.md) | [English](README.en.md)
+<div align="right">
+
+**简体中文** · [English](README.en.md)
+
+</div>
 
 <div align="center">
 
-<img src="docs/logo.svg" alt="Papr" width="96" height="96" />
+<img src="docs/logo.svg" alt="Papr" width="88" height="88" />
 
 # Papr
 
-**本地优先的 RSS 与播客阅读器，为 AI 时代的阅读而生。**
+**安静、极速、本地优先的 AI 阅读与播客空间。**
 
-上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新；**本 fork 在同一基线上持续活跃增强**——MCP 服务（stdio + Streamable HTTP）与传输感知 AI 客户端一键接入、播客发现/结构化章节/离线下载缓存与本地/云端 ASR 转写、YouTube 内联字幕与原生迷你播放器、双语对照排版与本地字体选择器、FSRS 高亮间隔复习与离线金句海报工坊、AI 智能去重合并、关注话题自动归类、无损 AI 分诊与批量分诊、混合语义搜索、定时/语音 AI 简报与全局 AI 助手、8 标签添加源（含 CSS 选择器网页抓源与沙盒化自定义脚本）、订阅源健康审计、规则引擎与限时屏蔽、11 项内置导出连接器（含 Notion / SiYuan / AnkiConnect / Eagle）、离线媒体缓存、零服务器 WebDAV / 云文件夹增量同步，以及移动端 PWA 播客与精读对等体验。
+把文章、播客、视频、学术论文与每日简报收进同一座本地书房——无需账号、数据不出本机，用更少的时间读到真正值得的内容。
 
 <p>
-  <img src="https://img.shields.io/badge/数据存储-100%25%20本地优先-success?style=flat&logo=database&logoColor=white" alt="100% 本地优先" />
-  <img src="https://img.shields.io/badge/AI-多模型_%2B_MCP-blue?style=flat&logo=openai&logoColor=white" alt="AI 多模型与 MCP 支持" />
-  <img src="https://img.shields.io/badge/平台-macOS%20%7C%20Windows%20%7C%20Linux-purple?style=flat&logo=rust&logoColor=white" alt="全平台支持" />
-  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?logo=data:image/svg+xml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni44Mi0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM1LjI1OCA3LjY3NiA4LjIxNSAxNi4xNTYgOC44NzUgMjUuNDV2Ni4yNXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiA3Ljg4NS0yNS40NDUgOC44NzRoLTYuMjVxLTIzLjk3LTIuMDY0LTM4LjAwNC0yMS40M1EuOTcxIDY3LjA1Ni0uMDU0IDUzLjE4di02LjQ3M0MxLjM2MiAzMC43ODEgOC41MDMgMTguMTQ4IDIxLjM3IDguODE3IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjk1N3EyMi41My0uNjUgMzcuNzc3IDE1LjczOGE0OS43IDQ5LjcgMCAwIDEgNi44NjcgMTAuMTU3cS00MS45NjQuMjIyLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lO2ZpbGwtcnVsZTpldmVub2RkO2ZpbGw6IzE5MTkxOTtmaWxsLW9wYWNpdHk6MSIvPjxwYXRoIGQ9Ik03Ljk4IDcwLjkyNmMyNy45NzctLjAzNSA1NS45NTQgMCA4My45My4xMTNRODMuNDI2IDg3LjQ3MyA2Ni4xMyA5NC4wODZxLTE4LjgxIDYuNTQ0LTM2LjgzMi0xLjg5OC0xNC4yMDMtNy4wOS0yMS4zMTctMjEuMjYyIiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZjlhZjAwO2ZpbGwtb3BhY2l0eToxIi8+PC9zdmc+" alt="LINUX DO" /></a>
+  <a href="https://github.com/AmintaCCCP/papr/releases"><strong>立即下载</strong></a> ·
+  <a href="#核心体验">核心体验</a> ·
+  <a href="#fork-vs-上游">Fork vs 上游</a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#文档与指南">使用指南</a>
 </p>
+
+<p>
+  <img src="https://img.shields.io/badge/数据存储-100%25%20本地优先-2ea44f?style=flat-square&logo=sqlite&logoColor=white" alt="100% 本地优先" />
+  <img src="https://img.shields.io/badge/平台-macOS%20%7C%20Windows%20%7C%20Linux-6e40c9?style=flat-square&logo=rust&logoColor=white" alt="全平台支持" />
+  <img src="https://img.shields.io/badge/AI-多模型%20%2B%20本地%20Ollama%20%2B%20MCP-0969da?style=flat-square&logo=openai&logoColor=white" alt="多模型 AI 与 MCP" />
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?style=flat-square&logo=data:image/svg+xml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni44Mi0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM1LjI1OCA3LjY3NiA4LjIxNSAxNi4xNTYgOC44NzUgMjUuNDV2Ni4yNXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiA3Ljg4NS0yNS40NDUgOC44NzRoLTYuMjVxLTIzLjk3LTIuMDY0LTM4LjAwNC0yMS40M1EuOTcxIDY3LjA1Ni0uMDU0IDUzLjE4di02LjQ3M0MxLjM2MiAzMC43ODEgOC41MDMgMTguMTQ4IDIxLjM3IDguODE3IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjk1N3EyMi41My0uNjUgMzcuNzc3IDE1LjczOGE0OS43IDQ5LjcgMCAwIDEgNi44NjcgMTAuMTU3cS00MS45NjQuMjIyLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lO2ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojMTkxOTE5O2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTcuOTggNzAuOTI2YzI3Ljk3Ny0uMDM1IDU1Ljk1NCAwIDgzLjkzLjExM1E4My40MjYgODcuNDczIDY2LjEzIDk0LjA4NnEtMTguODEgNi41NDQtMzYuODMyLTEuODk4LTE0LjIwMy03LjA5LTIxLjMxNy0yMS4zMTctMjEuMjYyIiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZjlhZjAwO2ZpbGwtb3BhY2l0eToxIi8+PC9zdmc+" alt="LINUX DO" /></a>
+</p>
+
+<br />
 
 <img src="assets/screenshot/reader-bilingual.webp" alt="Papr 三栏阅读器：双语对照、主题高亮、关注话题与 AI 分诊" width="880" />
 
 </div>
 
+<br />
+
 > [!NOTE]
 > **Fork 声明**：本仓库是 [Papr](https://github.com/l0ng-ai/papr) 的个人 fork，基于上游 v0.16.1 构建，定位为 Folo 等付费阅读器高级功能的自托管、独立替代方案。欢迎自由使用、fork 与二次修改。**本 fork 仅供个人维护，不接收外部 Issue 与 PR**——通用 Bug 与功能建议请前往上游仓库 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 反馈。
 
-## Papr 是什么
+---
 
-一套共享**同一份本地 SQLite 数据库**的多端阅读与 Agent 协同架构，数据默认不出本机，无账号、无强制云端依赖，并可选零服务器 WebDAV / 云文件夹增量同步：
+## 为什么选择 Papr
 
-- **桌面阅读器** —— 极速、原生、离线优先（Tauri v2 + Rust + React 19），内置磁盘媒体缓存、后台全文预取与播客离线下载。
-- **`papr` 命令行 & MCP 服务器** —— 让 Claude Desktop、Cursor、Windsurf、Claude Code、Codex、OpenCode 等 AI 客户端与 Agent 直接通过 Shell 或 MCP（`stdio` / Streamable HTTP）访问你的本地订阅库。[跳转查看 ↓](#papr--把你的订阅源交给-ai-agent-与-mcp-客户端)
-- **局域网移动端 Web + PWA** —— 手机扫码直连桌面本地库，享受双语阅读、高亮批注、播客播放与精读标签页、跨端进度同步、AI 简报与去重。
-- **浏览器扩展（MV3）** —— 零权限嗅探网页 RSS/Atom/JSON 源与 YouTube/Reddit/Mastodon，一键通过 `papr://` 订阅。
+信息越来越多，但安静阅读的地方越来越少。非常感谢上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT，v0.16.1）打造出如此干净、轻快、本地优先的原生阅读器底座——正因为有了这套出色的基础，本 fork 才能在上游 v0.16.1 停止更新后沿着同一理念持续演进，把一台轻巧的 RSS 阅读器打磨成陪伴日常阅读、听播客与知识沉淀的个人书房：
 
-继承自上游、开箱即用的能力：订阅源与文件夹（OPML）、Smart Views 智能视图、自动打标、全文提取、内联 AI 摘要 / 问文章 / digest、音频播放器、FreshRSS / Miniflux / Google Reader 同步、按链接去重、浏览器扩展，以及面向 Agent 的 `papr-cli`。
+- **数据始终属于你** —— 所有订阅、文章、划线与笔记保存在本地 SQLite 数据库，无需注册账号，断网也能畅读。
+- **跨设备无缝协同** —— 桌面原生客户端、手机扫码即用的局域网 PWA、浏览器订阅扩展与 AI 助手共享同一座本地资料库。
+- **AI 为你减负，而不是替你做主** —— 用 AI 完成去重、分诊、每日简报、双语对照与播客转写，但每一条决策都透明可控、随时可撤销。
 
-**在此基线之上，本 fork 新增了以下核心能力。**
+| 使用入口 | 它能为你做什么 |
+| --- | --- |
+| **桌面阅读器** | 原生极速体验（macOS / Windows / Linux），支持离线图片缓存、后台全文预取与播客音频离线下载。 |
+| **移动端 Web + PWA** | 手机扫码直连桌面本地库，随时双语阅读、划线批注、听播客精读并实时同步播放进度。 |
+| **浏览器扩展** | 零权限自动嗅探网页 RSS/Atom/JSON 源与 YouTube/Reddit/Mastodon，一键唤起桌面端订阅。 |
+| **AI 客户端 & CLI** | 通过内置 MCP 服务与 `papr` 命令行，让 Claude、Cursor、Codex 等 AI 工具直接帮你查阅订阅库。 |
 
-## Fork 增强
+**感谢并完整继承自上游（v0.16.1 基线）的开箱即用能力**：订阅源与文件夹（OPML）、Smart Views 智能视图、自动打标、全文提取、内联 AI 摘要 / 问文章 / digest、音频播放器、FreshRSS / Miniflux / Google Reader 同步、按链接去重、浏览器扩展，以及面向 Agent 的 `papr-cli`。在此坚实基线之上，本 fork 围绕真实日常体验持续扩展了大量能力——详见下方 [核心体验](#核心体验) 与 [Fork vs 上游](#fork-vs-上游)。
 
-按「AI 与 Agent → 播客与视频 → 阅读、高亮与导出 → 分诊、简报与检索 → 订阅、脚本与健康审计 → 知识库连接器、云同步与多端」的主线介绍本 fork 相对上游的核心增强：
+---
 
-### 🔌 1. AI 客户端一键接入与 MCP 服务器（stdio + Streamable HTTP）（[#70](https://github.com/AmintaCCCP/papr/pull/70)、[#116](https://github.com/AmintaCCCP/papr/pull/116)、[#125](https://github.com/AmintaCCCP/papr/pull/125)、[#149](https://github.com/AmintaCCCP/papr/pull/149)）
+## 核心体验
 
-- **内置 MCP JSON-RPC 2.0 服务器**：支持 `stdio`（默认）与 **Streamable HTTP**（`POST/GET/DELETE /mcp`，默认监听 `127.0.0.1:14321/mcp`，严格校验 `Host` 与 `Origin` 防 DNS 重绑定）。
-- **默认只读、按需开启写入**：默认 `--read-only` 提供只读检索、阅读、简报、话题、高亮等工具与资源；显式开启 `--allow-writes` 后解锁标已读、打标签、创建高亮与刷新订阅源。
-- **传输感知可视化接入与错误上报**：在「设置 → 集成 → AI Clients (MCP)」中自动探测 `papr` CLI 与本机客户端，一键连接/修复 **Claude Desktop、Cursor、Windsurf**（支持按 `stdio` / HTTP 传输模式生成配置）以及 **Claude Code、Codex、OpenCode**（SessionStart Hook）；桌面端内置 **Local HTTP Server** 启停开关、端口配置、启动失败精确错误上报与可复制 JSON 片段。
+### 1. 沉浸阅读、精选主题与墨水屏模式
+
+好内容值得被舒适地阅读。Papr 把排版、视觉与正文提取打磨到每一个细节：
+
+- **8 套内置视觉主题与可视化预览** —— 除「暖纸 / 霜白 / 高对比」3 套经典主题外，新增 **5 套精选风格主题**：**素墨工坊**、**浮光玻璃**、**古典刊物**、**森息笔记**与**暗夜书斋**，均支持浅色/深色适配并在设置中提供实时可视化预览面板。
+- **独立可选墨水屏阅读模式** —— 一键叠加 **300 PPI Carta 纸感光学层**，无需切换主主题即可获得纸质书般的柔和观感；提供 **窗边自然光 / 户外阳光 / 暖光台灯** 三档环境光、**前光亮度与冷暖色温双滑块**，以及可选的**图片哑光黑白**模式。
+- **精致排版与双语对照** —— 实时调节字号、行高、栏宽并直接选用本机系统字体；一键切换「原文 / 双语 / 译文」（内置 Google、Bing/Edge 免 Key 翻译、DeepL，以及可接入 DeepSeek 的 LLM）；自带代码高亮、数学公式渲染、文章目录与阅读进度条。
+- **更强大的正文提取** —— 升级原生提取规则，优雅处理现代流式 SSR 网页、HN / Reddit / GitHub / X 社区讨论帖以及学术公式与脚注；面对复杂 JS 网页时，还可在设置中按需启用本地 **`webxtract` 兜底引擎**。
+
+---
+
+### 2. 听播客、看视频与自然语音朗读
+
+不止于文字——把播客、YouTube 视频与长文朗读融进同一个边听边学的空间：
+
+- **播客发现、章节与听读一体** —— 支持搜索 Apple Podcasts，或粘贴 Apple Podcasts、小宇宙、喜马拉雅链接；支持结构化 RSS 章节点击跳转、单集音频离线下载缓存、时间轴文稿同步、一键双语字幕，以及 AI 生成的 **单集导览（Episode Guide）** 与 **深度精读（Deep Read）**。
+- **本地与云端语音转文字（ASR）** —— 优先读取节目自带字幕；没有官方文稿时，默认可在本地端侧离线转写（音频不出本机），也可按需切换豆包、硅基流动、Groq、OpenAI 等云端转写服务。
+- **文章朗读与云端 TTS** —— 内置免费的浏览器语音朗读，同时支持 **Cloud TTS / Fish Audio** 高自然度云端朗读，提供流畅的加载反馈与异常恢复，通勤或护眼时也能「听」完长文。
+- **YouTube 边看边读** —— 自动提取视频字幕并纳入全文搜索与 AI 总结，阅读器内直接展开可点击跳转的内联文稿栏，向下滚动时自动切换为停靠迷你播放器。
 
 <p align="center">
-  <img src="assets/screenshot/mcp-clients.webp" alt="设置页 AI Clients (MCP) 一键配置与本地 Streamable HTTP 服务" width="840" />
+  <img src="assets/screenshot/podcast-study.webp" alt="播客边听边读工作台：播放器、时间轴文稿、单集导览与深度精读" width="840" />
 </p>
 
-### 🎙️ 2. 播客发现、结构化章节、离线缓存与本地/云端 ASR 转写（[#124](https://github.com/AmintaCCCP/papr/pull/124)、[#129](https://github.com/AmintaCCCP/papr/pull/129)、[#154](https://github.com/AmintaCCCP/papr/pull/154)、[#165](https://github.com/AmintaCCCP/papr/pull/165)）
+---
 
-- **播客发现、结构化章节与标准支持**：内置 Apple Podcasts / iTunes 搜索与链接解析，支持 Podcasting 2.0 元数据、`<podcast:transcript>`（WebVTT / SRT / JSON）、**结构化 RSS 章节（点击章节快速跳转）**，以及 `feed://`、`podcast://`、`pcast://`、`itpc://` 协议。
-- **离线播客下载缓存**：支持单集音频下载到本地缓存目录（`crates/papr-core/src/podcast_downloads.rs`），提供下载进度追踪、随时取消、配额上限自动淘汰与离线播放无缝回退。
-- **听读一体与双语字幕**：支持点击时间轴跳转播放、一键翻译文稿为**双语字幕**、AI 生成结构化 **Episode Guide（单集导览）** 与 **Deep Read（深度精读）** 面板，以及独立的播客设置页。
-- **本地与云端 ASR 转写兜底**：无官方文稿的节目可一键语音转文字（有官方 `<podcast:transcript>` 时始终优先使用）：
-  - **本地端侧默认（音频不出本机）**：通过预编译 CrispASR 运行 **Qwen3-ASR 0.6B GGUF**，使用独立子进程解码音频（`symphonia` 优先，`ffmpeg` 兜底）。
-  - **可配云端 ASR**：内置 **豆包语音极速版（Doubao）、硅基流动（SiliconFlow）、Groq、OpenAI** 与自定义 OpenAI 兼容接口预设，支持分片上传、断点重试与随时取消。
+### 3. AI 智能分诊、每日简报与去重合并
+
+让 AI 帮你过滤噪音、合并重复报道，把精力留给真正有价值的深度内容：
+
+- **防 FOMO 无损 AI 分诊** —— 支持 **四层自定义分诊标准**（底座规则 → 可编辑的全局读者画像 → 文件夹覆盖 → 单源覆盖）与 **低分边界自适应复核**，减少批量打分漂移；低相关文章只会被温柔折叠进「低相关待审」抽屉，**绝不自动删除或标已读**，随时可一键救回；配合多选批量分诊栏、方向性标已读与撤销提示，清理未读轻松无压力。
+- **AI 每日简报与语音简报** —— 一键生成 24 小时 / 3 天 / 7 天分专题简报，引用直达原文并支持追问；可配置按日/按周的本地定时计划（含漏日补跑与 Webhook / 邮件外发投递），或将简报合成为**语音播报（WAV）**边走边听。
+- **AI 去重合并与摘要管理** —— 自动发现并无损合并多篇重复报道（支持跨语言聚类），原文自动标已读且支持随时撤销；内置摘要**手动删除、批量清理与可选自动保留策略**（已收藏、稍后阅读和含高亮的摘要始终安全保留）。
+- **关注话题、语义搜索与全局助手** —— 无需 LLM 即可本地自动归类关注话题并生成 14 / 30 天脉络时间线；支持中英文混合语义搜索；右侧常驻全局 AI 助手可跨库检索问答；全面兼容本地 **Ollama** 模型并提供月度用量预算护栏。
 
 <p align="center">
-  <img src="assets/screenshot/podcast-study.webp" alt="播客边听边读：播放器、文稿转写、Episode Guide 与 Deep Read" width="840" />
+  <img src="assets/screenshot/briefing-schedules.webp" alt="定时 AI 简报、漏日补跑、外发投递与语音简报" width="840" />
 </p>
-
-### 📺 3. YouTube 字幕提取、内联文稿栏与原生子窗口播放（[#75](https://github.com/AmintaCCCP/papr/pull/75)、[#114](https://github.com/AmintaCCCP/papr/pull/114)、[#128](https://github.com/AmintaCCCP/papr/pull/128)、[#130](https://github.com/AmintaCCCP/papr/pull/130)）
-
-- **原生 Rust 字幕提取**：自动解析 YouTube 字幕轨（优先人工字幕、匹配偏好语言），生成带时间戳的段落并纳入 FTS5 搜索与 AI 总结。
-- **内联文稿栏与停靠迷你播放器**：阅读器内直接展开字幕条并点击跳转进度；向下滚动阅读文稿时自动切换为停靠迷你播放器。
-- **原生子 Webview 播放桥**：桌面端通过独立原生子 Webview 与本地回环桥承载 YouTube 嵌入式播放器，彻底消除 macOS WKWebView 的 Error 153 并严格隔离生命周期。
-
-### 📖 4. 沉浸式排版、FSRS 高亮间隔复习、离线金句海报与本地导出（[#71](https://github.com/AmintaCCCP/papr/pull/71)–[#74](https://github.com/AmintaCCCP/papr/pull/74)、[#77](https://github.com/AmintaCCCP/papr/pull/77)、[#108](https://github.com/AmintaCCCP/papr/pull/108)–[#110](https://github.com/AmintaCCCP/papr/pull/110)、[#113](https://github.com/AmintaCCCP/papr/pull/113)、[#127](https://github.com/AmintaCCCP/papr/pull/127)、[#168](https://github.com/AmintaCCCP/papr/pull/168)、[#169](https://github.com/AmintaCCCP/papr/pull/169)、[#171](https://github.com/AmintaCCCP/papr/pull/171)）
-
-- **实时排版与本地系统字体选择器**：支持字号、行高、栏宽实时调节；桌面端通过纯 Rust `fontdb` 枚举本机系统字体（支持键盘导航），移动端自动安全回退字体栈。
-- **段落级双语对照与堆叠标题**：支持「原文 / 双语 / 译文」即时切换、列表双语堆叠标题；按需懒加载代码高亮（`highlight.js`）与数学公式（`KaTeX`）。
-- **高亮库与 FSRS 间隔复习**：阅读器内置文章目录（TOC）、阅读进度条与返回顶部；**高亮库视图**支持按文章/颜色筛选、智能跳转定位、内置 **FSRS 间隔复习调度**（`Again / Hard / Good / Easy` 评分、暂停/恢复复习）、**随机漫步（Random Walk）**、**简报高亮回顾（Resurface）**，以及一键导出 Markdown / Obsidian / Notion / SiYuan / **AnkiConnect** 卡片。
-- **离线金句海报工坊与多格式文档导出**：无需网络即可在本地 Canvas 渲染排版精美的金句海报（多款主题风格、3:4 / 1:1 / 16:9 比例、可选附带批注，一键复制或保存 PNG）；同时支持 **A4 PDF 导出**、**文章 Markdown 导出**，以及文章内图片**一键复制与本地保存**；内置免 Key **Web Speech 语音朗读**（自动过滤双语重复块）。
-- **Editorial Quiet 视觉打磨**：经 WCAG 2.2 AA 对比度校准的主题 Token 高亮底色、柔和细线边框与自动隐藏细滚动条。
 
 <table>
   <tr>
-    <td width="50%"><img src="assets/screenshot/fsrs-highlights.webp" alt="高亮库与 FSRS 间隔复习视图：按难度评分并联动原文高亮定位" /></td>
-    <td width="50%"><img src="assets/screenshot/quote-poster.webp" alt="离线金句海报工坊：多主题样式、画幅比例切换与本地 PNG 导出" /></td>
+    <td width="50%"><img src="assets/screenshot/bulk-triage.webp" alt="文章列表批量分诊工具栏" /></td>
+    <td width="50%"><img src="assets/screenshot/aiMerge.png" alt="AI 去重：相似文章无损合并" /></td>
   </tr>
-</table>
-
-### 🧩 5. AI Dedup：相似文章智能去重合并（[#30](https://github.com/AmintaCCCP/papr/pull/30)–[#32](https://github.com/AmintaCCCP/papr/pull/32)、[#89](https://github.com/AmintaCCCP/papr/pull/89)）
-
-- 两阶段 LLM + 混合跨语言预聚类管线，把多篇相似未读文章无损合并成长文，原文自动标已读，支持单篇或整批撤销与候选上限配置（`dedup_max_candidates`，10–1000）。
-- 合并长文中的 `papr://` 引用可点击跳回原文并保留返回栈与滚动位置；侧边栏提供专属「AI 去重」视图与「上一篇 / 下一篇」导航。
-
-<p align="center">
-  <img src="assets/screenshot/aiMerge.png" alt="AI Dedup：相似文章智能去重合并" width="840" />
-</p>
-
-### 🗂️ 6. 关注话题、无损 AI 分诊、批量分诊工具栏与混合语义搜索（[#35](https://github.com/AmintaCCCP/papr/pull/35)、[#36](https://github.com/AmintaCCCP/papr/pull/36)、[#38](https://github.com/AmintaCCCP/papr/pull/38)、[#152](https://github.com/AmintaCCCP/papr/pull/152)、[#166](https://github.com/AmintaCCCP/papr/pull/166)）
-
-- **关注话题（零 LLM 本地归类）**：结合屏蔽标签排除、种子标签交集、标题字面回退与本地向量相对 Z 值三档灵敏度自动归类；内置 30 天**话题体检**与 **14 / 30 天脉络时间线**（`T` 键切换、`M` 键钉选里程碑、一键总结脉络）；置顶话题在分诊与简报中享 `+1.0` 加权。
-- **防 FOMO 无损分诊与兴趣画像**：LLM 输出基础分与理由，Rust 结合个人兴趣画像确定性算分；低分文章仅折叠进「低相关待审」抽屉（绝不自动删除或标已读），支持一键救回与 `All | Pick | Untriaged | Low` 过滤胶囊。
-- **批量分诊工具栏与自动过期标已读**：文章列表支持多选模式与底部停靠**批量分诊栏**（批量标已读/未读、星标、稍后阅读）、**方向性标已读**（将上方/下方文章全部标已读）、带**撤销提示（Undo Toast）**的安全操作，以及按天数**自动过期标已读**。
-- **混合语义搜索与 CJK 全文检索**：CJK trigram FTS5 + 离线多语言 ONNX 向量（`multilingual-e5-small`，Intel macOS 与 Linux 除外）或 Ollama 向量后端，RRF 混合排序并在阅读器展示「相关文章」。
-
-<p align="center">
-  <img src="assets/screenshot/bulk-triage.webp" alt="文章列表批量分诊工具栏：多选文章、批量标已读、星标与稍后阅读" width="840" />
-</p>
-
-### 📰 7. AI 每日简报、定时调度与语音简报、全局 AI 助手与预算护栏（[#3](https://github.com/AmintaCCCP/papr/pull/3)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#17](https://github.com/AmintaCCCP/papr/pull/17)、[#33](https://github.com/AmintaCCCP/papr/pull/33)、[#154](https://github.com/AmintaCCCP/papr/pull/154)、[#156](https://github.com/AmintaCCCP/papr/pull/156)、[#167](https://github.com/AmintaCCCP/papr/pull/167)）
-
-- **AI 每日简报与语音简报**：按 **24 小时 / 3 天 / 7 天** 一键生成分专题简报（支持全局、单源或文件夹范围），引用直达原文，一键 **Follow up** 转交全局助手追问；支持将简报合成为带章节停顿的**语音 AI 简报（WAV）**进行试听与音频导出，并支持简报高亮回顾、划词 **Ask AI** 与可视化 Prompt 编辑器。
-- **定时简报调度、漏日补跑与外发投递**：在简报面板内配置按日 / 按周的**本地定时简报计划**（`briefing_scheduler.rs`），支持启动时自动检测并一键**漏日补跑（Backfill）**、桌面通知提醒，以及通过 **Webhook / SMTP 邮件** 自动外发投递（`briefing_delivery.rs`）并记录每次投递日志。
-- **全局 AI 助手侧栏**：内置只读跨库检索工具，支持 `+ Context` 精确圈定订阅源 / 文件夹 / 标签与时间线批量总结。
-- **免 Key Ollama、Fast/Strong 分级路由与月度预算**：原生探测本地 Ollama 模型；按任务分配 Fast / Strong 模型；月度软提醒与硬拦截（含单次「Allow Once」放行）、Token 用量台账与 CSV 导出。
-
-<p align="center">
-  <img src="assets/screenshot/briefing-schedules.webp" alt="定时 AI 简报调度、漏日补跑、外发投递记录与语音简报导出" width="840" />
-</p>
-
-<p align="center">
-  <img src="assets/screenshot/aiBriefing.png" alt="AI Briefing 每日简报" width="840" />
-</p>
-
-<table>
   <tr>
-    <td width="50%"><img src="assets/screenshot/copilot.png" alt="AI Assistant 全局助手侧栏" /></td>
+    <td width="50%"><img src="assets/screenshot/copilot.png" alt="全局 AI 助手侧栏" /></td>
     <td width="50%"><img src="assets/screenshot/summaryTimeline.png" alt="时间线批量总结" /></td>
   </tr>
 </table>
 
-### ⚙️ 8. 八标签添加源、沙盒化自定义脚本、订阅源健康审计与规则引擎（[#5](https://github.com/AmintaCCCP/papr/pull/5)–[#16](https://github.com/AmintaCCCP/papr/pull/16)、[#19](https://github.com/AmintaCCCP/papr/pull/19)、[#68](https://github.com/AmintaCCCP/papr/pull/68)、[#76](https://github.com/AmintaCCCP/papr/pull/76)、[#78](https://github.com/AmintaCCCP/papr/pull/78)、[#117](https://github.com/AmintaCCCP/papr/pull/117)、[#121](https://github.com/AmintaCCCP/papr/pull/121)、[#151](https://github.com/AmintaCCCP/papr/pull/151)、[#153](https://github.com/AmintaCCCP/papr/pull/153)、[#157](https://github.com/AmintaCCCP/papr/pull/157)、[#160](https://github.com/AmintaCCCP/papr/pull/160)、[#166](https://github.com/AmintaCCCP/papr/pull/166)）
+---
 
-- **统一八标签「添加源」**：在一个弹窗内覆盖全部 8 类订阅入口——**订阅源/网址（`feed`）、探索（`explore`）、RSSHub（`rsshub`）、邮件通讯（`newsletter`）、导入（`import`）、网页（`webpage`）、自定义脚本（`script`）、播客（`podcasts`）**；内置 **HTML CSS 选择器抓源引擎**，自动探测列表容器并实时预览条目。
-- **沙盒化本地自定义脚本抓源**：从 Papr 专属 `scripts/` 目录安全执行本地脚本（`.py`、`.sh`、`.ps1`、`.js`、`.rb` 或可执行文件，输出 RSS / Atom / JSON Feed 到 stdout），强制路径白名单校验、无 Shell 注入参数传递、超时进程组终止与输出上限控制，内置**脚本编写指南与模板（`CustomScriptGuide`）**以及测试预览。
-- **订阅源健康遥测与健康审计弹窗**：自动追踪连续失败次数、结构化错误分类、指数退避重试计划、HTTP 301/308 永久重定向自愈与 410 自动暂停；在 **Feed Health 审计弹窗**中按「失败 / 滞后 / 休眠 / 高噪」四类集中排查，支持一键重试、暂停、移动文件夹或退订。
-- **When / Then 规则引擎与限时屏蔽**：支持 AND / OR 条件组、正则匹配、文本改写与打开时动作（自动翻译/摘要/全文/打开原文）；支持**限时屏蔽规则**、打标签 / 桌面通知 / Webhook 动作、**即时未读屏蔽回溯（带撤销提示）**及规则列表中的 Webhook 快捷跳转按钮。
-- **原生社媒解析器与抓取加固**：内置 X（Twitter，含长文 Article）、小红书（免 Cookie 可用）、快手原生解析器；站点级串行 + 抖动限频 + rustls + WAF Cookie 兜底。
-- **本地 RSSHub 引擎与路由市场**：Bun + npm 实时安装 `rsshub@latest`，支持 `standard` / `browser`（内置无头 Chromium）双模式与国内 npm 镜像；离线收录 **4000+ 路由**并完整渲染 GFM Markdown 说明与参数文档。
-- **免 Key 全文翻译**：Google 批量端点、Bing / Edge 免 Key 接口与 DeepSeek 三通道，支持按订阅源自动翻译。
+### 4. 划线复习、金句海报与知识库导出
+
+读过的好句子不该沉睡在历史记录里，让每一次阅读都真正沉淀为你的个人知识资产：
+
+- **高亮库与 FSRS 间隔复习** —— 独立的高亮库视图支持按文章与颜色筛选、一键跳回原文位置；内置科学记忆曲线 **FSRS 间隔复习**、**随机漫步（Random Walk）**与简报高亮回顾，帮你真正记住读过的洞见。
+- **离线金句海报工坊与文档导出** —— 无需联网即可本地生成精致金句海报（多款排版风格、3:4 / 1:1 / 16:9 画幅、可选附带批注，一键复制或保存 PNG）；同时支持文章 **A4 PDF / Markdown 导出**与正文图片一键复制/保存。
+- **11 项内置导出连接器** —— 一键将文章或高亮同步至 **Notion、思源笔记（SiYuan）、Obsidian、AnkiConnect、Eagle**（支持文章配图悬停一键存图）、**Readwise Reader、Cubox、Instapaper、Outline、Readeck、Zotero**，亦支持自定义 Webhook 与 URL Scheme。
 
 <table>
   <tr>
-    <td width="50%"><img src="assets/screenshot/custom-script.webp" alt="八标签添加源弹窗：自定义脚本抓源配置、实时预览与编写指南" /></td>
-    <td width="50%"><img src="assets/screenshot/feed-health.webp" alt="订阅源健康审计弹窗：失败、滞后、休眠与高噪源一键排查" /></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="assets/screenshot/rule.png" alt="When/Then 规则引擎与打开时动作" /></td>
-    <td width="50%"><img src="assets/screenshot/rsshub.png" alt="本地 RSSHub 引擎与路由市场" /></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="assets/screenshot/scraper.png" alt="内置社媒解析器与抓取加固" /></td>
-    <td width="50%"><img src="assets/screenshot/translate.png" alt="免 Key 全文翻译" /></td>
+    <td width="50%"><img src="assets/screenshot/fsrs-highlights.webp" alt="高亮库与 FSRS 间隔复习" /></td>
+    <td width="50%"><img src="assets/screenshot/quote-poster.webp" alt="离线金句海报工坊" /></td>
   </tr>
 </table>
 
-### 📤 9. 11 项内置导出连接器、知识库同步与 Eagle 一键存图（[#1](https://github.com/AmintaCCCP/papr/pull/1)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#126](https://github.com/AmintaCCCP/papr/pull/126)、[#164](https://github.com/AmintaCCCP/papr/pull/164)、[#169](https://github.com/AmintaCCCP/papr/pull/169)）
-
-- **11 项内置导出目标与自定义 Webhook**：工具栏一键发送文章或高亮至 **Eagle、Cubox、Readwise Reader、Instapaper、Outline、Readeck、Zotero、Obsidian、Notion、思源笔记（SiYuan）、AnkiConnect**，支持 24 个内置图标、自定义图片图标（≤150 KB）、自定义 HTTP Webhook 与 URL Scheme（8 个模板变量，可选按需生成 AI 摘要）。
-- **原生 Notion / SiYuan / AnkiConnect 连接器**：Notion 支持数据库列表探测、字段映射与文章/高亮导出；思源笔记支持笔记本探测与文章/高亮直写；AnkiConnect 支持从高亮库批量生成记忆卡片并自动去重。
-- **Eagle 零配置存图与图片本地操作**：默认直连本机 `http://localhost:41595`（支持自定义地址）；阅读文章时图片悬停浮现 **Save to Eagle** 按钮，同时支持图片右键菜单、Lightbox 大图预览、整篇文章批量存图，以及图片**一键复制到剪贴板与保存到本地**。
-
 <p align="center">
-  <img src="assets/screenshot/integration.png" alt="一键导出与集成" width="760" />
+  <img src="assets/screenshot/integration.png" alt="11 项内置导出连接器与自定义 Webhook" width="760" />
 </p>
 
-### ☁️ 10. 离线媒体缓存与零服务器 WebDAV / 云文件夹增量同步（[#150](https://github.com/AmintaCCCP/papr/pull/150)、[#155](https://github.com/AmintaCCCP/papr/pull/155)、[#166](https://github.com/AmintaCCCP/papr/pull/166)）
+---
 
-- **零服务器多端增量同步**：内置 **WebDAV** 与 **本地云同步文件夹**（自动探测 iCloud Drive、Dropbox、OneDrive 或任意 Syncthing 同步目录）增量同步引擎（`crates/papr-core/src/cloud_sync/`），仅同步紧凑的 JSONL 元数据变更（订阅、文件夹、已读/星标/稍后读、标签、高亮与规则），绝不上传文章正文 HTML、FTS 索引、向量或凭证。
-- **有界磁盘媒体缓存与后台全文预取**：自动缓存文章图片并后台预取全文（`crates/papr-core/src/media_cache.rs`），支持配置最大磁盘空间与保留天数、自动淘汰清理及一键清空缓存，断网环境同样流畅阅读。
+### 5. 多端同步、离线阅读与移动端 PWA
+
+无论在书桌前、通勤路上还是无网航班中，你的阅读进度始终连贯：
+
+- **零服务器多端增量同步** —— 通过 **WebDAV** 或 **本地云盘同步文件夹**（自动识别 iCloud Drive、Dropbox、OneDrive、Syncthing）在多台设备间同步订阅、已读状态、星标、划线与规则——仅同步轻量元数据，正文与凭证绝不上传。同时也支持 FreshRSS、Miniflux 与 Google Reader API。
+- **离线媒体缓存与全文预取** —— 自动在本地磁盘缓存配图并后台预取全文，支持自定义空间上限与保留天数，断网环境同样流畅。
+- **局域网移动端 Web + PWA** —— 桌面端一键开启服务，手机扫码即可直连本地数据库，在手机上畅享双语阅读、划线批注、播客精读、跨端播放进度同步与 AI 简报。
+
+<table>
+  <tr>
+    <td width="72%"><img src="assets/screenshot/cloud-sync.webp" alt="零服务器 WebDAV 与云文件夹增量同步及移动端服务设置" /></td>
+    <td width="28%"><img src="assets/screenshot/mobile-pwa.webp" alt="移动端 Web 阅读器与 PWA" /></td>
+  </tr>
+</table>
+
+---
+
+### 6. 万物皆可订阅、规则自动化与 AI 生态接入
+
+从传统博客到社交媒体、论文预印本与自定义脚本，用一套工具收拢你关心的所有信息源：
+
+- **更聪明的网址识别与八标签添加源** —— 直接粘贴链接即可订阅：内置 **Bluesky、GitHub、ArXiv、Bilibili**、YouTube、Reddit、Mastodon、X（含长文）、小红书、快手与各大播客平台的智能识别；无 RSS 网站可用可视化 **CSS 选择器抓源**或**沙盒化本地自定义脚本**；同时内置本地 **RSSHub 引擎**（收录 4,000 条路由），并支持 OPML 与 Folo 分享列表导入。
+- **订阅源健康审计与自动化规则** —— 自动监控失效、滞后、休眠与高噪订阅源并集中一键清理；通过 **When / Then 规则引擎**实现自动打标、自动翻译/摘要、桌面通知、Webhook 触发以及带撤销保护的**限时屏蔽**。
+- **一键接入 AI 客户端（MCP）与命令行** —— 在「设置 → 集成 → AI 客户端（MCP）」中一键配置 **Claude Desktop、Cursor、Windsurf、Claude Code、Codex、OpenCode**（支持 `stdio` 与本地 Streamable HTTP，默认只读安全），也可搭配极省 Token 的 `papr` CLI 与按需加载的 `papr-rss` Agent Skill 使用。
 
 <p align="center">
-  <img src="assets/screenshot/cloud-sync.webp" alt="设置页 Sync：零服务器 WebDAV 与云文件夹增量同步及移动端 Web 服务配置" width="840" />
+  <img src="assets/screenshot/mcp-clients.webp" alt="AI Clients (MCP) 一键配置与本地 Streamable HTTP 服务" width="840" />
 </p>
 
-### 📱 11. 移动端 Web + PWA 播客与精读对等体验（[#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20)、[#61](https://github.com/AmintaCCCP/papr/pull/61)、[#67](https://github.com/AmintaCCCP/papr/pull/67)、[#115](https://github.com/AmintaCCCP/papr/pull/115)、[#148](https://github.com/AmintaCCCP/papr/pull/148)、[#170](https://github.com/AmintaCCCP/papr/pull/170)）
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/feed-health.webp" alt="订阅源健康审计：集中排查失败、滞后、休眠与高噪源" /></td>
+    <td width="50%"><img src="assets/screenshot/custom-script.webp" alt="八标签添加源：支持自定义脚本抓源与实时预览" /></td>
+  </tr>
+</table>
 
-- 桌面端一键开启局域网 Web 服务，内置配对码/二维码刷新、固定 Token 免重复配对与断连重连横幅，直接读写同一份本地 SQLite 数据库。
-- 全面对齐 Editorial Quiet 设计与 6 槽位底部阅读栏：支持**双语对照阅读**、**内联高亮与批注（含译文高亮跳转）**、**移动端播客播放与精读标签页（Episode Guide / 文稿 / Deep Read）**、**跨端播放进度实时同步**、可点击的 `papr://` 引用跳转、AI 摘要/简报/去重、Eagle 与多目标导出、安全自定义字体回退及无障碍增强。
-
-<p align="center">
-  <img src="assets/screenshot/mobile-pwa.webp" alt="移动端 Web 阅读器与 PWA：双语阅读、AI 摘要与 6 槽位底栏" width="320" />
-</p>
-
-### 🧩 12. 浏览器扩展、命令面板与 Folo 导入（[#11](https://github.com/AmintaCCCP/papr/pull/11)、[#111](https://github.com/AmintaCCCP/papr/pull/111)、[#112](https://github.com/AmintaCCCP/papr/pull/112)）
-
-- **浏览器扩展（Manifest V3）**：Editorial Quiet 弹窗界面、零权限检测 RSS / Atom / JSON 及 YouTube / Reddit / Mastodon 源，优化生命周期与 `papr://` 唤起交接。详见 [extension/README.md](extension/README.md)。
-- **统一命令面板与快捷键**：集中注册的快捷键体系（`Cmd/Ctrl+K` 搜索与命令、`Cmd/Ctrl+J` AI 助手、`Cmd/Ctrl+,` 设置），统一浮层 Escape 栈。
-- **Folo 分享列表导入**：`papr folo import <分享链接>` 预览并批量导入为文件夹，自动将 `rsshub://twitter/user/*` 重写为内置 X 解析器。
+---
 
 ## Fork vs 上游
 
-本 fork 完整继承上游全部能力，下表汇总关键差异：
+上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（v0.16.1，MIT）打下了干净、极速、本地优先的极佳底座，我们对上游作者的开源贡献心怀感激。**在感谢上游出色底座的同时，上游已在 v0.16.1 后停止更新；如果你希望获得以下更完整、持续演进的日常体验，这个 fork 可能更适合你：**
+
+- **更护眼、更精致的阅读与视觉体验** —— 在上游基础主题与提取之上，新增 **5 套精选风格主题**、独立可选的 **300 PPI 墨水屏阅读模式**（不改主主题，支持三档环境光与前光双滑块）、一键**双语对照**、**本机系统字体选择器**，以及大幅升级的原生正文提取与可选本地 `webxtract` 兜底引擎。
+- **更懂你且防 FOMO 的 AI 情报工作流** —— 从上游基础摘要与问答跃升为**四层可定制 AI 分诊**（含可编辑读者画像与低分自适应复核）、带撤销保护的**批量分诊**、**定时与语音 AI 简报**（支持漏日补跑与 Webhook/邮件投递）、跨语言 **AI 去重合并与摘要清理/自动保留策略**、**全局 AI 助手**与**混合语义搜索**。
+- **完整的播客精读、视频字幕与自然语音朗读** —— 从上游基础音频播放扩展为**播客发现、结构化章节、离线下载缓存、本地/云端 ASR 转写与双语精读工作台**；新增 **Cloud TTS / Fish Audio** 云端朗读，以及 **YouTube 字幕提取、内联文稿栏与停靠迷你播放器**。
+- **让读过的好内容真正沉淀为知识资产** —— 新增高亮库与 **FSRS 间隔复习**、**离线金句海报工坊**、PDF / Markdown 导出，以及 **11 项内置导出连接器**（Notion、思源笔记、AnkiConnect、Obsidian、Eagle 等），告别「读完即忘」。
+- **零服务器多端同步与随时随地离线畅读** —— 新增**零服务器 WebDAV / 云盘文件夹增量同步**（自动识别 iCloud / Dropbox / OneDrive / Syncthing）、**离线媒体缓存与全文预取**，以及手机扫码即用的**局域网 Mobile Web + PWA**。
+- **万物皆可订阅与长期省心维护** —— 新增**八标签添加源**、**Bluesky / GitHub / ArXiv / Bilibili** 智能网址识别、可视化 **CSS 选择器抓源**与**沙盒化自定义脚本**、内置**本地 RSSHub 引擎**，以及**订阅源健康审计**与自动化规则引擎。
+- **开箱即用的现代 AI 生态接入** —— 在上游 `papr-cli` 之外，内置 **MCP 服务器**（同时支持 `stdio` 与本地 Streamable HTTP）及设置内**一键配置 AI 客户端**（Claude Desktop、Cursor、Windsurf、Claude Code、Codex、OpenCode）。
+
+下表按能力维度直观对比上游 v0.16.1 与本 fork 的差异：
 
 | 能力 | 上游 l0ng-ai/papr | 本 fork |
 | --- | --- | --- |
 | 桌面阅读器、Smart Views、自动打标、全文提取、同步、CLI、浏览器扩展 | ✅ | ✅ 完整继承并持续打磨 |
-| AI 客户端集成与 MCP 服务器（stdio + Streamable HTTP、传输感知配置） | ❌ | ✅ [#70](https://github.com/AmintaCCCP/papr/pull/70)、[#116](https://github.com/AmintaCCCP/papr/pull/116)、[#125](https://github.com/AmintaCCCP/papr/pull/125)、[#149](https://github.com/AmintaCCCP/papr/pull/149) |
-| 播客发现、结构化章节、离线下载缓存、双语字幕、精读与本地/云端 ASR | ⚠️ 仅基础音频播放 | ✅ [#124](https://github.com/AmintaCCCP/papr/pull/124)、[#129](https://github.com/AmintaCCCP/papr/pull/129)、[#154](https://github.com/AmintaCCCP/papr/pull/154)、[#165](https://github.com/AmintaCCCP/papr/pull/165) |
-| YouTube 字幕提取、内联文稿栏、停靠迷你播放器与原生 Webview 桥 | ❌ | ✅ [#75](https://github.com/AmintaCCCP/papr/pull/75)、[#114](https://github.com/AmintaCCCP/papr/pull/114)、[#128](https://github.com/AmintaCCCP/papr/pull/128)、[#130](https://github.com/AmintaCCCP/papr/pull/130) |
-| 双语对照、本地字体选择器、FSRS 高亮复习、离线金句海报、PDF/MD 导出与图片保存 | ❌ | ✅ [#71](https://github.com/AmintaCCCP/papr/pull/71)–[#74](https://github.com/AmintaCCCP/papr/pull/74)、[#77](https://github.com/AmintaCCCP/papr/pull/77)、[#108](https://github.com/AmintaCCCP/papr/pull/108)、[#127](https://github.com/AmintaCCCP/papr/pull/127)、[#168](https://github.com/AmintaCCCP/papr/pull/168)、[#169](https://github.com/AmintaCCCP/papr/pull/169)、[#171](https://github.com/AmintaCCCP/papr/pull/171) |
-| AI 去重合并（语义级 + 跨语言预聚类 + 专用视图） | ❌（仅按链接去重） | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30)–[#32](https://github.com/AmintaCCCP/papr/pull/32)、[#89](https://github.com/AmintaCCCP/papr/pull/89) |
-| 关注话题、无损 AI 分诊与批量分诊工具栏（方向性标已读 / 撤销 / 自动过期） | ❌ | ✅ [#36](https://github.com/AmintaCCCP/papr/pull/36)、[#38](https://github.com/AmintaCCCP/papr/pull/38)、[#152](https://github.com/AmintaCCCP/papr/pull/152)、[#166](https://github.com/AmintaCCCP/papr/pull/166) |
-| 混合语义搜索（CJK trigram FTS5 + ONNX / Ollama RRF） | ⚠️ 仅基础 FTS | ✅ [#35](https://github.com/AmintaCCCP/papr/pull/35) |
-| 定时/语音 AI 简报（漏日补跑 / 外发投递）、全局助手、Ollama 与预算护栏 | ⚠️ 仅基础摘要/问答 | ✅ [#3](https://github.com/AmintaCCCP/papr/pull/3)、[#17](https://github.com/AmintaCCCP/papr/pull/17)、[#33](https://github.com/AmintaCCCP/papr/pull/33)、[#154](https://github.com/AmintaCCCP/papr/pull/154)、[#156](https://github.com/AmintaCCCP/papr/pull/156)、[#167](https://github.com/AmintaCCCP/papr/pull/167) |
-| 八标签添加源、CSS 选择器抓源、沙盒化自定义脚本、健康审计与规则引擎 | ❌ | ✅ [#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13)、[#76](https://github.com/AmintaCCCP/papr/pull/76)、[#78](https://github.com/AmintaCCCP/papr/pull/78)、[#117](https://github.com/AmintaCCCP/papr/pull/117)、[#151](https://github.com/AmintaCCCP/papr/pull/151)、[#153](https://github.com/AmintaCCCP/papr/pull/153)、[#157](https://github.com/AmintaCCCP/papr/pull/157)、[#160](https://github.com/AmintaCCCP/papr/pull/160)、[#166](https://github.com/AmintaCCCP/papr/pull/166) |
-| X / 小红书 / 快手内置解析器、本地 RSSHub 引擎与路由市场 | ❌ | ✅ [#5](https://github.com/AmintaCCCP/papr/pull/5)–[#16](https://github.com/AmintaCCCP/papr/pull/16)、[#19](https://github.com/AmintaCCCP/papr/pull/19)、[#121](https://github.com/AmintaCCCP/papr/pull/121) |
-| 11 项内置导出连接器（Notion / SiYuan / AnkiConnect / Obsidian / Eagle 等）与 Webhook | ❌ | ✅ [#1](https://github.com/AmintaCCCP/papr/pull/1)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#126](https://github.com/AmintaCCCP/papr/pull/126)、[#164](https://github.com/AmintaCCCP/papr/pull/164)、[#169](https://github.com/AmintaCCCP/papr/pull/169) |
-| 离线媒体缓存、全文预取与零服务器 WebDAV / 云文件夹增量同步 | ❌ | ✅ [#150](https://github.com/AmintaCCCP/papr/pull/150)、[#155](https://github.com/AmintaCCCP/papr/pull/155)、[#166](https://github.com/AmintaCCCP/papr/pull/166) |
-| 局域网移动端 Web + PWA（双语、高亮、播客精读同步、AI 简报/去重） | ❌ | ✅ [#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20)、[#61](https://github.com/AmintaCCCP/papr/pull/61)、[#67](https://github.com/AmintaCCCP/papr/pull/67)、[#115](https://github.com/AmintaCCCP/papr/pull/115)、[#148](https://github.com/AmintaCCCP/papr/pull/148)、[#170](https://github.com/AmintaCCCP/papr/pull/170) |
+| 阅读视觉、主题与正文提取（5 套精选主题、独立墨水屏模式、双语对照、本地字体、升级提取 + 可选 `webxtract`） | ⚠️ 仅基础主题与提取 | ✅ 全面升级 |
+| 播客发现、结构化章节、离线下载缓存、双语字幕、精读工作台、本地/云端 ASR 与 Cloud TTS 朗读 | ⚠️ 仅基础音频播放 | ✅ 完整听读与朗读体验 |
+| YouTube 字幕提取、内联文稿栏、停靠迷你播放器与原生子窗口播放 | ❌ | ✅ 内置支持 |
+| 高亮库、FSRS 间隔复习、离线金句海报工坊、PDF / Markdown 导出与图片一键保存 | ❌ | ✅ 内置支持 |
+| AI 去重合并（语义级 + 跨语言预聚类 + 摘要删除/批量清理/自动保留策略） | ❌（仅按链接去重） | ✅ 智能合并与摘要管理 |
+| 关注话题、四层标准无损 AI 分诊（含低分自适应复核）与批量分诊工具栏 | ❌ | ✅ 内置支持 |
+| 混合语义搜索（CJK trigram FTS5 + ONNX / Ollama RRF） | ⚠️ 仅基础 FTS | ✅ 混合语义检索 |
+| 定时/语音 AI 简报（漏日补跑 / Webhook 与邮件投递）、全局助手、Ollama 与预算护栏 | ⚠️ 仅基础摘要/问答 | ✅ 全面增强 |
+| 八标签添加源、Bluesky / GitHub / ArXiv / Bilibili 智能网址识别、CSS 选择器抓源、自定义脚本、健康审计与规则引擎 | ❌ | ✅ 内置支持 |
+| X / 小红书 / 快手内置解析器、本地 RSSHub 引擎与路由市场 | ❌ | ✅ 内置支持 |
+| 11 项内置导出连接器（Notion / SiYuan / AnkiConnect / Obsidian / Eagle 等）与自定义 Webhook | ❌ | ✅ 内置支持 |
+| 离线媒体缓存、后台全文预取与零服务器 WebDAV / 云文件夹增量同步 | ❌ | ✅ 内置支持 |
+| 局域网移动端 Web + PWA（双语对照、高亮批注、播客精读同步、AI 简报/去重） | ❌ | ✅ 内置支持 |
+| AI 客户端一键接入与内置 MCP 服务器（`stdio` + Streamable HTTP） | ❌ | ✅ 内置支持 |
 
-## 仓库架构
+---
 
-```mermaid
-flowchart TB
-    subgraph Surfaces["用户入口与外部客户端"]
-        UI["桌面前端\nsrc/ (React 19 + Vite)"]
-        PWA["移动端 Web + PWA\nsrc-tauri/mobile-web/"]
-        EXT["浏览器扩展 (MV3)\nextension/"]
-        AGENTS["AI 客户端 & Agents\nClaude / Cursor / Codex"]
-    end
+## 快速上手
 
-    subgraph Runtime["本地宿主与 CLI / MCP"]
-        TAURI["Tauri v2 桌面宿主\nsrc-tauri/\nIPC · 局域网服务 · 定时简报 · 导出集成"]
-        CLI["papr CLI & MCP 服务\ncrates/papr-cli/\nTOON 输出 · stdio / HTTP MCP"]
-    end
+### 1. 下载安装
 
-    subgraph Core["共享核心库与本地存储"]
-        CORE["papr-core\ncrates/papr-core/\n抓源/脚本 · 健康遥测 · AI/FSRS · 播客/ASR · 语义检索"]
-        SQLITE[("本地 SQLite\n文章 · 高亮 · 话题 · FTS5")]
-        CACHE[("磁盘缓存\n媒体缓存 · 播客音频")]
-    end
+前往 **[Releases](https://github.com/AmintaCCCP/papr/releases)** 页面下载对应平台的安装包：
 
-    subgraph External["可选同步与外部集成"]
-        SYNC["WebDAV / 云文件夹同步\nFreshRSS / Miniflux"]
-        EXPORT["知识库与外发目标\nNotion · SiYuan · Obsidian · AnkiConnect · Eagle · Webhook/SMTP"]
-    end
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| **macOS** | `.dmg` | 拖入 Applications 即可使用 |
+| **Windows** | `.msi` | 双击向导完成安装 |
+| **Linux** | `.AppImage` / `.deb` | 赋予执行权限或使用包管理器安装 |
 
-    UI <-->|Tauri IPC| TAURI
-    PWA <-->|LAN HTTP API| TAURI
-    EXT -.->|papr:// 深链| TAURI
-    AGENTS <-->|Shell / MCP| CLI
-    AGENTS <-->|Streamable HTTP| TAURI
+> 桌面端内置自动更新——安装一次，后续新版本会自动提醒升级。CLI 工具（`papr`）的预编译压缩包同样在 Releases 页面提供。
 
-    TAURI --> CORE
-    CLI --> CORE
-    CORE <--> SQLITE
-    CORE <--> CACHE
+<details>
+<summary>可选：校验安装包完整性（SHA256 与构建溯源）</summary>
 
-    CORE <-->|增量 JSONL / Sync| SYNC
-    TAURI -->|一键导出 / 定时投递| EXPORT
-```
-
-| 目录 | 说明 |
-| --- | --- |
-| `src/` | React 19 + TypeScript + Vite 桌面前端（Editorial Quiet 设计体系、批量分诊、健康审计、金句海报工坊、FSRS 高亮复习、定时简报面板） |
-| `src-tauri/` | Tauri v2 桌面宿主、IPC 命令、原生子 Webview 桥、定时简报调度与外发投递（`briefing_scheduler.rs` / `briefing_delivery.rs`）、11 项内置导出集成与局域网移动 Web 服务 |
-| `src-tauri/mobile-web/` | 内嵌式移动端 Web + PWA（无构建依赖，由 `web_server.rs` 直接内嵌提供，支持播客播放与精读同步） |
-| `crates/papr-core/` | 桌面端与 CLI 共享的 Rust 核心库：SQLite 存储、抓取解析与沙盒化自定义脚本（`custom_script.rs`）、健康遥测、离线媒体/播客缓存（`media_cache.rs` / `podcast_downloads.rs`）、零服务器云同步（`cloud_sync/`）、AI/语音简报（`briefing_audio.rs`）、FSRS 复习（`fsrs.rs`）、MCP（stdio & HTTP）、播客/ASR、YouTube、语义检索、系统字体发现 |
-| `crates/papr-cli/` | 面向 Agent 的 `papr` 命令行工具与独立 MCP 服务器 |
-| `extension/` | 零权限 Manifest V3 浏览器扩展（Chrome / Edge / Brave / Firefox） |
-| `skills/papr-rss/` | 可按需加载的 Agent Skill（支持 Claude Code / Codex 等） |
-
-## 安装
-
-正式安装包发布在本仓库 **[Releases](https://github.com/AmintaCCCP/papr/releases)** 页面：
-
-| 平台 | 产物 |
-| --- | --- |
-| **macOS** | `.dmg` |
-| **Windows** | `.msi` |
-| **Linux** | `.AppImage` / `.deb` |
-
-> 桌面应用内置自动更新，更新源已指向本仓库——安装一次，后续新版本自动推送。
-
-### 校验下载完整性
-
-每次发布均附带 `SHA256SUMS.txt` 校验清单与 GitHub SLSA 构建溯源证明（覆盖所有桌面安装包与 `papr` CLI 压缩包）：
+每次发布均附带 `SHA256SUMS.txt` 与 GitHub SLSA 构建溯源证明：
 
 ```sh
-# Linux
-sha256sum -c SHA256SUMS.txt --ignore-missing
-
 # macOS
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # 使用 GitHub CLI 校验构建溯源
 gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
 ```
 
-### 从源码构建与校验
+</details>
 
-前置依赖：Node.js 22+、pnpm 9+ 与 Rust 工具链（Tauri 标准要求）。
+### 2. 开始你的第一次阅读
+
+1. **导入或添加订阅** —— 点击「添加源」导入现有 OPML，或直接粘贴任意博客、YouTube、Bilibili、GitHub、ArXiv、Bluesky 或播客链接。
+2. **调出最舒服的阅读界面** —— 在外观设置中挑选你喜欢的主题预设，或点击阅读器工具栏体验**墨水屏模式**与双语对照。
+3. **按需开启进阶能力** —— 配置云端 AI Key 或本地 Ollama 体验每日简报与无损分诊；在设置中开启 WebDAV / 云盘同步或手机局域网 PWA。
+
+---
+
+## 文档与指南
+
+想深入了解某项功能或进阶配置？可以查阅以下专项文档：
+
+- **日常使用指南**
+  - [AI 简报定时补跑、外发投递与语音简报指南](docs/guides/briefing-and-audio.md)
+  - [无服务器 WebDAV / 云文件夹增量同步指南](docs/guides/cloud-sync.md)
+  - [FSRS 划线间隔复习、Notion / 思源 / Anki 导出指南](docs/guides/highlights-and-export.md)
+  - [自定义脚本订阅源编写指南](docs/guides/custom-script-feeds.md)
+- **扩展与 AI 生态**
+  - [浏览器扩展（Feed Finder）安装与说明](extension/README.md)
+  - [`papr` CLI 与 MCP 服务器完整参考](docs/cli.md)
+  - [`papr-rss` Agent Skill 定义](skills/papr-rss/SKILL.md)
+- **技术架构**
+  - [系统架构、核心模块与数据流文档](docs/architecture.md)
+
+---
+
+## 开发者与源码构建
+
+<details>
+<summary>展开查看从源码构建、测试命令与 Agent Skill 一键安装</summary>
+
+前置依赖：Node.js 22+、pnpm 9+ 与 Rust 工具链（标准 Tauri v2 环境）。
 
 ```sh
-pnpm install            # 安装前端依赖
+# 安装前端依赖
+pnpm install
 
-pnpm tauri dev          # 本地开发调试桌面应用
-pnpm tauri build        # 打包桌面应用
+# 本地开发与桌面打包
+pnpm tauri dev
+pnpm tauri build
+
+# 编译独立的 papr CLI / MCP 二进制
+cargo build --release -p papr-cli
 ```
 
-CLI 编译、代码质量检查与测试：
+代码检查与测试（与 CI 对齐）：
 
 ```sh
-cargo build --release -p papr-cli   # 编译 CLI
+# 脚本检查与测试
+python3 scripts/check-workflow-pinning.py
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
-# 前端检查与测试（与 CI 对齐）
-pnpm check                          # Biome lint + format
-pnpm check:tokens                   # 设计 Token 校验
-pnpm build                          # TypeScript 类型检查 + Vite 构建
-pnpm test                           # Vitest 前端测试
+# 前端检查与测试
+pnpm check && pnpm check:tokens && pnpm build && pnpm test
 
-# Rust 检查与测试（与 CI 对齐）
+# Rust 检查与测试
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## `papr` — 把你的订阅源交给 AI Agent 与 MCP 客户端
-
-`papr` 是专为 **自主 AI Agent 与 MCP 客户端** 设计的命令行伴侣，直接复用与桌面端相同的 `papr-core` 与本地 SQLite 数据库：
-
-- **阅读与检索** — `feeds`、`list`（支持 `--topic` / `--triage`）、`read`、`search`（混合/精确/语义）、`related`、`index`
-- **整理与分诊** — `mark` / `mark-all`、`triage`、`topics`、`extract`、`refresh`
-- **管理与导入** — 订阅源、文件夹、标签、规则、高亮、Newsletter、OPML、`folo import`、`ai status|usage`
-- **同步与接入** — FreshRSS / Miniflux `sync`、`setup`、`mcp`
-
-直接运行 `papr` 即可输出未读仪表盘与*下一步建议命令*；输出采用 [TOON](https://toonformat.dev) 格式——比 JSON 节省约 40% Token，并附带明确计数与结构化退出码。
-
-```console
-$ papr
-unread: 206   starred: 17   later: 0   feeds: 15
-articles[10]{id,feed,title,flags,date}:
-  3664,V2EX,[Java] 使用 kkRepo 搭建 Maven 私服,unread.star,"2026-06-25"
-  ...
-help[4]: Run `papr read <id>` to read an article's full text, ...
-```
-
-### 作为 MCP 服务器运行（stdio / Streamable HTTP）
-
-```sh
-# stdio 模式（默认只读，适合 Claude Desktop / Cursor / Windsurf）
-papr mcp --read-only
-
-# 显式允许写入（标已读、打标签、创建高亮、刷新源）
-papr mcp --allow-writes
-
-# Streamable HTTP 模式（默认监听 http://127.0.0.1:14321/mcp）
-papr mcp --transport http --host 127.0.0.1 --port 14321
-```
-
-也可以直接在桌面端「设置 → 集成 → AI Clients (MCP)」中一键启停内置 MCP HTTP 服务并写入客户端配置，或通过 CLI 自动配置：
-
-```sh
-papr setup --app mcp               # 配置 Claude Desktop / Cursor / Windsurf
-papr setup --app all               # 同时配置 MCP 客户端与 SessionStart Hook
-papr setup --app mcp --print       # 仅打印可复制的 JSON 配置片段
-```
-
-### 一行命令安装 Agent Skill
-
-内置的 **[`papr-rss` skill](skills/papr-rss/SKILL.md)** 会在 Agent 识别到订阅相关任务时*按需加载*，平时零上下文开销：
+为 Claude Code / Codex 等 Agent 一键安装 `papr-rss` Skill：
 
 ```sh
 npx skills add https://github.com/AmintaCCCP/papr/tree/main/skills/papr-rss
 ```
 
-### 安装 CLI
-
-CLI 产物同样发布在本仓库 **[Releases](https://github.com/AmintaCCCP/papr/releases)** 页面：
-
-| 平台 | 安装方式 |
-| --- | --- |
-| **macOS / Linux** | 下载 `papr-<target>.tar.gz`，解压后将 `papr` 加入 `PATH` |
-| **Windows** | 下载 `papr-<target>.zip`，解压后将 `papr.exe` 加入 `PATH` |
-| **全平台** | `cargo build --release -p papr-cli` 自行编译 |
-
-> 完整命令参考、MCP 配置与 Agent 接入指南 → [docs/cli.md](docs/cli.md)
-
-## 增强 PR 一览
-
-<details>
-<summary>展开查看本 fork 相对上游（基线 v0.16.1）的核心用户向增强 PR</summary>
-
-| 类别 | PR |
-| --- | --- |
-| AI 客户端与 MCP 服务器（stdio + Streamable HTTP） | [#70](https://github.com/AmintaCCCP/papr/pull/70)、[#116](https://github.com/AmintaCCCP/papr/pull/116)、[#125](https://github.com/AmintaCCCP/papr/pull/125)、[#149](https://github.com/AmintaCCCP/papr/pull/149) |
-| 播客发现、结构化章节、离线下载缓存、精读与 ASR | [#124](https://github.com/AmintaCCCP/papr/pull/124)、[#129](https://github.com/AmintaCCCP/papr/pull/129)、[#154](https://github.com/AmintaCCCP/papr/pull/154)、[#165](https://github.com/AmintaCCCP/papr/pull/165) |
-| YouTube 字幕提取、内联文稿栏、迷你播放器与原生 Webview | [#75](https://github.com/AmintaCCCP/papr/pull/75)、[#114](https://github.com/AmintaCCCP/papr/pull/114)、[#128](https://github.com/AmintaCCCP/papr/pull/128)、[#130](https://github.com/AmintaCCCP/papr/pull/130) |
-| 阅读排版、本地字体、双语对照、FSRS 高亮复习、金句海报与文档/图片导出 | [#71](https://github.com/AmintaCCCP/papr/pull/71)–[#74](https://github.com/AmintaCCCP/papr/pull/74)、[#77](https://github.com/AmintaCCCP/papr/pull/77)、[#108](https://github.com/AmintaCCCP/papr/pull/108)–[#110](https://github.com/AmintaCCCP/papr/pull/110)、[#113](https://github.com/AmintaCCCP/papr/pull/113)、[#127](https://github.com/AmintaCCCP/papr/pull/127)、[#168](https://github.com/AmintaCCCP/papr/pull/168)、[#169](https://github.com/AmintaCCCP/papr/pull/169)、[#171](https://github.com/AmintaCCCP/papr/pull/171) |
-| AI 去重合并、关注话题、无损/批量分诊与混合语义搜索 | [#30](https://github.com/AmintaCCCP/papr/pull/30)–[#32](https://github.com/AmintaCCCP/papr/pull/32)、[#35](https://github.com/AmintaCCCP/papr/pull/35)、[#36](https://github.com/AmintaCCCP/papr/pull/36)、[#38](https://github.com/AmintaCCCP/papr/pull/38)、[#89](https://github.com/AmintaCCCP/papr/pull/89)、[#152](https://github.com/AmintaCCCP/papr/pull/152)、[#166](https://github.com/AmintaCCCP/papr/pull/166) |
-| 全局 AI 助手、定时/语音简报、Ollama 路由与月度预算 | [#3](https://github.com/AmintaCCCP/papr/pull/3)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#17](https://github.com/AmintaCCCP/papr/pull/17)、[#33](https://github.com/AmintaCCCP/papr/pull/33)、[#154](https://github.com/AmintaCCCP/papr/pull/154)、[#156](https://github.com/AmintaCCCP/papr/pull/156)、[#167](https://github.com/AmintaCCCP/papr/pull/167) |
-| 八标签添加源、CSS 选择器抓源、自定义脚本、健康审计与规则引擎 | [#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13)、[#68](https://github.com/AmintaCCCP/papr/pull/68)、[#69](https://github.com/AmintaCCCP/papr/pull/69)、[#76](https://github.com/AmintaCCCP/papr/pull/76)、[#78](https://github.com/AmintaCCCP/papr/pull/78)、[#117](https://github.com/AmintaCCCP/papr/pull/117)、[#151](https://github.com/AmintaCCCP/papr/pull/151)、[#153](https://github.com/AmintaCCCP/papr/pull/153)、[#157](https://github.com/AmintaCCCP/papr/pull/157)、[#160](https://github.com/AmintaCCCP/papr/pull/160)、[#166](https://github.com/AmintaCCCP/papr/pull/166) |
-| 内置社媒解析器、本地 RSSHub 与免 Key 翻译 | [#2](https://github.com/AmintaCCCP/papr/pull/2)、[#4](https://github.com/AmintaCCCP/papr/pull/4)–[#10](https://github.com/AmintaCCCP/papr/pull/10)、[#14](https://github.com/AmintaCCCP/papr/pull/14)–[#16](https://github.com/AmintaCCCP/papr/pull/16)、[#19](https://github.com/AmintaCCCP/papr/pull/19)、[#121](https://github.com/AmintaCCCP/papr/pull/121) |
-| 导出连接器（Notion / SiYuan / AnkiConnect / Eagle 等）与 Webhook | [#1](https://github.com/AmintaCCCP/papr/pull/1)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#126](https://github.com/AmintaCCCP/papr/pull/126)、[#164](https://github.com/AmintaCCCP/papr/pull/164)、[#169](https://github.com/AmintaCCCP/papr/pull/169) |
-| 离线媒体缓存、全文预取与零服务器 WebDAV / 云文件夹同步 | [#150](https://github.com/AmintaCCCP/papr/pull/150)、[#155](https://github.com/AmintaCCCP/papr/pull/155)、[#166](https://github.com/AmintaCCCP/papr/pull/166) |
-| 移动端 Web + PWA 播客与精读对等体验 | [#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20)、[#61](https://github.com/AmintaCCCP/papr/pull/61)、[#67](https://github.com/AmintaCCCP/papr/pull/67)、[#115](https://github.com/AmintaCCCP/papr/pull/115)、[#148](https://github.com/AmintaCCCP/papr/pull/148)、[#170](https://github.com/AmintaCCCP/papr/pull/170) |
-| 浏览器扩展、命令面板、Folo 导入与无障碍打磨 | [#11](https://github.com/AmintaCCCP/papr/pull/11)、[#25](https://github.com/AmintaCCCP/papr/pull/25)、[#79](https://github.com/AmintaCCCP/papr/pull/79)、[#84](https://github.com/AmintaCCCP/papr/pull/84)、[#86](https://github.com/AmintaCCCP/papr/pull/86)、[#111](https://github.com/AmintaCCCP/papr/pull/111)、[#112](https://github.com/AmintaCCCP/papr/pull/112) |
+完整的目录结构、Rust crate 划分与数据流设计请参阅 [docs/architecture.md](docs/architecture.md)。
 
 </details>
 
+---
+
 ## 致谢
 
-本 fork 基于上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT）v0.16.1 构建，感谢上游作者打造的出色底座。
+本 fork 基于上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr)（MIT）v0.16.1 构建，衷心感谢上游作者打造出如此干净、极速、本地优先的出色底座，让后续所有的阅读、播客、AI 与多端扩展都得以在这片坚实土壤上自然生长。
 
 ## 许可证
 
