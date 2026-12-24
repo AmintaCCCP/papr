@@ -132,6 +132,7 @@ export default function PlayerBar() {
   );
   const [ttsError, setTtsError] = useState<string | null>(null);
   const [cloudSynthesizing, setCloudSynthesizing] = useState(false);
+  const cloudSynthActiveRef = useRef(false);
   const speakTokenRef = useRef(0);
   const ttsEndedRef = useRef(false);
 
@@ -238,14 +239,22 @@ export default function PlayerBar() {
     const onConfigChanged = () => {
       cloudPrefetchRef.current = null;
       setTtsError(null);
-      setCloudSynthesizing(false);
+      if (cloudSynthActiveRef.current) {
+        cloudSynthActiveRef.current = false;
+        speakTokenRef.current += 1;
+        stopCloudTts();
+        setCloudSynthesizing(false);
+        setPlaying(false);
+      } else {
+        setCloudSynthesizing(false);
+      }
       refreshTtsEngine();
     };
     window.addEventListener("papr:tts-config-changed", onConfigChanged);
     return () => {
       window.removeEventListener("papr:tts-config-changed", onConfigChanged);
     };
-  }, [refreshTtsEngine]);
+  }, [refreshTtsEngine, stopCloudTts, setPlaying]);
 
   // Load a new src and reset the timeline when an audio track changes, or
   // stop the <audio> element cleanly when switching to TTS / closing.
@@ -573,6 +582,7 @@ export default function PlayerBar() {
     if (!playing) {
       speakTokenRef.current += 1;
       stopCloudTts();
+      cloudSynthActiveRef.current = false;
       setCloudSynthesizing(false);
       cloudPrefetchRef.current = null;
       return;
@@ -580,6 +590,7 @@ export default function PlayerBar() {
 
     const sentence = track.sentences[sentenceIndex];
     if (!sentence) {
+      cloudSynthActiveRef.current = false;
       setCloudSynthesizing(false);
       setPlaying(false);
       return;
@@ -587,6 +598,7 @@ export default function PlayerBar() {
 
     ttsEndedRef.current = false;
     setTtsError(null);
+    cloudSynthActiveRef.current = true;
     setCloudSynthesizing(true);
     const token = ++speakTokenRef.current;
     stopCloudTts();
@@ -606,6 +618,7 @@ export default function PlayerBar() {
         if (speakTokenRef.current !== token) return;
         const el = cloudAudioRef.current;
         if (!el) {
+          cloudSynthActiveRef.current = false;
           setCloudSynthesizing(false);
           return;
         }
@@ -638,11 +651,13 @@ export default function PlayerBar() {
 
         await el.play();
         if (speakTokenRef.current === token) {
+          cloudSynthActiveRef.current = false;
           setCloudSynthesizing(false);
         }
       })
       .catch((err) => {
         if (speakTokenRef.current !== token) return;
+        cloudSynthActiveRef.current = false;
         setCloudSynthesizing(false);
         stopCloudTts();
         cloudPrefetchRef.current = null;
@@ -655,6 +670,7 @@ export default function PlayerBar() {
       if (speakTokenRef.current === token) {
         speakTokenRef.current += 1;
         stopCloudTts();
+        cloudSynthActiveRef.current = false;
         setCloudSynthesizing(false);
       }
     };
@@ -1121,6 +1137,7 @@ export default function PlayerBar() {
         }}
         onError={() => {
           if (!cloudBlobUrlRef.current) return;
+          cloudSynthActiveRef.current = false;
           setCloudSynthesizing(false);
           stopCloudTts();
           cloudPrefetchRef.current = null;

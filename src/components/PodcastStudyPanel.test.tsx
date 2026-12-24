@@ -279,4 +279,25 @@ describe("PodcastStudyPanel", () => {
     expect(screen.getByText(/First paragraph/)).toBeTruthy();
     expect(screen.getByRole("button", { name: /Retry/i })).toBeTruthy();
   });
+
+  it("ignores leading whitespace-only delta chunks before an error so cached text stays intact", async () => {
+    mocks.aiPodcastGuide.mockImplementationOnce(
+      async (_id: number, onToken: (e: AiEvent) => void) => {
+        onToken({ type: "delta", data: "   \n  " });
+        onToken({ type: "error", data: "upstream reset" });
+      },
+    );
+
+    const article = makeArticle({
+      podcastGuide: "## Cached Guide\nConfirmed summary stays visible.",
+    });
+    renderPanel({ kind: "guide", article });
+
+    fireEvent.click(screen.getByRole("button", { name: /Regenerate/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.getByText(/Confirmed summary stays visible/)).toBeTruthy();
+  });
 });

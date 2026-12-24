@@ -352,4 +352,47 @@ describe("PlayerBar Cloud TTS", () => {
       expect(container.querySelector(".player-scrub")).not.toBeNull();
     });
   });
+
+  it("cancels in-flight cloud synthesis when papr:tts-config-changed fires so stale audio or errors are ignored", async () => {
+    let rejectStale: ((err: Error) => void) | null = null;
+    h.synthesizeTtsSpeech.mockImplementationOnce(
+      () =>
+        new Promise((_res, rej) => {
+          rejectStale = rej;
+        }),
+    );
+
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 16,
+      title: "Stale Config Article",
+      feedTitle: "Feed",
+      sentences: ["Sentence using old voice."],
+      bodyVersion: "v1",
+    });
+
+    const { container } = render(<PlayerBar />);
+    await waitFor(() => expect(h.synthesizeTtsSpeech).toHaveBeenCalled());
+
+    const playBtn = container.querySelector<HTMLButtonElement>(
+      "button.player-btn.play",
+    )!;
+    expect(playBtn.getAttribute("aria-busy")).toBe("true");
+
+    act(() => {
+      window.dispatchEvent(new Event("papr:tts-config-changed"));
+    });
+
+    await waitFor(() => {
+      expect(playBtn.getAttribute("aria-busy")).toBeNull();
+      expect(usePlayer.getState().playing).toBe(false);
+    });
+
+    // Late rejection from the invalidated request must not surface a stale error.
+    await act(async () => {
+      rejectStale?.(new Error("HTTP 401 Unauthorized: old key"));
+    });
+
+    expect(container.querySelector(".player-error")).toBeNull();
+  });
 });

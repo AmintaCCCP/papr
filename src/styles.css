@@ -13582,6 +13582,19 @@ mark.hl-mark-pulse {
   line-height: 1.45;
 }
 
+.podcast-study-body > .podcast-asr-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.podcast-study-body > .podcast-asr-error .podcast-study-empty-text {
+  max-width: none;
+  color: inherit;
+}
+
 .settings-asr-mode-seg {
   display: inline-flex;
   width: auto;

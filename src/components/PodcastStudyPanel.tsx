@@ -102,6 +102,7 @@ export default function PodcastStudyPanel({
         if (ev.type === "delta") {
           if (!ev.data) return;
           if (!receivedDelta) {
+            if (!ev.data.trim()) return;
             receivedDelta = true;
             setText(ev.data);
           } else {
