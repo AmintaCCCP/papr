@@ -63,6 +63,7 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
   const closeDropdown = useCallback((restoreFocus = false) => {
     setIsOpen(false);
     setActiveIndex(-1);
+    setSearch("");
     if (
       restoreFocus &&
       inputRef.current &&
@@ -181,9 +182,16 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
   const hasDropdownListbox = isOpen && available && filteredFonts.length > 0;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: focusout from the combobox or listbox closes the dropdown
     <div
       ref={rootRef}
       className={`custom-font-picker custom-font-picker--${variant}${isOpen ? " is-open" : ""}`}
+      onBlur={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (!next || !rootRef.current?.contains(next)) {
+          closeDropdown(false);
+        }
+      }}
     >
       <div className="custom-font-control">
         <div className="custom-font-combobox">
@@ -223,6 +231,7 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
               draftRef.current = next;
               dirtyRef.current = true;
               setDraft(next);
+              setActiveIndex(-1);
               cancelPendingCommit();
               timerRef.current = setTimeout(() => {
                 timerRef.current = null;

@@ -478,4 +478,86 @@ describe("CustomFontPicker", () => {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
   });
+
+  it("resets list navigation when the combobox text changes so Enter commits the typed value", async () => {
+    listSystemFontsMock.mockResolvedValue(["Georgia", "PingFang SC"]);
+
+    const onChange = vi.fn();
+    renderPicker({ value: "Georgia", onChange, variant: "settings" });
+
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+
+    fireEvent.focus(combobox);
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    fireEvent.keyDown(combobox, { key: "ArrowDown" });
+    expect(screen.getAllByRole("option")[0].classList.contains("active")).toBe(
+      true,
+    );
+
+    // Typing a manual fallback chain must clear the stale active option so
+    // Enter commits the typed text instead of selecting a leftover option.
+    fireEvent.change(combobox, { target: { value: "Palatino, Songti SC" } });
+    expect(screen.getAllByRole("option")[0].classList.contains("active")).toBe(
+      false,
+    );
+
+    fireEvent.keyDown(combobox, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith("Palatino, Songti SC");
+    expect(onChange).not.toHaveBeenCalledWith("Georgia");
+  });
+
+  it("closes the dropdown when focus leaves the picker", async () => {
+    listSystemFontsMock.mockResolvedValue(["Georgia", "PingFang SC"]);
+    renderPicker({ value: "Georgia", variant: "settings" });
+
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+
+    fireEvent.focus(combobox);
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    fireEvent.blur(combobox, { relatedTarget: document.body });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("resets the dropdown search filter after closing", async () => {
+    listSystemFontsMock.mockResolvedValue(["Georgia", "PingFang SC"]);
+    const { container } = renderPicker({
+      value: "Georgia",
+      variant: "settings",
+    });
+
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+
+    fireEvent.focus(combobox);
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    const search = container.querySelector(
+      ".custom-font-search",
+    ) as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "ping" } });
+    expect(screen.queryByRole("option", { name: "Georgia" })).toBeNull();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    fireEvent.click(combobox);
+    expect(screen.getByRole("option", { name: "Georgia" })).toBeTruthy();
+    expect(
+      (container.querySelector(".custom-font-search") as HTMLInputElement)
+        .value,
+    ).toBe("");
+  });
 });
