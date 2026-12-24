@@ -1,6 +1,6 @@
 # Papr 系统架构与核心数据流
 
-> **基准提交**：`7cb49dc`（`main` 分支）  
+> **基准提交**：`20c60d2`（`main` 分支）  
 > **维护提示**：本文档中引用的 crate 结构、模块列表、IPC 命令数、默认端口、安全护栏参数与存储机制均已与主干源码逐项核实。后续如新增/删除 `crates/papr-core/src/` 公共模块、变更 `src-tauri/src/lib.rs` 注册的后台服务或调整关键并发/限流阈值，请同步更新本文档对应章节与目录索引表。
 
 ---
@@ -13,25 +13,27 @@ Papr 采用**本地优先（Local-First）、单库多端协同**的架构设计
 
 ### 1.1 Tauri v2 桌面宿主（`src-tauri/src/`）
 
-- **入口与状态容器**：`src-tauri/src/lib.rs` 与 `src-tauri/src/state.rs` 在应用启动阶段打开 `app_data_dir/papr.db`，构建单写多读的 `DbPool`（1 个写连接 + `READ_POOL_SIZE = 4` 个 `query_only` 读连接），初始化全局共享的 `AppState`（包含 `DbPool`、`reqwest::Client`、本地 RSSHub `EngineManager`、离线 `EmbeddingManager`、`MediaCache`、`podcast_cache_dir`、`scripts_dir` 及各类单飞互斥锁与未读计数防抖协调器 `UnreadSurfaceCoordinator`）。
-- **IPC 命令注册**：`src-tauri/src/lib.rs` 通过 `tauri::generate_handler!` 统一注册 **236 个 Tauri IPC 命令**，覆盖订阅/文件夹/文章读写、播客播放与 ASR 转写、AI 摘要/对话/分诊/去重/简报、云同步与 GReader 同步、FSRS 划线复习、自定义脚本、规则/话题/标签、MCP 服务与外发连接器。
+- **入口与状态容器**：`src-tauri/src/lib.rs` 与 `src-tauri/src/state.rs` 在应用启动阶段打开 `app_data_dir/papr.db`，构建单写多读的 `DbPool`（1 个写连接 + `READ_POOL_SIZE = 4` 个 `query_only` 读连接），初始化全局共享的 `AppState`（包含 `DbPool`、`reqwest::Client`、本地 RSSHub `EngineManager`、可选本地正文提取兜底引擎 `WebxtractEngineManager`、离线 `EmbeddingManager`、`MediaCache`、`podcast_cache_dir`、`scripts_dir` 及各类单飞互斥锁与未读计数防抖协调器 `UnreadSurfaceCoordinator`）。
+- **IPC 命令注册**：`src-tauri/src/lib.rs` 通过 `tauri::generate_handler!` 统一注册 **253 个 Tauri IPC 命令**（含独立拆分的 `triage_criteria_commands.rs` 四层分诊准则命令与复用 `server_lifecycle.rs` 托管生命周期的内嵌服务启停命令），覆盖订阅/文件夹/文章读写、播客播放与 ASR/TTS、AI 摘要/对话/四层分诊与自适应复投/去重与摘要保留清理/简报、云同步与 GReader 同步、FSRS 划线复习与预览撤销、自定义脚本、规则/话题/标签、MCP 服务与外发连接器。
 - **深链缓冲与事件分发**：`handle_deep_links` 处理 `papr://subscribe?url=...` 与 `papr://briefing/...` 深链。针对冷启动时 Webview 尚未挂载监听器的场景，宿主将 URL 同步写入 `AppState` 缓冲并通过 `deep-link-subscribe` 事件推送，前端挂载后通过 `take_pending_deep_link` 消费，避免冷启动丢链。
-- **后台与内嵌服务编排及退出清理**：宿主在 `setup()` 中按配置拉起定时刷新调度器（`scheduler`）、后台向量索引器（`spawn_embedding_indexer`）、定时简报调度与投递（`briefing_scheduler` / `briefing_delivery`）、局域网移动 Web 服务（`web_server`）、本地 MCP Streamable HTTP 服务（`mcp_server`）、隔离原生子 Webview 桥（`yt_embed` / `page_view`）与系统托盘（`tray`）。在 `tauri::RunEvent::Exit` 时同步关闭 `web_server`、`mcp_server`、`yt_embed` 并调用 `engine.shutdown()` 终止本地 RSSHub 子进程，防止孤儿进程驻留端口。
+- **后台与内嵌服务编排及退出清理**：宿主在 `setup()` 中按配置拉起定时刷新调度器（`scheduler`）、后台向量索引器（`spawn_embedding_indexer`）、定时简报调度与投递（`briefing_scheduler` / `briefing_delivery`）、局域网移动 Web 服务（`web_server`）、本地 MCP Streamable HTTP 服务（`mcp_server`）、隔离原生子 Webview 桥（`yt_embed` / `page_view`）与系统托盘（`tray`）。在 `tauri::RunEvent::Exit` 时同步关闭 `web_server`、`mcp_server`、`yt_embed`，并异步调用 `engine.shutdown().await` 与 `webxtract.shutdown().await` 终止本地 RSSHub 与 `webxtract` 子进程，防止孤儿进程驻留端口。
 
 ### 1.2 React 19 桌面前端（`src/`）
 
 - **技术栈与渲染入口**：基于 `React 19`、`TypeScript`、`Vite 7`、`Zustand`（客户端 UI 状态与排版偏好）、`TanStack Query`（`staleTime: 30_000`、`refetchOnWindowFocus: false`、`retry: 1` 的服务端状态缓存）与 `TanStack Virtual`（虚拟列表），入口在 `src/main.tsx`；本地打包 `Inter Tight`、`Newsreader`、`JetBrains Mono`、`Atkinson Hyperlegible` 字体以消除跨平台字体差异与外链依赖。
-- **类型化 IPC 与流式通道**：`src/api.ts` 集中封装对 `src-tauri/src/commands.rs` 的 `invoke` 调用，并通过 `@tauri-apps/api/core` 的 `Channel` 接收后端流式进度帧（如 `RefreshProgress`、`AiEvent`、`DedupEvent`、`PodcastAsrProgressEvent`、`TranslateEvent`），同时监听 `feeds-updated`、`mobile-sync`、`deep-link-subscribe`、`youtube-auth-changed` 等宿主事件。
+- **视觉主题与独立墨水屏层**：在 3 套经典主题（`paper` / `frost` / `contrast`）之外提供 **5 套精选风格主题**（`ink-workbench`、`frosted-bento`、`broadsheet-print`、`botanical-study`、`obsidian-nocturne`，定义于 `src/themes.ts` 与 `src/themePresets.css`），并通过 `set_native_backing` 与 macOS `backing.rs` 同步原生窗口背景防闪烁；另提供不改主主题的独立 **300 PPI Carta 墨水屏阅读模式**（`src/einkMode.ts`、`src/einkMode.css`、`EinkOverlay` / `EinkControlPopover`）。
+- **类型化 IPC 与流式通道**：`src/api.ts` 集中封装对 `src-tauri/src/commands.rs` 等宿主命令的 `invoke` 调用，并通过 `@tauri-apps/api/core` 的 `Channel` 接收后端流式进度帧（如 `RefreshProgress`、`AiEvent`、`DedupEvent`、`PodcastAsrProgressEvent`、`TranslateEvent`），同时监听 `feeds-updated`、`mobile-sync`、`deep-link-subscribe`、`youtube-auth-changed` 等宿主事件。
 
 ### 1.3 UI 无关核心库 `papr-core`（`crates/papr-core/src/`）
 
 - **零 Tauri 依赖共享内核**：`crates/papr-core/src/lib.rs` 不依赖任何 Tauri 或桌面 GUI 组件，由桌面宿主（`src-tauri`）与命令行工具（`crates/papr-cli`）共同链接复用，确保两端的 SQLite Schema、抓取解析、清洗、检索与同步逻辑完全一致。
-- **28 个公共模块分组**：
+- **30 个公共模块分组**：
 
-| 职责分组 | 公共模块（共 28 个） |
+| 职责分组 | 公共模块（共 30 个） |
 | --- | --- |
 | 存储、模型与错误 | `db`、`models`、`error`、`media_cache` |
-| 内容摄取、解析与清洗 | `ingestion`、`extraction`、`sanitize`、`opml`、`folo` |
+| 内容摄取、解析与清洗 | `ingestion`、`extraction`（已拆分为 `academic.rs`、`discussions.rs`、`metadata.rs`、`mod.rs`、`streaming_ssr.rs`、`webxtract.rs`）、`sanitize`、`opml`、`folo` |
+| 本地运行时与内嵌 HTTP 底座 | `bun_runtime`、`http_server` |
 | 检索、话题、分诊与去重 | `search`、`embeddings`、`topics`、`triage`、`dedup`、`dedup_eval` |
 | AI、简报语音与间隔复习 | `ai`、`briefing_audio`、`fsrs` |
 | 播客与 YouTube | `podcast`、`podcast_asr`、`podcast_downloads`、`youtube` |
@@ -54,7 +56,7 @@ Papr 采用**本地优先（Local-First）、单库多端协同**的架构设计
 ### 1.6 MCP 双传输服务（`crates/papr-core/src/mcp/http.rs`、`src-tauri/src/mcp_server.rs`）
 
 - **统一核心与双入口**：`papr-core::mcp` 实现完整的 JSON-RPC 2.0 调度器、只读/可写工具与资源处理器；`papr-core::mcp::http` 在此之上实现 MCP Streamable HTTP（`POST /mcp`、`GET /mcp` SSE、`DELETE /mcp`），默认绑定回环地址 **`127.0.0.1:14321`**，端点路径 **`/mcp`**。
-- **桌面共享与安全护栏**：桌面宿主（`src-tauri/src/mcp_server.rs`）与 `papr-cli`（`papr mcp --transport http`）复用同一套 `papr_core::mcp::http` 实现；桌面内嵌实例额外共享宿主已加载的 `EmbeddingManager`（避免重复加载 ONNX 模型）。HTTP 传输强制校验 `Host` 与 `Origin` 请求头以防止针对 localhost 的 DNS 重绑定攻击，并限制单请求体 `2 MiB`、最大并发连接 `64`、最大会话数 `128`。
+- **桌面共享与安全护栏**：桌面宿主（`src-tauri/src/mcp_server.rs`）与 `papr-cli`（`papr mcp --transport http`）复用同一套 `papr_core::mcp::http` 实现；桌面内嵌实例通过 `bind_http` 同时共享宿主已加载的 `EmbeddingManager`（避免重复加载 ONNX 模型）与单写多读 **`DbPool`**（避免独立连接引发写锁竞争），并与 `web_server` 共用 `server_lifecycle.rs` 托管启停。HTTP 传输强制校验 `Host` 与 `Origin` 请求头以防止针对 localhost 的 DNS 重绑定攻击，并限制单请求体 `2 MiB`、最大并发连接 `64`、最大会话数 `128`。
 
 ### 1.7 零权限 MV3 浏览器扩展（`extension/`）
 
@@ -77,10 +79,10 @@ flowchart TB
     end
 
     subgraph DesktopHost["Tauri v2 桌面宿主（src-tauri/src/）"]
-        IPC["236 个 IPC 命令 & Channel 流<br/>lib.rs + commands.rs + state.rs"]
-        SCHED["后台调度编排<br/>scheduler / briefing_scheduler / delivery"]
-        WEB["内嵌局域网服务<br/>web_server.rs :14320"]
-        MCPD["内嵌 MCP HTTP 服务<br/>mcp_server.rs 127.0.0.1:14321/mcp"]
+        IPC["253 个 IPC 命令 & Channel 流<br/>lib.rs + commands.rs + triage_criteria_commands.rs + state.rs"]
+        SCHED["后台调度与引擎托管<br/>scheduler / briefing_scheduler / delivery / WebxtractEngineManager"]
+        WEB["内嵌局域网服务（server_lifecycle）<br/>web_server.rs :14320"]
+        MCPD["内嵌 MCP HTTP 服务（server_lifecycle）<br/>mcp_server.rs 127.0.0.1:14321/mcp"]
         SUBWV["隔离原生子 Webview<br/>yt_embed / page_view"]
         INTEG["导出与集成连接器<br/>integrations.rs"]
     end
@@ -89,18 +91,18 @@ flowchart TB
         PCLI["papr CLI（TOON 输出）<br/>papr mcp（stdio / http）"]
     end
 
-    subgraph Core["UI 无关核心库（crates/papr-core/ · 28 个公共模块）"]
+    subgraph Core["UI 无关核心库（crates/papr-core/ · 30 个公共模块）"]
         DBPOOL["DbPool（1 写 + 4 读连接池）<br/>db.rs + FTS5"]
-        ING["内容摄取与清洗<br/>ingestion / extraction / sanitize"]
-        AIENG["AI / 向量 / 去重 / 分诊 / 话题<br/>ai / embeddings / dedup / triage / topics"]
+        ING["内容摄取与五阶段提取<br/>ingestion / extraction/* / sanitize / bun_runtime"]
+        AIENG["AI / 向量 / 去重 / 四层分诊 / 话题<br/>ai / embeddings / dedup / triage / topics"]
         SYNCENG["双同步引擎<br/>cloud_sync + sync（GReader）"]
-        MCPCORE["MCP JSON-RPC 2.0 & HTTP 核心<br/>mcp/mod.rs + mcp/http.rs"]
+        MCPCORE["MCP JSON-RPC 2.0 & HTTP 核心<br/>mcp/mod.rs + mcp/http.rs + http_server"]
         MEDIA["播客 / ASR / 简报 WAV / FSRS<br/>podcast* / briefing_audio / fsrs"]
     end
 
     subgraph Storage["本地持久化存储（app_data_dir / app_cache_dir）"]
         SQLITE[("papr.db（SQLite WAL）")]
-        FILES["models/ · scripts/ · media-cache/ · podcast-cache/ · rsshub-engine/"]
+        FILES["models/ · scripts/ · media-cache/ · podcast-cache/ · rsshub-engine/ · webxtract-engine/"]
     end
 
     FE -->|"Tauri invoke / Channel / Event"| IPC
@@ -113,7 +115,7 @@ flowchart TB
     IPC --> INTEG
     IPC --> SUBWV
     WEB -->|"共享 AppState + mobile-sync"| IPC
-    MCPD -->|"共享 EmbeddingManager"| MCPCORE
+    MCPD -->|"共享 EmbeddingManager + DbPool"| MCPCORE
 
     IPC --> DBPOOL
     SCHED --> ING
@@ -139,7 +141,7 @@ flowchart LR
     TRIG["触发入口<br/>定时轮询 / 手动刷新 / OPML 导入 / CLI refresh"] --> LOCK["scheduler::refresh_all<br/>单飞锁 AppState::refresh_lock"]
     LOCK --> CORE["papr_core::ingestion::refresh::refresh_core<br/>按 RefreshScope（All/Due/Feed/Folder）筛选"]
 
-    CORE --> RSS["RSS / Atom / JSON Feed<br/>Semaphore 并发 + reqwest rustls"]
+    CORE --> RSS["RSS / Atom / JSON Feed<br/>sources.rs 实时 URL 归一化（Bluesky/GitHub/ArXiv/Bilibili）<br/>Semaphore 并发 + reqwest rustls"]
     CORE --> IMAP["IMAP Newsletter<br/>90s 超时（NEWSLETTER_POLL_TIMEOUT_SECS）"]
     CORE --> HTML["HTML CSS 选择器抓源<br/>html_selector.rs"]
     CORE --> SOCIAL["内置社媒解析器<br/>X / 小红书 / 快手（抖动限频）"]
@@ -171,15 +173,19 @@ flowchart LR
 ```mermaid
 flowchart TB
     subgraph Embedding["离线向量索引（embeddings.rs + spawn_embedding_indexer）"]
-        ENG["EmbeddingManager<br/>builtin: INT8 ONNX multilingual-e5-small 384维<br/>或 ollama: /api/embeddings"] --> BLOB[("SQLite BLOB<br/>article_embeddings")]
+        ENG["EmbeddingManager<br/>builtin: INT8 ONNX multilingual-e5-small 384维<br/>或 ollama: 分块批量 /api/embed（16条/批）<br/>HTTP 404 时自动回退 /api/embeddings"] --> BLOB[("SQLite BLOB<br/>article_embeddings")]
     end
 
-    subgraph Dedup["两阶段 AI 去重合并（dedup_runner.rs + dedup.rs）"]
+    subgraph Triage["四层分诊与自适应重评（triage.rs + triage_criteria_commands.rs）"]
+        TR4["底座规则 → 读者画像 → 文件夹覆盖 → 单源覆盖<br/>低分边界触发单篇自适应复投（最多 3 票）<br/>绝不自动删除或标已读"]
+    end
+
+    subgraph Dedup["两阶段 AI 去重合并与摘要保留（dedup_runner.rs + dedup.rs）"]
         S0["Stage 0：筛选未读候选<br/>默认 72h / 上限 100（10-1000 可配）<br/>提取图片清单（每簇 ≤ 16 张）"]
         S05["Stage 0.5：向量召回与按需补算<br/>内存向量 Z 值校准 + 单例剪枝<br/>无向量时回退词法分块（每批 ≤ 24 篇）"]
-        S1["Stage 1：批量 LLM 聚类<br/>同事件严格聚类（每簇 2-8 篇）"]
-        S2["Stage 2：并发合成（并发 2）<br/>全文预算 28000 字符<br/>[IMG_k] 还原 figure + [k] 转为 papr://article/{id}"]
-        S0 --> S05 --> S1 --> S2 --> DCOMMIT["原子提交 db::commit_dedup_cluster<br/>原文标已读 + 推送 DedupEvent"]
+        S1["Stage 1：批量 LLM 聚类（每簇 2-8 篇）<br/>截断/解析失败自动增额重试并二分拆批"]
+        S2["Stage 2：并发合成（并发 2 · 全文预算 28000 字）<br/>不完整触发紧凑重试 · 瞬态故障 1200ms 退避重试<br/>[IMG_k] 还原 figure + [k] 转为 papr://article/{id}"]
+        S0 --> S05 --> S1 --> S2 --> DCOMMIT["原子提交 db::commit_dedup_cluster<br/>原文标已读 + 摘要手动/批量清理与自动保留策略"]
     end
 
     subgraph Briefing["定时简报调度与脱敏投递（briefing_scheduler.rs + briefing_delivery.rs）"]
@@ -191,7 +197,8 @@ flowchart TB
     end
 
     BLOB -.->|"预热向量索引"| S05
-    DCOMMIT --> DB2[("papr.db")]
+    TR4 --> DB2[("papr.db")]
+    DCOMMIT --> DB2
     BSAVE --> DB2
 ```
 
@@ -257,27 +264,29 @@ flowchart TB
 
 ---
 
-## 3. 目录到模块索引表（基于提交 `7cb49dc`）
+## 3. 目录到模块索引表（基于提交 `20c60d2`）
 
 | 顶层 / 子目录 | 核心职责 | 代表文件 |
 | --- | --- | --- |
-| `src/` | React 19 桌面端入口、全局状态、IPC 封装、排版与播放控制 | `main.tsx`、`App.tsx`、`api.ts`、`store.ts`、`player.ts`、`podcastAsr.ts`、`styles.css` |
-| `src/components/` | 阅读器、高亮库、金句海报、自定义脚本指引、设置页、AI 简报与助手界面 | `HighlightsView.tsx`、`QuotePosterModal.tsx`、`CustomScriptGuide.tsx`、`ErrorBoundary.tsx` |
+| `src/` | React 19 桌面端入口、全局状态、IPC 封装、8 套视觉主题、300 PPI 墨水屏模式与播放控制 | `main.tsx`、`App.tsx`、`api.ts`、`store.ts`、`themes.ts`、`themePresets.css`、`einkMode.ts`、`einkMode.css`、`player.ts`、`podcastAsr.ts`、`styles.css` |
+| `src/components/` | 阅读器、四层分诊准则弹窗、墨水屏控制面板、高亮库、金句海报、自定义脚本指引、设置页、AI 简报与定时弹窗 | `TriageCriteriaDialog.tsx`、`EinkControlPopover.tsx`、`EinkOverlay.tsx`、`AIBriefingView.tsx`、`BriefingScheduleModal.tsx`、`HighlightsView.tsx`、`QuotePosterModal.tsx`、`CustomScriptGuide.tsx` |
 | `src/lib/` | 离线 Canvas 渲染、A4 PDF/Markdown 导出、图片动作、Markdown 与平台工具 | `quotePosterCanvas.ts`、`exportDocument.ts`、`imageActions.ts`、`overlay.ts` |
-| `src-tauri/src/` | Tauri v2 桌面宿主、236 个 IPC 命令、后台调度、内嵌服务与导出连接器 | `lib.rs`、`state.rs`、`commands.rs`、`scheduler.rs`、`ai_pipelines.rs`、`dedup_runner.rs`、`briefing_scheduler.rs`、`briefing_delivery.rs`、`web_server.rs`、`mcp_server.rs`、`yt_embed.rs`、`page_view.rs`、`integrations.rs`、`tray.rs`、`notify.rs`、`backing.rs`、`translate.rs` |
+| `src-tauri/src/` | Tauri v2 桌面宿主、253 个 IPC 命令、后台调度、服务生命周期托管与导出连接器 | `lib.rs`、`state.rs`、`commands.rs`、`triage_criteria_commands.rs`、`server_lifecycle.rs`、`scheduler.rs`、`ai_pipelines.rs`、`dedup_runner.rs`、`briefing_scheduler.rs`、`briefing_delivery.rs`、`web_server.rs`、`mcp_server.rs`、`yt_embed.rs`、`page_view.rs`、`integrations.rs`、`tray.rs`、`notify.rs`、`backing.rs`、`translate.rs` |
 | `src-tauri/mobile-web/` | 零构建内嵌移动端 Web + PWA（由 `web_server.rs` 通过 `include_str!` 编译期内嵌） | `index.html`、`app.js`、`styles.css`、`manifest.webmanifest` |
-| `crates/papr-core/src/` | UI 无关共享核心库（28 个公共模块）：SQLite 池、检索、向量、AI、播客、FSRS 等 | `lib.rs`、`db.rs`、`models.rs`、`error.rs`、`ai.rs`、`search.rs`、`embeddings.rs`、`dedup.rs`、`topics.rs`、`triage.rs`、`fsrs.rs`、`briefing_audio.rs`、`podcast.rs`、`podcast_asr.rs`、`podcast_downloads.rs`、`youtube.rs`、`sync.rs`、`media_cache.rs`、`fonts.rs`、`sanitize.rs`、`extraction.rs`、`opml.rs`、`folo.rs`、`mcp_setup.rs`、`agent_helpers.rs` |
-| `crates/papr-core/src/ingestion/` | 多源抓取与解析管线（RSS/Atom/JSON、IMAP、HTML 选择器、社媒、RSSHub、自定义脚本） | `refresh.rs`、`fetch.rs`、`parse.rs`、`discovery.rs`、`newsletter.rs`、`html_selector.rs`、`custom_script.rs`、`parsers/`、`rsshub/` |
+| `crates/papr-core/src/` | UI 无关共享核心库（30 个公共模块）：SQLite 池、检索、Ollama 分块向量、AI、播客、FSRS、Bun 运行时与 HTTP 底座 | `lib.rs`、`db.rs`、`models.rs`、`error.rs`、`ai.rs`、`search.rs`、`embeddings.rs`、`dedup.rs`、`dedup_eval.rs`、`topics.rs`、`triage.rs`、`fsrs.rs`、`briefing_audio.rs`、`podcast.rs`、`podcast_asr.rs`、`podcast_downloads.rs`、`youtube.rs`、`sync.rs`、`media_cache.rs`、`fonts.rs`、`sanitize.rs`、`bun_runtime.rs`、`http_server.rs`、`opml.rs`、`folo.rs`、`mcp_setup.rs`、`agent_helpers.rs` |
+| `crates/papr-core/src/extraction/` | 五阶段原生正文提取与可选本地 `webxtract` 兜底引擎 | `mod.rs`、`streaming_ssr.rs`、`metadata.rs`、`discussions.rs`、`academic.rs`、`webxtract.rs` |
+| `crates/papr-core/src/ingestion/` | 多源抓取与解析管线（含实时 URL 归一化、RSS/Atom/JSON、IMAP、HTML 选择器、社媒、RSSHub、自定义脚本） | `sources.rs`、`refresh.rs`、`fetch.rs`、`parse.rs`、`discovery.rs`、`newsletter.rs`、`html_selector.rs`、`custom_script.rs`、`parsers/`、`rsshub/` |
 | `crates/papr-core/src/cloud_sync/` | 无服务器增量云同步引擎（5 域 JSONL、CRDT/LWW 合并、本地文件夹与 WebDAV 传输） | `mod.rs`、`model.rs`、`merge.rs`、`transport.rs` |
 | `crates/papr-core/src/mcp/` | MCP JSON-RPC 2.0 协议实现与 Streamable HTTP 服务器（stdio 与 HTTP 共用） | `mod.rs`、`http.rs` |
 | `crates/papr-cli/src/` | 独立 Agent CLI（TOON 输出）、MCP 独立入口与客户端配置助手 | `main.rs`、`setup.rs`、`toon.rs` |
-| `extension/` | 零权限 Manifest V3 浏览器扩展（页面源探测与 `papr://` 深链唤起） | `manifest.json`、`src/detect.js`、`src/content.js`、`src/background.js` |
+| `extension/` | 零权限 Manifest V3 浏览器扩展（页面源探测、四级空状态提示与 `papr://` 深链唤起） | `manifest.json`、`src/detect.js`、`src/content.js`、`src/background.js`、`popup.js` |
 | `skills/papr-rss/` | 面向 Claude Code / Codex 等 Agent 的按需加载技能文档 | `SKILL.md` |
 
 ---
 
 ## 4. 关键安全边界与并发约定速查
 
-- **SQLite 并发约定**：写操作严格串行经由 `DbPool::write`（WAL 模式 + `busy_timeout = 5000ms`），读操作并发分发至 4 个 `query_only = true` 读连接，且全部卸载到 `tokio::task::spawn_blocking`，避免阻塞 Tokio 异步工作线程；外部进程（如 `papr-cli`）写入时，`DbPool` 通过 `external_file_fingerprint` 对主库、`-wal` 与 `-shm` 前 48 字节头计算指纹以失效缓存。
-- **单飞锁保护**：定时刷新（`refresh_lock`）、AI 去重（`DedupRunGuard`）、定时简报（`briefing_scheduler_lock`）、移动 Web 服务启停（`web_server_lock`）与 MCP HTTP 启停（`mcp_server_lock`）均由独立锁保护，防止并发重入。
+- **SQLite 并发约定**：写操作严格串行经由 `DbPool::write`（WAL 模式 + `busy_timeout = 5000ms`），读操作并发分发至 4 个 `query_only = true` 读连接，且全部卸载到 `tokio::task::spawn_blocking`，避免阻塞 Tokio 异步工作线程；桌面内嵌 MCP HTTP 服务共享宿主 `DbPool` 与 `EmbeddingManager`；外部进程（如 `papr-cli`）写入时，`DbPool` 通过 `external_file_fingerprint` 对主库、`-wal` 与 `-shm` 前 48 字节头计算指纹以失效缓存。
+- **Ollama 向量分块与协议兼容**：`OllamaEmbedder` 默认按 **`OLLAMA_EMBED_CHUNK_SIZE = 16`** 分块调用批量 `/api/embed`；遇到 HTTP `404` 时自动探测回退至旧版 `/api/embeddings`，且**仅在 `/api/embeddings` 确实成功后才锁定回退标志**，防止因「模型尚未拉取」导致的 404 永久禁用新版批量接口。
+- **单飞锁保护与退出清理**：定时刷新（`refresh_lock`）、AI 去重（`DedupRunGuard`）、定时简报（`briefing_scheduler_lock`）、移动 Web 服务启停（`web_server_lock`）与 MCP HTTP 启停（`mcp_server_lock`）均由独立锁保护，防止并发重入；`RunEvent::Exit` 统一回收 `web_server`、`mcp_server`、`yt_embed` 以及本地 RSSHub / `webxtract` 子进程。
 - **远程与脚本隔离**：自定义脚本默认关闭（`custom_scripts_enabled = false`）并锁定在 `scripts_dir`；MCP HTTP 默认仅监听 `127.0.0.1:14321` 并强制校验 `Host`/`Origin`；YouTube 播放窗口（`yt-player`）与登录窗口（`yt-signin`）未列入 `capabilities/default.json`，具备零 Tauri IPC 权限。

@@ -1087,13 +1087,6 @@ button {
   flex-wrap: wrap;
   row-gap: 6px;
 }
-.list-title-meta {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  max-width: 100%;
-}
 .list-title .count {
   font-size: 12px;
   font-weight: 500;
@@ -3670,26 +3663,6 @@ button.art:focus-visible {
   overflow-y: auto;
   padding: 28px 36px 48px;
 }
-.briefing-empty {
-  max-width: 400px;
-  margin: 80px auto;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  color: var(--muted);
-}
-.briefing-empty h1 {
-  margin: 0;
-  font-size: 16px;
-  color: var(--ink);
-}
-.briefing-empty p {
-  margin: 0 0 8px;
-  font-size: 13px;
-  line-height: 1.5;
-}
 .briefing-article {
   max-width: var(--reader-width, 680px);
   margin: 0 auto;
@@ -6141,30 +6114,6 @@ svg.spinning {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
-}
-
-/* Title row + scroll region + footer. The topic dialogs used these class
-   names without any rule behind them, so the close button wrapped under the
-   heading and the body had no scroll boundary. */
-.modal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.modal-head h2 {
-  margin: 0;
-}
-.modal-body {
-  min-height: 0;
-}
-.modal-foot {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 16px;
 }
 
 /* Source-type tabs in the Add-feed dialog (feature F5). A quiet segmented
@@ -9522,20 +9471,15 @@ svg.spinning {
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
-/* The export and send-to menus use <button> for their rows — reset the
-   native chrome. The send-to menu keeps .ctx-menu's fixed positioning (it's
-   anchored by a viewport-clamped coordinate, not wrapped next to a trigger),
-   so it only borrows the row styling here, not the absolute placement above. */
-.hl-export-menu .ctx-item,
-.send-to-menu .ctx-item {
+/* The export menu uses <button> for its rows — reset the native chrome. */
+.hl-export-menu .ctx-item {
   width: 100%;
   border: 0;
   background: none;
   font: inherit;
   text-align: left;
 }
-.hl-export-menu .ctx-item:disabled,
-.send-to-menu .ctx-item:disabled {
+.hl-export-menu .ctx-item:disabled {
   opacity: 0.5;
   cursor: default;
 }
@@ -9778,11 +9722,6 @@ svg.spinning {
 .list-refresh-bar-action:hover {
   border-color: var(--accent);
   color: var(--accent-ink);
-}
-.list-load-more-retry {
-  display: flex;
-  justify-content: center;
-  padding: 12px 0 4px;
 }
 
 /* ── AI Dedup: list badge & reader merged banner ── */

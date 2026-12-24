@@ -2146,27 +2146,7 @@
       body: payload,
     })
       .then((res) => {
-        const existing = pendingPodcastPositions.get(articleId);
-        if (existing && existing.updatedAt <= ts) {
-          pendingPodcastPositions.delete(articleId);
-        }
-        if (
-          res &&
-          res.position &&
-          typeof res.position.positionSecs === "number"
-        ) {
-          setLocalPodcastPosition(
-            articleId,
-            res.position.positionSecs,
-            res.position.updatedAt || ts,
-          );
-        }
-        if (podcastState.track && podcastState.track.articleId === articleId) {
-          podcastState.syncStatus = pendingPodcastPositions.has(articleId)
-            ? "offline"
-            : "synced";
-          updateInlinePodcastPlayerUi();
-        }
+        settlePlaybackPositionSync(articleId, ts, res);
       })
       .catch(() => {
         const existing = pendingPodcastPositions.get(articleId);
@@ -2178,11 +2158,35 @@
             updatedAt: ts,
           });
         }
-        if (podcastState.track && podcastState.track.articleId === articleId) {
-          podcastState.syncStatus = "offline";
-          updateInlinePodcastPlayerUi();
-        }
+        markPodcastSyncOffline(articleId);
       });
+  }
+
+  function settlePlaybackPositionSync(articleId, ts, res) {
+    const existing = pendingPodcastPositions.get(articleId);
+    if (existing && existing.updatedAt <= ts) {
+      pendingPodcastPositions.delete(articleId);
+    }
+    if (res && res.position && typeof res.position.positionSecs === "number") {
+      setLocalPodcastPosition(
+        articleId,
+        res.position.positionSecs,
+        res.position.updatedAt || ts,
+      );
+    }
+    if (podcastState.track && podcastState.track.articleId === articleId) {
+      podcastState.syncStatus = pendingPodcastPositions.has(articleId)
+        ? "offline"
+        : "synced";
+      updateInlinePodcastPlayerUi();
+    }
+  }
+
+  function markPodcastSyncOffline(articleId) {
+    if (podcastState.track && podcastState.track.articleId === articleId) {
+      podcastState.syncStatus = "offline";
+      updateInlinePodcastPlayerUi();
+    }
   }
 
   async function flushPendingPlaybackPositions() {
@@ -2206,32 +2210,9 @@
             }),
           },
         );
-        const latest = pendingPodcastPositions.get(articleId);
-        if (latest && latest.updatedAt <= updatedAt) {
-          pendingPodcastPositions.delete(articleId);
-        }
-        if (
-          res &&
-          res.position &&
-          typeof res.position.positionSecs === "number"
-        ) {
-          setLocalPodcastPosition(
-            articleId,
-            res.position.positionSecs,
-            res.position.updatedAt || updatedAt,
-          );
-        }
-        if (podcastState.track && podcastState.track.articleId === articleId) {
-          podcastState.syncStatus = pendingPodcastPositions.has(articleId)
-            ? "offline"
-            : "synced";
-          updateInlinePodcastPlayerUi();
-        }
+        settlePlaybackPositionSync(articleId, updatedAt, res);
       } catch {
-        if (podcastState.track && podcastState.track.articleId === articleId) {
-          podcastState.syncStatus = "offline";
-          updateInlinePodcastPlayerUi();
-        }
+        markPodcastSyncOffline(articleId);
       }
     }
   }
@@ -3132,6 +3113,40 @@
     }
   }
 
+  function renderSkeletonCards({ count, variant = "default" }) {
+    const isList = variant === "list";
+    const lines = isList
+      ? ["is-meta", "is-title", "is-excerpt"]
+      : ["is-title", "is-excerpt", "is-meta"];
+    const bodyLines = lines
+      .map((cls) => `<div class="skeleton-line ${cls}"></div>`)
+      .join("");
+    let html = "";
+    for (let i = 0; i < count; i += 1) {
+      const thumb =
+        isList && i % 2 === 0 ? '<div class="skeleton-thumb"></div>' : "";
+      html += `<div class="skeleton-card" aria-hidden="true"><div class="skeleton-body">${bodyLines}</div>${thumb}</div>`;
+    }
+    return html;
+  }
+
+  function renderStateCard({
+    title,
+    description,
+    buttonId,
+    buttonLabel,
+    titleTag = "h3",
+  }) {
+    const tag = titleTag === "p" ? "p" : "h3";
+    return `<div class="state-card">
+      <${tag} class="state-card-title">${escapeHtml(title)}</${tag}>
+      <p class="state-card-desc">${escapeHtml(description)}</p>
+      <div class="state-card-actions">
+        <button type="button" id="${escapeHtml(buttonId)}" class="state-card-btn">${escapeHtml(buttonLabel)}</button>
+      </div>
+    </div>`;
+  }
+
   function renderArticleList() {
     $("current-category-title").textContent = currentCategoryLabel();
     $("unread-filter-btn").classList.toggle("is-active", state.unreadOnly);
@@ -3150,42 +3165,31 @@
     const listEl = $("article-list");
     if (state.loadingList && state.articles.length === 0) {
       if (listEl.dataset.mode !== "skeleton") {
-        let skeletons = "";
-        for (let i = 0; i < 6; i += 1) {
-          skeletons += `<div class="skeleton-card" aria-hidden="true">
-          <div class="skeleton-body">
-            <div class="skeleton-line is-meta"></div>
-            <div class="skeleton-line is-title"></div>
-            <div class="skeleton-line is-excerpt"></div>
-          </div>
-          ${i % 2 === 0 ? '<div class="skeleton-thumb"></div>' : ""}
-        </div>`;
-        }
         listEl.dataset.mode = "skeleton";
-        listEl.innerHTML = skeletons;
+        listEl.innerHTML = renderSkeletonCards({ count: 6, variant: "list" });
       }
       return;
     }
     if (state.authNeeded && state.articles.length === 0) {
       listEl.dataset.mode = "auth";
-      listEl.innerHTML = `<div class="state-card">
-        <h3 class="state-card-title">${escapeHtml(tr("pairNeededTitle"))}</h3>
-        <p class="state-card-desc">${escapeHtml(tr("pairNeededDesc"))}</p>
-        <div class="state-card-actions">
-          <button type="button" id="list-pair-btn" class="state-card-btn">${escapeHtml(tr("pairOpenBtn"))}</button>
-        </div>
-      </div>`;
+      listEl.innerHTML = renderStateCard({
+        title: tr("pairNeededTitle"),
+        description: tr("pairNeededDesc"),
+        buttonId: "list-pair-btn",
+        buttonLabel: tr("pairOpenBtn"),
+        titleTag: "h3",
+      });
       return;
     }
     if (state.listError && state.articles.length === 0) {
       listEl.dataset.mode = "error";
-      listEl.innerHTML = `<div class="state-card">
-        <h3 class="state-card-title">${escapeHtml(tr("listLoadErrorTitle"))}</h3>
-        <p class="state-card-desc">${escapeHtml(state.listError)}</p>
-        <div class="state-card-actions">
-          <button type="button" id="list-retry-btn" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
-        </div>
-      </div>`;
+      listEl.innerHTML = renderStateCard({
+        title: tr("listLoadErrorTitle"),
+        description: state.listError,
+        buttonId: "list-retry-btn",
+        buttonLabel: tr("retry"),
+        titleTag: "h3",
+      });
       return;
     }
     if (state.articles.length === 0 && !state.loadingList) {
@@ -4201,6 +4205,51 @@
     updateReaderReturnPill();
   }
 
+  function pushReaderHistoryEntry(targetId, nextDepth) {
+    try {
+      window.history.pushState(
+        { paprReader: targetId, paprNavDepth: nextDepth },
+        "",
+      );
+      readerHistoryEntry = true;
+      readerEntryPushed = true;
+      readerHistoryDepth = nextDepth;
+    } catch {}
+  }
+
+  function deactivateReaderView() {
+    openSeq += 1;
+    closeAllSheets();
+    $("reader-view").classList.remove("active");
+    state.loadingReader = false;
+    state.currentArticle = null;
+    syncFulltextButtonState();
+    updateReaderScrollUi();
+    updateMiniPlayerUi();
+    const prev = {
+      hadEntry: readerHistoryEntry,
+      pushed: readerEntryPushed,
+      depth: readerHistoryDepth,
+    };
+    readerHistoryEntry = false;
+    readerEntryPushed = false;
+    readerHistoryDepth = 0;
+    return prev;
+  }
+
+  function popReaderHistoryBack(steps = 1) {
+    readerPendingBacks += 1;
+    try {
+      if (steps > 1) {
+        window.history.go(-steps);
+      } else {
+        window.history.back();
+      }
+    } catch {
+      readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+    }
+  }
+
   function handleReaderCitationJump(targetId, linkEl) {
     const a = state.currentArticle;
     if (!a || targetId === a.id) return;
@@ -4225,16 +4274,7 @@
       scrollTop: $("reader-scroll").scrollTop || 0,
       isMergedDigest: a.articleKind === "ai_merged",
     });
-    const nextDepth = readerHistoryDepth + 1;
-    try {
-      window.history.pushState(
-        { paprReader: targetId, paprNavDepth: nextDepth },
-        "",
-      );
-      readerHistoryEntry = true;
-      readerEntryPushed = true;
-      readerHistoryDepth = nextDepth;
-    } catch {}
+    pushReaderHistoryEntry(targetId, readerHistoryDepth + 1);
     openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
   }
 
@@ -4254,16 +4294,7 @@
     $("briefing-view").classList.remove("active");
     renderDrawer();
     $("reader-view").classList.add("active");
-    const nextDepth = 1;
-    try {
-      window.history.pushState(
-        { paprReader: targetId, paprNavDepth: nextDepth },
-        "",
-      );
-      readerHistoryEntry = true;
-      readerEntryPushed = true;
-      readerHistoryDepth = nextDepth;
-    } catch {}
+    pushReaderHistoryEntry(targetId, 1);
     openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
   }
 
@@ -4279,16 +4310,7 @@
     $("highlights-view").classList.remove("active");
     renderDrawer();
     $("reader-view").classList.add("active");
-    const nextDepth = 1;
-    try {
-      window.history.pushState(
-        { paprReader: articleId, paprNavDepth: nextDepth },
-        "",
-      );
-      readerHistoryEntry = true;
-      readerEntryPushed = true;
-      readerHistoryDepth = nextDepth;
-    } catch {}
+    pushReaderHistoryEntry(articleId, 1);
     const openOpts = {
       preserveStack: true,
       historyMode: "pushed",
@@ -4309,19 +4331,7 @@
     updateReaderReturnPill();
 
     if (frame.type === "briefing") {
-      openSeq += 1;
-      closeAllSheets();
-      $("reader-view").classList.remove("active");
-      state.loadingReader = false;
-      state.currentArticle = null;
-      syncFulltextButtonState();
-      updateReaderScrollUi();
-      updateMiniPlayerUi();
-      const pushed = readerEntryPushed;
-      readerHistoryEntry = false;
-      readerEntryPushed = false;
-      readerHistoryDepth = 0;
-
+      const { pushed } = deactivateReaderView();
       state.briefingOpen = true;
       $("briefing-view").classList.add("active");
       renderDrawer();
@@ -4330,30 +4340,13 @@
       content.scrollTop = frame.scrollTop || 0;
 
       if (!fromHistory && pushed) {
-        readerPendingBacks += 1;
-        try {
-          window.history.back();
-        } catch {
-          readerPendingBacks = Math.max(0, readerPendingBacks - 1);
-        }
+        popReaderHistoryBack(1);
       }
       return;
     }
 
     if (frame.type === "highlights") {
-      openSeq += 1;
-      closeAllSheets();
-      $("reader-view").classList.remove("active");
-      state.loadingReader = false;
-      state.currentArticle = null;
-      syncFulltextButtonState();
-      updateReaderScrollUi();
-      updateMiniPlayerUi();
-      const pushed = readerEntryPushed;
-      readerHistoryEntry = false;
-      readerEntryPushed = false;
-      readerHistoryDepth = 0;
-
+      const { pushed } = deactivateReaderView();
       state.highlightsOpen = true;
       $("highlights-view").classList.add("active");
       renderDrawer();
@@ -4364,12 +4357,7 @@
       }
 
       if (!fromHistory && pushed) {
-        readerPendingBacks += 1;
-        try {
-          window.history.back();
-        } catch {
-          readerPendingBacks = Math.max(0, readerPendingBacks - 1);
-        }
+        popReaderHistoryBack(1);
       }
       return;
     }
@@ -4381,12 +4369,7 @@
       restoreScrollTop: frame.scrollTop || 0,
     });
     if (!fromHistory && readerEntryPushed) {
-      readerPendingBacks += 1;
-      try {
-        window.history.back();
-      } catch {
-        readerPendingBacks = Math.max(0, readerPendingBacks - 1);
-      }
+      popReaderHistoryBack(1);
     }
   }
 
@@ -4429,17 +4412,7 @@
     const cached = state.articles.find((x) => x.id === id);
     $("reader-feed-name").textContent =
       cached && cached.feedTitle ? cached.feedTitle : "";
-    $("reader-article").innerHTML = Array.from({ length: 3 })
-      .map(
-        () => `<div class="skeleton-card" aria-hidden="true">
-          <div class="skeleton-body">
-            <div class="skeleton-line is-title"></div>
-            <div class="skeleton-line is-excerpt"></div>
-            <div class="skeleton-line is-meta"></div>
-          </div>
-        </div>`,
-      )
-      .join("");
+    $("reader-article").innerHTML = renderSkeletonCards({ count: 3 });
     if (!preserveScroll) {
       $("reader-scroll").scrollTop = 0;
     }
@@ -4463,13 +4436,13 @@
     if (cached && cached.feedTitle) {
       $("reader-feed-name").textContent = cached.feedTitle;
     }
-    $("reader-article").innerHTML = `<div class="state-card">
-      <h3 class="state-card-title">${escapeHtml(tr("readerLoadErrorTitle"))}</h3>
-      <p class="state-card-desc">${escapeHtml(msg)}</p>
-      <div class="state-card-actions">
-        <button type="button" id="reader-retry-btn" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
-      </div>
-    </div>`;
+    $("reader-article").innerHTML = renderStateCard({
+      title: tr("readerLoadErrorTitle"),
+      description: msg,
+      buttonId: "reader-retry-btn",
+      buttonLabel: tr("retry"),
+      titleTag: "h3",
+    });
     const btn = $("reader-retry-btn");
     if (btn) {
       btn.addEventListener("click", () =>
@@ -4669,42 +4642,22 @@
     // check in openArticle would yank the user from the list back into the
     // reader. Navigation inside an open reader is unaffected — every
     // openArticle call bumps openSeq itself.
-    openSeq += 1;
     clearHighlightPulse();
     hideHighlightFallback();
-    closeAllSheets();
     clearReaderNavStack();
-    $("reader-view").classList.remove("active");
-    state.loadingReader = false;
-    state.currentArticle = null;
     state.articleHighlights = [];
-    syncFulltextButtonState();
-    updateMiniPlayerUi();
-    updateReaderScrollUi();
-    const hadEntry = readerHistoryEntry;
-    const pushed = readerEntryPushed;
-    const depth = readerHistoryDepth;
-    readerHistoryEntry = false;
-    readerEntryPushed = false;
-    readerHistoryDepth = 0;
+    const { hadEntry, pushed, depth } = deactivateReaderView();
     // Pop our own entry so the stack never keeps a dangling one. Skipped when
     // the browser already popped it (system back), otherwise back would leave
     // the app. After a reload the entry came from the previous page load, so
     // there is nothing of ours to pop: clear its marker instead.
     if (hadEntry && !fromHistory) {
-      try {
-        if (pushed) {
-          readerPendingBacks += 1;
-          if (depth > 1) {
-            window.history.go(-depth);
-          } else {
-            window.history.back();
-          }
-        } else {
+      if (pushed) {
+        popReaderHistoryBack(depth);
+      } else {
+        try {
           window.history.replaceState(null, "", window.location.pathname);
-        }
-      } catch {
-        readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+        } catch {}
       }
     }
   }
@@ -5541,22 +5494,22 @@
   let briefingBackPending = false;
   let briefingPendingNav = null;
 
-  function hideBriefing(fromHistory) {
-    state.briefingOpen = false;
-    $("briefing-view").classList.remove("active");
+  function hideOverlayView(config, fromHistory) {
+    state[config.openKey] = false;
+    $(config.viewId).classList.remove("active");
     renderDrawer();
-    if (!briefingHistoryEntry) return;
-    briefingHistoryEntry = false;
+    if (!config.getHistoryEntry()) return;
+    config.setHistoryEntry(false);
     if (fromHistory) return;
     // Pop our own entry. replaceState would leave a dead entry on the stack, so
     // the next system back would look like it did nothing. An entry inherited
     // from a previous page load is not ours to pop: clear its marker instead.
-    if (briefingEntryPushed) {
-      briefingBackPending = true;
+    if (config.getEntryPushed()) {
+      config.setBackPending(true);
       try {
         window.history.back();
       } catch {
-        briefingBackPending = false;
+        config.setBackPending(false);
       }
     } else {
       try {
@@ -5565,34 +5518,65 @@
     }
   }
 
-  function openBriefing(fromHistory) {
-    // Any article request still in flight must not open behind the briefing.
-    // A reader or highlights entry pushed by this page load becomes the
-    // briefing entry, so it is replaced instead of racing an async history.back().
+  function openOverlayView(config, fromHistory) {
+    // Any article request still in flight must not open behind the overlay.
+    // A reader or sibling overlay entry pushed by this page load becomes this
+    // overlay's entry, so it is replaced instead of racing an async history.back().
     const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
-    const reuseHighlightsEntry =
-      highlightsHistoryEntry && highlightsEntryPushed;
+    const reuseSiblingEntry = config.canReuseSibling();
     closeReader(reuseReaderEntry);
-    if (state.highlightsOpen || reuseHighlightsEntry) {
-      hideHighlights(true);
+    if (state[config.siblingOpenKey] || reuseSiblingEntry) {
+      config.hideSibling(true);
     }
-    state.briefingOpen = true;
-    if (!fromHistory && !briefingHistoryEntry) {
+    state[config.openKey] = true;
+    if (!fromHistory && !config.getHistoryEntry()) {
       try {
-        if (reuseReaderEntry || reuseHighlightsEntry) {
-          window.history.replaceState({ paprBriefing: true }, "");
+        const nextState = { [config.historyKey]: true };
+        if (reuseReaderEntry || reuseSiblingEntry) {
+          window.history.replaceState(nextState, "");
         } else {
-          window.history.pushState({ paprBriefing: true }, "");
+          window.history.pushState(nextState, "");
         }
-        briefingHistoryEntry = true;
-        briefingEntryPushed = true;
+        config.setHistoryEntry(true);
+        config.setEntryPushed(true);
       } catch {}
     }
     closeDrawer();
-    $("briefing-view").classList.add("active");
+    $(config.viewId).classList.add("active");
     renderDrawer();
-    renderBriefingControls();
-    loadBriefings();
+    config.onOpen();
+  }
+
+  const briefingOverlayConfig = {
+    openKey: "briefingOpen",
+    viewId: "briefing-view",
+    historyKey: "paprBriefing",
+    siblingOpenKey: "highlightsOpen",
+    getHistoryEntry: () => briefingHistoryEntry,
+    setHistoryEntry: (v) => {
+      briefingHistoryEntry = v;
+    },
+    getEntryPushed: () => briefingEntryPushed,
+    setEntryPushed: (v) => {
+      briefingEntryPushed = v;
+    },
+    setBackPending: (v) => {
+      briefingBackPending = v;
+    },
+    canReuseSibling: () => highlightsHistoryEntry && highlightsEntryPushed,
+    hideSibling: (fromHistory) => hideHighlights(fromHistory),
+    onOpen: () => {
+      renderBriefingControls();
+      loadBriefings();
+    },
+  };
+
+  function hideBriefing(fromHistory) {
+    hideOverlayView(briefingOverlayConfig, fromHistory);
+  }
+
+  function openBriefing(fromHistory) {
+    openOverlayView(briefingOverlayConfig, fromHistory);
   }
 
   async function loadBriefings() {
@@ -5724,27 +5708,17 @@
     const content = $("briefing-content");
     if (!active) {
       if (state.briefingError && state.briefings.length === 0) {
-        content.innerHTML = `<div class="state-card">
-          <p class="state-card-title">${escapeHtml(tr("briefingLoadError"))}</p>
-          <p class="state-card-desc">${escapeHtml(state.briefingError)}</p>
-          <div class="state-card-actions">
-            <button id="briefing-retry-btn" type="button" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
-          </div>
-        </div>`;
+        content.innerHTML = renderStateCard({
+          title: tr("briefingLoadError"),
+          description: state.briefingError,
+          buttonId: "briefing-retry-btn",
+          buttonLabel: tr("retry"),
+          titleTag: "p",
+        });
         return;
       }
       if (state.loadingBriefings && state.briefings.length === 0) {
-        content.innerHTML = Array.from({ length: 3 })
-          .map(
-            () => `<div class="skeleton-card" aria-hidden="true">
-              <div class="skeleton-body">
-                <div class="skeleton-line is-title"></div>
-                <div class="skeleton-line is-excerpt"></div>
-                <div class="skeleton-line is-meta"></div>
-              </div>
-            </div>`,
-          )
-          .join("");
+        content.innerHTML = renderSkeletonCards({ count: 3 });
         return;
       }
       content.innerHTML = `<div class="empty-state">${escapeHtml(tr("briefingEmpty"))}</div>`;
@@ -5817,51 +5791,36 @@
   let highlightsBackPending = false;
   let highlightsPendingNav = null;
 
+  const highlightsOverlayConfig = {
+    openKey: "highlightsOpen",
+    viewId: "highlights-view",
+    historyKey: "paprHighlights",
+    siblingOpenKey: "briefingOpen",
+    getHistoryEntry: () => highlightsHistoryEntry,
+    setHistoryEntry: (v) => {
+      highlightsHistoryEntry = v;
+    },
+    getEntryPushed: () => highlightsEntryPushed,
+    setEntryPushed: (v) => {
+      highlightsEntryPushed = v;
+    },
+    setBackPending: (v) => {
+      highlightsBackPending = v;
+    },
+    canReuseSibling: () => briefingHistoryEntry && briefingEntryPushed,
+    hideSibling: (fromHistory) => hideBriefing(fromHistory),
+    onOpen: () => {
+      renderHighlights();
+      loadHighlights();
+    },
+  };
+
   function hideHighlights(fromHistory) {
-    state.highlightsOpen = false;
-    $("highlights-view").classList.remove("active");
-    renderDrawer();
-    if (!highlightsHistoryEntry) return;
-    highlightsHistoryEntry = false;
-    if (fromHistory) return;
-    if (highlightsEntryPushed) {
-      highlightsBackPending = true;
-      try {
-        window.history.back();
-      } catch {
-        highlightsBackPending = false;
-      }
-    } else {
-      try {
-        window.history.replaceState(null, "", window.location.pathname);
-      } catch {}
-    }
+    hideOverlayView(highlightsOverlayConfig, fromHistory);
   }
 
   function openHighlights(fromHistory) {
-    const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
-    const reuseBriefingEntry = briefingHistoryEntry && briefingEntryPushed;
-    closeReader(reuseReaderEntry);
-    if (state.briefingOpen || reuseBriefingEntry) {
-      hideBriefing(true);
-    }
-    state.highlightsOpen = true;
-    if (!fromHistory && !highlightsHistoryEntry) {
-      try {
-        if (reuseReaderEntry || reuseBriefingEntry) {
-          window.history.replaceState({ paprHighlights: true }, "");
-        } else {
-          window.history.pushState({ paprHighlights: true }, "");
-        }
-        highlightsHistoryEntry = true;
-        highlightsEntryPushed = true;
-      } catch {}
-    }
-    closeDrawer();
-    $("highlights-view").classList.add("active");
-    renderDrawer();
-    renderHighlights();
-    loadHighlights();
+    openOverlayView(highlightsOverlayConfig, fromHistory);
   }
 
   async function loadHighlights(reset = true) {
@@ -5921,27 +5880,17 @@
     const box = $("highlights-list");
     if (!box) return;
     if (state.highlightsError && state.highlights.length === 0) {
-      box.innerHTML = `<div class="state-card">
-        <p class="state-card-title">${escapeHtml(tr("highlightsLoadError"))}</p>
-        <p class="state-card-desc">${escapeHtml(state.highlightsError)}</p>
-        <div class="state-card-actions">
-          <button id="highlights-retry-btn" type="button" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
-        </div>
-      </div>`;
+      box.innerHTML = renderStateCard({
+        title: tr("highlightsLoadError"),
+        description: state.highlightsError,
+        buttonId: "highlights-retry-btn",
+        buttonLabel: tr("retry"),
+        titleTag: "p",
+      });
       return;
     }
     if (state.loadingHighlights && state.highlights.length === 0) {
-      box.innerHTML = Array.from({ length: 4 })
-        .map(
-          () => `<div class="skeleton-card" aria-hidden="true">
-            <div class="skeleton-body">
-              <div class="skeleton-line is-title"></div>
-              <div class="skeleton-line is-excerpt"></div>
-              <div class="skeleton-line is-meta"></div>
-            </div>
-          </div>`,
-        )
-        .join("");
+      box.innerHTML = renderSkeletonCards({ count: 4 });
       return;
     }
     if (!state.highlights.length) {

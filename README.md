@@ -72,6 +72,13 @@
 - **精致排版与双语对照** —— 实时调节字号、行高、栏宽并直接选用本机系统字体；一键切换「原文 / 双语 / 译文」（内置 Google、Bing/Edge 免 Key 翻译、DeepL，以及可接入 DeepSeek 的 LLM）；自带代码高亮、数学公式渲染、文章目录与阅读进度条。
 - **更强大的正文提取** —— 升级原生提取规则，优雅处理现代流式 SSR 网页、HN / Reddit / GitHub / X 社区讨论帖以及学术公式与脚注；面对复杂 JS 网页时，还可在设置中按需启用本地 **`webxtract` 兜底引擎**。
 
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/curated-themes-preview.webp" alt="5 套精选视觉主题无缝拼接预览：素墨工坊、浮光玻璃、古典刊物、森息笔记与暗夜书斋" /></td>
+    <td width="50%"><img src="assets/screenshot/eink-reading-mode.webp" alt="独立 300 PPI Carta 墨水屏阅读模式与环境光/前光控制面板" /></td>
+  </tr>
+</table>
+
 ---
 
 ### 2. 听播客、看视频与自然语音朗读
@@ -98,18 +105,18 @@
 - **AI 去重合并与摘要管理** —— 自动发现并无损合并多篇重复报道（支持跨语言聚类），原文自动标已读且支持随时撤销；内置摘要**手动删除、批量清理与可选自动保留策略**（已收藏、稍后阅读和含高亮的摘要始终安全保留）。
 - **关注话题、语义搜索与全局助手** —— 无需 LLM 即可本地自动归类关注话题并生成 14 / 30 天脉络时间线；支持中英文混合语义搜索；右侧常驻全局 AI 助手可跨库检索问答；全面兼容本地 **Ollama** 模型并提供月度用量预算护栏。
 
-<p align="center">
-  <img src="assets/screenshot/briefing-schedules.webp" alt="定时 AI 简报、漏日补跑、外发投递与语音简报" width="840" />
-</p>
-
 <table>
   <tr>
-    <td width="50%"><img src="assets/screenshot/bulk-triage.webp" alt="文章列表批量分诊工具栏" /></td>
-    <td width="50%"><img src="assets/screenshot/aiMerge.png" alt="AI 去重：相似文章无损合并" /></td>
+    <td width="50%"><img src="assets/screenshot/ai-briefing.webp" alt="AI 每日简报：分专题脉络总结、原文引用、旧知重现与语音播报" /></td>
+    <td width="50%"><img src="assets/screenshot/briefing-schedules.webp" alt="定时 AI 简报弹窗：每日/每周计划、漏日补跑与 Webhook / 邮件外发" /></td>
   </tr>
   <tr>
-    <td width="50%"><img src="assets/screenshot/copilot.png" alt="全局 AI 助手侧栏" /></td>
-    <td width="50%"><img src="assets/screenshot/summaryTimeline.png" alt="时间线批量总结" /></td>
+    <td width="50%"><img src="assets/screenshot/bulk-triage.webp" alt="文章列表批量分诊工具栏" /></td>
+    <td width="50%"><img src="assets/screenshot/ai-merge.webp" alt="AI 去重：相似文章无损合并" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/copilot.webp" alt="全局 AI 助手侧栏" /></td>
+    <td width="50%"><img src="assets/screenshot/summary-timeline.webp" alt="时间线批量总结" /></td>
   </tr>
 </table>
 
@@ -131,7 +138,7 @@
 </table>
 
 <p align="center">
-  <img src="assets/screenshot/integration.png" alt="11 项内置导出连接器与自定义 Webhook" width="760" />
+  <img src="assets/screenshot/integration.webp" alt="11 项内置导出连接器与自定义 Webhook" width="760" />
 </p>
 
 ---
@@ -253,6 +260,9 @@ gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
 想深入了解某项功能或进阶配置？可以查阅以下专项文档：
 
 - **日常使用指南**
+  - [四层 AI 分诊标准、自适应复投与去重摘要保留指南](docs/guides/triage-and-dedup.md)
+  - [五阶段原生正文提取、`webxtract` 兜底与多源 URL 归一化指南](docs/guides/extraction-and-sources.md)
+  - [精选视觉主题与 300 PPI 墨水屏阅读模式指南](docs/guides/themes-and-eink.md)
   - [AI 简报定时补跑、外发投递与语音简报指南](docs/guides/briefing-and-audio.md)
   - [无服务器 WebDAV / 云文件夹增量同步指南](docs/guides/cloud-sync.md)
   - [FSRS 划线间隔复习、Notion / 思源 / Anki 导出指南](docs/guides/highlights-and-export.md)

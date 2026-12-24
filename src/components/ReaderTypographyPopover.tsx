@@ -1,13 +1,6 @@
-import {
-  type RefObject,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type RefObject, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { registerOverlayEscape } from "../lib/overlay";
-import { clampAxis } from "../lib/viewport";
+import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import {
   READER_BOUNDS,
   type ReaderAlign,
@@ -24,7 +17,6 @@ interface Props {
 }
 
 const POPOVER_WIDTH = 320;
-const VIEWPORT_MARGIN = 10;
 
 export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const { t } = useTranslation();
@@ -49,65 +41,14 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const resetReaderTypography = useUi((s) => s.resetReaderTypography);
   const resolvedMode = resolveMode(mode);
 
-  const [pos, setPos] = useState<{ left: number; top: number }>(() => ({
-    left: VIEWPORT_MARGIN,
-    top: 52,
-  }));
-
-  useLayoutEffect(() => {
-    const updatePosition = () => {
-      const anchor = anchorRef.current;
-      const pop = popRef.current;
-      if (!anchor) return;
-      const rect = anchor.getBoundingClientRect();
-      const width = pop?.offsetWidth || POPOVER_WIDTH;
-      const height = pop?.offsetHeight || 420;
-      const left = clampAxis(
-        rect.right - width,
-        width,
-        window.innerWidth,
-        VIEWPORT_MARGIN,
-      );
-      const top = clampAxis(
-        rect.bottom + 8,
-        height,
-        window.innerHeight,
-        VIEWPORT_MARGIN,
-      );
-      setPos({ left, top });
-    };
-    updatePosition();
-    window.addEventListener("resize", updatePosition);
-    const pop = popRef.current;
-    const ro =
-      typeof ResizeObserver !== "undefined" && pop
-        ? new ResizeObserver(updatePosition)
-        : null;
-    if (ro && pop) ro.observe(pop);
-    return () => {
-      window.removeEventListener("resize", updatePosition);
-      ro?.disconnect();
-    };
-  }, [anchorRef]);
-
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(() => {
-      onClose();
-      anchorRef.current?.focus();
-    });
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (popRef.current?.contains(target)) return;
-      if (anchorRef.current?.contains(target)) return;
-      onClose();
-    };
-    document.addEventListener("mousedown", onPointerDown, true);
-    return () => {
-      unregisterEscape();
-      document.removeEventListener("mousedown", onPointerDown, true);
-    };
-  }, [anchorRef, onClose]);
+  const pos = useAnchoredPopover({
+    open: true,
+    anchorRef,
+    popoverRef: popRef,
+    onClose,
+    fallbackWidth: POPOVER_WIDTH,
+    fallbackHeight: 420,
+  });
 
   const fontOptions: Array<{ value: ReaderFont; label: string }> = [
     { value: "serif", label: t("settings.reading.serif") },

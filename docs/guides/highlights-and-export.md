@@ -26,21 +26,24 @@ flowchart TB
     HL --> WALK["随机漫步（Random Walk）<br/>HighlightsView 无筛选时展示漫步卡片"]
 
     subgraph FSRS["FSRS-4.5 状态机与评分（目标保持率 0.9）"]
-        REVIEW --> RATE{"四档评分 review_highlight"}
+        REVIEW --> PREVIEW["preview_highlight_review<br/>评分前实时预览四档下次间隔"]
+        PREVIEW --> RATE{"四档评分 review_highlight"}
         RATE -->|"again"| S1["重学延迟 10 分钟<br/>state: learning / relearning · lapses + 1"]
         RATE -->|"hard / good / easy"| S2["更新 Stability & Difficulty（17 权重）<br/>计算下次间隔（1 天 - 3650 天）<br/>state: review"]
+        S1 -.->|"误点撤销"| UNDO["restore_highlight_review<br/>按快照原子回滚 FSRS 状态"]
+        S2 -.->|"误点撤销"| UNDO
         REVIEW -.->|"暂停开关"| SUSP["set_highlight_review_suspended<br/>移出每日复习队列与重温"]
     end
 
     subgraph Connectors["原生外部连接器（integrations.rs）"]
         HL --> NOTION["Notion（API 2022-06-28）<br/>NotionFieldMapping 映射<br/>单段 1900 字 · 每批 100 blocks · 429 重试 2 次"]
         HL --> SIYUAN["思源笔记 SiYuan（127.0.0.1:6806）<br/>Authorization: Token · 校验 code == 0<br/>笔记本列表 + /folder/stem 文档路径"]
-        HL --> ANKI["AnkiConnect（127.0.0.1:8765）<br/>addNotes v6 · 默认牌组 Papr · 模板 Basic"]
+        HL --> ANKI["AnkiConnect（127.0.0.1:8765）<br/>probe_ankiconnect 连通与牌组/模板探测<br/>canAddNotesWithErrorDetail → addNotes v6"]
     end
 
     subgraph OfflineExport["离线视觉与文档导出"]
-        HL --> POSTER["金句海报工作室（QuotePosterModal）<br/>2x Canvas 2D · 16 套模板 · 4 风格组<br/>3:4 / 1:1 / 16:9 · 复制或保存 PNG"]
-        ART["文章 / 学习指南 / 播客转写 / AI 对话"] --> DOC["A4 PDF 打印与 Markdown 导出<br/>exportDocument.ts"]
+        HL --> POSTER["金句海报工作室（QuotePosterModal）<br/>2x Canvas 2D · document.fonts 就绪等待<br/>16 套模板 · 3:4 / 1:1 / 16:9 · 多语言日期/标签"]
+        ART["文章 / 学习指南 / 播客转写 / AI 对话"] --> DOC["A4 PDF 打印与 Markdown 导出<br/>exportDocument.ts（多语言元信息 + 排版加固）"]
         ART --> IMG["文章图片复制 PNG / 本地保存<br/>imageActions.ts（Tauri 原生 + Web 回退）"]
     end
 ```
@@ -70,6 +73,9 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
   - `easy`（4）：轻松回忆，应用简单奖励因子 `W[16]`。
 - **四种卡片状态（`highlights.state`）**：`new`（未复习）、`learning`（初次学习中）、`review`（长期复习中）、`relearning`（遗忘重学中）。
 - **持久化字段**：每条划线独立记录 `stability`、`difficulty`（限制在 `[1.0, 10.0]`）、`reps`、`lapses`、`state`、`last_reviewed_at`、`due_at` 与 `review_suspended`。
+- **复习前间隔预览与一键撤销**：
+  - **`preview_highlight_review(id)`**：在用户点击评分按钮前只读推演 `again` / `hard` / `good` / `easy` 四档各自的下次复习间隔（`HighlightReviewPreview`），让评分按钮直接显示清晰的预估间隔而不写入数据库。
+  - **`restore_highlight_review(id, snapshot)`**：当用户误点评分时，基于提交前的 FSRS 状态快照在写事务内原子回滚 `stability`、`difficulty`、`reps`、`lapses`、`state`、`last_reviewed_at` 与 `due_at`，确保复习历史无损可撤销。
 - **暂停复习**：通过 `set_highlight_review_suspended(id, true)` 可将单条划线移出每日到期复习队列（`list_due_highlights`，默认拉取 `100` 条、支持 `1..=500`）与重温列表。
 - **随机漫步（Random Walk）**：在 `HighlightsView` 未激活筛选条件时，顶部自动展示随机漫步卡片，支持一键换一批（`shuffleWalk`）或点击直达原文章定位。
 
@@ -97,9 +103,15 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 
 ### 4.3 AnkiConnect 连接器
 
-- **默认本地端点**：`http://127.0.0.1:8765`（`ANKICONNECT_DEFAULT_ENDPOINT`，超时 `10s`）。
+- **默认本地端点**：`http://127.0.0.1:8765`（`ANKICONNECT_DEFAULT_ENDPOINT`，超时 `10s`；回环地址自动绕过系统代理 `no_proxy()`）。
 - **默认牌组与笔记类型**：牌组默认 **`Papr`**（`ANKICONNECT_DEFAULT_DECK`），笔记类型默认 **`Basic`**（`ANKICONNECT_DEFAULT_NOTE_TYPE`）。
-- **协议与去重反馈**：通过 `export_highlights_ankiconnect` 发送 AnkiConnect **`v6`** `addNotes` 批量请求（自动转义 HTML 并将换行转为 `<br>`），返回 `{ added, duplicates, total }` 明确区分新增与重复卡片数量。
+- **连通性探测与列表发现（`probe_ankiconnect`）**：在设置页点击测试或加载下拉选项时，依次调用 AnkiConnect v6 的 `version`、`deckNames` 与 `modelNames`，返回 `{ version, decks, noteTypes }`（按名称排序），便于直接选择已有牌组与笔记模板。
+- **预检与精准错误分类（`classify_ankiconnect_error`）**：`export_highlights_ankiconnect` 按 `createDeck` → `canAddNotesWithErrorDetail` → `addNotes` 流程执行（自动转义 HTML 并将换行转为 `<br>`），准确区分真正重复卡片与配置异常，并将上游错误归一化为本地化错误码：
+  - `ankiModelNotFound`：笔记类型/模板不存在（`model was not found` / `note type`）；
+  - `ankiDeckNotFound`：目标牌组不存在（`deck was not found`）；
+  - `ankiMissingFields`：必填字段缺失或模板字段不兼容（`empty` / `field`）；
+  - `ankiTimeout` / `ankiUnreachable` / `ankiInvalidResponse` / `ankiFailed`：超时、端口不可达、响应格式异常或其他错误。
+  - 最终返回 `{ added, duplicates, total }` 明确区分新增与重复卡片数量。
 
 ---
 
@@ -107,7 +119,8 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 
 在划线卡片点击生成海报即可打开 `QuotePosterModal`（`src/components/QuotePosterModal.tsx` + `src/lib/quotePosterCanvas.ts`）：
 
-- **高清离线渲染**：默认以 **`2x` Retina 分辨率**在本地 Canvas 2D 绘制，仅使用本地打包字体（`Newsreader Variable`、`Inter Tight Variable`、`JetBrains Mono Variable`、`Atkinson Hyperlegible`），零网络请求、无跨域污染。
+- **高清离线渲染与 Web 字体加固**：默认以 **`2x` Retina 分辨率**在本地 Canvas 2D 绘制，仅使用本地打包字体（`Newsreader Variable`、`Inter Tight Variable`、`JetBrains Mono Variable`、`Atkinson Hyperlegible`），绘制前主动等待 `document.fonts` 就绪以防首次导出退化为系统默认字体；零网络请求、无跨域污染。
+- **多语言本地化与排版加固**：海报内的日期格式、批注前缀与来源元信息随当前 UI 语言（中文 / 英文 / 日文）自动本地化，并针对 CJK 混排标点与长句折行做了宽度测量与截断保护，避免文字溢出画布或遮挡底部来源栏。
 - **16 套内置模板 × 4 大风格组**：
   - `paper`（纸张与印刷风）
   - `ink`（深色墨韵风）
@@ -132,7 +145,7 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 - `transcript`：播客带时间戳文稿转写
 - `ai-chat`：AI 对话记录
 
-后端对应注册 `export_article_markdown`、`export_a4_pdf`、`save_text_file`、`save_binary_file` 等 Tauri 命令。
+后端对应注册 `export_article_markdown`、`export_a4_pdf`、`save_text_file`、`save_binary_file` 等 Tauri 命令。导出的 A4 打印 HTML 与 Markdown 头部元数据（作者、来源、发布时间、分节标签与文档类型标题）均随当前界面语言自动本地化，并内联安全打印样式（固定页边距、代码块与引用块防跨页撕裂、字体回退链加固），保证中英文与日文长文档在导出 PDF 时排版稳定。
 
 ### 6.2 文章图片复制与本地保存（`src/lib/imageActions.ts`）
 
@@ -151,5 +164,6 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 | Notion 导出报 `notionRateLimited` | 触发 Notion API 速率限制且已耗尽 2 次自动重试 | 稍等数秒后重试；大批量导出划线时建议先按颜色或文章筛选后分批导出 |
 | Notion 数据库列表为空或找不到目标库 | Integration 未获得目标数据库的访问授权 | 在 Notion 中打开目标 Database → 右上角 `...` → `Connections` → 添加你创建的 Integration |
 | 思源笔记连接失败（`siyuanFailed`） | 思源未启动、端口非 `6806` 或 Token 不匹配 | 确认思源笔记已打开，核对端点地址（默认 `http://127.0.0.1:6806`）与「设置 → 关于」中的 API Token |
-| AnkiConnect 连接失败或全部计为 `duplicates` | Anki 桌面端未运行 / 未安装 AnkiConnect，或同一批划线已导入过目标牌组 | 启动 Anki 并确认插件监听 `127.0.0.1:8765`；`duplicates` 表示 Anki 已自动拦截重复卡片，避免重复制卡 |
+| AnkiConnect 报 `ankiUnreachable` / `ankiModelNotFound` / `ankiMissingFields` 或全部计为 `duplicates` | Anki 未启动或插件未监听 `127.0.0.1:8765`、所选笔记类型不存在或缺少 `Front`/`Back` 字段，或同一批划线已导入过目标牌组 | 先在设置页点击「测试连接（`probe_ankiconnect`）」验证端口并从探测出的 `decks` / `noteTypes` 中选择有效模板（如 `Basic`）；`duplicates` 表示 Anki 已通过 `canAddNotesWithErrorDetail` 自动拦截重复卡片 |
+| 复习评分误点导致排期跳变 | 误触 `again` 或 `easy` 改变了该划线的 FSRS 稳定性与下次到期日 | 立即点击界面撤销提示，调用 `restore_highlight_review` 按评分前快照原子回滚全部 FSRS 字段 |
 | 浏览器环境下复制图片失败 | 远端图片服务器未配置 CORS 头导致浏览器 Canvas/Clipboard 受限 | 在 Tauri 桌面端操作（走原生 Rust `copy_image` 绕过浏览器 CORS 限制），或改用「保存图片」 |
