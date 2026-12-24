@@ -57,7 +57,21 @@ pub(crate) fn sanitize_dedup_error(raw: &str) -> String {
             continue;
         }
         let lower = token.to_ascii_lowercase();
-        if lower == "bearer" || lower == "bearer:" {
+        // A scheme/header/key name whose value is the next whitespace-delimited
+        // token (`Authorization: Bearer <token>`, `x-api-key: <key>`).
+        // `authorization:` is covered by its `Bearer` suffix.
+        if matches!(
+            lower.as_str(),
+            "bearer"
+                | "bearer:"
+                | "api_key:"
+                | "apikey:"
+                | "api-key:"
+                | "x-api-key:"
+                | "access_token:"
+                | "token:"
+                | "key:"
+        ) {
             out.push_str(token);
             redact_next = true;
             continue;
@@ -82,7 +96,13 @@ pub(crate) fn sanitize_dedup_error(raw: &str) -> String {
 }
 
 fn redact_error_token(token: &str) -> String {
-    let lower = token.to_ascii_lowercase();
+    // JSON payloads quote keys and values (`"api_key":"sk-…"`), so match on a
+    // quote-free projection and redact in that projection — the redacted text
+    // is what gets logged anyway, and no quoting survives the flatten step.
+    let stripped: String = token.chars().filter(|c| *c != '"' && *c != '\'').collect();
+    let lower = stripped.to_ascii_lowercase();
+
+    // `key=value` (query strings, env-style assignments).
     for key_prefix in [
         "api_key=",
         "apikey=",
@@ -94,25 +114,53 @@ fn redact_error_token(token: &str) -> String {
     ] {
         if let Some(pos) = lower.find(key_prefix) {
             let value_start = pos + key_prefix.len();
-            if value_start < token.len() {
-                let mut result = token[..value_start].to_string();
-                let rest = &token[value_start..];
-                let value_end = rest
-                    .find(['&', ',', ';', '"', '\'', ')', '}', ']'])
-                    .unwrap_or(rest.len());
-                result.push_str("[REDACTED]");
-                result.push_str(&rest[value_end..]);
-                return result;
+            if value_start < stripped.len() {
+                return redact_value_at(&stripped, value_start, &['&', ',', ';', ')', '}', ']']);
             }
         }
     }
 
-    let trimmed = token.trim_matches(['"', '\'', '(', ')', '[', ']', '{', '}', ',', ';', '.', ':']);
-    if looks_like_secret_key(trimmed) {
-        return token.replacen(trimmed, "[REDACTED]", 1);
+    // `key: value` (header dumps, JSON payloads). A bare `key:` is handled by
+    // the caller, which redacts the following whitespace-delimited token.
+    for key_prefix in [
+        "api_key:",
+        "apikey:",
+        "api-key:",
+        "x-api-key:",
+        "access_token:",
+        "token:",
+        "key:",
+        "authorization:",
+    ] {
+        if let Some(pos) = lower.find(key_prefix) {
+            let value_start = pos + key_prefix.len();
+            if value_start >= stripped.len() {
+                return stripped;
+            }
+            return redact_value_at(&stripped, value_start, &[',', ';', ')', '}', ']']);
+        }
     }
 
-    token.to_string()
+    let trimmed = stripped.trim_matches(['(', ')', '[', ']', '{', '}', ',', ';', '.', ':']);
+    if looks_like_secret_key(trimmed) {
+        return stripped.replacen(trimmed, "[REDACTED]", 1);
+    }
+
+    stripped
+}
+
+/// Replace the value starting at `value_start` with `[REDACTED]`, stopping at
+/// the first delimiter in `stop` or at the end of the token.
+fn redact_value_at(value: &str, value_start: usize, stop: &[char]) -> String {
+    let rest = &value[value_start..];
+    if rest.is_empty() {
+        return value.to_string();
+    }
+    let mut out = value[..value_start].to_string();
+    out.push_str("[REDACTED]");
+    let tail_end = rest.find(stop).unwrap_or(rest.len());
+    out.push_str(&rest[tail_end..]);
+    out
 }
 
 fn looks_like_secret_key(s: &str) -> bool {
@@ -134,7 +182,9 @@ fn looks_like_secret_key(s: &str) -> bool {
 /// upstream rate-limit/5xx failure worth one short bounded retry.
 fn is_transient_stage2_error(err: &AppError) -> bool {
     match err {
-        AppError::Http(_) => true,
+        // Only genuinely transient transport failures retry: a DNS, TLS, or
+        // decoding error is deterministic, so retrying it just doubles the wait.
+        AppError::Http(e) => e.is_timeout() || e.is_connect(),
         AppError::Other(msg) => {
             let lower = msg.to_ascii_lowercase();
             lower.contains("ai api error 429")
@@ -1493,6 +1543,29 @@ mod tests {
         let truncated = sanitize_dedup_error(&long);
         assert_eq!(truncated.chars().count(), STAGE2_ERROR_MAX_CHARS);
         assert!(truncated.ends_with('…'));
+    }
+    #[test]
+    fn sanitize_dedup_error_redacts_header_and_json_assignments() {
+        // Header dump: `x-api-key: <key>`.
+        let header = sanitize_dedup_error("request failed (x-api-key: sk-header-value-12345)");
+        assert!(
+            !header.contains("sk-header-value-12345"),
+            "leaked: {header}"
+        );
+        assert!(header.contains("x-api-key: [REDACTED]"), "{header}");
+
+        // JSON body: `"api_key":"<key>"` collapses to `api_key:[REDACTED]`.
+        let json = sanitize_dedup_error("{\"error\":{\"api_key\":\"sk-json-value-98765\"}}");
+        assert!(!json.contains("sk-json-value-98765"), "leaked: {json}");
+        assert!(json.contains("[REDACTED]"), "{json}");
+
+        // Header name alone, value on the next token.
+        let split = sanitize_dedup_error("Authorization: Bearer sk-split-token-4242");
+        assert!(!split.contains("sk-split-token-4242"), "leaked: {split}");
+
+        // A value without a known secret prefix is still redacted by key.
+        let bare = sanitize_dedup_error("api_key: plainvalue12345");
+        assert!(!bare.contains("plainvalue12345"), "leaked: {bare}");
     }
 
     #[test]
