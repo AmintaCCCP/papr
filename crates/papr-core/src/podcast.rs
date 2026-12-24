@@ -108,19 +108,89 @@ pub fn parse_apple_podcasts_url(url: &Url) -> Option<ApplePodcastRef> {
     Some(ApplePodcastRef { id, country })
 }
 
+/// Build a canonical Apple Podcasts show URL (`https://podcasts.apple.com/{cc}/podcast/id{id}`).
+pub fn canonical_apple_podcasts_url(id: &str, country: Option<&str>) -> String {
+    match country
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        Some(cc) => format!("https://podcasts.apple.com/{cc}/podcast/id{id}"),
+        None => format!("https://podcasts.apple.com/podcast/id{id}"),
+    }
+}
+
+/// True when `raw_url` points at Xiaoyuzhou's `xyzfm.space` RSS hosting domain
+/// (e.g. `https://feed.xyzfm.space/49cgd8grgrnf`), which may enforce IP ACLs
+/// that redirect non-whitelisted clients to a 200 OK HTML 403 error page.
+pub fn is_xyzfm_feed_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "xyzfm.space" || lower.ends_with(".xyzfm.space")
+}
+
+/// Parsed result of an Apple Podcasts iTunes Lookup (`entity=podcastEpisode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplePodcastLookup {
+    /// Primary RSS `feedUrl` reported by iTunes, if present.
+    pub feed_url: Option<String>,
+    /// Canonical Xiaoyuzhou SSR podcast page (`https://www.xiaoyuzhoufm.com/podcast/<24-hex>`)
+    /// inferred from episode media URLs when the show is hosted on Xiaoyuzhou.
+    pub xiaoyuzhou_page_url: Option<String>,
+}
+
 /// Parse the `feedUrl` from an iTunes Lookup API JSON response.
 pub fn parse_itunes_lookup_feed_url(json: &str) -> Option<String> {
+    parse_itunes_lookup_target(json).and_then(|t| t.feed_url)
+}
+
+/// Parse both the RSS `feedUrl` and any Xiaoyuzhou podcast page fallback from
+/// an iTunes Lookup API JSON response (`entity=podcast` or `entity=podcastEpisode`).
+pub fn parse_itunes_lookup_target(json: &str) -> Option<ApplePodcastLookup> {
     let root: Value = serde_json::from_str(json).ok()?;
     let results = root.get("results")?.as_array()?;
+    let mut feed_url: Option<String> = None;
+    let mut xiaoyuzhou_page_url: Option<String> = None;
+
     for item in results {
-        if let Some(feed_url) = item.get("feedUrl").and_then(Value::as_str) {
-            let trimmed = feed_url.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        if feed_url.is_none() {
+            if let Some(u) = item
+                .get("feedUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                feed_url = Some(u.to_string());
             }
         }
+        if xiaoyuzhou_page_url.is_none() {
+            for field in ["episodeUrl", "previewUrl"] {
+                if let Some(pid) = item
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .and_then(extract_xiaoyuzhou_podcast_id_from_media_url)
+                {
+                    xiaoyuzhou_page_url = Some(canonical_xiaoyuzhou_url(&pid));
+                    break;
+                }
+            }
+        }
+        if feed_url.is_some() && xiaoyuzhou_page_url.is_some() {
+            break;
+        }
     }
-    None
+
+    if feed_url.is_none() && xiaoyuzhou_page_url.is_none() {
+        return None;
+    }
+    Some(ApplePodcastLookup {
+        feed_url,
+        xiaoyuzhou_page_url,
+    })
 }
 
 /// Build the ordered storefront fallback sequence for an Apple Podcasts lookup.
@@ -140,6 +210,56 @@ pub fn apple_storefront_sequence(preferred_country: Option<&str>) -> Vec<String>
     seq
 }
 
+/// Resolve an Apple Podcasts show ID to its RSS `feedUrl` and optional
+/// Xiaoyuzhou podcast page fallback via the iTunes Lookup API, trying the
+/// requested country first and falling back across major storefronts.
+pub async fn resolve_apple_podcasts_target(
+    client: &Client,
+    id: &str,
+    country: Option<&str>,
+) -> AppResult<ApplePodcastLookup> {
+    let countries = apple_storefront_sequence(country);
+    let mut best_without_fallback: Option<ApplePodcastLookup> = None;
+    let mut best_storefront: Option<String> = None;
+
+    for cc in countries {
+        let lookup_url = format!(
+            "https://itunes.apple.com/lookup?id={id}&entity=podcastEpisode&country={cc}&limit=3"
+        );
+        let Ok((bytes, ct, _)) = fetch::get(client, &lookup_url).await else {
+            continue;
+        };
+        let body = fetch::decode_html(&bytes, ct.as_deref());
+        let Some(target) = parse_itunes_lookup_target(&body) else {
+            continue;
+        };
+        let needs_xyz_fallback = target.xiaoyuzhou_page_url.is_none()
+            && target.feed_url.as_deref().is_some_and(is_xyzfm_feed_url);
+        if !needs_xyz_fallback {
+            return Ok(target);
+        }
+        if best_without_fallback.is_none() {
+            best_without_fallback = Some(target);
+            best_storefront = Some(cc);
+        }
+    }
+
+    if let Some(mut target) = best_without_fallback {
+        // Last-resort check: scrape the Apple Podcasts web page for an embedded
+        // Xiaoyuzhou podcast ID (for shows whose iTunes lookup omitted episodes).
+        let page_url = canonical_apple_podcasts_url(id, best_storefront.as_deref());
+        if let Ok((bytes, ct, _)) = fetch::get(client, &page_url).await {
+            let html = fetch::decode_html(&bytes, ct.as_deref());
+            if let Some(pid) = extract_xiaoyuzhou_podcast_id_from_text(&html) {
+                target.xiaoyuzhou_page_url = Some(canonical_xiaoyuzhou_url(&pid));
+            }
+        }
+        return Ok(target);
+    }
+
+    Err(AppError::code("podcastFeedNotFound"))
+}
+
 /// Resolve an Apple Podcasts show ID to its RSS `feedUrl` via iTunes Lookup API,
 /// trying the requested country first and falling back across major storefronts.
 pub async fn resolve_apple_podcasts_feed(
@@ -147,19 +267,11 @@ pub async fn resolve_apple_podcasts_feed(
     id: &str,
     country: Option<&str>,
 ) -> AppResult<String> {
-    let countries = apple_storefront_sequence(country);
-    for cc in countries {
-        let lookup_url =
-            format!("https://itunes.apple.com/lookup?id={id}&entity=podcast&country={cc}");
-        let Ok((bytes, ct, _)) = fetch::get(client, &lookup_url).await else {
-            continue;
-        };
-        let body = fetch::decode_html(&bytes, ct.as_deref());
-        if let Some(feed_url) = parse_itunes_lookup_feed_url(&body) {
-            return Ok(feed_url);
-        }
-    }
-    Err(AppError::code("podcastFeedNotFound"))
+    let target = resolve_apple_podcasts_target(client, id, country).await?;
+    target
+        .feed_url
+        .or(target.xiaoyuzhou_page_url)
+        .ok_or_else(|| AppError::code("podcastFeedNotFound"))
 }
 
 // ─────────────────────────── Ximalaya (喜马拉雅) ───────────────────────────
@@ -211,6 +323,75 @@ pub fn is_xiaoyuzhou_podcast_url(raw_url: &str) -> bool {
 /// Build the canonical Xiaoyuzhou podcast page URL for a 24-hex podcast ID.
 pub fn canonical_xiaoyuzhou_url(id: &str) -> String {
     format!("https://www.xiaoyuzhoufm.com/podcast/{id}")
+}
+
+fn is_24_hex(s: &str) -> bool {
+    s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract a 24-hex Xiaoyuzhou podcast ID from an episode media/tracking URL
+/// such as `https://dts-api.xiaoyuzhoufm.com/track/<pid>/<eid>/...`,
+/// `https://media.xyzcdn.net/<pid>/<file>.m4a`, or a direct podcast page URL.
+pub fn extract_xiaoyuzhou_podcast_id_from_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    if let Some(pid) = parse_xiaoyuzhou_podcast_id(&parsed) {
+        return Some(pid);
+    }
+
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    if host == "dts-api.xiaoyuzhoufm.com" || host.ends_with(".dts-api.xiaoyuzhoufm.com") {
+        // Common shape: `/track/<24-hex-pid>/<24-hex-eid>/media.xyzcdn.net/<24-hex-pid>/...`
+        if segments.len() >= 2
+            && segments[0].eq_ignore_ascii_case("track")
+            && is_24_hex(segments[1])
+        {
+            return Some(segments[1].to_ascii_lowercase());
+        }
+        // Fallback: unwrap redirect/embedded URL and inspect that.
+        let unwrapped = unwrap_xiaoyuzhou_audio_url(trimmed);
+        if unwrapped != trimmed {
+            if let Some(pid) = extract_xiaoyuzhou_podcast_id_from_media_url(&unwrapped) {
+                return Some(pid);
+            }
+        }
+    }
+
+    if host == "media.xyzcdn.net" || host.ends_with(".xyzcdn.net") {
+        if let Some(first) = segments.first().copied().filter(|s| is_24_hex(s)) {
+            return Some(first.to_ascii_lowercase());
+        }
+    }
+
+    None
+}
+
+/// Scan an HTML or text payload (such as an Apple Podcasts web page) for an
+/// embedded Xiaoyuzhou podcast ID (`xiaoyuzhoufm.com/podcast/<24-hex>` or
+/// `media.xyzcdn.net/<24-hex>/`).
+pub fn extract_xiaoyuzhou_podcast_id_from_text(text: &str) -> Option<String> {
+    for needle in ["xiaoyuzhoufm.com/podcast/", "media.xyzcdn.net/"] {
+        let mut search_from = 0;
+        while let Some(rel) = text[search_from..].find(needle) {
+            let start = search_from + rel + needle.len();
+            if let Some(candidate) = text.get(start..start + 24) {
+                let boundary_ok = text
+                    .as_bytes()
+                    .get(start + 24)
+                    .is_none_or(|b| !b.is_ascii_hexdigit());
+                if is_24_hex(candidate) && boundary_ok {
+                    return Some(candidate.to_ascii_lowercase());
+                }
+            }
+            search_from = start;
+        }
+    }
+    None
 }
 
 /// Unwrap Xiaoyuzhou `dts-api.xiaoyuzhoufm.com` tracking/proxy audio URLs to
@@ -482,7 +663,7 @@ pub fn parse_itunes_search_results(json: &str) -> AppResult<Vec<PodcastSearchRes
 
     let mut out = Vec::new();
     for item in results {
-        let Some(feed_url) = item
+        let Some(raw_feed_url) = item
             .get("feedUrl")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -490,13 +671,39 @@ pub fn parse_itunes_search_results(json: &str) -> AppResult<Vec<PodcastSearchRes
         else {
             continue;
         };
+        // `feed.xyzfm.space` (Xiaoyuzhou RSS hosting) enforces an IP ACL that
+        // redirects non-whitelisted clients to an HTTP 200 HTML 403 page. When
+        // iTunes also provides the show's Apple Podcasts ID / view URL, pass
+        // that canonical Apple Podcasts URL so `add_feed` can try the RSS feed
+        // and transparently fall back to the Xiaoyuzhou SSR page if blocked.
+        let feed_url = if is_xyzfm_feed_url(raw_feed_url) {
+            let apple_ref = item
+                .get("collectionViewUrl")
+                .or_else(|| item.get("trackViewUrl"))
+                .and_then(Value::as_str)
+                .and_then(|u| Url::parse(u.trim()).ok())
+                .and_then(|u| parse_apple_podcasts_url(&u));
+            if let Some(r) = apple_ref {
+                canonical_apple_podcasts_url(&r.id, r.country.as_deref())
+            } else if let Some(cid) = item
+                .get("collectionId")
+                .or_else(|| item.get("trackId"))
+                .and_then(Value::as_u64)
+            {
+                canonical_apple_podcasts_url(&cid.to_string(), None)
+            } else {
+                raw_feed_url.to_string()
+            }
+        } else {
+            raw_feed_url.to_string()
+        };
         let title = item
             .get("collectionName")
             .or_else(|| item.get("trackName"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(feed_url)
+            .unwrap_or(&feed_url)
             .to_string();
         let author = item
             .get("artistName")
@@ -532,7 +739,7 @@ pub fn parse_itunes_search_results(json: &str) -> AppResult<Vec<PodcastSearchRes
             title,
             author,
             artwork_url,
-            feed_url: feed_url.to_string(),
+            feed_url,
             genre,
             description,
             track_count,
@@ -1602,6 +1809,80 @@ mod tests {
         assert_eq!(items[0].feed_url, "https://atp.fm/rss");
         assert_eq!(items[0].track_count, Some(580));
         assert_eq!(items[0].genre.as_deref(), Some("Technology"));
+    }
+
+    #[test]
+    fn rewrites_xyzfm_search_result_to_apple_podcasts_url_and_extracts_xiaoyuzhou_fallback() {
+        assert!(is_xyzfm_feed_url("https://feed.xyzfm.space/49cgd8grgrnf"));
+        assert!(!is_xyzfm_feed_url("https://atp.fm/rss"));
+
+        // Reproduces the real iTunes search payload for "人民公园说AI".
+        let search = r#"{
+            "resultCount": 1,
+            "results": [
+                {
+                    "collectionId": 1716905432,
+                    "collectionName": "人民公园说AI",
+                    "artistName": "JustSayAI",
+                    "collectionViewUrl": "https://podcasts.apple.com/cn/podcast/%E4%BA%BA%E6%B0%91%E5%85%AC%E5%9B%AD%E8%AF%B4ai/id1716905432?uo=4",
+                    "feedUrl": "https://feed.xyzfm.space/49cgd8grgrnf",
+                    "artworkUrl600": "https://is1-ssl.mzstatic.com/image/thumb/cover.jpg",
+                    "primaryGenreName": "商务",
+                    "genres": ["商务", "播客", "科技"],
+                    "trackCount": 159
+                }
+            ]
+        }"#;
+        let items = parse_itunes_search_results(search).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "人民公园说AI");
+        assert_eq!(
+            items[0].feed_url,
+            "https://podcasts.apple.com/cn/podcast/id1716905432"
+        );
+
+        // Reproduces the iTunes `entity=podcastEpisode` lookup payload for id1716905432.
+        let lookup = r#"{
+            "resultCount": 2,
+            "results": [
+                {
+                    "wrapperType": "track",
+                    "collectionId": 1716905432,
+                    "feedUrl": "https://feed.xyzfm.space/49cgd8grgrnf"
+                },
+                {
+                    "wrapperType": "podcastEpisode",
+                    "feedUrl": "https://feed.xyzfm.space/49cgd8grgrnf",
+                    "episodeUrl": "https://dts-api.xiaoyuzhoufm.com/track/65257ff6e8ce9deaf70a65e9/6b26c6f0ee39310e2e053c80/media.xyzcdn.net/65257ff6e8ce9deaf70a65e9/nuSqMhFSEyKPlDXg8qWWV_CB4qqu.m4a"
+                }
+            ]
+        }"#;
+        let target = parse_itunes_lookup_target(lookup).expect("lookup should parse");
+        assert_eq!(
+            target,
+            ApplePodcastLookup {
+                feed_url: Some("https://feed.xyzfm.space/49cgd8grgrnf".into()),
+                xiaoyuzhou_page_url: Some(
+                    "https://www.xiaoyuzhoufm.com/podcast/65257ff6e8ce9deaf70a65e9".into()
+                ),
+            }
+        );
+
+        // Direct media.xyzcdn.net URL and HTML text extraction.
+        assert_eq!(
+            extract_xiaoyuzhou_podcast_id_from_media_url(
+                "https://media.xyzcdn.net/65257ff6e8ce9deaf70a65e9/ep.m4a"
+            )
+            .as_deref(),
+            Some("65257ff6e8ce9deaf70a65e9")
+        );
+        assert_eq!(
+            extract_xiaoyuzhou_podcast_id_from_text(
+                r#"<a href="https://www.xiaoyuzhoufm.com/podcast/65257ff6e8ce9deaf70a65e9">show</a>"#
+            )
+            .as_deref(),
+            Some("65257ff6e8ce9deaf70a65e9")
+        );
     }
 
     #[test]
