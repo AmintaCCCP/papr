@@ -72,6 +72,13 @@ Great writing deserves a calm, comfortable page. Papr polishes typography, theme
 - **Tailored Typography & Bilingual Reading** — Adjust font size, line height, and reading width live, and pick any installed system font on desktop. Switch seamlessly between *Original*, *Bilingual*, and *Translation* (powered by keyless Google, Bing/Edge or DeepL, plus DeepSeek via an LLM provider), complete with syntax highlighting, math formulas, an article outline (TOC), and a reading progress bar.
 - **Upgraded Full-Text Extraction** — Enhanced native extraction handles modern Streaming SSR pages, community discussion threads (Hacker News, Reddit, GitHub, X), and academic LaTeX & footnotes. For complex JS-heavy sites, you can opt into the local **`webxtract` fallback engine** in Settings.
 
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/curated-themes-preview.webp" alt="Seamless multi-strip preview of the 5 curated themes: Ink Workbench, Frosted Bento, Broadsheet Print, Botanical Study, and Obsidian Nocturne" /></td>
+    <td width="50%"><img src="assets/screenshot/eink-reading-mode.webp" alt="Standalone 300 PPI Carta E-Ink reading mode with ambient lighting and frontlight control popover" /></td>
+  </tr>
+</table>
+
 ---
 
 ### 2. Podcasts, Video & Natural Read-Aloud
@@ -98,18 +105,18 @@ Let AI quiet the noise and merge duplicate coverage so your attention goes to th
 - **AI Dedup & Digest Management** — Automatically cluster and merge overlapping unread stories (including across languages) into one lossless read while marking originals read with full undo. Manage merged digests cleanly with **manual deletion, batch cleanup, and opt-in auto-retention policies** (starred, read-later, and highlighted digests are always protected).
 - **Topics, Semantic Search & Global AI Assistant** — Zero-LLM local Topic categorization with 14/30-day timelines, hybrid CJK + semantic search, a persistent AI Assistant sidebar with cross-library search, zero-key **Ollama** support, and monthly spend guardrails.
 
-<p align="center">
-  <img src="assets/screenshot/briefing-schedules.webp" alt="Scheduled AI Briefings with missed-day backfill, outbound delivery logs, and spoken audio export" width="840" />
-</p>
-
 <table>
   <tr>
-    <td width="50%"><img src="assets/screenshot/bulk-triage.webp" alt="Article list bulk triage toolbar" /></td>
-    <td width="50%"><img src="assets/screenshot/aiMerge.png" alt="AI Dedup: smart merge of similar articles" /></td>
+    <td width="50%"><img src="assets/screenshot/ai-briefing.webp" alt="AI Daily Briefing with themed takeaways, clickable citations, highlight resurface, and spoken audio export" /></td>
+    <td width="50%"><img src="assets/screenshot/briefing-schedules.webp" alt="Scheduled AI Briefings modal with daily/weekly plans, missed-day backfill, and Webhook / email delivery" /></td>
   </tr>
   <tr>
-    <td width="50%"><img src="assets/screenshot/copilot.png" alt="Global AI Assistant sidebar" /></td>
-    <td width="50%"><img src="assets/screenshot/summaryTimeline.png" alt="Timeline batch summary" /></td>
+    <td width="50%"><img src="assets/screenshot/bulk-triage.webp" alt="Article list bulk triage toolbar" /></td>
+    <td width="50%"><img src="assets/screenshot/ai-merge.webp" alt="AI Dedup: smart merge of similar articles" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/copilot.webp" alt="Global AI Assistant sidebar" /></td>
+    <td width="50%"><img src="assets/screenshot/summary-timeline.webp" alt="Timeline batch summary" /></td>
   </tr>
 </table>
 
@@ -131,7 +138,7 @@ Great ideas shouldn't vanish once you close an article. Turn daily reading into 
 </table>
 
 <p align="center">
-  <img src="assets/screenshot/integration.png" alt="11 built-in export connectors and custom webhooks" width="760" />
+  <img src="assets/screenshot/integration.webp" alt="11 built-in export connectors and custom webhooks" width="760" />
 </p>
 
 ---
@@ -253,6 +260,9 @@ gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
 Looking for step-by-step setup or deeper reference material? Explore the guides:
 
 - **Feature Guides**
+  - [4-Layer AI Triage Criteria, Adaptive Revote & Dedup Retention (ZH)](docs/guides/triage-and-dedup.md)
+  - [5-Stage Native Extraction, `webxtract` Fallback & URL Normalization (ZH)](docs/guides/extraction-and-sources.md)
+  - [Curated Themes & 300 PPI E-Ink Reading Mode (ZH)](docs/guides/themes-and-eink.md)
   - [Scheduled AI Briefings, Outbound Delivery & Spoken Audio](docs/guides/briefing-and-audio.md)
   - [Zero-Server WebDAV & Cloud-Folder Delta Sync](docs/guides/cloud-sync.md)
   - [FSRS Highlight Review, Notion / SiYuan / Anki & Offline Export](docs/guides/highlights-and-export.md)

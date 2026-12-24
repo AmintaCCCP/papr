@@ -14,7 +14,8 @@ with one click.
   desktop app does when a site does not declare a `<link>` tag:
   - **YouTube**: `/channel/UC...`, `/playlist?list=...`, and vanity/video pages
     (`/@handle`, `/c/...`, `/user/...`, `/watch`) resolved by extracting the
-    `UC...` channel ID from page HTML.
+    `UC...` channel ID from page HTML, with localized fallback titles
+    (`youtubeChannelTitle` / `youtubePlaylistTitle`).
   - **Reddit**: `/r/<subreddit>` and its `hot`, `new`, `top`, and `rising`
     listings (`/.rss`).
   - **Mastodon**: single-segment `/@handle` profiles, gated on verified
@@ -25,10 +26,18 @@ with one click.
 - **Per-tab toolbar badge** — paints the detected feed count on the toolbar
   icon (Editorial Quiet palette: `#A94A2B` background, `#FFFEFA` text) with
   localized hover tooltips.
-- **Adaptive, localized popup** — supports light and dark themes
-  (`prefers-color-scheme: dark`), displays a source badge (`feed.kind`, e.g.
-  `youtube`, `reddit`, `mastodon`) for non-declared feeds, and renders localized
-  UI strings in English, Simplified Chinese, and Japanese.
+- **Adaptive, localized popup & graded empty states** — supports light and dark
+  themes (`prefers-color-scheme: dark`), displays a source badge (`feed.kind`,
+  e.g. `youtube`, `reddit`, `mastodon`) for non-declared feeds, renders
+  localized UI strings in English, Simplified Chinese, and Japanese, and
+  distinguishes four graded empty states when no feeds are listed:
+  - `empty`: page scanned cleanly with no feeds found.
+  - `reload`: content script not yet attached (e.g. tab opened before install)
+    — shows a one-click **Reload page** action.
+  - `unknown`: transient messaging/runtime failure — also offers a one-click
+    **Reload page** recovery button.
+  - `restricted`: browser-internal or restricted pages (`chrome://`,
+    `about:`, extension stores) where content scripts cannot run.
 
 ## How "Subscribe in Papr" & "Copy URL" work
 
@@ -46,21 +55,27 @@ Each detected feed in the popup offers two actions:
   confirmation state with a checkmark icon for `2500ms` before resetting.
   The Papr desktop app registers `papr://`; opening the link focuses Papr and
   prefills its **Add feed** dialog (Papr must be installed and launched at least
-  once for the OS to register the scheme).
+  once for the OS to register the scheme). After triggering a handoff, the
+  popup reveals a `#handoff-hint` guidance banner explaining how to handle the
+  OS protocol prompt or fall back to copying the URL.
 
 - **Copy URL** — fallback when the desktop handler is unavailable or you want
   the raw feed URL. `copyText()` uses `navigator.clipboard.writeText()` first
   and falls back to a read-only offscreen `<textarea>` with
   `document.execCommand("copy")`, showing a **Copied** confirmation state for
-  `1500ms`.
+  `1500ms`. If both clipboard paths fail, the button surfaces localized error
+  feedback (`.is-error` class and `copyUrlFailed` message) instead of failing
+  silently.
 
 ## Internationalization (i18n)
 
 - `manifest.json` sets `"default_locale": "en"` and uses MV3 message
   placeholders (`__MSG_extName__`, `__MSG_extDescription__`,
   `__MSG_actionDefaultTitle__`).
-- `_locales/{en,zh_CN,ja}/messages.json` provide complete 15-key translations
-  for English, Simplified Chinese, and Japanese.
+- `_locales/{en,zh_CN,ja}/messages.json` provide complete 27-key translations
+  for English, Simplified Chinese, and Japanese (covering toolbar tooltips,
+  popup actions, `#handoff-hint`, `copyUrlFailed`, all four graded empty
+  states, and YouTube `youtubeChannelTitle` / `youtubePlaylistTitle` labels).
 - `popup.js` localizes static `[data-i18n]` elements and dynamic strings via
   `chrome.i18n.getMessage` with English fallbacks.
 - `src/background.js` formats localized toolbar tooltips using `badgeTitleOne`,
@@ -130,9 +145,9 @@ extension/
   package.json             Marks plain .js scripts as CommonJS for Node/Vitest (ignored by browsers)
   popup.html / popup.js    Toolbar popup UI (light/dark theme, hidden-iframe handoff, Copy URL, i18n)
   _locales/
-    en/messages.json       English UI strings (15 keys)
-    zh_CN/messages.json    Simplified Chinese UI strings (15 keys)
-    ja/messages.json       Japanese UI strings (15 keys)
+    en/messages.json       English UI strings (27 keys)
+    zh_CN/messages.json    Simplified Chinese UI strings (27 keys)
+    ja/messages.json       Japanese UI strings (27 keys)
   src/
     detect.js              Pure feed-detection logic (classic script + CommonJS dual-mode)
     content.js             DOM scanning, per-URL cache, SPA invalidation & pagehide cleanup
@@ -158,10 +173,12 @@ Vitest configuration (`vitest.config.ts`, pattern `extension/test/**/*.test.{js,
   discovery rules.
 - `extension/test/extension.test.ts` — `@vitest-environment jsdom` integration
   tests covering the `manifest.json` zero-permission and `default_locale`
-  guardrails, `_locales/{en,zh_CN,ja}` key parity, `background.js` badge reset
-  and localized tooltips, `content.js` SPA invalidation and Mastodon signal
-  forwarding, and `popup.js` hidden-iframe handoff, `2500ms` button reset,
-  `Copy URL` fallback, and i18n rendering.
+  guardrails, `_locales/{en,zh_CN,ja}` 27-key parity, `background.js` badge
+  reset and localized tooltips, `content.js` SPA invalidation and Mastodon
+  signal forwarding, and `popup.js` hidden-iframe handoff, `#handoff-hint`
+  guidance, `2500ms` button reset, `Copy URL` fallback & `.is-error` /
+  `copyUrlFailed` feedback, all four graded empty states (`empty`, `reload`,
+  `unknown`, `restricted`), and i18n rendering.
 
 ```sh
 pnpm test                             # run the full repository test suite
