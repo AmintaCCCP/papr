@@ -9,10 +9,14 @@
    Higher selector specificity ensures E-Ink cleanly overrides both light and
    dark palette presets while active.
    ============================================================================ */
-:root[data-eink="on"],
-:root[data-eink="on"][data-palette],
-:root[data-eink="on"][data-mode="dark"],
-:root[data-eink="on"][data-palette][data-mode="dark"] {
+:root[data-palette="paper"][data-eink="on"],
+:root[data-palette="frost"][data-eink="on"],
+:root[data-palette="contrast"][data-eink="on"],
+:root[data-palette="ink-workbench"][data-eink="on"],
+:root[data-palette="frosted-bento"][data-eink="on"],
+:root[data-palette="broadsheet-print"][data-eink="on"],
+:root[data-palette="botanical-study"][data-eink="on"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"] {
   color-scheme: light;
 
   /* Default: Window Daylight high-reflectance stone-paper */
@@ -28,6 +32,18 @@
   --eink-hair-strong: rgba(13, 15, 13, 0.3);
   --eink-control-border: rgba(13, 15, 13, 0.58);
   --eink-hover: rgba(13, 15, 13, 0.055);
+
+  /* Ambient preset preview swatches (see `.eink-preset-swatch`). */
+  --eink-swatch-window: linear-gradient(135deg, #f8faf6 0%, #e7ebe3 100%);
+  --eink-swatch-sunlight: linear-gradient(135deg, #ffffff 0%, #f1f3ec 100%);
+  --eink-swatch-lamp: linear-gradient(135deg, #fbf4e3 0%, #ebdec2 100%);
+  /* Runtime-driven frontlight/grain layer opacities. `applyEinkToDom` writes
+     them onto `:root`; declaring them here keeps the layer rules token-only. */
+  --eink-grain-opacity: 0.052;
+  --eink-boost-opacity: 0;
+  --eink-dim-opacity: 0;
+  --eink-warm-opacity: 0;
+  --eink-cool-opacity: 0;
   --eink-selected: rgba(13, 15, 13, 0.1);
   --eink-accent: #121512;
   --eink-accent-soft: rgba(13, 15, 13, 0.09);
@@ -121,10 +137,14 @@
    ============================================================================ */
 
 /* Preset A: Window Daylight (通透浅石白) */
-:root[data-eink="on"][data-eink-ambient="window"],
-:root[data-eink="on"][data-eink-ambient="window"][data-palette],
-:root[data-eink="on"][data-eink-ambient="window"][data-mode="dark"],
-:root[data-eink="on"][data-eink-ambient="window"][data-palette][data-mode="dark"] {
+:root[data-palette="paper"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="frost"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="contrast"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="ink-workbench"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="frosted-bento"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="broadsheet-print"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="botanical-study"][data-eink="on"][data-eink-ambient="window"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"][data-eink-ambient="window"] {
   --eink-paper: #eff1ec;
   --eink-panel: #e6e9e2;
   --eink-panel-2: #f4f6f1;
@@ -136,10 +156,14 @@
 }
 
 /* Preset B: Outdoor Sunlight (高反射日光纸白) */
-:root[data-eink="on"][data-eink-ambient="sunlight"],
-:root[data-eink="on"][data-eink-ambient="sunlight"][data-palette],
-:root[data-eink="on"][data-eink-ambient="sunlight"][data-mode="dark"],
-:root[data-eink="on"][data-eink-ambient="sunlight"][data-palette][data-mode="dark"] {
+:root[data-palette="paper"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="frost"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="contrast"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="ink-workbench"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="frosted-bento"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="broadsheet-print"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="botanical-study"][data-eink="on"][data-eink-ambient="sunlight"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"][data-eink-ambient="sunlight"] {
   --eink-paper: #f6f7f2;
   --eink-panel: #eceee7;
   --eink-panel-2: #fafbf7;
@@ -151,10 +175,14 @@
 }
 
 /* Preset C: Warm Desk Lamp (3200K 高亮通透暖纸白) */
-:root[data-eink="on"][data-eink-ambient="lamp"],
-:root[data-eink="on"][data-eink-ambient="lamp"][data-palette],
-:root[data-eink="on"][data-eink-ambient="lamp"][data-mode="dark"],
-:root[data-eink="on"][data-eink-ambient="lamp"][data-palette][data-mode="dark"] {
+:root[data-palette="paper"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="frost"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="contrast"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="ink-workbench"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="frosted-bento"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="broadsheet-print"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="botanical-study"][data-eink="on"][data-eink-ambient="lamp"],
+:root[data-palette="obsidian-nocturne"][data-eink="on"][data-eink-ambient="lamp"] {
   --eink-paper: #f5eedc;
   --eink-panel: #ece3cd;
   --eink-panel-2: #f9f3e4;
@@ -337,7 +365,7 @@
 
 /* Microcapsule paper grain (inline SVG feTurbulence) */
 .eink-layer-grain {
-  opacity: var(--eink-grain-opacity, 0.052);
+  opacity: var(--eink-grain-opacity);
   mix-blend-mode: multiply;
 }
 
@@ -400,29 +428,29 @@
 
 /* Frontlight brightness boost (when brightness > 75%) */
 .eink-layer-boost {
-  background: var(--eink-boost-color, #ffffff);
-  opacity: var(--eink-boost-opacity, 0);
+  background: var(--eink-boost-color);
+  opacity: var(--eink-boost-opacity);
   mix-blend-mode: soft-light;
 }
 
 /* Frontlight brightness attenuation (when brightness < 75%) */
 .eink-layer-dim {
-  background: var(--eink-dim-color, #202420);
-  opacity: var(--eink-dim-opacity, 0);
+  background: var(--eink-dim-color);
+  opacity: var(--eink-dim-opacity);
   mix-blend-mode: multiply;
 }
 
 /* Frontlight warmth tint (warmth > 30%) */
 .eink-layer-warm {
-  background: var(--eink-warm-color, #d99b43);
-  opacity: var(--eink-warm-opacity, 0);
+  background: var(--eink-warm-color);
+  opacity: var(--eink-warm-opacity);
   mix-blend-mode: multiply;
 }
 
 /* Frontlight cool daylight tint (warmth < 30%) */
 .eink-layer-cool {
-  background: var(--eink-cool-color, #bfd6ea);
-  opacity: var(--eink-cool-opacity, 0);
+  background: var(--eink-cool-color);
+  opacity: var(--eink-cool-opacity);
   mix-blend-mode: multiply;
 }
 
@@ -600,18 +628,19 @@
   border-radius: 4px;
   border: 1px solid var(--hair-strong);
   display: block;
+  background: var(--eink-swatch-bg);
 }
 
 .eink-preset-swatch[data-swatch="window"] {
-  background: linear-gradient(135deg, #f8faf6 0%, #e7ebe3 100%);
+  --eink-swatch-bg: var(--eink-swatch-window);
 }
 
 .eink-preset-swatch[data-swatch="sunlight"] {
-  background: linear-gradient(135deg, #ffffff 0%, #f1f3ec 100%);
+  --eink-swatch-bg: var(--eink-swatch-sunlight);
 }
 
 .eink-preset-swatch[data-swatch="lamp"] {
-  background: linear-gradient(135deg, #fbf4e3 0%, #ebdec2 100%);
+  --eink-swatch-bg: var(--eink-swatch-lamp);
 }
 
 .eink-range {

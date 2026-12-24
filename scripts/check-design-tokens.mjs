@@ -18,7 +18,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STYLES_PATH = path.join(ROOT, "src/styles.css");
-const EXTRA_STYLES_PATHS = [path.join(ROOT, "src/themePresets.css")];
+const EXTRA_STYLES_PATHS = [
+  path.join(ROOT, "src/themePresets.css"),
+  path.join(ROOT, "src/einkMode.css"),
+];
 const SRC_DIR = path.join(ROOT, "src");
 
 // Valid CSS hex color lengths: #RGB, #RGBA, #RRGGBB, #RRGGBBAA. Requiring a
@@ -343,7 +346,14 @@ function stripTsComments(source) {
   return out.join("");
 }
 
-/** Return true if a CSS selector targets only theme/mode/palette/density token roots. */
+/** Theme-root attributes whose value-constrained blocks may declare raw colour
+ *  tokens (`[data-mode="dark"]`, `[data-palette="paper"]`, the E-Ink overlay's
+ *  `[data-eink-ambient="sunlight"]`, …). Anything else outside these roots must
+ *  go through `var(--token)`. */
+const THEME_ROOT_ATTRS = "mode|palette|density|eink|eink-ambient";
+
+/** Return true if a CSS selector targets only theme/mode/palette/density/eink
+ *  token roots. */
 function isThemeDefinitionSelector(selector) {
   const parts = selector
     .split(",")
@@ -351,7 +361,9 @@ function isThemeDefinitionSelector(selector) {
     .filter(Boolean);
   if (parts.length === 0) return false;
   return parts.every((part) =>
-    /^(?::root|\[data-(?:mode|palette|density)=["'][^"']+["']\])+$/.test(part),
+    new RegExp(
+      `^(?::root|\\[data-(?:${THEME_ROOT_ATTRS})=["'][^"']+["']\\])+$`,
+    ).test(part),
   );
 }
 
