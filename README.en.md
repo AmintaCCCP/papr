@@ -69,7 +69,7 @@ Great writing deserves a calm, comfortable page. Papr polishes typography, theme
 
 - **8 Built-in Visual Themes with Interactive Preview** — Alongside the 3 classic base themes (*Paper*, *Frost*, *Contrast*), explore **5 curated multi-dimensional theme presets** — **Ink Workbench**, **Frosted Bento**, **Broadsheet Print**, **Botanical Study**, and **Obsidian Nocturne** — each supporting light/dark modes with a live visual preview panel in Settings.
 - **Optional E-Ink Reading Mode** — Overlay a **300 PPI Carta paper texture & optical layer** without changing your main theme. Choose from **3 ambient lighting presets** (*Window*, *Sunlight*, *Desk Lamp*), fine-tune **frontlight brightness and cool-to-warm color temperature**, and optionally render images in **matte monochrome**.
-- **Tailored Typography & Bilingual Reading** — Adjust font size, line height, and reading width live, and pick any installed system font on desktop. Switch seamlessly between *Original*, *Bilingual*, and *Translation* (powered by keyless Google, Bing/Edge, or DeepSeek translation), complete with syntax highlighting, math formulas, an article outline (TOC), and a reading progress bar.
+- **Tailored Typography & Bilingual Reading** — Adjust font size, line height, and reading width live, and pick any installed system font on desktop. Switch seamlessly between *Original*, *Bilingual*, and *Translation* (powered by keyless Google, Bing/Edge or DeepL, plus DeepSeek via an LLM provider), complete with syntax highlighting, math formulas, an article outline (TOC), and a reading progress bar.
 - **Upgraded Full-Text Extraction** — Enhanced native extraction handles modern Streaming SSR pages, community discussion threads (Hacker News, Reddit, GitHub, X), and academic LaTeX & footnotes. For complex JS-heavy sites, you can opt into the local **`webxtract` fallback engine** in Settings.
 
 ---
@@ -78,7 +78,7 @@ Great writing deserves a calm, comfortable page. Papr polishes typography, theme
 
 Go beyond text — listen, watch, and study in one unified workspace:
 
-- **Podcast Discovery, Chapters & Study Workspace** — Search and subscribe via Apple Podcasts, Xiaoyuzhou, Ximalaya, or direct RSS links. Jump through structured RSS chapters, download episodes for offline listening, click timestamped transcripts to seek, toggle one-click bilingual subtitles, and generate AI **Episode Guides** and **Deep Read** study notes.
+- **Podcast Discovery, Chapters & Study Workspace** — Search Apple Podcasts, or paste an Apple Podcasts, Xiaoyuzhou, or Ximalaya link (or a direct RSS feed). Jump through structured RSS chapters, download episodes for offline listening, click timestamped transcripts to seek, toggle one-click bilingual subtitles, and generate AI **Episode Guides** and **Deep Read** study notes.
 - **Local & Cloud ASR Transcription** — Official `<podcast:transcript>` files are always used first. When a show lacks a transcript, transcribe on demand using **on-device local ASR** by default (audio never leaves your machine) or switch to cloud presets including Doubao, SiliconFlow, Groq, OpenAI, or custom endpoints.
 - **Read-Aloud & Cloud TTS** — Listen to any article with free built-in Web Speech read-aloud, or connect **Cloud TTS / Fish Audio** for natural, expressive narration with smooth loading feedback and reliable recovery.
 - **YouTube Watch & Read** — Automatically extracts video captions for full-text search and AI summaries, displays an inline click-to-seek transcript bar inside the reader, and docks a mini-player as you scroll.
@@ -157,7 +157,7 @@ Whether you're at your desk, commuting, or offline on a flight, your reading sta
 
 From blogs and newsletters to social feeds, preprints, and custom scripts, gather everything you follow in one place:
 
-- **Smarter URL Discovery & 8-Tab Add Source** — Paste almost any link to subscribe: built-in URL normalizers for **Bluesky, GitHub, ArXiv, Bilibili**, YouTube, Reddit, Mastodon, X (including long-form Articles), Xiaohongshu, Kuaishou, and podcasts. Turn feedless pages into feeds with the visual **HTML CSS selector builder** or **sandboxed local custom scripts**, run the built-in **local RSSHub engine** (4,000+ routes), or import OPML and Folo shared lists.
+- **Smarter URL Discovery & 8-Tab Add Source** — Paste almost any link to subscribe: built-in URL normalizers for **Bluesky, GitHub, ArXiv, Bilibili**, YouTube, Reddit, Mastodon, X (including long-form Articles), Xiaohongshu, Kuaishou, and podcasts. Turn feedless pages into feeds with the visual **HTML CSS selector builder** or **sandboxed local custom scripts**, run the built-in **local RSSHub engine** (4,000 routes), or import OPML and Folo shared lists.
 - **Feed Health Auditor & Rule Engine** — Spot failing, lagging, dormant, and high-noise feeds in one view and clean them up in bulk. Automate tagging, auto-translate/summarize, desktop notifications, webhooks, and **timed mute rules** (with undo) using the When / Then rule engine.
 - **Connect Your AI Tools (MCP & CLI)** — One-click setup in **Settings → Integrations → AI Clients (MCP)** for **Claude Desktop, Cursor, Windsurf, Claude Code, Codex, and OpenCode** over `stdio` or local Streamable HTTP (read-only by default), alongside the token-efficient `papr` CLI and on-demand `papr-rss` Agent Skill.
 
@@ -288,6 +288,10 @@ cargo build --release -p papr-cli
 Quality checks & tests (CI parity):
 
 ```sh
+# Script checks & tests
+python3 scripts/check-workflow-pinning.py
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
 # Frontend checks & tests
 pnpm check && pnpm check:tokens && pnpm build && pnpm test
 

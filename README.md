@@ -69,7 +69,7 @@
 
 - **8 套内置视觉主题与可视化预览** —— 除「暖纸 / 霜白 / 高对比」3 套经典主题外，新增 **5 套精选风格主题**：**素墨工坊**、**浮光玻璃**、**古典刊物**、**森息笔记**与**暗夜书斋**，均支持浅色/深色适配并在设置中提供实时可视化预览面板。
 - **独立可选墨水屏阅读模式** —— 一键叠加 **300 PPI Carta 纸感光学层**，无需切换主主题即可获得纸质书般的柔和观感；提供 **窗边自然光 / 户外阳光 / 暖光台灯** 三档环境光、**前光亮度与冷暖色温双滑块**，以及可选的**图片哑光黑白**模式。
-- **精致排版与双语对照** —— 实时调节字号、行高、栏宽并直接选用本机系统字体；一键切换「原文 / 双语 / 译文」（内置 Google、Bing/Edge 免 Key 翻译与 DeepSeek）；自带代码高亮、数学公式渲染、文章目录与阅读进度条。
+- **精致排版与双语对照** —— 实时调节字号、行高、栏宽并直接选用本机系统字体；一键切换「原文 / 双语 / 译文」（内置 Google、Bing/Edge 免 Key 翻译、DeepL，以及可接入 DeepSeek 的 LLM）；自带代码高亮、数学公式渲染、文章目录与阅读进度条。
 - **更强大的正文提取** —— 升级原生提取规则，优雅处理现代流式 SSR 网页、HN / Reddit / GitHub / X 社区讨论帖以及学术公式与脚注；面对复杂 JS 网页时，还可在设置中按需启用本地 **`webxtract` 兜底引擎**。
 
 ---
@@ -78,7 +78,7 @@
 
 不止于文字——把播客、YouTube 视频与长文朗读融进同一个边听边学的空间：
 
-- **播客发现、章节与听读一体** —— 内置 Apple Podcasts、小宇宙、喜马拉雅等链接解析与搜索；支持结构化 RSS 章节点击跳转、单集音频离线下载缓存、时间轴文稿同步、一键双语字幕，以及 AI 生成的 **单集导览（Episode Guide）** 与 **深度精读（Deep Read）**。
+- **播客发现、章节与听读一体** —— 支持搜索 Apple Podcasts，或粘贴 Apple Podcasts、小宇宙、喜马拉雅链接；支持结构化 RSS 章节点击跳转、单集音频离线下载缓存、时间轴文稿同步、一键双语字幕，以及 AI 生成的 **单集导览（Episode Guide）** 与 **深度精读（Deep Read）**。
 - **本地与云端语音转文字（ASR）** —— 优先读取节目自带字幕；没有官方文稿时，默认可在本地端侧离线转写（音频不出本机），也可按需切换豆包、硅基流动、Groq、OpenAI 等云端转写服务。
 - **文章朗读与云端 TTS** —— 内置免费的浏览器语音朗读，同时支持 **Cloud TTS / Fish Audio** 高自然度云端朗读，提供流畅的加载反馈与异常恢复，通勤或护眼时也能「听」完长文。
 - **YouTube 边看边读** —— 自动提取视频字幕并纳入全文搜索与 AI 总结，阅读器内直接展开可点击跳转的内联文稿栏，向下滚动时自动切换为停靠迷你播放器。
@@ -157,9 +157,9 @@
 
 从传统博客到社交媒体、论文预印本与自定义脚本，用一套工具收拢你关心的所有信息源：
 
-- **更聪明的网址识别与八标签添加源** —— 直接粘贴链接即可订阅：内置 **Bluesky、GitHub、ArXiv、Bilibili**、YouTube、Reddit、Mastodon、X（含长文）、小红书、快手与各大播客平台的智能识别；无 RSS 网站可用可视化 **CSS 选择器抓源**或**沙盒化本地自定义脚本**；同时内置本地 **RSSHub 引擎**（收录 4,000+ 路由），并支持 OPML 与 Folo 分享列表导入。
+- **更聪明的网址识别与八标签添加源** —— 直接粘贴链接即可订阅：内置 **Bluesky、GitHub、ArXiv、Bilibili**、YouTube、Reddit、Mastodon、X（含长文）、小红书、快手与各大播客平台的智能识别；无 RSS 网站可用可视化 **CSS 选择器抓源**或**沙盒化本地自定义脚本**；同时内置本地 **RSSHub 引擎**（收录 4,000 条路由），并支持 OPML 与 Folo 分享列表导入。
 - **订阅源健康审计与自动化规则** —— 自动监控失效、滞后、休眠与高噪订阅源并集中一键清理；通过 **When / Then 规则引擎**实现自动打标、自动翻译/摘要、桌面通知、Webhook 触发以及带撤销保护的**限时屏蔽**。
-- **一键接入 AI 客户端（MCP）与命令行** —— 在「设置 → 集成 → AI Clients (MCP)」中一键配置 **Claude Desktop、Cursor、Windsurf、Claude Code、Codex、OpenCode**（支持 `stdio` 与本地 Streamable HTTP，默认只读安全），也可搭配极省 Token 的 `papr` CLI 与按需加载的 `papr-rss` Agent Skill 使用。
+- **一键接入 AI 客户端（MCP）与命令行** —— 在「设置 → 集成 → AI 客户端（MCP）」中一键配置 **Claude Desktop、Cursor、Windsurf、Claude Code、Codex、OpenCode**（支持 `stdio` 与本地 Streamable HTTP，默认只读安全），也可搭配极省 Token 的 `papr` CLI 与按需加载的 `papr-rss` Agent Skill 使用。
 
 <p align="center">
   <img src="assets/screenshot/mcp-clients.webp" alt="AI Clients (MCP) 一键配置与本地 Streamable HTTP 服务" width="840" />
@@ -288,6 +288,10 @@ cargo build --release -p papr-cli
 代码检查与测试（与 CI 对齐）：
 
 ```sh
+# 脚本检查与测试
+python3 scripts/check-workflow-pinning.py
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
 # 前端检查与测试
 pnpm check && pnpm check:tokens && pnpm build && pnpm test
 
