@@ -9,6 +9,10 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
+import {
+  consumeSettingsScrollTarget,
+  SETTINGS_OPEN_EVENT,
+} from "../lib/settingsNav";
 import { usePlayer } from "../player";
 import PlayerBar from "./PlayerBar";
 
@@ -260,5 +264,135 @@ describe("PlayerBar Cloud TTS", () => {
     await waitFor(() =>
       expect(h.synthesizeTtsSpeech).toHaveBeenCalledWith("Switch sentence."),
     );
+  });
+
+  it("shows aria-busy loading state while cloud synthesis is pending and clears once playing", async () => {
+    let resolveSynth:
+      | ((value: { mimeType: string; audioBase64: string }) => void)
+      | null = null;
+    h.synthesizeTtsSpeech.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSynth = res;
+        }),
+    );
+
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 14,
+      title: "Loading Article",
+      feedTitle: "Feed",
+      sentences: ["Slow cloud sentence."],
+      bodyVersion: "v1",
+    });
+
+    const { container } = render(<PlayerBar />);
+
+    await waitFor(() => expect(h.synthesizeTtsSpeech).toHaveBeenCalled());
+    const playBtn = container.querySelector<HTMLButtonElement>(
+      "button.player-btn.play",
+    )!;
+    expect(playBtn.getAttribute("aria-busy")).toBe("true");
+    expect(playBtn.getAttribute("aria-label")).toBe("Synthesizing speech…");
+    expect(container.querySelector(".player-spinner")).not.toBeNull();
+
+    await act(async () => {
+      resolveSynth?.({ mimeType: "audio/mpeg", audioBase64: "SUQzAw==" });
+    });
+
+    await waitFor(() => {
+      expect(playBtn.getAttribute("aria-busy")).toBeNull();
+      expect(playBtn.getAttribute("aria-label")).toBe("Pause");
+    });
+    expect(container.querySelector(".player-spinner")).toBeNull();
+  });
+
+  it("renders tooltip, settings shortcut, and clears cloud TTS error on papr:tts-config-changed", async () => {
+    const longError =
+      "Cloud TTS synthesis failed: HTTP 401 Unauthorized: Incorrect API key provided";
+    h.synthesizeTtsSpeech.mockRejectedValueOnce(new Error(longError));
+
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 15,
+      title: "Recovery Article",
+      feedTitle: "Feed",
+      sentences: ["Recoverable sentence.", "Second sentence."],
+      bodyVersion: "v1",
+    });
+
+    const openListener = vi.fn();
+    window.addEventListener(SETTINGS_OPEN_EVENT, openListener);
+
+    const { container } = render(<PlayerBar />);
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy(),
+    );
+
+    const errorTextEl =
+      container.querySelector<HTMLSpanElement>(".player-error-text");
+    expect(errorTextEl?.getAttribute("title")).toContain(longError);
+
+    const settingsBtn = screen.getByRole("button", { name: "Speech settings" });
+    fireEvent.click(settingsBtn);
+    expect(openListener).toHaveBeenCalledTimes(1);
+    const evt = openListener.mock.calls[0][0] as CustomEvent<string>;
+    expect(evt.detail).toBe("ai");
+    expect(consumeSettingsScrollTarget("briefing-tts-section")).toBe(true);
+    window.removeEventListener(SETTINGS_OPEN_EVENT, openListener);
+
+    // Updating TTS config clears the stale error and restores the sentence scrubber.
+    act(() => {
+      window.dispatchEvent(new Event("papr:tts-config-changed"));
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector(".player-error")).toBeNull();
+      expect(container.querySelector(".player-scrub")).not.toBeNull();
+    });
+  });
+
+  it("cancels in-flight cloud synthesis when papr:tts-config-changed fires so stale audio or errors are ignored", async () => {
+    let rejectStale: ((err: Error) => void) | null = null;
+    h.synthesizeTtsSpeech.mockImplementationOnce(
+      () =>
+        new Promise((_res, rej) => {
+          rejectStale = rej;
+        }),
+    );
+
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 16,
+      title: "Stale Config Article",
+      feedTitle: "Feed",
+      sentences: ["Sentence using old voice."],
+      bodyVersion: "v1",
+    });
+
+    const { container } = render(<PlayerBar />);
+    await waitFor(() => expect(h.synthesizeTtsSpeech).toHaveBeenCalled());
+
+    const playBtn = container.querySelector<HTMLButtonElement>(
+      "button.player-btn.play",
+    )!;
+    expect(playBtn.getAttribute("aria-busy")).toBe("true");
+
+    act(() => {
+      window.dispatchEvent(new Event("papr:tts-config-changed"));
+    });
+
+    await waitFor(() => {
+      expect(playBtn.getAttribute("aria-busy")).toBeNull();
+      expect(usePlayer.getState().playing).toBe(false);
+    });
+
+    // Late rejection from the invalidated request must not surface a stale error.
+    await act(async () => {
+      rejectStale?.(new Error("HTTP 401 Unauthorized: old key"));
+    });
+
+    expect(container.querySelector(".player-error")).toBeNull();
   });
 });

@@ -114,6 +114,16 @@ function formatBytes(n: number): string {
   return `${n} B`;
 }
 
+function decodeBase64ToBlobUrl(audioBase64: string, mimeType: string): string {
+  const binary = atob(audioBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
+  return URL.createObjectURL(blob);
+}
+
 /** AI & Models — provider slots, Fast/Strong routing, budget and the usage
  *  ledger, plus the summary/translation/dedup preferences that used to live
  *  in Advanced. */
@@ -369,7 +379,128 @@ export default function AiSettingsSection({
   const [ttsModel, setTtsModel] = useState("");
   const [ttsVoice, setTtsVoice] = useState("");
   const [showTtsKey, setShowTtsKey] = useState(false);
+  const [ttsTesting, setTtsTesting] = useState(false);
+  const [ttsTestResult, setTtsTestResult] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const ttsTestRevision = useRef(0);
+  const ttsTestAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsTestBlobUrlRef = useRef<string | null>(null);
   const ttsSectionRef = useRef<HTMLDivElement>(null);
+
+  const stopTtsTestAudio = () => {
+    const el = ttsTestAudioRef.current;
+    if (el) {
+      el.onended = null;
+      el.onerror = null;
+      el.pause();
+      el.removeAttribute("src");
+      ttsTestAudioRef.current = null;
+    }
+    if (ttsTestBlobUrlRef.current) {
+      URL.revokeObjectURL(ttsTestBlobUrlRef.current);
+      ttsTestBlobUrlRef.current = null;
+    }
+  };
+
+  const invalidateTtsTest = () => {
+    ttsTestRevision.current += 1;
+    setTtsTesting(false);
+    setTtsTestResult(null);
+    stopTtsTestAudio();
+  };
+
+  useEffect(() => {
+    return () => {
+      ttsTestRevision.current += 1;
+      const el = ttsTestAudioRef.current;
+      if (el) {
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
+        el.removeAttribute("src");
+        ttsTestAudioRef.current = null;
+      }
+      if (ttsTestBlobUrlRef.current) {
+        URL.revokeObjectURL(ttsTestBlobUrlRef.current);
+        ttsTestBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const runTtsTest = async () => {
+    const revision = ++ttsTestRevision.current;
+    stopTtsTestAudio();
+    setTtsTesting(true);
+    setTtsTestResult(null);
+
+    const trimmedKey = ttsApiKey.trim();
+    const trimmedBaseUrl = ttsBaseUrl.trim();
+    const trimmedModel = ttsModel.trim();
+    const trimmedVoice = ttsVoice.trim();
+    if (trimmedKey !== ttsApiKey) setTtsApiKey(trimmedKey);
+    if (trimmedBaseUrl !== ttsBaseUrl) setTtsBaseUrl(trimmedBaseUrl);
+    if (trimmedModel !== ttsModel) setTtsModel(trimmedModel);
+    if (trimmedVoice !== ttsVoice) setTtsVoice(trimmedVoice);
+
+    try {
+      await Promise.all([
+        api.setSetting("tts_mode", ttsMode),
+        api.setSetting("tts_api_key", trimmedKey),
+        api.setSetting("tts_base_url", trimmedBaseUrl),
+        api.setSetting("tts_model", trimmedModel),
+        api.setSetting("tts_voice", trimmedVoice),
+      ]);
+      window.dispatchEvent(new CustomEvent("papr:tts-config-changed"));
+      if (revision !== ttsTestRevision.current) return;
+
+      const startedAt = performance.now();
+      const audio = await api.synthesizeTtsSpeech(
+        t("settings.ai.ttsTestSample"),
+      );
+      if (revision !== ttsTestRevision.current) return;
+
+      const ms = Math.max(1, Math.round(performance.now() - startedAt));
+      const blobUrl = decodeBase64ToBlobUrl(audio.audioBase64, audio.mimeType);
+      if (revision !== ttsTestRevision.current) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      ttsTestBlobUrlRef.current = blobUrl;
+      const el = new Audio(blobUrl);
+      ttsTestAudioRef.current = el;
+      const cleanupAudio = () => {
+        if (ttsTestAudioRef.current === el) {
+          ttsTestAudioRef.current = null;
+        }
+        if (ttsTestBlobUrlRef.current === blobUrl) {
+          URL.revokeObjectURL(blobUrl);
+          ttsTestBlobUrlRef.current = null;
+        }
+      };
+      el.onended = cleanupAudio;
+      el.onerror = cleanupAudio;
+      await el.play();
+      if (revision !== ttsTestRevision.current) {
+        stopTtsTestAudio();
+        return;
+      }
+      setTtsTestResult({
+        ok: true,
+        text: t("settings.ai.ttsTestOk", { ms }),
+      });
+    } catch (e) {
+      if (revision === ttsTestRevision.current) {
+        stopTtsTestAudio();
+        setTtsTestResult({ ok: false, text: errorText(e) });
+      }
+    } finally {
+      if (revision === ttsTestRevision.current) {
+        setTtsTesting(false);
+      }
+    }
+  };
 
   useEffect(() => {
     Promise.all([
@@ -823,6 +954,7 @@ export default function AiSettingsSection({
             onChange={(v) => {
               const next = v as TtsMode;
               setTtsMode(next);
+              invalidateTtsTest();
               void saveSetting("tts_mode", next, t("settings.ai.ttsMode"));
             }}
           />
@@ -858,7 +990,10 @@ export default function AiSettingsSection({
                       ? t("settings.ai.ttsSourceInherited")
                       : "sk-…"
                   }
-                  onChange={(e) => setTtsApiKey(e.target.value)}
+                  onChange={(e) => {
+                    setTtsApiKey(e.target.value);
+                    invalidateTtsTest();
+                  }}
                   onBlur={() => {
                     const trimmed = ttsApiKey.trim();
                     if (trimmed !== ttsApiKey) setTtsApiKey(trimmed);
@@ -904,7 +1039,10 @@ export default function AiSettingsSection({
                     ? config.strong.baseUrl.trim()
                     : "https://api.openai.com/v1"
                 }
-                onChange={(e) => setTtsBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  setTtsBaseUrl(e.target.value);
+                  invalidateTtsTest();
+                }}
                 onBlur={() => {
                   const trimmed = ttsBaseUrl.trim();
                   if (trimmed !== ttsBaseUrl) setTtsBaseUrl(trimmed);
@@ -916,7 +1054,10 @@ export default function AiSettingsSection({
                 }}
               />
             </Row>
-            <Row label={t("settings.ai.ttsModel")}>
+            <Row
+              label={t("settings.ai.ttsModel")}
+              desc={t("settings.ai.ttsModelDesc")}
+            >
               <input
                 id="ai-tts-model"
                 className="s-text-input"
@@ -924,7 +1065,10 @@ export default function AiSettingsSection({
                 {...NO_AUTOCORRECT}
                 value={ttsModel}
                 placeholder="tts-1"
-                onChange={(e) => setTtsModel(e.target.value)}
+                onChange={(e) => {
+                  setTtsModel(e.target.value);
+                  invalidateTtsTest();
+                }}
                 onBlur={() => {
                   const trimmed = ttsModel.trim();
                   if (trimmed !== ttsModel) setTtsModel(trimmed);
@@ -936,7 +1080,10 @@ export default function AiSettingsSection({
                 }}
               />
             </Row>
-            <Row label={t("settings.ai.ttsVoice")}>
+            <Row
+              label={t("settings.ai.ttsVoice")}
+              desc={t("settings.ai.ttsVoiceDesc")}
+            >
               <>
                 <input
                   id="ai-tts-voice"
@@ -946,7 +1093,10 @@ export default function AiSettingsSection({
                   {...NO_AUTOCORRECT}
                   value={ttsVoice}
                   placeholder="alloy"
-                  onChange={(e) => setTtsVoice(e.target.value)}
+                  onChange={(e) => {
+                    setTtsVoice(e.target.value);
+                    invalidateTtsTest();
+                  }}
                   onBlur={() => {
                     const trimmed = ttsVoice.trim();
                     if (trimmed !== ttsVoice) setTtsVoice(trimmed);
@@ -963,6 +1113,39 @@ export default function AiSettingsSection({
                   ))}
                 </datalist>
               </>
+            </Row>
+            <Row
+              label={t("settings.ai.ttsTest")}
+              desc={t("settings.ai.ttsTestDesc")}
+            >
+              <div className="ai-test">
+                <button
+                  id="ai-tts-test"
+                  className="s-btn"
+                  type="button"
+                  disabled={
+                    ttsTesting ||
+                    (!ttsApiKey.trim() &&
+                      !(
+                        config.strong.provider === "openai" &&
+                        config.strong.apiKey.trim()
+                      ))
+                  }
+                  onClick={() => void runTtsTest()}
+                >
+                  {ttsTesting
+                    ? t("settings.ai.ttsTesting")
+                    : t("settings.ai.ttsTest")}
+                </button>
+                {ttsTestResult && (
+                  <span
+                    className={ttsTestResult.ok ? "ai-test-ok" : "ai-test-err"}
+                    role="status"
+                  >
+                    {ttsTestResult.text}
+                  </span>
+                )}
+              </div>
             </Row>
           </>
         )}

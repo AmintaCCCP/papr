@@ -243,7 +243,7 @@ describe("SettingsControls", () => {
     expect(container.querySelector(".s-value")).toBeNull();
   });
 
-  it("TriageDedupSettingsSection sliders emit aria-valuetext, omit .s-value, commit on PageUp/PageDown, and clamp high/low", async () => {
+  it("TriageDedupSettingsSection sliders emit aria-valuetext, render .s-value, commit on PageUp/PageDown, and clamp high/low", async () => {
     const { container } = renderTriageSection();
 
     const sliders = await waitFor(() => {
@@ -255,7 +255,10 @@ describe("SettingsControls", () => {
     });
 
     const [highSlider, lowSlider] = sliders;
-    expect(container.querySelector(".s-value")).toBeNull();
+    const values = Array.from(container.querySelectorAll(".s-value")).map(
+      (el) => el.textContent,
+    );
+    expect(values).toEqual(["7.5", "5.5"]);
     expect(highSlider.getAttribute("aria-valuetext")).toBe("7.5");
     expect(lowSlider.getAttribute("aria-valuetext")).toBe("5.5");
 

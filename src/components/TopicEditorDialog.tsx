@@ -53,11 +53,38 @@ const TAG_SEARCH_DEBOUNCE_MS = 180;
 /** Keep in step with `topics::{MIN,MAX,DEFAULT}_THRESHOLD`: the backend
  *  clamps every write into this band, so a preset below the floor would save
  *  as 0.84 and stop matching the button that produced it. */
-const SENSITIVITY: { key: "loose" | "balanced" | "strict"; value: number }[] = [
-  { key: "loose", value: 0.84 },
-  { key: "balanced", value: 0.86 },
-  { key: "strict", value: 0.88 },
+export const TOPIC_SENSITIVITY_MIN = 0.84;
+export const TOPIC_SENSITIVITY_MAX = 0.88;
+export const TOPIC_SENSITIVITY_STEP = 0.02;
+export const TOPIC_SENSITIVITY_DEFAULT = 0.86;
+
+export const SENSITIVITY: {
+  key: "loose" | "balanced" | "strict";
+  value: number;
+}[] = [
+  { key: "loose", value: TOPIC_SENSITIVITY_MIN },
+  { key: "balanced", value: TOPIC_SENSITIVITY_DEFAULT },
+  { key: "strict", value: TOPIC_SENSITIVITY_MAX },
 ];
+
+export function clampTopicThreshold(value: number): number {
+  if (!Number.isFinite(value)) return TOPIC_SENSITIVITY_DEFAULT;
+  return Math.min(
+    TOPIC_SENSITIVITY_MAX,
+    Math.max(TOPIC_SENSITIVITY_MIN, value),
+  );
+}
+
+export function sensitivityKeyForThreshold(
+  value: number,
+): "loose" | "balanced" | "strict" {
+  const clamped = clampTopicThreshold(value);
+  const exact = SENSITIVITY.find((s) => Math.abs(clamped - s.value) < 0.001);
+  if (exact) return exact.key;
+  if (clamped <= 0.845) return "loose";
+  if (clamped < 0.875) return "balanced";
+  return "strict";
+}
 
 export default function TopicEditorDialog({
   topic,
@@ -592,10 +619,7 @@ export default function TopicEditorDialog({
             <div className="integ-field">
               <span>{t("topics.sensitivityLabel")}</span>
               <Segmented
-                value={
-                  SENSITIVITY.find((s) => Math.abs(threshold - s.value) < 0.001)
-                    ?.key
-                }
+                value={sensitivityKeyForThreshold(threshold)}
                 aria-label={t("topics.sensitivityLabel")}
                 options={SENSITIVITY.map((s) => ({
                   value: s.key,

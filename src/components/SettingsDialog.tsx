@@ -1971,6 +1971,9 @@ function SubscriptionsSection({
   const qc = useQueryClient();
   const actions = useArticleActions();
   const [search, setSearch] = useState("");
+  const [confirmUnsubscribe, setConfirmUnsubscribe] = useState<Feed | null>(
+    null,
+  );
   const fileRef = useRef<HTMLInputElement>(null);
   const filtered = feeds.filter(
     (f) => !search || f.title.toLowerCase().includes(search.toLowerCase()),
@@ -2192,7 +2195,7 @@ function SubscriptionsSection({
                   type="button"
                   className="icon-btn"
                   title={t("settings.subscriptions.unsubscribe")}
-                  onClick={() => unsubscribe(f)}
+                  onClick={() => setConfirmUnsubscribe(f)}
                 >
                   <Icon name="trash" size={13} />
                 </button>
@@ -2212,6 +2215,15 @@ function SubscriptionsSection({
           )}
         </div>
       </div>
+      {confirmUnsubscribe && (
+        <ConfirmDialog
+          title={t("settings.subscriptions.unsubscribe")}
+          message={confirmUnsubscribe.title}
+          confirmLabel={t("settings.subscriptions.unsubscribe")}
+          onConfirm={() => void unsubscribe(confirmUnsubscribe)}
+          onClose={() => setConfirmUnsubscribe(null)}
+        />
+      )}
     </>
   );
 }
@@ -3030,6 +3042,10 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
   const qc = useQueryClient();
   const actions = useArticleActions();
   const insecureId = useId();
+  const folderPathId = useId();
+  const webdavUrlId = useId();
+  const webdavUserId = useId();
+  const webdavPassId = useId();
   const status = useQuery({
     queryKey: ["cloud-sync-status"],
     queryFn: api.cloudSyncStatus,
@@ -3151,7 +3167,6 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     } catch (e) {
       const msg = errorText(e);
       setInlineError(msg);
-      reportError(e);
       setBusy(false);
       return;
     }
@@ -3175,7 +3190,6 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
       const msg = errorText(e);
       setInlineError(msg);
       await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
-      reportError(e);
     } finally {
       setSyncing(false);
     }
@@ -3232,7 +3246,6 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
       const msg = errorText(e);
       setInlineError(msg);
       await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
-      reportError(e);
     } finally {
       setSyncing(false);
     }
@@ -3249,7 +3262,27 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
   return (
     <div className="settings-group" data-testid="cloud-sync-group">
       <h3 className="settings-group-title">{t("settings.sync.cloudTitle")}</h3>
-      {configured && !editing ? (
+      {status.isError && !status.data ? (
+        <div role="alert" className="settings-group-desc">
+          <p
+            style={{
+              margin: "0 0 8px",
+              color: "var(--danger)",
+              lineHeight: 1.45,
+            }}
+          >
+            {t("common.loadFailed")} {errorText(status.error)}
+          </p>
+          <button
+            type="button"
+            className="s-btn"
+            disabled={status.isFetching}
+            onClick={() => void status.refetch()}
+          >
+            {status.isFetching ? t("common.loading") : t("common.retry")}
+          </button>
+        </div>
+      ) : configured && !editing ? (
         <>
           <div className="s-service">
             <div
@@ -3272,9 +3305,21 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   : status.data?.folderPath}
               </div>
             </div>
-            <span className="status on">
-              {t("settings.sync.statusConnected")}
-            </span>
+            {activeError ? (
+              <span
+                className="status"
+                style={{
+                  background: "var(--danger-soft)",
+                  color: "var(--danger)",
+                }}
+              >
+                {t("settings.sync.statusUnavailable")}
+              </span>
+            ) : (
+              <span className="status on">
+                {t("settings.sync.statusConnected")}
+              </span>
+            )}
           </div>
           <p
             style={{
@@ -3410,8 +3455,15 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   ))}
                 </div>
               )}
+              <label
+                htmlFor={folderPathId}
+                style={{ fontSize: 12, color: "var(--muted)" }}
+              >
+                {t("settings.sync.cloudModeFolder")}
+              </label>
               <div style={{ display: "flex", gap: 8 }}>
                 <input
+                  id={folderPathId}
                   className="modal-input"
                   style={{ margin: 0, flex: 1 }}
                   placeholder={t("settings.sync.cloudFolderPlaceholder")}
@@ -3435,7 +3487,14 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <label
+                htmlFor={webdavUrlId}
+                style={{ fontSize: 12, color: "var(--muted)" }}
+              >
+                {t("settings.sync.mobileWebUrl")}
+              </label>
               <input
+                id={webdavUrlId}
                 className="modal-input"
                 style={{ margin: 0 }}
                 placeholder={t("settings.sync.cloudWebdavUrlPlaceholder")}
@@ -3447,7 +3506,14 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   setInlineError(null);
                 }}
               />
+              <label
+                htmlFor={webdavUserId}
+                style={{ fontSize: 12, color: "var(--muted)" }}
+              >
+                {t("settings.sync.userPlaceholder")}
+              </label>
               <input
+                id={webdavUserId}
                 className="modal-input"
                 style={{ margin: 0 }}
                 placeholder={t("settings.sync.cloudWebdavUserPlaceholder")}
@@ -3459,7 +3525,14 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   setInlineError(null);
                 }}
               />
+              <label
+                htmlFor={webdavPassId}
+                style={{ fontSize: 12, color: "var(--muted)" }}
+              >
+                {t("settings.sync.passPlaceholder")}
+              </label>
               <input
+                id={webdavPassId}
                 className="modal-input"
                 style={{ margin: 0 }}
                 type="password"
@@ -6238,6 +6311,7 @@ function FiltersSection({
   );
   // `null` = not editing, "new" = the add form, a Rule = editing that rule.
   const [editing, setEditing] = useState<Rule | "new" | null>(null);
+  const [confirmDeleteRule, setConfirmDeleteRule] = useState<Rule | null>(null);
 
   // Any rule change — save, enable/disable toggle, delete — invalidates the
   // reader's cached open-time action sets too: open-time actions (`translate`
@@ -6427,7 +6501,7 @@ function FiltersSection({
                 <button
                   type="button"
                   className="icon-btn"
-                  title={t("common.rename")}
+                  title={t("common.edit")}
                   onClick={() => setEditing(r)}
                 >
                   <Icon name="settings" size={13} />
@@ -6436,7 +6510,7 @@ function FiltersSection({
                   type="button"
                   className="icon-btn"
                   title={t("common.delete")}
-                  onClick={() => remove(r)}
+                  onClick={() => setConfirmDeleteRule(r)}
                 >
                   <Icon name="trash" size={13} />
                 </button>
@@ -6445,6 +6519,15 @@ function FiltersSection({
           );
         })}
       </div>
+      {confirmDeleteRule && (
+        <ConfirmDialog
+          title={t("common.delete")}
+          message={confirmDeleteRule.name || t("settings.filters.untitled")}
+          confirmLabel={t("common.delete")}
+          onConfirm={() => void remove(confirmDeleteRule)}
+          onClose={() => setConfirmDeleteRule(null)}
+        />
+      )}
     </>
   );
 }
@@ -6514,6 +6597,7 @@ function RuleEditor({
   // `regex` disagree on inline flags). Shown as its own state, not as a
   // "matches 0" that would read as a clean count.
   const [previewInvalid, setPreviewInvalid] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   // When a `skip` rule would delete existing matches, hold that count here to
   // pop a confirmation before the destructive backfill runs.
   const [pendingDelete, setPendingDelete] = useState<number | null>(null);
@@ -6564,6 +6648,8 @@ function RuleEditor({
     if (!draftComplete) {
       setPreview(null);
       setPreviewInvalid(false);
+      setPreviewError(null);
+      setPreviewing(false);
       return;
     }
     setPreviewing(true);
@@ -6579,11 +6665,13 @@ function RuleEditor({
           if (cancelled) return;
           setPreview(r);
           setPreviewInvalid(false);
+          setPreviewError(null);
         })
-        .catch(() => {
+        .catch((e) => {
           if (cancelled) return;
           setPreview(null);
           setPreviewInvalid(true);
+          setPreviewError(errorText(e));
         })
         .finally(() => !cancelled && setPreviewing(false));
     }, 400);
@@ -6967,10 +7055,12 @@ function RuleEditor({
       {draftComplete && (
         <div className="rule-preview">
           <span className="rule-preview-count">
-            {previewInvalid
-              ? t("settings.filters.preview.invalid")
-              : previewing && !preview
-                ? t("settings.filters.preview.checking")
+            {previewing
+              ? t("settings.filters.preview.checking")
+              : previewInvalid
+                ? previewError
+                  ? `${t("settings.filters.preview.invalid")}: ${previewError}`
+                  : t("settings.filters.preview.invalid")
                 : t("settings.filters.preview.count", {
                     count: preview?.count ?? 0,
                   })}

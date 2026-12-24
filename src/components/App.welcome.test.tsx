@@ -178,4 +178,193 @@ describe("App zero-feed welcome canvas lifecycle", () => {
       expect(container.querySelector(".reader")).toBeTruthy();
     });
   });
+
+  it("recovers WelcomeCanvas directory load errors via inline retry button", async () => {
+    apiMock.listFeeds.mockResolvedValue([]);
+    apiMock.searchFeedDirectory.mockRejectedValueOnce(
+      new Error("network down"),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { getByRole, findByText } = render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const errText = await findByText(/Couldn't load the directory/);
+    expect(errText.closest('[role="alert"]')).toBeTruthy();
+
+    let resolveRetry!: (entries: DiscoveryResult[]) => void;
+    apiMock.searchFeedDirectory.mockImplementationOnce(
+      () =>
+        new Promise<DiscoveryResult[]>((resolve) => {
+          resolveRetry = resolve;
+        }),
+    );
+
+    const retryBtn = getByRole("button", { name: "Retry" });
+    fireEvent.click(retryBtn);
+
+    expect(await findByText("Loading the directory…")).toBeTruthy();
+
+    resolveRetry(DIR_ENTRIES);
+    expect(await findByText("Quanta Magazine")).toBeTruthy();
+  });
+
+  it("isolates concurrent curated feed subscription pending states in WelcomeCanvas", async () => {
+    const secondEntry: DiscoveryResult = {
+      title: "The Rust Blog",
+      feedUrl: "https://blog.rust-lang.org/feed.xml",
+      siteUrl: "https://blog.rust-lang.org",
+      category: "Programming",
+      description: "Empowering everyone to build reliable software.",
+      fromDirectory: true,
+    };
+    apiMock.listFeeds.mockResolvedValue([]);
+    apiMock.searchFeedDirectory.mockResolvedValue([
+      DIR_ENTRIES[0],
+      secondEntry,
+    ]);
+
+    let resolveFirst!: (feed: Feed) => void;
+    let rejectSecond!: (err: Error) => void;
+    apiMock.addFeed
+      .mockImplementationOnce(
+        () =>
+          new Promise<Feed>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Feed>((_resolve, reject) => {
+            rejectSecond = reject;
+          }),
+      );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { findAllByRole } = render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const buttons = await findAllByRole("button", { name: "Subscribe" });
+    expect(buttons.length).toBe(2);
+
+    fireEvent.click(buttons[0]);
+    fireEvent.click(buttons[1]);
+
+    await waitFor(() => {
+      expect(buttons[0].hasAttribute("disabled")).toBe(true);
+      expect(buttons[0].textContent).toBe("Adding…");
+      expect(buttons[1].hasAttribute("disabled")).toBe(true);
+      expect(buttons[1].textContent).toBe("Adding…");
+    });
+
+    // Rejecting the second feed clears only the second button; the first remains pending.
+    rejectSecond(new Error("boom"));
+    await waitFor(() => {
+      expect(buttons[1].hasAttribute("disabled")).toBe(false);
+      expect(buttons[1].textContent).toBe("Subscribe");
+      expect(buttons[0].hasAttribute("disabled")).toBe(true);
+      expect(buttons[0].textContent).toBe("Adding…");
+    });
+
+    resolveFirst(FEED_QUANTA);
+    await waitFor(() => {
+      expect(buttons[0].hasAttribute("disabled")).toBe(false);
+    });
+  });
+
+  it("shows Sidebar feeds error alert with retry and suppresses cold-start empty hints for topics and tags", async () => {
+    apiMock.listFeeds.mockRejectedValueOnce(new Error("db busy"));
+    let resolveTopics!: (topics: []) => void;
+    let resolveTags!: (tags: []) => void;
+    apiMock.listTopics.mockImplementationOnce(
+      () =>
+        new Promise<[]>((resolve) => {
+          resolveTopics = resolve;
+        }),
+    );
+    apiMock.listTags.mockImplementationOnce(
+      () =>
+        new Promise<[]>((resolve) => {
+          resolveTags = resolve;
+        }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container, getByRole, queryByText, findByText } = render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    // Feeds error appears in sidebar without switching to WelcomeCanvas
+    const errEl = await findByText("Couldn't load — try again.");
+    expect(errEl.getAttribute("role")).toBe("alert");
+    expect(container.querySelector(".welcome-canvas")).toBeNull();
+    expect(queryByText("No feeds subscribed yet.")).toBeNull();
+
+    // While topics & tags queries are still loading, empty hints must not flash
+    expect(queryByText(/\+ Create a topic/)).toBeNull();
+    expect(
+      queryByText("Tag articles while reading to group them here."),
+    ).toBeNull();
+
+    // Retry feeds load
+    apiMock.listFeeds.mockResolvedValue([FEED_QUANTA]);
+    fireEvent.click(getByRole("button", { name: "Retry" }));
+    expect(await findByText("Quanta Magazine")).toBeTruthy();
+
+    // Once topics & tags resolve empty, their empty states appear
+    resolveTopics([]);
+    resolveTags([]);
+    await waitFor(() => {
+      expect(container.querySelector(".sb-topic-empty")).toBeTruthy();
+      expect(
+        queryByText("Tag articles while reading to group them here."),
+      ).toBeTruthy();
+    });
+  });
+
+  it("provides a quick Show all button in Sidebar when sidebarUnreadOnly hides all read feeds", async () => {
+    const readFeed: Feed = { ...FEED_QUANTA, unreadCount: 0 };
+    apiMock.listFeeds.mockResolvedValue([readFeed]);
+    apiMock.listTopics.mockResolvedValue([]);
+    apiMock.listTags.mockResolvedValue([]);
+
+    useUi.setState((s) => ({
+      prefs: { ...s.prefs, sidebarUnreadOnly: true },
+    }));
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { findByText, getByRole, queryByText } = render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    expect(await findByText("No unread feeds — all caught up.")).toBeTruthy();
+    expect(queryByText("Quanta Magazine")).toBeNull();
+
+    fireEvent.click(getByRole("button", { name: "Show all" }));
+
+    expect(await findByText("Quanta Magazine")).toBeTruthy();
+    expect(useUi.getState().prefs.sidebarUnreadOnly).toBe(false);
+  });
 });

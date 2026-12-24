@@ -308,7 +308,11 @@ export default function PodcastTranscriptView({
     [cues, translatedTexts],
   );
 
+  const trimmedSearchInput = searchQuery.trim();
   const trimmedQuery = debouncedQuery.trim().toLowerCase();
+  const isSearchSettled =
+    trimmedSearchInput.length > 0 &&
+    trimmedSearchInput === debouncedQuery.trim();
   const matchingCueIndices = useMemo(() => {
     if (!trimmedQuery) return [];
     const hits: number[] = [];
@@ -355,8 +359,14 @@ export default function PodcastTranscriptView({
     updateMargin();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(updateMargin);
-    ro.observe(scroller);
-    if (shellRef.current) ro.observe(shellRef.current);
+    const observed = new Set<Element>([scroller, listEl]);
+    if (shellRef.current) observed.add(shellRef.current);
+    const contentWrapper =
+      shellRef.current?.closest(".article") ?? scroller.firstElementChild;
+    if (contentWrapper) observed.add(contentWrapper);
+    for (const el of observed) {
+      ro.observe(el);
+    }
     return () => ro.disconnect();
   }, [scrollContainerRef, hasCues]);
 
@@ -414,9 +424,11 @@ export default function PodcastTranscriptView({
     scrollToCueIndex(activeIndex);
   }, [followPlaying, isThisEpisode, playing, activeIndex, scrollToCueIndex]);
 
-  // Scroll to active search hit when navigating search results.
+  // Scroll to active search hit when navigating search results, pausing
+  // auto-follow so active playback does not yank the viewport back.
   useEffect(() => {
     if (currentMatchCueIndex < 0) return;
+    setFollowPlaying(false);
     scrollToCueIndex(currentMatchCueIndex);
   }, [currentMatchCueIndex, scrollToCueIndex]);
 
@@ -451,6 +463,7 @@ export default function PodcastTranscriptView({
 
   const stepMatch = (delta: number) => {
     if (matchingCueIndices.length === 0) return;
+    setFollowPlaying(false);
     setMatchCursor(
       (prev) =>
         (prev + delta + matchingCueIndices.length) % matchingCueIndices.length,
@@ -696,7 +709,9 @@ export default function PodcastTranscriptView({
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                stepMatch(e.shiftKey ? -1 : 1);
+                if (isSearchSettled) {
+                  stepMatch(e.shiftKey ? -1 : 1);
+                }
               }
             }}
             placeholder={t("reader.podcastTranscriptSearch")}
@@ -705,16 +720,18 @@ export default function PodcastTranscriptView({
           />
           {searchQuery && (
             <>
-              <span className="podcast-transcript-search-count">
-                {matchingCueIndices.length > 0
-                  ? `${(matchCursor % matchingCueIndices.length) + 1}/${matchingCueIndices.length}`
-                  : "0/0"}
-              </span>
+              {isSearchSettled && (
+                <span className="podcast-transcript-search-count">
+                  {matchingCueIndices.length > 0
+                    ? `${(matchCursor % matchingCueIndices.length) + 1}/${matchingCueIndices.length}`
+                    : "0/0"}
+                </span>
+              )}
               <button
                 type="button"
                 className="podcast-transcript-nav-btn"
                 onClick={() => stepMatch(-1)}
-                disabled={matchingCueIndices.length === 0}
+                disabled={!isSearchSettled || matchingCueIndices.length === 0}
                 aria-label={t("reader.podcastSearchPrev")}
                 title={t("reader.podcastSearchPrev")}
               >
@@ -724,7 +741,7 @@ export default function PodcastTranscriptView({
                 type="button"
                 className="podcast-transcript-nav-btn"
                 onClick={() => stepMatch(1)}
-                disabled={matchingCueIndices.length === 0}
+                disabled={!isSearchSettled || matchingCueIndices.length === 0}
                 aria-label={t("reader.podcastSearchNext")}
                 title={t("reader.podcastSearchNext")}
               >

@@ -914,18 +914,19 @@ function Sidebar({
                 </button>
               </span>
             </div>
-            {topicsQuery.data && topicsQuery.data.length > 0 ? (
-              topicsQuery.data.map(topicRow)
-            ) : (
-              <button
-                type="button"
-                className="sb-topic-empty"
-                title={t("topics.emptyCollectHint")}
-                onClick={() => setTopicEditor({})}
-              >
-                + {t("topics.emptyHint")}
-              </button>
-            )}
+            {topicsQuery.data && topicsQuery.data.length > 0
+              ? topicsQuery.data.map(topicRow)
+              : !topicsQuery.isLoading &&
+                !topicsQuery.isError && (
+                  <button
+                    type="button"
+                    className="sb-topic-empty"
+                    title={t("topics.emptyCollectHint")}
+                    onClick={() => setTopicEditor({})}
+                  >
+                    + {t("topics.emptyHint")}
+                  </button>
+                )}
           </>
         )}
 
@@ -990,6 +991,22 @@ function Sidebar({
           )}
         </div>
 
+        {feeds.isError && (
+          <div>
+            <div className="sb-empty-caption" role="alert">
+              {t("common.loadFailed")}
+            </div>
+            <button
+              type="button"
+              className="sb-topic-empty"
+              disabled={feeds.isFetching}
+              onClick={() => void feeds.refetch()}
+            >
+              {feeds.isFetching ? t("common.loading") : t("common.retry")}
+            </button>
+          </div>
+        )}
+
         {feeds.isSuccess && allFeeds.length === 0 && (
           <>
             <button
@@ -1014,15 +1031,24 @@ function Sidebar({
           unreadOnly &&
           visibleFeeds.length === 0 &&
           allFolders.every((f) => (f.unreadCount ?? 0) === 0) && (
-            <div
-              style={{
-                padding: "10px 12px",
-                fontSize: 12,
-                color: "var(--muted)",
-                lineHeight: 1.5,
-              }}
-            >
-              {t("sidebar.allReadHint")}
+            <div>
+              <div
+                style={{
+                  padding: "10px 12px 6px",
+                  fontSize: 12,
+                  color: "var(--muted)",
+                  lineHeight: 1.5,
+                }}
+              >
+                {t("sidebar.allReadHint")}
+              </div>
+              <button
+                type="button"
+                className="sb-topic-empty"
+                onClick={() => setPref({ sidebarUnreadOnly: false })}
+              >
+                {t("topics.clearDayFilter")}
+              </button>
             </div>
           )}
 
@@ -1169,7 +1195,7 @@ function Sidebar({
                 <Icon name="plus" size={12} />
               </button>
             </div>
-            {allTags.length === 0 && (
+            {!tags.isLoading && !tags.isError && allTags.length === 0 && (
               <div
                 style={{
                   padding: "4px 12px 2px",

@@ -205,4 +205,99 @@ describe("PodcastStudyPanel", () => {
     expect(evt.detail).toBe("ai");
     window.removeEventListener(SETTINGS_OPEN_EVENT, openListener);
   });
+
+  it("preserves cached text and shows inline retry banner when regenerate fails before first delta", async () => {
+    mocks.aiPodcastGuide.mockRejectedValueOnce(new Error("network timeout"));
+
+    const article = makeArticle({
+      podcastGuide: "## Cached Guide\nOriginal confirmed takeaway.",
+    });
+    renderPanel({ kind: "guide", article });
+
+    fireEvent.click(screen.getByRole("button", { name: /Regenerate/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    // Cached content remains intact
+    expect(screen.getByText(/Original confirmed takeaway/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeTruthy();
+
+    // Clicking inline Retry recovers with new content
+    mocks.aiPodcastGuide.mockImplementationOnce(
+      async (_id: number, onToken: (e: AiEvent) => void) => {
+        onToken({ type: "delta", data: "## Fresh Guide\nUpdated takeaway." });
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Updated takeaway/)).toBeTruthy();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("rolls back to cached snapshot when streaming errors mid-response and shows inline retry", async () => {
+    mocks.aiPodcastDeepRead.mockImplementationOnce(
+      async (_id: number, onToken: (e: AiEvent) => void) => {
+        onToken({ type: "delta", data: "# Partial new draft" });
+        onToken({ type: "error", data: "stream interrupted" });
+      },
+    );
+
+    const article = makeArticle({
+      podcastDeepRead: "# Cached Deep Read\nPreserved long-form notes.",
+    });
+    renderPanel({ kind: "deepread", article });
+
+    fireEvent.click(screen.getByRole("button", { name: /Regenerate/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.getByText(/Preserved long-form notes/)).toBeTruthy();
+    expect(screen.queryByText(/Partial new draft/)).toBeNull();
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeTruthy();
+  });
+
+  it("renders inline retry banner above partial text when initial stream fails mid-way", async () => {
+    mocks.aiPodcastGuide.mockImplementationOnce(
+      async (_id: number, onToken: (e: AiEvent) => void) => {
+        onToken({ type: "delta", data: "## Partial Guide\nFirst paragraph." });
+        onToken({ type: "error", data: "connection reset" });
+      },
+    );
+
+    renderPanel({ kind: "guide", article: makeArticle() });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Generate Episode Guide/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.getByText(/First paragraph/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeTruthy();
+  });
+
+  it("ignores leading whitespace-only delta chunks before an error so cached text stays intact", async () => {
+    mocks.aiPodcastGuide.mockImplementationOnce(
+      async (_id: number, onToken: (e: AiEvent) => void) => {
+        onToken({ type: "delta", data: "   \n  " });
+        onToken({ type: "error", data: "upstream reset" });
+      },
+    );
+
+    const article = makeArticle({
+      podcastGuide: "## Cached Guide\nConfirmed summary stays visible.",
+    });
+    renderPanel({ kind: "guide", article });
+
+    fireEvent.click(screen.getByRole("button", { name: /Regenerate/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.getByText(/Confirmed summary stays visible/)).toBeTruthy();
+  });
 });

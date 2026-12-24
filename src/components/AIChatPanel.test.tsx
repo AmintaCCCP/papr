@@ -13,7 +13,7 @@ import * as markdown from "../lib/markdown";
 import { useUi } from "../store";
 import { mockAnimationFrames } from "../test/rafMock";
 import { useToasts } from "../toast";
-import type { AiChatSession, AiContextRef } from "../types";
+import type { AiChatMessageRow, AiChatSession, AiContextRef } from "../types";
 import AIChatPanel from "./AIChatPanel";
 
 const h = vi.hoisted(() => {
@@ -45,7 +45,7 @@ const h = vi.hoisted(() => {
     aiGlobalChat: vi.fn(),
     aiChatAbort: vi.fn(async () => {}),
     aiChatListSessions: vi.fn(async (): Promise<AiChatSession[]> => []),
-    aiChatGetMessages: vi.fn(async () => []),
+    aiChatGetMessages: vi.fn(async (): Promise<AiChatMessageRow[]> => []),
     aiChatDeleteSession: vi.fn(async () => {}),
     getArticle: vi.fn(),
     listFeeds: vi.fn(async () => []),
@@ -809,5 +809,179 @@ describe("AIChatPanel (Global)", () => {
       expect(h.aiChatGetMessages).toHaveBeenCalledWith("sess-b"),
     );
     useToasts.getState().clear();
+  });
+
+  it("localizes coded AI stream errors via persistedErrorText", async () => {
+    await i18n.changeLanguage("zh");
+    h.aiGlobalChat.mockImplementation(
+      (
+        _runId: string,
+        _sid: string | null,
+        _ctx: unknown,
+        _history: unknown,
+        _q: string,
+        onToken: (e: { type: string; data?: unknown }) => void,
+      ) => {
+        onToken({ type: "error", data: "aiIncompleteResponse" });
+        return Promise.resolve();
+      },
+    );
+    const { container } = renderPanel(true);
+    await ask("测试错误本地化", container);
+    await waitFor(() =>
+      expect(h.toastError).toHaveBeenCalledWith(
+        i18n.t("error.aiIncompleteResponse"),
+      ),
+    );
+    await i18n.changeLanguage("en");
+  });
+
+  it("shows loading, error with retry, and empty states in the history drawer", async () => {
+    await i18n.changeLanguage("en");
+    let resolveSessions!: (v: AiChatSession[]) => void;
+    h.aiChatListSessions.mockImplementationOnce(
+      () =>
+        new Promise<AiChatSession[]>((res) => {
+          resolveSessions = res;
+        }),
+    );
+
+    const { container, getByTitle } = renderPanel(true);
+    fireEvent.click(getByTitle(i18n.t("ai.history")));
+
+    // Loading state while fetching sessions
+    await waitFor(() =>
+      expect(
+        container.querySelector(".ai-history-drawer")?.textContent,
+      ).toContain(i18n.t("common.loading")),
+    );
+    expect(
+      container.querySelector(".ai-history-drawer")?.textContent,
+    ).not.toContain(i18n.t("ai.noHistory"));
+
+    // Resolve empty -> shows noHistory
+    await act(async () => {
+      resolveSessions([]);
+    });
+    await waitFor(() =>
+      expect(
+        container.querySelector(".ai-history-drawer")?.textContent,
+      ).toContain(i18n.t("ai.noHistory")),
+    );
+
+    cleanup();
+
+    // Error state with working retry button
+    h.aiChatListSessions
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValueOnce([
+        {
+          id: "sess-recovered",
+          title: "Recovered Chat",
+          createdAt: "2026-12-20 08:00:00",
+          updatedAt: "2026-12-20 08:00:00",
+        },
+      ]);
+
+    const second = renderPanel(true);
+    fireEvent.click(second.getByTitle(i18n.t("ai.history")));
+    await waitFor(() =>
+      expect(
+        second.container.querySelector(".ai-history-drawer")?.textContent,
+      ).toContain(i18n.t("common.loadFailed")),
+    );
+
+    const retryBtn = second.container.querySelector(
+      ".ai-history-drawer .empty-retry",
+    ) as HTMLButtonElement;
+    expect(retryBtn).not.toBeNull();
+    fireEvent.click(retryBtn);
+    await waitFor(() =>
+      expect(
+        second.container.querySelector(".ai-history-drawer")?.textContent,
+      ).toContain("Recovered Chat"),
+    );
+  });
+
+  it("shows thread loading state with aria-busy while switching sessions and hides empty guide", async () => {
+    await i18n.changeLanguage("en");
+    h.aiChatListSessions.mockResolvedValue([
+      {
+        id: "sess-slow",
+        title: "Slow Session",
+        createdAt: "2026-12-20 08:00:00",
+        updatedAt: "2026-12-20 08:00:00",
+      },
+    ]);
+    let resolveMessages!: (
+      v: Array<{
+        id: number;
+        sessionId: string;
+        role: "user" | "assistant";
+        content: string;
+        contextsJson: string | null;
+        toolsJson: string | null;
+        createdAt: string;
+      }>,
+    ) => void;
+    h.aiChatGetMessages.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveMessages = res;
+        }),
+    );
+
+    const { container, findByText, getByTitle } = renderPanel(true);
+    fireEvent.click(getByTitle(i18n.t("ai.history")));
+    const btn = await findByText("Slow Session");
+    fireEvent.click(btn);
+
+    const thread = container.querySelector(".ai-chat-thread") as HTMLElement;
+    await waitFor(() => expect(thread.getAttribute("aria-busy")).toBe("true"));
+    expect(thread.querySelector(".ai-chat-empty")).toBeNull();
+    expect(thread.querySelector(".ai-loading")?.textContent).toContain(
+      i18n.t("common.loading"),
+    );
+
+    await act(async () => {
+      resolveMessages([
+        {
+          id: 1,
+          sessionId: "sess-slow",
+          role: "user",
+          content: "Loaded question",
+          contextsJson: null,
+          toolsJson: null,
+          createdAt: "2026-12-20 08:00:00",
+        },
+      ]);
+    });
+    await waitFor(() => {
+      expect(thread.getAttribute("aria-busy")).toBe("false");
+      expect(thread.textContent).toContain("Loaded question");
+    });
+  });
+
+  it("shows noResults empty state in @ context picker when filter matches nothing", async () => {
+    await i18n.changeLanguage("en");
+    const { container } = renderPanel(true);
+    const addCtxBtn = container.querySelector(
+      ".ai-ctx-add",
+    ) as HTMLButtonElement;
+    fireEvent.click(addCtxBtn);
+
+    const filterInput = container.querySelector(
+      ".ai-ctx-picker-input",
+    ) as HTMLInputElement;
+    expect(filterInput).not.toBeNull();
+    fireEvent.change(filterInput, {
+      target: { value: "zzzz-no-such-context-match" },
+    });
+
+    const emptyNotice = container.querySelector(
+      ".ai-ctx-picker-list .ai-history-empty",
+    );
+    expect(emptyNotice).not.toBeNull();
+    expect(emptyNotice?.textContent).toBe(i18n.t("commandPalette.noResults"));
   });
 });

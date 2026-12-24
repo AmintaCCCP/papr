@@ -186,9 +186,12 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     setScriptHydrated(true);
   }, [scriptConfigQuery.data, scriptHydrated]);
 
-  const parsedScriptTimeout = Number.parseInt(scriptTimeout.trim(), 10);
+  const trimmedScriptTimeout = scriptTimeout.trim();
+  const parsedScriptTimeout = /^\d+$/.test(trimmedScriptTimeout)
+    ? Number(trimmedScriptTimeout)
+    : Number.NaN;
   const scriptTimeoutValid =
-    Number.isInteger(parsedScriptTimeout) &&
+    Number.isSafeInteger(parsedScriptTimeout) &&
     parsedScriptTimeout >= 1 &&
     parsedScriptTimeout <= 60;
   const currentScriptConfig: CustomScriptConfig = {
@@ -518,6 +521,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
                     min={1}
                     max={60}
                     disabled={saving || scriptsDisabled}
+                    aria-invalid={!scriptTimeoutValid}
                     value={scriptTimeout}
                     onChange={(e) => {
                       setScriptTimeout(e.target.value);
@@ -525,6 +529,11 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
                       setError(null);
                     }}
                   />
+                  {!scriptTimeoutValid && (
+                    <div className="modal-error" role="alert">
+                      {t("addFeed.scriptTimeoutHint")}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -608,7 +617,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
                   {preview.totalItems > 0 && (
                     <span className="html-preview-count">
                       {t("addFeed.htmlPreviewCount", {
-                        shown: preview.samples.length,
+                        shown: Math.min(preview.samples.length, 5),
                         total: preview.totalItems,
                       })}
                     </span>
