@@ -38,7 +38,7 @@ import {
   setPodcastAsrQueryClient,
   subscribePodcastAsrProgress,
 } from "./podcastAsr";
-import type { Palette, ResolvedMode } from "./store";
+import type { ResolvedMode } from "./store";
 import {
   PANEL_BOUNDS,
   READER_FONTS,
@@ -47,6 +47,7 @@ import {
   systemPrefersDark,
   useUi,
 } from "./store";
+import { getThemePreset } from "./themes";
 import { reportError, toast as toastApi, useToasts } from "./toast";
 import type { ArticleQuery, ArticleSummary, Feed } from "./types";
 
@@ -65,65 +66,6 @@ const TriageCriteriaDialog = lazy(
   () => import("./components/TriageCriteriaDialog"),
 );
 const WelcomeCanvas = lazy(() => import("./components/WelcomeCanvas"));
-
-// The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
-// `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
-// wash. Paper keeps the terracotta clay brand mark in both modes; Frost and
-// Contrast use a system-blue so those families read cool. "One accent, used
-// rarely" still holds — it only ever tints small marks.
-const ACCENTS: Record<
-  Palette,
-  Record<ResolvedMode, { accent: string; soft: string; ink: string }>
-> = {
-  paper: {
-    light: {
-      accent: "oklch(0.53 0.13 38)",
-      soft: "oklch(0.94 0.04 50)",
-      ink: "oklch(0.42 0.10 38)",
-    },
-    dark: {
-      accent: "oklch(0.74 0.13 45)",
-      soft: "oklch(0.32 0.06 40)",
-      ink: "oklch(0.80 0.10 45)",
-    },
-  },
-  frost: {
-    light: {
-      accent: "#0060CC",
-      soft: "rgba(0, 122, 255, 0.13)",
-      ink: "#0057B8",
-    },
-    dark: {
-      accent: "#4DA3FF",
-      soft: "rgba(10, 132, 255, 0.20)",
-      ink: "#6FB4FF",
-    },
-  },
-  contrast: {
-    light: {
-      accent: "#0057D9",
-      soft: "rgba(0, 87, 217, 0.14)",
-      ink: "#003E9E",
-    },
-    dark: {
-      accent: "#4DA3FF",
-      soft: "rgba(10, 132, 255, 0.24)",
-      ink: "#8CC4FF",
-    },
-  },
-};
-
-// Native window backing per (palette, mode). The webview is made non-opaque in
-// lib.rs (to kill the white resize flash), so a resize exposes THIS colour in
-// the strip the webview hasn't repainted yet. Each mirrors that theme's
-// `--reader` (the widest pane, and the edge a resize is dragged from) so the
-// strip blends. Keep in lockstep with `--reader` / `--resize-backing` in
-// styles.css and the cold-start match in lib.rs.
-const BACKING: Record<Palette, Record<ResolvedMode, string>> = {
-  paper: { light: "#FBF9F3", dark: "#1D1E1F" },
-  frost: { light: "#FFFFFF", dark: "#1D1F23" },
-  contrast: { light: "#FFFFFF", dark: "#000000" },
-};
 
 // "#RRGGBB" → [r, g, b]. Used to hand the native backing colour to the
 // set_native_backing command, which paints macOS surfaces the JS setters miss.
@@ -155,9 +97,11 @@ export default function App() {
   const effectiveMode: ResolvedMode =
     mode === "system" ? (systemDark ? "dark" : "light") : mode;
   const readerFont = useUi((s) => s.readerFont);
+  const readerFontCustomized = useUi((s) => s.readerFontCustomized);
   const readerCustomFont = useUi((s) => s.readerCustomFont);
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
+  const readerLeadingCustomized = useUi((s) => s.readerLeadingCustomized);
   const readerWidth = useUi((s) => s.readerWidth);
   const readerParagraphGap = useUi((s) => s.readerParagraphGap);
   const readerLetterSpacing = useUi((s) => s.readerLetterSpacing);
@@ -251,7 +195,8 @@ export default function App() {
     // Keep the backend's pre-paint copy on the *resolved* mode, so an OS scheme
     // change while running (mode: "system") is reflected on the next launch too.
     api.setSetting("mode", effectiveMode).catch(() => {});
-    const a = ACCENTS[palette][effectiveMode];
+    const preset = getThemePreset(palette);
+    const a = preset.accents[effectiveMode];
     root.style.setProperty("--accent", a.accent);
     root.style.setProperty("--accent-soft", a.soft);
     root.style.setProperty("--accent-ink", a.ink);
@@ -261,7 +206,7 @@ export default function App() {
     // that strip blends with the reader pane it sits next to. (On Win/Linux the
     // webview is opaque, so setBackgroundColor here mainly covers their own
     // resize/overscroll; harmless on macOS where it's the NSWindow colour.)
-    const backing = BACKING[palette][effectiveMode];
+    const backing = preset.backing[effectiveMode];
     getCurrentWindow()
       .setBackgroundColor(backing)
       .catch(() => {});
@@ -338,14 +283,23 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement.style;
-    const font = READER_FONTS[readerFont];
+    const preset = getThemePreset(palette);
+    const effectiveFont =
+      !readerFontCustomized && preset.recommendedTypography?.readerFont
+        ? preset.recommendedTypography.readerFont
+        : readerFont;
+    const effectiveLeading =
+      !readerLeadingCustomized && preset.recommendedTypography?.readerLeading
+        ? preset.recommendedTypography.readerLeading
+        : readerLeading;
+    const font = READER_FONTS[effectiveFont];
     root.setProperty(
       "--reader-font",
-      resolveReaderFontStack(readerFont, readerCustomFont),
+      resolveReaderFontStack(effectiveFont, readerCustomFont),
     );
     root.setProperty("--reader-font-adjust", font.adjust);
     root.setProperty("--reader-size", `${readerSize}px`);
-    root.setProperty("--reader-leading", String(readerLeading / 100));
+    root.setProperty("--reader-leading", String(effectiveLeading / 100));
     root.setProperty("--reader-width", `${readerWidth}px`);
     root.setProperty(
       "--reader-paragraph-gap",
@@ -361,10 +315,13 @@ export default function App() {
       readerAlign === "justify" ? "auto" : "manual",
     );
   }, [
+    palette,
     readerFont,
+    readerFontCustomized,
     readerCustomFont,
     readerSize,
     readerLeading,
+    readerLeadingCustomized,
     readerWidth,
     readerParagraphGap,
     readerLetterSpacing,
