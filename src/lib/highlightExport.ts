@@ -6,6 +6,7 @@ import * as api from "../api";
 import { useToasts } from "../toast";
 import type { HighlightWithArticle } from "../types";
 import type { BuiltinConfig } from "./integrations";
+import { isSafeWebUrl } from "./safeUrl";
 
 export interface HighlightFilters {
   query: string;
@@ -283,10 +284,14 @@ export async function exportHighlightsToNotion({
         tone: "default",
         priority: "info",
         duration: 6000,
-        action: {
-          label: t("common.open"),
-          run: () => void openUrl(pageUrl).catch(() => {}),
-        },
+        ...(isSafeWebUrl(pageUrl)
+          ? {
+              action: {
+                label: t("common.open"),
+                run: () => void openUrl(pageUrl).catch(() => {}),
+              },
+            }
+          : {}),
       });
     } else {
       onToast?.(t("highlights.exportNotionDone", { count }));

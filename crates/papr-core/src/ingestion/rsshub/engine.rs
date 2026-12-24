@@ -905,16 +905,35 @@ fn build_child_env(
     engine_root: &Path,
     is_browser_flavor: bool,
 ) -> AppResult<BTreeMap<String, String>> {
-    let mut env = bun_runtime::allowlisted_host_env();
-    env.extend(user_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    env.insert("PORT".into(), port.to_string());
-    env.insert("NODE_ENV".into(), "production".into());
-    env.insert("LISTEN_INADDR_ANY".into(), "0".into());
-    env.insert("RSSHUB_MAGPIE_HOST".into(), "1".into());
-    // Bun does not trust the OS store by default; routes behind an enterprise
-    // proxy whose root CA is only in the system keychain need this. TLS
-    // verification stays on.
-    env.insert("NODE_USE_SYSTEM_CA".into(), "1".into());
+    let host_env = bun_runtime::allowlisted_host_env();
+    let mut env = BTreeMap::new();
+    // Filter user route variables first as defense in depth, and never let a
+    // user variable shadow any host-allowlisted key (even case-insensitively).
+    for (k, v) in user_env {
+        if !super::valid_env_key(k) || !super::valid_env_value(v) {
+            continue;
+        }
+        if host_env.keys().any(|hk| hk.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        env.insert(k.clone(), v.clone());
+    }
+    env.extend(host_env);
+
+    let fixed_vars = [
+        ("PORT", port.to_string()),
+        ("NODE_ENV", "production".to_string()),
+        ("LISTEN_INADDR_ANY", "0".to_string()),
+        ("RSSHUB_MAGPIE_HOST", "1".to_string()),
+        // Bun does not trust the OS store by default; routes behind an enterprise
+        // proxy whose root CA is only in the system keychain need this. TLS
+        // verification stays on.
+        ("NODE_USE_SYSTEM_CA", "1".to_string()),
+    ];
+    for (k, v) in fixed_vars {
+        env.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(k));
+        env.insert(k.to_string(), v);
+    }
 
     let browser_dir = EngineManager::browser_dir(engine_root);
     if is_browser_flavor && bun_runtime::dir_is_non_empty(&browser_dir) {
@@ -1513,6 +1532,53 @@ mod tests {
         let dir = temp_root("env-budget");
         let err = build_child_env(&user, 49152, &dir, false).unwrap_err();
         assert_eq!(err.code_str(), CODE_ENV_TOO_LARGE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_child_env_drops_dangerous_keys_and_never_overrides_host_env() {
+        let mut user = BTreeMap::new();
+        user.insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        user.insert(
+            "DYLD_INSERT_LIBRARIES".to_string(),
+            "/tmp/evil.dylib".to_string(),
+        );
+        user.insert(
+            "NODE_OPTIONS".to_string(),
+            "--require /tmp/evil.js".to_string(),
+        );
+        user.insert("NODE_TLS_REJECT_UNAUTHORIZED".to_string(), "0".to_string());
+        user.insert("PATH".to_string(), "/tmp/evil-bin".to_string());
+        user.insert("path".to_string(), "/tmp/evil-bin-lower".to_string());
+        user.insert(
+            "http_proxy".to_string(),
+            "http://127.0.0.1:9999".to_string(),
+        );
+        user.insert("GITHUB_ACCESS_TOKEN".to_string(), "ghp_ok".to_string());
+
+        let dir = temp_root("env-dangerous");
+        let env = build_child_env(&user, 49152, &dir, false).unwrap();
+
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("DYLD_INSERT_LIBRARIES"));
+        assert!(!env.contains_key("NODE_OPTIONS"));
+        assert!(!env.contains_key("NODE_TLS_REJECT_UNAUTHORIZED"));
+        assert!(!env.contains_key("path"));
+        assert_ne!(env.get("PATH").map(String::as_str), Some("/tmp/evil-bin"));
+        assert_ne!(
+            env.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:9999")
+        );
+        if let Ok(host_path) = std::env::var("PATH") {
+            assert_eq!(
+                env.get("PATH").map(String::as_str),
+                Some(host_path.as_str())
+            );
+        }
+        assert_eq!(
+            env.get("GITHUB_ACCESS_TOKEN").map(String::as_str),
+            Some("ghp_ok")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

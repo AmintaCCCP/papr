@@ -31,6 +31,7 @@ import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
 import { hasActiveOverlay, isOverlayOpen } from "./lib/overlay";
+import { isSafeWebUrl } from "./lib/safeUrl";
 import {
   resolveSettingsSection,
   SETTINGS_OPEN_EVENT,
@@ -966,7 +967,7 @@ export default function App() {
           go(-1);
           break;
         case "o":
-          if (sel?.url) {
+          if (isSafeWebUrl(sel?.url)) {
             e.preventDefault();
             openUrl(sel.url).catch(() => {});
           }

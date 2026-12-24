@@ -13,6 +13,7 @@ import {
   safeFileStem,
 } from "../lib/exportDocument";
 import { renderMarkdown } from "../lib/markdown";
+import { isSafeExternalUrl } from "../lib/safeUrl";
 import { saveTextFile } from "../lib/save";
 import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
 import { reportError, toast, withUndo } from "../toast";
@@ -43,7 +44,7 @@ function chatLinkClick(e: React.MouseEvent) {
     useUi.getState().openArticle(Number(m[1]));
     return;
   }
-  if (/^(https?:|mailto:)/i.test(link.href)) {
+  if (isSafeExternalUrl(link.href)) {
     openUrl(link.href).catch(() => {});
   }
 }
