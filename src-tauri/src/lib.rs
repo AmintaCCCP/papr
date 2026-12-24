@@ -30,6 +30,7 @@ mod server_lifecycle;
 mod state;
 mod translate;
 mod tray;
+mod triage_criteria_commands;
 mod web_server;
 mod yt_embed;
 
@@ -447,6 +448,10 @@ pub fn run() {
             commands::triage_upsert_interest_signal,
             commands::triage_delete_interest_signal,
             commands::triage_clear_interest_signals,
+            triage_criteria_commands::triage_criteria_get_config,
+            triage_criteria_commands::triage_criteria_save_config,
+            triage_criteria_commands::triage_criteria_preview_prompt,
+            triage_criteria_commands::triage_criteria_generate_profile_draft,
             commands::ai_list_briefings,
             commands::ai_delete_briefing,
             commands::ai_generate_briefing,
