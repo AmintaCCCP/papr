@@ -42,6 +42,7 @@ import { isComposingKey } from "../lib/ime";
 import { hasActiveOverlay } from "../lib/overlay";
 import { isMac, modCombo } from "../lib/platform";
 import { resolveRowTranslation } from "../lib/rowTranslation";
+import { isSafeWebUrl } from "../lib/safeUrl";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { clampToViewport } from "../lib/viewport";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
@@ -1211,13 +1212,17 @@ function ArticleList({ onToast }: Props) {
       shortcut: "⏎",
       onClick: () => openArticle(a.id),
     },
-    ...(a.url
+    ...(isSafeWebUrl(a.url)
       ? ([
           {
             icon: "globe",
             label: t("articleList.menuOpenInBrowser"),
             shortcut: modCombo("O"),
-            onClick: () => openUrl(a.url!).catch(() => {}),
+            onClick: () => {
+              if (isSafeWebUrl(a.url)) {
+                openUrl(a.url).catch(() => {});
+              }
+            },
           },
         ] as MenuEntry[])
       : []),
