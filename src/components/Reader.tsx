@@ -17,6 +17,7 @@ import * as api from "../api";
 import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
+import { useDismiss } from "../hooks/useDismiss";
 import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
@@ -1981,25 +1982,10 @@ function Reader({ onToast }: Props) {
     startTranslate,
   ]);
 
-  useEffect(() => {
-    if (!chaptersOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (
-        chaptersWrapRef.current &&
-        !chaptersWrapRef.current.contains(e.target as Node)
-      ) {
-        setChaptersOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    const unregisterEscape = registerOverlayEscape(() =>
-      setChaptersOpen(false),
-    );
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      unregisterEscape();
-    };
-  }, [chaptersOpen]);
+  useDismiss(chaptersWrapRef, () => setChaptersOpen(false), {
+    enabled: chaptersOpen,
+    defer: false,
+  });
 
   const handleSelectChapter = useCallback(
     (startSec: number) => {
@@ -2962,21 +2948,10 @@ function Reader({ onToast }: Props) {
     }
   };
 
-  useEffect(() => {
-    if (!exportMenuOpen) return;
-    const close = () => setExportMenuOpen(false);
-    const unregisterEscape = registerOverlayEscape(close);
-    const onDown = (e: MouseEvent) => {
-      if (!exportMenuWrapRef.current?.contains(e.target as Node)) {
-        setExportMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      unregisterEscape();
-    };
-  }, [exportMenuOpen]);
+  useDismiss(exportMenuWrapRef, () => setExportMenuOpen(false), {
+    enabled: exportMenuOpen,
+    defer: false,
+  });
 
   const handleExportArticlePdf = () => {
     if (!a || exportingDocRef.current) return;

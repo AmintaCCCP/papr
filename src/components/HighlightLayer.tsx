@@ -20,6 +20,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useDismiss } from "../hooks/useDismiss";
 import { captureContext } from "../lib/anchor";
 import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import {
@@ -219,11 +220,15 @@ export default function HighlightLayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightsRevision]);
 
-  // Dismiss per-article export menu on outside click or Escape, and lazily
-  // read Obsidian / Notion / SiYuan target settings when opened.
+  // Dismiss per-article export menu on outside click or Escape.
+  useDismiss(exportWrapRef, () => setExportOpen(false), {
+    enabled: exportOpen,
+    defer: false,
+  });
+
+  // Lazily read Obsidian / Notion / SiYuan target settings when opened.
   useEffect(() => {
     if (!exportOpen) return;
-    const unregisterEscape = registerOverlayEscape(() => setExportOpen(false));
     api
       .getSetting("integrations")
       .then((raw) => {
@@ -237,16 +242,6 @@ export default function HighlightLayer({
         setNotionCfg(null);
         setSiyuanCfg(null);
       });
-    const onDown = (e: MouseEvent) => {
-      if (!exportWrapRef.current?.contains(e.target as Node)) {
-        setExportOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      unregisterEscape();
-    };
   }, [exportOpen]);
 
   // Re-apply highlights to the body whenever the highlight set or the body
@@ -951,23 +946,6 @@ function HighlightPopover({
     setPlace({ left, top: Math.max(8, top) });
   }, [x, y]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) save();
-    };
-    const tm = window.setTimeout(() => {
-      document.addEventListener("mousedown", onDown);
-    }, 0);
-    return () => {
-      window.clearTimeout(tm);
-      document.removeEventListener("mousedown", onDown);
-      unregisterEscape();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const saveNoteOnly = async (): Promise<boolean> => {
     const current = noteRef.current;
     if (current !== hl.note) {
@@ -986,6 +964,8 @@ function HighlightPopover({
     await saveNoteOnly();
     onClose();
   };
+
+  useDismiss(ref, onClose, { onOutsideClick: save });
 
   const switchMember = async (id: number) => {
     if (id === hl.id) return;

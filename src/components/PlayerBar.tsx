@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useDismiss } from "../hooks/useDismiss";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { errorText } from "../lib/errors";
-import { registerOverlayEscape } from "../lib/overlay";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
 import {
   dispatchOpenSettings,
@@ -198,20 +198,10 @@ export default function PlayerBar() {
   );
 
   // Close popovers on outside click or Escape.
-  useEffect(() => {
-    if (!openMenu) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (barRef.current && !barRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    const unregisterEscape = registerOverlayEscape(() => setOpenMenu(null));
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      unregisterEscape();
-    };
-  }, [openMenu]);
+  useDismiss(barRef, () => setOpenMenu(null), {
+    enabled: openMenu !== null,
+    defer: false,
+  });
 
   // Cancel any active speechSynthesis/cloud audio and persist podcast position on unload/unmount.
   useEffect(() => {
