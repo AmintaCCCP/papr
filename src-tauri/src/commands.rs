@@ -291,6 +291,48 @@ where
     })
 }
 
+async fn add_xiaoyuzhou_podcast_feed(
+    app: &AppHandle,
+    state: State<'_, AppState>,
+    client: &reqwest::Client,
+    page_url: String,
+    folder_id: Option<i64>,
+) -> AppResult<Feed> {
+    let (page_bytes, ct, _) = fetch::get(client, &page_url).await?;
+    let html = fetch::decode_html(&page_bytes, ct.as_deref());
+    let parsed = podcast::parse_xiaoyuzhou_html(&html, &page_url)?;
+    let title = parsed
+        .title
+        .clone()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| page_url.clone());
+    let persisted = state
+        .db
+        .write(move |conn| {
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    feed_url: page_url,
+                    site_url: parsed.site_url,
+                    title,
+                    description: parsed.description,
+                    favicon_url: parsed.icon,
+                    source_type: SourceType::Podcast,
+                    folder_id,
+                    articles: &parsed.articles,
+                    check_duplicate: true,
+                    defer_topic_matching: false,
+                    respect_dedup_setting: true,
+                    newsletter_config: None,
+                },
+                |_, _| Ok(()),
+            )
+        })
+        .await?;
+    crate::integrations::spawn_post_commit_rule_effects(app, persisted.post_effects);
+    Ok(persisted.feed)
+}
+
 /// Subscribe to a feed. Accepts either a feed URL or a website URL (in which
 /// case we auto-discover the feed). Also recognizes multi-source URLs —
 /// YouTube channels, subreddits, Mastodon profiles — and rewrites them to the
@@ -312,6 +354,7 @@ pub async fn add_feed(
     //
     // `rsshub://` links are kept verbatim and routed to the engine add flow
     // below — they never go through the plain feed-document fetch.
+    let mut xiaoyuzhou_fallback: Option<String> = None;
     let (effective_url, forced_type): (String, Option<SourceType>) =
         match sources::normalize_source(&url) {
             Normalized::Feed { url, source_type } => (url, Some(source_type)),
@@ -333,44 +376,26 @@ pub async fn add_feed(
                 (profile_url, Some(SourceType::Kuaishou))
             }
             Normalized::NeedsApplePodcastsResolution { id, country } => {
-                let feed_url =
-                    podcast::resolve_apple_podcasts_feed(&client, &id, country.as_deref()).await?;
-                (feed_url, Some(SourceType::Podcast))
+                let target =
+                    podcast::resolve_apple_podcasts_target(&client, &id, country.as_deref())
+                        .await?;
+                match (target.feed_url, target.xiaoyuzhou_page_url) {
+                    (Some(feed_url), fallback) => {
+                        xiaoyuzhou_fallback = fallback;
+                        (feed_url, Some(SourceType::Podcast))
+                    }
+                    (None, Some(page_url)) => {
+                        return add_xiaoyuzhou_podcast_feed(
+                            &app, state, &client, page_url, folder_id,
+                        )
+                        .await;
+                    }
+                    (None, None) => return Err(AppError::code("podcastFeedNotFound")),
+                }
             }
             Normalized::NeedsXiaoyuzhouResolution { page_url } => {
-                let (page_bytes, ct, _) = fetch::get(&client, &page_url).await?;
-                let html = fetch::decode_html(&page_bytes, ct.as_deref());
-                let parsed = podcast::parse_xiaoyuzhou_html(&html, &page_url)?;
-                let title = parsed
-                    .title
-                    .clone()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| page_url.clone());
-                let persisted = state
-                    .db
-                    .write(move |conn| {
-                        persist_subscription(
-                            conn,
-                            PersistSubscription {
-                                feed_url: page_url,
-                                site_url: parsed.site_url,
-                                title,
-                                description: parsed.description,
-                                favicon_url: parsed.icon,
-                                source_type: SourceType::Podcast,
-                                folder_id,
-                                articles: &parsed.articles,
-                                check_duplicate: true,
-                                defer_topic_matching: false,
-                                respect_dedup_setting: true,
-                                newsletter_config: None,
-                            },
-                            |_, _| Ok(()),
-                        )
-                    })
-                    .await?;
-                crate::integrations::spawn_post_commit_rule_effects(&app, persisted.post_effects);
-                return Ok(persisted.feed);
+                return add_xiaoyuzhou_podcast_feed(&app, state, &client, page_url, folder_id)
+                    .await;
             }
             Normalized::Untouched => (url.clone(), None),
         };
@@ -395,7 +420,20 @@ pub async fn add_feed(
     }
 
     // Step 1: fetch whatever the user gave us (or the normalized feed URL).
-    let (bytes, ct, final_url) = fetch::get(&client, &effective_url).await?;
+    // When an Apple Podcasts show's primary RSS host (e.g. `feed.xyzfm.space`)
+    // is blocked by an IP ACL or returns a non-feed HTML 403 page, fall back
+    // to its Xiaoyuzhou SSR podcast page if resolved above.
+    let fetched = fetch::get(&client, &effective_url).await;
+    let (bytes, ct, final_url) = match fetched {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(page_url) = xiaoyuzhou_fallback {
+                return add_xiaoyuzhou_podcast_feed(&app, state, &client, page_url, folder_id)
+                    .await;
+            }
+            return Err(err);
+        }
+    };
 
     // Step 2: if it is a feed use it directly, otherwise discover one.
     let (feed_url, feed_bytes) = if parse::looks_like_feed(&bytes) {
@@ -403,10 +441,18 @@ pub async fn add_feed(
     } else {
         let html = fetch::decode_html(&bytes, ct.as_deref());
         let candidates = parse::discover_feeds(&html, &final_url);
-        let candidate = candidates
-            .into_iter()
-            .next()
-            .ok_or_else(|| AppError::code("noFeedFound"))?;
+        let Some(candidate) = candidates.into_iter().next() else {
+            if let Some(page_url) = xiaoyuzhou_fallback {
+                return add_xiaoyuzhou_podcast_feed(&app, state, &client, page_url, folder_id)
+                    .await;
+            }
+            if forced_type == Some(SourceType::Podcast)
+                || podcast::is_xyzfm_feed_url(&effective_url)
+            {
+                return Err(AppError::code("podcastFeedNotFound"));
+            }
+            return Err(AppError::code("noFeedFound"));
+        };
         let (fb, _, _) = fetch::get(&client, &candidate).await?;
         (candidate, fb)
     };

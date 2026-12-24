@@ -1844,6 +1844,7 @@
     "tagNameExists": "同じ名前のタグがすでに存在します",
     "folderNameExists": "同じ名前のフォルダーがすでに存在します",
     "noFeedFound": "その URL ではフィードが見つかりませんでした",
+    "podcastFeedNotFound": "このポッドキャストフィードにアクセスできませんでした（地域またはアクセス制限の可能性があります）",
     "htmlInvalidUrl": "有効な HTTP または HTTPS の Web ページ URL を入力してください",
     "htmlInvalidSelector": "無効な CSS セレクターです: {{detail}}",
     "htmlNoItemsMatched": "指定した CSS セレクターに一致する記事がありません — アイテムまたはタイトルのセレクターを調整してください",

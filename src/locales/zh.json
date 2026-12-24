@@ -1844,6 +1844,7 @@
     "tagNameExists": "已存在同名标签",
     "folderNameExists": "已存在同名文件夹",
     "noFeedFound": "在该网址未找到可订阅的源",
+    "podcastFeedNotFound": "无法访问该播客订阅源（可能受地区或访问限制），请尝试使用小宇宙或 Apple Podcasts 链接",
     "htmlInvalidUrl": "请输入有效的 HTTP 或 HTTPS 网页地址",
     "htmlInvalidSelector": "无效的 CSS 选择器：{{detail}}",
     "htmlNoItemsMatched": "这些 CSS 选择器未匹配到任何条目 — 请调整条目或标题选择器后重试",

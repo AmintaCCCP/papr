@@ -1844,6 +1844,7 @@
     "tagNameExists": "A tag with that name already exists",
     "folderNameExists": "A folder with that name already exists",
     "noFeedFound": "No feed found at that URL",
+    "podcastFeedNotFound": "Could not access this podcast feed — it may be region- or access-restricted",
     "htmlInvalidUrl": "Enter a valid HTTP or HTTPS web page URL",
     "htmlInvalidSelector": "Invalid CSS selector: {{detail}}",
     "htmlNoItemsMatched": "No items matched those CSS selectors — adjust the item or title selector and try again",

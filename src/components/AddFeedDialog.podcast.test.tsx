@@ -107,4 +107,61 @@ describe("AddFeedDialog Podcasts tab", () => {
     expect(onToast).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
   });
+
+  it("subscribes to a Xiaoyuzhou-backed podcast search result via its canonical Apple Podcasts URL", async () => {
+    mockSearchPodcasts.mockResolvedValueOnce([
+      {
+        title: "人民公园说AI",
+        author: "JustSayAI",
+        feedUrl: "https://podcasts.apple.com/cn/podcast/id1716905432",
+        artworkUrl: "https://example.com/renmin.jpg",
+        description: "商务 · 科技",
+        genre: "商务",
+        trackCount: 159,
+      },
+    ]);
+    mockAddFeed.mockResolvedValueOnce({
+      id: 99,
+      title: "人民公园说AI",
+      feedUrl: "https://www.xiaoyuzhoufm.com/podcast/65257ff6e8ce9deaf70a65e9",
+      sourceType: "podcast",
+    });
+
+    const { onClose, onToast } = renderDialog({ initialTab: "podcasts" });
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "人民公园说AI" } });
+
+    expect(await screen.findByText("人民公园说AI")).toBeTruthy();
+
+    const addBtn = screen.getByRole("button", { name: /人民公园说AI/ });
+    fireEvent.click(addBtn);
+
+    await waitFor(() => {
+      expect(mockAddFeed).toHaveBeenCalledWith(
+        "https://podcasts.apple.com/cn/podcast/id1716905432",
+        null,
+      );
+    });
+    expect(onToast).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("renders a clear localized error when a podcast feed is inaccessible", async () => {
+    mockAddFeed.mockRejectedValueOnce({ code: "podcastFeedNotFound" });
+
+    renderDialog({ initialTab: "podcasts" });
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Syntax" } });
+
+    const addBtn = await screen.findByRole("button", {
+      name: /Syntax - Tasty Web Development Treats/i,
+    });
+    fireEvent.click(addBtn);
+
+    expect(
+      await screen.findByText(/Could not access this podcast feed/i),
+    ).toBeTruthy();
+  });
 });
