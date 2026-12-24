@@ -28,7 +28,11 @@ use tauri_plugin_opener::OpenerExt;
 const LABEL: &str = "page-view";
 
 fn parse_url(url: &str) -> Result<url::Url, String> {
-    url.parse().map_err(|_| format!("invalid url: {url}"))
+    let parsed: url::Url = url.parse().map_err(|_| format!("invalid url: {url}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("unsupported url scheme: {}", parsed.scheme()));
+    }
+    Ok(parsed)
 }
 
 /// Reload the original-page child webview if it is currently showing a YouTube
@@ -144,4 +148,44 @@ pub async fn close_page_view(app: AppHandle) -> Result<(), String> {
         view.close().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_url;
+
+    #[test]
+    fn parse_url_accepts_http_and_https() {
+        let http = parse_url("http://example.com/article").expect("http should be allowed");
+        assert_eq!(http.scheme(), "http");
+
+        let https =
+            parse_url("https://example.com/article?a=1#top").expect("https should be allowed");
+        assert_eq!(https.scheme(), "https");
+
+        let upper =
+            parse_url("HTTPS://example.com/upper").expect("uppercase https should be allowed");
+        assert_eq!(upper.scheme(), "https");
+    }
+
+    #[test]
+    fn parse_url_rejects_disallowed_schemes_and_invalid_urls() {
+        for bad in [
+            "file:///etc/passwd",
+            "file:///tmp/papr-scheme-canary",
+            "javascript:alert(1)",
+            "tauri://localhost/index.html",
+            "mailto:user@example.com",
+            "data:text/html,<script>alert(1)</script>",
+            "custom-scheme://inert-marker/item",
+            "/relative/path",
+            "",
+            "not a url",
+        ] {
+            assert!(
+                parse_url(bad).is_err(),
+                "expected parse_url to reject {bad}"
+            );
+        }
+    }
 }
