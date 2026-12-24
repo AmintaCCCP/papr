@@ -11,6 +11,25 @@ describe("check-design-tokens", () => {
     expect(result.declaredCount).toBeGreaterThan(20);
   });
 
+  it("covers every shipped theme stylesheet, including the E-Ink overlay", () => {
+    const result = tokenCheck.checkDesignTokens();
+    // Each extra stylesheet adds its token declarations to the count; a
+    // stylesheet dropped from EXTRA_STYLES_PATHS would silently skip the check.
+    expect(result.declaredCount).toBeGreaterThan(100);
+  });
+
+  it("validates the E-Ink overlay stylesheet rather than skipping its tokens", () => {
+    const cssPath = new URL("../einkMode.css", import.meta.url).pathname;
+    const result = tokenCheck.checkDesignTokens({
+      extraStylesPaths: [cssPath],
+    });
+    const einkErrors = result.errors.filter((e: string) =>
+      e.includes("einkMode.css"),
+    );
+    expect(einkErrors).toEqual([]);
+    expect(result.declaredCount).toBeGreaterThan(60);
+  });
+
   it("flags undefined CSS custom properties and disallowed #fff literals", () => {
     const result = tokenCheck.analyzeDesignTokens({
       css: `:root { --ink: #1A1816; --on-accent: #FFFEFA; }\n.btn { color: #fff; border-color: var(--missing-token); }\n`,
