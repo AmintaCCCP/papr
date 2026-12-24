@@ -71,6 +71,8 @@ export default function PodcastStudyPanel({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [needsAiConfig, setNeedsAiConfig] = useState(false);
+  const textRef = useRef(cachedText);
+  textRef.current = text;
   const runRef = useRef(0);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -85,11 +87,12 @@ export default function PodcastStudyPanel({
 
   const startGeneration = useCallback(() => {
     const run = ++runRef.current;
+    const snapshot = textRef.current;
+    let receivedDelta = false;
     let sawErrorEvent = false;
     setBusy(true);
     setFailed(false);
     setNeedsAiConfig(false);
-    setText("");
 
     const fn = kind === "guide" ? api.aiPodcastGuide : api.aiPodcastDeepRead;
     fn(
@@ -97,9 +100,19 @@ export default function PodcastStudyPanel({
       (ev) => {
         if (runRef.current !== run) return;
         if (ev.type === "delta") {
-          setText((prev) => prev + ev.data);
+          if (!ev.data) return;
+          if (!receivedDelta) {
+            if (!ev.data.trim()) return;
+            receivedDelta = true;
+            setText(ev.data);
+          } else {
+            setText((prev) => prev + ev.data);
+          }
         } else if (ev.type === "error") {
           sawErrorEvent = true;
+          if (snapshot) {
+            setText(snapshot);
+          }
           setFailed(true);
           if (isAiUnconfiguredError(ev.data)) {
             setNeedsAiConfig(true);
@@ -114,6 +127,9 @@ export default function PodcastStudyPanel({
       })
       .catch((err) => {
         if (runRef.current !== run || sawErrorEvent) return;
+        if (snapshot) {
+          setText(snapshot);
+        }
         setFailed(true);
         if (isAiUnconfiguredError(err)) {
           setNeedsAiConfig(true);
@@ -353,6 +369,40 @@ export default function PodcastStudyPanel({
               <button
                 type="button"
                 className="podcast-study-action-btn"
+                onClick={() => dispatchOpenSettings("ai")}
+              >
+                <Icon name="settings" size={12} />
+                <span>{t("reader.podcastConfigureAi")}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!busy && Boolean(text) && (failed || needsAiConfig) && (
+          <div className="podcast-asr-error" role="alert">
+            <p className="podcast-study-empty-text">
+              {needsAiConfig
+                ? t("reader.podcastAiNotConfigured")
+                : t("reader.aiError")}
+            </p>
+            <div className="podcast-study-empty-actions">
+              {!needsAiConfig && (
+                <button
+                  type="button"
+                  className="podcast-study-cta"
+                  onClick={startGeneration}
+                >
+                  <Icon name="refresh" size={13} />
+                  <span>{t("common.retry")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={
+                  needsAiConfig
+                    ? "podcast-study-cta"
+                    : "podcast-study-action-btn"
+                }
                 onClick={() => dispatchOpenSettings("ai")}
               >
                 <Icon name="settings" size={12} />
