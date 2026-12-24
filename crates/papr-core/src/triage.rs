@@ -543,10 +543,6 @@ impl AdaptiveRevoteState {
         }
     }
 
-    pub fn valid_vote_count(&self) -> usize {
-        self.votes.len()
-    }
-
     pub fn attempts(&self) -> usize {
         self.attempts
     }

@@ -49,14 +49,6 @@ pub struct NewsletterConfig {
 
 /// A converted email, ready to be persisted as an article.
 pub struct ParsedEmail {
-    /// The `From` display name, falling back to the address — used as author.
-    /// Surfaced separately from `article.author` so callers can group / label
-    /// by sender (the test suite asserts on it).
-    #[allow(dead_code)]
-    pub from_name: String,
-    /// The bare `From` email address.
-    #[allow(dead_code)]
-    pub from_addr: String,
     /// The article body — sanitized HTML when the mail had an HTML part,
     /// otherwise plain text wrapped as a `<pre>` block.
     pub article: NewArticle,
@@ -103,17 +95,13 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
     };
 
     // ── Sender: prefer the display name, fall back to the address. ──
-    let (from_name, from_addr) = match msg.from().and_then(|addr| addr.first()) {
-        Some(a) => {
-            let addr = a.address().unwrap_or("").trim().to_string();
-            let name = a
-                .name()
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| addr.clone());
-            (name, addr)
-        }
-        None => ("Unknown sender".to_string(), String::new()),
+    let author = match msg.from().and_then(|addr| addr.first()) {
+        Some(a) => a
+            .name()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| a.address().unwrap_or("").trim().to_string()),
+        None => "Unknown sender".to_string(),
     };
 
     // ── Body: a genuine HTML part wins; otherwise wrap the plain-text part.
@@ -191,7 +179,7 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
         guid,
         url: None,
         title,
-        author: Some(from_name.clone()),
+        author: Some(author),
         summary,
         content_html,
         body_text,
@@ -201,11 +189,7 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
         ..Default::default()
     };
 
-    Some(ParsedEmail {
-        from_name,
-        from_addr,
-        article,
-    })
+    Some(ParsedEmail { article })
 }
 
 /// A deterministic 64-bit hash, used to synthesize a guid for an email that
@@ -288,8 +272,6 @@ Hello there, this is the body of the newsletter.\r\n";
     fn parses_plain_text_email() {
         let p = email_to_article(PLAIN).expect("should parse");
         assert_eq!(p.article.title, "Weekly digest");
-        assert_eq!(p.from_name, "Jane Doe");
-        assert_eq!(p.from_addr, "jane@example.com");
         assert_eq!(p.article.author.as_deref(), Some("Jane Doe"));
         assert!(p.article.body_text.contains("body of the newsletter"));
         assert_eq!(p.article.guid, "abc123@example.com");
@@ -382,8 +364,7 @@ Content-Type: text/plain\r\n\
 \r\n\
 hi\r\n";
         let p = email_to_article(raw).expect("parse");
-        assert_eq!(p.from_name, "bare@example.org");
-        assert_eq!(p.from_addr, "bare@example.org");
+        assert_eq!(p.article.author.as_deref(), Some("bare@example.org"));
     }
 
     #[test]

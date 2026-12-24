@@ -139,16 +139,79 @@ pub fn try_extract_discussion(html: &str, url: &str) -> Option<String> {
     None
 }
 
+struct DiscussionPost<'a> {
+    title: Option<&'a str>,
+    title_link: Option<&'a str>,
+    author: Option<&'a str>,
+    timestamp: Option<&'a str>,
+    body_html: Option<&'a str>,
+}
+
+fn extract_hn_timestamp(el: ElementRef<'_>) -> String {
+    el.value()
+        .attr("title")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| clean_text(el))
+}
+
+fn render_post_and_comments(
+    post: Option<DiscussionPost<'_>>,
+    comments: &[CommentNode],
+) -> Option<String> {
+    let mut out = String::new();
+    let mut has_content = false;
+
+    if let Some(p) = post {
+        let title = p.title.filter(|t| !t.is_empty());
+        let body = p.body_html;
+        if title.is_some() || body.is_some() {
+            has_content = true;
+            out.push_str("<article>");
+            if let Some(t) = title {
+                if let Some(href) = p.title_link {
+                    out.push_str(&format!(
+                        "<h1><a href=\"{}\">{}</a></h1>",
+                        escape_html(href),
+                        escape_html(t)
+                    ));
+                } else {
+                    out.push_str(&format!("<h1>{}</h1>", escape_html(t)));
+                }
+            }
+            if p.author.is_some() || p.timestamp.is_some() {
+                out.push_str(&render_meta_line(
+                    p.author.unwrap_or("unknown"),
+                    p.timestamp,
+                ));
+            }
+            if let Some(b) = body {
+                out.push_str(&format!("<div>{b}</div>"));
+            }
+            out.push_str("</article>");
+        }
+    }
+
+    if comments.is_empty() && !has_content {
+        return None;
+    }
+
+    if !comments.is_empty() {
+        out.push_str("<hr>");
+        out.push_str(&render_comment_tree(comments));
+    }
+
+    Some(out)
+}
+
 fn extract_hacker_news(html: &str) -> Option<String> {
     let doc = Html::parse_document(html);
     let fatitem = doc.select(&HN_FATITEM_SEL).next();
 
-    let mut out = String::new();
-    let mut has_content = false;
-
-    if let Some(op) = fatitem {
+    let (title, link, author, age, toptext) = if let Some(op) = fatitem {
         let title_el = op.select(&HN_TITLE_LINK_SEL).next();
-        let title = title_el.map(|el| clean_text(el)).unwrap_or_default();
+        let title = title_el.map(clean_text).unwrap_or_default();
         let link = title_el
             .and_then(|el| el.value().attr("href"))
             .map(str::trim)
@@ -162,46 +225,24 @@ fn extract_hacker_news(html: &str) -> Option<String> {
             .select(&HN_SUBTEXT_SEL)
             .next()
             .and_then(|s| s.select(&HN_AGE_SEL).next())
-            .map(|el| {
-                el.value()
-                    .attr("title")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| clean_text(el))
-            });
+            .map(extract_hn_timestamp);
         let toptext = op
             .select(&HN_TOPTEXT_SEL)
             .next()
             .map(|el| el.inner_html())
             .filter(|s| !s.trim().is_empty());
+        (Some(title), link, author, age, toptext)
+    } else {
+        (None, None, None, None, None)
+    };
 
-        if !title.is_empty() || toptext.is_some() {
-            has_content = true;
-            out.push_str("<article>");
-            if !title.is_empty() {
-                if let Some(href) = link {
-                    out.push_str(&format!(
-                        "<h1><a href=\"{}\">{}</a></h1>",
-                        escape_html(href),
-                        escape_html(&title)
-                    ));
-                } else {
-                    out.push_str(&format!("<h1>{}</h1>", escape_html(&title)));
-                }
-            }
-            if author.is_some() || age.is_some() {
-                out.push_str(&render_meta_line(
-                    author.as_deref().unwrap_or("unknown"),
-                    age.as_deref(),
-                ));
-            }
-            if let Some(body) = toptext {
-                out.push_str(&format!("<div>{body}</div>"));
-            }
-            out.push_str("</article>");
-        }
-    }
+    let post = fatitem.map(|_| DiscussionPost {
+        title: title.as_deref(),
+        title_link: link,
+        author: author.as_deref(),
+        timestamp: age.as_deref(),
+        body_html: toptext.as_deref(),
+    });
 
     let mut comments: Vec<CommentNode> = Vec::new();
     for tr in doc.select(&HN_COMTR_SEL) {
@@ -218,14 +259,7 @@ fn extract_hacker_news(html: &str) -> Option<String> {
             .map(clean_text)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "deleted".to_string());
-        let timestamp = tr.select(&HN_AGE_SEL).next().map(|el| {
-            el.value()
-                .attr("title")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| clean_text(el))
-        });
+        let timestamp = tr.select(&HN_AGE_SEL).next().map(extract_hn_timestamp);
         let depth = tr
             .select(&HN_IND_SEL)
             .next()
@@ -248,16 +282,7 @@ fn extract_hacker_news(html: &str) -> Option<String> {
         });
     }
 
-    if comments.is_empty() && !has_content {
-        return None;
-    }
-
-    if !comments.is_empty() {
-        out.push_str("<hr>");
-        out.push_str(&render_comment_tree(&comments));
-    }
-
-    Some(out)
+    render_post_and_comments(post, &comments)
 }
 
 fn extract_reddit(html: &str) -> Option<String> {
@@ -267,10 +292,8 @@ fn extract_reddit(html: &str) -> Option<String> {
     if doc.select(&SHREDDIT_POST_SEL).next().is_some()
         || doc.select(&SHREDDIT_COMMENT_SEL).next().is_some()
     {
-        let mut out = String::new();
-        let mut has_content = false;
-
-        if let Some(post) = doc.select(&SHREDDIT_POST_SEL).next() {
+        let post_el = doc.select(&SHREDDIT_POST_SEL).next();
+        let (title, author, ts, body) = if let Some(post) = post_el {
             let title = post
                 .value()
                 .attr("post-title")
@@ -294,25 +317,17 @@ fn extract_reddit(html: &str) -> Option<String> {
                 .next()
                 .map(|el| el.inner_html())
                 .filter(|s| !s.trim().is_empty());
-
-            if title.is_some() || body.is_some() {
-                has_content = true;
-                out.push_str("<article>");
-                if let Some(t) = title {
-                    out.push_str(&format!("<h1>{}</h1>", escape_html(&t)));
-                }
-                if author.is_some() || ts.is_some() {
-                    out.push_str(&render_meta_line(
-                        author.as_deref().unwrap_or("unknown"),
-                        ts.as_deref(),
-                    ));
-                }
-                if let Some(b) = body {
-                    out.push_str(&format!("<div>{b}</div>"));
-                }
-                out.push_str("</article>");
-            }
-        }
+            (title, author, ts, body)
+        } else {
+            (None, None, None, None)
+        };
+        let post = post_el.map(|_| DiscussionPost {
+            title: title.as_deref(),
+            title_link: None,
+            author: author.as_deref(),
+            timestamp: ts.as_deref(),
+            body_html: body.as_deref(),
+        });
 
         let mut comments: Vec<CommentNode> = Vec::new();
         for c in doc.select(&SHREDDIT_COMMENT_SEL) {
@@ -349,20 +364,14 @@ fn extract_reddit(html: &str) -> Option<String> {
             });
         }
 
-        if !comments.is_empty() || has_content {
-            if !comments.is_empty() {
-                out.push_str("<hr>");
-                out.push_str(&render_comment_tree(&comments));
-            }
-            return Some(out);
+        if let Some(rendered) = render_post_and_comments(post, &comments) {
+            return Some(rendered);
         }
     }
 
     // 2. Old Reddit (`.thing.link` + `.commentarea > .sitetable.nestedlisting`).
-    let mut out = String::new();
-    let mut has_content = false;
-
-    if let Some(post) = doc.select(&OLD_REDDIT_POST_SEL).next() {
+    let post_el = doc.select(&OLD_REDDIT_POST_SEL).next();
+    let (title, author, ts, body) = if let Some(post) = post_el {
         let title = post
             .select(&OLD_REDDIT_TITLE_SEL)
             .next()
@@ -388,40 +397,24 @@ fn extract_reddit(html: &str) -> Option<String> {
             .next()
             .map(|el| el.inner_html())
             .filter(|s| !s.trim().is_empty());
-
-        if title.is_some() || body.is_some() {
-            has_content = true;
-            out.push_str("<article>");
-            if let Some(t) = title {
-                out.push_str(&format!("<h1>{}</h1>", escape_html(&t)));
-            }
-            if author.is_some() || ts.is_some() {
-                out.push_str(&render_meta_line(
-                    author.as_deref().unwrap_or("unknown"),
-                    ts.as_deref(),
-                ));
-            }
-            if let Some(b) = body {
-                out.push_str(&format!("<div>{b}</div>"));
-            }
-            out.push_str("</article>");
-        }
-    }
+        (title, author, ts, body)
+    } else {
+        (None, None, None, None)
+    };
+    let post = post_el.map(|_| DiscussionPost {
+        title: title.as_deref(),
+        title_link: None,
+        author: author.as_deref(),
+        timestamp: ts.as_deref(),
+        body_html: body.as_deref(),
+    });
 
     let mut comments: Vec<CommentNode> = Vec::new();
     if let Some(root_listing) = doc.select(&OLD_REDDIT_COMMENT_AREA_SEL).next() {
         collect_old_reddit_comments(root_listing, 0, &mut comments);
     }
 
-    if comments.is_empty() && !has_content {
-        return None;
-    }
-
-    if !comments.is_empty() {
-        out.push_str("<hr>");
-        out.push_str(&render_comment_tree(&comments));
-    }
-    Some(out)
+    render_post_and_comments(post, &comments)
 }
 
 fn collect_old_reddit_comments(listing: ElementRef<'_>, depth: usize, out: &mut Vec<CommentNode>) {
@@ -795,5 +788,66 @@ mod tests {
         let html = "<html><body><article><p>Regular blog post.</p></article></body></html>";
         assert!(try_extract_discussion(html, "https://example.com/blog/post").is_none());
         assert!(try_extract_discussion(html, "https://github.com/AmintaCCCP/papr").is_none());
+    }
+
+    #[test]
+    fn extracts_hacker_news_self_post_without_link_and_fallback_timestamp() {
+        let html = r#"<html><body>
+<table class="fatitem">
+  <tr><td class="title"><span class="titleline"><a href="item?id=999">Ask HN: Local-first tools?</a></span></td></tr>
+  <tr><td class="subtext"><a class="hnuser">carol</a> <span class="age" title="   ">3 hours ago</span></td></tr>
+  <tr><td><div class="toptext"><p>Looking for recommendations.</p></div></td></tr>
+</table>
+</body></html>"#;
+
+        let out = try_extract_discussion(html, "https://news.ycombinator.com/item?id=999")
+            .expect("should match Ask HN post");
+        assert!(out.contains("<h1>Ask HN: Local-first tools?</h1>"));
+        assert!(!out.contains("<a href="));
+        assert!(out.contains("3 hours ago"));
+        assert!(out.contains("Looking for recommendations."));
+        assert!(!out.contains("<hr>"));
+    }
+
+    #[test]
+    fn extracts_comments_only_discussion_starting_with_hr() {
+        let html = r#"<html><body>
+<table class="comment-tree">
+  <tr class="athing comtr">
+    <td class="ind" indent="0"><img width="0"></td>
+    <td><a class="hnuser">dave</a> <span class="age">10 minutes ago</span>
+        <div class="commtext"><p>Standalone comment without fatitem.</p></div></td>
+  </tr>
+</table>
+</body></html>"#;
+
+        let out = try_extract_discussion(html, "https://news.ycombinator.com/item?id=1000")
+            .expect("comments-only HN page should still render");
+        assert!(out.starts_with("<hr>"));
+        assert!(!out.contains("<article>"));
+        assert!(out.contains("<strong>dave</strong>"));
+        assert!(out.contains("10 minutes ago"));
+        assert!(out.contains("Standalone comment without fatitem."));
+    }
+
+    #[test]
+    fn empty_new_reddit_falls_back_to_old_reddit_branch() {
+        let html = r#"<html><body>
+<shreddit-post post-title="   " author="ignored"></shreddit-post>
+<div class="thing link">
+  <a class="title">Fallback Old Reddit Post</a>
+  <p class="tagline"><a class="author">legacy_op</a> <time datetime="2026-06-05T10:00:00Z">2h ago</time></p>
+  <div class="expando"><div class="usertext-body"><div class="md"><p>Recovered from old Reddit markup.</p></div></div></div>
+</div>
+</body></html>"#;
+
+        let out = try_extract_discussion(
+            html,
+            "https://www.reddit.com/r/rust/comments/fallback123/test/",
+        )
+        .expect("empty shreddit-post should fall through to old Reddit");
+        assert!(out.contains("<h1>Fallback Old Reddit Post</h1>"));
+        assert!(out.contains("u/legacy_op"));
+        assert!(out.contains("Recovered from old Reddit markup."));
     }
 }

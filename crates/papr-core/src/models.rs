@@ -217,20 +217,6 @@ impl FeedErrorClass {
             FeedErrorClass::NetworkError => "network_error",
         }
     }
-
-    pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s {
-            "not_found" => Some(FeedErrorClass::NotFound),
-            "gone" => Some(FeedErrorClass::Gone),
-            "rate_limited" => Some(FeedErrorClass::RateLimited),
-            "server_error" => Some(FeedErrorClass::ServerError),
-            "tls_error" => Some(FeedErrorClass::TlsError),
-            "timeout" => Some(FeedErrorClass::Timeout),
-            "parse_error" => Some(FeedErrorClass::ParseError),
-            "network_error" => Some(FeedErrorClass::NetworkError),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
