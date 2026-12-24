@@ -467,6 +467,46 @@ fn build_cloud_tts_request_spec(
     }
 }
 
+const MAX_CLOUD_TTS_ERROR_CHARS: usize = 200;
+
+/// Extract a concise, single-line error summary from a Cloud TTS HTTP error
+/// response body (JSON error object or raw text/HTML) so it stays readable in
+/// compact UI surfaces without raw newlines or oversized payloads.
+fn sanitize_cloud_tts_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let extracted = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|val| {
+            val.get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| e.as_str())
+                })
+                .or_else(|| val.get("message").and_then(|v| v.as_str()))
+                .or_else(|| val.get("detail").and_then(|v| v.as_str()))
+                .map(str::to_string)
+        });
+
+    let source = extracted.as_deref().unwrap_or(trimmed);
+    let collapsed = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(MAX_CLOUD_TTS_ERROR_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 /// Synthesize a single utterance via the configured cloud TTS provider,
 /// returning raw audio bytes and MIME type (e.g. `audio/mpeg` or `audio/wav`).
 ///
@@ -507,7 +547,7 @@ pub async fn synthesize_cloud_tts_bytes(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        let snippet = body.trim();
+        let snippet = sanitize_cloud_tts_error_body(&body);
         let detail = if snippet.is_empty() {
             format!("HTTP {status}")
         } else {
@@ -1023,5 +1063,70 @@ mod tests {
         server.await.unwrap();
         assert_eq!(audio.mime_type, "audio/mpeg");
         assert_eq!(audio.bytes, expected);
+    }
+
+    #[test]
+    fn sanitizes_cloud_tts_error_bodies() {
+        assert_eq!(
+            sanitize_cloud_tts_error_body(
+                r#"{"error":{"message":"Incorrect API key\n  provided.","type":"invalid_request_error"}}"#
+            ),
+            "Incorrect API key provided."
+        );
+        assert_eq!(
+            sanitize_cloud_tts_error_body(r#"{"message":"  Rate limit\texceeded  "}"#),
+            "Rate limit exceeded"
+        );
+        assert_eq!(
+            sanitize_cloud_tts_error_body(r#"{"detail":"Invalid reference_id"}"#),
+            "Invalid reference_id"
+        );
+        assert_eq!(sanitize_cloud_tts_error_body("   \n\t  "), "");
+
+        let long_html = format!("<html>\n<body>{}</body>\n</html>", "error ".repeat(80));
+        let cleaned = sanitize_cloud_tts_error_body(&long_html);
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('\r'));
+        assert!(cleaned.ends_with('…'));
+        assert_eq!(cleaned.chars().count(), MAX_CLOUD_TTS_ERROR_CHARS + 1);
+    }
+
+    #[tokio::test]
+    async fn synthesize_cloud_tts_bytes_sanitizes_non_2xx_json_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = "{\n  \"error\": {\n    \"message\": \"Invalid   API\\nkey\"\n  }\n}";
+            let header = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::new();
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            api_key: Some("bad-key".to_string()),
+            base_url: Some(format!("http://{addr}/v1")),
+            model: Some("tts-1".to_string()),
+            voice: Some("alloy".to_string()),
+        };
+        let err = synthesize_cloud_tts_bytes(&client, &cfg, "Hello", "mp3")
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(err.code_str(), "ttsCloudFailed");
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 401 Unauthorized: Invalid API key"));
+        assert!(!msg.contains('\n'));
     }
 }

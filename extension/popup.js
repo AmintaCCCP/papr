@@ -8,228 +8,391 @@
  */
 "use strict";
 
-const SENT_RESET_MS = 2500;
-const COPIED_RESET_MS = 1500;
-const HANDOFF_CLEANUP_MS = 1000;
+(() => {
+  const SENT_RESET_MS = 2500;
+  const COPIED_RESET_MS = 1500;
+  const HANDOFF_CLEANUP_MS = 1000;
 
-/** Read a localized MV3 message with a safe English fallback. */
-function t(key, substitutions, fallback) {
-  if (
-    typeof chrome !== "undefined" &&
-    chrome.i18n &&
-    typeof chrome.i18n.getMessage === "function"
-  ) {
-    const translated = chrome.i18n.getMessage(key, substitutions);
-    if (translated) return translated;
+  /** Read a localized MV3 message with a safe English fallback. */
+  function t(key, substitutions, fallback) {
+    if (
+      typeof chrome !== "undefined" &&
+      chrome.i18n &&
+      typeof chrome.i18n.getMessage === "function"
+    ) {
+      const translated = chrome.i18n.getMessage(key, substitutions);
+      if (translated) return translated;
+    }
+    return fallback;
   }
-  return fallback;
-}
 
-/** Apply localized strings to static elements marked with `data-i18n`. */
-function localizeDocument() {
-  const nodes = document.querySelectorAll("[data-i18n]");
-  for (const el of nodes) {
-    const key = el.getAttribute("data-i18n");
-    if (!key) continue;
-    const translated = t(key, undefined, el.textContent || "");
-    if (translated) el.textContent = translated;
+  /** Apply localized strings to static elements marked with `data-i18n`. */
+  function localizeDocument() {
+    const nodes = document.querySelectorAll("[data-i18n]");
+    for (const el of nodes) {
+      const key = el.getAttribute("data-i18n");
+      if (!key) continue;
+      const translated = t(key, undefined, el.textContent || "");
+      if (translated) el.textContent = translated;
+    }
   }
-}
 
-/**
- * Hand off a `papr://` deep link without opening an orphaned browser tab or
- * navigating the popup document itself.
- */
-function launchProtocolUrl(url) {
-  const frame = document.createElement("iframe");
-  frame.style.display = "none";
-  frame.setAttribute("aria-hidden", "true");
-  frame.src = url;
-  document.body.appendChild(frame);
-  setTimeout(() => {
-    frame.remove();
-  }, HANDOFF_CLEANUP_MS);
-}
+  /**
+   * Hand off a `papr://` deep link without opening an orphaned browser tab or
+   * navigating the popup document itself.
+   */
+  function launchProtocolUrl(url) {
+    const frame = document.createElement("iframe");
+    frame.style.display = "none";
+    frame.setAttribute("aria-hidden", "true");
+    frame.src = url;
+    document.body.appendChild(frame);
+    setTimeout(() => {
+      frame.remove();
+    }, HANDOFF_CLEANUP_MS);
+  }
 
-/** Copy text to the clipboard, falling back to execCommand when unavailable. */
-async function copyText(text) {
-  if (
-    typeof navigator !== "undefined" &&
-    navigator.clipboard &&
-    typeof navigator.clipboard.writeText === "function"
-  ) {
+  /** Copy text to the clipboard, falling back to execCommand when unavailable. */
+  async function copyText(text) {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        /* fall through to textarea fallback */
+      }
+    }
     try {
-      await navigator.clipboard.writeText(text);
-      return true;
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok =
+        typeof document.execCommand === "function" &&
+        document.execCommand("copy");
+      ta.remove();
+      return ok;
     } catch (_) {
-      /* fall through to textarea fallback */
+      return false;
     }
   }
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok =
-      typeof document.execCommand === "function" &&
-      document.execCommand("copy");
-    ta.remove();
-    return ok;
-  } catch (_) {
-    return false;
+
+  /** Build an inline SVG checkmark icon for the transient Sent confirmation. */
+  function createCheckIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "check-icon");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M3.5 8.5L6.5 11.5L12.5 4.5");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.75");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    return svg;
   }
-}
 
-/** Build an inline SVG checkmark icon for the transient Sent confirmation. */
-function createCheckIcon() {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "check-icon");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", "M3.5 8.5L6.5 11.5L12.5 4.5");
-  path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.75");
-  path.setAttribute("stroke-linecap", "round");
-  path.setAttribute("stroke-linejoin", "round");
-  svg.appendChild(path);
-  return svg;
-}
+  /**
+   * Classify a tab URL when the content script does not respond:
+   * - normal `http:`/`https:` pages (excluding browser extension stores) can be
+   *   reloaded to inject the content script;
+   * - missing URLs (the default under zero-permission MV3, where browsers omit
+   *   `tab.url`) return "unknown" so the popup stays honest while still
+   *   offering a one-click reload;
+   * - browser internal protocols, invalid URLs, and extension store pages are
+   *   restricted.
+   */
+  function classifyUnavailableTab(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return "unknown";
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (_) {
+      return "restricted";
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== "http:" && protocol !== "https:") {
+      return "restricted";
+    }
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (
+      host === "chromewebstore.google.com" ||
+      host === "addons.mozilla.org" ||
+      (host === "chrome.google.com" &&
+        (pathname === "/webstore" || pathname.startsWith("/webstore/"))) ||
+      (host === "microsoftedge.microsoft.com" &&
+        (pathname === "/addons" || pathname.startsWith("/addons/")))
+    ) {
+      return "restricted";
+    }
+    return "reload";
+  }
 
-/** Render the list of detected feeds. */
-function render(feeds) {
-  const list = document.getElementById("feeds");
-  const empty = document.getElementById("empty");
-  const subtitle = document.getElementById("subtitle");
-  list.textContent = "";
+  /**
+   * Render one of the graded empty states:
+   * "empty", "reload", "unknown", or "restricted".
+   */
+  function renderEmptyState(kind, tabId) {
+    const list = document.getElementById("feeds");
+    const empty = document.getElementById("empty");
+    const emptyText = document.getElementById("empty-text");
+    const emptyActions = document.getElementById("empty-actions");
+    const reloadBtn = document.getElementById("reload-btn");
+    const handoffHint = document.getElementById("handoff-hint");
+    const subtitle = document.getElementById("subtitle");
 
-  if (!feeds || feeds.length === 0) {
+    list.textContent = "";
+    if (handoffHint) {
+      handoffHint.hidden = true;
+      handoffHint.textContent = "";
+    }
     empty.hidden = false;
-    subtitle.textContent = t("popupNoFeeds", undefined, "No feeds found");
-    return;
-  }
-  empty.hidden = true;
-  subtitle.textContent =
-    feeds.length === 1
-      ? t("popupFeedsOne", undefined, "1 feed on this page")
-      : t(
-          "popupFeedsMany",
-          [String(feeds.length)],
-          feeds.length + " feeds on this page",
+    empty.dataset.state = kind;
+
+    if (kind === "reload" || kind === "unknown") {
+      if (kind === "unknown") {
+        subtitle.textContent = t(
+          "popupUnavailableSubtitle",
+          undefined,
+          "Could not scan page",
         );
-
-  const subscribeLabel = t("subscribeButton", undefined, "Subscribe in Papr");
-  const sentLabel = t("subscribeSent", undefined, "Sent");
-  const copyLabel = t("copyUrlButton", undefined, "Copy URL");
-  const copiedLabel = t("copyUrlCopied", undefined, "Copied");
-
-  for (const feed of feeds) {
-    const li = document.createElement("li");
-
-    const rowHead = document.createElement("div");
-    rowHead.className = "row-head";
-
-    const title = document.createElement("h2");
-    title.className = "title";
-    title.textContent = feed.title || feed.feedUrl;
-    rowHead.appendChild(title);
-
-    if (feed.kind && feed.kind !== "declared") {
-      const kind = document.createElement("span");
-      kind.className = "kind";
-      kind.textContent = feed.kind;
-      rowHead.appendChild(kind);
-    }
-
-    const url = document.createElement("p");
-    url.className = "url";
-    url.textContent = feed.feedUrl;
-    url.title = feed.feedUrl;
-
-    const actions = document.createElement("div");
-    actions.className = "actions";
-
-    const subBtn = document.createElement("button");
-    subBtn.type = "button";
-    subBtn.className = "sub";
-    subBtn.textContent = subscribeLabel;
-    let sentTimer = 0;
-    subBtn.addEventListener("click", () => {
-      const link = PaprDetect.buildSubscribeLink(feed.feedUrl);
-      launchProtocolUrl(link);
-      subBtn.textContent = "";
-      subBtn.appendChild(createCheckIcon());
-      const label = document.createElement("span");
-      label.textContent = sentLabel;
-      subBtn.appendChild(label);
-      subBtn.classList.add("is-sent");
-      subBtn.disabled = true;
-      clearTimeout(sentTimer);
-      sentTimer = setTimeout(() => {
-        subBtn.classList.remove("is-sent");
-        subBtn.textContent = subscribeLabel;
-        subBtn.disabled = false;
-      }, SENT_RESET_MS);
-    });
-
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "copy";
-    copyBtn.textContent = copyLabel;
-    let copyTimer = 0;
-    copyBtn.addEventListener("click", () => {
-      copyText(feed.feedUrl).then((ok) => {
-        if (!ok) return;
-        copyBtn.textContent = copiedLabel;
-        copyBtn.classList.add("is-copied");
-        clearTimeout(copyTimer);
-        copyTimer = setTimeout(() => {
-          copyBtn.classList.remove("is-copied");
-          copyBtn.textContent = copyLabel;
-        }, COPIED_RESET_MS);
-      });
-    });
-
-    actions.appendChild(subBtn);
-    actions.appendChild(copyBtn);
-
-    li.appendChild(rowHead);
-    li.appendChild(url);
-    li.appendChild(actions);
-    list.appendChild(li);
-  }
-}
-
-/** Query the active tab's content script and render the result. */
-function init() {
-  localizeDocument();
-  if (
-    typeof chrome === "undefined" ||
-    !chrome.tabs ||
-    typeof chrome.tabs.query !== "function"
-  ) {
-    return;
-  }
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const tab = tabs && tabs[0];
-    if (!tab || !tab.id) {
-      render([]);
+        emptyText.textContent = t(
+          "popupUnavailable",
+          undefined,
+          "This page couldn't be scanned. If it's a regular website opened before Papr loaded, reload it to detect feeds. Browser internal pages and extension stores cannot be scanned.",
+        );
+      } else {
+        subtitle.textContent = t(
+          "popupReloadSubtitle",
+          undefined,
+          "Reload needed",
+        );
+        emptyText.textContent = t(
+          "popupReload",
+          undefined,
+          "This tab was opened before Papr loaded. Reload the page to detect feeds.",
+        );
+      }
+      if (emptyActions) emptyActions.hidden = false;
+      if (reloadBtn) {
+        reloadBtn.hidden = false;
+        reloadBtn.disabled = false;
+        reloadBtn.textContent = t(
+          "popupReloadButton",
+          undefined,
+          "Reload page",
+        );
+        reloadBtn.onclick = () => {
+          reloadBtn.disabled = true;
+          reloadBtn.textContent = t("popupReloading", undefined, "Reloading…");
+          if (
+            typeof chrome !== "undefined" &&
+            chrome.tabs &&
+            typeof chrome.tabs.reload === "function" &&
+            typeof tabId === "number"
+          ) {
+            chrome.tabs.reload(tabId);
+          }
+        };
+      }
       return;
     }
-    chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, (resp) => {
-      // No content script on this tab (chrome:// pages, etc.).
-      if (chrome.runtime.lastError || !resp) {
-        render([]);
+
+    if (emptyActions) emptyActions.hidden = true;
+    if (reloadBtn) {
+      reloadBtn.hidden = true;
+      reloadBtn.onclick = null;
+    }
+
+    if (kind === "restricted") {
+      subtitle.textContent = t(
+        "popupRestrictedSubtitle",
+        undefined,
+        "Page unavailable",
+      );
+      emptyText.textContent = t(
+        "popupRestricted",
+        undefined,
+        "Browser internal pages and extension stores cannot be scanned for feeds.",
+      );
+      return;
+    }
+
+    subtitle.textContent = t("popupNoFeeds", undefined, "No feeds found");
+    emptyText.textContent = t(
+      "popupEmpty",
+      undefined,
+      "No feeds on this page. Try a blog, a YouTube channel, or a subreddit.",
+    );
+  }
+
+  /** Render the list of detected feeds. */
+  function render(feeds) {
+    const list = document.getElementById("feeds");
+    const empty = document.getElementById("empty");
+    const handoffHint = document.getElementById("handoff-hint");
+    const subtitle = document.getElementById("subtitle");
+    list.textContent = "";
+
+    if (!feeds || feeds.length === 0) {
+      renderEmptyState("empty");
+      return;
+    }
+    empty.hidden = true;
+    if (handoffHint) {
+      handoffHint.hidden = true;
+      handoffHint.textContent = "";
+    }
+    subtitle.textContent =
+      feeds.length === 1
+        ? t("popupFeedsOne", undefined, "1 feed on this page")
+        : t(
+            "popupFeedsMany",
+            [String(feeds.length)],
+            feeds.length + " feeds on this page",
+          );
+
+    const subscribeLabel = t("subscribeButton", undefined, "Subscribe in Papr");
+    const sentLabel = t("subscribeSent", undefined, "Sent");
+    const handoffHintText = t(
+      "subscribeHandoffHint",
+      undefined,
+      "Sent to Papr. If the desktop app didn't open, make sure Papr is installed and running, or use Copy URL.",
+    );
+    const copyLabel = t("copyUrlButton", undefined, "Copy URL");
+    const copiedLabel = t("copyUrlCopied", undefined, "Copied");
+    const copyFailedLabel = t("copyUrlFailed", undefined, "Copy failed");
+
+    for (const feed of feeds) {
+      const li = document.createElement("li");
+
+      const rowHead = document.createElement("div");
+      rowHead.className = "row-head";
+
+      const title = document.createElement("h2");
+      title.className = "title";
+      title.textContent = feed.title || feed.feedUrl;
+      rowHead.appendChild(title);
+
+      if (feed.kind && feed.kind !== "declared") {
+        const kind = document.createElement("span");
+        kind.className = "kind";
+        kind.textContent = feed.kind;
+        rowHead.appendChild(kind);
+      }
+
+      const url = document.createElement("p");
+      url.className = "url";
+      url.textContent = feed.feedUrl;
+      url.title = feed.feedUrl;
+
+      const actions = document.createElement("div");
+      actions.className = "actions";
+
+      const subBtn = document.createElement("button");
+      subBtn.type = "button";
+      subBtn.className = "sub";
+      subBtn.textContent = subscribeLabel;
+      let sentTimer = 0;
+      subBtn.addEventListener("click", () => {
+        const link = PaprDetect.buildSubscribeLink(feed.feedUrl);
+        launchProtocolUrl(link);
+        if (handoffHint) {
+          handoffHint.textContent = handoffHintText;
+          handoffHint.hidden = false;
+        }
+        subBtn.textContent = "";
+        subBtn.appendChild(createCheckIcon());
+        const label = document.createElement("span");
+        label.textContent = sentLabel;
+        subBtn.appendChild(label);
+        subBtn.classList.add("is-sent");
+        subBtn.disabled = true;
+        clearTimeout(sentTimer);
+        sentTimer = setTimeout(() => {
+          subBtn.classList.remove("is-sent");
+          subBtn.textContent = subscribeLabel;
+          subBtn.disabled = false;
+        }, SENT_RESET_MS);
+      });
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "copy";
+      copyBtn.textContent = copyLabel;
+      let copyTimer = 0;
+      copyBtn.addEventListener("click", () => {
+        copyText(feed.feedUrl).then((ok) => {
+          clearTimeout(copyTimer);
+          if (!ok) {
+            copyBtn.classList.remove("is-copied");
+            copyBtn.classList.add("is-error");
+            copyBtn.textContent = copyFailedLabel;
+            copyTimer = setTimeout(() => {
+              copyBtn.classList.remove("is-error");
+              copyBtn.textContent = copyLabel;
+            }, COPIED_RESET_MS);
+            return;
+          }
+          copyBtn.classList.remove("is-error");
+          copyBtn.textContent = copiedLabel;
+          copyBtn.classList.add("is-copied");
+          copyTimer = setTimeout(() => {
+            copyBtn.classList.remove("is-copied");
+            copyBtn.textContent = copyLabel;
+          }, COPIED_RESET_MS);
+        });
+      });
+
+      actions.appendChild(subBtn);
+      actions.appendChild(copyBtn);
+
+      li.appendChild(rowHead);
+      li.appendChild(url);
+      li.appendChild(actions);
+      list.appendChild(li);
+    }
+  }
+
+  /** Query the active tab's content script and render the result. */
+  function init() {
+    localizeDocument();
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.tabs ||
+      typeof chrome.tabs.query !== "function"
+    ) {
+      return;
+    }
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs && tabs[0];
+      if (!tab || !tab.id) {
+        renderEmptyState("restricted");
         return;
       }
-      render(resp.feeds);
+      chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, (resp) => {
+        // No content script on this tab: distinguish reloadable http(s) pages
+        // from restricted browser/store pages.
+        if (chrome.runtime.lastError || !resp) {
+          const state = classifyUnavailableTab(tab.url);
+          renderEmptyState(state, tab.id);
+          return;
+        }
+        render(resp.feeds);
+      });
     });
-  });
-}
+  }
 
-document.addEventListener("DOMContentLoaded", init);
+  document.addEventListener("DOMContentLoaded", init);
+})();

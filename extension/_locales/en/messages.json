@@ -70,5 +70,53 @@
   "copyUrlCopied": {
     "message": "Copied",
     "description": "Transient confirmation label after copying a feed URL."
+  },
+  "copyUrlFailed": {
+    "message": "Copy failed",
+    "description": "Transient error label when copying a feed URL to the clipboard fails."
+  },
+  "popupReloadSubtitle": {
+    "message": "Reload needed",
+    "description": "Popup header subtitle when the active normal page needs to be reloaded for feed detection."
+  },
+  "popupReload": {
+    "message": "This tab was opened before Papr loaded. Reload the page to detect feeds.",
+    "description": "Empty state body text when a regular http/https tab has not injected the content script yet."
+  },
+  "popupReloadButton": {
+    "message": "Reload page",
+    "description": "Action button label to reload the active tab."
+  },
+  "popupReloading": {
+    "message": "Reloading…",
+    "description": "Button label shown while reloading the active tab."
+  },
+  "popupRestrictedSubtitle": {
+    "message": "Page unavailable",
+    "description": "Popup header subtitle when the active tab is a restricted browser or extension store page."
+  },
+  "popupRestricted": {
+    "message": "Browser internal pages and extension stores cannot be scanned for feeds.",
+    "description": "Empty state body text on restricted browser or store pages."
+  },
+  "popupUnavailableSubtitle": {
+    "message": "Could not scan page",
+    "description": "Popup header subtitle when the content script does not respond and tab URL is unavailable under zero-permission MV3."
+  },
+  "popupUnavailable": {
+    "message": "This page couldn't be scanned. If it's a regular website opened before Papr loaded, reload it to detect feeds. Browser internal pages and extension stores cannot be scanned.",
+    "description": "Empty state body text when the content script does not respond and the active tab URL is omitted by browser privacy restrictions."
+  },
+  "subscribeHandoffHint": {
+    "message": "Sent to Papr. If the desktop app didn't open, make sure Papr is installed and running, or use Copy URL.",
+    "description": "Non-blocking guidance shown after triggering the papr:// subscribe protocol handoff."
+  },
+  "youtubeChannelTitle": {
+    "message": "YouTube channel",
+    "description": "Fallback localized title for a detected YouTube channel feed."
+  },
+  "youtubePlaylistTitle": {
+    "message": "YouTube playlist",
+    "description": "Fallback localized title for a detected YouTube playlist feed."
   }
 }

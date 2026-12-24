@@ -91,10 +91,24 @@
     return h === "youtube.com" || h.endsWith(".youtube.com");
   }
 
+  /** Read a localized MV3 message when running inside the extension. */
+  function getMessage(key, fallback) {
+    if (
+      typeof chrome !== "undefined" &&
+      chrome &&
+      chrome.i18n &&
+      typeof chrome.i18n.getMessage === "function"
+    ) {
+      const translated = chrome.i18n.getMessage(key);
+      if (translated) return translated;
+    }
+    return fallback;
+  }
+
   /** Build the channel-feed result object for a `UC…` channel id. */
   function youtubeChannelFeed(channelId) {
     return {
-      title: "YouTube channel",
+      title: getMessage("youtubeChannelTitle", "YouTube channel"),
       feedUrl:
         "https://www.youtube.com/feeds/videos.xml?channel_id=" + channelId,
       kind: "youtube",
@@ -198,7 +212,7 @@
         const list = url.searchParams.get("list");
         if (list && /^[A-Za-z0-9_-]{13,}$/.test(list)) {
           return {
-            title: "YouTube playlist",
+            title: getMessage("youtubePlaylistTitle", "YouTube playlist"),
             feedUrl:
               "https://www.youtube.com/feeds/videos.xml?playlist_id=" + list,
             kind: "youtube",

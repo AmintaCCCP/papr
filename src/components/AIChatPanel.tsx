@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
 import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
+import { persistedErrorText } from "../lib/errors";
 import {
   buildAiChatPrintDocument,
   exportDocumentAsPdf,
@@ -428,7 +429,7 @@ function AIChatPanel({
             deltaRun.flush();
             sawErrorEvent = true;
             setFailed(true);
-            toast.error(ev.data);
+            toast.error(persistedErrorText(ev.data));
           }
         },
         // A "Allow Once" from the budget banner bypasses the cap for this run.
@@ -748,7 +749,20 @@ function AIChatPanel({
               {t("ai.newChat")}
             </button>
           </div>
-          {(sessions.data ?? []).length === 0 ? (
+          {sessions.isLoading ? (
+            <div className="ai-history-empty">{t("common.loading")}</div>
+          ) : sessions.isError ? (
+            <div className="ai-history-empty">
+              <div>{t("common.loadFailed")}</div>
+              <button
+                type="button"
+                className="empty-retry"
+                onClick={() => void sessions.refetch()}
+              >
+                {t("common.retry")}
+              </button>
+            </div>
+          ) : (sessions.data ?? []).length === 0 ? (
             <div className="ai-history-empty">{t("ai.noHistory")}</div>
           ) : (
             <div className="ai-history-list">
@@ -788,9 +802,16 @@ function AIChatPanel({
         ref={scrollRef}
         onScroll={onThreadScroll}
         aria-live="polite"
-        aria-busy={busy}
+        aria-busy={busy || loadingSession}
       >
-        {empty && (
+        {loadingSession ? (
+          <div className="ai-loading">
+            <span className="ai-dot" />
+            <span className="ai-dot" />
+            <span className="ai-dot" />
+            <span>{t("common.loading")}</span>
+          </div>
+        ) : empty ? (
           <div className="ai-chat-empty">
             <Icon name="sparkle" size={22} />
             <p>{t("ai.emptyHint")}</p>
@@ -807,62 +828,63 @@ function AIChatPanel({
               ))}
             </div>
           </div>
-        )}
+        ) : null}
 
-        {messages.map((m, i) =>
-          m.role === "user" ? (
-            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-            <div className="ai-chat-msg user" key={i}>
-              {m.contexts && m.contexts.length > 0 && (
-                <div className="ai-msg-contexts">
-                  {m.contexts.map((c, ci) => (
-                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                    <span className="ai-msg-ctx-tag" key={ci}>
-                      {contextLabel(c, t)}
-                    </span>
-                  ))}
-                </div>
-              )}
-              <div>{m.content}</div>
-            </div>
-          ) : (
-            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-            <div className="ai-chat-msg assistant" key={i}>
-              {m.tools && m.tools.length > 0 && (
-                <div className="ai-tool-traces">
-                  {m.tools.map((tr) => (
-                    <div
-                      key={tr.id}
-                      className={`ai-tool-pill ${tr.summary ? "done" : "running"}`}
-                    >
-                      <Icon name="search" size={11} />
-                      <span className="ai-tool-name">
-                        {toolDisplayName(tr.name, t)}
+        {!loadingSession &&
+          messages.map((m, i) =>
+            m.role === "user" ? (
+              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+              <div className="ai-chat-msg user" key={i}>
+                {m.contexts && m.contexts.length > 0 && (
+                  <div className="ai-msg-contexts">
+                    {m.contexts.map((c, ci) => (
+                      // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                      <span className="ai-msg-ctx-tag" key={ci}>
+                        {contextLabel(c, t)}
                       </span>
-                      {tr.summary ? (
-                        <span className="ai-tool-summary">{tr.summary}</span>
-                      ) : (
-                        <span className="ai-tool-summary">…</span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {m.content ? (
-                <AssistantMarkdown content={m.content} />
-              ) : (
-                busy &&
-                i === messages.length - 1 && (
-                  <div className="ai-loading">
-                    <span className="ai-dot" />
-                    <span className="ai-dot" />
-                    <span className="ai-dot" />
+                    ))}
                   </div>
-                )
-              )}
-            </div>
-          ),
-        )}
+                )}
+                <div>{m.content}</div>
+              </div>
+            ) : (
+              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+              <div className="ai-chat-msg assistant" key={i}>
+                {m.tools && m.tools.length > 0 && (
+                  <div className="ai-tool-traces">
+                    {m.tools.map((tr) => (
+                      <div
+                        key={tr.id}
+                        className={`ai-tool-pill ${tr.summary ? "done" : "running"}`}
+                      >
+                        <Icon name="search" size={11} />
+                        <span className="ai-tool-name">
+                          {toolDisplayName(tr.name, t)}
+                        </span>
+                        {tr.summary ? (
+                          <span className="ai-tool-summary">{tr.summary}</span>
+                        ) : (
+                          <span className="ai-tool-summary">…</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {m.content ? (
+                  <AssistantMarkdown content={m.content} />
+                ) : (
+                  busy &&
+                  i === messages.length - 1 && (
+                    <div className="ai-loading">
+                      <span className="ai-dot" />
+                      <span className="ai-dot" />
+                      <span className="ai-dot" />
+                    </div>
+                  )
+                )}
+              </div>
+            ),
+          )}
 
         {failed && !busy && (
           <div className="ai-chat-failed">
@@ -961,20 +983,26 @@ function AIChatPanel({
             autoFocus
           />
           <div className="ai-ctx-picker-list">
-            {pickerItems.map((it) => (
-              <button
-                key={it.key}
-                type="button"
-                className="ai-ctx-picker-item"
-                onClick={() => {
-                  addAiContext(it.ctx);
-                  setPickerOpen(false);
-                }}
-              >
-                <Icon name={it.icon} size={12} />
-                <span>{it.label}</span>
-              </button>
-            ))}
+            {pickerItems.length === 0 ? (
+              <div className="ai-history-empty">
+                {t("commandPalette.noResults")}
+              </div>
+            ) : (
+              pickerItems.map((it) => (
+                <button
+                  key={it.key}
+                  type="button"
+                  className="ai-ctx-picker-item"
+                  onClick={() => {
+                    addAiContext(it.ctx);
+                    setPickerOpen(false);
+                  }}
+                >
+                  <Icon name={it.icon} size={12} />
+                  <span>{it.label}</span>
+                </button>
+              ))
+            )}
           </div>
         </div>
       )}

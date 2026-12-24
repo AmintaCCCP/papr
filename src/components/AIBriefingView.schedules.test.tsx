@@ -536,4 +536,83 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
     });
     expect(container.querySelector(".briefing-schedules-drawer")).toBeNull();
   });
+
+  it("localizes standard and legacy English briefing run and schedule errors", async () => {
+    await i18n.changeLanguage("zh");
+    h.briefingListRuns.mockResolvedValue([
+      {
+        id: 101,
+        scheduleId: 1,
+        scheduleName: "Daily Digest",
+        scheduledDate: "2026-12-20",
+        status: "failed",
+        briefingId: null,
+        errorMessage: "AI response was incomplete",
+        triggerKind: "scheduled",
+        deliveryLogs: [],
+        startedAt: "2026-12-20 08:00:00",
+        finishedAt: "2026-12-20 08:01:00",
+      },
+      {
+        id: 102,
+        scheduleId: 2,
+        scheduleName: "Evening Digest",
+        scheduledDate: "2026-12-21",
+        status: "failed",
+        briefingId: null,
+        errorMessage: "aiEmptyResponse",
+        triggerKind: "scheduled",
+        deliveryLogs: [],
+        startedAt: "2026-12-21 20:00:00",
+        finishedAt: "2026-12-21 20:01:00",
+      },
+    ]);
+    h.briefingListSchedules.mockResolvedValue([
+      sampleSchedule({
+        id: 1,
+        name: "Daily Digest",
+        lastStatus: "error",
+        lastError: "AI returned an empty briefing",
+      }),
+      sampleSchedule({
+        id: 2,
+        name: "Evening Digest",
+        lastStatus: "error",
+        lastError: "aiIncompleteResponse",
+      }),
+    ]);
+
+    const { container, getByText } = renderView();
+
+    await waitFor(() => {
+      const reasons = Array.from(
+        container.querySelectorAll(".briefing-failed-reason"),
+      );
+      expect(reasons).toHaveLength(2);
+      expect(reasons[0].textContent).toBe(i18n.t("error.aiIncompleteResponse"));
+      expect(reasons[0].getAttribute("title")).toBe(
+        i18n.t("error.aiIncompleteResponse"),
+      );
+      expect(reasons[1].textContent).toBe(i18n.t("error.aiEmptyResponse"));
+      expect(reasons[1].getAttribute("title")).toBe(
+        i18n.t("error.aiEmptyResponse"),
+      );
+    });
+
+    // Open schedules drawer and verify localized error pill tooltips
+    fireEvent.click(getByText(i18n.t("briefing.schedule.button")));
+    await waitFor(() => {
+      const pills = Array.from(
+        container.querySelectorAll(".briefing-status-pill.error"),
+      );
+      expect(pills).toHaveLength(2);
+      expect(pills[0].getAttribute("title")).toBe(
+        i18n.t("error.aiEmptyResponse"),
+      );
+      expect(pills[1].getAttribute("title")).toBe(
+        i18n.t("error.aiIncompleteResponse"),
+      );
+    });
+    await i18n.changeLanguage("en");
+  });
 });

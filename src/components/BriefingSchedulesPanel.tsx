@@ -7,6 +7,7 @@ import {
   formatBriefingScopeKey,
   resolveBriefingScope,
 } from "../lib/briefingScope";
+import { persistedErrorText } from "../lib/errors";
 import { parseIntegrations } from "../lib/integrations";
 import {
   consumeSettingsScrollTarget,
@@ -23,6 +24,19 @@ import type {
 } from "../types";
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
+
+const LEGACY_BRIEFING_ERROR_CODES: Record<string, string> = {
+  "AI response was incomplete": "aiIncompleteResponse",
+  "AI returned an empty briefing": "aiEmptyResponse",
+};
+
+function formatScheduleError(
+  raw: string,
+  translate: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  const mapped = LEGACY_BRIEFING_ERROR_CODES[raw.trim()] ?? raw;
+  return persistedErrorText(mapped, translate);
+}
 
 const WEEKDAY_KEYS = [
   "briefing.weekdays.sun",
@@ -586,7 +600,11 @@ export default function BriefingSchedulesPanel({
                   {s.lastStatus === "error" && (
                     <span
                       className="briefing-status-pill error"
-                      title={s.lastError ?? undefined}
+                      title={
+                        s.lastError
+                          ? formatScheduleError(s.lastError, t)
+                          : undefined
+                      }
                     >
                       {t("briefing.schedule.statusError")}
                     </span>
