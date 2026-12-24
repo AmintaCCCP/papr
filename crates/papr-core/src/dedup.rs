@@ -749,10 +749,15 @@ fn parse_candidate_timestamp(c: &DedupCandidateRow) -> Option<i64> {
         .map(|ndt| ndt.and_utc().timestamp())
 }
 
-fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
-    let lead: String = c.body_text.trim().chars().take(240).collect();
-    let combined = format!("{} {}", c.title, lead);
+struct LexicalTokens {
+    latin_tokens: HashSet<String>,
+    numeric_tokens: HashSet<String>,
+    cjk_bigrams: HashSet<String>,
+    has_cjk: bool,
+    has_latin: bool,
+}
 
+fn extract_lexical_tokens(text: &str) -> LexicalTokens {
     let mut latin_tokens = HashSet::new();
     let mut numeric_tokens = HashSet::new();
     let mut cjk_bigrams = HashSet::new();
@@ -773,7 +778,7 @@ fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
             let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
             if has_alpha {
                 *has_lat = true;
-                if lower.len() >= 2 && !LATIN_STOPWORDS.contains(&lower.as_str()) {
+                if !LATIN_STOPWORDS.contains(&lower.as_str()) {
                     latin.insert(lower.clone());
                 }
                 // Also index embedded numeric/model suffix (e.g. `gpt-5` -> `gpt-5` & `5`?
@@ -794,23 +799,21 @@ fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
             }
         };
 
-    for ch in combined.chars() {
+    for ch in text.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
             buf.push(ch);
-        } else {
-            if !buf.is_empty() {
-                flush_token(&buf, &mut latin_tokens, &mut numeric_tokens, &mut has_latin);
-                buf.clear();
-            }
+        } else if !buf.is_empty() {
+            flush_token(&buf, &mut latin_tokens, &mut numeric_tokens, &mut has_latin);
+            buf.clear();
         }
     }
     if !buf.is_empty() {
         flush_token(&buf, &mut latin_tokens, &mut numeric_tokens, &mut has_latin);
     }
 
-    // 2. Extract CJK character bigrams from title + lead.
+    // 2. Extract CJK character bigrams from text.
     let mut prev_cjk: Option<char> = None;
-    for ch in combined.chars() {
+    for ch in text.chars() {
         if is_cjk_char(ch) {
             has_cjk = true;
             if let Some(prev) = prev_cjk {
@@ -825,13 +828,27 @@ fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
         }
     }
 
-    CandidateFeatures {
-        canonical_url: c.url.as_deref().and_then(canonical_article_url),
+    LexicalTokens {
         latin_tokens,
         numeric_tokens,
         cjk_bigrams,
         has_cjk,
         has_latin,
+    }
+}
+
+fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
+    let lead: String = c.body_text.trim().chars().take(240).collect();
+    let combined = format!("{} {}", c.title, lead);
+    let tokens = extract_lexical_tokens(&combined);
+
+    CandidateFeatures {
+        canonical_url: c.url.as_deref().and_then(canonical_article_url),
+        latin_tokens: tokens.latin_tokens,
+        numeric_tokens: tokens.numeric_tokens,
+        cjk_bigrams: tokens.cjk_bigrams,
+        has_cjk: tokens.has_cjk,
+        has_latin: tokens.has_latin,
         timestamp_secs: parse_candidate_timestamp(c),
     }
 }
@@ -2089,63 +2106,12 @@ fn extract_stage1_bridge_tokens(
     c: &DedupStage1Candidate,
 ) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let combined = format!("{} {}", c.title, c.lead);
-    let mut latin = HashSet::new();
-    let mut nums = HashSet::new();
-    let mut cjk = HashSet::new();
-
-    let mut buf = String::new();
-    let flush = |tok: &str, latin: &mut HashSet<String>, nums: &mut HashSet<String>| {
-        let trimmed = tok.trim_matches(|ch: char| ch == '-' || ch == '.' || ch == '_');
-        if trimmed.len() < 2 {
-            return;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let has_alpha = lower.bytes().any(|b| b.is_ascii_alphabetic());
-        let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
-        if has_alpha {
-            if !LATIN_STOPWORDS.contains(&lower.as_str()) {
-                latin.insert(lower.clone());
-            }
-            if has_digit {
-                nums.insert(lower);
-            }
-        } else if has_digit {
-            let is_common_year = lower.len() == 4
-                && lower
-                    .parse::<u32>()
-                    .is_ok_and(|y| (2020..=2030).contains(&y));
-            if !is_common_year {
-                nums.insert(lower);
-            }
-        }
-    };
-    for ch in combined.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
-            buf.push(ch);
-        } else if !buf.is_empty() {
-            flush(&buf, &mut latin, &mut nums);
-            buf.clear();
-        }
-    }
-    if !buf.is_empty() {
-        flush(&buf, &mut latin, &mut nums);
-    }
-
-    let mut prev_cjk: Option<char> = None;
-    for ch in combined.chars() {
-        if is_cjk_char(ch) {
-            if let Some(prev) = prev_cjk {
-                let mut bg = String::with_capacity(8);
-                bg.push(prev);
-                bg.push(ch);
-                cjk.insert(bg);
-            }
-            prev_cjk = Some(ch);
-        } else {
-            prev_cjk = None;
-        }
-    }
-    (latin, nums, cjk)
+    let tokens = extract_lexical_tokens(&combined);
+    (
+        tokens.latin_tokens,
+        tokens.numeric_tokens,
+        tokens.cjk_bigrams,
+    )
 }
 
 /// Plan Stage 1.5 cross-batch reconciliation batches when Stage 1 spanned
@@ -4792,5 +4758,48 @@ mod tests {
             retention_days(Some("99999")),
             Some(MAX_DEDUP_RETENTION_DAYS)
         );
+    }
+
+    #[test]
+    fn extract_lexical_tokens_preserves_stopwords_years_models_and_cjk_boundaries() {
+        // Stopwords of length >= 2 set `has_latin` even though excluded from `latin_tokens`.
+        let stop_only = extract_lexical_tokens("the and for");
+        assert!(stop_only.has_latin);
+        assert!(stop_only.latin_tokens.is_empty());
+        assert!(stop_only.numeric_tokens.is_empty());
+        assert!(!stop_only.has_cjk);
+
+        // Trimmed tokens shorter than 2 characters must not trigger `has_latin`.
+        let short_only = extract_lexical_tokens("a -b. _x_");
+        assert!(!short_only.has_latin);
+        assert!(short_only.latin_tokens.is_empty());
+
+        // Single CJK character sets `has_cjk` even without producing bigrams.
+        let single_cjk = extract_lexical_tokens("中");
+        assert!(single_cjk.has_cjk);
+        assert!(single_cjk.cjk_bigrams.is_empty());
+        assert!(!single_cjk.has_latin);
+
+        // Mixed alphanumeric models, CVE identifiers, pure year exclusion (2020..=2030),
+        // non-excluded numbers, and multi-character CJK bigrams.
+        let mixed = extract_lexical_tokens(
+            "The GPT-5 & CVE-2026-1234 in 2020 2026 2030 vs 2019 5090 人工智能",
+        );
+        assert!(mixed.has_latin);
+        assert!(mixed.has_cjk);
+        assert!(!mixed.latin_tokens.contains("the"));
+        assert!(mixed.latin_tokens.contains("gpt-5"));
+        assert!(mixed.numeric_tokens.contains("gpt-5"));
+        assert!(mixed.latin_tokens.contains("cve-2026-1234"));
+        assert!(mixed.numeric_tokens.contains("cve-2026-1234"));
+        assert!(!mixed.numeric_tokens.contains("2020"));
+        assert!(!mixed.numeric_tokens.contains("2026"));
+        assert!(!mixed.numeric_tokens.contains("2030"));
+        assert!(mixed.numeric_tokens.contains("2019"));
+        assert!(mixed.numeric_tokens.contains("5090"));
+        assert!(mixed.cjk_bigrams.contains("人工"));
+        assert!(mixed.cjk_bigrams.contains("工智"));
+        assert!(mixed.cjk_bigrams.contains("智能"));
+        assert_eq!(mixed.cjk_bigrams.len(), 3);
     }
 }
