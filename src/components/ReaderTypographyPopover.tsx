@@ -12,8 +12,10 @@ import {
   READER_BOUNDS,
   type ReaderAlign,
   type ReaderFont,
+  resolveMode,
   useUi,
 } from "../store";
+import { THEME_PRESETS } from "../themes";
 import CustomFontPicker from "./CustomFontPicker";
 
 interface Props {
@@ -28,6 +30,8 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const { t } = useTranslation();
   const popRef = useRef<HTMLDivElement>(null);
 
+  const palette = useUi((s) => s.palette);
+  const mode = useUi((s) => s.mode);
   const readerFont = useUi((s) => s.readerFont);
   const readerCustomFont = useUi((s) => s.readerCustomFont);
   const readerSize = useUi((s) => s.readerSize);
@@ -37,11 +41,13 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const readerLetterSpacing = useUi((s) => s.readerLetterSpacing);
   const readerAlign = useUi((s) => s.readerAlign);
 
+  const setPalette = useUi((s) => s.setPalette);
   const setReaderFont = useUi((s) => s.setReaderFont);
   const setReaderCustomFont = useUi((s) => s.setReaderCustomFont);
   const setReaderAlign = useUi((s) => s.setReaderAlign);
   const setReader = useUi((s) => s.setReader);
   const resetReaderTypography = useUi((s) => s.resetReaderTypography);
+  const resolvedMode = resolveMode(mode);
 
   const [pos, setPos] = useState<{ left: number; top: number }>(() => ({
     left: VIEWPORT_MARGIN,
@@ -138,6 +144,47 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
         >
           {t("settings.reading.resetTypography")}
         </button>
+      </div>
+
+      <div className="reader-typo-section">
+        <div className="reader-typo-label-row">
+          <span>{t("settings.appearance.theme")}</span>
+        </div>
+        <div className="reader-typo-themes">
+          {THEME_PRESETS.map((preset) => {
+            const swatch =
+              preset.preview[preset.darkFirst ? "dark" : resolvedMode];
+            const active = palette === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                data-theme-preset={preset.id}
+                aria-pressed={active}
+                title={t(preset.descKey)}
+                className={`reader-typo-theme-btn ${active ? "on" : ""}`}
+                onClick={() => setPalette(preset.id)}
+              >
+                <span
+                  className="reader-typo-theme-swatch"
+                  style={{
+                    background: swatch.reader,
+                    borderColor: swatch.hair,
+                  }}
+                  aria-hidden="true"
+                >
+                  <span
+                    className="reader-typo-theme-dot"
+                    style={{ background: swatch.accent }}
+                  />
+                </span>
+                <span className="reader-typo-theme-label">
+                  {t(preset.nameKey)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className="reader-typo-section">
