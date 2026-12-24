@@ -8007,7 +8007,6 @@ svg.spinning {
 }
 .episode:focus-visible,
 .episode-action-btn:focus-visible,
-.podcast-view-seg button:focus-visible,
 .podcast-chapter-item:focus-visible,
 .podcast-inline-ts:focus-visible,
 .podcast-cue-ts:focus-visible,
@@ -8121,6 +8120,10 @@ svg.spinning {
   color: var(--ink);
   font-weight: 600;
   box-shadow: var(--seg-active-shadow);
+}
+.podcast-view-seg button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .podcast-chapters-wrap {

@@ -142,6 +142,10 @@
     box-shadow 0.14s ease;
 }
 
+[data-palette="ink-workbench"] .art::after {
+  display: none;
+}
+
 [data-palette="ink-workbench"] .art:hover {
   border-color: var(--hair-strong);
   background: var(--wb-card-active-bg);
@@ -319,7 +323,6 @@
 }
 
 [data-palette="frosted-bento"] .art {
-  border-bottom: 1px solid var(--hair);
   border-radius: 10px;
   margin-bottom: 2px;
   padding: var(--row-py) 14px;
@@ -327,7 +330,6 @@
 
 [data-palette="frosted-bento"] .art.active {
   background: var(--accent-soft);
-  border-bottom-color: transparent;
   box-shadow:
     var(--bento-card-glow),
     inset 0 0 0 1px var(--bento-border);
@@ -448,6 +450,10 @@
 [data-palette="broadsheet-print"] .art {
   border-bottom: 1px solid var(--hair);
   border-radius: 0;
+}
+
+[data-palette="broadsheet-print"] .art::after {
+  display: none;
 }
 
 [data-palette="broadsheet-print"] .art-title {
@@ -621,7 +627,6 @@
 
 [data-palette="botanical-study"] .art {
   border-radius: 10px;
-  border-bottom: 1px solid var(--hair);
   margin-bottom: 3px;
   padding: calc(var(--row-py) + 1px) 14px;
 }
@@ -634,7 +639,6 @@
 
 [data-palette="botanical-study"] .art.active {
   background: var(--accent-soft);
-  border-bottom-color: transparent;
 }
 
 [data-palette="botanical-study"] .article-body blockquote {
@@ -777,6 +781,10 @@
   overflow: hidden;
 }
 
+[data-palette="obsidian-nocturne"] .art::after {
+  display: none;
+}
+
 [data-palette="obsidian-nocturne"] .art:hover {
   border-color: var(--hair-strong);
 }
@@ -862,7 +870,7 @@
   gap: 8px;
   padding: 9px;
   border-radius: 10px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink);
   text-align: left;
@@ -875,7 +883,7 @@
 }
 
 .theme-card:hover {
-  border-color: var(--control-border);
+  border-color: var(--ink-2);
   background: var(--panel-2);
 }
 
@@ -1013,7 +1021,7 @@
   gap: 7px;
   padding: 5px 8px;
   border-radius: 7px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font-size: 11.5px;
@@ -1028,8 +1036,14 @@
 }
 
 .reader-typo-theme-btn:hover {
+  border-color: var(--ink-2);
   background: var(--hover);
   color: var(--ink);
+}
+
+.reader-typo-theme-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .reader-typo-theme-btn.on {

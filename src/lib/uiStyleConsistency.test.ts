@@ -5,16 +5,20 @@ const stylesCss = readFileSync(
   new URL("../styles.css", import.meta.url),
   "utf8",
 );
+const themePresetsCss = readFileSync(
+  new URL("../themePresets.css", import.meta.url),
+  "utf8",
+);
 
 /**
  * Extract the declaration block for an exact top-level CSS selector.
  * Matches only the rule whose selector equals `selector` verbatim (ignoring
  * leading/trailing whitespace), so `.art` does not accidentally match `.art.active`.
  */
-function getRuleBody(selector: string): string {
+function getRuleBody(selector: string, css: string = stylesCss): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, "m");
-  const match = stylesCss.match(re);
+  const match = css.match(re);
   return match?.[1] ?? "";
 }
 
@@ -145,6 +149,7 @@ describe("UI style consistency & list selection symmetry", () => {
       ".s-seg button:focus-visible",
       ".seg-btn:focus-visible",
       ".tr-seg button:focus-visible",
+      ".podcast-view-seg button:focus-visible",
       ".briefing-pill:focus-visible",
       ".cp-mode-tab:focus-visible",
       ".hl-lib-group-toggle button:focus-visible",
@@ -174,6 +179,49 @@ describe("UI style consistency & list selection symmetry", () => {
       expect(body).toMatch(/display:\s*flex/);
       expect(body).toMatch(/flex-direction:\s*column/);
       expect(body).toMatch(/height:\s*auto/);
+    }
+  });
+
+  it("prevents .art::after double borders/dividers across all 5 theme presets", () => {
+    for (const palette of [
+      "ink-workbench",
+      "obsidian-nocturne",
+      "broadsheet-print",
+    ]) {
+      const afterBody = getRuleBody(
+        `[data-palette="${palette}"] .art::after`,
+        themePresetsCss,
+      );
+      expect(afterBody, `${palette} should hide .art::after`).toMatch(
+        /display:\s*none/,
+      );
+    }
+
+    for (const palette of ["frosted-bento", "botanical-study"]) {
+      const artBody = getRuleBody(
+        `[data-palette="${palette}"] .art`,
+        themePresetsCss,
+      );
+      expect(artBody, `${palette} .art should exist`).not.toBe("");
+      expect(
+        artBody,
+        `${palette} .art should rely on .art::after instead of a duplicate border-bottom`,
+      ).not.toMatch(/border-bottom\s*:/);
+    }
+  });
+
+  it("aligns .theme-card and .reader-typo-theme-btn with --control-border and focus-visible rings", () => {
+    for (const sel of [".theme-card", ".reader-typo-theme-btn"]) {
+      const body = getRuleBody(sel, themePresetsCss);
+      expect(body, `${sel} should use --control-border`).toContain(
+        "var(--control-border)",
+      );
+
+      const focusBody = getRuleBody(`${sel}:focus-visible`, themePresetsCss);
+      expect(
+        focusBody,
+        `${sel}:focus-visible should define a focus ring`,
+      ).toMatch(/outline:\s*2px\s+solid\s+var\(--accent\)/);
     }
   });
 });
