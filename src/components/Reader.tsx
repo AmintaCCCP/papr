@@ -2492,13 +2492,13 @@ function Reader({ onToast }: Props) {
     if (id == null || !job) return;
     if (job.status === "done") {
       qc.invalidateQueries({ queryKey: ["article", id] });
-    } else if (job.status === "error") {
+    } else if (jobForTarget?.status === "error" && !cachedValid) {
       // The translation failed (a toast already surfaced why) — drop back to the
       // original so the view isn't stuck on an empty "translating…" state.
       setTranslationMode("original");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, job?.status]);
+  }, [id, job?.status, jobForTarget?.status]);
 
   // With an "extracted" open mode in effect, a summary-only feed item is
   // upgraded to the full page the moment it's opened, so the reader never
@@ -2576,9 +2576,10 @@ function Reader({ onToast }: Props) {
     configReady: translateConfigReady,
     extractionBlocking,
     canTranslate,
-    hasCachedTranslation: !!(
-      a?.translatedHtml && a.translatedLang === targetLang
-    ),
+    hasCachedTranslation:
+      cachedValid ||
+      (jobForTarget?.status === "done" &&
+        (!!jobForTarget.html || Object.keys(jobForTarget.blocks).length > 0)),
     targetLang,
     engine,
     onStart: startTranslate,
