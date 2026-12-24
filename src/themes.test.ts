@@ -229,6 +229,13 @@ describe("Theme preset registry & backward compatibility", () => {
   });
 
   it("keeps Rust cold-start backing RGB values aligned with theme presets", () => {
+    // The curated arms must sit before the `(_, true)` / `(_, false)` wildcards
+    // that fall back to Paper — after them they would be unreachable dead code
+    // while a plain `toContain` still passed.
+    const matchStart = libRs.indexOf("let (r, g, b) = match (pal, is_dark) {");
+    const wildcardIndex = libRs.indexOf("(_, true) =>", matchStart);
+    expect(matchStart).toBeGreaterThan(-1);
+    expect(wildcardIndex).toBeGreaterThan(matchStart);
     for (const id of CURATED_PALETTES) {
       const preset = getThemePreset(id);
       for (const mode of ["light", "dark"] as const) {
@@ -237,10 +244,15 @@ describe("Theme preset registry & backward compatibility", () => {
         const g = `0x${hex.slice(3, 5).toUpperCase()}`;
         const b = `0x${hex.slice(5, 7).toUpperCase()}`;
         const isDark = mode === "dark" ? "true" : "false";
+        const arm = `("${id}", ${isDark}) => (${r}, ${g}, ${b})`;
         expect(
           libRs,
           `Missing Rust backing entry for ${id}/${mode} (${hex})`,
-        ).toContain(`("${id}", ${isDark}) => (${r}, ${g}, ${b})`);
+        ).toContain(arm);
+        expect(
+          libRs.indexOf(arm),
+          `Rust backing entry for ${id}/${mode} is shadowed by the Paper wildcard`,
+        ).toBeLessThan(wildcardIndex);
       }
     }
   });

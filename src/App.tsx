@@ -38,7 +38,7 @@ import {
   setPodcastAsrQueryClient,
   subscribePodcastAsrProgress,
 } from "./podcastAsr";
-import type { Palette, ResolvedMode } from "./store";
+import type { ResolvedMode } from "./store";
 import {
   PANEL_BOUNDS,
   READER_FONTS,
@@ -66,130 +66,6 @@ const TriageCriteriaDialog = lazy(
   () => import("./components/TriageCriteriaDialog"),
 );
 const WelcomeCanvas = lazy(() => import("./components/WelcomeCanvas"));
-
-// The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
-// `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
-// wash. Paper keeps the terracotta clay brand mark in both modes; Frost and
-// Contrast use a system-blue so those families read cool. "One accent, used
-// rarely" still holds — it only ever tints small marks.
-const ACCENTS: Record<
-  Palette,
-  Record<ResolvedMode, { accent: string; soft: string; ink: string }>
-> = {
-  paper: {
-    light: {
-      accent: "oklch(0.53 0.13 38)",
-      soft: "oklch(0.94 0.04 50)",
-      ink: "oklch(0.42 0.10 38)",
-    },
-    dark: {
-      accent: "oklch(0.74 0.13 45)",
-      soft: "oklch(0.32 0.06 40)",
-      ink: "oklch(0.80 0.10 45)",
-    },
-  },
-  frost: {
-    light: {
-      accent: "#0060CC",
-      soft: "rgba(0, 122, 255, 0.13)",
-      ink: "#0057B8",
-    },
-    dark: {
-      accent: "#4DA3FF",
-      soft: "rgba(10, 132, 255, 0.20)",
-      ink: "#6FB4FF",
-    },
-  },
-  contrast: {
-    light: {
-      accent: "#0057D9",
-      soft: "rgba(0, 87, 217, 0.14)",
-      ink: "#003E9E",
-    },
-    dark: {
-      accent: "#4DA3FF",
-      soft: "rgba(10, 132, 255, 0.24)",
-      ink: "#8CC4FF",
-    },
-  },
-  "ink-workbench": {
-    light: {
-      accent: "#111111",
-      soft: "rgba(17, 17, 17, 0.06)",
-      ink: "#111111",
-    },
-    dark: {
-      accent: "#E8E8E4",
-      soft: "rgba(232, 232, 228, 0.11)",
-      ink: "#F0F0EC",
-    },
-  },
-  "frosted-bento": {
-    light: {
-      accent: "#2563EB",
-      soft: "rgba(37, 99, 235, 0.11)",
-      ink: "#1D4ED8",
-    },
-    dark: {
-      accent: "#60A5FA",
-      soft: "rgba(96, 165, 250, 0.18)",
-      ink: "#93C5FD",
-    },
-  },
-  "broadsheet-print": {
-    light: {
-      accent: "#9A3B26",
-      soft: "rgba(154, 59, 38, 0.10)",
-      ink: "#7D2C1B",
-    },
-    dark: {
-      accent: "#DF7A5E",
-      soft: "rgba(223, 122, 94, 0.18)",
-      ink: "#F0A28B",
-    },
-  },
-  "botanical-study": {
-    light: {
-      accent: "#2D6A4F",
-      soft: "rgba(45, 106, 79, 0.11)",
-      ink: "#1E4D38",
-    },
-    dark: {
-      accent: "#6AC298",
-      soft: "rgba(106, 194, 152, 0.16)",
-      ink: "#96DBB8",
-    },
-  },
-  "obsidian-nocturne": {
-    light: {
-      accent: "#8C5819",
-      soft: "rgba(140, 88, 25, 0.11)",
-      ink: "#6E4310",
-    },
-    dark: {
-      accent: "#D99B52",
-      soft: "rgba(217, 155, 82, 0.16)",
-      ink: "#E8B87D",
-    },
-  },
-};
-
-// Native window backing per (palette, mode). The webview is made non-opaque in
-// lib.rs (to kill the white resize flash), so a resize exposes THIS colour in
-// the strip the webview hasn't repainted yet. Each mirrors that theme's
-// `--reader` (the widest pane, and the edge a resize is dragged from) so the
-// strip blends. Keep in lockstep with `--reader` / `--resize-backing` in
-// styles.css / themePresets.css and the cold-start match in lib.rs.
-const BACKING: Record<Palette, Record<ResolvedMode, string>> = {
-  paper: { light: "#FBF9F3", dark: "#1D1E1F" },
-  frost: { light: "#FFFFFF", dark: "#1D1F23" },
-  contrast: { light: "#FFFFFF", dark: "#000000" },
-  "ink-workbench": { light: "#F7F7F6", dark: "#161615" },
-  "frosted-bento": { light: "#EAEFF6", dark: "#10151F" },
-  "broadsheet-print": { light: "#FAF6EE", dark: "#211C17" },
-  "botanical-study": { light: "#FCFDFB", dark: "#19231E" },
-  "obsidian-nocturne": { light: "#F6F2EA", dark: "#1C2026" },
-};
 
 // "#RRGGBB" → [r, g, b]. Used to hand the native backing colour to the
 // set_native_backing command, which paints macOS surfaces the JS setters miss.
@@ -314,13 +190,13 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.palette = palette;
-    root.dataset.themePreset = palette;
     root.dataset.mode = effectiveMode;
     root.dataset.density = density;
     // Keep the backend's pre-paint copy on the *resolved* mode, so an OS scheme
     // change while running (mode: "system") is reflected on the next launch too.
     api.setSetting("mode", effectiveMode).catch(() => {});
-    const a = ACCENTS[palette][effectiveMode];
+    const preset = getThemePreset(palette);
+    const a = preset.accents[effectiveMode];
     root.style.setProperty("--accent", a.accent);
     root.style.setProperty("--accent-soft", a.soft);
     root.style.setProperty("--accent-ink", a.ink);
@@ -330,7 +206,7 @@ export default function App() {
     // that strip blends with the reader pane it sits next to. (On Win/Linux the
     // webview is opaque, so setBackgroundColor here mainly covers their own
     // resize/overscroll; harmless on macOS where it's the NSWindow colour.)
-    const backing = BACKING[palette][effectiveMode];
+    const backing = preset.backing[effectiveMode];
     getCurrentWindow()
       .setBackgroundColor(backing)
       .catch(() => {});

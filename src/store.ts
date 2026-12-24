@@ -750,6 +750,29 @@ function loadReaderFont(): ReaderFont {
   return localStorage.getItem("useSerif") === "0" ? "sans" : "serif";
 }
 
+/** Whether the reader typeface is an explicit user choice rather than a theme
+ *  default. The flag postdates the persisted value, so a profile that already
+ *  holds a `readerFont`/`useSerif` choice must count as customized — otherwise
+ *  the first curated theme would silently rewrite an existing reader's font. */
+function loadReaderFontCustomized(): boolean {
+  const stored = ls.get("readerFontCustomized", "");
+  if (stored !== "") return stored === "1";
+  if (localStorage.getItem("useSerif") != null) return true;
+  const font = localStorage.getItem("readerFont");
+  return font != null && font !== READER_DEFAULTS.readerFont;
+}
+
+/** Same migration for the reader line height: a persisted value that differs
+ *  from the default is an explicit choice predating `readerLeadingCustomized`. */
+function loadReaderLeadingCustomized(): boolean {
+  const stored = ls.get("readerLeadingCustomized", "");
+  if (stored !== "") return stored === "1";
+  const raw = localStorage.getItem("readerLeading");
+  if (raw == null) return false;
+  const leading = Number(raw);
+  return Number.isFinite(leading) && leading !== READER_DEFAULTS.readerLeading;
+}
+
 function loadPrefs(): Prefs {
   return {
     showSidebarCounts: ls.bool("pref.showSidebarCounts", true),
@@ -841,7 +864,7 @@ export const useUi = create<UiState>((set, get) => ({
   ),
   viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card"], "list"),
   readerFont: loadReaderFont(),
-  readerFontCustomized: ls.get("readerFontCustomized", "") === "1",
+  readerFontCustomized: loadReaderFontCustomized(),
   readerCustomFont: sanitizeCustomFont(
     ls.get("readerCustomFont", READER_DEFAULTS.readerCustomFont),
   ),
@@ -857,7 +880,7 @@ export const useUi = create<UiState>((set, get) => ({
     READER_BOUNDS.leading.min,
     READER_BOUNDS.leading.max,
   ),
-  readerLeadingCustomized: ls.get("readerLeadingCustomized", "") === "1",
+  readerLeadingCustomized: loadReaderLeadingCustomized(),
   readerWidth: ls.num(
     "readerWidth",
     READER_DEFAULTS.readerWidth,
@@ -1131,7 +1154,9 @@ export const useUi = create<UiState>((set, get) => ({
     const valid = PALETTES.includes(palette) ? palette : "paper";
     const preset = getThemePreset(valid);
     let nextMode = get().mode;
-    if (preset.darkFirst && resolveMode(nextMode) === "light") {
+    // Only an explicit light preference is switched; `"system"` must stay put so
+    // the user's follow-the-OS choice survives picking a dark-first theme.
+    if (preset.darkFirst && nextMode === "light") {
       nextMode = "dark";
       ls.set("mode", nextMode);
     }

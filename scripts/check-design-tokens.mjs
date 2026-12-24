@@ -471,11 +471,23 @@ export function analyzeDesignTokens({
     })),
   ];
 
-  // 1. Collect all declared CSS custom properties from all stylesheets. Only
-  // match actual declaration positions (start of file, after `{` or `;`) so
-  // BEM-style selectors like `.foo--bar:hover` cannot masquerade as tokens.
-  const declaredVars = new Set();
-  for (const sheet of stylesheets) {
+  // 1. Collect all declared CSS custom properties. Only match actual
+  // declaration positions (start of file, after `{` or `;`) so BEM-style
+  // selectors like `.foo--bar:hover` cannot masquerade as tokens.
+  //
+  // The base stylesheet must stay self-contained: a `var()` there may only rely
+  // on tokens it declares itself. Otherwise a token defined solely inside a
+  // curated `[data-palette]` block would pass the check yet be undefined for the
+  // classic palettes. Extra stylesheets may draw on the base tokens too, so they
+  // resolve against the union.
+  const baseVars = new Set();
+  for (const match of stylesheets[0].clean.matchAll(
+    /(?:^|[;{])\s*(--[a-zA-Z0-9-]+)\s*:/g,
+  )) {
+    baseVars.add(match[1]);
+  }
+  const declaredVars = new Set(baseVars);
+  for (const sheet of stylesheets.slice(1)) {
     for (const match of sheet.clean.matchAll(
       /(?:^|[;{])\s*(--[a-zA-Z0-9-]+)\s*:/g,
     )) {
@@ -487,10 +499,11 @@ export function analyzeDesignTokens({
   for (const sheet of stylesheets) {
     const themeRanges = findThemeDefinitionRanges(sheet.clean);
     const cssLineAt = lineLocator(sheet.clean);
+    const sheetVars = sheet.path === cssPath ? baseVars : declaredVars;
 
     for (const match of sheet.clean.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
       const name = match[1];
-      if (!declaredVars.has(name) && !RUNTIME_VARS.has(name)) {
+      if (!sheetVars.has(name) && !RUNTIME_VARS.has(name)) {
         errors.push(
           `${sheet.path}:${cssLineAt(match.index)}: undefined CSS custom property ${name}`,
         );
