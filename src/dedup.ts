@@ -5,7 +5,7 @@
 
 import { create } from "zustand";
 import * as api from "./api";
-import { errorText } from "./lib/errors";
+import { errorText, persistedErrorText } from "./lib/errors";
 import { useUi } from "./store";
 import { reportError } from "./toast";
 import type { ArticleQuery, DedupEvent } from "./types";
@@ -13,6 +13,13 @@ import type { ArticleQuery, DedupEvent } from "./types";
 export type DedupPhase = "idle" | "scanning" | "merging" | "done" | "error";
 
 const DEFAULT_DEDUP_WINDOW_HOURS = 72;
+const MAX_CLUSTER_ERRORS = 20;
+
+export interface DedupClusterError {
+  index?: number;
+  topic: string;
+  error: string;
+}
 
 export interface DedupJobState {
   phase: DedupPhase;
@@ -23,6 +30,7 @@ export interface DedupJobState {
   doneClusters: number;
   mergedSourceCount: number;
   failedCount: number;
+  clusterErrors: DedupClusterError[];
   currentTopic: string;
   firstMergedArticleId: number | null;
   mergedArticleIds: number[];
@@ -52,6 +60,7 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
   doneClusters: 0,
   mergedSourceCount: 0,
   failedCount: 0,
+  clusterErrors: [],
   currentTopic: "",
   firstMergedArticleId: null,
   mergedArticleIds: [],
@@ -72,6 +81,7 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
       doneClusters: 0,
       mergedSourceCount: 0,
       failedCount: 0,
+      clusterErrors: [],
       currentTopic: "",
       firstMergedArticleId: null,
       mergedArticleIds: [],
@@ -130,7 +140,24 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
               onMutated(); // 每合并完 1 组立刻刷新列表和未读数！
               break;
             case "clusterFailed":
-              set((s) => ({ failedCount: s.failedCount + 1 }));
+              set((s) => {
+                const message = persistedErrorText(ev.data.error);
+                const nextErrors =
+                  s.clusterErrors.length < MAX_CLUSTER_ERRORS
+                    ? [
+                        ...s.clusterErrors,
+                        {
+                          index: ev.data.index,
+                          topic: ev.data.topic,
+                          error: message,
+                        },
+                      ]
+                    : s.clusterErrors;
+                return {
+                  failedCount: s.failedCount + 1,
+                  clusterErrors: nextErrors,
+                };
+              });
               break;
             case "done":
               set({
@@ -203,6 +230,7 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
       runId: null,
       currentTopic: "",
       mergedArticleIds: [],
+      clusterErrors: [],
       errorMessage: null,
     }),
 }));

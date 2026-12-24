@@ -29,8 +29,240 @@ use papr_core::error::{AppError, AppResult};
 use papr_core::models::{AiTaskKind, ArticleQuery, DedupEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager};
+
+const STAGE2_ERROR_MAX_CHARS: usize = 240;
+const STAGE2_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(1200);
+const STAGE2_COMPACT_RETRY_SUFFIX: &str = "\n\nIMPORTANT: Produce a complete, self-contained merged article within the output token budget. Keep every distinct fact, number, quote, and citation, but write concisely without repetition so the output is never cut off.";
+
+/// Sanitize and bound a Stage 2 error string before logging or surfacing it to
+/// desktop/mobile clients:
+/// - Redacts Bearer tokens, API key prefixes (`sk-`, `AIza`, `xai-`, `gsk_`),
+///   and `api_key=...` / `key=...` query/header assignments.
+/// - Flattens newlines and collapses repeated whitespace into single spaces.
+/// - Truncates to [`STAGE2_ERROR_MAX_CHARS`] characters on a UTF-8 boundary.
+pub(crate) fn sanitize_dedup_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(STAGE2_ERROR_MAX_CHARS + 16));
+    let mut redact_next = false;
+
+    for token in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if redact_next {
+            out.push_str("[REDACTED]");
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        // A scheme/header/key name whose value is the next whitespace-delimited
+        // token (`Authorization: Bearer <token>`, `x-api-key: <key>`).
+        // `authorization:` is covered by its `Bearer` suffix.
+        if matches!(
+            lower.as_str(),
+            "bearer"
+                | "bearer:"
+                | "api_key:"
+                | "apikey:"
+                | "api-key:"
+                | "x-api-key:"
+                | "access_token:"
+                | "token:"
+                | "key:"
+        ) {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        out.push_str(&redact_error_token(token));
+    }
+
+    let char_count = out.chars().count();
+    if char_count <= STAGE2_ERROR_MAX_CHARS {
+        out
+    } else {
+        let mut truncated: String = out
+            .chars()
+            .take(STAGE2_ERROR_MAX_CHARS.saturating_sub(1))
+            .collect();
+        while truncated.ends_with(' ') {
+            truncated.pop();
+        }
+        truncated.push('…');
+        truncated
+    }
+}
+
+fn redact_error_token(token: &str) -> String {
+    // JSON payloads quote keys and values (`"api_key":"sk-…"`), so match on a
+    // quote-free projection and redact in that projection — the redacted text
+    // is what gets logged anyway, and no quoting survives the flatten step.
+    let stripped: String = token.chars().filter(|c| *c != '"' && *c != '\'').collect();
+    let lower = stripped.to_ascii_lowercase();
+
+    // `key=value` (query strings, env-style assignments).
+    for key_prefix in [
+        "api_key=",
+        "apikey=",
+        "api-key=",
+        "x-api-key=",
+        "access_token=",
+        "token=",
+        "key=",
+    ] {
+        if let Some(pos) = lower.find(key_prefix) {
+            let value_start = pos + key_prefix.len();
+            if value_start < stripped.len() {
+                return redact_value_at(&stripped, value_start, &['&', ',', ';', ')', '}', ']']);
+            }
+        }
+    }
+
+    // `key: value` (header dumps, JSON payloads). A bare `key:` is handled by
+    // the caller, which redacts the following whitespace-delimited token.
+    for key_prefix in [
+        "api_key:",
+        "apikey:",
+        "api-key:",
+        "x-api-key:",
+        "access_token:",
+        "token:",
+        "key:",
+        "authorization:",
+    ] {
+        if let Some(pos) = lower.find(key_prefix) {
+            let value_start = pos + key_prefix.len();
+            if value_start >= stripped.len() {
+                return stripped;
+            }
+            return redact_value_at(&stripped, value_start, &[',', ';', ')', '}', ']']);
+        }
+    }
+
+    let trimmed = stripped.trim_matches(['(', ')', '[', ']', '{', '}', ',', ';', '.', ':']);
+    if looks_like_secret_key(trimmed) {
+        return stripped.replacen(trimmed, "[REDACTED]", 1);
+    }
+
+    stripped
+}
+
+/// Replace the value starting at `value_start` with `[REDACTED]`, stopping at
+/// the first delimiter in `stop` or at the end of the token.
+fn redact_value_at(value: &str, value_start: usize, stop: &[char]) -> String {
+    let rest = &value[value_start..];
+    if rest.is_empty() {
+        return value.to_string();
+    }
+    let mut out = value[..value_start].to_string();
+    out.push_str("[REDACTED]");
+    let tail_end = rest.find(stop).unwrap_or(rest.len());
+    out.push_str(&rest[tail_end..]);
+    out
+}
+
+fn looks_like_secret_key(s: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix("sk-")
+        .or_else(|| s.strip_prefix("AIza"))
+        .or_else(|| s.strip_prefix("xai-"))
+        .or_else(|| s.strip_prefix("gsk_"))
+    else {
+        return false;
+    };
+    rest.len() >= 8
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Returns `true` when a Stage 2 error looks like a transient network or
+/// upstream rate-limit/5xx failure worth one short bounded retry.
+fn is_transient_stage2_error(err: &AppError) -> bool {
+    match err {
+        // Only genuinely transient transport failures retry: a DNS, TLS, or
+        // decoding error is deterministic, so retrying it just doubles the wait.
+        AppError::Http(e) => e.is_timeout() || e.is_connect(),
+        AppError::Other(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("ai api error 429")
+                || lower.contains("ai api error 500")
+                || lower.contains("ai api error 502")
+                || lower.contains("ai api error 503")
+                || lower.contains("ai api error 504")
+                || lower.contains("ai api error 529")
+                || lower.contains("too many requests")
+                || lower.contains("rate limit")
+                || lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("connection reset")
+                || lower.contains("temporarily unavailable")
+                || lower.contains("overloaded")
+        }
+        _ => false,
+    }
+}
+
+/// Execute a single Stage 2 cluster synthesis call with bounded recovery:
+/// - On `outcome.completed == false` (`aiDedupIncomplete`), retry once with a
+///   concise anti-redundancy suffix.
+/// - On transient network / HTTP 429 / 5xx errors, sleep briefly (cancellable)
+///   and retry once.
+async fn run_stage2_with_recovery<F, Fut>(
+    base_user_prompt: &str,
+    cancel: &CancelSignal,
+    retry_delay: Duration,
+    mut call: F,
+) -> AppResult<Option<ai::ChatOutcome>>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<ai::ChatOutcome>>,
+{
+    let mut prompt = base_user_prompt.to_string();
+    let mut retried_incomplete = false;
+    let mut retried_transient = false;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match call(prompt.clone()).await {
+            Ok(outcome) => {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if outcome.completed {
+                    return Ok(Some(outcome));
+                }
+                if !retried_incomplete {
+                    retried_incomplete = true;
+                    prompt = format!("{base_user_prompt}{STAGE2_COMPACT_RETRY_SUFFIX}");
+                    continue;
+                }
+                return Err(AppError::code("aiDedupIncomplete"));
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if !retried_transient && is_transient_stage2_error(&err) {
+                    retried_transient = true;
+                    if !retry_delay.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(None),
+                            _ = tokio::time::sleep(retry_delay) => {}
+                        }
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
 
 /// Progress reporting target for a unified dedup run.
 #[derive(Clone)]
@@ -166,6 +398,9 @@ impl DedupProgressSink {
                 Self::patch_web(state, run_id, |job| {
                     job.done_clusters += 1;
                     job.failed_count += 1;
+                    if !error.is_empty() {
+                        job.last_error = Some(error.to_string());
+                    }
                 });
             }
         }
@@ -914,6 +1149,8 @@ pub(crate) async fn run_dedup_job(
         };
         let topic = dedup::cluster_topic(&cluster, &sources_task);
         tasks.spawn(async move {
+            let mut provider_label = "unresolved".to_string();
+            let mut model_label = "unresolved".to_string();
             let result: AppResult<Option<(i64, String, Vec<i64>)>> = async {
                 let _permit = sem_task
                     .acquire_owned()
@@ -937,40 +1174,63 @@ pub(crate) async fn run_dedup_job(
                         Err(e) => return Err(e),
                     }
                 };
-                let stamp_task = UsageStamp::new(&resolved);
+                provider_label = resolved.cfg.provider_str().to_string();
+                model_label = resolved.cfg.model().to_string();
                 sink_task.on_cluster_started(&run_id_task, index, total_task, &topic);
                 let images = dedup::extract_cluster_images(&sources_task);
-                let outcome = ai::complete_chat_cancellable(
-                    &http_task,
-                    &resolved.cfg,
-                    &dedup::build_stage2_system_prompt(lang_task),
-                    &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
-                    ai::DEDUP_MERGE_MAX_TOKENS,
-                    Some(cancel_task.as_ref()),
+                let system_prompt = dedup::build_stage2_system_prompt(lang_task);
+                let base_user_prompt =
+                    dedup::build_stage2_user_prompt(&cluster, &sources_task, &images);
+                let Some(outcome) = run_stage2_with_recovery(
+                    &base_user_prompt,
+                    cancel_task.as_ref(),
+                    STAGE2_TRANSIENT_RETRY_DELAY,
+                    |user_prompt| {
+                        let app_call = app_task.clone();
+                        let http_call = http_task.clone();
+                        let cancel_call = Arc::clone(&cancel_task);
+                        let cfg_call = resolved.cfg.clone();
+                        let stamp_call = UsageStamp::new(&resolved);
+                        let system_call = system_prompt.clone();
+                        async move {
+                            let res = ai::complete_chat_cancellable(
+                                &http_call,
+                                &cfg_call,
+                                &system_call,
+                                &user_prompt,
+                                ai::DEDUP_MERGE_MAX_TOKENS,
+                                Some(cancel_call.as_ref()),
+                            )
+                            .await;
+                            let state_call = app_call.state::<AppState>();
+                            match &res {
+                                Ok(o) => {
+                                    let status =
+                                        usage_status(o.completed, cancel_call.is_cancelled());
+                                    stamp_call
+                                        .record_pool(&state_call.db, o.usage, status)
+                                        .await;
+                                }
+                                Err(_) => {
+                                    stamp_call
+                                        .record_pool(
+                                            &state_call.db,
+                                            ai::TokenUsage::default(),
+                                            "error",
+                                        )
+                                        .await;
+                                }
+                            }
+                            res
+                        }
+                    },
                 )
-                .await;
-                {
-                    let state_task = app_task.state::<AppState>();
-                    match &outcome {
-                        Ok(o) => {
-                            let status = usage_status(o.completed, cancel_task.is_cancelled());
-                            stamp_task
-                                .record_pool(&state_task.db, o.usage, status)
-                                .await;
-                        }
-                        Err(_) => {
-                            stamp_task
-                                .record_pool(&state_task.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                    }
-                }
-                let outcome = outcome?;
+                .await?
+                else {
+                    return Ok(None);
+                };
                 if cancel_task.is_cancelled() {
                     return Ok(None);
-                }
-                if !outcome.completed {
-                    return Err(AppError::code("aiDedupIncomplete"));
                 }
                 let Some(merged) = dedup::assemble_merged_html(
                     &outcome.text,
@@ -1051,13 +1311,24 @@ pub(crate) async fn run_dedup_job(
                         sink_task.on_cluster_skipped(&state_task, &run_id_task);
                         ClusterOutcome::Skipped
                     } else {
+                        let sanitized = sanitize_dedup_error(&e.to_string());
+                        log::warn!(
+                            "dedup stage 2 cluster failed: run_id={} cluster={}/{} topic={:?} provider={} model={} error={}",
+                            run_id_task,
+                            index,
+                            total_task,
+                            topic,
+                            provider_label,
+                            model_label,
+                            sanitized
+                        );
                         sink_task.on_cluster_failed(
                             &state_task,
                             &run_id_task,
                             index,
                             total_task,
                             &topic,
-                            &e.to_string(),
+                            &sanitized,
                         );
                         ClusterOutcome::Failed
                     }
@@ -1249,5 +1520,137 @@ mod tests {
             ticks.load(Ordering::Relaxed) > 0,
             "concurrent timer on current_thread runtime must keep ticking while pre-clustering runs"
         );
+    }
+
+    #[test]
+    fn sanitize_dedup_error_redacts_secrets_flattens_and_truncates() {
+        assert_eq!(
+            sanitize_dedup_error("aiDedupIncomplete"),
+            "aiDedupIncomplete"
+        );
+        assert_eq!(sanitize_dedup_error("noAiKey"), "noAiKey");
+
+        let raw = "AI API error 401:\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret\nkey=sk-proj-1234567890abcdef and sk-ant-api03-abcdef123456";
+        let sanitized = sanitize_dedup_error(raw);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!sanitized.contains("sk-proj-1234567890abcdef"));
+        assert!(!sanitized.contains("sk-ant-api03-abcdef123456"));
+        assert!(sanitized.contains("Bearer [REDACTED]"));
+        assert!(sanitized.contains("key=[REDACTED]"));
+
+        let long = "x".repeat(400);
+        let truncated = sanitize_dedup_error(&long);
+        assert_eq!(truncated.chars().count(), STAGE2_ERROR_MAX_CHARS);
+        assert!(truncated.ends_with('…'));
+    }
+    #[test]
+    fn sanitize_dedup_error_redacts_header_and_json_assignments() {
+        // Header dump: `x-api-key: <key>`.
+        let header = sanitize_dedup_error("request failed (x-api-key: sk-header-value-12345)");
+        assert!(
+            !header.contains("sk-header-value-12345"),
+            "leaked: {header}"
+        );
+        assert!(header.contains("x-api-key: [REDACTED]"), "{header}");
+
+        // JSON body: `"api_key":"<key>"` collapses to `api_key:[REDACTED]`.
+        let json = sanitize_dedup_error("{\"error\":{\"api_key\":\"sk-json-value-98765\"}}");
+        assert!(!json.contains("sk-json-value-98765"), "leaked: {json}");
+        assert!(json.contains("[REDACTED]"), "{json}");
+
+        // Header name alone, value on the next token.
+        let split = sanitize_dedup_error("Authorization: Bearer sk-split-token-4242");
+        assert!(!split.contains("sk-split-token-4242"), "leaked: {split}");
+
+        // A value without a known secret prefix is still redacted by key.
+        let bare = sanitize_dedup_error("api_key: plainvalue12345");
+        assert!(!bare.contains("plainvalue12345"), "leaked: {bare}");
+    }
+
+    #[test]
+    fn is_transient_stage2_error_matches_rate_limit_and_5xx_only() {
+        assert!(is_transient_stage2_error(&AppError::other(
+            "AI API error 429 Too Many Requests: rate limit"
+        )));
+        assert!(is_transient_stage2_error(&AppError::other(
+            "AI API error 503 Service Unavailable"
+        )));
+        assert!(is_transient_stage2_error(&AppError::other(
+            "request timed out"
+        )));
+        assert!(!is_transient_stage2_error(&AppError::other(
+            "AI API error 400 Bad Request: invalid model"
+        )));
+        assert!(!is_transient_stage2_error(&AppError::code("noAiKey")));
+    }
+
+    #[tokio::test]
+    async fn run_stage2_with_recovery_retries_incomplete_once_with_compact_hint() {
+        let cancel = CancelSignal::new();
+        let mut prompts = Vec::new();
+        let outcome = run_stage2_with_recovery("BASE PROMPT", &cancel, Duration::ZERO, |p| {
+            prompts.push(p);
+            let attempt = prompts.len();
+            async move {
+                Ok(ai::ChatOutcome {
+                    text: if attempt == 1 {
+                        "partial".to_string()
+                    } else {
+                        "TITLE: Done\n\nBody.".to_string()
+                    },
+                    completed: attempt > 1,
+                    usage: ai::TokenUsage::default(),
+                })
+            }
+        })
+        .await
+        .expect("retry succeeds")
+        .expect("not cancelled");
+
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], "BASE PROMPT");
+        assert!(prompts[1].contains("IMPORTANT:"));
+        assert!(outcome.completed);
+        assert!(outcome.text.contains("TITLE: Done"));
+    }
+
+    #[tokio::test]
+    async fn run_stage2_with_recovery_retries_transient_error_once_and_fails_fast_on_400() {
+        let cancel = CancelSignal::new();
+        let mut attempts = 0usize;
+        let outcome = run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, |_| {
+            attempts += 1;
+            let cur = attempts;
+            async move {
+                if cur == 1 {
+                    Err(AppError::other("AI API error 429 Too Many Requests"))
+                } else {
+                    Ok(ai::ChatOutcome {
+                        text: "TITLE: OK\n\nBody.".to_string(),
+                        completed: true,
+                        usage: ai::TokenUsage::default(),
+                    })
+                }
+            }
+        })
+        .await
+        .expect("transient error recovered")
+        .expect("not cancelled");
+        assert_eq!(attempts, 2);
+        assert!(outcome.completed);
+
+        let mut bad_attempts = 0usize;
+        let err = match run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, |_| {
+            bad_attempts += 1;
+            async move { Err(AppError::other("AI API error 400 Bad Request: bad model")) }
+        })
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("400 should not retry"),
+        };
+        assert_eq!(bad_attempts, 1);
+        assert!(err.to_string().contains("400 Bad Request"));
     }
 }
