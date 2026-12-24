@@ -1,6 +1,38 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
 
 /**
+ * Stand down an active programmatic scroll-reveal as soon as the user
+ * interacts with the scroll container (wheel, pointerdown, keydown), or after
+ * a safety timeout in case row measurements never settle.
+ */
+export function useReleaseRevealOnInteract(
+  scrollRef: RefObject<HTMLElement | null>,
+  active: boolean | number | null | undefined,
+  onRelease: () => void,
+  timeoutMs = 3000,
+): void {
+  const onReleaseRef = useRef(onRelease);
+  onReleaseRef.current = onRelease;
+
+  useEffect(() => {
+    if (active == null || active === false) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const release = () => onReleaseRef.current();
+    el.addEventListener("wheel", release, { passive: true });
+    el.addEventListener("pointerdown", release, { passive: true });
+    el.addEventListener("keydown", release);
+    const timer = window.setTimeout(release, timeoutMs);
+    return () => {
+      el.removeEventListener("wheel", release);
+      el.removeEventListener("pointerdown", release);
+      el.removeEventListener("keydown", release);
+      window.clearTimeout(timer);
+    };
+  }, [active, scrollRef, timeoutMs]);
+}
+
+/**
  * Keep the selected row of one virtualized list in view.
  *
  * The topic sub-views have no backend "locate" query of their own (the
@@ -38,20 +70,5 @@ export function useRevealSelected(
     scrollToIndexRef.current(index, { align: "auto" });
   }, [reveal, index, totalSize]);
 
-  useEffect(() => {
-    if (reveal == null) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    const release = () => setReveal(null);
-    el.addEventListener("wheel", release, { passive: true });
-    el.addEventListener("pointerdown", release, { passive: true });
-    el.addEventListener("keydown", release);
-    const timer = window.setTimeout(release, 3000);
-    return () => {
-      el.removeEventListener("wheel", release);
-      el.removeEventListener("pointerdown", release);
-      el.removeEventListener("keydown", release);
-      window.clearTimeout(timer);
-    };
-  }, [reveal, scrollRef]);
+  useReleaseRevealOnInteract(scrollRef, reveal, () => setReveal(null));
 }
