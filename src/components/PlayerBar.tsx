@@ -5,6 +5,10 @@ import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
+import {
+  dispatchOpenSettings,
+  requestSettingsScrollTarget,
+} from "../lib/settingsNav";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
@@ -127,6 +131,7 @@ export default function PlayerBar() {
     isTauriRuntime() ? null : "os",
   );
   const [ttsError, setTtsError] = useState<string | null>(null);
+  const [cloudSynthesizing, setCloudSynthesizing] = useState(false);
   const speakTokenRef = useRef(0);
   const ttsEndedRef = useRef(false);
 
@@ -232,6 +237,8 @@ export default function PlayerBar() {
     refreshTtsEngine();
     const onConfigChanged = () => {
       cloudPrefetchRef.current = null;
+      setTtsError(null);
+      setCloudSynthesizing(false);
       refreshTtsEngine();
     };
     window.addEventListener("papr:tts-config-changed", onConfigChanged);
@@ -537,6 +544,7 @@ export default function PlayerBar() {
   useEffect(() => {
     ttsEndedRef.current = false;
     setTtsError(null);
+    setCloudSynthesizing(false);
     cloudPrefetchRef.current = null;
     if (isTts) {
       refreshTtsEngine();
@@ -565,18 +573,21 @@ export default function PlayerBar() {
     if (!playing) {
       speakTokenRef.current += 1;
       stopCloudTts();
+      setCloudSynthesizing(false);
       cloudPrefetchRef.current = null;
       return;
     }
 
     const sentence = track.sentences[sentenceIndex];
     if (!sentence) {
+      setCloudSynthesizing(false);
       setPlaying(false);
       return;
     }
 
     ttsEndedRef.current = false;
     setTtsError(null);
+    setCloudSynthesizing(true);
     const token = ++speakTokenRef.current;
     stopCloudTts();
 
@@ -594,7 +605,10 @@ export default function PlayerBar() {
       .then(async (audio) => {
         if (speakTokenRef.current !== token) return;
         const el = cloudAudioRef.current;
-        if (!el) return;
+        if (!el) {
+          setCloudSynthesizing(false);
+          return;
+        }
 
         const blobUrl = decodeBase64ToBlobUrl(
           audio.audioBase64,
@@ -623,9 +637,13 @@ export default function PlayerBar() {
         }
 
         await el.play();
+        if (speakTokenRef.current === token) {
+          setCloudSynthesizing(false);
+        }
       })
       .catch((err) => {
         if (speakTokenRef.current !== token) return;
+        setCloudSynthesizing(false);
         stopCloudTts();
         cloudPrefetchRef.current = null;
         const msg = errorText(err);
@@ -637,6 +655,7 @@ export default function PlayerBar() {
       if (speakTokenRef.current === token) {
         speakTokenRef.current += 1;
         stopCloudTts();
+        setCloudSynthesizing(false);
       }
     };
   }, [
@@ -658,6 +677,7 @@ export default function PlayerBar() {
     if (!isTts || !track || ttsEngine !== "os") return;
 
     stopCloudTts();
+    setCloudSynthesizing(false);
 
     if (!ttsSupported) {
       setTtsError(t("player.ttsUnsupported"));
@@ -818,6 +838,7 @@ export default function PlayerBar() {
     speakTokenRef.current += 1;
     cancelSpeech();
     stopCloudTts();
+    setCloudSynthesizing(false);
     cloudPrefetchRef.current = null;
     setOpenMenu(null);
     close();
@@ -829,11 +850,14 @@ export default function PlayerBar() {
     setOpenMenu(null);
   };
 
+  const isCloudLoading = isTts && cloudSynthesizing;
   const playLabel = hasError
     ? t("player.retry")
-    : playing
-      ? t("player.pause")
-      : t("player.play");
+    : isCloudLoading
+      ? t("player.ttsSynthesizing")
+      : playing
+        ? t("player.pause")
+        : t("player.play");
 
   const sleepLabel =
     sleepTimer?.mode === "end_of_episode"
@@ -1097,6 +1121,7 @@ export default function PlayerBar() {
         }}
         onError={() => {
           if (!cloudBlobUrlRef.current) return;
+          setCloudSynthesizing(false);
           stopCloudTts();
           cloudPrefetchRef.current = null;
           setTtsError(t("player.ttsError"));
@@ -1157,12 +1182,17 @@ export default function PlayerBar() {
         )}
         <button
           type="button"
-          className="player-btn play"
+          className={`player-btn play${isCloudLoading ? " is-loading" : ""}`}
           onClick={handlePlayToggle}
           title={playLabel}
           aria-label={playLabel}
+          aria-busy={isCloudLoading || undefined}
         >
-          <Icon name={playing ? "pause" : "play"} size={15} />
+          {isCloudLoading ? (
+            <span className="player-spinner" aria-hidden="true" />
+          ) : (
+            <Icon name={playing ? "pause" : "play"} size={15} />
+          )}
         </button>
         {isTts ? (
           <button
@@ -1196,7 +1226,9 @@ export default function PlayerBar() {
         failed ? (
           <span className="player-error" role="status">
             <Icon name="alert" size={13} />
-            {t("player.loadError")}
+            <span className="player-error-text" title={t("player.loadError")}>
+              {t("player.loadError")}
+            </span>
           </span>
         ) : (
           <>
@@ -1219,7 +1251,23 @@ export default function PlayerBar() {
       ) : ttsError ? (
         <span className="player-error" role="status">
           <Icon name="alert" size={13} />
-          {ttsError}
+          <span className="player-error-text" title={ttsError}>
+            {ttsError}
+          </span>
+          {ttsEngine === "cloud" && (
+            <button
+              type="button"
+              className="player-error-action"
+              onClick={() => {
+                requestSettingsScrollTarget("briefing-tts-section");
+                dispatchOpenSettings("ai");
+              }}
+              title={t("player.ttsOpenSettings")}
+            >
+              <Icon name="settings" size={12} />
+              <span>{t("player.ttsOpenSettings")}</span>
+            </button>
+          )}
         </span>
       ) : (
         <>
