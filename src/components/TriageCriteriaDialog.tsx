@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import {
   type CSSProperties,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -105,6 +106,262 @@ function normalizeCriteriaConfig(
           : 2,
     },
   };
+}
+
+const outlinedBtnStyle: CSSProperties = {
+  padding: "7px 14px",
+  borderRadius: "8px",
+  border: "1px solid var(--control-border)",
+  background: "var(--panel-2)",
+  color: "var(--ink)",
+  fontSize: "12px",
+  fontWeight: 500,
+  cursor: "pointer",
+  flexShrink: 0,
+};
+
+const textareaStyle: CSSProperties = {
+  width: "100%",
+  flex: 1,
+  minHeight: "200px",
+  resize: "none",
+  borderRadius: "8px",
+  border: "1px solid var(--control-border)",
+  background: "var(--paper)",
+  color: "var(--ink)",
+  padding: "14px 16px 32px",
+  fontFamily: "var(--ui)",
+  fontSize: "14px",
+  lineHeight: 1.65,
+  boxSizing: "border-box",
+};
+
+interface ScopeOverrideOption {
+  id: number;
+  label: string;
+}
+
+interface ScopeOverrideTabProps {
+  heading: string;
+  description: string;
+  isEmpty: boolean;
+  emptyText: string;
+  searchSlot?: ReactNode;
+  selectAriaLabel: string;
+  selectDisabled?: boolean;
+  selectValue: number | "";
+  options: ScopeOverrideOption[];
+  onSelectChange: (id: number) => void;
+  canEditSelected: boolean;
+  showNoMatch?: boolean;
+  noMatchText?: string;
+  activeRule: string;
+  clearOverrideLabel: string;
+  onClearOverride: () => void;
+  editorAriaLabel: string;
+  editorPlaceholder: string;
+  onChangeRule: (value: string) => void;
+  charCountText: string;
+  layersSummaryText: string;
+  previewDisabled?: boolean;
+  previewBtnLabel: string;
+  onPreview: () => void;
+  previewPanel: ReactNode;
+}
+
+function ScopeOverrideTab({
+  heading,
+  description,
+  isEmpty,
+  emptyText,
+  searchSlot,
+  selectAriaLabel,
+  selectDisabled = false,
+  selectValue,
+  options,
+  onSelectChange,
+  canEditSelected,
+  showNoMatch = false,
+  noMatchText,
+  activeRule,
+  clearOverrideLabel,
+  onClearOverride,
+  editorAriaLabel,
+  editorPlaceholder,
+  onChangeRule,
+  charCountText,
+  layersSummaryText,
+  previewDisabled = false,
+  previewBtnLabel,
+  onPreview,
+  previewPanel,
+}: ScopeOverrideTabProps) {
+  return (
+    <>
+      <div>
+        <h3
+          style={{
+            margin: 0,
+            fontFamily: "var(--serif)",
+            fontSize: "17px",
+            fontWeight: 600,
+          }}
+        >
+          {heading}
+        </h3>
+        <p
+          style={{
+            margin: "4px 0 0",
+            fontSize: "12.5px",
+            color: "var(--muted)",
+          }}
+        >
+          {description}
+        </p>
+      </div>
+
+      {isEmpty ? (
+        <div
+          style={{
+            padding: "20px",
+            borderRadius: "8px",
+            border: "1px solid var(--hair)",
+            background: "var(--panel)",
+            fontSize: "13px",
+            color: "var(--muted)",
+          }}
+        >
+          {emptyText}
+        </div>
+      ) : (
+        <>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "10px",
+            }}
+          >
+            {searchSlot}
+            <select
+              aria-label={selectAriaLabel}
+              disabled={selectDisabled}
+              value={selectValue}
+              onChange={(e) => onSelectChange(Number(e.target.value))}
+              style={{
+                flex: 1,
+                height: "34px",
+                padding: "0 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--control-border)",
+                background: "var(--paper)",
+                color: "var(--ink)",
+                fontSize: "13px",
+              }}
+            >
+              {options.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            {canEditSelected && activeRule && (
+              <button
+                type="button"
+                style={outlinedBtnStyle}
+                onClick={onClearOverride}
+              >
+                {clearOverrideLabel}
+              </button>
+            )}
+          </div>
+
+          {showNoMatch ? (
+            <div
+              style={{
+                padding: "20px",
+                borderRadius: "8px",
+                border: "1px solid var(--hair)",
+                background: "var(--panel)",
+                fontSize: "13px",
+                color: "var(--muted)",
+              }}
+            >
+              {noMatchText}
+            </div>
+          ) : (
+            canEditSelected && (
+              <div
+                style={{
+                  position: "relative",
+                  flex: 1,
+                  display: "flex",
+                  flexDirection: "column",
+                  minHeight: "190px",
+                }}
+              >
+                <textarea
+                  aria-label={editorAriaLabel}
+                  style={textareaStyle}
+                  value={activeRule}
+                  maxLength={MAX_SCOPE_OVERRIDE_CHARS}
+                  placeholder={editorPlaceholder}
+                  onChange={(e) => onChangeRule(e.target.value)}
+                />
+                <div
+                  style={{
+                    position: "absolute",
+                    bottom: "10px",
+                    right: "14px",
+                    fontSize: "11px",
+                    fontFamily: "var(--mono)",
+                    color: "var(--muted)",
+                    pointerEvents: "none",
+                  }}
+                >
+                  {charCountText}
+                </div>
+              </div>
+            )
+          )}
+
+          <div
+            style={{
+              padding: "10px 14px",
+              borderRadius: "8px",
+              background: "var(--panel)",
+              border: "1px solid var(--hair)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+              {layersSummaryText}
+            </span>
+            <button
+              type="button"
+              disabled={previewDisabled}
+              onClick={onPreview}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--accent)",
+                fontSize: "12px",
+                fontWeight: 500,
+                cursor: previewDisabled ? "default" : "pointer",
+                opacity: previewDisabled ? 0.45 : 1,
+              }}
+            >
+              {previewBtnLabel}
+            </button>
+          </div>
+
+          {previewPanel}
+        </>
+      )}
+    </>
+  );
 }
 
 interface Props {
@@ -371,29 +628,20 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     setDraftNote(t("triage.criteria.resetDefaultsNote"));
   };
 
-  const setFolderOverride = (folderId: number, value: string) => {
-    const key = String(folderId);
+  const setScopeOverride = (
+    field: "folderOverrides" | "feedOverrides",
+    id: number,
+    value: string,
+  ) => {
+    const key = String(id);
     setDraft((prev) => {
-      const next = { ...prev.folderOverrides };
+      const next = { ...prev[field] };
       if (value.trim().length === 0) {
         delete next[key];
       } else {
         next[key] = truncateChars(value, MAX_SCOPE_OVERRIDE_CHARS);
       }
-      return { ...prev, folderOverrides: next };
-    });
-  };
-
-  const setFeedOverride = (feedId: number, value: string) => {
-    const key = String(feedId);
-    setDraft((prev) => {
-      const next = { ...prev.feedOverrides };
-      if (value.trim().length === 0) {
-        delete next[key];
-      } else {
-        next[key] = truncateChars(value, MAX_SCOPE_OVERRIDE_CHARS);
-      }
-      return { ...prev, feedOverrides: next };
+      return { ...prev, [field]: next };
     });
   };
 
@@ -426,18 +674,6 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     transition: "background 150ms ease, color 150ms ease",
   });
 
-  const outlinedBtnStyle: CSSProperties = {
-    padding: "7px 14px",
-    borderRadius: "8px",
-    border: "1px solid var(--control-border)",
-    background: "var(--panel-2)",
-    color: "var(--ink)",
-    fontSize: "12px",
-    fontWeight: 500,
-    cursor: "pointer",
-    flexShrink: 0,
-  };
-
   const primaryBtnStyle: CSSProperties = {
     padding: "7px 18px",
     borderRadius: "8px",
@@ -448,22 +684,6 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     fontWeight: 500,
     cursor: "pointer",
     flexShrink: 0,
-  };
-
-  const textareaStyle: CSSProperties = {
-    width: "100%",
-    flex: 1,
-    minHeight: "200px",
-    resize: "none",
-    borderRadius: "8px",
-    border: "1px solid var(--control-border)",
-    background: "var(--paper)",
-    color: "var(--ink)",
-    padding: "14px 16px 32px",
-    fontFamily: "var(--ui)",
-    fontSize: "14px",
-    lineHeight: 1.65,
-    boxSizing: "border-box",
   };
 
   const switchTrackStyle = (checked: boolean): CSSProperties => ({
@@ -1122,388 +1342,132 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               )}
 
               {hydrated && tab === "folders" && (
-                <>
-                  <div>
-                    <h3
-                      style={{
-                        margin: 0,
-                        fontFamily: "var(--serif)",
-                        fontSize: "17px",
-                        fontWeight: 600,
-                      }}
-                    >
-                      {t("triage.criteria.foldersHeading")}
-                    </h3>
-                    <p
-                      style={{
-                        margin: "4px 0 0",
-                        fontSize: "12.5px",
-                        color: "var(--muted)",
-                      }}
-                    >
-                      {t("triage.criteria.foldersDesc")}
-                    </p>
-                  </div>
-
-                  {folders.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "20px",
-                        borderRadius: "8px",
-                        border: "1px solid var(--hair)",
-                        background: "var(--panel)",
-                        fontSize: "13px",
-                        color: "var(--muted)",
-                      }}
-                    >
-                      {t("triage.criteria.foldersEmpty")}
-                    </div>
-                  ) : (
-                    <>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: "10px",
-                        }}
-                      >
-                        <select
-                          aria-label={t("triage.criteria.selectFolderAria")}
-                          value={selectedFolderId ?? ""}
-                          onChange={(e) => {
-                            setSelectedFolderId(Number(e.target.value));
-                            clearPreview();
-                          }}
-                          style={{
-                            flex: 1,
-                            height: "34px",
-                            padding: "0 10px",
-                            borderRadius: "8px",
-                            border: "1px solid var(--control-border)",
-                            background: "var(--paper)",
-                            color: "var(--ink)",
-                            fontSize: "13px",
-                          }}
-                        >
-                          {folders.map((folder) => {
-                            const hasRule = Boolean(
-                              draft.folderOverrides[String(folder.id)]?.trim(),
-                            );
-                            return (
-                              <option key={folder.id} value={folder.id}>
-                                {folder.name}
-                                {hasRule
-                                  ? t("triage.criteria.configuredSuffix")
-                                  : ""}
-                              </option>
-                            );
-                          })}
-                        </select>
-                        {selectedFolderId !== null && activeFolderRule && (
-                          <button
-                            type="button"
-                            style={outlinedBtnStyle}
-                            onClick={() =>
-                              setFolderOverride(selectedFolderId, "")
-                            }
-                          >
-                            {t("triage.criteria.clearOverride")}
-                          </button>
-                        )}
-                      </div>
-
-                      {selectedFolderId !== null && (
-                        <div
-                          style={{
-                            position: "relative",
-                            flex: 1,
-                            display: "flex",
-                            flexDirection: "column",
-                            minHeight: "190px",
-                          }}
-                        >
-                          <textarea
-                            aria-label={t("triage.criteria.folderEditorAria")}
-                            style={textareaStyle}
-                            value={activeFolderRule}
-                            maxLength={MAX_SCOPE_OVERRIDE_CHARS}
-                            placeholder={t("triage.criteria.folderPlaceholder")}
-                            onChange={(e) =>
-                              setFolderOverride(
-                                selectedFolderId,
-                                e.target.value,
-                              )
-                            }
-                          />
-                          <div
-                            style={{
-                              position: "absolute",
-                              bottom: "10px",
-                              right: "14px",
-                              fontSize: "11px",
-                              fontFamily: "var(--mono)",
-                              color: "var(--muted)",
-                              pointerEvents: "none",
-                            }}
-                          >
-                            {t("triage.criteria.charCount", {
-                              count: countChars(activeFolderRule),
-                              max: MAX_SCOPE_OVERRIDE_CHARS,
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                      <div
-                        style={{
-                          padding: "10px 14px",
-                          borderRadius: "8px",
-                          background: "var(--panel)",
-                          border: "1px solid var(--hair)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                        }}
-                      >
-                        <span
-                          style={{ fontSize: "12px", color: "var(--muted)" }}
-                        >
-                          {t("triage.criteria.layersSummaryFolder")}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void loadPreview(selectedFolderId, null)
-                          }
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--accent)",
-                            fontSize: "12px",
-                            fontWeight: 500,
-                            cursor: "pointer",
-                          }}
-                        >
-                          {t("triage.criteria.previewBtn")}
-                        </button>
-                      </div>
-
-                      {renderPreviewPanel()}
-                    </>
-                  )}
-                </>
+                <ScopeOverrideTab
+                  heading={t("triage.criteria.foldersHeading")}
+                  description={t("triage.criteria.foldersDesc")}
+                  isEmpty={folders.length === 0}
+                  emptyText={t("triage.criteria.foldersEmpty")}
+                  selectAriaLabel={t("triage.criteria.selectFolderAria")}
+                  selectValue={selectedFolderId ?? ""}
+                  options={folders.map((folder) => {
+                    const hasRule = Boolean(
+                      draft.folderOverrides[String(folder.id)]?.trim(),
+                    );
+                    return {
+                      id: folder.id,
+                      label: `${folder.name}${hasRule ? t("triage.criteria.configuredSuffix") : ""}`,
+                    };
+                  })}
+                  onSelectChange={(id) => {
+                    setSelectedFolderId(id);
+                    clearPreview();
+                  }}
+                  canEditSelected={selectedFolderId !== null}
+                  activeRule={activeFolderRule}
+                  clearOverrideLabel={t("triage.criteria.clearOverride")}
+                  onClearOverride={() => {
+                    if (selectedFolderId !== null) {
+                      setScopeOverride("folderOverrides", selectedFolderId, "");
+                    }
+                  }}
+                  editorAriaLabel={t("triage.criteria.folderEditorAria")}
+                  editorPlaceholder={t("triage.criteria.folderPlaceholder")}
+                  onChangeRule={(value) => {
+                    if (selectedFolderId !== null) {
+                      setScopeOverride(
+                        "folderOverrides",
+                        selectedFolderId,
+                        value,
+                      );
+                    }
+                  }}
+                  charCountText={t("triage.criteria.charCount", {
+                    count: countChars(activeFolderRule),
+                    max: MAX_SCOPE_OVERRIDE_CHARS,
+                  })}
+                  layersSummaryText={t("triage.criteria.layersSummaryFolder")}
+                  previewBtnLabel={t("triage.criteria.previewBtn")}
+                  onPreview={() => void loadPreview(selectedFolderId, null)}
+                  previewPanel={renderPreviewPanel()}
+                />
               )}
 
               {hydrated && tab === "feeds" && (
-                <>
-                  <div>
-                    <h3
+                <ScopeOverrideTab
+                  heading={t("triage.criteria.feedsHeading")}
+                  description={t("triage.criteria.feedsDesc")}
+                  isEmpty={feeds.length === 0}
+                  emptyText={t("triage.criteria.feedsEmpty")}
+                  searchSlot={
+                    <input
+                      type="search"
+                      aria-label={t("triage.criteria.filterFeedsAria")}
+                      placeholder={t("triage.criteria.filterFeedsPlaceholder")}
+                      value={feedSearch}
+                      onChange={(e) => setFeedSearch(e.target.value)}
                       style={{
-                        margin: 0,
-                        fontFamily: "var(--serif)",
-                        fontSize: "17px",
-                        fontWeight: 600,
-                      }}
-                    >
-                      {t("triage.criteria.feedsHeading")}
-                    </h3>
-                    <p
-                      style={{
-                        margin: "4px 0 0",
-                        fontSize: "12.5px",
-                        color: "var(--muted)",
-                      }}
-                    >
-                      {t("triage.criteria.feedsDesc")}
-                    </p>
-                  </div>
-
-                  {feeds.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "20px",
+                        width: "180px",
+                        height: "34px",
+                        padding: "0 10px",
                         borderRadius: "8px",
-                        border: "1px solid var(--hair)",
-                        background: "var(--panel)",
-                        fontSize: "13px",
-                        color: "var(--muted)",
+                        border: "1px solid var(--control-border)",
+                        background: "var(--paper)",
+                        color: "var(--ink)",
+                        fontSize: "12.5px",
                       }}
-                    >
-                      {t("triage.criteria.feedsEmpty")}
-                    </div>
-                  ) : (
-                    <>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: "10px",
-                        }}
-                      >
-                        <input
-                          type="search"
-                          aria-label={t("triage.criteria.filterFeedsAria")}
-                          placeholder={t(
-                            "triage.criteria.filterFeedsPlaceholder",
-                          )}
-                          value={feedSearch}
-                          onChange={(e) => setFeedSearch(e.target.value)}
-                          style={{
-                            width: "180px",
-                            height: "34px",
-                            padding: "0 10px",
-                            borderRadius: "8px",
-                            border: "1px solid var(--control-border)",
-                            background: "var(--paper)",
-                            color: "var(--ink)",
-                            fontSize: "12.5px",
-                          }}
-                        />
-                        <select
-                          aria-label={t("triage.criteria.selectFeedAria")}
-                          disabled={filteredFeeds.length === 0}
-                          value={hasVisibleFeed ? (selectedFeedId ?? "") : ""}
-                          onChange={(e) => {
-                            setSelectedFeedId(Number(e.target.value));
-                            clearPreview();
-                          }}
-                          style={{
-                            flex: 1,
-                            height: "34px",
-                            padding: "0 10px",
-                            borderRadius: "8px",
-                            border: "1px solid var(--control-border)",
-                            background: "var(--paper)",
-                            color: "var(--ink)",
-                            fontSize: "13px",
-                          }}
-                        >
-                          {filteredFeeds.map((feed) => {
-                            const hasRule = Boolean(
-                              draft.feedOverrides[String(feed.id)]?.trim(),
-                            );
-                            const folderLabel =
-                              feed.folderId != null
-                                ? folderNameById.get(feed.folderId)
-                                : null;
-                            return (
-                              <option key={feed.id} value={feed.id}>
-                                {feed.title}
-                                {folderLabel ? ` · ${folderLabel}` : ""}
-                                {hasRule
-                                  ? t("triage.criteria.configuredSuffix")
-                                  : ""}
-                              </option>
-                            );
-                          })}
-                        </select>
-                        {hasVisibleFeed && activeFeedRule && (
-                          <button
-                            type="button"
-                            style={outlinedBtnStyle}
-                            onClick={() => setFeedOverride(selectedFeedId, "")}
-                          >
-                            {t("triage.criteria.clearOverride")}
-                          </button>
-                        )}
-                      </div>
-
-                      {filteredFeeds.length === 0 ? (
-                        <div
-                          style={{
-                            padding: "20px",
-                            borderRadius: "8px",
-                            border: "1px solid var(--hair)",
-                            background: "var(--panel)",
-                            fontSize: "13px",
-                            color: "var(--muted)",
-                          }}
-                        >
-                          {t("triage.criteria.feedsNoMatch")}
-                        </div>
-                      ) : (
-                        hasVisibleFeed && (
-                          <div
-                            style={{
-                              position: "relative",
-                              flex: 1,
-                              display: "flex",
-                              flexDirection: "column",
-                              minHeight: "190px",
-                            }}
-                          >
-                            <textarea
-                              aria-label={t("triage.criteria.feedEditorAria")}
-                              style={textareaStyle}
-                              value={activeFeedRule}
-                              maxLength={MAX_SCOPE_OVERRIDE_CHARS}
-                              placeholder={t("triage.criteria.feedPlaceholder")}
-                              onChange={(e) =>
-                                setFeedOverride(selectedFeedId, e.target.value)
-                              }
-                            />
-                            <div
-                              style={{
-                                position: "absolute",
-                                bottom: "10px",
-                                right: "14px",
-                                fontSize: "11px",
-                                fontFamily: "var(--mono)",
-                                color: "var(--muted)",
-                                pointerEvents: "none",
-                              }}
-                            >
-                              {t("triage.criteria.charCount", {
-                                count: countChars(activeFeedRule),
-                                max: MAX_SCOPE_OVERRIDE_CHARS,
-                              })}
-                            </div>
-                          </div>
-                        )
-                      )}
-
-                      <div
-                        style={{
-                          padding: "10px 14px",
-                          borderRadius: "8px",
-                          background: "var(--panel)",
-                          border: "1px solid var(--hair)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                        }}
-                      >
-                        <span
-                          style={{ fontSize: "12px", color: "var(--muted)" }}
-                        >
-                          {t("triage.criteria.layersSummaryFeed")}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={!hasVisibleFeed}
-                          onClick={() => {
-                            if (hasVisibleFeed) {
-                              void loadPreview(null, selectedFeedId);
-                            }
-                          }}
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--accent)",
-                            fontSize: "12px",
-                            fontWeight: 500,
-                            cursor: hasVisibleFeed ? "pointer" : "default",
-                            opacity: hasVisibleFeed ? 1 : 0.45,
-                          }}
-                        >
-                          {t("triage.criteria.previewBtn")}
-                        </button>
-                      </div>
-
-                      {hasVisibleFeed && renderPreviewPanel()}
-                    </>
-                  )}
-                </>
+                    />
+                  }
+                  selectAriaLabel={t("triage.criteria.selectFeedAria")}
+                  selectDisabled={filteredFeeds.length === 0}
+                  selectValue={hasVisibleFeed ? (selectedFeedId ?? "") : ""}
+                  options={filteredFeeds.map((feed) => {
+                    const hasRule = Boolean(
+                      draft.feedOverrides[String(feed.id)]?.trim(),
+                    );
+                    const folderLabel =
+                      feed.folderId != null
+                        ? folderNameById.get(feed.folderId)
+                        : null;
+                    return {
+                      id: feed.id,
+                      label: `${feed.title}${folderLabel ? ` · ${folderLabel}` : ""}${hasRule ? t("triage.criteria.configuredSuffix") : ""}`,
+                    };
+                  })}
+                  onSelectChange={(id) => {
+                    setSelectedFeedId(id);
+                    clearPreview();
+                  }}
+                  canEditSelected={hasVisibleFeed}
+                  showNoMatch={filteredFeeds.length === 0}
+                  noMatchText={t("triage.criteria.feedsNoMatch")}
+                  activeRule={activeFeedRule}
+                  clearOverrideLabel={t("triage.criteria.clearOverride")}
+                  onClearOverride={() => {
+                    if (selectedFeedId !== null) {
+                      setScopeOverride("feedOverrides", selectedFeedId, "");
+                    }
+                  }}
+                  editorAriaLabel={t("triage.criteria.feedEditorAria")}
+                  editorPlaceholder={t("triage.criteria.feedPlaceholder")}
+                  onChangeRule={(value) => {
+                    if (selectedFeedId !== null) {
+                      setScopeOverride("feedOverrides", selectedFeedId, value);
+                    }
+                  }}
+                  charCountText={t("triage.criteria.charCount", {
+                    count: countChars(activeFeedRule),
+                    max: MAX_SCOPE_OVERRIDE_CHARS,
+                  })}
+                  layersSummaryText={t("triage.criteria.layersSummaryFeed")}
+                  previewDisabled={!hasVisibleFeed}
+                  previewBtnLabel={t("triage.criteria.previewBtn")}
+                  onPreview={() => {
+                    if (hasVisibleFeed) {
+                      void loadPreview(null, selectedFeedId);
+                    }
+                  }}
+                  previewPanel={hasVisibleFeed ? renderPreviewPanel() : null}
+                />
               )}
             </div>
 

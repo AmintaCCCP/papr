@@ -5,7 +5,7 @@ It reads the same local SQLite database the app maintains — through the shared
 
 ## Agent-facing ergonomics
 
-- **[TOON](https://toonformat.dev) on stdout** — ~40% fewer tokens than JSON, encoded by the official [`toon-format`](https://crates.io/crates/toon-format) crate, so quoting and tabular layout follow the spec exactly (`--json` is also available on `search` / `related`).
+- **[TOON](https://toonformat.dev) on stdout** — ~40% fewer tokens than JSON, encoded by the official [`toon-format`](https://crates.io/crates/toon-format) crate, so quoting and tabular layout follow the spec exactly (`--json` is also available on `search`, `related`, and `ai usage`).
 - **Minimal schemas** — lists return an id, a title, and a status, not 12 columns; `papr list --fields author,url,snippet,type,feed_id,published` adds more on demand.
 - **Truncated long text** — article bodies preview by default; `--full` for all.
 - **Pre-computed aggregates** — every list states a definitive `count: N of M`.
@@ -153,11 +153,11 @@ npx skills add https://github.com/AmintaCCCP/papr/tree/main/skills/papr-rss
 | Area | Commands |
 | --- | --- |
 | Read & Search | `papr`, `feeds`, `list` (`--topic`, `--triage`), `read`, `search` (`--mode hybrid\|exact\|semantic`), `related`, `index` (`status\|rebuild`) |
-| Triage & Topics | `mark`, `mark-all`, `triage` (`status\|run\|rescue`), `topics` (`list\|create\|health\|timeline\|pin`), `extract` (article full text & YouTube transcripts), `refresh` (`--feed <id>` \| `--folder <id>`; RSS, newsletters & `<db_dir>/scripts` custom script feeds) |
+| Triage & Topics | `mark`, `mark-all`, `triage` (`status\|run\|rescue`; uses the shared 4-layer criteria & adaptive low-score revote and emits `budget_paused` / `remaining` in TOON when paused by AI budget), `topics` (`list\|create\|health\|timeline\|pin`), `extract` (pure-Rust 5-stage native `extract_article` full text & YouTube transcripts; no JS runtime — optional `webxtract` fallback is desktop-only), `refresh` (`--feed <id>` \| `--folder <id>`; RSS, newsletters & `<db_dir>/scripts` custom script feeds) |
 | Subscriptions | `subscribe`, `unsubscribe`, `feed` (`rename\|move\|interval`), `folder` (`create\|rename\|delete`), `folders`, `opml` (`import\|export`), `folo import` |
 | Organize | `tags`, `tag` (`create\|rename\|color\|delete\|add\|remove`), `rules`, `rule` (`create` with `--field title\|author\|content\|any\|url`, `--action skip\|read\|star\|rewrite\|translate\|summarize\|fulltext\|open_original`, `--feed <id>`, `--rewrite FROM::TO`; `delete\|enable\|disable`), `highlights`, `highlight` (`create\|note\|color\|delete`) |
 | Newsletters | `newsletters`, `newsletter` (`add\|remove`) |
-| AI & Budget | `ai` (`status\|usage`) |
+| AI & Budget | `ai` (`status\|usage [--days 30] [--json]`) |
 | Sync | `sync` (`status`, `connect --url --user --password [--provider freshrss\|miniflux]`, `disconnect --yes`, `run`) |
 | Agent & MCP | `mcp` (`--read-only\|--allow-writes`, `--transport stdio\|http`, `--host`, `--port`), `setup` (`--app all\|claude\|codex\|opencode\|mcp\|claude-desktop\|cursor\|windsurf`, `--print`, `--allow-writes`) |
 | System | `settings`, `stats`, `admin` |

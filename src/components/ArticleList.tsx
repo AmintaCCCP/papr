@@ -21,6 +21,11 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
+import { useReleaseRevealOnInteract } from "../hooks/useRevealSelected";
+import {
+  pushTriageDrawerEmptyToast,
+  useTriageDrawerShortcut,
+} from "../hooks/useTriageDrawerShortcut";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import {
@@ -495,49 +500,21 @@ function ArticleList({ onToast }: Props) {
   // queue where TriageDrawer is intentionally not mounted/loaded), answer here
   // instead of silently dropping the command.
   useEffect(() => {
-    if (triageProtected || triageFilter !== "all") {
-      const onToggle = () => toast.show(t("triage.drawerUnavailable"));
-      window.addEventListener("papr:triage-toggle-drawer", onToggle);
-      return () =>
-        window.removeEventListener("papr:triage-toggle-drawer", onToggle);
-    }
-    if (timelineMode || lowCount > 0) return;
-    const onEmptyToggle = () => {
-      useToasts.getState().push({
-        text: t("triage.drawerEmpty"),
-        tone: "default",
-        duration: 4000,
-      });
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (isComposingKey(e)) return;
-      if (
-        !e.altKey ||
-        e.ctrlKey ||
-        e.metaKey ||
-        e.shiftKey ||
-        e.code !== "KeyD"
-      )
-        return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.isContentEditable ||
-          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-      ) {
-        return;
-      }
-      if (hasActiveOverlay()) return;
-      e.preventDefault();
-      onEmptyToggle();
-    };
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("papr:triage-toggle-drawer", onEmptyToggle);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("papr:triage-toggle-drawer", onEmptyToggle);
-    };
-  }, [triageProtected, triageFilter, timelineMode, lowCount, t]);
+    if (!triageProtected && triageFilter === "all") return;
+    const onToggle = () => toast.show(t("triage.drawerUnavailable"));
+    window.addEventListener("papr:triage-toggle-drawer", onToggle);
+    return () =>
+      window.removeEventListener("papr:triage-toggle-drawer", onToggle);
+  }, [triageProtected, triageFilter, t]);
+
+  useTriageDrawerShortcut({
+    enabled:
+      !triageProtected &&
+      triageFilter === "all" &&
+      !timelineMode &&
+      lowCount <= 0,
+    onToggle: () => pushTriageDrawerEmptyToast(t("triage.drawerEmpty")),
+  });
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowEstimate =
@@ -842,22 +819,7 @@ function ArticleList({ onToast }: Props) {
   // Hand control back the instant the user drives the list themselves, so we
   // never fight their scroll while a long page is still settling. A safety
   // deadline releases too, in case the size never stops changing.
-  useEffect(() => {
-    if (reveal == null) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    const release = () => setReveal(null);
-    el.addEventListener("wheel", release, { passive: true });
-    el.addEventListener("pointerdown", release, { passive: true });
-    el.addEventListener("keydown", release);
-    const timer = window.setTimeout(release, 3000);
-    return () => {
-      el.removeEventListener("wheel", release);
-      el.removeEventListener("pointerdown", release);
-      el.removeEventListener("keydown", release);
-      window.clearTimeout(timer);
-    };
-  }, [reveal]);
+  useReleaseRevealOnInteract(scrollRef, reveal, () => setReveal(null));
 
   // Reveal the selected article. The common case (keyboard nav, clicking a row)
   // finds it already loaded and just scrolls. The hard case is an article

@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { registerOverlayEscape } from "../lib/overlay";
+import { useDismiss } from "../hooks/useDismiss";
 import {
   computeExpiresAt,
   RULE_DURATION_PRESETS,
@@ -58,19 +58,7 @@ export default function MutePhrasePopover({
     setPlace({ left, top });
   }, [x, y]);
 
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    window.addEventListener("mousedown", onDown, true);
-    return () => {
-      unregisterEscape();
-      window.removeEventListener("mousedown", onDown, true);
-    };
-  }, [onClose]);
+  useDismiss(ref, onClose, { capture: true, defer: false });
 
   const applyPreset = async (preset: RuleDurationPreset) => {
     if (busy) return;
