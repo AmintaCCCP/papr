@@ -237,6 +237,8 @@ pub struct DedupWebJob {
     pub first_merged_article_id: Option<i64>,
     /// Stable error code (frontend i18n key), not prose — set on failure.
     pub error_code: Option<String>,
+    /// Most recent sanitized/truncated Stage 2 cluster error message.
+    pub last_error: Option<String>,
 }
 
 type AiCancelMap = HashMap<String, (Arc<CancelSignal>, Option<String>)>;

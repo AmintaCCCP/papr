@@ -73,7 +73,7 @@ pub const CHAT_MAX_TOKENS: u32 = 2048;
 pub const DEDUP_CLUSTER_MAX_TOKENS: u32 = 2048;
 
 /// Output token cap for Stage 2 AI dedup long-form synthesis.
-pub const DEDUP_MERGE_MAX_TOKENS: u32 = 4096;
+pub const DEDUP_MERGE_MAX_TOKENS: u32 = 8192;
 
 /// Input character budget for one translation batch, used by
 /// `translate::chunk_blocks`. Chosen alongside [`TRANSLATE_MAX_TOKENS`] so the
@@ -541,9 +541,17 @@ async fn send_cancellable(
     }
 }
 
-/// POST an OpenAI-compatible streaming request, retrying once without
-/// `stream_options` if the server rejects it with HTTP 400 (some third-party
-/// gateways and older proxies do not know the field).
+/// POST an OpenAI-compatible streaming request, retrying on known HTTP 400
+/// parameter-compatibility rejections:
+/// - `stream_options` unsupported by third-party gateways / older proxies:
+///   drop `stream_options` and retry.
+/// - `max_tokens` rejected by newer / reasoning models (e.g. o1/o3/o4-mini/gpt-5)
+///   that require `max_completion_tokens`: replace `max_tokens` with
+///   `max_completion_tokens` and retry.
+///
+/// Bounded to at most two adjustments so both incompatibilities can be resolved
+/// in sequence without risking an infinite loop, while all other 400 errors
+/// surface verbatim.
 async fn post_openai_chat(
     client: &Client,
     url: &str,
@@ -561,26 +569,45 @@ async fn post_openai_chat(
         }
         send_cancellable(req, cancel)
     };
-    let Some(resp) = send(&body).await? else {
-        return Ok(None);
-    };
-    if resp.status() == reqwest::StatusCode::BAD_REQUEST && body.get("stream_options").is_some() {
-        // Only a rejection that names `stream_options` means the gateway does
-        // not know the field. Any other 400 (bad model, context length, auth)
-        // must keep its original error instead of being retried and masked.
+    for _ in 0..3 {
+        let Some(resp) = send(&body).await? else {
+            return Ok(None);
+        };
+        if resp.status() != reqwest::StatusCode::BAD_REQUEST {
+            return Ok(Some(resp));
+        }
+        // Only known parameter-compatibility 400s trigger a retry. Any other
+        // 400 (bad model, context length, auth, unsupported tools) keeps its
+        // original error instead of being retried and masked.
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        if text.to_ascii_lowercase().contains("stream_options") {
-            if let Some(obj) = body.as_object_mut() {
+        let lower = text.to_ascii_lowercase();
+        let mut adjusted = false;
+        if let Some(obj) = body.as_object_mut() {
+            if obj.contains_key("stream_options") && lower.contains("stream_options") {
                 obj.remove("stream_options");
+                adjusted = true;
             }
-            return send(&body).await;
+            if obj.contains_key("max_tokens")
+                && !obj.contains_key("max_completion_tokens")
+                && lower.contains("max_tokens")
+                && lower.contains("max_completion_tokens")
+            {
+                if let Some(val) = obj.remove("max_tokens") {
+                    obj.insert("max_completion_tokens".to_string(), val);
+                    adjusted = true;
+                }
+            }
         }
-        // Keep the `ensure_success` prefix: `is_tool_unsupported_error` matches
-        // on "AI API error 400/422" to trigger the no-tools retry.
-        return Err(AppError::other(format!("AI API error {status}: {text}")));
+        if !adjusted {
+            // Keep the `ensure_success` prefix: `is_tool_unsupported_error`
+            // matches on "AI API error 400/422" to trigger the no-tools retry.
+            return Err(AppError::other(format!("AI API error {status}: {text}")));
+        }
     }
-    Ok(Some(resp))
+    Err(AppError::other(
+        "AI API error 400 Bad Request: exhausted compatibility retries",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2426,6 +2453,99 @@ mod tests {
             1,
             "a different 400 must not be retried"
         );
+    }
+
+    #[tokio::test]
+    async fn a_400_requesting_max_completion_tokens_is_retried_with_swapped_field() {
+        let (base, log, server) = serve_sequence(vec![
+            (
+                "400 Bad Request",
+                "{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}",
+            ),
+            ("200 OK", "data: [DONE]\n\n"),
+        ]);
+        let cfg = super::AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("gpt-5".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({
+            "model": "gpt-5",
+            "max_tokens": 8192,
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let resp = super::post_openai_chat(
+            &client,
+            &format!("{base}/v1/chat/completions"),
+            body,
+            &cfg,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "max_tokens rejection must retry once");
+        assert!(reqs[0].contains("\"max_tokens\":8192"));
+        assert!(!reqs[1].contains("\"max_tokens\""));
+        assert!(reqs[1].contains("\"max_completion_tokens\":8192"));
+        assert!(reqs[1].contains("\"stream_options\""));
+    }
+
+    #[tokio::test]
+    async fn a_400_rejecting_stream_options_then_max_tokens_retries_both_cleanly() {
+        let (base, log, server) = serve_sequence(vec![
+            (
+                "400 Bad Request",
+                "{\"error\":\"unknown field stream_options\"}",
+            ),
+            (
+                "400 Bad Request",
+                "{\"error\":\"MAX_TOKENS is unsupported, use MAX_COMPLETION_TOKENS\"}",
+            ),
+            ("200 OK", "data: [DONE]\n\n"),
+        ]);
+        let cfg = super::AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("o3".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({
+            "model": "o3",
+            "max_tokens": 4096,
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let resp = super::post_openai_chat(
+            &client,
+            &format!("{base}/v1/chat/completions"),
+            body,
+            &cfg,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(!reqs[2].contains("stream_options"));
+        assert!(!reqs[2].contains("\"max_tokens\""));
+        assert!(reqs[2].contains("\"max_completion_tokens\":4096"));
     }
 
     #[tokio::test]

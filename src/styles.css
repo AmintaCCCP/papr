@@ -9653,6 +9653,44 @@ svg.spinning {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.list-dedup-bar {
+  flex-wrap: wrap;
+}
+.list-dedup-bar.is-error {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--ink);
+}
+.list-dedup-bar-details {
+  flex: 1 0 100%;
+  margin: 4px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--hair);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.list-dedup-bar-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.list-dedup-bar-detail-topic {
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.list-dedup-bar-detail-error {
+  color: var(--danger);
+  word-break: break-word;
+}
 .list-dedup-bar-action,
 .list-refresh-bar-action {
   flex-shrink: 0;

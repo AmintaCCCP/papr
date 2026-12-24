@@ -1220,6 +1220,7 @@ async fn dedup_start(
             failed_count: 0,
             first_merged_article_id: None,
             error_code: None,
+            last_error: None,
         });
     }
 
@@ -1271,6 +1272,7 @@ fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
         "failedCount": job.failed_count,
         "firstMergedArticleId": job.first_merged_article_id,
         "errorCode": job.error_code,
+        "lastError": job.last_error,
     }))
 }
 

@@ -55,6 +55,7 @@
       dedupScanning: "正在分析 {{count}} 篇…",
       dedupMerging: "正在合并 {{done}}/{{total}}…",
       dedupMerged: "已合并 {{count}} 篇摘要",
+      dedupMergedFailed: "已合并 {{merged}} 篇，{{failed}} 个聚类失败",
       dedupNoSimilar: "未发现相似文章",
       dedupFailed: "去重失败",
       dedupUnsupported: "星标与稍后读视图不支持 AI 去重",
@@ -219,6 +220,7 @@
       dedupScanning: "Analyzing {{count}} articles…",
       dedupMerging: "Merging {{done}}/{{total}}…",
       dedupMerged: "Merged {{count}} digests",
+      dedupMergedFailed: "Merged {{merged}}, {{failed}} cluster(s) failed",
       dedupNoSimilar: "No similar articles found",
       dedupFailed: "Dedup failed",
       dedupUnsupported: "AI dedup is unavailable for Starred and Read Later",
@@ -390,6 +392,8 @@
       dedupScanning: "{{count}} 件を分析中…",
       dedupMerging: "統合中 {{done}}/{{total}}…",
       dedupMerged: "{{count}} 件のダイジェストを統合しました",
+      dedupMergedFailed:
+        "{{merged}} 件を統合し、{{failed}} 件のクラスタが失敗しました",
       dedupNoSimilar: "類似記事は見つかりませんでした",
       dedupFailed: "重複整理に失敗しました",
       dedupUnsupported:
@@ -5341,6 +5345,14 @@
     return tr("dedupFailed");
   }
 
+  function dedupClusterErrorText(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    if (/\bnoAiKey\b/.test(trimmed)) return tr("errNoAiKey");
+    if (/\baiBudgetExceeded\b/.test(trimmed)) return tr("errAiBudget");
+    return trimmed;
+  }
+
   function setDedupBar(text) {
     const bar = $("dedup-bar");
     if (!text) {
@@ -5425,8 +5437,16 @@
       const merged = s.mergedClusters || 0;
       // Clusters found but every merge failed: reporting "no similar articles"
       // would hide a synthesis failure.
-      if (merged === 0 && (s.failedCount || 0) > 0) {
-        showToast(tr("dedupFailed"));
+      const failed = s.failedCount || 0;
+      if (failed > 0) {
+        // Surface partial failures too: a silent "Merged 2 digests" would hide
+        // that other clusters never landed.
+        const reason = dedupClusterErrorText(s.lastError);
+        const base =
+          merged > 0
+            ? tr("dedupMergedFailed", { merged, failed })
+            : tr("dedupFailed");
+        showToast(reason ? `${base}: ${reason}` : base);
       } else {
         showToast(
           merged > 0
