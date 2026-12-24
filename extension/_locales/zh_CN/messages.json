@@ -99,6 +99,14 @@
     "message": "浏览器内置页面或扩展商店页面受安全限制，无法检测订阅源。",
     "description": "Empty state body text on restricted browser or store pages."
   },
+  "popupUnavailableSubtitle": {
+    "message": "无法扫描当前页面",
+    "description": "Popup header subtitle when the content script does not respond and tab URL is unavailable under zero-permission MV3."
+  },
+  "popupUnavailable": {
+    "message": "无法连接到此页面。如果是在扩展加载前打开的普通网页，请刷新后再检测订阅源；浏览器内置页面和扩展商店页面无法扫描。",
+    "description": "Empty state body text when the content script does not respond and the active tab URL is omitted by browser privacy restrictions."
+  },
   "subscribeHandoffHint": {
     "message": "已向 Papr 发送订阅请求。如果桌面端未自动打开，请确认 Papr 已安装并运行，或点击「复制链接」手动添加。",
     "description": "Non-blocking guidance shown after triggering the papr:// subscribe protocol handoff."

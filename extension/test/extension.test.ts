@@ -517,7 +517,6 @@ describe("popup.js", () => {
     "chrome://extensions",
     "about:blank",
     "https://chromewebstore.google.com/detail/papr/abc",
-    undefined,
   ])(
     "shows restricted state without reload button when sendMessage fails on %s",
     (tabUrl) => {
@@ -573,6 +572,65 @@ describe("popup.js", () => {
       }
     },
   );
+
+  it("shows honest unknown state with reload button when tab.url is omitted under zero-permission MV3", () => {
+    const reload = vi.fn();
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: { lastError: { message: "Receiving end does not exist." } },
+        tabs: {
+          reload,
+          query: (
+            _q: unknown,
+            cb: (tabs: Array<{ id: number; url?: string }>) => void,
+          ) => cb([{ id: 17 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp?: unknown) => void,
+          ) => cb(undefined),
+        },
+      };
+
+      const detectCode = fs.readFileSync(
+        path.join(EXT_DIR, "src/detect.js"),
+        "utf8",
+      );
+      const popupCode = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(popupCode);
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const empty = document.getElementById("empty") as HTMLElement;
+      const reloadBtn = document.getElementById(
+        "reload-btn",
+      ) as HTMLButtonElement;
+      expect(empty.hidden).toBe(false);
+      expect(empty.dataset.state).toBe("unknown");
+      expect(document.getElementById("subtitle")?.textContent).toBe(
+        loadLocale("en").popupUnavailableSubtitle.message,
+      );
+      expect(document.getElementById("empty-text")?.textContent).toBe(
+        loadLocale("en").popupUnavailable.message,
+      );
+      expect(reloadBtn.hidden).toBe(false);
+
+      reloadBtn.click();
+      expect(reload).toHaveBeenCalledWith(17);
+      expect(reloadBtn.disabled).toBe(true);
+      expect(reloadBtn.textContent).toBe(
+        loadLocale("en").popupReloading.message,
+      );
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
 
   it("shows real empty state when content script returns an empty feed list", () => {
     const g = globalThis as Record<string, unknown>;

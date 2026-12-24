@@ -99,6 +99,14 @@
     "message": "ブラウザの内部ページや拡張機能ストアではフィードを検出できません。",
     "description": "Empty state body text on restricted browser or store pages."
   },
+  "popupUnavailableSubtitle": {
+    "message": "ページをスキャンできません",
+    "description": "Popup header subtitle when the content script does not respond and tab URL is unavailable under zero-permission MV3."
+  },
+  "popupUnavailable": {
+    "message": "このページに接続できませんでした。拡張機能の読み込み前に開いた通常のページであれば再読み込みしてください。ブラウザの内部ページや拡張機能ストアでは検出できません。",
+    "description": "Empty state body text when the content script does not respond and the active tab URL is omitted by browser privacy restrictions."
+  },
   "subscribeHandoffHint": {
     "message": "Papr に送信しました。デスクトップアプリが開かない場合は、Papr がインストール・起動しているか確認するか、「URL をコピー」をお使いください。",
     "description": "Non-blocking guidance shown after triggering the papr:// subscribe protocol handoff."

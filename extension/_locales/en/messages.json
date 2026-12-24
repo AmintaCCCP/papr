@@ -99,6 +99,14 @@
     "message": "Browser internal pages and extension stores cannot be scanned for feeds.",
     "description": "Empty state body text on restricted browser or store pages."
   },
+  "popupUnavailableSubtitle": {
+    "message": "Could not scan page",
+    "description": "Popup header subtitle when the content script does not respond and tab URL is unavailable under zero-permission MV3."
+  },
+  "popupUnavailable": {
+    "message": "This page couldn't be scanned. If it's a regular website opened before Papr loaded, reload it to detect feeds. Browser internal pages and extension stores cannot be scanned.",
+    "description": "Empty state body text when the content script does not respond and the active tab URL is omitted by browser privacy restrictions."
+  },
   "subscribeHandoffHint": {
     "message": "Sent to Papr. If the desktop app didn't open, make sure Papr is installed and running, or use Copy URL.",
     "description": "Non-blocking guidance shown after triggering the papr:// subscribe protocol handoff."

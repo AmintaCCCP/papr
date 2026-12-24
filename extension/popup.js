@@ -106,11 +106,14 @@
    * Classify a tab URL when the content script does not respond:
    * - normal `http:`/`https:` pages (excluding browser extension stores) can be
    *   reloaded to inject the content script;
-   * - browser internal protocols, missing URLs, and extension store pages are
+   * - missing URLs (the default under zero-permission MV3, where browsers omit
+   *   `tab.url`) return "unknown" so the popup stays honest while still
+   *   offering a one-click reload;
+   * - browser internal protocols, invalid URLs, and extension store pages are
    *   restricted.
    */
   function classifyUnavailableTab(rawUrl) {
-    if (!rawUrl || typeof rawUrl !== "string") return "restricted";
+    if (!rawUrl || typeof rawUrl !== "string") return "unknown";
     let parsed;
     try {
       parsed = new URL(rawUrl);
@@ -136,7 +139,10 @@
     return "reload";
   }
 
-  /** Render one of the graded empty states: "empty", "reload", or "restricted". */
+  /**
+   * Render one of the graded empty states:
+   * "empty", "reload", "unknown", or "restricted".
+   */
   function renderEmptyState(kind, tabId) {
     const list = document.getElementById("feeds");
     const empty = document.getElementById("empty");
@@ -154,17 +160,30 @@
     empty.hidden = false;
     empty.dataset.state = kind;
 
-    if (kind === "reload") {
-      subtitle.textContent = t(
-        "popupReloadSubtitle",
-        undefined,
-        "Reload needed",
-      );
-      emptyText.textContent = t(
-        "popupReload",
-        undefined,
-        "This tab was opened before Papr loaded. Reload the page to detect feeds.",
-      );
+    if (kind === "reload" || kind === "unknown") {
+      if (kind === "unknown") {
+        subtitle.textContent = t(
+          "popupUnavailableSubtitle",
+          undefined,
+          "Could not scan page",
+        );
+        emptyText.textContent = t(
+          "popupUnavailable",
+          undefined,
+          "This page couldn't be scanned. If it's a regular website opened before Papr loaded, reload it to detect feeds. Browser internal pages and extension stores cannot be scanned.",
+        );
+      } else {
+        subtitle.textContent = t(
+          "popupReloadSubtitle",
+          undefined,
+          "Reload needed",
+        );
+        emptyText.textContent = t(
+          "popupReload",
+          undefined,
+          "This tab was opened before Papr loaded. Reload the page to detect feeds.",
+        );
+      }
       if (emptyActions) emptyActions.hidden = false;
       if (reloadBtn) {
         reloadBtn.hidden = false;
