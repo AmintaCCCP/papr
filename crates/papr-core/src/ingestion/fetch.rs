@@ -5,8 +5,7 @@ use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::models::FeedErrorClass;
 use crate::net_guard::{
-    is_same_origin, validate_and_resolve_public_url, validate_public_url,
-    UserEndpointDnsResolver,
+    is_same_origin, validate_and_resolve_public_url, validate_public_url, UserEndpointDnsResolver,
 };
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{Client, StatusCode};
@@ -177,13 +176,17 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
             builder = builder.dns_resolver(Arc::new(UserEndpointDnsResolver));
         }
         "none" => {
-            builder = builder.no_proxy().dns_resolver(Arc::new(UserEndpointDnsResolver));
+            builder = builder
+                .no_proxy()
+                .dns_resolver(Arc::new(UserEndpointDnsResolver));
         }
         custom => {
             if let Ok(p) = reqwest::Proxy::all(custom) {
                 builder = builder.proxy(p);
             } else {
-                builder = builder.no_proxy().dns_resolver(Arc::new(UserEndpointDnsResolver));
+                builder = builder
+                    .no_proxy()
+                    .dns_resolver(Arc::new(UserEndpointDnsResolver));
             }
         }
     }

@@ -318,37 +318,35 @@ where
         if cancel.is_cancelled() {
             return Err(AppError::code("podcastDownloadCancelled"));
         }
-        let (parsed, resp) =
-            if let Some(tc) = test_client {
-                let parsed = crate::net_guard::validate_public_url(&current_url)?;
-                let resp = tc.get(parsed.as_str()).send().await.map_err(|e| {
+        let (parsed, resp) = if let Some(tc) = test_client {
+            let parsed = crate::net_guard::validate_public_url(&current_url)?;
+            let resp =
+                tc.get(parsed.as_str()).send().await.map_err(|e| {
                     AppError::other(format!("podcast download request failed: {e}"))
                 })?;
-                (parsed, resp)
-            } else {
-                let (parsed, host, addrs) =
-                    crate::net_guard::validate_and_resolve_public_url(&current_url).await?;
-                let hop_client = Client::builder()
-                    .user_agent(crate::ingestion::fetch::USER_AGENT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .cookie_store(false)
-                    .use_rustls_tls()
-                    .connect_timeout(Duration::from_secs(15))
-                    .resolve_to_addrs(&host, &addrs)
-                    .build()
-                    .map_err(|e| AppError::other(format!("podcast download client: {e}")))?;
-                let resp = tokio::time::timeout(
-                    PODCAST_RESPONSE_TIMEOUT,
-                    hop_client.get(parsed.as_str()).send(),
-                )
-                .await
-                .map_err(|_| AppError::other("podcast download request timed out"))?
-                .map_err(|e| {
-                    AppError::other(format!("podcast download request failed: {e}"))
-                })?;
-                (parsed, resp)
-            };
+            (parsed, resp)
+        } else {
+            let (parsed, host, addrs) =
+                crate::net_guard::validate_and_resolve_public_url(&current_url).await?;
+            let hop_client = Client::builder()
+                .user_agent(crate::ingestion::fetch::USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .cookie_store(false)
+                .use_rustls_tls()
+                .connect_timeout(Duration::from_secs(15))
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .map_err(|e| AppError::other(format!("podcast download client: {e}")))?;
+            let resp = tokio::time::timeout(
+                PODCAST_RESPONSE_TIMEOUT,
+                hop_client.get(parsed.as_str()).send(),
+            )
+            .await
+            .map_err(|_| AppError::other("podcast download request timed out"))?
+            .map_err(|e| AppError::other(format!("podcast download request failed: {e}")))?;
+            (parsed, resp)
+        };
 
         if resp.status().is_redirection() {
             let loc = resp

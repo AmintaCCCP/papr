@@ -73,7 +73,8 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 || (s0 == 0x2001 && (s1 & 0xfff0) == 0x0020) // 2001:20::/28 (ORCHIDv2)
                 || (s0 == 0x2002) // 2002::/16 (6to4)
                 || (s0 == 0x3fff && (s1 & 0xf000) == 0) // 3fff::/20 (documentation)
-                || (s0 == 0x5f00) // 5f00::/16 (SRv6 SIDs)
+                || (s0 == 0x5f00)
+            // 5f00::/16 (SRv6 SIDs)
             {
                 return false;
             }
