@@ -45,10 +45,58 @@ pub fn route_from_url(input: &str) -> Option<String> {
 pub const MAX_ENV_KEY_BYTES: usize = 128;
 pub const MAX_ENV_VALUE_BYTES: usize = 64 * 1024;
 
-/// `true` for environment variable names a child process can carry:
+/// Dynamic-linker, runtime, TLS, proxy, and host-managed environment variable
+/// prefixes that route configs must never set. Checked case-insensitively.
+const DISALLOWED_ENV_KEY_PREFIXES: &[&str] = &["LD_", "DYLD_", "BUN_", "PLAYWRIGHT_", "OPENSSL_"];
+
+/// Exact environment variable names (uppercased) that route configs must never
+/// set because they alter runtime execution, TLS trust, host paths, proxies,
+/// or engine binding.
+const DISALLOWED_ENV_KEYS: &[&str] = &[
+    // Runtime & TLS overrides
+    "NODE_OPTIONS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_PATH",
+    "NODE_ENV",
+    "NODE_USE_SYSTEM_CA",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    // Host-managed, proxy & service-binding keys
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "PROXY_URI",
+    "PORT",
+    "LISTEN_INADDR_ANY",
+    "RSSHUB_MAGPIE_HOST",
+];
+
+fn is_disallowed_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    DISALLOWED_ENV_KEY_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || DISALLOWED_ENV_KEYS.contains(&upper.as_str())
+}
+
+/// `true` for environment variable names a child process can safely carry:
 /// `[A-Za-z_][A-Za-z0-9_]*` — the shape of every variable RSSHub documents
-/// (`BILIBILI_COOKIE_<uid>`, `GITHUB_TOKEN`, …). Anything else (`=`, spaces,
-/// control characters, the empty name) is refused.
+/// (`BILIBILI_COOKIE_<uid>`, `GITHUB_TOKEN`, …) — excluding dangerous
+/// dynamic-linker, runtime, TLS, proxy, host-managed, and engine-binding keys.
+/// Anything else (`=`, spaces, control characters, the empty name, or
+/// disallowed system keys in any ASCII case) is refused.
 pub fn valid_env_key(key: &str) -> bool {
     if key.len() > MAX_ENV_KEY_BYTES {
         return false;
@@ -58,7 +106,10 @@ pub fn valid_env_key(key: &str) -> bool {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
         _ => return false,
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !is_disallowed_env_key(key)
 }
 
 /// `true` for environment values an `execve` can carry: no NUL (it
@@ -333,5 +384,83 @@ mod tests {
         assert!(valid_env_value("token-value with spaces"));
         assert!(!valid_env_value("a\0b"));
         assert!(!valid_env_value(&"x".repeat(MAX_ENV_VALUE_BYTES + 1)));
+    }
+
+    #[test]
+    fn valid_env_key_rejects_dangerous_system_runtime_and_proxy_keys() {
+        let dangerous = [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "ld_preload",
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_insert_libraries",
+            "NODE_OPTIONS",
+            "node_options",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_PATH",
+            "NODE_ENV",
+            "NODE_USE_SYSTEM_CA",
+            "BUN_CONFIG_TOKEN",
+            "bun_install",
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "playwright_skip_browser_download",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "OPENSSL_CONF",
+            "openssl_modules",
+            "PATH",
+            "path",
+            "Path",
+            "HOME",
+            "SHELL",
+            "USER",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "COMSPEC",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "PROXY_URI",
+            "PORT",
+            "LISTEN_INADDR_ANY",
+            "RSSHUB_MAGPIE_HOST",
+        ];
+        for key in dangerous {
+            assert!(
+                !valid_env_key(key),
+                "expected dangerous env key `{key}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_env_key_allows_every_bundled_catalog_require_config_key() {
+        let mut checked = 0usize;
+        for ns in catalog::catalog().namespaces.values() {
+            for route in ns.routes.values() {
+                if let catalog::RequireConfig::Items(items) = &route.features.require_config {
+                    for item in items {
+                        let concrete = item.name.replace('*', "123");
+                        assert!(
+                            valid_env_key(&concrete),
+                            "bundled catalog key `{}` (tested as `{concrete}`) must remain allowed",
+                            item.name
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "bundled catalog should expose requireConfig keys"
+        );
     }
 }
