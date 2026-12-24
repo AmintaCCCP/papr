@@ -250,6 +250,16 @@ pub fn run() {
                     ("frost", true) => (0x1D, 0x1F, 0x23),
                     ("contrast", false) => (0xFF, 0xFF, 0xFF),
                     ("contrast", true) => (0x00, 0x00, 0x00),
+                    ("ink-workbench", false) => (0xF7, 0xF7, 0xF6),
+                    ("ink-workbench", true) => (0x16, 0x16, 0x15),
+                    ("frosted-bento", false) => (0xEA, 0xEF, 0xF6),
+                    ("frosted-bento", true) => (0x10, 0x15, 0x1F),
+                    ("broadsheet-print", false) => (0xFA, 0xF6, 0xEE),
+                    ("broadsheet-print", true) => (0x21, 0x1C, 0x17),
+                    ("botanical-study", false) => (0xFC, 0xFD, 0xFB),
+                    ("botanical-study", true) => (0x19, 0x23, 0x1E),
+                    ("obsidian-nocturne", false) => (0xF6, 0xF2, 0xEA),
+                    ("obsidian-nocturne", true) => (0x1C, 0x20, 0x26),
                     // Paper — dark honours the legacy dark-shade key.
                     (_, true) => match dark_shade.as_deref() {
                         Some("dimmer") => (0x1C, 0x17, 0x15),

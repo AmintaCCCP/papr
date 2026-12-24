@@ -21,6 +21,7 @@ import "@fontsource/atkinson-hyperlegible/400.css";
 import "@fontsource/atkinson-hyperlegible/400-italic.css";
 import "@fontsource/atkinson-hyperlegible/700.css";
 import "./styles.css";
+import "./themePresets.css";
 
 // Tag the document root before first paint so the mac-only titlebar chrome
 // (overlay strip, sidebar padding for the traffic lights) is gated correctly

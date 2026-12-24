@@ -89,8 +89,14 @@ import {
   type PodcastTab,
   READER_BOUNDS,
   type ReaderTranslationMode,
+  resolveMode,
   useUi,
 } from "../store";
+import {
+  CLASSIC_THEMES,
+  CURATED_THEMES,
+  type ThemePresetDefinition,
+} from "../themes";
 import { reportError, toast } from "../toast";
 import type {
   Feed,
@@ -690,6 +696,134 @@ function GeneralSection() {
   );
 }
 
+function ThemePreviewCard({
+  preset,
+  active,
+  resolvedMode,
+  onSelect,
+}: {
+  preset: ThemePresetDefinition;
+  active: boolean;
+  resolvedMode: "light" | "dark";
+  onSelect: () => void;
+}) {
+  const { t } = useTranslation();
+  const previewMode = preset.darkFirst ? "dark" : resolvedMode;
+  const swatch = preset.preview[previewMode];
+
+  return (
+    <button
+      type="button"
+      className={`theme-card ${active ? "active" : ""}`}
+      data-theme-option={preset.id}
+      aria-pressed={active}
+      onClick={onSelect}
+    >
+      <div
+        className="theme-preview-mini"
+        data-layout={swatch.layout}
+        style={{
+          background: swatch.floor,
+          borderColor: swatch.hair,
+        }}
+        aria-hidden="true"
+      >
+        <div
+          className="theme-preview-pane theme-preview-sb"
+          style={{
+            background: swatch.sidebar,
+            borderRightColor: swatch.hair,
+          }}
+        >
+          <span
+            className="theme-preview-bar theme-preview-bar--accent"
+            style={{ background: swatch.accent }}
+          />
+          <span
+            className="theme-preview-bar"
+            style={{ background: swatch.ink }}
+          />
+          <span
+            className="theme-preview-bar theme-preview-bar--short"
+            style={{ background: swatch.ink }}
+          />
+        </div>
+        <div
+          className="theme-preview-pane theme-preview-list"
+          style={{
+            background: swatch.list,
+            borderRightColor: swatch.hair,
+          }}
+        >
+          <div
+            className="theme-preview-card-item"
+            style={{
+              background: swatch.reader,
+              borderLeft:
+                swatch.layout === "broadsheet" || swatch.layout === "nocturne"
+                  ? `2px solid ${swatch.accent}`
+                  : undefined,
+            }}
+          >
+            <span
+              className="theme-preview-bar theme-preview-bar--accent"
+              style={{ background: swatch.accent }}
+            />
+          </div>
+          <span
+            className="theme-preview-bar"
+            style={{ background: swatch.ink }}
+          />
+          <span
+            className="theme-preview-bar theme-preview-bar--short"
+            style={{ background: swatch.ink }}
+          />
+        </div>
+        <div
+          className="theme-preview-pane theme-preview-reader"
+          style={{
+            background:
+              swatch.layout === "cards" ? swatch.floor : swatch.reader,
+          }}
+        >
+          <div
+            className="theme-preview-sheet"
+            style={{
+              background: swatch.reader,
+              border:
+                swatch.layout === "cards"
+                  ? `1px solid ${swatch.hair}`
+                  : undefined,
+            }}
+          >
+            <span
+              className="theme-preview-bar theme-preview-bar--accent"
+              style={{ background: swatch.accent }}
+            />
+            <span
+              className="theme-preview-bar"
+              style={{ background: swatch.ink }}
+            />
+            <span
+              className="theme-preview-bar theme-preview-bar--short"
+              style={{ background: swatch.ink }}
+            />
+          </div>
+        </div>
+      </div>
+      <div className="theme-card-head">
+        <span className="theme-card-name">{t(preset.nameKey)}</span>
+        {preset.darkFirst && (
+          <span className="theme-badge-dark">
+            {t("settings.appearance.darkNativeBadge")}
+          </span>
+        )}
+      </div>
+      <span className="theme-card-desc">{t(preset.descKey)}</span>
+    </button>
+  );
+}
+
 /* ── appearance ──────────────────────────────────────────── */
 function AppearanceSection() {
   const { t, i18n } = useTranslation();
@@ -703,6 +837,7 @@ function AppearanceSection() {
   const setViewMode = useUi((s) => s.setViewMode);
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
+  const resolvedMode = resolveMode(mode);
 
   return (
     <>
@@ -725,23 +860,43 @@ function AppearanceSection() {
         <h3 className="settings-group-title">
           {t("settings.appearance.theme")}
         </h3>
-        <Row
-          label={t("settings.appearance.palette")}
-          desc={t("settings.appearance.paletteDesc")}
-        >
-          <Segmented
-            value={palette}
-            options={[
-              { value: "paper", label: t("settings.appearance.palettePaper") },
-              { value: "frost", label: t("settings.appearance.paletteFrost") },
-              {
-                value: "contrast",
-                label: t("settings.appearance.paletteContrast"),
-              },
-            ]}
-            onChange={setPalette}
-          />
-        </Row>
+        <p className="theme-gallery-desc">
+          {t("settings.appearance.paletteDesc")}
+        </p>
+        <div className="theme-gallery-section">
+          <div className="theme-group-block">
+            <h4 className="theme-group-heading">
+              {t("settings.appearance.classicThemes")}
+            </h4>
+            <div className="theme-grid">
+              {CLASSIC_THEMES.map((preset) => (
+                <ThemePreviewCard
+                  key={preset.id}
+                  preset={preset}
+                  active={palette === preset.id}
+                  resolvedMode={resolvedMode}
+                  onSelect={() => setPalette(preset.id)}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="theme-group-block">
+            <h4 className="theme-group-heading">
+              {t("settings.appearance.curatedThemes")}
+            </h4>
+            <div className="theme-grid">
+              {CURATED_THEMES.map((preset) => (
+                <ThemePreviewCard
+                  key={preset.id}
+                  preset={preset}
+                  active={palette === preset.id}
+                  resolvedMode={resolvedMode}
+                  onSelect={() => setPalette(preset.id)}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
         <Row
           label={t("settings.appearance.appearance")}
           desc={t("settings.appearance.appearanceDesc")}
