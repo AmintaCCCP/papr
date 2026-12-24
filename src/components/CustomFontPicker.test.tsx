@@ -112,7 +112,7 @@ describe("CustomFontPicker", () => {
     cleanup();
   });
 
-  it("lists, filters, and selects locally installed fonts while supporting manual input", async () => {
+  it("is collapsed by default, expands on demand, filters, selects a font and auto-collapses", async () => {
     listSystemFontsMock.mockResolvedValue([
       "Georgia",
       "Iowan Old Style",
@@ -126,6 +126,20 @@ describe("CustomFontPicker", () => {
       onChange,
       variant: "settings",
     });
+
+    // Collapsed by default: displays current font, no listbox or search rendered
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+    expect(combobox.value).toBe("Georgia");
+    expect(combobox.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(container.querySelector(".custom-font-search")).toBeNull();
+
+    // Expanding via toggle button opens the dropdown and loads system fonts
+    const toggleBtn = screen.getByRole("button", { name: "Choose local font" });
+    fireEvent.click(toggleBtn);
+    expect(combobox.getAttribute("aria-expanded")).toBe("true");
 
     await waitFor(() => {
       expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
@@ -144,9 +158,11 @@ describe("CustomFontPicker", () => {
     ).toBeTruthy();
     expect(screen.queryByRole("option", { name: "PingFang SC" })).toBeNull();
 
-    // Clicking a font selects it immediately
+    // Clicking a font selects it immediately and collapses the dropdown
     fireEvent.click(screen.getByRole("option", { name: "Noto Serif CJK SC" }));
     expect(onChange).toHaveBeenCalledWith("Noto Serif CJK SC");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(combobox.getAttribute("aria-expanded")).toBe("false");
 
     // Manual input still works for custom fallback chains (flushes on blur)
     const manualInput = container.querySelector(
@@ -160,6 +176,58 @@ describe("CustomFontPicker", () => {
     expect(onChange).toHaveBeenCalledWith("Palatino, Songti SC");
   });
 
+  it("closes dropdown on Escape, outside click, and toggle button, and supports clear button", async () => {
+    listSystemFontsMock.mockResolvedValue(["Georgia", "PingFang SC"]);
+
+    const onChange = vi.fn();
+    renderPicker({
+      value: "Georgia",
+      onChange,
+      variant: "settings",
+    });
+
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+
+    // Focus opens the dropdown
+    fireEvent.focus(combobox);
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    // Escape closes the dropdown and keeps focus on combobox without reopening
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(combobox.getAttribute("aria-expanded")).toBe("false");
+
+    // Clicking the already-focused combobox re-opens the dropdown
+    fireEvent.click(combobox);
+    expect(screen.getByRole("listbox")).toBeTruthy();
+
+    // Clicking outside collapses the dropdown
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    // ArrowDown while closed opens the dropdown
+    fireEvent.keyDown(combobox, { key: "ArrowDown" });
+    expect(screen.getByRole("listbox")).toBeTruthy();
+
+    // Clicking toggle button while open collapses it
+    const closeToggle = screen.getByRole("button", {
+      name: "Hide local fonts",
+    });
+    fireEvent.click(closeToggle);
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    // Clear button resets the custom font without expanding the dropdown
+    const clearBtn = screen.getByRole("button", { name: "Clear custom font" });
+    fireEvent.click(clearBtn);
+    expect(onChange).toHaveBeenCalledWith("");
+    expect(combobox.value).toBe("");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
   it("degrades gracefully to manual input when local font enumeration fails", async () => {
     listSystemFontsMock.mockRejectedValue(new Error("unavailable"));
 
@@ -170,16 +238,20 @@ describe("CustomFontPicker", () => {
       variant: "popover",
     });
 
-    await waitFor(() => {
-      expect(screen.getByText(/Local font list unavailable/i)).toBeTruthy();
-    });
+    // Collapsed by default — unavailable message is not shown until opened
+    expect(screen.queryByText(/Local font list unavailable/i)).toBeNull();
 
-    expect(screen.queryByRole("listbox")).toBeNull();
     const manualInput = container.querySelector(
       ".reader-typo-custom-input",
     ) as HTMLInputElement;
     expect(manualInput).toBeTruthy();
     fireEvent.focus(manualInput);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Local font list unavailable/i)).toBeTruthy();
+    });
+
+    expect(screen.queryByRole("listbox")).toBeNull();
     fireEvent.change(manualInput, { target: { value: "Baskerville" } });
     fireEvent.keyDown(manualInput, { key: "Enter" });
     expect(onChange).toHaveBeenCalledWith("Baskerville");
@@ -307,6 +379,8 @@ describe("CustomFontPicker", () => {
       variant: "settings",
     });
 
+    fireEvent.click(screen.getByRole("button", { name: "Choose local font" }));
+
     await waitFor(() => {
       expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
     });
@@ -331,6 +405,7 @@ describe("CustomFontPicker", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith("Iowan Old Style");
     expect(manualInput.value).toBe("Iowan Old Style");
+    expect(screen.queryByRole("listbox")).toBeNull();
 
     // Pending debounce timer from "Unsaved Draft" must not fire
     act(() => {
@@ -356,6 +431,10 @@ describe("CustomFontPicker", () => {
         value: "Georgia",
         variant: "settings",
       });
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Choose local font" }),
+      );
 
       await waitFor(() => {
         expect(

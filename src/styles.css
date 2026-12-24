@@ -2282,22 +2282,19 @@ button.art:focus-visible {
 }
 .reader-typo-custom-input {
   width: 100%;
-  border: 1px solid var(--control-border);
-  background: var(--panel);
+  border: 0;
+  background: transparent;
   color: var(--ink);
-  border-radius: 7px;
-  padding: 6px 9px;
+  padding: 6px 0 6px 9px;
   font-size: 12.5px;
   font-family: var(--ui);
 }
 .reader-typo-custom-input:focus {
-  outline: 2px solid var(--accent-soft);
-  border-color: var(--accent);
+  outline: none;
 }
 .custom-font-picker {
   display: flex;
   flex-direction: column;
-  gap: 6px;
   width: 100%;
 }
 .custom-font-picker--settings {
@@ -2310,28 +2307,103 @@ button.art:focus-visible {
   gap: 6px;
   padding-top: var(--settings-row-py);
 }
-.custom-font-manual-input {
+.custom-font-control {
+  position: relative;
+  width: 100%;
+}
+.custom-font-combobox {
+  display: flex;
+  align-items: center;
   width: 100%;
   border: 1px solid var(--control-border);
   background: var(--panel);
-  color: var(--ink);
+  border-radius: 7px;
+  transition:
+    border-color 120ms,
+    box-shadow 120ms;
+}
+.custom-font-picker--settings .custom-font-combobox {
   border-radius: 6px;
-  padding: 6px 10px;
+}
+.custom-font-combobox:focus-within,
+.custom-font-picker.is-open .custom-font-combobox {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+.custom-font-combobox-input {
+  flex: 1;
+  min-width: 0;
+}
+.custom-font-manual-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  padding: 6px 0 6px 10px;
   font-size: 12.5px;
   font-family: var(--ui);
 }
 .custom-font-manual-input:focus {
+  outline: none;
+}
+.custom-font-clear,
+.custom-font-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 5px;
+  transition:
+    background 120ms,
+    color 120ms;
+}
+.custom-font-clear {
+  width: 22px;
+  height: 22px;
+  font-size: 14px;
+  line-height: 1;
+}
+.custom-font-toggle {
+  width: 26px;
+  height: 26px;
+  margin-right: 2px;
+}
+.custom-font-clear:hover,
+.custom-font-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.custom-font-clear:focus-visible,
+.custom-font-toggle:focus-visible {
   outline: 2px solid var(--accent-soft);
-  border-color: var(--accent);
+  color: var(--ink);
+}
+.custom-font-chevron {
+  transition: transform 140ms ease;
+}
+.custom-font-picker.is-open .custom-font-chevron {
+  transform: rotate(180deg);
+}
+.custom-font-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 20;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  border-radius: 8px;
+  box-shadow: var(--shadow-pop);
+  padding: 6px;
 }
 .custom-font-browser {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  border: 1px solid var(--hair-strong);
-  background: var(--panel);
-  border-radius: 8px;
-  padding: 6px;
 }
 .custom-font-search-row {
   display: flex;
@@ -2342,7 +2414,7 @@ button.art:focus-visible {
   flex: 1;
   min-width: 0;
   border: 1px solid var(--control-border);
-  background: var(--panel-2);
+  background: var(--panel);
   color: var(--ink);
   border-radius: 6px;
   padding: 4px 8px;
