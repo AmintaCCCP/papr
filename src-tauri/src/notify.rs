@@ -169,6 +169,28 @@ fn briefing_completed_copy(lang: &str, title: &str, article_count: i64) -> (Stri
     }
 }
 
+/// Localize standard AI briefing error codes for desktop notifications;
+/// unknown or free-form reasons pass through unchanged.
+fn localize_briefing_failure_reason(lang: &str, reason: &str) -> String {
+    match (lang, reason.trim()) {
+        ("zh", "aiIncompleteResponse") => "AI 响应在完成前中断，请重试".to_string(),
+        ("ja", "aiIncompleteResponse") => {
+            "AI の応答が途中で途切れました。もう一度お試しください".to_string()
+        }
+        (_, "aiIncompleteResponse") => {
+            "AI response was cut off before completion — please try again".to_string()
+        }
+        ("zh", "aiEmptyResponse") => "服务商返回了空摘要——请检查模型与提示词".to_string(),
+        ("ja", "aiEmptyResponse") => {
+            "プロバイダが空の要約を返しました — モデルとプロンプトを確認してください".to_string()
+        }
+        (_, "aiEmptyResponse") => {
+            "The provider returned an empty summary — check the model and prompt".to_string()
+        }
+        (_, other) => other.to_string(),
+    }
+}
+
 /// Localised briefing failure notification title & body (redacted reason).
 fn briefing_failed_copy(lang: &str, schedule_name: &str, reason: &str) -> (String, String) {
     let trimmed = schedule_name.trim();
@@ -177,7 +199,8 @@ fn briefing_failed_copy(lang: &str, schedule_name: &str, reason: &str) -> (Strin
     } else {
         trimmed
     };
-    let short_reason: String = reason.trim().chars().take(120).collect();
+    let localized = localize_briefing_failure_reason(lang, reason);
+    let short_reason: String = localized.chars().take(120).collect();
     match lang {
         "zh" => (
             "Papr · 定时简报失败".to_string(),
@@ -317,5 +340,20 @@ mod tests {
 
         let (t_ja, _) = briefing_failed_copy("ja", "朝刊", "budget exceeded");
         assert!(t_ja.contains("定時ブリーフィング失敗"));
+    }
+
+    #[test]
+    fn briefing_failed_copy_localizes_standard_ai_error_codes() {
+        let (_, b_en_inc) = briefing_failed_copy("en", "Morning Digest", "aiIncompleteResponse");
+        assert!(b_en_inc.contains("cut off before completion"));
+        assert!(!b_en_inc.contains("aiIncompleteResponse"));
+
+        let (_, b_zh_inc) = briefing_failed_copy("zh", "晨报", "aiIncompleteResponse");
+        assert!(b_zh_inc.contains("中断"));
+        assert!(!b_zh_inc.contains("aiIncompleteResponse"));
+
+        let (_, b_ja_empty) = briefing_failed_copy("ja", "朝刊", "aiEmptyResponse");
+        assert!(b_ja_empty.contains("空の要約"));
+        assert!(!b_ja_empty.contains("aiEmptyResponse"));
     }
 }

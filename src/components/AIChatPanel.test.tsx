@@ -846,7 +846,7 @@ describe("AIChatPanel (Global)", () => {
         }),
     );
 
-    const { container, getByTitle, getByRole } = renderPanel(true);
+    const { container, getByTitle } = renderPanel(true);
     fireEvent.click(getByTitle(i18n.t("ai.history")));
 
     // Loading state while fetching sessions
@@ -901,7 +901,6 @@ describe("AIChatPanel (Global)", () => {
         second.container.querySelector(".ai-history-drawer")?.textContent,
       ).toContain("Recovered Chat"),
     );
-    expect(getByRole).toBeDefined();
   });
 
   it("shows thread loading state with aria-busy while switching sessions and hides empty guide", async () => {
