@@ -1,0 +1,309 @@
+//! Full-text article extraction pipeline.
+//!
+//! Combines deterministic, zero-JS-runtime extraction rules inspired by
+//! `webxtract` (`taehnkim/webxtract`) with `dom_smoothie` Readability and an
+//! optional, manually updatable `webxtract` (Bun + npm) fallback engine:
+//!
+//! 1. **React 18+ / Next.js Streaming SSR reconstruction** (`streaming_ssr`)
+//! 2. **Rich metadata extraction** (`metadata`: JSON-LD `@graph` + `@id`
+//!    resolution, OpenGraph/meta fallbacks, verified site-name title cleaning)
+//! 3. **Community discussion thread extraction** (`discussions`: Hacker News,
+//!    Reddit, GitHub Issues/PRs, X/Twitter)
+//! 4. **Academic & technical content preservation** (`academic`: KaTeX /
+//!    MathJax / MathML -> clean LaTeX + footnote/endnote preservation)
+//! 5. **Optional `webxtract` fallback** (`webxtract`): triggered automatically
+//!    when native extraction fails or yields insufficient content (or when
+//!    explicitly requested) AND the user has enabled + installed the engine.
+//!    Every byte of HTML returned by either path is sanitized via
+//!    [`crate::sanitize::sanitize`].
+
+pub mod academic;
+pub mod discussions;
+pub mod metadata;
+pub mod streaming_ssr;
+pub mod webxtract;
+
+use crate::error::{AppError, AppResult};
+use crate::sanitize;
+use dom_smoothie::Readability;
+pub use metadata::{clean_title, extract_metadata, lead_image, ExtractedMetadata};
+pub use webxtract::{
+    WebxtractEngineInfo, WebxtractEngineManager, WebxtractEngineStatus, WebxtractOutput,
+    WebxtractUpdateInfo, CODE_WEBXTRACT_MISSING, CODE_WEBXTRACT_START,
+};
+
+/// Minimum extracted plain-text character count below which a complex web page
+/// is considered to have yielded insufficient content and becomes eligible for
+/// automatic `webxtract` fallback (when enabled & installed).
+pub const MIN_NATIVE_TEXT_CHARS: usize = 120;
+
+/// Minimum raw HTML byte length before a short native extraction is treated as
+/// likely incomplete (small static pages genuinely have short text).
+const MIN_RAW_HTML_FOR_FALLBACK_BYTES: usize = 1024;
+
+/// Result of the native (or fallback-assisted) extraction pipeline.
+#[derive(Debug, Clone)]
+pub struct ExtractedArticle {
+    /// Sanitized HTML ready for SQLite storage and reader rendering.
+    pub html: String,
+    /// Structured metadata (JSON-LD `@graph`, OpenGraph, cleaned title, etc.).
+    pub metadata: ExtractedMetadata,
+    /// `true` when the optional `webxtract` engine produced the final HTML.
+    pub used_fallback: bool,
+}
+
+/// Extract the main article HTML from a full web page, then sanitize it.
+/// `dom_smoothie`'s reader is not `Send`, so this stays fully synchronous —
+/// call it inside `spawn_blocking`, never across an `.await`.
+pub fn extract_article(html: &str, url: &str) -> AppResult<String> {
+    extract_article_native(html, url).map(|a| a.html)
+}
+
+/// Run the full deterministic native extraction pipeline (no JS runtime):
+/// Streaming SSR reconstruction -> Metadata -> Discussion thread OR
+/// Academic preprocessing + `dom_smoothie::Readability` + Footnotes ->
+/// `sanitize::sanitize`.
+pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArticle> {
+    // 1. Reconstruct React 18+ / Next.js streaming SSR Suspense blocks before
+    //    any DOM analysis runs.
+    let reconstructed = streaming_ssr::reconstruct_streaming_ssr(html);
+
+    // 2. Extract rich metadata (JSON-LD @graph, OpenGraph, cleaned title).
+    let metadata = metadata::extract_metadata(&reconstructed, url);
+
+    // 3. Try deterministic community discussion thread extraction first
+    //    (HN, Reddit, GitHub Issues/PRs, X/Twitter).
+    if let Some(discussion_html) = discussions::try_extract_discussion(&reconstructed, url) {
+        let sanitized = sanitize::sanitize(&discussion_html, Some(url));
+        if !sanitize::html_to_text(&sanitized).trim().is_empty() {
+            return Ok(ExtractedArticle {
+                html: sanitized,
+                metadata,
+                used_fallback: false,
+            });
+        }
+    }
+
+    // 4. Preserve academic math formulas and capture footnotes before
+    //    `dom_smoothie` runs.
+    let footnotes = academic::extract_footnotes(&reconstructed);
+    let math_normalized = academic::normalize_math_html(&reconstructed);
+
+    let mut readability = Readability::new(math_normalized.as_str(), Some(url), None)
+        .map_err(|e| AppError::other(format!("readability init: {e}")))?;
+    let article = readability
+        .parse()
+        .map_err(|e| AppError::other(format!("readability parse: {e}")))?;
+    let content = article.content.to_string();
+    if content.trim().is_empty() {
+        return Err(AppError::code("noExtractableContent"));
+    }
+
+    // 5. Re-attach any footnotes stripped by Readability, then sanitize.
+    let with_footnotes = academic::reattach_missing_footnotes(&content, &footnotes);
+    let sanitized = sanitize::sanitize(&with_footnotes, Some(url));
+    if sanitized.trim().is_empty() {
+        return Err(AppError::code("noExtractableContent"));
+    }
+
+    Ok(ExtractedArticle {
+        html: sanitized,
+        metadata,
+        used_fallback: false,
+    })
+}
+
+/// Decide whether the extraction pipeline should invoke the optional
+/// `webxtract` fallback engine given the raw page HTML, the native extraction
+/// outcome, and whether the caller explicitly requested deep extraction.
+pub fn should_fallback_to_webxtract(
+    raw_html: &str,
+    native_result: &AppResult<ExtractedArticle>,
+    force_webxtract: bool,
+) -> bool {
+    if force_webxtract {
+        return true;
+    }
+    match native_result {
+        Err(_) => true,
+        Ok(article) => {
+            let text_chars = sanitize::html_to_text(&article.html).chars().count();
+            if text_chars == 0 {
+                return true;
+            }
+            text_chars < MIN_NATIVE_TEXT_CHARS && raw_html.len() >= MIN_RAW_HTML_FOR_FALLBACK_BYTES
+        }
+    }
+}
+
+/// Run native extraction first (on the blocking pool), and if
+/// [`should_fallback_to_webxtract`] triggers AND `webxtract_enabled` is `true`
+/// AND `engine` is installed, automatically fall back to `webxtract` with
+/// mandatory [`sanitize::sanitize`] post-processing.
+pub async fn extract_article_with_fallback(
+    html: String,
+    url: String,
+    engine: Option<&WebxtractEngineManager>,
+    webxtract_enabled: bool,
+    force_webxtract: bool,
+) -> AppResult<ExtractedArticle> {
+    let html_for_native = html.clone();
+    let url_for_native = url.clone();
+    let native_result = tokio::task::spawn_blocking(move || {
+        extract_article_native(&html_for_native, &url_for_native)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("extraction task: {e}")))?;
+
+    let wants_fallback = should_fallback_to_webxtract(&html, &native_result, force_webxtract);
+    if wants_fallback && webxtract_enabled {
+        if let Some(mgr) = engine.filter(|m| m.installed()) {
+            match mgr.extract_sanitized(&html, &url).await {
+                Ok(out) => {
+                    let fallback_chars = sanitize::html_to_text(&out.html).chars().count();
+                    let native_chars = native_result
+                        .as_ref()
+                        .map(|a| sanitize::html_to_text(&a.html).chars().count())
+                        .unwrap_or(0);
+                    if fallback_chars > 0 && (force_webxtract || fallback_chars > native_chars) {
+                        let mut metadata = native_result
+                            .as_ref()
+                            .map(|a| a.metadata.clone())
+                            .unwrap_or_else(|_| metadata::extract_metadata(&html, &url));
+                        if metadata.title.is_none() {
+                            metadata.title = out.title;
+                        }
+                        if metadata.author.is_none() {
+                            metadata.author = out.author;
+                        }
+                        if metadata.description.is_none() {
+                            metadata.description = out.description;
+                        }
+                        return Ok(ExtractedArticle {
+                            html: out.html,
+                            metadata,
+                            used_fallback: true,
+                        });
+                    }
+                }
+                Err(e) => {
+                    log::warn!("webxtract fallback failed for {url}: {e}");
+                }
+            }
+        }
+    }
+
+    native_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lead_image_reads_og_image() {
+        let html = r#"<meta property="og:image" content="https://ex.com/a.jpg">"#;
+        assert_eq!(
+            lead_image(html, "https://site.test/post").as_deref(),
+            Some("https://ex.com/a.jpg")
+        );
+    }
+
+    #[test]
+    fn lead_image_resolves_relative_urls() {
+        let html = r#"<meta name="twitter:image" content="/img/a.jpg">"#;
+        assert_eq!(
+            lead_image(html, "https://site.test/post/1").as_deref(),
+            Some("https://site.test/img/a.jpg")
+        );
+    }
+
+    #[test]
+    fn native_extraction_reconstructs_streaming_ssr_before_readability() {
+        let html = r#"<!doctype html>
+<html><head><title>Next.js Stream | Example</title><meta property="og:site_name" content="Example"></head>
+<body>
+<main>
+  <!--$?--><template id="B:0"></template><div>Loading article...</div><!--/$-->
+</main>
+<div hidden id="S:0">
+  <article>
+    <h1>Next.js Stream</h1>
+    <p>This is a full-length streamed article paragraph with enough prose for Readability to select it cleanly and accurately without needing any JavaScript runtime execution in the extractor.</p>
+    <p>Second paragraph confirming that multiple streamed blocks survive Readability scoring and sanitization intact.</p>
+  </article>
+</div>
+<script>$RC("B:0","S:0")</script>
+</body></html>"#;
+
+        let extracted = extract_article_native(html, "https://example.com/stream").unwrap();
+        assert_eq!(extracted.metadata.title.as_deref(), Some("Next.js Stream"));
+        assert!(extracted
+            .html
+            .contains("full-length streamed article paragraph"));
+        assert!(!extracted.html.contains("Loading article..."));
+        assert!(!extracted.used_fallback);
+    }
+
+    #[test]
+    fn native_extraction_preserves_katex_math_and_footnotes() {
+        let html = r##"<!doctype html>
+<html><head><title>Paper Summary</title></head>
+<body>
+<article>
+  <h1>Paper Summary</h1>
+  <p>Consider the energy identity <span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span><span class="katex-html">Emc2</span></span> which appears throughout relativistic mechanics<sup id="fnref:1"><a href="#fn:1" role="doc-noteref">1</a></sup>. We expand the derivation in detail below to verify how Readability keeps technical prose.</p>
+  <div class="katex-display"><span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">\nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0}</annotation></semantics></math></span><span class="katex-html">divE</span></span></div>
+  <p>Another detailed paragraph discussing experimental measurements and numerical error bounds across multiple trials in the laboratory setting.</p>
+</article>
+<footer class="site-footer">
+  <section class="footnotes" role="doc-endnotes">
+    <ol>
+      <li id="fn:1" role="doc-endnote"><p>Einstein, A. (1905). Annalen der Physik. <a href="#fnref:1">↩</a></p></li>
+    </ol>
+  </section>
+</footer>
+</body></html>"##;
+
+        let extracted = extract_article(html, "https://arxiv-blog.test/paper").unwrap();
+        assert!(
+            extracted.contains(r"\(E = mc^2\)"),
+            "inline LaTeX missing: {extracted}"
+        );
+        assert!(
+            extracted.contains(r"$$\nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0}$$"),
+            "display LaTeX missing: {extracted}"
+        );
+        assert!(
+            extracted.contains("Einstein, A. (1905). Annalen der Physik."),
+            "footnote missing: {extracted}"
+        );
+    }
+
+    #[test]
+    fn should_fallback_triggers_on_error_short_content_or_force() {
+        let big_html = "<div>".repeat(400) + "</div>".repeat(400).as_str();
+        let err_res: AppResult<ExtractedArticle> = Err(AppError::code("noExtractableContent"));
+        assert!(should_fallback_to_webxtract(&big_html, &err_res, false));
+
+        let short_ok = Ok(ExtractedArticle {
+            html: "<p>Loading...</p>".to_string(),
+            metadata: ExtractedMetadata::default(),
+            used_fallback: false,
+        });
+        assert!(should_fallback_to_webxtract(&big_html, &short_ok, false));
+        assert!(!should_fallback_to_webxtract(
+            "<p>Loading...</p>",
+            &short_ok,
+            false
+        ));
+
+        let long_ok = Ok(ExtractedArticle {
+            html: format!("<p>{}</p>", "word ".repeat(60)),
+            metadata: ExtractedMetadata::default(),
+            used_fallback: false,
+        });
+        assert!(!should_fallback_to_webxtract(&big_html, &long_ok, false));
+        assert!(should_fallback_to_webxtract(&big_html, &long_ok, true));
+    }
+}

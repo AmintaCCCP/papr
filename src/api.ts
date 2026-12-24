@@ -89,6 +89,9 @@ import type {
   TriageFilter,
   TriageProgressEvent,
   UndoDedupResult,
+  WebxtractEngineInfo,
+  WebxtractEngineStatus,
+  WebxtractEngineUpdateInfo,
 } from "./types";
 
 // ── folders ──
@@ -874,6 +877,25 @@ export const engineInstallBrowser = () =>
 export const engineUninstallBrowser = () =>
   invoke<RsshubEngineInfo>("engine_uninstall_browser");
 export const engineUninstall = () => invoke<void>("engine_uninstall");
+
+export const webxtractEngineStatus = () =>
+  invoke<WebxtractEngineStatus>("webxtract_engine_status");
+export const webxtractEngineCheckUpdate = (useCnMirror: boolean) =>
+  invoke<WebxtractEngineUpdateInfo>("webxtract_engine_check_update", {
+    useCnMirror,
+  });
+export const webxtractEngineInstallOrUpdate = (
+  useCnMirror: boolean,
+  targetVersion?: string,
+) =>
+  invoke<WebxtractEngineInfo>("webxtract_engine_install_or_update", {
+    useCnMirror,
+    targetVersion: targetVersion ?? null,
+  });
+export const webxtractEngineUninstall = () =>
+  invoke<void>("webxtract_engine_uninstall");
+export const extractFulltextDeep = (articleId: number) =>
+  invoke<string>("extract_fulltext_deep", { articleId });
 
 // ── settings ──
 export const getSetting = (key: string) =>

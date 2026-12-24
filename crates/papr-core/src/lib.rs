@@ -13,6 +13,7 @@
 pub mod agent_helpers;
 pub mod ai;
 pub mod briefing_audio;
+pub mod bun_runtime;
 pub mod cloud_sync;
 pub mod db;
 pub mod dedup;

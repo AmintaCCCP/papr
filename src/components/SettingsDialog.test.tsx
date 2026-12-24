@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudSyncStatus } from "../api";
 import i18n from "../i18n";
 import { useToasts } from "../toast";
+import type { WebxtractEngineStatus } from "../types";
 import SettingsDialog from "./SettingsDialog";
 
 const h = vi.hoisted(() => {
@@ -51,6 +52,28 @@ const h = vi.hoisted(() => {
     clearMediaCache: vi.fn(async () => 2 * 1024 * 1024),
     pruneMediaCache: vi.fn(async () => 0),
     engineStatus: vi.fn(async () => ({ installed: false, info: null })),
+    webxtractEngineStatus: vi.fn(
+      async (): Promise<WebxtractEngineStatus> => ({
+        installed: false,
+        running: false,
+        port: null,
+        sharedBun: false,
+        info: null,
+      }),
+    ),
+    webxtractEngineCheckUpdate: vi.fn(async () => ({
+      installedVersion: "0.4.0",
+      latestVersion: "0.5.0",
+      updateAvailable: true,
+    })),
+    webxtractEngineInstallOrUpdate: vi.fn(async () => ({
+      version: "1",
+      bunVersion: "1.2.15",
+      webxtractVersion: "0.5.0",
+      installedAt: "2026-12-24T00:00:00Z",
+      sharedBun: true,
+    })),
+    webxtractEngineUninstall: vi.fn(async () => {}),
     rsshubRoutesInstalled: vi.fn(async () => []),
     importOpml: vi.fn(async () => 4),
     exportOpml: vi.fn(async () => "<opml/>"),
@@ -153,6 +176,10 @@ vi.mock("../api", async (importOriginal) => {
     clearMediaCache: h.clearMediaCache,
     pruneMediaCache: h.pruneMediaCache,
     engineStatus: h.engineStatus,
+    webxtractEngineStatus: h.webxtractEngineStatus,
+    webxtractEngineCheckUpdate: h.webxtractEngineCheckUpdate,
+    webxtractEngineInstallOrUpdate: h.webxtractEngineInstallOrUpdate,
+    webxtractEngineUninstall: h.webxtractEngineUninstall,
     rsshubRoutesInstalled: h.rsshubRoutesInstalled,
     importOpml: h.importOpml,
     exportOpml: h.exportOpml,
@@ -207,6 +234,26 @@ beforeEach(async () => {
   h.engineStatus
     .mockReset()
     .mockResolvedValue({ installed: false, info: null });
+  h.webxtractEngineStatus.mockReset().mockResolvedValue({
+    installed: false,
+    running: false,
+    port: null,
+    sharedBun: false,
+    info: null,
+  });
+  h.webxtractEngineCheckUpdate.mockReset().mockResolvedValue({
+    installedVersion: "0.4.0",
+    latestVersion: "0.5.0",
+    updateAvailable: true,
+  });
+  h.webxtractEngineInstallOrUpdate.mockReset().mockResolvedValue({
+    version: "1",
+    bunVersion: "1.2.15",
+    webxtractVersion: "0.5.0",
+    installedAt: "2026-12-24T00:00:00Z",
+    sharedBun: true,
+  });
+  h.webxtractEngineUninstall.mockReset().mockResolvedValue(undefined);
   h.rsshubRoutesInstalled.mockReset().mockResolvedValue([]);
   h.importOpml.mockReset().mockResolvedValue(4);
   h.exportOpml.mockReset().mockResolvedValue("<opml/>");
@@ -902,6 +949,86 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
         "true",
       );
       expect(toggle.checked).toBe(true);
+    });
+  });
+
+  it("renders WebxtractEngineGroup in Parsers settings and toggles webxtract_enabled", async () => {
+    let stored: string | null = null;
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "webxtract_enabled" ? stored : null,
+    );
+    h.setSetting.mockImplementation(async (key: string, value: string) => {
+      if (key === "webxtract_enabled") stored = value;
+    });
+
+    const { findByText, getByLabelText } = renderDialog("parsers");
+    expect(await findByText(i18n.t("settings.webxtract.title"))).toBeTruthy();
+
+    const enableToggle = getByLabelText(
+      i18n.t("settings.webxtract.enableLabel"),
+    ) as HTMLInputElement;
+    expect(enableToggle.checked).toBe(false);
+
+    fireEvent.click(enableToggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("webxtract_enabled", "true");
+      expect(enableToggle.checked).toBe(true);
+    });
+  });
+
+  it("supports checking for updates, manually updating, and uninstalling webxtract", async () => {
+    h.webxtractEngineStatus.mockResolvedValue({
+      installed: true,
+      running: false,
+      port: null,
+      sharedBun: true,
+      info: {
+        version: "1",
+        bunVersion: "1.2.15",
+        webxtractVersion: "0.4.0",
+        installedAt: "2026-12-24T00:00:00Z",
+        sharedBun: true,
+      },
+    });
+
+    const { findByText, findByRole } = renderDialog("parsers");
+    const heading = await findByText(i18n.t("settings.webxtract.title"));
+    const group = heading.closest(".settings-group") as HTMLElement;
+    const scoped = within(group);
+
+    expect(
+      await scoped.findByText(/webxtract 0\.4\.0 · Bun 1\.2\.15/),
+    ).toBeTruthy();
+    expect(
+      scoped.getByText(new RegExp(i18n.t("settings.webxtract.sharedBunTag"))),
+    ).toBeTruthy();
+
+    fireEvent.click(
+      scoped.getByRole("button", {
+        name: i18n.t("settings.webxtract.checkUpdate"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.webxtractEngineCheckUpdate).toHaveBeenCalledWith(false);
+    });
+
+    const updateBtn = await scoped.findByRole("button", {
+      name: i18n.t("settings.webxtract.updateTo", { version: "0.5.0" }),
+    });
+    fireEvent.click(updateBtn);
+    await waitFor(() => {
+      expect(h.webxtractEngineInstallOrUpdate).toHaveBeenCalledWith(
+        false,
+        "0.5.0",
+      );
+    });
+
+    const uninstallBtn = await findByRole("button", {
+      name: i18n.t("settings.webxtract.uninstall"),
+    });
+    fireEvent.click(uninstallBtn);
+    await waitFor(() => {
+      expect(h.webxtractEngineUninstall).toHaveBeenCalledTimes(1);
     });
   });
 });
