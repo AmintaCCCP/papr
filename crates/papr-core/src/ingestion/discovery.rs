@@ -209,6 +209,14 @@ pub fn parse_deep_link(input: &str) -> Option<DeepLink> {
             if target.is_empty() {
                 return None;
             }
+            let target_parsed = url::Url::parse(target).ok()?;
+            match target_parsed.scheme() {
+                "http" | "https" => {
+                    crate::net_guard::validate_public_url(target).ok()?;
+                }
+                "rsshub" => {}
+                _ => return None,
+            }
             Some(DeepLink::Subscribe {
                 url: target.to_string(),
             })
@@ -487,5 +495,34 @@ mod tests {
         assert_eq!(parse_deep_link(""), None);
         assert_eq!(parse_deep_link("   "), None);
         assert_eq!(parse_deep_link("not a url at all"), None);
+    }
+
+    #[test]
+    fn deep_link_rejects_ssrf_and_unsafe_schemes_while_allowing_public_and_rsshub() {
+        for bad in [
+            "papr://subscribe?url=http%3A%2F%2F127.0.0.1%3A8080%2Fssrf",
+            "papr://subscribe?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+            "papr://subscribe?url=http%3A%2F%2F%5B%3A%3A1%5D%2Ffeed.xml",
+            "papr://subscribe?url=http%3A%2F%2F%5B%3A%3Affff%3A127.0.0.1%5D%2Ffeed.xml",
+            "papr://subscribe?url=http%3A%2F%2Flocalhost%2Ffeed.xml",
+            "papr://subscribe?url=http%3A%2F%2F10.0.0.1%2Ffeed.xml",
+            "papr://subscribe?url=file%3A%2F%2F%2Fetc%2Fpasswd",
+            "papr://subscribe?url=javascript%3Aalert(1)",
+        ] {
+            assert_eq!(parse_deep_link(bad), None, "expected {bad} to be rejected");
+        }
+
+        assert_eq!(
+            parse_deep_link("papr://subscribe?url=https%3A%2F%2Fexample.com%2Ffeed.xml"),
+            Some(DeepLink::Subscribe {
+                url: "https://example.com/feed.xml".to_string()
+            })
+        );
+        assert_eq!(
+            parse_deep_link("papr://subscribe?url=rsshub%3A%2F%2Fgithub%2Ftrending%2Fdaily"),
+            Some(DeepLink::Subscribe {
+                url: "rsshub://github/trending/daily".to_string()
+            })
+        );
     }
 }

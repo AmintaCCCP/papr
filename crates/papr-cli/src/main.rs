@@ -1968,7 +1968,7 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
             .await
             .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?
     } else {
-        let (bytes, _e, final_url) = fetch::get(&client, &url)
+        let (bytes, _e, final_url) = fetch::get_public(&url)
             .await
             .map_err(|e| clean_err(&format!("could not fetch {url}"), e))?;
         let html = String::from_utf8_lossy(&bytes);
@@ -3313,7 +3313,7 @@ fn short_date(published: Option<&str>) -> String {
 // ───────────────────────────── infrastructure ─────────────────────────────
 
 pub(crate) fn http_client() -> Result<reqwest::Client, AxiError> {
-    agent_helpers::http_client().map_err(db_err)
+    Ok(fetch::build_client(120, "system"))
 }
 
 pub(crate) fn open_ro(path: &Path) -> Result<Connection, AxiError> {

@@ -81,6 +81,10 @@ export default function AddFeedDialog({
 
   // ── feed tab state ──
   const [url, setUrl] = useState(initialUrl ?? "");
+  // Track whether `url` came from a `papr://subscribe` deep link and has not
+  // yet been explicitly edited by the user; suppresses automatic live page
+  // scraping via `searchFeedDirectory` until user interaction.
+  const [urlFromDeepLink, setUrlFromDeepLink] = useState(Boolean(initialUrl));
   const [folderId, setFolderId] = useState<number | null>(null);
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
 
@@ -92,6 +96,7 @@ export default function AddFeedDialog({
   useEffect(() => {
     if (initialUrl) {
       setUrl(initialUrl);
+      setUrlFromDeepLink(true);
       setTab("feed");
     } else if (initialTab) {
       setTab(initialTab);
@@ -102,15 +107,20 @@ export default function AddFeedDialog({
   // plus a live page scrape when the query looks like a URL. ──
   const [debounced, setDebounced] = useState("");
   useEffect(() => {
+    if (urlFromDeepLink) {
+      setDebounced("");
+      return;
+    }
     const handle = window.setTimeout(() => setDebounced(url.trim()), 280);
     return () => window.clearTimeout(handle);
-  }, [url]);
+  }, [url, urlFromDeepLink]);
 
   const discovery = useQuery({
     queryKey: ["discover", debounced, i18n.language],
     queryFn: () => api.searchFeedDirectory(debounced, i18n.language),
-    // Only search once there's a meaningful query; the scrape can be slow.
-    enabled: tab === "feed" && debounced.length >= 2,
+    // Only search once there's a meaningful user-entered query; never
+    // auto-scrape an unconfirmed deep-link URL.
+    enabled: tab === "feed" && !urlFromDeepLink && debounced.length >= 2,
     staleTime: 60_000,
   });
 
@@ -756,7 +766,10 @@ export default function AddFeedDialog({
                 aria-label={t("addFeed.urlLabel")}
                 {...NO_AUTOCORRECT}
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={(e) => {
+                  setUrlFromDeepLink(false);
+                  setUrl(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   // Ignore the Enter that only confirms an IME candidate.
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();

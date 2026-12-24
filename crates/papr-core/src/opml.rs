@@ -33,6 +33,9 @@ pub fn parse(content: &str) -> AppResult<Vec<ImportedFeed>> {
         collect(outline, None, &mut collect_into);
     }
     for feed in collect_into {
+        if crate::net_guard::validate_public_url(&feed.feed_url).is_err() {
+            continue;
+        }
         if seen.insert(feed.feed_url.clone()) {
             feeds.push(feed);
         }
@@ -353,5 +356,21 @@ mod tests {
         assert_eq!(feeds[0].feed_url, "https://x.example/feed");
         assert_eq!(feeds[0].title, "Today");
         assert_eq!(feeds[1].feed_url, "https://y.example/feed");
+    }
+
+    #[test]
+    fn parse_skips_loopback_private_metadata_and_non_http_urls() {
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline text="Public" xmlUrl="https://public.example/feed.xml"/>
+            <outline text="Loopback" xmlUrl="http://127.0.0.1:8080/feed.xml"/>
+            <outline text="Localhost" xmlUrl="http://localhost/feed.xml"/>
+            <outline text="Metadata" xmlUrl="http://169.254.169.254/latest/meta-data/"/>
+            <outline text="Private" xmlUrl="http://10.0.0.1/feed.xml"/>
+            <outline text="IPv6 Loopback" xmlUrl="http://[::1]/feed.xml"/>
+            <outline text="File" xmlUrl="file:///etc/passwd"/>
+        </body></opml>"#;
+        let feeds = parse(xml).expect("parse");
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].feed_url, "https://public.example/feed.xml");
     }
 }

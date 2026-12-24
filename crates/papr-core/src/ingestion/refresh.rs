@@ -2338,7 +2338,7 @@ async fn poll_rsshub(
             let _permit = sem.acquire().await;
             let route = rsshub::route_from_url(&url).unwrap_or_default();
             let target = format!("{base}/{}", route.trim_start_matches('/'));
-            let outcome = match fetch::conditional_get(
+            let outcome = match fetch::conditional_get_loopback(
                 &client,
                 &target,
                 etag.as_deref(),
@@ -2679,6 +2679,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
         let body_owned = rss_body.to_string();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -2937,6 +2938,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = Arc::clone(&hits);
 
@@ -3213,6 +3215,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let _loopback_guard = fetch::allow_test_loopback_addr(addr);
             let body_bg = Arc::clone(&updated_body);
             let server = tokio::spawn(async move {
                 loop {
@@ -3380,6 +3383,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let _loopback_guard = fetch::allow_test_loopback_addr(addr);
             let rss_bg = Arc::clone(&rss_body);
             let html_bg = Arc::clone(&html_body);
             let server = tokio::spawn(async move {
@@ -3512,6 +3516,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
 
         let arrived = Arc::new(AtomicUsize::new(0));
         let all_arrived = Arc::new(Notify::new());
@@ -3750,6 +3755,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];
@@ -3817,6 +3823,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];

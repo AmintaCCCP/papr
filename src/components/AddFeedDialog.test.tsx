@@ -831,4 +831,41 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
     expect(guideToggle.getAttribute("aria-expanded")).toBe("false");
     expect(queryByText("Runtime & inputs")).toBeNull();
   });
+
+  it("does not auto-call searchFeedDirectory on deep-link initialUrl until the user edits the input", async () => {
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const { getByLabelText } = render(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog
+          initialUrl="https://example.com/deep-link-feed.xml"
+          onClose={() => {}}
+          onToast={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Wait well past the 280ms debounce window: no automatic fetch may fire.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(h.searchFeedDirectory).not.toHaveBeenCalled();
+
+    // Once the user explicitly edits the input, discovery search resumes.
+    const input = getByLabelText("Feed or site URL");
+    fireEvent.change(input, {
+      target: { value: "https://example.com/edited-feed.xml" },
+    });
+    await waitFor(
+      () => {
+        expect(h.searchFeedDirectory).toHaveBeenCalledWith(
+          "https://example.com/edited-feed.xml",
+          expect.any(String),
+        );
+      },
+      { timeout: 1500 },
+    );
+  });
 });

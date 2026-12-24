@@ -654,6 +654,7 @@ pub fn delete_local_asr_assets(models_dir: &Path) -> AppResult<PodcastAsrStatus>
 pub fn build_asr_download_client(proxy: &str) -> Client {
     let mut builder = Client::builder()
         .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
         .no_brotli()
         .connect_timeout(ASR_DOWNLOAD_CONNECT_TIMEOUT);
@@ -716,6 +717,9 @@ fn parse_unsatisfiable_content_range(value: &str) -> Option<u64> {
     total_part.trim().parse::<u64>().ok()
 }
 
+/// Maximum number of manual HTTP redirects followed per ASR download/probe.
+const ASR_DOWNLOAD_MAX_REDIRECTS: usize = 10;
+
 /// Tunable download options (defaults used in production; fast values in tests).
 #[derive(Debug, Clone, Copy)]
 struct DownloadOptions {
@@ -725,6 +729,8 @@ struct DownloadOptions {
     base_backoff: Duration,
     request_timeout: Duration,
     chunk_read_timeout: Duration,
+    #[cfg(test)]
+    allow_loopback: bool,
 }
 
 impl Default for DownloadOptions {
@@ -736,6 +742,8 @@ impl Default for DownloadOptions {
             base_backoff: ASR_DOWNLOAD_BASE_BACKOFF,
             request_timeout: ASR_DOWNLOAD_REQUEST_TIMEOUT,
             chunk_read_timeout: ASR_DOWNLOAD_READ_TIMEOUT,
+            #[cfg(test)]
+            allow_loopback: false,
         }
     }
 }
@@ -746,16 +754,95 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Send an HTTP GET or HEAD request while manually following up to
+/// [`ASR_DOWNLOAD_MAX_REDIRECTS`] redirects. In production (and by default in
+/// tests), every hop is validated and DNS-pinned via
+/// [`crate::net_guard::validate_and_resolve_public_url`] with `.no_proxy()`
+/// and `Policy::none()`.
+async fn send_asr_validated_request(
+    client: &Client,
+    method: reqwest::Method,
+    url: &str,
+    range_header: Option<&str>,
+    allow_loopback: bool,
+) -> Result<reqwest::Response, String> {
+    if !allow_loopback {
+        crate::net_guard::validate_public_url(url).map_err(|e| e.to_string())?;
+    }
+    let mut current_url = url.to_string();
+    for _hop in 0..=ASR_DOWNLOAD_MAX_REDIRECTS {
+        let (parsed, resp) = if allow_loopback {
+            let parsed = url::Url::parse(&current_url).map_err(|e| format!("invalid url: {e}"))?;
+            let mut req = client
+                .request(method.clone(), parsed.as_str())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if let Some(range) = range_header {
+                req = req.header(reqwest::header::RANGE, range);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("download request: {e}"))?;
+            (parsed, resp)
+        } else {
+            let (parsed, host, addrs) =
+                crate::net_guard::validate_and_resolve_public_url(&current_url)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let hop_client = Client::builder()
+                .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .connect_timeout(ASR_DOWNLOAD_CONNECT_TIMEOUT)
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .map_err(|e| format!("asr pinned client: {e}"))?;
+            let mut req = hop_client
+                .request(method.clone(), parsed.as_str())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if let Some(range) = range_header {
+                req = req.header(reqwest::header::RANGE, range);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("download request: {e}"))?;
+            (parsed, resp)
+        };
+
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "redirect missing Location header".to_string())?;
+            let next = parsed
+                .join(loc)
+                .map_err(|_| "invalid redirect URL".to_string())?;
+            if !allow_loopback {
+                crate::net_guard::validate_public_url(next.as_str()).map_err(|e| e.to_string())?;
+            }
+            current_url = next.to_string();
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("download request: too many redirects".to_string())
+}
+
 async fn probe_remote_content_length(
     client: &Client,
     url: &str,
     request_timeout: Duration,
+    allow_loopback: bool,
     cancel: &CancelSignal,
 ) -> Option<u64> {
     let resp = tokio::select! {
         r = tokio::time::timeout(
             request_timeout,
-            client.head(url).header(reqwest::header::ACCEPT_ENCODING, "identity").send(),
+            send_asr_validated_request(client, reqwest::Method::HEAD, url, None, allow_loopback),
         ) => r.ok()?.ok()?,
         _ = cancel.cancelled() => return None,
     };
@@ -776,6 +863,15 @@ async fn download_file_resumable(
     if cancel.is_cancelled() {
         return Err(AppError::code("asrCancelled"));
     }
+    #[cfg(test)]
+    let allow_loopback = opts.allow_loopback;
+    #[cfg(not(test))]
+    let allow_loopback = false;
+
+    if !allow_loopback {
+        crate::net_guard::validate_public_url(url)?;
+    }
+
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -804,17 +900,21 @@ async fn download_file_resumable(
             }
         }
 
-        let mut req = client
-            .get(url)
-            .header(reqwest::header::ACCEPT_ENCODING, "identity");
-        if existing_len > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
-        }
+        let range_val = (existing_len > 0).then(|| format!("bytes={existing_len}-"));
 
         let resp_res = tokio::select! {
-            r = tokio::time::timeout(opts.request_timeout, req.send()) => match r {
+            r = tokio::time::timeout(
+                opts.request_timeout,
+                send_asr_validated_request(
+                    client,
+                    reqwest::Method::GET,
+                    url,
+                    range_val.as_deref(),
+                    allow_loopback,
+                ),
+            ) => match r {
                 Ok(Ok(resp)) => Ok(resp),
-                Ok(Err(e)) => Err(format!("download request: {e}")),
+                Ok(Err(e)) => Err(e),
                 Err(_) => Err("download request: response timed out".to_string()),
             },
             _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -823,6 +923,13 @@ async fn download_file_resumable(
         let mut resp = match resp_res {
             Ok(r) => r,
             Err(last_err) => {
+                // SSRF / URL policy rejections are non-retryable — fail fast.
+                if last_err.contains("blocked")
+                    || last_err.contains("Unsupported URL scheme")
+                    || last_err.contains("Invalid URL")
+                {
+                    return Err(AppError::other(last_err));
+                }
                 consecutive_failures += 1;
                 total_attempts += 1;
                 if consecutive_failures >= max_consecutive_failures
@@ -852,7 +959,14 @@ async fn download_file_resumable(
                 let remote_total = match header_total {
                     Some(total) => Some(total),
                     None => {
-                        probe_remote_content_length(client, url, opts.request_timeout, cancel).await
+                        probe_remote_content_length(
+                            client,
+                            url,
+                            opts.request_timeout,
+                            allow_loopback,
+                            cancel,
+                        )
+                        .await
                     }
                 };
                 if cancel.is_cancelled() {
@@ -2843,6 +2957,9 @@ pub async fn transcribe_audio_url(
         });
     };
 
+    // Validate audio URL before ensuring local models or touching the network.
+    crate::net_guard::validate_public_url(audio_url)?;
+
     // Validate cloud config before downloading a large episode audio file.
     if cfg.mode == "cloud" {
         let preset = cloud_asr_preset(&cfg.cloud_provider);
@@ -3279,6 +3396,7 @@ mod tests {
             base_backoff: Duration::from_millis(20),
             request_timeout: Duration::from_secs(5),
             chunk_read_timeout: Duration::from_secs(5),
+            allow_loopback: true,
         }
     }
 
@@ -4043,5 +4161,75 @@ mod tests {
             "fail-fast should abort remaining chunks promptly, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn transcribe_and_download_resumable_block_ssrf_targets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = drain_http_request(&mut sock).await;
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_asr_download_client("none");
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_cloud_asr_config("siliconflow", "https://api.siliconflow.cn/v1".to_string());
+
+        for bad in [
+            format!("http://{addr}/asr-ssrf-marker.mp3"),
+            format!("http://127.0.0.1:{}/asr-ssrf-redirect", addr.port()),
+            "http://[::1]/ep.mp3".to_string(),
+            "http://localhost/ep.mp3".to_string(),
+            "http://10.0.0.1/ep.mp3".to_string(),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "file:///etc/passwd".to_string(),
+        ] {
+            let cancel = Arc::new(CancelSignal::new());
+            assert!(
+                transcribe_audio_url(&client, tmp.path(), &bad, &cfg, "ssrf-test", cancel, |_| {})
+                    .await
+                    .is_err(),
+                "transcribe_audio_url must block {bad}"
+            );
+
+            let cancel2 = CancelSignal::new();
+            let dest = tmp.path().join("blocked.mp3");
+            assert!(
+                download_file_resumable(
+                    &client,
+                    &bad,
+                    &dest,
+                    DownloadOptions::default(),
+                    &cancel2,
+                    |_, _| {},
+                )
+                .await
+                .is_err(),
+                "download_file_resumable must block {bad}"
+            );
+        }
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "loopback listener must receive 0 hits"
+        );
+        server.abort();
     }
 }

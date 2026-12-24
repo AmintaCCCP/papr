@@ -30,6 +30,7 @@ pub mod mcp;
 pub mod mcp_setup;
 pub mod media_cache;
 pub mod models;
+pub mod net_guard;
 pub mod opml;
 pub mod podcast;
 pub mod podcast_asr;
