@@ -41,7 +41,8 @@ export type CommandAction =
   | "triage-filter-untriaged"
   | "triage-filter-low"
   | "triage-toggle-drawer"
-  | "triage-rescue";
+  | "triage-rescue"
+  | "triage-criteria";
 
 interface Props {
   open: boolean;
@@ -72,6 +73,7 @@ export interface CommandActionDef {
   labelKey: string;
   keys?: readonly ShortcutKeyToken[];
   action: CommandAction;
+  keywords?: readonly string[];
   /** True when the action requires an open article in the Reader. */
   articleScoped?: boolean;
 }
@@ -227,6 +229,12 @@ export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
     keys: ["Shift", "R"],
     action: "triage-rescue",
   },
+  {
+    icon: "settings",
+    labelKey: "commandPalette.actionTriageCriteria",
+    action: "triage-criteria",
+    keywords: ["triage", "criteria", "profile", "revote", "分诊", "标准"],
+  },
 ];
 
 export default function CommandPalette({
@@ -340,7 +348,13 @@ export default function CommandPalette({
         if (a.action === "reader-translate" && !readerCaps.translate) continue;
       }
       const label = t(a.labelKey);
-      if (q && !label.toLowerCase().includes(q)) continue;
+      if (
+        q &&
+        !label.toLowerCase().includes(q) &&
+        !a.keywords?.some((kw) => kw.toLowerCase().includes(q))
+      ) {
+        continue;
+      }
       out.push({
         id: `act-${a.action}`,
         group: "action",

@@ -187,8 +187,15 @@ export default function SettingsDialog({
   // filter when focus is not inside a text field. `isComposingKey` skips keys
   // belonging to an active IME composition.
   useEffect(() => {
+    const hasNestedModal = () =>
+      Boolean(
+        windowRef.current?.querySelector(".modal-backdrop") ||
+          document.querySelector(
+            '[data-papr-overlay="modal"]:not([data-papr-overlay-id="settings"])',
+          ),
+      );
     const unregisterEscape = registerOverlayEscape(() => {
-      if (windowRef.current?.querySelector(".modal-backdrop")) return;
+      if (hasNestedModal()) return;
       onClose();
     });
     const onKey = (e: KeyboardEvent) => {
@@ -198,7 +205,7 @@ export default function SettingsDialog({
         !e.metaKey &&
         !e.ctrlKey &&
         !e.altKey &&
-        !windowRef.current?.querySelector(".modal-backdrop")
+        !hasNestedModal()
       ) {
         const target = e.target as HTMLElement | null;
         const tag = target?.tagName;

@@ -34,6 +34,7 @@ import {
 import { relTime } from "../lib/feedMeta";
 import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
+import { hasActiveOverlay } from "../lib/overlay";
 import { isMac, modCombo } from "../lib/platform";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { dispatchOpenSettings } from "../lib/settingsNav";
@@ -420,6 +421,7 @@ function ArticleList({ onToast }: Props) {
       ) {
         return;
       }
+      if (hasActiveOverlay()) return;
       const map: Record<string, TriageFilter> = {
         Digit1: "all",
         Digit2: "pick",
@@ -525,6 +527,7 @@ function ArticleList({ onToast }: Props) {
       ) {
         return;
       }
+      if (hasActiveOverlay()) return;
       e.preventDefault();
       onEmptyToggle();
     };
@@ -1619,22 +1622,37 @@ function ArticleList({ onToast }: Props) {
                 </>
               )}
               {!triageProtected && (
-                <button
-                  type="button"
-                  className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
-                  onClick={() => startTriage()}
-                  title={
-                    triageRun.running
-                      ? t("triage.running", {
-                          done: triageRun.done,
-                          total: triageRun.total,
-                        })
-                      : t("triage.runBtn")
-                  }
-                  aria-label={t("triage.runBtn")}
-                >
-                  <Icon name="sparkle" size={12} />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
+                    onClick={() => startTriage()}
+                    title={
+                      triageRun.running
+                        ? t("triage.running", {
+                            done: triageRun.done,
+                            total: triageRun.total,
+                          })
+                        : t("triage.runBtn")
+                    }
+                    aria-label={t("triage.runBtn")}
+                  >
+                    <Icon name="sparkle" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="list-meta-btn"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("papr:open-triage-criteria"),
+                      )
+                    }
+                    title={t("triage.criteria.openBtn")}
+                    aria-label={t("triage.criteria.openBtn")}
+                  >
+                    <Icon name="settings" size={12} />
+                  </button>
+                </>
               )}
               <button
                 type="button"

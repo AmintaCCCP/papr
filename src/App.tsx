@@ -61,6 +61,9 @@ const PlayerBar = lazy(() => import("./components/PlayerBar"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
 const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
+const TriageCriteriaDialog = lazy(
+  () => import("./components/TriageCriteriaDialog"),
+);
 const WelcomeCanvas = lazy(() => import("./components/WelcomeCanvas"));
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
@@ -196,6 +199,17 @@ export default function App() {
   // reader's floating webview hides while it is up.
   const [editFeed, setEditFeed] = useState<Feed | null>(null);
   const [feedHealthOpen, setFeedHealthOpen] = useState(false);
+  const [triageCriteriaOpen, setTriageCriteriaOpen] = useState(false);
+  const triageCriteriaRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (triageCriteriaRafRef.current !== null) {
+        cancelAnimationFrame(triageCriteriaRafRef.current);
+        triageCriteriaRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Mirror "any covering modal is open" into the store. The reader's
   // original-page view is a native child webview that floats above the whole
@@ -212,6 +226,7 @@ export default function App() {
         newFolder ||
         !!editFeed ||
         feedHealthOpen ||
+        triageCriteriaOpen ||
         topicModalCount > 0,
     );
   }, [
@@ -222,6 +237,7 @@ export default function App() {
     newFolder,
     editFeed,
     feedHealthOpen,
+    triageCriteriaOpen,
     topicModalCount,
     setModalOpen,
   ]);
@@ -652,6 +668,13 @@ export default function App() {
       window.removeEventListener("papr:create-topic-from-tag", onCreateTopic);
   }, [qc, t]);
 
+  useEffect(() => {
+    const onOpenCriteria = () => setTriageCriteriaOpen(true);
+    window.addEventListener("papr:open-triage-criteria", onOpenCriteria);
+    return () =>
+      window.removeEventListener("papr:open-triage-criteria", onOpenCriteria);
+  }, []);
+
   // The budget banner lives outside the settings dialog; it asks App to open
   // the AI section rather than owning that state itself. A topic dialog asking
   // for Settings is the same request — it closes itself in the same tick (it
@@ -793,6 +816,18 @@ export default function App() {
         break;
       case "triage-rescue":
         dispatchToList("papr:triage-rescue");
+        break;
+      case "triage-criteria":
+        // Let CommandPalette finish unmounting and restoring focus to the
+        // pre-palette control before TriageCriteriaDialog's focus trap
+        // captures document.activeElement.
+        if (triageCriteriaRafRef.current !== null) {
+          cancelAnimationFrame(triageCriteriaRafRef.current);
+        }
+        triageCriteriaRafRef.current = requestAnimationFrame(() => {
+          triageCriteriaRafRef.current = null;
+          setTriageCriteriaOpen(true);
+        });
         break;
     }
   };
@@ -1173,6 +1208,7 @@ export default function App() {
           editFeed?.id ?? null,
           feedHealthOpen,
           newFolder,
+          triageCriteriaOpen,
         ]}
         onDismiss={() => {
           setCpOpen(false);
@@ -1183,6 +1219,7 @@ export default function App() {
           setEditFeed(null);
           setFeedHealthOpen(false);
           setNewFolder(false);
+          setTriageCriteriaOpen(false);
         }}
       >
         <Suspense fallback={null}>
@@ -1277,6 +1314,12 @@ export default function App() {
                   .catch(reportError)
               }
               onClose={() => setNewFolder(false)}
+            />
+          )}
+
+          {triageCriteriaOpen && (
+            <TriageCriteriaDialog
+              onClose={() => setTriageCriteriaOpen(false)}
             />
           )}
         </Suspense>

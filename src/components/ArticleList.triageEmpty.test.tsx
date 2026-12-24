@@ -99,4 +99,30 @@ describe("ArticleList empty triage drawer shortcut", () => {
 
     input.remove();
   });
+
+  it("ignores T, Alt+1..4, and Alt+D while a modal overlay is active", () => {
+    useUi.setState({
+      query: { kind: "topic", value: 1 },
+      triageFilter: "all",
+      topicViewMode: "list",
+    });
+    renderList();
+
+    const modal = document.createElement("div");
+    modal.setAttribute("data-papr-overlay", "modal");
+    document.body.appendChild(modal);
+
+    try {
+      fireEvent.keyDown(window, { altKey: true, code: "Digit2", key: "2" });
+      expect(useUi.getState().triageFilter).toBe("all");
+
+      fireEvent.keyDown(window, { code: "KeyT", key: "t" });
+      expect(useUi.getState().topicViewMode).toBe("list");
+
+      fireEvent.keyDown(window, { altKey: true, code: "KeyD", key: "d" });
+      expect(useToasts.getState().toasts).toEqual([]);
+    } finally {
+      modal.remove();
+    }
+  });
 });

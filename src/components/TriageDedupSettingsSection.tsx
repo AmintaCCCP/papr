@@ -203,6 +203,20 @@ export default function TriageDedupSettingsSection({
             onCommit={commitLow}
           />
         </Row>
+        <Row
+          label={t("triage.criteria.settingsLabel")}
+          desc={t("triage.criteria.settingsDesc")}
+        >
+          <button
+            type="button"
+            className="s-btn"
+            onClick={() =>
+              window.dispatchEvent(new CustomEvent("papr:open-triage-criteria"))
+            }
+          >
+            {t("triage.criteria.openBtn")}
+          </button>
+        </Row>
 
         <h4 className="settings-subtitle">
           {t("triage.interestProfileHeading")}

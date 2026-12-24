@@ -2654,16 +2654,19 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             let cfg = triage_ai_config(&conn)?;
             // A failed ledger read must abort the budget decision, never count
             // as zero spend (which would let a capped run overspend freely).
-            let check_budget = |conn: &Connection| -> Result<(), AxiError> {
+            let budget_exceeded = |conn: &Connection| -> Result<bool, AxiError> {
                 if cfg.is_local() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let budget_limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
                 if budget_limit <= 0.0 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let used = db::current_month_cloud_usd(conn).map_err(db_err)?;
-                if used >= budget_limit {
+                Ok(used >= budget_limit)
+            };
+            let check_budget = |conn: &Connection| -> Result<(), AxiError> {
+                if budget_exceeded(conn)? {
                     return Err(AxiError::usage(
                         "monthly AI budget reached; raise it in settings or use a local model",
                         vec!["Run `papr settings set ai_budget_monthly_usd <usd>`".into()],
@@ -2679,17 +2682,36 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             if items.is_empty() {
                 return ok_line("no pending articles to triage".into());
             }
+            let criteria_cfg = triage::load_triage_criteria_config(&conn);
+            let article_ids: Vec<i64> = items.iter().map(|a| a.id).collect();
+            let article_scopes =
+                triage::load_article_triage_scopes(&conn, &article_ids).map_err(db_err)?;
+            let batches = triage::partition_triage_batches(
+                &items,
+                &article_scopes,
+                &criteria_cfg,
+                triage::TRIAGE_BATCH_SIZE,
+            );
             let client = http_client()?;
             let model = cfg.model().to_string();
+            let total = items.len();
             let mut done = 0usize;
             let mut high = 0usize;
             let mut low = 0usize;
             let mut failed = 0usize;
-            for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
+            let mut budget_paused = false;
+            for (scope, batch) in batches {
                 // Re-check before every batch: earlier batches in this run may
                 // have spent enough to cross the monthly cap.
-                check_budget(&conn)?;
-                let (system, user) = triage::build_triage_messages(batch);
+                if budget_exceeded(&conn)? {
+                    if done == 0 {
+                        check_budget(&conn)?;
+                    }
+                    budget_paused = true;
+                    break;
+                }
+                let (system, user) =
+                    triage::build_triage_messages_with_criteria(&batch, &criteria_cfg, &scope);
                 let started = std::time::Instant::now();
                 let (text, usage) =
                     ai::complete_chat_usage(&client, &cfg, &system, &user, ai::CHAT_MAX_TOKENS)
@@ -2719,17 +2741,175 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 )
                 .map_err(db_err)?;
                 let expected: std::collections::HashSet<i64> = batch.iter().map(|a| a.id).collect();
-                let parsed = triage::parse_triage_llm_json(&text, &expected);
+                let mut parsed = triage::parse_triage_llm_json(&text, &expected);
+                let mut extras = triage::TriageApplyExtras::default();
+                let mut confirmed_low_ids: std::collections::HashSet<i64> =
+                    std::collections::HashSet::new();
+                let mut revote_low_th: Option<f64> = None;
+                if criteria_cfg.revote.enabled && !parsed.is_empty() {
+                    let (high_th, low_th) = triage::triage_thresholds(&conn);
+                    revote_low_th = Some(low_th);
+                    for item in &batch {
+                        let Some(initial) = parsed.get(&item.id).cloned() else {
+                            continue;
+                        };
+                        if !triage::should_trigger_revote(
+                            initial.base_score,
+                            low_th,
+                            &criteria_cfg.revote,
+                        ) || triage::classify_score_band(initial.base_score, high_th, low_th)
+                            == triage::RevoteBand::High
+                        {
+                            continue;
+                        }
+                        let mut revote_state = triage::AdaptiveRevoteState::new(
+                            Some(initial),
+                            high_th,
+                            low_th,
+                            &criteria_cfg.revote,
+                        );
+                        let item_scope = article_scopes.get(&item.id).unwrap_or(&scope);
+                        if budget_paused {
+                            revote_state.record_vote(Err(()));
+                        } else {
+                            while !revote_state.is_done() {
+                                if budget_exceeded(&conn)? {
+                                    revote_state.record_vote(Err(()));
+                                    budget_paused = true;
+                                    break;
+                                }
+                                let (revote_sys, revote_user) =
+                                    triage::build_single_revote_messages(
+                                        item,
+                                        &criteria_cfg,
+                                        item_scope,
+                                    );
+                                let revote_started = std::time::Instant::now();
+                                match ai::complete_chat_cancellable(
+                                    &client,
+                                    &cfg,
+                                    &revote_sys,
+                                    &revote_user,
+                                    ai::CHAT_MAX_TOKENS,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(revote_outcome) => {
+                                        let revote_cost = ai::estimate_cost_usd(
+                                            &model,
+                                            cfg.is_local(),
+                                            revote_outcome.usage.input_tokens,
+                                            revote_outcome.usage.output_tokens,
+                                        );
+                                        db::record_ai_usage(
+                                            &conn,
+                                            &db::NewAiUsageLog {
+                                                task_kind: "triage",
+                                                tier: cfg.tier().as_str(),
+                                                provider: cfg.provider_str(),
+                                                model: &model,
+                                                is_local: cfg.is_local(),
+                                                input_tokens: revote_outcome.usage.input_tokens
+                                                    as i64,
+                                                output_tokens: revote_outcome.usage.output_tokens
+                                                    as i64,
+                                                estimated_usd: revote_cost,
+                                                is_estimated: revote_outcome.usage.is_estimated,
+                                                latency_ms: revote_started.elapsed().as_millis()
+                                                    as i64,
+                                                status: if revote_outcome.completed {
+                                                    "ok"
+                                                } else {
+                                                    "error"
+                                                },
+                                            },
+                                        )
+                                        .map_err(db_err)?;
+                                        if !revote_outcome.completed {
+                                            revote_state.record_vote(Err(()));
+                                        } else {
+                                            let expected_one: std::collections::HashSet<i64> =
+                                                std::collections::HashSet::from([item.id]);
+                                            let one = triage::parse_triage_llm_json(
+                                                &revote_outcome.text,
+                                                &expected_one,
+                                            );
+                                            revote_state
+                                                .record_vote(one.get(&item.id).cloned().ok_or(()));
+                                        }
+                                    }
+                                    Err(_) => {
+                                        db::record_ai_usage(
+                                            &conn,
+                                            &db::NewAiUsageLog {
+                                                task_kind: "triage",
+                                                tier: cfg.tier().as_str(),
+                                                provider: cfg.provider_str(),
+                                                model: &model,
+                                                is_local: cfg.is_local(),
+                                                input_tokens: 0,
+                                                output_tokens: 0,
+                                                estimated_usd: 0.0,
+                                                is_estimated: false,
+                                                latency_ms: revote_started.elapsed().as_millis()
+                                                    as i64,
+                                                status: "error",
+                                            },
+                                        )
+                                        .map_err(db_err)?;
+                                        revote_state.record_vote(Err(()));
+                                    }
+                                }
+                            }
+                        }
+                        let outcome = revote_state.aggregate();
+                        if outcome.fail_open {
+                            extras.fail_open_ids.insert(item.id);
+                        } else if outcome.final_band == triage::RevoteBand::Low {
+                            confirmed_low_ids.insert(item.id);
+                        }
+                        if let Some(final_item) = outcome.item {
+                            parsed.insert(item.id, final_item);
+                        }
+                    }
+                }
                 // Read thresholds at commit time: the user may have changed
                 // them while this batch was in flight.
-                let (high_th, low_th) = triage::triage_thresholds(&conn);
-                let stats =
-                    triage::apply_triage_results(&conn, batch, &parsed, &model, high_th, low_th)
-                        .map_err(db_err)?;
+                let (apply_high_th, apply_low_th) = triage::triage_thresholds(&conn);
+                if criteria_cfg.revote.enabled && apply_low_th.is_finite() {
+                    if let Some(prev_low_th) = revote_low_th {
+                        if prev_low_th.is_finite() && apply_low_th > prev_low_th {
+                            let safe_floor = triage::ceil1_clamped(apply_low_th);
+                            for (&id, entry) in parsed.iter_mut() {
+                                if !confirmed_low_ids.contains(&id)
+                                    && entry.base_score.is_finite()
+                                    && entry.base_score < apply_low_th
+                                {
+                                    entry.base_score = safe_floor;
+                                    extras.fail_open_ids.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                let stats = triage::apply_triage_results_with_extras(
+                    &conn,
+                    &batch,
+                    &parsed,
+                    &model,
+                    apply_high_th,
+                    apply_low_th,
+                    &extras,
+                )
+                .map_err(db_err)?;
                 done += batch.len();
                 high += stats.high;
                 low += stats.low;
                 failed += stats.failed;
+                if budget_paused {
+                    break;
+                }
             }
             let mut d = Doc::new();
             d.set("done", done);
@@ -2737,11 +2917,22 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             d.set("low", low);
             d.set("failed", failed);
             d.set("model", model);
+            d.set("budget_paused", budget_paused);
+            if budget_paused {
+                d.set("remaining", total.saturating_sub(done));
+            }
+            let mut help = Vec::new();
+            if budget_paused {
+                help.push(
+                    "Monthly AI budget reached; run `papr settings set ai_budget_monthly_usd <usd>` to raise it".into(),
+                );
+            }
             if low > 0 {
-                d.help(vec![
-                    "Run `papr list --triage low` to review low-score articles".into(),
-                    "Run `papr triage rescue <id>` to rescue one".into(),
-                ]);
+                help.push("Run `papr list --triage low` to review low-score articles".into());
+                help.push("Run `papr triage rescue <id>` to rescue one".into());
+            }
+            if !help.is_empty() {
+                d.help(help);
             }
             Ok(d.to_toon())
         }

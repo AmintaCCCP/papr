@@ -8781,11 +8781,28 @@ pub(crate) async fn run_triage_batch_inner(
         return Ok(());
     }
 
+    let article_ids: Vec<i64> = items.iter().map(|a| a.id).collect();
+    let (criteria_cfg, article_scopes) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let cfg = triage::load_triage_criteria_config(conn);
+            let scopes = triage::load_article_triage_scopes(conn, &article_ids)?;
+            Ok((cfg, scopes))
+        })
+        .await?;
+    let batches = triage::partition_triage_batches(
+        &items,
+        &article_scopes,
+        &criteria_cfg,
+        triage::TRIAGE_BATCH_SIZE,
+    );
+
     let http = state.http();
     let (mut done, mut high, mut low, mut failed) = (0usize, 0usize, 0usize, 0usize);
     let mut cancelled = false;
+    let mut budget_paused = false;
 
-    for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
+    for (scope, batch) in batches {
         if triage_is_cancelled(&run_id) {
             cancelled = true;
             break;
@@ -8812,7 +8829,8 @@ pub(crate) async fn run_triage_batch_inner(
             }
             Err(e) => return Err(e),
         };
-        let (system, user) = triage::build_triage_messages(batch);
+        let (system, user) =
+            triage::build_triage_messages_with_criteria(&batch, &criteria_cfg, &scope);
         let stamp = UsageStamp::new(&resolved);
         let model = resolved.cfg.model().to_string();
         let outcome = ai::complete_chat_cancellable(
@@ -8824,7 +8842,7 @@ pub(crate) async fn run_triage_batch_inner(
             cancel.as_deref(),
         )
         .await;
-        let parsed = match outcome {
+        let mut parsed = match outcome {
             Ok(o) => {
                 stamp
                     .record_pool(&state.db, o.usage, if o.completed { "ok" } else { "error" })
@@ -8846,17 +8864,167 @@ pub(crate) async fn run_triage_batch_inner(
                 HashMap::new()
             }
         };
-        let batch_db = batch.to_vec();
+        let mut extras = triage::TriageApplyExtras::default();
+        let mut confirmed_low_ids: HashSet<i64> = HashSet::new();
+        let mut revote_low_th: Option<f64> = None;
+        if criteria_cfg.revote.enabled && !parsed.is_empty() {
+            let (high_th, low_th) = state.db.read(triage::triage_thresholds).await;
+            revote_low_th = Some(low_th);
+            for item in &batch {
+                let Some(initial) = parsed.get(&item.id).cloned() else {
+                    continue;
+                };
+                if !triage::should_trigger_revote(initial.base_score, low_th, &criteria_cfg.revote)
+                    || triage::classify_score_band(initial.base_score, high_th, low_th)
+                        == triage::RevoteBand::High
+                {
+                    continue;
+                }
+                let mut revote_state = triage::AdaptiveRevoteState::new(
+                    Some(initial),
+                    high_th,
+                    low_th,
+                    &criteria_cfg.revote,
+                );
+                let mut vote_models = vec![model.clone()];
+                let item_scope = article_scopes.get(&item.id).unwrap_or(&scope);
+                if budget_paused {
+                    revote_state.record_vote(Err(()));
+                } else {
+                    while !revote_state.is_done() {
+                        if triage_is_cancelled(&run_id) {
+                            cancelled = true;
+                            break;
+                        }
+                        let app_db = app.clone();
+                        let revote_resolved = match state
+                            .db
+                            .read(move |conn| {
+                                resolve_for_ui(
+                                    &app_db,
+                                    conn,
+                                    AiTaskKind::Triage,
+                                    bypass_budget_once,
+                                )
+                            })
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) if e.code_str() == "aiBudgetExceeded" => {
+                                revote_state.record_vote(Err(()));
+                                budget_paused = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let (revote_sys, revote_user) =
+                            triage::build_single_revote_messages(item, &criteria_cfg, item_scope);
+                        let revote_stamp = UsageStamp::new(&revote_resolved);
+                        let revote_outcome = ai::complete_chat_cancellable(
+                            &http,
+                            &revote_resolved.cfg,
+                            &revote_sys,
+                            &revote_user,
+                            ai::CHAT_MAX_TOKENS,
+                            cancel.as_deref(),
+                        )
+                        .await;
+                        match revote_outcome {
+                            Ok(o) => {
+                                revote_stamp
+                                    .record_pool(
+                                        &state.db,
+                                        o.usage,
+                                        if o.completed { "ok" } else { "error" },
+                                    )
+                                    .await;
+                                if !o.completed {
+                                    cancelled = true;
+                                    break;
+                                }
+                                let expected_one: HashSet<i64> = HashSet::from([item.id]);
+                                let one = triage::parse_triage_llm_json(&o.text, &expected_one);
+                                if let Some(vote_item) = one.get(&item.id).cloned() {
+                                    vote_models.push(revote_resolved.cfg.model().to_string());
+                                    revote_state.record_vote(Ok(vote_item));
+                                } else {
+                                    revote_state.record_vote(Err(()));
+                                }
+                            }
+                            Err(e) => {
+                                log::debug!("triage revote failed for article {}: {e}", item.id);
+                                revote_stamp
+                                    .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                                    .await;
+                                revote_state.record_vote(Err(()));
+                            }
+                        }
+                    }
+                }
+                if cancelled {
+                    break;
+                }
+                let outcome = revote_state.aggregate();
+                if let Some(winning_model) = revote_state
+                    .winning_vote_index()
+                    .and_then(|i| vote_models.get(i))
+                {
+                    if winning_model != &model {
+                        extras
+                            .model_overrides
+                            .insert(item.id, winning_model.clone());
+                    }
+                }
+                if outcome.fail_open {
+                    extras.fail_open_ids.insert(item.id);
+                } else if outcome.final_band == triage::RevoteBand::Low {
+                    confirmed_low_ids.insert(item.id);
+                }
+                if let Some(final_item) = outcome.item {
+                    parsed.insert(item.id, final_item);
+                }
+            }
+        }
+        if cancelled {
+            break;
+        }
+        let batch_len = batch.len();
+        let batch_db = batch;
+        let revote_enabled = criteria_cfg.revote.enabled;
         let stats = state
             .db
             .write(move |conn| {
                 // Read the thresholds at apply time: the user may have moved them
                 // in Settings while this batch was in flight.
-                let (high_th, low_th) = triage::triage_thresholds(conn);
-                triage::apply_triage_results(conn, &batch_db, &parsed, &model, high_th, low_th)
+                let (apply_high_th, apply_low_th) = triage::triage_thresholds(conn);
+                if revote_enabled && apply_low_th.is_finite() {
+                    if let Some(prev_low_th) = revote_low_th {
+                        if prev_low_th.is_finite() && apply_low_th > prev_low_th {
+                            let safe_floor = triage::ceil1_clamped(apply_low_th);
+                            for (&id, entry) in parsed.iter_mut() {
+                                if !confirmed_low_ids.contains(&id)
+                                    && entry.base_score.is_finite()
+                                    && entry.base_score < apply_low_th
+                                {
+                                    entry.base_score = safe_floor;
+                                    extras.fail_open_ids.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                triage::apply_triage_results_with_extras(
+                    conn,
+                    &batch_db,
+                    &parsed,
+                    &model,
+                    apply_high_th,
+                    apply_low_th,
+                    &extras,
+                )
             })
             .await?;
-        done += batch.len();
+        done += batch_len;
         high += stats.high;
         low += stats.low;
         failed += stats.failed;
@@ -8871,6 +9039,17 @@ pub(crate) async fn run_triage_batch_inner(
                 failed,
             },
         );
+        if budget_paused {
+            triage_emit(
+                &on_event,
+                TriageProgressEvent::BudgetPaused {
+                    run_id: run_id.clone(),
+                    done,
+                    remaining: total - done,
+                },
+            );
+            break;
+        }
     }
 
     triage_emit(

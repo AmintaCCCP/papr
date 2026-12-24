@@ -10,6 +10,18 @@ const h = vi.hoisted(() => ({
   setSetting: vi.fn<(k: string, v: string) => Promise<void>>(async () => {}),
   triageListInterestSignals: vi.fn(async () => []),
   reportError: vi.fn(),
+  invoke: vi.fn(async () => ({
+    version: 1,
+    baseRulesVersion: "v1",
+    readerProfile: "",
+    folderOverrides: {},
+    feedOverrides: {},
+    revote: { enabled: true, boundaryMargin: 1.0, maxExtraVotes: 2 },
+  })),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: h.invoke,
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -19,6 +31,8 @@ vi.mock("../api", async (importOriginal) => {
     getSetting: h.getSetting,
     setSetting: h.setSetting,
     triageListInterestSignals: h.triageListInterestSignals,
+    listFolders: vi.fn(async () => []),
+    listFeeds: vi.fn(async () => []),
     refreshTray: vi.fn(async () => {}),
   };
 });
@@ -168,5 +182,31 @@ describe("TriageDedupSettingsSection hardening", () => {
       expect(h.setSetting).toHaveBeenNthCalledWith(3, "dedup_enabled", "1");
       expect(dedupToggle.checked).toBe(false);
     });
+  });
+
+  it("dispatches papr:open-triage-criteria from settings row without rendering an inline dialog", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onOpen = vi.fn();
+    window.addEventListener("papr:open-triage-criteria", onOpen);
+    try {
+      const { container, getByRole, queryByRole } = render(
+        <QueryClientProvider client={qc}>
+          <TriageDedupSettingsSection onToast={() => {}} />
+        </QueryClientProvider>,
+      );
+
+      const trigger = getByRole("button", { name: "Triage criteria" });
+      trigger.focus();
+      fireEvent.click(trigger);
+
+      expect(onOpen).toHaveBeenCalledTimes(1);
+      expect(container.querySelector(".modal-backdrop")).toBeNull();
+      expect(queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      window.removeEventListener("papr:open-triage-criteria", onOpen);
+    }
   });
 });
