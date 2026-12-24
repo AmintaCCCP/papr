@@ -10,21 +10,24 @@ use std::net::{IpAddr, SocketAddr};
 /// Rejects all IANA special-purpose non-global IPv4 and IPv6 ranges:
 /// - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`,
 ///   `169.254.0.0/16` (link-local / cloud metadata), `172.16.0.0/12`,
-///   `192.0.0.0/24`, `192.0.2.0/24` (TEST-NET-1), `192.168.0.0/16`,
+///   `192.0.0.0/24`, `192.88.99.2/32` (deprecated 6to4 relay),
+///   `192.0.2.0/24` (TEST-NET-1), `192.168.0.0/16`,
 ///   `198.18.0.0/15` (benchmarking / virtual TUN), `198.51.100.0/24` (TEST-NET-2),
 ///   `203.0.113.0/24` (TEST-NET-3), `224.0.0.0/4` (multicast),
 ///   `240.0.0.0/4` (reserved & broadcast `255.255.255.255`).
 /// - IPv6: loopback (`::1`), unspecified (`::`), multicast (`ff00::/8`),
 ///   link-local (`fe80::/10`), site-local (`fec0::/10`), ULA (`fc00::/7`),
 ///   NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-compatible (`::/96`),
-///   discard-only (`100::/64`), documentation (`2001:db8::/32`),
+///   discard-only (`100::/64`), IPv4-translated (`100:0:0:1::/64`),
+///   documentation (`3fff::/20`, `2001:db8::/32`),
 ///   benchmarking (`2001:2::/48`), ORCHID (`2001:10::/28`),
-///   ORCHIDv2 (`2001:20::/28`), and recursively checks IPv4-mapped IPv6
+///   ORCHIDv2 (`2001:20::/28`), Teredo (`2001::/32`), 6to4 (`2002::/16`),
+///   SRv6 SIDs (`5f00::/16`), and recursively checks IPv4-mapped IPv6
 ///   addresses (`::ffff:0:0/96`) via `to_ipv4_mapped()`.
 pub fn is_global_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
+            let [a, b, c, d] = v4.octets();
             if a == 0 // 0.0.0.0/8 (this network / unspecified)
                 || a == 10 // 10.0.0.0/8 (RFC 1918)
                 || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT)
@@ -33,6 +36,7 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 (RFC 1918)
                 || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
                 || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 (TEST-NET-1)
+                || (a == 192 && b == 88 && c == 99 && d == 2) // 192.88.99.2/32 (6to4 relay)
                 || (a == 192 && b == 168) // 192.168.0.0/16 (RFC 1918)
                 || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 (benchmarking / TUN)
                 || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 (TEST-NET-2)
@@ -61,11 +65,15 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
                 || (s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001) // 64:ff9b:1::/48 (NAT64 local-use)
                 || (s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0) // ::/96 (IPv4-compatible)
                 || (s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0) // 100::/64 (discard-only)
+                || (s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 1) // 100:0:0:1::/64 (IPv4-translated)
                 || (s0 == 0x2001 && s1 == 0x0db8) // 2001:db8::/32 (documentation)
+                || (s0 == 0x2001 && s1 == 0x0000) // 2001::/32 (Teredo)
                 || (s0 == 0x2001 && s1 == 0x0002 && s2 == 0) // 2001:2::/48 (benchmarking)
                 || (s0 == 0x2001 && (s1 & 0xfff0) == 0x0010) // 2001:10::/28 (ORCHID)
-                || (s0 == 0x2001 && (s1 & 0xfff0) == 0x0020)
-            // 2001:20::/28 (ORCHIDv2)
+                || (s0 == 0x2001 && (s1 & 0xfff0) == 0x0020) // 2001:20::/28 (ORCHIDv2)
+                || (s0 == 0x2002) // 2002::/16 (6to4)
+                || (s0 == 0x3fff && (s1 & 0xf000) == 0) // 3fff::/20 (documentation)
+                || (s0 == 0x5f00) // 5f00::/16 (SRv6 SIDs)
             {
                 return false;
             }
@@ -170,6 +178,41 @@ pub fn is_same_origin(a: &url::Url, b: &url::Url) -> bool {
     a.origin() == b.origin()
 }
 
+async fn resolve_host_for_client(
+    host: String,
+    allow_localhost: bool,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_localhost = lower == "localhost";
+    if lower.is_empty()
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || (is_localhost && !allow_localhost)
+    {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Localhost resolution blocked",
+        )) as Box<dyn std::error::Error + Send + Sync>);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+        .collect();
+    if allow_localhost && is_localhost {
+        if addrs.is_empty() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "DNS resolution returned no addresses",
+            )) as Box<dyn std::error::Error + Send + Sync>);
+        }
+    } else {
+        validate_resolved_addrs(&addrs)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+    }
+    let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+    Ok(iter)
+}
+
 /// Custom `reqwest` DNS resolver that rejects empty answers and any non-global
 /// IP before hyper opens a socket, eliminating DNS-rebinding TOCTOU windows.
 pub struct PublicDnsResolver;
@@ -177,28 +220,23 @@ pub struct PublicDnsResolver;
 impl reqwest::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
-        Box::pin(async move {
-            let lower = host.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-            {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Localhost resolution blocked",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            validate_resolved_addrs(&addrs)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
+        Box::pin(async move { resolve_host_for_client(host, false).await })
+    }
+}
+
+/// Resolver for the shared application HTTP client, which also serves
+/// user-configured endpoints (local Ollama/LM Studio servers, self-hosted
+/// integrations, WebDAV/FreshRSS). It blocks non-global answers like
+/// [`PublicDnsResolver`] but permits the exact `localhost` hostname, which
+/// `ai.rs` and the integrations UI accept as a loopback endpoint. Untrusted
+/// fetch paths validate their URLs with [`validate_public_url`] (or pin
+/// resolved addresses themselves) before a request can reach this resolver.
+pub struct UserEndpointDnsResolver;
+
+impl reqwest::dns::Resolve for UserEndpointDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move { resolve_host_for_client(host, true).await })
     }
 }
 
@@ -225,6 +263,7 @@ mod tests {
             "172.31.255.254",
             "192.0.0.1",
             "192.0.2.1",
+            "192.88.99.2",
             "192.168.0.1",
             "192.168.1.1",
             "198.18.0.1",
@@ -259,10 +298,16 @@ mod tests {
             "64:ff9b::1.1.1.1",
             "64:ff9b:1::1",
             "100::1",
+            "100:0:0:1::1",
+            "2001::1",
             "2001:db8::1",
             "2001:2::1",
             "2001:10::1",
             "2001:20::1",
+            "2002::1",
+            "3fff::1",
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f00::1",
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
@@ -293,6 +338,8 @@ mod tests {
             "198.20.0.1",
             "2606:2800:220:1:248:1893:25c8:1946",
             "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "3fff:1000::1",
             "::ffff:93.184.216.34",
         ];
         for raw in allowed {
@@ -381,5 +428,26 @@ mod tests {
                 .is_err(),
             "PublicDnsResolver must reject localhost"
         );
+
+        // The user-endpoint resolver permits exact `localhost` so local AI /
+        // self-hosted endpoints work, while still blocking sibling local names
+        // and non-loopback answers.
+        let endpoint = UserEndpointDnsResolver;
+        let localhost: reqwest::dns::Name = "localhost".parse().unwrap();
+        let addrs: Vec<SocketAddr> = reqwest::dns::Resolve::resolve(&endpoint, localhost)
+            .await
+            .expect("localhost must resolve for user-configured endpoints")
+            .collect();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+        for blocked in ["sub.localhost", "printer.local"] {
+            let name: reqwest::dns::Name = blocked.parse().unwrap();
+            assert!(
+                reqwest::dns::Resolve::resolve(&endpoint, name)
+                    .await
+                    .is_err(),
+                "user-endpoint resolver must reject {blocked}"
+            );
+        }
     }
 }

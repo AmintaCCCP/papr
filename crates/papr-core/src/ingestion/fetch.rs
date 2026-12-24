@@ -5,7 +5,8 @@ use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::models::FeedErrorClass;
 use crate::net_guard::{
-    is_same_origin, validate_and_resolve_public_url, validate_public_url, PublicDnsResolver,
+    is_same_origin, validate_and_resolve_public_url, validate_public_url,
+    UserEndpointDnsResolver,
 };
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{Client, StatusCode};
@@ -165,18 +166,24 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10));
 
+    // This is the shared application client: besides untrusted fetches (which
+    // validate every URL through `validate_fetch_url` / `get_public` before
+    // sending), it also carries user-configured endpoints such as local
+    // Ollama/LM Studio servers and self-hosted integrations, where `localhost`
+    // is a legitimate target. `UserEndpointDnsResolver` still blocks all other
+    // local names and non-loopback answers.
     match proxy {
         "system" | "" => {
-            builder = builder.dns_resolver(Arc::new(PublicDnsResolver));
+            builder = builder.dns_resolver(Arc::new(UserEndpointDnsResolver));
         }
         "none" => {
-            builder = builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver));
+            builder = builder.no_proxy().dns_resolver(Arc::new(UserEndpointDnsResolver));
         }
         custom => {
             if let Ok(p) = reqwest::Proxy::all(custom) {
                 builder = builder.proxy(p);
             } else {
-                builder = builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver));
+                builder = builder.no_proxy().dns_resolver(Arc::new(UserEndpointDnsResolver));
             }
         }
     }
@@ -1719,6 +1726,68 @@ location.replace('/real?a=1')</script></html>";
                 Ok(iter)
             })
         }
+    }
+
+    #[tokio::test]
+    async fn loopback_client_refuses_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let canary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary_listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_srv = Arc::clone(&canary_hits);
+        let canary_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = canary_listener.accept().await else {
+                    break;
+                };
+                canary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/canary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    canary_addr.port()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = crate::bun_runtime::loopback_client();
+        let url = format!("http://127.0.0.1:{}/feed", redirect_addr.port());
+        assert!(
+            super::get_loopback(client, &url).await.is_err(),
+            "loopback fetch must not follow redirects"
+        );
+        assert!(
+            super::conditional_get_loopback(client, &url, None, None)
+                .await
+                .is_err(),
+            "conditional loopback fetch must not follow redirects"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        redirect_server.abort();
+        canary_server.abort();
     }
 
     #[tokio::test]

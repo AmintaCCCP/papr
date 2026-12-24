@@ -18,6 +18,11 @@ pub const DEFAULT_PODCAST_CACHE_QUOTA_MB: u64 = 2048;
 pub const MAX_PODCAST_EPISODE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum number of manual HTTP redirect hops when downloading a podcast episode.
 const MAX_PODCAST_REDIRECTS: usize = 10;
+/// Maximum wait for response headers on one HTTP hop.
+const PODCAST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum wait for the next body chunk; prevents a stalled/hostile server from
+/// holding an in-flight download open forever after headers arrive.
+const PODCAST_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Safe fallback MIME type for cached podcast audio responses.
 pub const DEFAULT_AUDIO_MIME: &str = "audio/mpeg";
 /// Minimum interval between progress callbacks / DB progress updates.
@@ -333,7 +338,13 @@ where
                     .resolve_to_addrs(&host, &addrs)
                     .build()
                     .map_err(|e| AppError::other(format!("podcast download client: {e}")))?;
-                let resp = hop_client.get(parsed.as_str()).send().await.map_err(|e| {
+                let resp = tokio::time::timeout(
+                    PODCAST_RESPONSE_TIMEOUT,
+                    hop_client.get(parsed.as_str()).send(),
+                )
+                .await
+                .map_err(|_| AppError::other("podcast download request timed out"))?
+                .map_err(|e| {
                     AppError::other(format!("podcast download request failed: {e}"))
                 })?;
                 (parsed, resp)
@@ -396,15 +407,20 @@ where
             return Err(AppError::code("podcastDownloadCancelled"));
         }
 
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
+        let chunk = match tokio::time::timeout(PODCAST_CHUNK_TIMEOUT, resp.chunk()).await {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(AppError::other(format!(
                     "podcast download stream error: {e}"
                 )));
+            }
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::other("podcast download stream timed out"));
             }
         };
 
