@@ -95,8 +95,10 @@ interface BriefingSchedulesPanelProps {
   defaultScopeKey?: string;
   /** Whether to show SMTP email server configuration (used in Settings). */
   showSmtp?: boolean;
-  /** Optional close callback when displayed as a drawer in AIBriefingView. */
+  /** Optional close callback when displayed as a drawer or standalone panel. */
   onClose?: () => void;
+  /** Hide the internal heading row when rendered inside BriefingScheduleModal. */
+  hideHeader?: boolean;
 }
 
 export default function BriefingSchedulesPanel({
@@ -104,6 +106,7 @@ export default function BriefingSchedulesPanel({
   defaultScopeKey = "unread",
   showSmtp = false,
   onClose,
+  hideHeader = false,
 }: BriefingSchedulesPanelProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -339,17 +342,9 @@ export default function BriefingSchedulesPanel({
 
   return (
     <div className="briefing-schedules-panel">
-      <div className="briefing-schedules-head">
-        <div>
-          <div className="briefing-schedules-title">
-            {t("briefing.schedule.title")}
-          </div>
-          <div className="briefing-schedules-sub">
-            {t("briefing.schedule.subtitle")}
-          </div>
-        </div>
-        <div className="briefing-schedules-actions">
-          {editingId === null && (
+      {hideHeader ? (
+        editingId === null && (
+          <div className="briefing-schedule-modal-toolbar">
             <button
               type="button"
               className="s-btn primary"
@@ -358,19 +353,42 @@ export default function BriefingSchedulesPanel({
               <Icon name="plus" size={13} />
               {t("briefing.schedule.add")}
             </button>
-          )}
-          {onClose && (
-            <button
-              type="button"
-              className="icon-btn-sm"
-              aria-label={t("common.close")}
-              onClick={onClose}
-            >
-              <Icon name="x" size={14} />
-            </button>
-          )}
+          </div>
+        )
+      ) : (
+        <div className="briefing-schedules-head">
+          <div>
+            <div className="briefing-schedules-title">
+              {t("briefing.schedule.title")}
+            </div>
+            <div className="briefing-schedules-sub">
+              {t("briefing.schedule.subtitle")}
+            </div>
+          </div>
+          <div className="briefing-schedules-actions">
+            {editingId === null && (
+              <button
+                type="button"
+                className="s-btn primary"
+                onClick={openNewForm}
+              >
+                <Icon name="plus" size={13} />
+                {t("briefing.schedule.add")}
+              </button>
+            )}
+            {onClose && (
+              <button
+                type="button"
+                className="icon-btn-sm"
+                aria-label={t("common.close")}
+                onClick={onClose}
+              >
+                <Icon name="x" size={14} />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {editingId !== null && (
         <div className="briefing-schedule-form">

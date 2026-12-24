@@ -196,7 +196,7 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
 
   afterEach(() => cleanup());
 
-  it("opens the schedules drawer, creates a schedule, and toggles pause/resume", async () => {
+  it("opens the schedules modal, creates a schedule, and toggles pause/resume", async () => {
     const existing = sampleSchedule();
     h.briefingListSchedules.mockResolvedValue([existing]);
     h.briefingCreateSchedule.mockResolvedValue(
@@ -208,7 +208,7 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
       }),
     );
 
-    const { container, getByText } = renderView();
+    const { container, getByText, getByRole } = renderView();
 
     await waitFor(() => {
       expect(
@@ -216,13 +216,14 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
       ).toBe("1");
     });
 
-    // Open schedules drawer
+    // Open schedules modal dialog (not an inline dropdown drawer)
     fireEvent.click(getByText("Schedules"));
     await waitFor(() => {
-      expect(
-        container.querySelector(".briefing-schedules-drawer"),
-      ).not.toBeNull();
-      expect(container.textContent).toContain("Morning Digest");
+      const dialog = getByRole("dialog");
+      expect(dialog.getAttribute("aria-modal")).toBe("true");
+      expect(dialog.className).toContain("briefing-schedule-modal");
+      expect(container.querySelector(".briefing-schedules-drawer")).toBeNull();
+      expect(dialog.textContent).toContain("Morning Digest");
     });
 
     // Toggle pause on existing schedule
@@ -466,7 +467,7 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
     }
   });
 
-  it("toggles webhook chip active class and aria-pressed, renders localized Edit label, and closes drawer on Escape", async () => {
+  it("toggles webhook chip active class and aria-pressed, renders localized Edit label, and closes modal on Escape, Close button, and backdrop click", async () => {
     h.briefingListSchedules.mockResolvedValue([sampleSchedule()]);
     h.getSetting.mockImplementation(async (key: string) => {
       if (key === "integrations") {
@@ -486,17 +487,18 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
       return null;
     });
 
-    const { container, getByText, findByRole } = renderView();
+    const { container, getByText, findByRole, queryByRole } = renderView();
 
     // Check localized Edit labels across en, zh, ja
     await i18n.changeLanguage("en");
     fireEvent.click(getByText("Schedules"));
     await waitFor(() => {
-      expect(
-        container
-          .querySelector(".briefing-schedules-drawer")
-          ?.getAttribute("data-papr-overlay"),
-      ).toBe("popover");
+      const backdrop = container.querySelector(".settings-backdrop");
+      expect(backdrop?.getAttribute("data-papr-overlay")).toBe("modal");
+      const dialog = queryByRole("dialog");
+      expect(dialog).not.toBeNull();
+      expect(dialog?.getAttribute("aria-modal")).toBe("true");
+      expect(container.querySelector(".briefing-schedules-drawer")).toBeNull();
       expect(container.textContent).toContain("Edit");
     });
 
@@ -524,7 +526,12 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
     expect(chip.getAttribute("aria-pressed")).toBe("true");
     expect(chip.className).toContain("active");
 
-    // Pressing Escape closes the schedules drawer
+    // Clicking inside the dialog does not close it
+    const dialog = queryByRole("dialog") as HTMLElement;
+    fireEvent.click(dialog);
+    expect(queryByRole("dialog")).not.toBeNull();
+
+    // Pressing Escape closes the schedules modal
     act(() => {
       window.dispatchEvent(
         new KeyboardEvent("keydown", {
@@ -534,7 +541,25 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
         }),
       );
     });
-    expect(container.querySelector(".briefing-schedules-drawer")).toBeNull();
+    expect(queryByRole("dialog")).toBeNull();
+
+    // Re-open and close via Close button
+    fireEvent.click(getByText("Schedules"));
+    await waitFor(() => expect(queryByRole("dialog")).not.toBeNull());
+    const closeBtn = await findByRole("button", { name: "Close" });
+    fireEvent.click(closeBtn);
+    expect(queryByRole("dialog")).toBeNull();
+
+    // Re-open and close via backdrop click (mousedown + mouseup + click on backdrop)
+    fireEvent.click(getByText("Schedules"));
+    await waitFor(() => expect(queryByRole("dialog")).not.toBeNull());
+    const backdrop = container.querySelector(
+      ".settings-backdrop",
+    ) as HTMLElement;
+    fireEvent.mouseDown(backdrop);
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    expect(queryByRole("dialog")).toBeNull();
   });
 
   it("localizes standard and legacy English briefing run and schedule errors", async () => {
