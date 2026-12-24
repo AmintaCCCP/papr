@@ -1,13 +1,11 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { isComposingKey } from "../lib/ime";
 import { reportError } from "../toast";
 import ConfirmDialog from "./ConfirmDialog";
 import { Row, Slider, Toggle } from "./SettingsControls";
-
-const TriageCriteriaDialog = lazy(() => import("./TriageCriteriaDialog"));
 
 /** Dedicated Triage & Dedup settings section: AI triage thresholds,
  *  Interest Profile tag weights, and Smart Deduplication controls
@@ -44,8 +42,6 @@ export default function TriageDedupSettingsSection({
   const [seeded, setSeeded] = useState(false);
   const [newTag, setNewTag] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
-  const [criteriaOpen, setCriteriaOpen] = useState(false);
-  const criteriaBtnRef = useRef<HTMLButtonElement>(null);
 
   const settingsError = autoQ.isError || highQ.isError || lowQ.isError;
   if (!seeded && autoQ.isSuccess && highQ.isSuccess && lowQ.isSuccess) {
@@ -212,10 +208,11 @@ export default function TriageDedupSettingsSection({
           desc={t("triage.criteria.settingsDesc")}
         >
           <button
-            ref={criteriaBtnRef}
             type="button"
             className="s-btn"
-            onClick={() => setCriteriaOpen(true)}
+            onClick={() =>
+              window.dispatchEvent(new CustomEvent("papr:open-triage-criteria"))
+            }
           >
             {t("triage.criteria.openBtn")}
           </button>
@@ -376,16 +373,6 @@ export default function TriageDedupSettingsSection({
           />
         </Row>
       </div>
-      {criteriaOpen && (
-        <Suspense fallback={null}>
-          <TriageCriteriaDialog
-            onClose={() => {
-              setCriteriaOpen(false);
-              requestAnimationFrame(() => criteriaBtnRef.current?.focus());
-            }}
-          />
-        </Suspense>
-      )}
     </>
   );
 }

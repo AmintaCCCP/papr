@@ -2694,6 +2694,7 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             );
             let client = http_client()?;
             let model = cfg.model().to_string();
+            let total = items.len();
             let mut done = 0usize;
             let mut high = 0usize;
             let mut low = 0usize;
@@ -2702,7 +2703,13 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             for (scope, batch) in batches {
                 // Re-check before every batch: earlier batches in this run may
                 // have spent enough to cross the monthly cap.
-                check_budget(&conn)?;
+                if budget_exceeded(&conn)? {
+                    if done == 0 {
+                        check_budget(&conn)?;
+                    }
+                    budget_paused = true;
+                    break;
+                }
                 let (system, user) =
                     triage::build_triage_messages_with_criteria(&batch, &criteria_cfg, &scope);
                 let started = std::time::Instant::now();
@@ -2735,6 +2742,8 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 .map_err(db_err)?;
                 let expected: std::collections::HashSet<i64> = batch.iter().map(|a| a.id).collect();
                 let mut parsed = triage::parse_triage_llm_json(&text, &expected);
+                let mut protected_non_low: std::collections::HashSet<i64> =
+                    std::collections::HashSet::new();
                 if criteria_cfg.revote.enabled && !parsed.is_empty() {
                     let (high_th, low_th) = triage::triage_thresholds(&conn);
                     for item in &batch {
@@ -2840,7 +2849,11 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                                 }
                             }
                         }
-                        if let Some(final_item) = revote_state.aggregate().item {
+                        let outcome = revote_state.aggregate();
+                        if outcome.final_band != triage::RevoteBand::Low {
+                            protected_non_low.insert(item.id);
+                        }
+                        if let Some(final_item) = outcome.item {
                             parsed.insert(item.id, final_item);
                         }
                     }
@@ -2848,6 +2861,16 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 // Read thresholds at commit time: the user may have changed
                 // them while this batch was in flight.
                 let (high_th, low_th) = triage::triage_thresholds(&conn);
+                if low_th.is_finite() && !protected_non_low.is_empty() {
+                    let safe_floor = triage::ceil1_clamped(low_th);
+                    for id in &protected_non_low {
+                        if let Some(entry) = parsed.get_mut(id) {
+                            if entry.base_score < safe_floor {
+                                entry.base_score = safe_floor;
+                            }
+                        }
+                    }
+                }
                 let stats =
                     triage::apply_triage_results(&conn, &batch, &parsed, &model, high_th, low_th)
                         .map_err(db_err)?;
@@ -2865,10 +2888,14 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             d.set("low", low);
             d.set("failed", failed);
             d.set("model", model);
+            d.set("budget_paused", budget_paused);
+            if budget_paused {
+                d.set("remaining", total.saturating_sub(done));
+            }
             let mut help = Vec::new();
             if budget_paused {
                 help.push(
-                    "Monthly AI budget reached during revote; run `papr settings set ai_budget_monthly_usd <usd>` to raise it".into(),
+                    "Monthly AI budget reached; run `papr settings set ai_budget_monthly_usd <usd>` to raise it".into(),
                 );
             }
             if low > 0 {

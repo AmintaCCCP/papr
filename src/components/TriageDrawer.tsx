@@ -11,7 +11,6 @@ import * as api from "../api";
 import { isComposingKey } from "../lib/ime";
 import { reportError, useToasts, withUndo } from "../toast";
 import type { ArticleQuery, ArticleSummary, TriageCounts } from "../types";
-import TriageCriteriaDialog from "./TriageCriteriaDialog";
 
 interface Props {
   query: ArticleQuery;
@@ -40,8 +39,6 @@ export default function TriageDrawer({
   // the row button until the request settles.
   const rescuingRef = useRef<Set<number>>(new Set());
   const [rescuingIds, setRescuingIds] = useState<Set<number>>(new Set());
-  const [criteriaOpen, setCriteriaOpen] = useState(false);
-  const criteriaBtnRef = useRef<HTMLButtonElement>(null);
   const listKey = ["triage-low", query, unreadOnly, limit];
 
   const lowQuery = useQuery({
@@ -222,7 +219,6 @@ export default function TriageDrawer({
         </button>
         <span className="triage-drawer-actions">
           <button
-            ref={criteriaBtnRef}
             type="button"
             className="triage-dismiss-btn"
             style={{
@@ -230,7 +226,9 @@ export default function TriageDrawer({
               color: "var(--accent-ink)",
               borderColor: "var(--control-border)",
             }}
-            onClick={() => setCriteriaOpen(true)}
+            onClick={() =>
+              window.dispatchEvent(new CustomEvent("papr:open-triage-criteria"))
+            }
           >
             {t("triage.criteria.openBtn")}
           </button>
@@ -319,14 +317,6 @@ export default function TriageDrawer({
             </button>
           )}
         </div>
-      )}
-      {criteriaOpen && (
-        <TriageCriteriaDialog
-          onClose={() => {
-            setCriteriaOpen(false);
-            requestAnimationFrame(() => criteriaBtnRef.current?.focus());
-          }}
-        />
       )}
     </div>
   );

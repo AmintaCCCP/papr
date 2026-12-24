@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -570,7 +571,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     );
   };
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       data-papr-overlay="modal"
@@ -1570,6 +1571,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
           </section>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

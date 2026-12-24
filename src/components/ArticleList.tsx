@@ -59,7 +59,6 @@ const TopicDetailList = lazy(() => import("./TopicDetailList"));
 const TopicEditorDialog = lazy(() => import("./TopicEditorDialog"));
 const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
 const TopicTimelineView = lazy(() => import("./TopicTimelineView"));
-const TriageCriteriaDialog = lazy(() => import("./TriageCriteriaDialog"));
 const TriageDrawer = lazy(() => import("./TriageDrawer"));
 
 const PAGE = 60;
@@ -106,8 +105,6 @@ function ArticleList({ onToast }: Props) {
   const [topicHealthId, setTopicHealthId] = useState<number | null>(null);
   const [topicEditId, setTopicEditId] = useState<number | null>(null);
   const [topicDays, setTopicDays] = useState<14 | 30>(14);
-  const [criteriaOpen, setCriteriaOpen] = useState(false);
-  const criteriaBtnRef = useRef<HTMLButtonElement>(null);
   const topicId = query.kind === "topic" ? query.value : null;
   const currentTopic: Topic | undefined =
     topicId != null
@@ -1640,10 +1637,13 @@ function ArticleList({ onToast }: Props) {
                     <Icon name="sparkle" size={12} />
                   </button>
                   <button
-                    ref={criteriaBtnRef}
                     type="button"
                     className="list-meta-btn"
-                    onClick={() => setCriteriaOpen(true)}
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("papr:open-triage-criteria"),
+                      )
+                    }
                     title={t("triage.criteria.openBtn")}
                     aria-label={t("triage.criteria.openBtn")}
                   >
@@ -2055,14 +2055,6 @@ function ArticleList({ onToast }: Props) {
       )}
 
       <Suspense fallback={null}>
-        {criteriaOpen && (
-          <TriageCriteriaDialog
-            onClose={() => {
-              setCriteriaOpen(false);
-              requestAnimationFrame(() => criteriaBtnRef.current?.focus());
-            }}
-          />
-        )}
         {topicHealthId != null && (
           <TopicHealthDialog
             topicId={topicHealthId}

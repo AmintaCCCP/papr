@@ -352,9 +352,15 @@ describe("TriageCriteriaDialog", () => {
   it("renders English strings without raw i18n keys and sets modal overlay stacking", async () => {
     await i18n.changeLanguage("en");
     invokeMock.mockResolvedValue(savedConfig);
-    const { container, getByRole, getByLabelText } = renderDialog();
+    const { container, baseElement, getByRole, getByLabelText } =
+      renderDialog();
 
-    const backdrop = container.querySelector(".modal-backdrop") as HTMLElement;
+    expect(container.querySelector(".modal-backdrop")).toBeNull();
+    const backdrop = baseElement.querySelector(
+      ".modal-backdrop",
+    ) as HTMLElement;
+    expect(backdrop).toBeTruthy();
+    expect(backdrop.parentElement).toBe(document.body);
     expect(backdrop.getAttribute("data-papr-overlay")).toBe("modal");
     expect(backdrop.style.zIndex).toBe("160");
 
@@ -366,6 +372,6 @@ describe("TriageCriteriaDialog", () => {
     expect(getByRole("button", { name: "Save criteria" })).toBeTruthy();
     expect(getByRole("button", { name: "Reset defaults" })).toBeTruthy();
     expect(getByRole("button", { name: "Cancel" })).toBeTruthy();
-    expect(container.textContent).not.toContain("triage.criteria.");
+    expect(backdrop.textContent).not.toContain("triage.criteria.");
   });
 });

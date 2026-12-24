@@ -184,24 +184,29 @@ describe("TriageDedupSettingsSection hardening", () => {
     });
   });
 
-  it("opens lazy-loaded TriageCriteriaDialog from settings row and restores focus on close", async () => {
+  it("dispatches papr:open-triage-criteria from settings row without rendering an inline dialog", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const { getByRole, queryByRole } = render(
-      <QueryClientProvider client={qc}>
-        <TriageDedupSettingsSection onToast={() => {}} />
-      </QueryClientProvider>,
-    );
+    const onOpen = vi.fn();
+    window.addEventListener("papr:open-triage-criteria", onOpen);
+    try {
+      const { container, getByRole, queryByRole } = render(
+        <QueryClientProvider client={qc}>
+          <TriageDedupSettingsSection onToast={() => {}} />
+        </QueryClientProvider>,
+      );
 
-    const trigger = getByRole("button", { name: "Triage criteria" });
-    trigger.focus();
-    fireEvent.click(trigger);
+      const trigger = getByRole("button", { name: "Triage criteria" });
+      trigger.focus();
+      fireEvent.click(trigger);
 
-    await waitFor(() => expect(getByRole("dialog")).toBeTruthy());
-    fireEvent.click(getByRole("button", { name: "Cancel" }));
-
-    await waitFor(() => expect(queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(document.activeElement).toBe(trigger));
+      expect(onOpen).toHaveBeenCalledTimes(1);
+      expect(container.querySelector(".modal-backdrop")).toBeNull();
+      expect(queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      window.removeEventListener("papr:open-triage-criteria", onOpen);
+    }
   });
 });

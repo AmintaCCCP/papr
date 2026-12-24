@@ -8864,6 +8864,7 @@ pub(crate) async fn run_triage_batch_inner(
                 HashMap::new()
             }
         };
+        let mut protected_non_low: HashSet<i64> = HashSet::new();
         if criteria_cfg.revote.enabled && !parsed.is_empty() {
             let (high_th, low_th) = state.db.read(triage::triage_thresholds).await;
             for item in &batch {
@@ -8954,7 +8955,11 @@ pub(crate) async fn run_triage_batch_inner(
                 if cancelled {
                     break;
                 }
-                if let Some(final_item) = revote_state.aggregate().item {
+                let outcome = revote_state.aggregate();
+                if outcome.final_band != triage::RevoteBand::Low {
+                    protected_non_low.insert(item.id);
+                }
+                if let Some(final_item) = outcome.item {
                     parsed.insert(item.id, final_item);
                 }
             }
@@ -8970,6 +8975,16 @@ pub(crate) async fn run_triage_batch_inner(
                 // Read the thresholds at apply time: the user may have moved them
                 // in Settings while this batch was in flight.
                 let (high_th, low_th) = triage::triage_thresholds(conn);
+                if low_th.is_finite() && !protected_non_low.is_empty() {
+                    let safe_floor = triage::ceil1_clamped(low_th);
+                    for id in &protected_non_low {
+                        if let Some(entry) = parsed.get_mut(id) {
+                            if entry.base_score < safe_floor {
+                                entry.base_score = safe_floor;
+                            }
+                        }
+                    }
+                }
                 triage::apply_triage_results(conn, &batch_db, &parsed, &model, high_th, low_th)
             })
             .await?;

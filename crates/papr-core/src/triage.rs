@@ -549,7 +549,7 @@ impl AdaptiveRevoteState {
 
     /// True when no further single-article revote LLM calls should be issued.
     pub fn is_done(&self) -> bool {
-        if self.had_error {
+        if self.had_error || !self.revote_enabled {
             return true;
         }
         if self.votes.iter().any(|v| !v.base_score.is_finite()) {
@@ -561,9 +561,6 @@ impl AdaptiveRevoteState {
             return true;
         }
         if self.votes.len() == 1 && self.attempts == 1 {
-            if !self.revote_enabled {
-                return true;
-            }
             return !(self.low_th.is_finite()
                 && self.votes[0].base_score < self.low_th + self.boundary_margin);
         }
@@ -624,11 +621,12 @@ impl AdaptiveRevoteState {
             };
         }
 
-        // Fail-open: lift base_score to `low_th` so downstream status resolution
-        // keeps the article in the normal list rather than hiding it in `low`.
+        // Fail-open: lift base_score to at least `low_th` (rounded up to 0.1
+        // so downstream `round1` in `compute_final_score` cannot push it back
+        // below `low_th`) so the article stays in the normal list.
         let mut lifted = best;
         lifted.base_score = if self.low_th.is_finite() {
-            round1(self.low_th)
+            ceil1_clamped(self.low_th)
         } else {
             DEFAULT_LOW_THRESHOLD
         };
@@ -735,6 +733,19 @@ fn sanitize_field(raw: &str, cap: usize) -> String {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+/// Round `v` up to one decimal place (clamped to `[0.0, 10.0]`) so that
+/// `round1(ceil1_clamped(v)) >= v` for any finite `v` in `[0.0, 10.0]`.
+pub fn ceil1_clamped(v: f64) -> f64 {
+    let clamped = v.clamp(0.0, 10.0);
+    let rounded = round1(clamped);
+    let lifted = if rounded < clamped {
+        (clamped * 10.0).ceil() / 10.0
+    } else {
+        rounded
+    };
+    lifted.clamp(0.0, 10.0)
 }
 
 /// Blend the LLM's objective score with the learned interest profile.
@@ -2300,6 +2311,47 @@ mod tests {
             &disabled,
         );
         assert!(state_disabled.is_done());
+
+        // Disabled revote also reports done immediately when initial_vote is None.
+        let state_disabled_none = AdaptiveRevoteState::new(
+            None,
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &disabled,
+        );
+        assert!(state_disabled_none.is_done());
+    }
+
+    #[test]
+    fn adaptive_revote_fail_open_does_not_round_below_decimal_low_threshold() {
+        let cfg = TriageRevoteConfig {
+            enabled: true,
+            boundary_margin: 1.0,
+            max_extra_votes: 2,
+        };
+        let low_th = 4.24;
+        let high_th = 7.5;
+        let mut state =
+            AdaptiveRevoteState::new(Some(parsed(3.1, "systems")), high_th, low_th, &cfg);
+        assert!(!state.is_done());
+        state.record_vote(Err(()));
+        assert!(state.is_done());
+
+        let outcome = state.aggregate();
+        assert!(outcome.fail_open);
+        assert_eq!(outcome.final_band, RevoteBand::Normal);
+        let lifted = outcome.item.expect("fail-open keeps best item");
+        assert!(lifted.base_score >= low_th);
+        assert_ne!(
+            classify_score_band(lifted.base_score, high_th, low_th),
+            RevoteBand::Low
+        );
+        let (_, final_score) =
+            compute_final_score(lifted.base_score, &[], &HashMap::new(), 0.0, 0.0);
+        assert_eq!(
+            resolve_triage_status(final_score, false, high_th, low_th),
+            "normal"
+        );
     }
 
     #[test]

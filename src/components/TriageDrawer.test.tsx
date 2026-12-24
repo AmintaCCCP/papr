@@ -182,19 +182,23 @@ describe("TriageDrawer", () => {
     expect(toastText).toContain("database is locked");
   });
 
-  it("renders localized triage criteria button and opens the dialog", async () => {
-    const { getByRole } = renderDrawer();
-    const btn = getByRole("button", { name: "Triage criteria" });
-    fireEvent.click(btn);
-    await waitFor(() => expect(getByRole("dialog")).toBeTruthy());
-    expect(
-      getByRole("heading", { name: "AI Triage Criteria & Reader Profile" }),
-    ).toBeTruthy();
+  it("renders localized triage criteria button and dispatches papr:open-triage-criteria", async () => {
+    const onOpen = vi.fn();
+    window.addEventListener("papr:open-triage-criteria", onOpen);
+    try {
+      const { getByRole, queryByRole } = renderDrawer();
+      const btn = getByRole("button", { name: "Triage criteria" });
+      fireEvent.click(btn);
+      expect(onOpen).toHaveBeenCalledTimes(1);
+      expect(queryByRole("dialog")).toBeNull();
 
-    // Switching language updates the button label.
-    await act(async () => {
-      await i18n.changeLanguage("zh");
-    });
-    expect(getByRole("button", { name: "分诊标准" })).toBeTruthy();
+      // Switching language updates the button label.
+      await act(async () => {
+        await i18n.changeLanguage("zh");
+      });
+      expect(getByRole("button", { name: "分诊标准" })).toBeTruthy();
+    } finally {
+      window.removeEventListener("papr:open-triage-criteria", onOpen);
+    }
   });
 });
