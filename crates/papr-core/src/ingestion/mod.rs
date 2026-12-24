@@ -8,6 +8,7 @@ pub mod custom_script;
 pub mod discovery;
 pub mod fetch;
 pub mod html_selector;
+pub mod image;
 pub mod newsletter;
 pub mod parse;
 pub mod parsers;

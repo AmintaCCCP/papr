@@ -296,7 +296,10 @@ pub fn convert_feed_url(folo_url: &str, map_twitter: bool) -> FeedConversion {
     }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
-        return FeedConversion::Keep(url.to_string());
+        if crate::net_guard::validate_public_url(url).is_ok() {
+            return FeedConversion::Keep(url.to_string());
+        }
+        return FeedConversion::Unsupported;
     }
     if let Some(route) = rsshub::route_from_url(url) {
         if map_twitter {
@@ -585,5 +588,24 @@ mod tests {
         assert_eq!(imported[0].folder.as_deref(), Some("Folo"));
         assert_eq!(imported[1].feed_url, "https://example.com/feed.xml");
         assert_eq!(imported[1].title, "https://example.com/feed.xml");
+    }
+
+    #[test]
+    fn convert_feed_url_rejects_loopback_private_and_metadata_urls() {
+        for bad in [
+            "http://127.0.0.1/feed.xml",
+            "http://localhost/feed.xml",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/feed.xml",
+            "http://[::1]/feed.xml",
+            "http://[::ffff:127.0.0.1]/feed.xml",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                convert_feed_url(bad, true),
+                FeedConversion::Unsupported,
+                "expected {bad} to be unsupported"
+            );
+        }
     }
 }

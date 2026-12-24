@@ -30,8 +30,10 @@ type MockRouteResponse = (u16, Vec<(String, String)>, String);
 async fn spawn_mock_http_server(routes: HashMap<String, MockRouteResponse>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let _loopback_guard = papr_core::ingestion::fetch::allow_test_loopback_addr(addr);
     let routes = Arc::new(routes);
     tokio::spawn(async move {
+        let _guard = _loopback_guard;
         while let Ok((mut socket, _)) = listener.accept().await {
             let routes = Arc::clone(&routes);
             tokio::spawn(async move {

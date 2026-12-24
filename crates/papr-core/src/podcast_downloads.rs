@@ -13,10 +13,97 @@ use tokio::io::AsyncWriteExt;
 
 /// Default offline podcast cache quota (2 GiB).
 pub const DEFAULT_PODCAST_CACHE_QUOTA_MB: u64 = 2048;
+/// Hard per-episode download size cap (1 GiB) to prevent disk exhaustion from
+/// hostile or misconfigured podcast enclosures.
+pub const MAX_PODCAST_EPISODE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum number of manual HTTP redirect hops when downloading a podcast episode.
+const MAX_PODCAST_REDIRECTS: usize = 10;
+/// Maximum wait for response headers on one HTTP hop.
+const PODCAST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum wait for the next body chunk; prevents a stalled/hostile server from
+/// holding an in-flight download open forever after headers arrive.
+const PODCAST_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Safe fallback MIME type for cached podcast audio responses.
+pub const DEFAULT_AUDIO_MIME: &str = "audio/mpeg";
 /// Minimum interval between progress callbacks / DB progress updates.
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 /// Allowed audio file extensions when naming cached episodes.
 const ALLOWED_AUDIO_EXTS: &[&str] = &["mp3", "m4a", "ogg", "opus", "wav", "aac", "flac", "mp4"];
+
+/// Normalize a candidate audio MIME type against a strict static `audio/*`
+/// allowlist. Strips `;...` parameters, ignores case/whitespace, and returns
+/// `None` for any non-allowlisted or malformed value (including header
+/// injection attempts with CR/LF).
+pub fn sanitize_audio_mime(candidate: Option<&str>) -> Option<&'static str> {
+    let raw = candidate?.split(';').next()?.trim();
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("audio/mpeg"),
+        "audio/mp4" | "audio/m4a" => Some("audio/mp4"),
+        "audio/x-m4a" => Some("audio/x-m4a"),
+        "audio/aac" => Some("audio/aac"),
+        "audio/ogg" | "application/ogg" => Some("audio/ogg"),
+        "audio/opus" => Some("audio/opus"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("audio/wav"),
+        "audio/flac" | "audio/x-flac" => Some("audio/flac"),
+        "audio/webm" => Some("audio/webm"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when a `Content-Type` header identifies an active web
+/// document (HTML, XHTML, SVG, XML, JS) that must never be cached as audio.
+pub fn is_active_document_mime(raw: &str) -> bool {
+    let base = raw.split(';').next().unwrap_or("").trim();
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/xml"
+            | "application/xml"
+            | "text/javascript"
+            | "application/javascript"
+    )
+}
+
+/// Map a URL's audio file extension to a static allowlisted `audio/*` MIME type.
+pub fn audio_mime_from_ext(url: &str) -> Option<&'static str> {
+    match ext_from_url(url)? {
+        "mp3" => Some("audio/mpeg"),
+        "m4a" | "mp4" => Some("audio/mp4"),
+        "ogg" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "wav" => Some("audio/wav"),
+        "aac" => Some("audio/aac"),
+        "flac" => Some("audio/flac"),
+        _ => None,
+    }
+}
+
+/// Resolve a safe, allowlisted `audio/*` MIME type from a remote HTTP
+/// `Content-Type`, an optional RSS enclosure `mime_type`, and the URL
+/// extension. Rejects active document responses (`text/html`, `image/svg+xml`,
+/// `application/xhtml+xml`, etc.) outright.
+pub fn resolve_safe_audio_mime(
+    remote_content_type: Option<&str>,
+    fallback_mime: Option<&str>,
+    url: &str,
+) -> AppResult<&'static str> {
+    if let Some(ct) = remote_content_type {
+        if is_active_document_mime(ct) {
+            return Err(AppError::other(format!(
+                "podcast download rejected active content type: {ct}"
+            )));
+        }
+    }
+    Ok(sanitize_audio_mime(remote_content_type)
+        .or_else(|| sanitize_audio_mime(fallback_mime))
+        .or_else(|| audio_mime_from_ext(url))
+        .unwrap_or(DEFAULT_AUDIO_MIME))
+}
 
 /// Derive a safe, deterministic filename for an episode inside `cache_dir`.
 pub fn episode_cache_filename(article_id: i64, url: &str, mime_type: Option<&str>) -> String {
@@ -169,8 +256,8 @@ pub fn delete_cached_episode(
 }
 
 /// Stream a podcast audio enclosure to `cache_dir` via a `.part` temp file,
-/// emitting throttled progress updates, checking `cancel`, cleaning up partial
-/// files on failure/cancellation, and atomically renaming on completion.
+/// enforcing per-hop SSRF validation with DNS pinning, an `audio/*` MIME
+/// allowlist, and a hard streaming byte limit ([`MAX_PODCAST_EPISODE_BYTES`]).
 pub async fn download_episode_to_cache<F>(
     client: &Client,
     cache_dir: &Path,
@@ -178,11 +265,42 @@ pub async fn download_episode_to_cache<F>(
     url: &str,
     mime_type: Option<&str>,
     cancel: &CancelSignal,
+    on_progress: F,
+) -> AppResult<(PathBuf, Option<String>, u64)>
+where
+    F: FnMut(PodcastDownloadProgressEvent),
+{
+    let _ = client; // Per-hop DNS-pinned client is built after validating each hop.
+    download_episode_to_cache_inner(
+        cache_dir,
+        article_id,
+        url,
+        mime_type,
+        MAX_PODCAST_EPISODE_BYTES,
+        None,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_episode_to_cache_inner<F>(
+    cache_dir: &Path,
+    article_id: i64,
+    url: &str,
+    mime_type: Option<&str>,
+    max_bytes: u64,
+    test_client: Option<&Client>,
+    cancel: &CancelSignal,
     mut on_progress: F,
 ) -> AppResult<(PathBuf, Option<String>, u64)>
 where
     F: FnMut(PodcastDownloadProgressEvent),
 {
+    // Validate initial URL before touching the filesystem.
+    let mut current_url = crate::net_guard::validate_public_url(url)?.to_string();
+
     tokio::fs::create_dir_all(cache_dir)
         .await
         .map_err(|e| AppError::other(format!("create podcast cache dir: {e}")))?;
@@ -195,11 +313,60 @@ where
     // Ensure no stale `.part` file remains before starting.
     let _ = tokio::fs::remove_file(&part_path).await;
 
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AppError::other(format!("podcast download request failed: {e}")))?;
+    let mut resp_opt: Option<(reqwest::Response, String)> = None;
+    for _hop in 0..=MAX_PODCAST_REDIRECTS {
+        if cancel.is_cancelled() {
+            return Err(AppError::code("podcastDownloadCancelled"));
+        }
+        let (parsed, resp) = if let Some(tc) = test_client {
+            let parsed = crate::net_guard::validate_public_url(&current_url)?;
+            let resp =
+                tc.get(parsed.as_str()).send().await.map_err(|e| {
+                    AppError::other(format!("podcast download request failed: {e}"))
+                })?;
+            (parsed, resp)
+        } else {
+            let (parsed, host, addrs) =
+                crate::net_guard::validate_and_resolve_public_url(&current_url).await?;
+            let hop_client = Client::builder()
+                .user_agent(crate::ingestion::fetch::USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .cookie_store(false)
+                .use_rustls_tls()
+                .connect_timeout(Duration::from_secs(15))
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .map_err(|e| AppError::other(format!("podcast download client: {e}")))?;
+            let resp = tokio::time::timeout(
+                PODCAST_RESPONSE_TIMEOUT,
+                hop_client.get(parsed.as_str()).send(),
+            )
+            .await
+            .map_err(|_| AppError::other("podcast download request timed out"))?
+            .map_err(|e| AppError::other(format!("podcast download request failed: {e}")))?;
+            (parsed, resp)
+        };
+
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| AppError::other("podcast download redirect missing Location"))?;
+            let next = parsed
+                .join(loc)
+                .map_err(|_| AppError::other("podcast download invalid redirect URL"))?;
+            current_url = crate::net_guard::validate_public_url(next.as_str())?.to_string();
+            continue;
+        }
+
+        resp_opt = Some((resp, parsed.to_string()));
+        break;
+    }
+
+    let (mut resp, final_url) =
+        resp_opt.ok_or_else(|| AppError::other("podcast download exceeded redirect limit"))?;
 
     if !resp.status().is_success() {
         return Err(AppError::other(format!(
@@ -208,15 +375,22 @@ where
         )));
     }
 
-    let resolved_mime = resp
+    let remote_ct = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| mime_type.map(str::to_string));
+        .and_then(|v| v.to_str().ok());
+    let resolved_mime =
+        Some(resolve_safe_audio_mime(remote_ct, mime_type, &final_url)?.to_string());
 
     let total_bytes = resp.content_length();
+    if let Some(len) = total_bytes {
+        if len > max_bytes {
+            return Err(AppError::other(format!(
+                "podcast episode exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+            )));
+        }
+    }
+
     let mut file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|e| AppError::other(format!("create partial podcast file: {e}")))?;
@@ -231,17 +405,31 @@ where
             return Err(AppError::code("podcastDownloadCancelled"));
         }
 
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
+        let chunk = match tokio::time::timeout(PODCAST_CHUNK_TIMEOUT, resp.chunk()).await {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(AppError::other(format!(
                     "podcast download stream error: {e}"
                 )));
             }
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::other("podcast download stream timed out"));
+            }
         };
+
+        let next_downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if next_downloaded > max_bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(AppError::other(format!(
+                "podcast episode exceeds maximum allowed size ({next_downloaded} > {max_bytes} bytes)"
+            )));
+        }
 
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
@@ -249,7 +437,7 @@ where
             return Err(AppError::other(format!("write podcast cache file: {e}")));
         }
 
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        downloaded = next_downloaded;
         if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             last_emit = Instant::now();
             let progress = total_bytes
@@ -394,5 +582,254 @@ mod tests {
         assert!(!tmp.path().join(format!("episode-{}.mp3", ids[0])).exists());
         assert!(!tmp.path().join(format!("episode-{}.mp3", ids[1])).exists());
         assert!(tmp.path().join(format!("episode-{}.mp3", ids[2])).exists());
+    }
+
+    #[test]
+    fn sanitize_and_resolve_audio_mime_enforces_allowlist() {
+        assert_eq!(
+            sanitize_audio_mime(Some("audio/mpeg; charset=binary")),
+            Some("audio/mpeg")
+        );
+        assert_eq!(
+            sanitize_audio_mime(Some("audio/x-m4a")),
+            Some("audio/x-m4a")
+        );
+        assert_eq!(sanitize_audio_mime(Some("text/html")), None);
+        assert_eq!(sanitize_audio_mime(Some("image/svg+xml")), None);
+        assert_eq!(
+            sanitize_audio_mime(Some("audio/mpeg\r\nX-Injected: 1")),
+            None
+        );
+
+        // Active document types are rejected outright.
+        assert!(resolve_safe_audio_mime(
+            Some("text/html; charset=utf-8"),
+            Some("audio/mpeg"),
+            "https://cdn.example/ep.mp3"
+        )
+        .is_err());
+        assert!(resolve_safe_audio_mime(
+            Some("image/svg+xml"),
+            Some("audio/mpeg"),
+            "https://cdn.example/ep.mp3"
+        )
+        .is_err());
+
+        // application/octet-stream falls back safely to RSS enclosure or URL extension.
+        assert_eq!(
+            resolve_safe_audio_mime(
+                Some("application/octet-stream"),
+                Some("image/svg+xml"),
+                "https://cdn.example/ep.m4a"
+            )
+            .unwrap(),
+            "audio/mp4"
+        );
+        assert_eq!(
+            resolve_safe_audio_mime(None, None, "https://cdn.example/no-ext").unwrap(),
+            "audio/mpeg"
+        );
+    }
+
+    struct LoopbackTestResolver {
+        addr: std::net::SocketAddr,
+    }
+
+    impl reqwest::dns::Resolve for LoopbackTestResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addr = self.addr;
+            Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(std::iter::once(addr));
+                Ok(iter)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn download_episode_blocks_ssrf_active_mime_and_oversized_streams() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{header, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_srv = Arc::clone(&canary_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let canary = Arc::clone(&canary_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let canary = Arc::clone(&canary);
+                        async move {
+                            match req.uri().path() {
+                                "/ssrf-marker.mp3" => {
+                                    canary.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "audio/mpeg")
+                                            .body(Full::new(Bytes::from_static(b"ID3canary")))
+                                            .unwrap(),
+                                    )
+                                }
+                                "/redirect-loopback.mp3" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(
+                                            header::LOCATION,
+                                            format!("http://{addr}/ssrf-marker.mp3"),
+                                        )
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/xss.mp3" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                        .body(Full::new(Bytes::from_static(
+                                            b"<!doctype html><script>alert(1)</script>",
+                                        )))
+                                        .unwrap(),
+                                ),
+                                "/huge.mp3" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "audio/mpeg")
+                                        .body(Full::new(Bytes::from(vec![b'A'; 4096])))
+                                        .unwrap(),
+                                ),
+                                "/octet.m4a" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                                        .body(Full::new(Bytes::from_static(b"fake-m4a-data")))
+                                        .unwrap(),
+                                ),
+                                _ => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Client::new();
+        let cancel = CancelSignal::new();
+
+        // Direct loopback & non-http schemes rejected before connecting.
+        for bad in [
+            format!("http://{addr}/ssrf-marker.mp3"),
+            "http://[::1]/ep.mp3".to_string(),
+            "file:///etc/passwd".to_string(),
+        ] {
+            let res = download_episode_to_cache(
+                &client,
+                tmp.path(),
+                101,
+                &bad,
+                Some("audio/mpeg"),
+                &cancel,
+                |_| {},
+            )
+            .await;
+            assert!(res.is_err(), "expected {bad} to fail");
+        }
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        let test_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+
+        // 302 redirect to loopback is blocked with 0 canary hits.
+        let redir_url = format!(
+            "http://cdn.example.test:{}/redirect-loopback.mp3",
+            addr.port()
+        );
+        assert!(download_episode_to_cache_inner(
+            tmp.path(),
+            102,
+            &redir_url,
+            Some("audio/mpeg"),
+            1024 * 1024,
+            Some(&test_client),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .is_err());
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        // text/html response is rejected.
+        let xss_url = format!("http://cdn.example.test:{}/xss.mp3", addr.port());
+        assert!(download_episode_to_cache_inner(
+            tmp.path(),
+            103,
+            &xss_url,
+            Some("audio/mpeg"),
+            1024 * 1024,
+            Some(&test_client),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .is_err());
+
+        // Oversized response is rejected and leaves no .part file.
+        let huge_url = format!("http://cdn.example.test:{}/huge.mp3", addr.port());
+        assert!(download_episode_to_cache_inner(
+            tmp.path(),
+            104,
+            &huge_url,
+            Some("audio/mpeg"),
+            1024,
+            Some(&test_client),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .is_err());
+        assert!(!tmp.path().join("episode-104.mp3.part").exists());
+
+        // application/octet-stream with malicious RSS fallback normalizes by extension.
+        let octet_url = format!("http://cdn.example.test:{}/octet.m4a", addr.port());
+        let (_, mime, len) = download_episode_to_cache_inner(
+            tmp.path(),
+            105,
+            &octet_url,
+            Some("image/svg+xml"),
+            1024 * 1024,
+            Some(&test_client),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("octet-stream m4a should succeed");
+        assert_eq!(mime.as_deref(), Some("audio/mp4"));
+        assert_eq!(len, 13);
+
+        server.abort();
     }
 }

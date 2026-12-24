@@ -20,8 +20,7 @@ use crate::ai_pipelines::{
 };
 use crate::commands::{
     extract_fulltext_with_state, load_ai_config, mark_all_read, mark_read, mark_starred,
-    referer_candidates, summary_system_prompt, summary_user_turn, translate_target_lang, IMAGE_UA,
-    MAX_IMAGE_BYTES,
+    summary_system_prompt, summary_user_turn, translate_target_lang,
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
@@ -34,15 +33,25 @@ use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use papr_core::http_server::{serve_http1, Http1ServerConfig};
+use papr_core::ingestion::image::fetch_public_image_bytes;
+#[cfg(test)]
+use papr_core::ingestion::image::fetch_public_image_bytes_with_client;
+#[cfg(test)]
+use papr_core::net_guard::{
+    is_global_ip, validate_public_url, validate_resolved_addrs, PublicDnsResolver,
+};
+use papr_core::podcast_downloads::{sanitize_audio_mime, DEFAULT_AUDIO_MIME};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(any(not(unix), test))]
+use std::net::IpAddr;
 #[cfg(not(unix))]
 use std::net::UdpSocket;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpListener;
@@ -51,7 +60,6 @@ use tokio::sync::watch;
 pub const DEFAULT_PORT: u16 = 14320;
 const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 const PAIR_CODE_TTL: Duration = Duration::from_secs(600);
-const MAX_IMAGE_REDIRECTS: usize = 5;
 /// Concurrent connections kept alive for the phone; extra sockets are dropped
 /// immediately instead of piling up tasks inside the desktop process.
 const MAX_CONNECTIONS: usize = 64;
@@ -529,195 +537,6 @@ fn consume_pair_code(app: &AppHandle, code: &str) -> bool {
         }
     }
     false
-}
-
-fn is_global_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            !v4.is_loopback()
-                && !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_multicast()
-                && !v4.is_broadcast()
-                && !v4.is_unspecified()
-                && !(a == 100 && (64..=127).contains(&b))
-                && !(a == 192 && b == 0)
-        }
-        IpAddr::V6(v6) => {
-            // `::ffff:127.0.0.1` and friends are loopback/private in disguise;
-            // judge them by the embedded IPv4 address, not by IPv6 flags.
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_global_ip(IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            !v6.is_loopback()
-                && !v6.is_multicast()
-                && !v6.is_unspecified()
-                && (seg0 & 0xfe00) != 0xfc00
-                && (seg0 & 0xffc0) != 0xfe80
-        }
-    }
-}
-
-fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<(), std::io::Error> {
-    if addrs.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "No addresses resolved for image host",
-        ));
-    }
-    for addr in addrs {
-        if !is_global_ip(addr.ip()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Resolved private IP blocked",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Custom DNS resolver for the shared LAN image-proxy client that rejects
-/// empty answers and any non-global IP (loopback, private, link-local, CGNAT,
-/// IPv4-mapped IPv6) before hyper opens a socket.
-struct PublicDnsResolver;
-
-impl reqwest::dns::Resolve for PublicDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            validate_resolved_addrs(&addrs)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
-fn shared_image_client() -> AppResult<&'static reqwest::Client> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    let res = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            // `PublicDnsResolver` only validates DNS answers resolved inside
-            // this process; an HTTP proxy from the environment would re-resolve
-            // the host elsewhere, so proxied images must connect directly.
-            .no_proxy()
-            .cookie_store(false)
-            .dns_resolver(Arc::new(PublicDnsResolver))
-            .build()
-            .map_err(|e| format!("image client: {e}"))
-    });
-    match res {
-        Ok(client) => Ok(client),
-        Err(msg) => Err(AppError::other(msg.clone())),
-    }
-}
-
-/// Validates that an image URL uses `http`/`https`, is not a local hostname,
-/// and (for literal IPs, which bypass `reqwest::dns::Resolve` in hyper) refers
-/// to a globally routable IP address.
-fn validate_public_url(raw: &str) -> AppResult<url::Url> {
-    let parsed = url::Url::parse(raw).map_err(|_| AppError::other("Invalid image URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AppError::other("Unsupported image URL scheme"));
-    }
-    match parsed.host() {
-        None => return Err(AppError::other("Image URL missing host")),
-        Some(url::Host::Ipv4(v4)) => {
-            if !is_global_ip(IpAddr::V4(v4)) {
-                return Err(AppError::other("Private IP image URL blocked"));
-            }
-        }
-        Some(url::Host::Ipv6(v6)) => {
-            if !is_global_ip(IpAddr::V6(v6)) {
-                return Err(AppError::other("Private IP image URL blocked"));
-            }
-        }
-        Some(url::Host::Domain(domain)) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-                return Err(AppError::other("Localhost image URL blocked"));
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-/// SSRF-safe image proxy fetch: disables automatic redirects, validates each
-/// hop URL before sending through a shared `reqwest::Client` whose DNS
-/// resolver pins to globally routable IPs, and streams chunks up to
-/// `MAX_IMAGE_BYTES`.
-async fn fetch_public_image_bytes(raw_url: &str, page_url: Option<&str>) -> AppResult<Vec<u8>> {
-    let client = shared_image_client()?;
-    fetch_public_image_bytes_with_client(client, raw_url, page_url).await
-}
-
-async fn fetch_public_image_bytes_with_client(
-    client: &reqwest::Client,
-    raw_url: &str,
-    page_url: Option<&str>,
-) -> AppResult<Vec<u8>> {
-    let mut current_url = raw_url.to_string();
-    for _hop in 0..=MAX_IMAGE_REDIRECTS {
-        let parsed = validate_public_url(&current_url)?;
-
-        let mut redirected_to: Option<String> = None;
-        let mut last_err = AppError::code("badImageUrl");
-        for referer in referer_candidates(parsed.as_str(), page_url) {
-            let mut req = client.get(parsed.as_str()).header("User-Agent", IMAGE_UA);
-            if let Some(r) = &referer {
-                req = req.header("Referer", r.as_str());
-            }
-            let mut resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e.into();
-                    break;
-                }
-            };
-            if resp.status().is_redirection() {
-                let loc = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| AppError::other("Redirect missing Location"))?;
-                let next = parsed
-                    .join(loc)
-                    .map_err(|_| AppError::other("Invalid redirect URL"))?;
-                redirected_to = Some(next.to_string());
-                break;
-            }
-            if !resp.status().is_success() {
-                last_err = AppError::other(format!("HTTP {}", resp.status()));
-                continue;
-            }
-            if resp.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
-                return Err(AppError::code("imageTooLarge"));
-            }
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp.chunk().await? {
-                if buf.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
-                    return Err(AppError::code("imageTooLarge"));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            return Ok(buf);
-        }
-
-        if let Some(next_url) = redirected_to {
-            current_url = next_url;
-            continue;
-        }
-        return Err(last_err);
-    }
-    Err(AppError::other("Too many image redirects"))
 }
 
 // ─────────────────────────── HTTP routing ───────────────────────────
@@ -1945,6 +1764,8 @@ pub(crate) async fn serve_cached_audio_file(
     };
     let total_len = meta.len();
 
+    let safe_mime = sanitize_audio_mime(Some(mime_type)).unwrap_or(DEFAULT_AUDIO_MIME);
+
     let (status, start, end) = match range_header {
         Some(raw) => match parse_byte_range(raw, total_len) {
             Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
@@ -1954,20 +1775,42 @@ pub(crate) async fn serve_cached_audio_file(
                     .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    )
                     .body(Full::new(Bytes::new()))
-                    .unwrap();
+                    .unwrap_or_else(|_| {
+                        text_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "text/plain",
+                            "Failed to build audio response",
+                        )
+                    });
             }
         },
         None => {
             if total_len == 0 {
                 return Response::builder()
                     .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, mime_type)
+                    .header(header::CONTENT_TYPE, safe_mime)
                     .header(header::CONTENT_LENGTH, "0")
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    )
                     .body(Full::new(Bytes::new()))
-                    .unwrap();
+                    .unwrap_or_else(|_| {
+                        text_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "text/plain",
+                            "Failed to build audio response",
+                        )
+                    });
             }
             (StatusCode::OK, 0, total_len - 1)
         }
@@ -2007,11 +1850,16 @@ pub(crate) async fn serve_cached_audio_file(
 
     let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::CONTENT_TYPE, safe_mime)
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "private, max-age=3600")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        );
 
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(
@@ -2020,7 +1868,13 @@ pub(crate) async fn serve_cached_audio_file(
         );
     }
 
-    builder.body(Full::new(body_bytes)).unwrap()
+    builder.body(Full::new(body_bytes)).unwrap_or_else(|_| {
+        text_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            "Failed to build audio response",
+        )
+    })
 }
 
 async fn serve_podcast_media_by_article_id(
@@ -3057,6 +2911,25 @@ mod tests {
         let oob = serve_cached_audio_file(&path, "audio/mpeg", Some("bytes=99-120"), false).await;
         assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
+        // Stored XSS hardening: malicious/malformed mime_type falls back to audio/mpeg
+        // with nosniff + sandbox CSP headers and never panics.
+        for bad_mime in ["text/html", "image/svg+xml", "audio/mpeg\r\nX-Injected: 1"] {
+            let resp = serve_cached_audio_file(&path, bad_mime, None, false).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "audio/mpeg"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(
+                resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+                "default-src 'none'; sandbox"
+            );
+        }
+
         let _ = std::fs::remove_file(&path);
     }
 
@@ -3423,5 +3296,34 @@ mod tests {
             "expected all 20 sequential image fetches to reuse 1 TCP connection"
         );
         server.abort();
+    }
+
+    #[test]
+    fn is_global_ip_blocks_extended_iana_special_purpose_ranges() {
+        for raw in [
+            "0.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "fec0::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "::127.0.0.1",
+            "100::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_global_ip(ip), "expected {raw} to be blocked");
+        }
+        for raw in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_global_ip(ip), "expected {raw} to be allowed");
+        }
     }
 }

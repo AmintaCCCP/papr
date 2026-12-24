@@ -1433,7 +1433,7 @@ pub async fn rsshub_test_route(
 
     // Loopback fetch — never through a configured proxy (see `loopback_client`).
     let client = rsshub::engine::loopback_client().clone();
-    let (bytes, _ct, _final) = fetch::get(&client, &url).await.map_err(|e| {
+    let (bytes, _ct, _final) = fetch::get_loopback(&client, &url).await.map_err(|e| {
         log::warn!("rsshub test route {route}: {e}");
         AppError::code(rsshub::engine::CODE_ROUTE_FETCH)
     })?;
@@ -1494,10 +1494,12 @@ async fn add_rsshub_feed(
 
     // Loopback fetch — never through a configured proxy (see `loopback_client`).
     let client = rsshub::engine::loopback_client().clone();
-    let (bytes, _ct, _final) = fetch::get(&client, &fetch_url).await.map_err(|e| {
-        log::warn!("rsshub add {route}: {e}");
-        AppError::code(rsshub::engine::CODE_ROUTE_FETCH)
-    })?;
+    let (bytes, _ct, _final) = fetch::get_loopback(&client, &fetch_url)
+        .await
+        .map_err(|e| {
+            log::warn!("rsshub add {route}: {e}");
+            AppError::code(rsshub::engine::CODE_ROUTE_FETCH)
+        })?;
     engine.touch().await;
     let parsed = parse::parse_feed(&bytes, &fetch_url)
         .map_err(|_| AppError::code(rsshub::engine::CODE_ROUTE_FETCH))?;
@@ -1827,7 +1829,7 @@ fn normalized_discovery_candidate(query: &str) -> Option<DiscoveryResult> {
 /// returned — so a typo or an offline site does not break discovery.
 #[tauri::command]
 pub async fn search_feed_directory(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     query: String,
     lang: String,
 ) -> AppResult<Vec<DiscoveryResult>> {
@@ -1840,18 +1842,19 @@ pub async fn search_feed_directory(
             results.push(candidate);
         } else {
             let target = discovery::normalize_query_url(&query);
-            let client = state.http();
-            if let Ok((bytes, ct, final_url)) = fetch::get(&client, &target).await {
-                if parse::looks_like_feed(&bytes) {
-                    // The pasted URL is itself a feed — surface it directly.
-                    let title = parse::parse_feed(&bytes, &final_url)
-                        .ok()
-                        .and_then(|p| p.title);
-                    results.push(DiscoveryResult::from_scrape(final_url, title));
-                } else {
-                    let html = fetch::decode_html(&bytes, ct.as_deref());
-                    for feed_url in parse::discover_feeds(&html, &final_url) {
-                        results.push(DiscoveryResult::from_scrape(feed_url, None));
+            if papr_core::net_guard::validate_public_url(&target).is_ok() {
+                if let Ok((bytes, ct, final_url)) = fetch::get_public(&target).await {
+                    if parse::looks_like_feed(&bytes) {
+                        // The pasted URL is itself a feed — surface it directly.
+                        let title = parse::parse_feed(&bytes, &final_url)
+                            .ok()
+                            .and_then(|p| p.title);
+                        results.push(DiscoveryResult::from_scrape(final_url, title));
+                    } else {
+                        let html = fetch::decode_html(&bytes, ct.as_deref());
+                        for feed_url in parse::discover_feeds(&html, &final_url) {
+                            results.push(DiscoveryResult::from_scrape(feed_url, None));
+                        }
                     }
                 }
             }
@@ -2122,6 +2125,9 @@ pub async fn edit_feed_url(
             Ok(())
         })
         .await?;
+
+    // Reject non-http(s) schemes and non-global literal hosts before fetching.
+    papr_core::net_guard::validate_public_url(&url)?;
 
     // Validate the new address before writing: fetch, auto-discover on an
     // HTML page, parse. Any failure leaves the feed untouched on the old URL.
@@ -2652,7 +2658,7 @@ async fn extract_fulltext_with_options(
         youtube::fetch_and_extract_transcript(&http, &url, preferred_lang.as_deref()).await?
     } else {
         let url = url.ok_or_else(|| AppError::code("noArticleUrl"))?;
-        let (bytes, ct, final_url) = fetch::get(&http, &url).await?;
+        let (bytes, ct, final_url) = fetch::get_public(&url).await?;
         // Decode in the page's declared charset — a non-UTF-8 page (Shift-JIS,
         // GBK, ISO-8859-1, …) would otherwise become mojibake before Readability.
         let html = fetch::decode_html(&bytes, ct.as_deref());
@@ -3262,82 +3268,22 @@ pub async fn cancel_podcast_asr(state: State<'_, AppState>, run_id: String) -> A
 
 // ─────────────────────────── image download ───────────────────────────
 
-/// A mainstream browser User-Agent. Some image hosts gate on it in addition to
-/// the `Referer`; sending a browser UA (and no Referer) mirrors what the webview
-/// itself does when it renders the image, so a save succeeds wherever the inline
-/// render did.
-pub(crate) const IMAGE_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-    AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+/// Upper bound on a saved image, re-exported from [`papr_core::ingestion::image`].
+pub(crate) const MAX_IMAGE_BYTES: u64 = papr_core::ingestion::image::MAX_IMAGE_BYTES;
 
-/// Upper bound on a saved image, so a hostile or mistyped URL can't balloon
-/// memory. Well above any real article image.
-pub(crate) const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+#[cfg(test)]
+use papr_core::ingestion::image::referer_candidates;
 
-/// The `Referer` values to try, in order, when fetching an image. Hotlink
-/// protection cuts both ways: blacklist hosts (`*.sinaimg.cn`) 403 a foreign
-/// Referer but serve a bare request, while others (`cdnfile.sspai.com`) 403 a
-/// bare request and demand a Referer be present; strict whitelist CDNs accept
-/// only their own site — which the article URL satisfies. No single value
-/// works everywhere, so the fetch walks this chain until one succeeds.
-pub(crate) fn referer_candidates(image_url: &str, page_url: Option<&str>) -> Vec<Option<String>> {
-    let mut out = vec![None];
-    if let Ok(u) = Url::parse(image_url) {
-        let origin = u.origin().ascii_serialization();
-        if origin != "null" {
-            out.push(Some(format!("{origin}/")));
-        }
-    }
-    if let Some(p) = page_url {
-        if (p.starts_with("http://") || p.starts_with("https://")) && Url::parse(p).is_ok() {
-            let candidate = Some(p.to_string());
-            if !out.contains(&candidate) {
-                out.push(candidate);
-            }
-        }
-    }
-    out
-}
-
-/// Fetch a feed image's bytes.
-///
-/// Done in Rust rather than via the webview so the request's `Referer` can be
-/// controlled: it walks [`referer_candidates`] (none → image origin → article
-/// URL) until the host serves the image, which covers both blacklist- and
-/// whitelist-style hotlink protection. `page_url` is the article's link, used
-/// as the final candidate. Transport errors abort the chain — a different
-/// Referer can't fix an unreachable host — only HTTP status errors advance it.
+/// Fetch a feed image's bytes through the shared SSRF-safe public image
+/// fetcher (disables automatic redirects and cookies, validates every hop
+/// against [`papr_core::net_guard`], pins DNS, walks `referer_candidates`, and
+/// enforces [`MAX_IMAGE_BYTES`]).
 pub(crate) async fn fetch_image_bytes(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     url: &str,
     page_url: Option<&str>,
 ) -> AppResult<Vec<u8>> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(AppError::code("badImageUrl"));
-    }
-    let mut last_err = AppError::code("badImageUrl");
-    for referer in referer_candidates(url, page_url) {
-        let mut req = http.get(url).header("User-Agent", IMAGE_UA);
-        if let Some(r) = &referer {
-            req = req.header("Referer", r.as_str());
-        }
-        match req.send().await?.error_for_status() {
-            Err(e) => last_err = e.into(),
-            Ok(mut resp) => {
-                if resp.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
-                    return Err(AppError::code("imageTooLarge"));
-                }
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.chunk().await? {
-                    if buf.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
-                        return Err(AppError::code("imageTooLarge"));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                return Ok(buf);
-            }
-        }
-    }
-    Err(last_err)
+    papr_core::ingestion::image::fetch_public_image_bytes(url, page_url).await
 }
 
 fn image_bytes_response(bytes: Vec<u8>) -> Response {
@@ -3345,8 +3291,9 @@ fn image_bytes_response(bytes: Vec<u8>) -> Response {
 }
 
 /// Fetch an image's bytes, serving from the bounded on-disk media cache on hit
-/// and persisting newly downloaded bytes on miss while keeping the existing
-/// `referer_candidates` fallback and `MAX_IMAGE_BYTES` check.
+/// and persisting newly downloaded bytes on miss while keeping the SSRF-safe
+/// public image fetcher, `referer_candidates` fallback, and `MAX_IMAGE_BYTES`
+/// check.
 pub(crate) async fn fetch_image_bytes_cached(
     state: &AppState,
     url: &str,
@@ -3355,6 +3302,7 @@ pub(crate) async fn fetch_image_bytes_cached(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(AppError::code("badImageUrl"));
     }
+    papr_core::net_guard::validate_public_url(url)?;
 
     let cache = state.media_cache.clone();
     let url_for_get = url.to_string();

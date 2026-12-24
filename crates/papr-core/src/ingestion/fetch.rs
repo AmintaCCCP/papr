@@ -4,91 +4,25 @@
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::models::FeedErrorClass;
+use crate::net_guard::{
+    is_same_origin, validate_and_resolve_public_url, validate_public_url, UserEndpointDnsResolver,
+};
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{Client, StatusCode};
 use rusqlite::Connection;
-use std::collections::HashMap;
 use std::error::Error as StdError;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
-struct RedirectTrack {
-    /// Latest permanent (`301`/`308`) target along the contiguous permanent
-    /// prefix starting from the original request URL.
-    target: Option<String>,
-    /// Set to `false` once a non-permanent (`302`/`303`/`307`) hop is seen so
-    /// subsequent hops after a temporary redirect do not overwrite `target`.
-    prefix_permanent: bool,
-}
-
-static PERMANENT_REDIRECTS: LazyLock<Mutex<HashMap<String, RedirectTrack>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-const MAX_REDIRECT_TRACK_ENTRIES: usize = 512;
-
-fn canonical_redirect_key(url: &str) -> String {
-    url::Url::parse(url)
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| url.to_string())
-}
-
-fn clear_permanent_redirect(url: &str) {
-    let key = canonical_redirect_key(url);
-    if let Ok(mut map) = PERMANENT_REDIRECTS.lock() {
-        map.remove(&key);
-    }
-}
-
-fn take_permanent_redirect(url: &str) -> Option<String> {
-    let key = canonical_redirect_key(url);
-    let target = PERMANENT_REDIRECTS
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&key))
-        .and_then(|track| track.target)?;
-    if target == key || target == url {
-        None
-    } else {
-        Some(target)
-    }
-}
+/// Maximum number of HTTP redirects followed manually per request.
+const MAX_REDIRECTS: usize = 10;
 
 /// Build the redirect policy used by Papr's feed HTTP client.
 ///
-/// Mirrors `reqwest`'s default 10-hop limit while recording contiguous
-/// permanent (`301`/`308`) redirect targets keyed by the initial request URL
-/// so `conditional_get` can heal moved feed URLs without extra round-trips.
+/// Always disables automatic redirects so every hop is manually validated
+/// against [`crate::net_guard`] before connecting.
 pub fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
-        }
-        if let Some(origin) = attempt.previous().first() {
-            let status = attempt.status();
-            let is_permanent =
-                status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::PERMANENT_REDIRECT;
-            let target_url = attempt.url();
-            let valid_http = matches!(target_url.scheme(), "http" | "https");
-            if let Ok(mut map) = PERMANENT_REDIRECTS.lock() {
-                if map.len() >= MAX_REDIRECT_TRACK_ENTRIES && !map.contains_key(origin.as_str()) {
-                    map.clear();
-                }
-                let entry = map
-                    .entry(origin.as_str().to_string())
-                    .or_insert(RedirectTrack {
-                        target: None,
-                        prefix_permanent: true,
-                    });
-                if entry.prefix_permanent && is_permanent && valid_http {
-                    entry.target = Some(target_url.as_str().to_string());
-                } else {
-                    entry.prefix_permanent = false;
-                }
-            }
-        }
-        attempt.follow()
-    })
+    reqwest::redirect::Policy::none()
 }
 
 /// Classify an HTTP status code into a structured [`FeedErrorClass`].
@@ -218,7 +152,7 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
         .cookie_store(true)
-        .redirect(redirect_policy())
+        .redirect(reqwest::redirect::Policy::none())
         // rustls, not the platform TLS stack (native-tls → Security.framework
         // on macOS): several feed hosts drop or reject Security.framework's
         // handshake while every other client connects — sindresorhus.com
@@ -231,12 +165,28 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10));
 
+    // This is the shared application client: besides untrusted fetches (which
+    // validate every URL through `validate_fetch_url` / `get_public` before
+    // sending), it also carries user-configured endpoints such as local
+    // Ollama/LM Studio servers and self-hosted integrations, where `localhost`
+    // is a legitimate target. `UserEndpointDnsResolver` still blocks all other
+    // local names and non-loopback answers.
     match proxy {
-        "system" | "" => {}
-        "none" => builder = builder.no_proxy(),
+        "system" | "" => {
+            builder = builder.dns_resolver(Arc::new(UserEndpointDnsResolver));
+        }
+        "none" => {
+            builder = builder
+                .no_proxy()
+                .dns_resolver(Arc::new(UserEndpointDnsResolver));
+        }
         custom => {
             if let Ok(p) = reqwest::Proxy::all(custom) {
                 builder = builder.proxy(p);
+            } else {
+                builder = builder
+                    .no_proxy()
+                    .dns_resolver(Arc::new(UserEndpointDnsResolver));
             }
         }
     }
@@ -895,31 +845,212 @@ fn inside_js_string_or_comment(script: &str, idx: usize) -> bool {
     state != Js::Code
 }
 
+static TEST_LOOPBACK_ADDRS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::net::SocketAddr>>,
+> = std::sync::OnceLock::new();
+
+/// RAII guard that permits `fetch::get` / `fetch::conditional_get` to connect
+/// to a single ephemeral `127.0.0.1:<port>` mock server socket in tests.
+/// Production code never calls [`allow_test_loopback_addr`], so the set is
+/// permanently empty outside tests.
+#[doc(hidden)]
+pub struct LoopbackTestGuard(std::net::SocketAddr);
+
+impl Drop for LoopbackTestGuard {
+    fn drop(&mut self) {
+        if let Some(set) = TEST_LOOPBACK_ADDRS.get() {
+            if let Ok(mut guard) = set.lock() {
+                guard.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Register a single ephemeral loopback `SocketAddr` for local mock HTTP tests.
+#[doc(hidden)]
+pub fn allow_test_loopback_addr(addr: std::net::SocketAddr) -> LoopbackTestGuard {
+    let set =
+        TEST_LOOPBACK_ADDRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        guard.insert(addr);
+    }
+    LoopbackTestGuard(addr)
+}
+
+fn is_allowed_test_loopback(parsed: &url::Url) -> bool {
+    let Some(set) = TEST_LOOPBACK_ADDRS.get() else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(url::Host::Ipv4(v4)) = parsed.host() else {
+        return false;
+    };
+    if !v4.is_loopback() {
+        return false;
+    }
+    let Some(port) = parsed.port() else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port);
+    set.lock().map(|g| g.contains(&addr)).unwrap_or(false)
+}
+
+fn validate_fetch_url(raw: &str) -> AppResult<url::Url> {
+    if let Ok(parsed) = url::Url::parse(raw) {
+        if is_allowed_test_loopback(&parsed) {
+            return Ok(parsed);
+        }
+    }
+    validate_public_url(raw)
+}
+
+/// Manually follow HTTP redirects (up to [`MAX_REDIRECTS`] hops), validating
+/// every hop via [`validate_public_url`] before sending. Preserves conditional
+/// and cookie headers on same-origin redirects and strips them on cross-origin
+/// redirects. Tracks contiguous permanent (`301`/`308`) redirects.
+async fn send_public_get_with_redirects(
+    client: &Client,
+    initial_url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    cookies: &[(String, String)],
+) -> AppResult<(reqwest::Response, String, Option<String>)> {
+    let origin_parsed = validate_fetch_url(initial_url)?;
+    let initial_canonical = origin_parsed.to_string();
+    let mut current_parsed = origin_parsed.clone();
+    let mut send_conditional = true;
+    let mut send_cookies = true;
+    let mut permanent_redirect: Option<String> = None;
+    let mut prefix_permanent = true;
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let mut req = client.get(current_parsed.as_str());
+        if send_conditional {
+            if let Some(e) = etag {
+                req = req.header(IF_NONE_MATCH, e);
+            }
+            if let Some(lm) = last_modified {
+                req = req.header(IF_MODIFIED_SINCE, lm);
+            }
+        }
+        if send_cookies && !cookies.is_empty() {
+            let header = cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            req = req.header(reqwest::header::COOKIE, header);
+        }
+
+        let resp = req.send().await?;
+        if resp.status().is_redirection() {
+            let status = resp.status();
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
+            let next_raw = current_parsed
+                .join(loc)
+                .map_err(|_| AppError::other("Invalid redirect URL"))?;
+            let next_parsed = validate_fetch_url(next_raw.as_str())?;
+
+            let is_permanent =
+                status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::PERMANENT_REDIRECT;
+            if prefix_permanent && is_permanent {
+                permanent_redirect = Some(next_parsed.to_string());
+            } else {
+                prefix_permanent = false;
+            }
+
+            if !is_same_origin(&origin_parsed, &next_parsed) {
+                send_conditional = false;
+                send_cookies = false;
+            }
+            current_parsed = next_parsed;
+            continue;
+        }
+
+        let final_url = current_parsed.to_string();
+        let healed = permanent_redirect.filter(|t| t != &initial_canonical && t != initial_url);
+        return Ok((resp, final_url, healed));
+    }
+
+    Err(AppError::other("Too many redirects"))
+}
+
+/// Send a single-hop DNS-pinned GET request (no automatic redirects, no env
+/// proxy, pinned via `resolve_to_addrs`) and manually follow up to
+/// [`MAX_REDIRECTS`] hops, re-validating and re-pinning every hop.
+async fn send_pinned_public_get(
+    initial_url: &str,
+    cookies: &[(String, String)],
+) -> AppResult<(reqwest::Response, String)> {
+    let (origin_parsed, _, _) = validate_and_resolve_public_url(initial_url).await?;
+    let mut current_url = origin_parsed.to_string();
+    let mut send_cookies = true;
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let (parsed, host, addrs) = validate_and_resolve_public_url(&current_url).await?;
+        let pinned_client = Client::builder()
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .cookie_store(false)
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| AppError::other(format!("pinned client: {e}")))?;
+
+        let mut req = pinned_client.get(parsed.as_str());
+        if send_cookies && !cookies.is_empty() {
+            let header = cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            req = req.header(reqwest::header::COOKIE, header);
+        }
+
+        let resp = req.send().await?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
+            let next_raw = parsed
+                .join(loc)
+                .map_err(|_| AppError::other("Invalid redirect URL"))?;
+            let next_parsed = validate_public_url(next_raw.as_str())?;
+            if !is_same_origin(&origin_parsed, &next_parsed) {
+                send_cookies = false;
+            }
+            current_url = next_parsed.to_string();
+            continue;
+        }
+        return Ok((resp, parsed.to_string()));
+    }
+
+    Err(AppError::other("Too many redirects"))
+}
+
 /// Follow one anti-bot challenge redirect: re-GET the target URL with the
 /// same client (its cookie jar carries whatever the challenge response set)
 /// and any cookies the challenge's script computes, and return the second
-/// response untouched. One hop only — if the target is itself a challenge
-/// page it is returned as-is rather than looping.
-///
-/// The computed cookies travel as an explicit `Cookie` header — reqwest's
-/// jar only fills the header in when the request doesn't already carry one,
-/// so the explicit values win.
+/// response untouched. Every hop is validated via [`validate_public_url`].
 async fn follow_challenge(
     client: &Client,
     target: &str,
     cookies: &[(String, String)],
-) -> AppResult<reqwest::Response> {
-    let mut req = client.get(target);
-    if !cookies.is_empty() {
-        let header = cookies
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        req = req.header(reqwest::header::COOKIE, header);
-    }
-    let resp = req.send().await?;
-    Ok(resp.error_for_status()?)
+) -> AppResult<(reqwest::Response, String)> {
+    let (resp, final_url, _) =
+        send_public_get_with_redirects(client, target, None, None, cookies).await?;
+    Ok((resp.error_for_status()?, final_url))
 }
 
 /// Conditional GET. Sends `If-None-Match`/`If-Modified-Since` when we have them.
@@ -929,26 +1060,12 @@ pub async fn conditional_get(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> AppResult<Fetched> {
-    let mut req = client.get(url);
-    if let Some(e) = etag {
-        req = req.header(IF_NONE_MATCH, e);
-    }
-    if let Some(lm) = last_modified {
-        req = req.header(IF_MODIFIED_SINCE, lm);
-    }
-
-    clear_permanent_redirect(url);
-    let resp = req.send().await?;
-    let permanent_redirect = take_permanent_redirect(url);
+    let (resp, final_url, permanent_redirect) =
+        send_public_get_with_redirects(client, url, etag, last_modified, &[]).await?;
     if resp.status() == StatusCode::NOT_MODIFIED {
         return Ok(Fetched::NotModified { permanent_redirect });
     }
     let resp = resp.error_for_status()?;
-    // Resolve the challenge target against the *final* URL, not the request
-    // URL — the feed host may have HTTP-redirected along the way, and a
-    // relative `location.replace('?token=…')` only means what a browser
-    // thinks it means at the document's own address.
-    let final_url = resp.url().to_string();
     let header = |name: reqwest::header::HeaderName| {
         resp.headers()
             .get(&name)
@@ -963,8 +1080,7 @@ pub async fn conditional_get(
     // and serve whatever comes back (with the second response's revalidation
     // headers).
     if let Some(hop) = js_redirect_target(&bytes, &final_url) {
-        let resp = follow_challenge(client, &hop.target, &hop.cookies).await?;
-        let doc_url = resp.url().to_string();
+        let (resp, doc_url) = follow_challenge(client, &hop.target, &hop.cookies).await?;
         let read_header = |name: reqwest::header::HeaderName| {
             resp.headers()
                 .get(&name)
@@ -988,6 +1104,84 @@ pub async fn conditional_get(
         etag,
         last_modified,
     })
+}
+
+/// Ensure a loopback engine URL strictly targets `http://127.0.0.1:<port>/...`.
+fn validate_loopback_engine_url(raw: &str) -> AppResult<url::Url> {
+    let parsed = url::Url::parse(raw).map_err(|_| AppError::other("Invalid loopback URL"))?;
+    if parsed.scheme() != "http" {
+        return Err(AppError::other("Loopback engine URL must use http"));
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) if v4.is_loopback() => Ok(parsed),
+        _ => Err(AppError::other("Loopback engine URL must target 127.0.0.1")),
+    }
+}
+
+/// Conditional GET exclusively for the trusted local RSSHub Bun engine on
+/// `127.0.0.1`. Kept strictly isolated from public feed fetching.
+pub async fn conditional_get_loopback(
+    client: &Client,
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> AppResult<Fetched> {
+    let parsed = validate_loopback_engine_url(url)?;
+    let mut req = client.get(parsed.as_str());
+    if let Some(e) = etag {
+        req = req.header(IF_NONE_MATCH, e);
+    }
+    if let Some(lm) = last_modified {
+        req = req.header(IF_MODIFIED_SINCE, lm);
+    }
+    let resp = req.send().await?;
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        return Ok(Fetched::NotModified {
+            permanent_redirect: None,
+        });
+    }
+    if resp.status().is_redirection() {
+        return Err(AppError::other("Loopback fetch refused redirect"));
+    }
+    let resp = resp.error_for_status()?;
+    let final_url = resp.url().to_string();
+    let header = |name: reqwest::header::HeaderName| {
+        resp.headers()
+            .get(&name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    };
+    let etag = header(ETAG);
+    let last_modified = header(LAST_MODIFIED);
+    let bytes = read_capped(resp).await?;
+    Ok(Fetched::Body {
+        bytes,
+        doc_url: final_url,
+        permanent_redirect: None,
+        etag,
+        last_modified,
+    })
+}
+
+/// Plain GET exclusively for the trusted local RSSHub Bun engine on `127.0.0.1`.
+pub async fn get_loopback(
+    client: &Client,
+    url: &str,
+) -> AppResult<(Vec<u8>, Option<String>, String)> {
+    let parsed = validate_loopback_engine_url(url)?;
+    let resp = client.get(parsed.as_str()).send().await?;
+    if resp.status().is_redirection() {
+        return Err(AppError::other("Loopback fetch refused redirect"));
+    }
+    let resp = resp.error_for_status()?;
+    let final_url = resp.url().to_string();
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let bytes = read_capped(resp).await?;
+    Ok((bytes, content_type, final_url))
 }
 
 /// Pull the `charset` parameter out of a `Content-Type` header value, e.g.
@@ -1074,10 +1268,11 @@ pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
 }
 
 /// Plain GET returning `(body, content_type, final_url)` — used for feed
-/// auto-discovery and full-text article extraction.
+/// auto-discovery and full-text article extraction. Validates every hop via
+/// [`validate_public_url`] and follows redirects manually.
 pub async fn get(client: &Client, url: &str) -> AppResult<(Vec<u8>, Option<String>, String)> {
-    let resp = client.get(url).send().await?.error_for_status()?;
-    let final_url = resp.url().to_string();
+    let (resp, final_url, _) = send_public_get_with_redirects(client, url, None, None, &[]).await?;
+    let resp = resp.error_for_status()?;
     let content_type = resp
         .headers()
         .get(CONTENT_TYPE)
@@ -1088,8 +1283,44 @@ pub async fn get(client: &Client, url: &str) -> AppResult<(Vec<u8>, Option<Strin
     // once (with the challenge's computed cookies, if any) and surface the
     // second response's body, type and final URL.
     if let Some(hop) = js_redirect_target(&bytes, &final_url) {
-        let resp = follow_challenge(client, &hop.target, &hop.cookies).await?;
-        let final_url = resp.url().to_string();
+        let (resp, final_url) = follow_challenge(client, &hop.target, &hop.cookies).await?;
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        return Ok((read_capped(resp).await?, content_type, final_url));
+    }
+    Ok((bytes, content_type, final_url))
+}
+
+/// Strictly SSRF-hardened GET for untrusted article / discovery URLs:
+/// validates and resolves DNS on every hop via
+/// [`validate_and_resolve_public_url`], pins each hop with `.no_proxy()` +
+/// `.resolve_to_addrs(...)` + `Policy::none()`, and validates any JS challenge
+/// redirect through the same pinned path.
+pub async fn get_public(url: &str) -> AppResult<(Vec<u8>, Option<String>, String)> {
+    let (resp, final_url) = send_pinned_public_get(url, &[]).await?;
+    let resp = resp.error_for_status()?;
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let mut challenge_cookies: Vec<(String, String)> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let bytes = read_capped(resp).await?;
+    if let Some(hop) = js_redirect_target(&bytes, &final_url) {
+        challenge_cookies.extend(hop.cookies);
+        let (resp, final_url) = send_pinned_public_get(&hop.target, &challenge_cookies).await?;
+        let resp = resp.error_for_status()?;
         let content_type = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -1487,5 +1718,265 @@ location.replace('/real?a=1')</script></html>";
             decode_html("plain".as_bytes(), Some("text/html; charset=not-a-charset")),
             "plain"
         );
+    }
+
+    struct LoopbackTestResolver {
+        addr: std::net::SocketAddr,
+    }
+
+    impl reqwest::dns::Resolve for LoopbackTestResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addr = self.addr;
+            Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(std::iter::once(addr));
+                Ok(iter)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_client_refuses_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let canary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary_listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_srv = Arc::clone(&canary_hits);
+        let canary_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = canary_listener.accept().await else {
+                    break;
+                };
+                canary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/canary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    canary_addr.port()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = crate::bun_runtime::loopback_client();
+        let url = format!("http://127.0.0.1:{}/feed", redirect_addr.port());
+        assert!(
+            super::get_loopback(client, &url).await.is_err(),
+            "loopback fetch must not follow redirects"
+        );
+        assert!(
+            super::conditional_get_loopback(client, &url, None, None)
+                .await
+                .is_err(),
+            "conditional loopback fetch must not follow redirects"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        redirect_server.abort();
+        canary_server.abort();
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_direct_loopback_and_ipv6_mapped_urls() {
+        let client = super::build_client(10, "none");
+        let blocked = [
+            "http://127.0.0.1:9/feed.xml",
+            "http://[::1]:9/feed.xml",
+            "http://[::ffff:127.0.0.1]:9/feed.xml",
+            "http://localhost:9/feed.xml",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/feed.xml",
+            "file:///etc/passwd",
+        ];
+        for url in blocked {
+            assert!(
+                super::get(&client, url).await.is_err(),
+                "fetch::get must block {url}"
+            );
+            assert!(
+                super::conditional_get(&client, url, None, None)
+                    .await
+                    .is_err(),
+                "fetch::conditional_get must block {url}"
+            );
+            assert!(
+                super::get_public(url).await.is_err(),
+                "fetch::get_public must block {url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_302_redirect_to_loopback_canary_and_strips_cross_origin_headers() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{header, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let cross_origin_had_etag = Arc::new(AtomicUsize::new(0));
+        let same_origin_had_etag = Arc::new(AtomicUsize::new(0));
+        let canary_srv = Arc::clone(&canary_hits);
+        let cross_srv = Arc::clone(&cross_origin_had_etag);
+        let same_srv = Arc::clone(&same_origin_had_etag);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let canary = Arc::clone(&canary_srv);
+                let cross = Arc::clone(&cross_srv);
+                let same = Arc::clone(&same_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let canary = Arc::clone(&canary);
+                        let cross = Arc::clone(&cross);
+                        let same = Arc::clone(&same);
+                        async move {
+                            match req.uri().path() {
+                                "/canary" => {
+                                    canary.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from_static(b"SECRET")))
+                                            .unwrap(),
+                                    )
+                                }
+                                "/redir-loopback" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(header::LOCATION, format!("http://{addr}/canary"))
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/redir-same" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::MOVED_PERMANENTLY)
+                                        .header(header::LOCATION, "/same-target")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/same-target" => {
+                                    if req.headers().get(header::IF_NONE_MATCH).is_some() {
+                                        same.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from_static(b"<rss/>")))
+                                            .unwrap(),
+                                    )
+                                }
+                                "/redir-cross" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(
+                                            header::LOCATION,
+                                            format!(
+                                                "http://other.example.test:{}/cross-target",
+                                                addr.port()
+                                            ),
+                                        )
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/cross-target" => {
+                                    if req.headers().get(header::IF_NONE_MATCH).is_some() {
+                                        cross.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from_static(b"<rss/>")))
+                                            .unwrap(),
+                                    )
+                                }
+                                _ => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+
+        let redir_url = format!("http://feed.example.test:{}/redir-loopback", addr.port());
+        assert!(super::get(&client, &redir_url).await.is_err());
+        assert!(
+            super::conditional_get(&client, &redir_url, Some("\"e\""), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        // Same-origin 301 preserves If-None-Match and reports permanent_redirect.
+        let same_url = format!("http://feed.example.test:{}/redir-same", addr.port());
+        let fetched = super::conditional_get(&client, &same_url, Some("\"e1\""), None)
+            .await
+            .expect("same-origin redirect should succeed");
+        match fetched {
+            super::Fetched::Body {
+                permanent_redirect, ..
+            } => {
+                assert_eq!(
+                    permanent_redirect.as_deref(),
+                    Some(format!("http://feed.example.test:{}/same-target", addr.port()).as_str())
+                );
+            }
+            super::Fetched::NotModified { .. } => panic!("expected body"),
+        }
+        assert_eq!(same_origin_had_etag.load(Ordering::SeqCst), 1);
+
+        // Cross-origin 302 strips If-None-Match.
+        let cross_url = format!("http://feed.example.test:{}/redir-cross", addr.port());
+        let _ = super::conditional_get(&client, &cross_url, Some("\"e2\""), None)
+            .await
+            .expect("cross-origin redirect should succeed");
+        assert_eq!(cross_origin_had_etag.load(Ordering::SeqCst), 0);
+
+        server.abort();
     }
 }

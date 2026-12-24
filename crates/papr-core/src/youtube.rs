@@ -1072,7 +1072,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
         tokio::spawn(async move {
+            let _guard = _loopback_guard;
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
@@ -1141,6 +1143,7 @@ mod tests {
         // Serve captioned watch page + timedtext JSON3.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cap_addr = listener.local_addr().unwrap();
+        let _cap_loopback_guard = fetch::allow_test_loopback_addr(cap_addr);
         let cap_base = format!("http://{cap_addr}");
         let watch_html = watch_with_captions.replace(base_placeholder, &cap_base);
         let json3_owned = json3_body.to_string();

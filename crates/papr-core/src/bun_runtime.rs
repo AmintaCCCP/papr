@@ -874,11 +874,14 @@ pub fn write_json_atomic<T: Serialize>(dest: &Path, value: &T, label: &str) -> A
 }
 
 /// Shared HTTP client for loopback requests to local Bun engines.
-/// Deliberately bypasses every configured proxy.
+/// Deliberately bypasses every configured proxy and never follows redirects:
+/// callers validate the initial URL against `http://127.0.0.1:<port>`, and the
+/// local engine must not be able to redirect the client to another host.
 pub fn loopback_client() -> &'static reqwest::Client {
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(LOOPBACK_REQUEST_TIMEOUT)
             .build()
