@@ -1,11 +1,9 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EINK_BOUNDS, type EinkAmbientPreset, useEinkMode } from "../einkMode";
-import { registerOverlayEscape } from "../lib/overlay";
-import { clampAxis } from "../lib/viewport";
+import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 
 const POPOVER_WIDTH = 312;
-const VIEWPORT_MARGIN = 10;
 
 export default function EinkControlPopover() {
   const { t } = useTranslation();
@@ -29,67 +27,14 @@ export default function EinkControlPopover() {
   const setMonoImages = useEinkMode((s) => s.setMonoImages);
   const reset = useEinkMode((s) => s.reset);
 
-  const [pos, setPos] = useState<{ left: number; top: number }>(() => ({
-    left: VIEWPORT_MARGIN,
-    top: 52,
-  }));
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    const updatePosition = () => {
-      const anchor = anchorRef.current;
-      const pop = popRef.current;
-      if (!anchor) return;
-      const rect = anchor.getBoundingClientRect();
-      const width = pop?.offsetWidth || POPOVER_WIDTH;
-      const height = pop?.offsetHeight || 360;
-      const left = clampAxis(
-        rect.right - width,
-        width,
-        window.innerWidth,
-        VIEWPORT_MARGIN,
-      );
-      const top = clampAxis(
-        rect.bottom + 8,
-        height,
-        window.innerHeight,
-        VIEWPORT_MARGIN,
-      );
-      setPos({ left, top });
-    };
-    updatePosition();
-    window.addEventListener("resize", updatePosition);
-    const pop = popRef.current;
-    const ro =
-      typeof ResizeObserver !== "undefined" && pop
-        ? new ResizeObserver(updatePosition)
-        : null;
-    if (ro && pop) ro.observe(pop);
-    return () => {
-      window.removeEventListener("resize", updatePosition);
-      ro?.disconnect();
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const unregisterEscape = registerOverlayEscape(() => {
-      setOpen(false);
-      anchorRef.current?.focus();
-    });
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (popRef.current?.contains(target)) return;
-      if (anchorRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown, true);
-    return () => {
-      unregisterEscape();
-      document.removeEventListener("mousedown", onPointerDown, true);
-    };
-  }, [open]);
+  const pos = useAnchoredPopover({
+    open,
+    anchorRef,
+    popoverRef: popRef,
+    onClose: () => setOpen(false),
+    fallbackWidth: POPOVER_WIDTH,
+    fallbackHeight: 360,
+  });
 
   const ambientOptions: Array<{
     value: EinkAmbientPreset;

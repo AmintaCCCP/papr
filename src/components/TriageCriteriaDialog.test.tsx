@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import TriageCriteriaDialog, {
+  MAX_SCOPE_OVERRIDE_CHARS,
   type ResolvedTriagePrompt,
   type TriageCriteriaConfig,
 } from "./TriageCriteriaDialog";
@@ -373,5 +374,130 @@ describe("TriageCriteriaDialog", () => {
     expect(getByRole("button", { name: "Reset defaults" })).toBeTruthy();
     expect(getByRole("button", { name: "Cancel" })).toBeTruthy();
     expect(backdrop.textContent).not.toContain("triage.criteria.");
+  });
+
+  it("edits, truncates, and clears folder and feed overrides and removes empty keys on save", async () => {
+    let savedPayload: TriageCriteriaConfig | undefined;
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: { config?: TriageCriteriaConfig }) => {
+        if (cmd === "triage_criteria_get_config") return savedConfig;
+        if (cmd === "triage_criteria_save_config") {
+          savedPayload = args?.config;
+          return args?.config;
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    );
+
+    const { getByLabelText, getByRole, getByText, queryByRole, onClose } =
+      renderDialog();
+    await waitFor(() => getByRole("button", { name: /文件夹覆盖/ }));
+
+    // Folder tab: edit beyond MAX_SCOPE_OVERRIDE_CHARS, verify truncation and char count, then clear.
+    fireEvent.click(getByRole("button", { name: /文件夹覆盖/ }));
+    const folderEditor = getByLabelText(
+      "文件夹覆盖判据",
+    ) as HTMLTextAreaElement;
+    expect(folderEditor.value).toBe("保留架构深挖");
+
+    const longRule = "a".repeat(MAX_SCOPE_OVERRIDE_CHARS + 50);
+    fireEvent.change(folderEditor, { target: { value: longRule } });
+    expect(folderEditor.value.length).toBe(MAX_SCOPE_OVERRIDE_CHARS);
+    expect(
+      getByText(
+        i18n.t("triage.criteria.charCount", {
+          count: MAX_SCOPE_OVERRIDE_CHARS,
+          max: MAX_SCOPE_OVERRIDE_CHARS,
+        }),
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(getByRole("button", { name: "清空此覆盖" }));
+    expect(folderEditor.value).toBe("");
+    expect(queryByRole("button", { name: "清空此覆盖" })).toBeNull();
+
+    // Feed tab: edit feed 10 with whitespace-only to delete key, and edit feed 11 with a truncated value.
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+    const feedSelect = getByLabelText("选择订阅源") as HTMLSelectElement;
+    const feedEditor = getByLabelText("订阅源覆盖判据") as HTMLTextAreaElement;
+    expect(feedEditor.value).toBe("作者长文放宽");
+
+    fireEvent.change(feedEditor, { target: { value: "   " } });
+    expect(feedEditor.value).toBe("");
+
+    fireEvent.change(feedSelect, { target: { value: "11" } });
+    fireEvent.change(feedEditor, {
+      target: { value: "b".repeat(MAX_SCOPE_OVERRIDE_CHARS + 10) },
+    });
+    expect(feedEditor.value.length).toBe(MAX_SCOPE_OVERRIDE_CHARS);
+
+    fireEvent.click(getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    expect(savedPayload?.folderOverrides).toEqual({});
+    expect(savedPayload?.feedOverrides).toEqual({
+      "11": "b".repeat(MAX_SCOPE_OVERRIDE_CHARS),
+    });
+  });
+
+  it("resets preview panel when switching selected folder or feed and passes scope ids", async () => {
+    listFoldersMock.mockResolvedValue([
+      { id: 1, name: "系统架构", sortOrder: 0 },
+      { id: 2, name: "编程语言", sortOrder: 1 },
+    ]);
+    const previewArgs: Array<Record<string, unknown> | undefined> = [];
+    invokeMock.mockImplementation(
+      async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "triage_criteria_get_config") return savedConfig;
+        if (cmd === "triage_criteria_preview_prompt") {
+          previewArgs.push(args);
+          return {
+            systemPrompt: `PREVIEW_${args?.folderId ?? "null"}_${args?.feedId ?? "null"}`,
+            charCount: 16,
+            activeLayers: ["base"],
+            precedenceNote: "",
+          };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    );
+
+    const { getByLabelText, getByRole, getByText, queryByText } =
+      renderDialog();
+    await waitFor(() => getByRole("button", { name: /文件夹覆盖/ }));
+
+    fireEvent.click(getByRole("button", { name: /文件夹覆盖/ }));
+    fireEvent.click(getByRole("button", { name: "预览生效提示词" }));
+    await waitFor(() => expect(getByText("PREVIEW_1_null")).toBeTruthy());
+
+    fireEvent.change(getByLabelText("选择文件夹"), { target: { value: "2" } });
+    expect(queryByText("PREVIEW_1_null")).toBeNull();
+
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+    fireEvent.click(getByRole("button", { name: "预览生效提示词" }));
+    await waitFor(() => expect(getByText("PREVIEW_null_10")).toBeTruthy());
+
+    fireEvent.change(getByLabelText("选择订阅源"), { target: { value: "11" } });
+    expect(queryByText("PREVIEW_null_10")).toBeNull();
+
+    expect(previewArgs[0]).toMatchObject({ folderId: 1, feedId: null });
+    expect(previewArgs[1]).toMatchObject({ folderId: null, feedId: 10 });
+  });
+
+  it("renders empty-state cards when folders or feeds lists are empty", async () => {
+    listFoldersMock.mockResolvedValue([]);
+    listFeedsMock.mockResolvedValue([]);
+    invokeMock.mockResolvedValue(savedConfig);
+
+    const { getByRole, getByText, queryByLabelText } = renderDialog();
+    await waitFor(() => getByRole("button", { name: /文件夹覆盖/ }));
+
+    fireEvent.click(getByRole("button", { name: /文件夹覆盖/ }));
+    expect(getByText(i18n.t("triage.criteria.foldersEmpty"))).toBeTruthy();
+    expect(queryByLabelText("选择文件夹")).toBeNull();
+
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+    expect(getByText(i18n.t("triage.criteria.feedsEmpty"))).toBeTruthy();
+    expect(queryByLabelText("选择订阅源")).toBeNull();
   });
 });

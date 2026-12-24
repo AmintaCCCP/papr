@@ -255,7 +255,6 @@
 :root[data-eink="on"] .sidebar,
 :root[data-eink="on"] .list,
 :root[data-eink="on"] .reader,
-:root[data-eink="on"] .reader-tb,
 :root[data-eink="on"] .article,
 :root[data-eink="on"] .art,
 :root[data-eink="on"] .sb-item,
@@ -274,11 +273,6 @@
 :root[data-eink="on"] .sidebar,
 :root[data-eink="on"] .list {
   border-right: 1px solid var(--eink-hair);
-}
-
-:root[data-eink="on"] .reader-tb {
-  background: var(--eink-reader);
-  border-bottom: 1px solid var(--eink-hair);
 }
 
 :root[data-eink="on"] .art.active,
@@ -332,12 +326,9 @@
    ============================================================================ */
 :root[data-eink="on"][data-eink-mono-images="on"] .article-body img,
 :root[data-eink="on"][data-eink-mono-images="on"] .article-body video,
-:root[data-eink="on"][data-eink-mono-images="on"] .article-hero img,
 :root[data-eink="on"][data-eink-mono-images="on"] .art-thumb,
 :root[data-eink="on"][data-eink-mono-images="on"] .art-thumb img,
-:root[data-eink="on"][data-eink-mono-images="on"] .art-card-thumb img,
-:root[data-eink="on"][data-eink-mono-images="on"] .feed-avatar img,
-:root[data-eink="on"][data-eink-mono-images="on"] .podcast-cover img {
+:root[data-eink="on"][data-eink-mono-images="on"] .feed-avatar img {
   filter: grayscale(100%) contrast(1.08) brightness(0.98);
 }
 

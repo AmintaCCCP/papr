@@ -1,0 +1,251 @@
+/* Dedicated AI Briefing UI layout & schedule modal overrides.
+ * Kept isolated from src/styles.css (like src/themePresets.css and
+ * src/einkMode.css) to avoid merge conflicts with concurrent style work. */
+
+/* 1. AI Briefing detail header: stack title/meta above action toolbar so the
+ *    title gets the full reading column width and is never squeezed by buttons. */
+.briefing-article-head {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 12px;
+  margin-bottom: 22px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--hair);
+}
+
+.briefing-article-title-block {
+  min-width: 0;
+  width: 100%;
+}
+
+.briefing-article-head .article-title {
+  margin: 0 0 8px;
+  font-size: clamp(24px, 2.5vw, 32px);
+  line-height: 1.25;
+  overflow-wrap: break-word;
+}
+
+.briefing-article-head .article-meta {
+  margin-bottom: 0;
+  gap: 8px;
+}
+
+.briefing-article-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding-top: 2px;
+}
+
+.briefing-article-actions .s-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* 2. AI Briefing history sidebar: balanced horizontal spacing, symmetric
+ *    scrollbar gutters, no invisible-button dead space, and clean single-line
+ *    text truncation without awkward mid-word wraps. */
+.briefing-body {
+  grid-template-columns: 264px 1fr;
+}
+
+.briefing-history {
+  min-width: 0;
+}
+
+.briefing-history-head {
+  padding: var(--card-py) 14px 6px;
+}
+
+.briefing-history-list {
+  scrollbar-gutter: stable both-edges;
+  padding: 4px 4px 12px;
+}
+
+.briefing-history-item {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border-radius: var(--radius-md);
+  margin-bottom: 2px;
+  min-width: 0;
+}
+
+.briefing-history-select {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  transition: padding-right 0.12s ease;
+}
+
+.briefing-history-item:hover .briefing-history-select,
+.briefing-history-item:focus-within .briefing-history-select {
+  padding-right: 34px;
+}
+
+.briefing-history-title {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.briefing-history-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.briefing-history-meta > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.briefing-history-meta > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.briefing-history-del {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  margin-top: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.12s ease,
+    color 0.12s ease,
+    background 0.12s ease;
+}
+
+.briefing-history-item:hover .briefing-history-del,
+.briefing-history-item:focus-within .briefing-history-del {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.briefing-history-failed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin: 0 0 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.briefing-failed-info {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 3. AI Briefing Schedule Management Modal Dialog:
+ *    Overrides .settings-window's default 2-column 230px grid and fixed 640px
+ *    height with a clean single-pane flex column layout. */
+.settings-window.briefing-schedule-modal {
+  display: flex;
+  flex-direction: column;
+  width: 680px;
+  max-width: 92vw;
+  height: auto;
+  max-height: 84vh;
+  overflow: hidden;
+  border: 1px solid var(--hair-strong);
+}
+
+.briefing-schedule-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--hair);
+  flex-shrink: 0;
+}
+
+.briefing-schedule-modal-heading {
+  min-width: 0;
+}
+
+.briefing-schedule-modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.briefing-schedule-modal-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.briefing-schedule-modal-close {
+  flex-shrink: 0;
+}
+
+.briefing-schedule-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
+  padding: 16px 14px 20px;
+}
+
+.briefing-schedule-modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-bottom: 2px;
+}
+
+.briefing-schedule-modal .briefing-schedules-panel {
+  gap: 14px;
+}
+
+.briefing-schedule-modal .briefing-schedule-form {
+  padding: 14px;
+  border-color: var(--control-border);
+}
+
+.briefing-schedule-modal .briefing-schedules-empty {
+  padding: 20px 12px;
+  text-align: center;
+  border: 1px dashed var(--hair-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}

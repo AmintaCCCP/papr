@@ -12,8 +12,8 @@
 
 - **AI 简报与外发**：需先在设置中配置可用的 AI 模型（OpenAI 兼容接口、Anthropic 或本地 Ollama）。定时简报复用 Papr 的 AI 分级路由与每日/月度预算护栏。
 - **邮件外发（SMTP）**：需拥有支持 TLS（rustls 原生根证书）与 `AUTH PLAIN` 的 SMTP 服务器及应用密码，并在设置中开启 `briefing_smtp`。
-- **语音播报 WAV 导出**：无外部 FFmpeg 依赖。选择云端模式（`cloud`）需配置 OpenAI 兼容 TTS 凭据；选择系统模式（`os`）或自动回退模式（`auto`）会调用宿主 OS 语音引擎（macOS `say`、Linux `espeak-ng`/`espeak`/`pico2wave`、Windows PowerShell `System.Speech`）。
-- **播客离线缓存**：音频保存在 `app_cache_dir/podcast-cache/`，并通过桌面端独立回环媒体服务（`LocalMediaServerHandle`）提供 HTTP Range 拖拽播放支持。
+- **语音播报 WAV 导出与实时逐句朗读**：无外部 FFmpeg 依赖。选择云端模式（`cloud`）支持标准 OpenAI 兼容 `/audio/speech` 接口以及 **Fish Audio 原生 `/v1/tts` 协议**（当 Base URL 主机为 `api.fish.audio` 时自动适配）；选择系统模式（`os`）或自动回退模式（`auto`）会调用宿主 OS 语音引擎（macOS `say`、Linux `espeak-ng`/`espeak`/`pico2wave`、Windows PowerShell `System.Speech`）。
+- **播客离线缓存与云端 ASR**：音频保存在 `app_cache_dir/podcast-cache/`，通过桌面端独立回环媒体服务（`LocalMediaServerHandle`）提供 HTTP Range 拖拽播放支持；云端 ASR 切片上传受 `MAX_CLOUD_CHUNK_BYTES`（`20 MiB`）与有界并发信号量（`tokio::sync::Semaphore`）护栏保护。
 
 ---
 
@@ -25,10 +25,10 @@ flowchart TB
         TICK["后台刷新完成后异步触发"] --> LOCK["单飞锁 briefing_scheduler_lock<br/>交互式 AI 对话进行中则主动让行"]
         LOCK --> CALC["compute_due_and_missed_slots<br/>支持 daily / weekly<br/>过去漏跑最多回补 7 天（MAX_BACKFILL_DAYS = 7）"]
         CALC --> CLAIM["按 (schedule_id, scheduled_date) 幂等抢占<br/>连续补跑间隔 3s（BACKFILL_PACE_DELAY）"]
-        CLAIM --> GEN["ai_pipelines::run_briefing<br/>复用 AI 路由与预算护栏"]
+        CLAIM --> GEN["ai_pipelines::run_briefing<br/>复用 AI 路由、预算护栏与旧知重现<br/>（briefing_resurface_highlights）"]
         GEN -->|"成功"| SAVE["落盘简报 + 通知 + briefings-updated"]
         GEN -->|"无文章"| SKIP["标记 skipped_empty（不打扰通知）"]
-        GEN -->|"失败"| FAIL["标记 failed（支持手动 briefing_retry_run 重试）"]
+        GEN -->|"失败"| FAIL["标记 failed + 本地化错误通知<br/>aiIncompleteResponse / aiEmptyResponse"]
     end
 
     subgraph Delivery["事务外异步外发（briefing_delivery.rs）"]
@@ -36,21 +36,22 @@ flowchart TB
         SAVE --> SMTP["内置 SMTP 邮件（briefing_smtp）<br/>rustls TLS + AUTH PLAIN · 15s 超时<br/>严格脱敏错误日志"]
     end
 
-    subgraph Audio["纯 Rust 语音简报导出（briefing_audio.rs）"]
-        MD["已保存简报 Markdown"] --> PARSE["parse_briefing_sections<br/>清理 Markdown 语法为自然口语段落"]
+    subgraph Audio["纯 Rust 语音简报与实时朗读（briefing_audio.rs）"]
+        MD["已保存简报 / 文章逐句片段"] --> PARSE["parse_briefing_sections / synthesize_tts_speech<br/>清理 Markdown 语法为自然口语段落"]
         PARSE --> TTS{"tts_mode 路由<br/>Auto / Cloud / Os"}
-        TTS -->|"Cloud / Auto(有 Key)"| CTTS["OpenAI 兼容 TTS 接口<br/>tts_model / tts_voice"]
+        TTS -->|"Cloud / Auto(有 Key)"| CTTS["OpenAI /audio/speech 或<br/>Fish Audio 原生 /v1/tts<br/>错误脱敏截断（200 字）与重试恢复"]
         TTS -->|"Os / Auto(无 Key)"| OSTTS["宿主 OS 语音合成"]
         CTTS --> STITCH["重采样至 22050 Hz 单声道 16-bit PCM<br/>节间停顿 850 ms · 标题停顿 350 ms"]
         OSTTS --> STITCH
-        STITCH --> WAV["输出 RIFF WAVE<br/>LIST/INFO 元数据 + cue/labl 章节标记"]
+        STITCH --> WAV["输出 RIFF WAVE（含 LIST/INFO + cue/labl）<br/>或逐句音频缓冲直推前端朗读"]
     end
 
-    subgraph PodcastCache["播客离线缓存（podcast_downloads.rs）"]
+    subgraph PodcastCache["播客离线缓存与云端 ASR（podcast_downloads.rs / podcast_asr.rs）"]
         DL["下载单集（episode-{id}.{ext}）<br/>白名单扩展名 + 路径穿越校验"] --> QUOTA{"总占用 > podcast_cache_quota_mb？<br/>（默认 2048 MiB）"}
         QUOTA -->|"是"| LRU["LRU 自动淘汰<br/>优先已听/已读，其次按 last_accessed_at"]
         QUOTA -->|"否"| READY["就绪 · 本地 Range 播放"]
         LRU --> READY
+        READY -.->|"无官方字幕时按需转写"| ASR["云端 ASR 分片上传<br/>单片 ≤ MAX_CLOUD_CHUNK_BYTES (20 MiB)<br/>tokio::sync::Semaphore 有界并发"]
     end
 ```
 
@@ -66,6 +67,8 @@ flowchart TB
   - 漏跑日期按**时间正序（从旧到新）**依次执行，相邻补跑之间固定插入 **`BACKFILL_PACE_DELAY = 3s`** 节流延迟，避免触发上游 LLM 速率限制。
 - **单飞锁与交互优先**：调度器持有 `AppState::briefing_scheduler_lock` 防止重入；若检测到用户正在进行交互式 AI 对话或手动简报流式输出，后台调度会主动让行，避免抢占模型额度或卡顿体验。
 - **幂等防重与重试**：每次运行前在 SQLite 中以 `(schedule_id, scheduled_date)` 唯一键执行 `claim_briefing_run`。已记录为 `succeeded`、`running`、`failed` 或 `skipped_empty` 的日期不会被自动心跳重复执行或死循环重试；对于失败任务，用户可在界面查看漏跑缺口（`briefing_list_gaps`）、批量补跑（`briefing_backfill_gaps`）或单条手动重试（`briefing_retry_run`）。
+- **旧知重现开关（`briefing_resurface_highlights`）**：`ai_pipelines.rs` 读取设置键 `briefing_resurface_highlights`（默认在前端「旧知重现 / Resurface」按钮可控），在生成定时或手动简报时自动穿插近期高价值划线与批注，帮助旧知在日常简报中自然复现。
+- **桌面通知标准化 AI 错误码本地化**：当后台定时简报出现流式中断（`BriefingOutcome::Incomplete`）或模型返回空结果/取消（`BriefingOutcome::Empty` / `Cancelled`）时，`briefing_scheduler.rs` 统一产出标准化错误码 `aiIncompleteResponse` 与 `aiEmptyResponse`，由 `src-tauri/src/notify.rs` 按当前语言（`zh` / `ja` / `en`）本地化为自然可读的桌面通知文案，避免将原始技术代号直接暴露给用户。
 
 ---
 
@@ -104,14 +107,28 @@ flowchart TB
 
 调用 `export_briefing_audio` 可将任意已保存简报导出为带章节标记的标准 `.wav` 音频文件，全程不依赖外部 FFmpeg。
 
-### 5.1 TTS 路由与设置项
+### 5.1 TTS 路由、Fish Audio 原生协议与实时逐句朗读
 
 | 设置键 | 可选值 / 说明 |
 | --- | --- |
 | `tts_mode` | `auto`（默认：有云端 API Key 时走云端 TTS，否则自动回退至宿主 OS 语音）\| `cloud`（强制云端，无 Key 时报错）\| `os`（始终使用本地 OS 语音） |
-| `tts_model` | 云端 OpenAI 兼容 TTS 模型名称 |
-| `tts_voice` | 云端 TTS 音色名称 |
+| `tts_model` | 云端 TTS 模型名称（OpenAI 兼容默认 `tts-1`；Fish Audio 原生协议通过 HTTP `model` 请求头传递） |
+| `tts_voice` | 云端 TTS 音色名称（OpenAI 兼容默认 `alloy`；Fish Audio 原生协议映射为 `reference_id`） |
 | `ai_base_url` / TTS 专用 Key 与 Base URL | 若未单独配置 TTS Base URL 且当前 AI Provider 为 `openai`，自动复用 `ai_base_url` |
+
+- **Fish Audio 原生 `/v1/tts` 协议自动识别**：当 TTS Base URL 主机为 `api.fish.audio`（且未显式指定 `/audio/speech` 路径）时，`build_cloud_tts_request_spec` 自动切换为 Fish Audio 原生协议，差异对比如下：
+
+| 维度 | OpenAI 兼容接口（默认） | Fish Audio 原生协议（`api.fish.audio`） |
+| --- | --- | --- |
+| 请求端点 | `<base>/audio/speech` | `<base>/v1/tts`（若已含路径则 `<base>/tts`） |
+| 模型传递方式 | JSON Body 字段 `model`（默认 `tts-1`） | HTTP 请求头 `model`（可选） |
+| 音色 / 参考声线 | JSON Body 字段 `voice`（默认 `alloy`） | JSON Body 字段 `reference_id`（非空时附带） |
+| 文本与输出格式 | `input` + `response_format` | `text` + `format` |
+
+- **实时逐句朗读 IPC 命令**：阅读器文章朗读（Cloud TTS）通过两项 Tauri 命令与后端协同：
+  - `get_tts_engine_status`：查询当前解析后的 TTS 模式、云端是否已就绪及可用状态；
+  - `synthesize_tts_speech`：按句子/段落请求云端合成单段音频并返回字节流供前端顺序排队播放。
+- **云端 TTS 错误脱敏与重试恢复**：上游返回错误时，`briefing_audio.rs` 对错误响应进行脱敏并截断至 `MAX_CLOUD_TTS_ERROR_CHARS = 200` 字符（防止泄露敏感头或超长 HTML 错误页），前端朗读队列支持在瞬态网络失败后平滑重试恢复而不丢弃当前阅读进度。
 
 ### 5.2 音频参数与 RIFF 章节标记
 
@@ -133,6 +150,7 @@ flowchart TB
   - 配置键：**`podcast_cache_quota_mb`**，默认 **`2048 MiB`**（`DEFAULT_PODCAST_CACHE_QUOTA_MB = 2048`，即 `2 GiB`），最小生效值 `64 MiB`（低于 `64` 时回退默认）。
   - 每次下载完成后检查已完成缓存总大小；若超出配额，`evict_podcast_cache_if_needed` 自动淘汰旧单集（**优先淘汰已听完/已读的单集，其次按 `last_accessed_at` 最久未使用顺序淘汰**），同时保护当前正在操作的目标单集不被误删。
 - **进度与取消**：下载过程每 `200 ms` 节流回报进度，支持随时取消并清理 `.part` 残片。
+- **播客云端 ASR 有界并发分片上传（`crates/papr-core/src/podcast_asr.rs`）**：当长播客使用云端 ASR（豆包、硅基流动、Groq、OpenAI 等）转写时，音频先按单分片上限 **`MAX_CLOUD_CHUNK_BYTES = 20 * 1024 * 1024`（20 MiB）** 切分校验，再通过 **`tokio::sync::Semaphore`** 限制最大并发上传槽位数，既加速长单集转写，又防止瞬间打满上游速率限制或触发单文件体积超限错误。
 
 ---
 
@@ -144,6 +162,8 @@ flowchart TB
 | 新建计划没有自动补跑前 7 天 | 调度器刻意不回补早于计划创建日期的历史槽位 | 属预期保护行为，避免新建计划瞬间触发大量历史 LLM 费用 |
 | `SMTP email delivery is disabled in Settings` | 计划填写了收件人，但全局 `briefing_smtp` 未开启 | 在设置页启用 SMTP 邮件外发并先执行「测试发信」验证 |
 | `SMTP ... rejected (code 535)` 或超时 `15s` | SMTP 账号密码/应用专用密码错误、端口不支持 TLS 或网络受阻 | 为 Gmail/QQ/163/Fastmail 等生成专用应用密码；确认主机名与 TLS 端口正确 |
-| 语音简报导出在 `cloud` 模式下失败 | 未配置云端 TTS API Key 或接口不兼容 OpenAI `/audio/speech` | 补全 TTS API Key，或将 `tts_mode` 切换为 `auto` / `os` 使用本机语音引擎 |
+| 定时简报桌面通知提示「AI 响应中断」或「空摘要」 | 上游流式连接中途断开（`aiIncompleteResponse`）或模型返回空内容（`aiEmptyResponse`） | 检查模型上下文/输出上限与网络稳定性，在简报视图点击失败记录的「重试（`briefing_retry_run`）」 |
+| 语音简报导出或文章朗读在 `cloud` 模式下失败 | 未配置云端 TTS API Key、Fish Audio `reference_id` 无效或接口不兼容 `/audio/speech` / `/v1/tts` | 检查 `get_tts_engine_status` 返回状态与 Base URL（Fish Audio 填写 `https://api.fish.audio` 或 `https://api.fish.audio/v1` 即可自动走原生 `/v1/tts`），或将 `tts_mode` 切换为 `auto` / `os` |
+| 云端播客 ASR 报分片超限或上游限流 | 单个音频切片超过 `MAX_CLOUD_CHUNK_BYTES`（`20 MiB`）或服务商并发配额较低 | 保持默认切片设置并重试；如使用免费/低配额云端密钥，可切换至本地端侧离线 ASR 避免限流 |
 | Linux 下 `os` 模式无法合成语音 | 宿主缺少 `espeak-ng`、`espeak` 或 `pico2wave` | 通过系统包管理器安装 `espeak-ng` 后重试 |
 | 离线播客下载后被自动清理 | 总缓存体积超过 `podcast_cache_quota_mb`（默认 `2048 MiB`） | 在播客设置中调大 `podcast_cache_quota_mb` 配额 |

@@ -282,6 +282,31 @@ struct ClusterMergeNotification<'a> {
     source_article_ids: &'a [i64],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DedupDoneReport {
+    candidate_count: usize,
+    merged_count: usize,
+    source_count: usize,
+    failed_count: usize,
+    cancelled: bool,
+    first_merged_article_id: Option<i64>,
+    stage1_incomplete: bool,
+}
+
+impl DedupDoneReport {
+    fn empty(candidate_count: usize, cancelled: bool) -> Self {
+        Self {
+            candidate_count,
+            merged_count: 0,
+            source_count: 0,
+            failed_count: 0,
+            cancelled,
+            first_merged_article_id: None,
+            stage1_incomplete: false,
+        }
+    }
+}
+
 impl DedupProgressSink {
     fn patch_web(state: &AppState, run_id: &str, f: impl FnOnce(&mut DedupWebJob)) {
         let mut guard = state
@@ -406,38 +431,26 @@ impl DedupProgressSink {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_done(
-        &self,
-        state: &AppState,
-        run_id: &str,
-        candidate_count: usize,
-        merged_count: usize,
-        source_count: usize,
-        failed_count: usize,
-        cancelled: bool,
-        first_merged_article_id: Option<i64>,
-        stage1_incomplete: bool,
-    ) {
+    fn on_done(&self, state: &AppState, run_id: &str, report: DedupDoneReport) {
         match self {
             Self::Desktop(ch) => {
                 let _ = ch.send(DedupEvent::Done {
                     run_id: run_id.to_string(),
-                    candidate_count,
-                    merged_count,
-                    source_count,
-                    failed_count,
-                    cancelled,
-                    first_merged_article_id,
+                    candidate_count: report.candidate_count,
+                    merged_count: report.merged_count,
+                    source_count: report.source_count,
+                    failed_count: report.failed_count,
+                    cancelled: report.cancelled,
+                    first_merged_article_id: report.first_merged_article_id,
                 });
             }
             Self::Web => {
                 Self::patch_web(state, run_id, |job| {
-                    if cancelled {
+                    if report.cancelled {
                         job.phase = DedupWebPhase::Cancelled;
-                    } else if stage1_incomplete {
+                    } else if report.stage1_incomplete {
                         job.phase = DedupWebPhase::Error;
-                        job.failed_count = failed_count.max(1);
+                        job.failed_count = report.failed_count.max(1);
                     } else {
                         job.phase = DedupWebPhase::Done;
                     }
@@ -445,6 +458,112 @@ impl DedupProgressSink {
             }
         }
     }
+
+    fn on_empty_done(
+        &self,
+        state: &AppState,
+        run_id: &str,
+        candidate_count: usize,
+        cancelled: bool,
+    ) {
+        self.on_done(
+            state,
+            run_id,
+            DedupDoneReport::empty(candidate_count, cancelled),
+        );
+    }
+}
+
+async fn finish_dedup_run_best_effort(
+    state: &AppState,
+    run_id: &str,
+    status: &'static str,
+    merged_count: usize,
+    source_count: usize,
+) {
+    let run_id_w = run_id.to_string();
+    state
+        .db
+        .write(move |conn| {
+            let _ = db::finish_dedup_run(conn, &run_id_w, status, merged_count, source_count);
+        })
+        .await;
+}
+
+async fn finish_dedup_run_checked(
+    state: &AppState,
+    run_id: &str,
+    status: &'static str,
+    merged_count: usize,
+    source_count: usize,
+) -> AppResult<()> {
+    let run_id_w = run_id.to_string();
+    state
+        .db
+        .write(move |conn| {
+            db::finish_dedup_run(conn, &run_id_w, status, merged_count, source_count)
+        })
+        .await
+}
+
+async fn cancel_persisted_dedup_run(
+    state: &AppState,
+    sink: &DedupProgressSink,
+    run_id: &str,
+    candidate_count: usize,
+) {
+    finish_dedup_run_best_effort(state, run_id, "cancelled", 0, 0).await;
+    sink.on_empty_done(state, run_id, candidate_count, true);
+}
+
+struct Stage1BatchContext<'a> {
+    app: &'a AppHandle,
+    state: &'a AppState,
+    http: &'a reqwest::Client,
+    bypass_budget_once: bool,
+    cancel: &'a CancelSignal,
+}
+
+fn collect_stage1_batch_sources(
+    article_ids: &[i64],
+    candidates_by_id: &HashMap<i64, db::DedupStage1Candidate>,
+) -> Option<Vec<db::DedupStage1Candidate>> {
+    let batch_sources: Vec<db::DedupStage1Candidate> = article_ids
+        .iter()
+        .filter_map(|id| candidates_by_id.get(id).cloned())
+        .collect();
+    if batch_sources.len() < 2 {
+        None
+    } else {
+        Some(batch_sources)
+    }
+}
+
+async fn run_stage1_batch_step(
+    ctx: &Stage1BatchContext<'_>,
+    batch: &dedup::Stage1Batch,
+    candidates_by_id: &HashMap<i64, db::DedupStage1Candidate>,
+    first_resolved: &mut Option<crate::commands::ResolvedAiCall>,
+) -> AppResult<Option<Stage1BatchOutcome>> {
+    if ctx.cancel.is_cancelled() {
+        return Ok(Some(Stage1BatchOutcome::Cancelled));
+    }
+    let Some(batch_sources) = collect_stage1_batch_sources(&batch.article_ids, candidates_by_id)
+    else {
+        return Ok(None);
+    };
+    verify_stage1_batch_with_recovery(
+        ctx.app,
+        ctx.state,
+        ctx.http,
+        &batch_sources,
+        batch.lead_chars,
+        ctx.bypass_budget_once,
+        ctx.cancel,
+        first_resolved,
+    )
+    .await
+    .map(Some)
 }
 
 struct MergedClusterOutcome {
@@ -762,17 +881,7 @@ pub(crate) async fn run_dedup_job(
     if candidate_count < 2 {
         // Nothing to compare — zero tokens spent, zero writes, never triggers
         // budget caps.
-        sink.on_done(
-            &state,
-            &run_id,
-            candidate_count,
-            0,
-            0,
-            0,
-            false,
-            None,
-            false,
-        );
+        sink.on_empty_done(&state, &run_id, candidate_count, false);
         return Ok(());
     }
 
@@ -808,7 +917,7 @@ pub(crate) async fn run_dedup_job(
     }
 
     if cancel.is_cancelled() {
-        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+        sink.on_empty_done(&state, &run_id, candidate_count, true);
         return Ok(());
     }
 
@@ -816,24 +925,14 @@ pub(crate) async fn run_dedup_job(
     let (plan, candidates) =
         plan_stage1_batches_blocking(candidates, vectors, precluster_cfg.clone()).await?;
     if cancel.is_cancelled() {
-        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+        sink.on_empty_done(&state, &run_id, candidate_count, true);
         return Ok(());
     }
     if plan.batches.is_empty() {
         // Every candidate was pruned locally as a high-confidence singleton —
         // zero Stage 1 LLM tokens spent, zero merges needed.
         sink.on_clusters_found(&state, &run_id, 0, 0);
-        sink.on_done(
-            &state,
-            &run_id,
-            candidate_count,
-            0,
-            0,
-            0,
-            false,
-            None,
-            false,
-        );
+        sink.on_empty_done(&state, &run_id, candidate_count, false);
         return Ok(());
     }
 
@@ -859,17 +958,7 @@ pub(crate) async fn run_dedup_job(
     .await?;
     let Some(first_stage1_resolved) = first_stage1_resolved else {
         sink.on_clusters_found(&state, &run_id, 0, 0);
-        sink.on_done(
-            &state,
-            &run_id,
-            candidate_count,
-            0,
-            0,
-            0,
-            false,
-            None,
-            false,
-        );
+        sink.on_empty_done(&state, &run_id, candidate_count, false);
         return Ok(());
     };
 
@@ -908,6 +997,13 @@ pub(crate) async fn run_dedup_job(
         })
         .collect();
     drop(candidates);
+    let stage1_ctx = Stage1BatchContext {
+        app: &app,
+        state: &state,
+        http: &http,
+        bypass_budget_once,
+        cancel: cancel.as_ref(),
+    };
     let mut batch_clusters: Vec<Vec<dedup::ValidatedCluster>> =
         Vec::with_capacity(plan.batches.len());
     let mut first_resolved = Some(first_stage1_resolved);
@@ -915,78 +1011,28 @@ pub(crate) async fn run_dedup_job(
     let mut last_parse_err: Option<AppError> = None;
 
     for (batch_idx, batch) in plan.batches.iter().enumerate() {
-        if cancel.is_cancelled() {
-            let run_id_w = run_id.clone();
-            state
-                .db
-                .write(move |conn| {
-                    let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
-                })
-                .await;
-            sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
-            return Ok(());
-        }
-
-        let batch_sources: Vec<db::DedupStage1Candidate> = batch
-            .article_ids
-            .iter()
-            .filter_map(|id| stage1_by_id.get(id).cloned())
-            .collect();
-        if batch_sources.len() < 2 {
-            continue;
-        }
-
-        match verify_stage1_batch_with_recovery(
-            &app,
-            &state,
-            &http,
-            &batch_sources,
-            batch.lead_chars,
-            bypass_budget_once,
-            cancel.as_ref(),
-            &mut first_resolved,
-        )
-        .await
-        {
-            Ok(Stage1BatchOutcome::Clusters(parsed)) => {
+        match run_stage1_batch_step(&stage1_ctx, batch, &stage1_by_id, &mut first_resolved).await {
+            Ok(None) => continue,
+            Ok(Some(Stage1BatchOutcome::Clusters(parsed))) => {
                 succeeded_batches += 1;
                 batch_clusters.push(parsed);
             }
-            Ok(Stage1BatchOutcome::Cancelled) => {
-                let run_id_w = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
-                    })
-                    .await;
-                sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+            Ok(Some(Stage1BatchOutcome::Cancelled)) => {
+                cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
                 return Ok(());
             }
-            Ok(Stage1BatchOutcome::BudgetExceeded) => {
+            Ok(Some(Stage1BatchOutcome::BudgetExceeded)) => {
                 if batch_idx > 0 {
                     break;
                 }
-                let run_id_w = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-                    })
-                    .await;
+                finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
                 return Err(AppError::code("aiBudgetExceeded"));
             }
-            Ok(Stage1BatchOutcome::ParseOrIncomplete(e)) => {
+            Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(e))) => {
                 last_parse_err = Some(e);
             }
             Err(e) => {
-                let run_id_w = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-                    })
-                    .await;
+                finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
                 return Err(e);
             }
         }
@@ -994,13 +1040,7 @@ pub(crate) async fn run_dedup_job(
 
     if succeeded_batches == 0 {
         let err = last_parse_err.unwrap_or_else(|| AppError::code("aiDedupParseError"));
-        let run_id_w = run_id.clone();
-        state
-            .db
-            .write(move |conn| {
-                let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-            })
-            .await;
+        finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
         return Err(err);
     }
 
@@ -1016,51 +1056,16 @@ pub(crate) async fn run_dedup_job(
         );
         let mut recon_clusters: Vec<dedup::ValidatedCluster> = Vec::new();
         for batch in &recon_plan.batches {
-            if cancel.is_cancelled() {
-                let run_id_w = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
-                    })
-                    .await;
-                sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
-                return Ok(());
-            }
-            let batch_sources: Vec<db::DedupStage1Candidate> = batch
-                .article_ids
-                .iter()
-                .filter_map(|id| recon_plan.candidates.get(id).cloned())
-                .collect();
-            if batch_sources.len() < 2 {
-                continue;
-            }
-            match verify_stage1_batch_with_recovery(
-                &app,
-                &state,
-                &http,
-                &batch_sources,
-                batch.lead_chars,
-                bypass_budget_once,
-                cancel.as_ref(),
-                &mut None,
-            )
-            .await
+            match run_stage1_batch_step(&stage1_ctx, batch, &recon_plan.candidates, &mut None).await
             {
-                Ok(Stage1BatchOutcome::Clusters(c)) => recon_clusters.extend(c),
-                Ok(Stage1BatchOutcome::Cancelled) => {
-                    let run_id_w = run_id.clone();
-                    state
-                        .db
-                        .write(move |conn| {
-                            let _ = db::finish_dedup_run(conn, &run_id_w, "cancelled", 0, 0);
-                        })
-                        .await;
-                    sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, true, None, false);
+                Ok(None) => continue,
+                Ok(Some(Stage1BatchOutcome::Clusters(c))) => recon_clusters.extend(c),
+                Ok(Some(Stage1BatchOutcome::Cancelled)) => {
+                    cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
                     return Ok(());
                 }
-                Ok(Stage1BatchOutcome::BudgetExceeded) => break,
-                Ok(Stage1BatchOutcome::ParseOrIncomplete(_)) | Err(_) => {
+                Ok(Some(Stage1BatchOutcome::BudgetExceeded)) => break,
+                Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(_))) | Err(_) => {
                     // Best-effort reconciliation: keep all Stage 1 clusters intact.
                 }
             }
@@ -1078,22 +1083,8 @@ pub(crate) async fn run_dedup_job(
     sink.on_clusters_found(&state, &run_id, total, total_sources);
 
     if total == 0 {
-        let run_id_done = run_id.clone();
-        state
-            .db
-            .write(move |conn| db::finish_dedup_run(conn, &run_id_done, "completed", 0, 0))
-            .await?;
-        sink.on_done(
-            &state,
-            &run_id,
-            candidate_count,
-            0,
-            0,
-            0,
-            false,
-            None,
-            false,
-        );
+        finish_dedup_run_checked(&state, &run_id, "completed", 0, 0).await?;
+        sink.on_empty_done(&state, &run_id, candidate_count, false);
         return Ok(());
     }
 
@@ -1109,13 +1100,7 @@ pub(crate) async fn run_dedup_job(
     {
         Ok(rows) => rows,
         Err(e) => {
-            let run_id_fail = run_id.clone();
-            state
-                .db
-                .write(move |conn| {
-                    let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
-                })
-                .await;
+            finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
             return Err(e);
         }
     };
@@ -1366,23 +1351,19 @@ pub(crate) async fn run_dedup_job(
 
     let cancelled = cancel.is_cancelled();
     let status = if cancelled { "cancelled" } else { "completed" };
-    let run_id_finish = run_id.clone();
-    state
-        .db
-        .write(move |conn| {
-            let _ = db::finish_dedup_run(conn, &run_id_finish, status, merged_count, source_count);
-        })
-        .await;
+    finish_dedup_run_best_effort(&state, &run_id, status, merged_count, source_count).await;
     sink.on_done(
         &state,
         &run_id,
-        candidate_count,
-        merged_count,
-        source_count,
-        failed_count,
-        cancelled,
-        first_merged_article_id,
-        false,
+        DedupDoneReport {
+            candidate_count,
+            merged_count,
+            source_count,
+            failed_count,
+            cancelled,
+            first_merged_article_id,
+            stage1_incomplete: false,
+        },
     );
     if let DedupProgressSink::Web = sink {
         let _ = app.emit("mobile-sync", ());
@@ -1652,5 +1633,60 @@ mod tests {
         };
         assert_eq!(bad_attempts, 1);
         assert!(err.to_string().contains("400 Bad Request"));
+    }
+
+    #[test]
+    fn dedup_done_report_empty_sets_zero_counts_and_cancelled_flag() {
+        assert_eq!(
+            DedupDoneReport::empty(12, false),
+            DedupDoneReport {
+                candidate_count: 12,
+                merged_count: 0,
+                source_count: 0,
+                failed_count: 0,
+                cancelled: false,
+                first_merged_article_id: None,
+                stage1_incomplete: false,
+            }
+        );
+        assert_eq!(
+            DedupDoneReport::empty(5, true),
+            DedupDoneReport {
+                candidate_count: 5,
+                merged_count: 0,
+                source_count: 0,
+                failed_count: 0,
+                cancelled: true,
+                first_merged_article_id: None,
+                stage1_incomplete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn collect_stage1_batch_sources_filters_missing_and_requires_at_least_two() {
+        let make_candidate = |id: i64| db::DedupStage1Candidate {
+            id,
+            guid: format!("guid-{id}"),
+            feed_id: id,
+            feed_url: format!("https://example.com/feed-{id}.xml"),
+            feed_title: format!("Feed {id}"),
+            title: format!("Title {id}"),
+            effective_date: "2026-12-24 00:00:00".to_string(),
+            lead: format!("Lead {id}"),
+        };
+        let mut by_id = HashMap::new();
+        by_id.insert(1, make_candidate(1));
+        by_id.insert(2, make_candidate(2));
+        by_id.insert(3, make_candidate(3));
+
+        // Fewer than 2 resolved sources returns None so the caller skips the batch.
+        assert!(collect_stage1_batch_sources(&[], &by_id).is_none());
+        assert!(collect_stage1_batch_sources(&[1, 99], &by_id).is_none());
+
+        // Preserves batch order and skips missing ids when >= 2 sources resolve.
+        let resolved = collect_stage1_batch_sources(&[3, 99, 1], &by_id).expect("two sources");
+        let resolved_ids: Vec<i64> = resolved.into_iter().map(|c| c.id).collect();
+        assert_eq!(resolved_ids, vec![3, 1]);
     }
 }

@@ -46,7 +46,7 @@ papr mark read <id> [<id>...]      # state: read|unread|star|unstar|later|unlate
 papr mark-all --feed <id>          # mark a whole view read
 papr subscribe <url>               # auto-discovers the feed, inserts it, fetches it
 papr refresh [--feed <id> | --folder <id>]   # fetch new articles (RSS, newsletters & <db_dir>/scripts custom script feeds; --feed/--folder are mutually exclusive)
-papr extract <id>                  # fetch & store cleaned article full text or YouTube video transcript
+papr extract <id>                  # pure-Rust 5-stage native full-text extractor (extract_article) or YouTube transcript (no JS runtime; webxtract fallback is desktop-only)
 ```
 
 ## Management (mirrors the desktop app)
@@ -63,7 +63,7 @@ papr folo import <share-link-or-id> [--folder <id>] [--token <t>]   # import a s
 papr settings get <key> | papr settings set <key> <value>
 papr stats
 papr ai status | papr ai usage [--days 30] [--json]   # AI routing, Ollama, budget & usage ledger
-papr triage status | papr triage run [--limit 40] [--retry-failed] | papr triage rescue <id>
+papr triage status | papr triage run [--limit 40] [--retry-failed] | papr triage rescue <id>   # uses 4-layer criteria + adaptive low-score revote; emits budget_paused & remaining in TOON if paused by budget
 papr list --triage low      # review-only slice: all | pick | untriaged | low (never auto-marks read)
 ```
 
@@ -144,6 +144,13 @@ papr folder delete <id> --yes          # likewise tag/rule/highlight delete, new
   (`count: N of M unread`) so you never need to paginate just to learn the size.
 - If the answer is "nothing", the command says so explicitly — a zero is an
   answer, not a reason to retry with different flags.
+- `papr triage run` shares the desktop app's 4-layer criteria and adaptive
+  low-score revote. If TOON output reports `budget_paused: true`, stop retrying
+  and report the `remaining` count (or inspect `papr ai usage --json`) instead
+  of looping.
+- `papr extract <id>` runs the JS-free 5-stage native `extract_article`
+  pipeline only; for heavy client-rendered pages that require `webxtract`,
+  inform the user to run deep extraction in the desktop app.
 - Prefer the ambient SessionStart hook (`papr setup`) so the unread dashboard is
   already in context at the start of a conversation; this skill is the
   lower-overhead alternative that loads only when a feed task comes up.

@@ -201,4 +201,30 @@ describe("TriageDrawer", () => {
       window.removeEventListener("papr:open-triage-criteria", onOpen);
     }
   });
+
+  it("ignores Alt+D while a modal overlay is active and toggles normally otherwise", async () => {
+    const { queryByText, getByText } = renderDrawer();
+
+    const modal = document.createElement("div");
+    modal.setAttribute("data-papr-overlay", "modal");
+    document.body.appendChild(modal);
+
+    try {
+      fireEvent.keyDown(window, { altKey: true, code: "KeyD", key: "d" });
+      expect(queryByText("榫卯书桌")).toBeNull();
+      expect(h.listLow).not.toHaveBeenCalled();
+    } finally {
+      modal.remove();
+    }
+
+    // Without an active overlay, Alt+D expands the drawer.
+    fireEvent.keyDown(window, { altKey: true, code: "KeyD", key: "d" });
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+
+    // Custom event toggles it back closed.
+    act(() => {
+      window.dispatchEvent(new Event("papr:triage-toggle-drawer"));
+    });
+    await waitFor(() => expect(queryByText("榫卯书桌")).toBeNull());
+  });
 });
