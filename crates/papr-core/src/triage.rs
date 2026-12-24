@@ -331,6 +331,101 @@ pub fn build_triage_messages_with_criteria(
     (resolved.system_prompt, user)
 }
 
+/// Load feed and folder scope metadata for a set of articles in SQLite-safe
+/// chunks (<= 500 ids per query).
+pub fn load_article_triage_scopes(
+    conn: &rusqlite::Connection,
+    article_ids: &[i64],
+) -> AppResult<HashMap<i64, TriagePromptScope>> {
+    const SQLITE_IN_CHUNK: usize = 500;
+    let mut scopes = HashMap::new();
+    if article_ids.is_empty() {
+        return Ok(scopes);
+    }
+    for chunk in article_ids.chunks(SQLITE_IN_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT a.id, f.id, f.title, f.folder_id, fl.name \
+             FROM articles a \
+             JOIN feeds f ON f.id = a.feed_id \
+             LEFT JOIN folders fl ON fl.id = f.folder_id \
+             WHERE a.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                TriagePromptScope {
+                    feed_id: Some(r.get::<_, i64>(1)?),
+                    feed_name: r.get::<_, Option<String>>(2)?,
+                    folder_id: r.get::<_, Option<i64>>(3)?,
+                    folder_name: r.get::<_, Option<String>>(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (article_id, scope) = row?;
+            scopes.insert(article_id, scope);
+        }
+    }
+    Ok(scopes)
+}
+
+/// Partition pending triage items into batches that share the same effective
+/// override scope `(folder_id, feed_id)`. Articles without matching overrides
+/// stay grouped together in full `batch_size` batches with zero extra LLM calls.
+pub fn partition_triage_batches(
+    items: &[TriageArticleInput],
+    scopes: &HashMap<i64, TriagePromptScope>,
+    config: &TriageCriteriaConfig,
+    batch_size: usize,
+) -> Vec<(TriagePromptScope, Vec<TriageArticleInput>)> {
+    let clean = config.sanitized();
+    let size = batch_size.max(1);
+    let mut group_indices: HashMap<(Option<i64>, Option<i64>), usize> = HashMap::new();
+    let mut groups: Vec<(TriagePromptScope, Vec<TriageArticleInput>)> = Vec::new();
+
+    for item in items {
+        let raw_scope = scopes.get(&item.id);
+        let (folder_id, folder_name) = match raw_scope.and_then(|s| s.folder_id) {
+            Some(fid) if clean.folder_overrides.contains_key(&fid.to_string()) => {
+                (Some(fid), raw_scope.and_then(|s| s.folder_name.clone()))
+            }
+            _ => (None, None),
+        };
+        let (feed_id, feed_name) = match raw_scope.and_then(|s| s.feed_id) {
+            Some(fid) if clean.feed_overrides.contains_key(&fid.to_string()) => {
+                (Some(fid), raw_scope.and_then(|s| s.feed_name.clone()))
+            }
+            _ => (None, None),
+        };
+        let key = (folder_id, feed_id);
+        if let Some(&idx) = group_indices.get(&key) {
+            groups[idx].1.push(item.clone());
+        } else {
+            let idx = groups.len();
+            group_indices.insert(key, idx);
+            groups.push((
+                TriagePromptScope {
+                    folder_id,
+                    folder_name,
+                    feed_id,
+                    feed_name,
+                },
+                vec![item.clone()],
+            ));
+        }
+    }
+
+    let mut batches = Vec::new();
+    for (scope, group_items) in groups {
+        for chunk in group_items.chunks(size) {
+            batches.push((scope.clone(), chunk.to_vec()));
+        }
+    }
+    batches
+}
+
 /// Build an independent single-article revote prompt to eliminate batch
 /// comparison drift on low-score boundary items.
 pub fn build_single_revote_messages(
@@ -405,6 +500,8 @@ pub struct AdaptiveRevoteState {
     max_total_votes: usize,
     high_th: f64,
     low_th: f64,
+    boundary_margin: f64,
+    revote_enabled: bool,
     had_error: bool,
 }
 
@@ -415,6 +512,7 @@ impl AdaptiveRevoteState {
         low_th: f64,
         revote_cfg: &TriageRevoteConfig,
     ) -> Self {
+        let clean_cfg = revote_cfg.sanitized();
         let mut votes = Vec::new();
         let mut attempts = 0;
         if let Some(v) = initial_vote {
@@ -424,9 +522,11 @@ impl AdaptiveRevoteState {
         Self {
             votes,
             attempts,
-            max_total_votes: revote_cfg.sanitized().max_total_votes(),
+            max_total_votes: clean_cfg.max_total_votes(),
             high_th,
             low_th,
+            boundary_margin: clean_cfg.boundary_margin,
+            revote_enabled: clean_cfg.enabled,
             had_error: false,
         }
     }
@@ -449,16 +549,33 @@ impl AdaptiveRevoteState {
 
     /// True when no further single-article revote LLM calls should be issued.
     pub fn is_done(&self) -> bool {
-        if self.votes.iter().any(|v| {
-            classify_score_band(v.base_score, self.high_th, self.low_th) != RevoteBand::Low
-        }) {
-            return true;
-        }
         if self.had_error {
             return true;
         }
-        if self.votes.len() >= MIN_VOTES_FOR_LOW {
+        if self.votes.iter().any(|v| !v.base_score.is_finite()) {
             return true;
+        }
+        if self.votes.iter().any(|v| {
+            classify_score_band(v.base_score, self.high_th, self.low_th) == RevoteBand::High
+        }) {
+            return true;
+        }
+        if self.votes.len() == 1 && self.attempts == 1 {
+            if !self.revote_enabled {
+                return true;
+            }
+            return !(self.low_th.is_finite()
+                && self.votes[0].base_score < self.low_th + self.boundary_margin);
+        }
+        if self.attempts >= 2 {
+            if self.votes.iter().any(|v| {
+                classify_score_band(v.base_score, self.high_th, self.low_th) != RevoteBand::Low
+            }) {
+                return true;
+            }
+            if self.votes.len() >= MIN_VOTES_FOR_LOW {
+                return true;
+            }
         }
         self.attempts >= self.max_total_votes
     }
@@ -2128,5 +2245,273 @@ mod tests {
         assert!(!cfg
             .folder_overrides
             .contains_key(&(MAX_OVERRIDE_ENTRIES + 1).to_string()));
+    }
+
+    #[test]
+    fn adaptive_revote_boundary_normal_runs_one_revote_and_never_downgrades() {
+        let cfg = TriageRevoteConfig {
+            enabled: true,
+            boundary_margin: 1.0,
+            max_extra_votes: 2,
+        };
+
+        // Promoted to High when single revote returns 7.8.
+        let mut promoted = AdaptiveRevoteState::new(
+            Some(parsed(4.5, "systems")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        assert!(!promoted.is_done());
+        promoted.record_vote(Ok(parsed(7.8, "systems")));
+        assert!(promoted.is_done());
+        assert_eq!(promoted.attempts(), 2);
+        let promoted_outcome = promoted.aggregate();
+        assert!(!promoted_outcome.fail_open);
+        assert_eq!(promoted_outcome.final_band, RevoteBand::High);
+        assert_eq!(promoted_outcome.item.unwrap().base_score, 7.8);
+
+        // Stays Normal (4.5, not downgraded) when single revote returns 3.0.
+        let mut kept = AdaptiveRevoteState::new(
+            Some(parsed(4.5, "systems")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &cfg,
+        );
+        assert!(!kept.is_done());
+        kept.record_vote(Ok(parsed(3.0, "systems")));
+        assert!(kept.is_done());
+        assert_eq!(kept.attempts(), 2);
+        let kept_outcome = kept.aggregate();
+        assert!(!kept_outcome.fail_open);
+        assert_eq!(kept_outcome.final_band, RevoteBand::Normal);
+        assert_eq!(kept_outcome.item.unwrap().base_score, 4.5);
+
+        // Disabled revote stops immediately even inside boundary margin.
+        let disabled = TriageRevoteConfig {
+            enabled: false,
+            boundary_margin: 1.0,
+            max_extra_votes: 2,
+        };
+        let state_disabled = AdaptiveRevoteState::new(
+            Some(parsed(4.5, "systems")),
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+            &disabled,
+        );
+        assert!(state_disabled.is_done());
+    }
+
+    #[test]
+    fn adaptive_revote_high_score_never_revotes_even_within_margin() {
+        let cfg = TriageRevoteConfig {
+            enabled: true,
+            boundary_margin: 3.0,
+            max_extra_votes: 2,
+        };
+        // low_th + boundary_margin = 8.5 > high_th = 7.5, yet High must stop immediately.
+        let state = AdaptiveRevoteState::new(Some(parsed(7.5, "rust")), 7.5, 5.5, &cfg);
+        assert!(state.is_done());
+        let outcome = state.aggregate();
+        assert!(!outcome.fail_open);
+        assert_eq!(outcome.final_band, RevoteBand::High);
+        assert_eq!(outcome.item.unwrap().base_score, 7.5);
+    }
+
+    #[test]
+    fn load_article_triage_scopes_maps_feed_and_folder_metadata() {
+        let conn = test_conn();
+        assert!(load_article_triage_scopes(&conn, &[]).unwrap().is_empty());
+
+        let folder = db::create_folder(&conn, "Engineering").unwrap();
+        let feed_in_folder = db::insert_feed(
+            &conn,
+            "https://e.com/eng",
+            None,
+            "Eng Blog",
+            None,
+            SourceType::Rss,
+            Some(folder),
+        )
+        .unwrap();
+        let feed_root = db::insert_feed(
+            &conn,
+            "https://e.com/root",
+            None,
+            "Root Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let a1 = add_article(&conn, feed_in_folder, "eng-1", "Eng 1");
+        let a2 = add_article(&conn, feed_root, "root-1", "Root 1");
+
+        let scopes = load_article_triage_scopes(&conn, &[a1, a2, 999_999]).unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(
+            scopes.get(&a1),
+            Some(&TriagePromptScope {
+                folder_id: Some(folder),
+                folder_name: Some("Engineering".to_string()),
+                feed_id: Some(feed_in_folder),
+                feed_name: Some("Eng Blog".to_string()),
+            })
+        );
+        assert_eq!(
+            scopes.get(&a2),
+            Some(&TriagePromptScope {
+                folder_id: None,
+                folder_name: None,
+                feed_id: Some(feed_root),
+                feed_name: Some("Root Feed".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn partition_triage_batches_groups_default_and_isolates_overrides() {
+        let items = vec![
+            input(1, "A1"),
+            input(2, "A2"),
+            input(3, "F1"),
+            input(4, "B1"),
+            input(5, "A3"),
+            input(6, "FF1"),
+            input(7, "F2"),
+        ];
+        let mut scopes = HashMap::new();
+        scopes.insert(
+            1,
+            TriagePromptScope {
+                folder_id: Some(10),
+                folder_name: Some("Unmatched Folder".to_string()),
+                feed_id: Some(100),
+                feed_name: Some("Feed 100".to_string()),
+            },
+        );
+        scopes.insert(
+            2,
+            TriagePromptScope {
+                folder_id: Some(11),
+                folder_name: Some("Another Unmatched".to_string()),
+                feed_id: Some(101),
+                feed_name: Some("Feed 101".to_string()),
+            },
+        );
+        scopes.insert(
+            3,
+            TriagePromptScope {
+                folder_id: Some(20),
+                folder_name: Some("Folder 20".to_string()),
+                feed_id: Some(102),
+                feed_name: Some("Feed 102".to_string()),
+            },
+        );
+        scopes.insert(
+            4,
+            TriagePromptScope {
+                folder_id: None,
+                folder_name: None,
+                feed_id: Some(200),
+                feed_name: Some("Feed 200".to_string()),
+            },
+        );
+        scopes.insert(
+            5,
+            TriagePromptScope {
+                folder_id: Some(12),
+                folder_name: Some("Third Unmatched".to_string()),
+                feed_id: Some(103),
+                feed_name: Some("Feed 103".to_string()),
+            },
+        );
+        scopes.insert(
+            6,
+            TriagePromptScope {
+                folder_id: Some(20),
+                folder_name: Some("Folder 20".to_string()),
+                feed_id: Some(200),
+                feed_name: Some("Feed 200".to_string()),
+            },
+        );
+        scopes.insert(
+            7,
+            TriagePromptScope {
+                folder_id: Some(20),
+                folder_name: Some("Folder 20".to_string()),
+                feed_id: Some(104),
+                feed_name: Some("Feed 104".to_string()),
+            },
+        );
+
+        // No overrides -> single batch in original order with empty effective scope.
+        let empty_cfg = TriageCriteriaConfig::default();
+        let default_batches = partition_triage_batches(&items, &scopes, &empty_cfg, 12);
+        assert_eq!(default_batches.len(), 1);
+        assert_eq!(default_batches[0].0, TriagePromptScope::default());
+        let default_ids: Vec<i64> = default_batches[0].1.iter().map(|a| a.id).collect();
+        assert_eq!(default_ids, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // Folder 20 + Feed 200 overrides -> isolated batches preserving relative order.
+        let mut cfg = TriageCriteriaConfig::default();
+        cfg.folder_overrides
+            .insert("20".to_string(), "folder rule".to_string());
+        cfg.feed_overrides
+            .insert("200".to_string(), "feed rule".to_string());
+        let batches = partition_triage_batches(&items, &scopes, &cfg, 12);
+        assert_eq!(batches.len(), 4);
+
+        assert_eq!(batches[0].0, TriagePromptScope::default());
+        assert_eq!(
+            batches[0].1.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![1, 2, 5]
+        );
+        assert_eq!(
+            batches[1].0,
+            TriagePromptScope {
+                folder_id: Some(20),
+                folder_name: Some("Folder 20".to_string()),
+                feed_id: None,
+                feed_name: None,
+            }
+        );
+        assert_eq!(
+            batches[1].1.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![3, 7]
+        );
+        assert_eq!(
+            batches[2].0,
+            TriagePromptScope {
+                folder_id: None,
+                folder_name: None,
+                feed_id: Some(200),
+                feed_name: Some("Feed 200".to_string()),
+            }
+        );
+        assert_eq!(
+            batches[2].1.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(
+            batches[3].0,
+            TriagePromptScope {
+                folder_id: Some(20),
+                folder_name: Some("Folder 20".to_string()),
+                feed_id: Some(200),
+                feed_name: Some("Feed 200".to_string()),
+            }
+        );
+        assert_eq!(
+            batches[3].1.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // Chunking respects batch_size.
+        let chunked = partition_triage_batches(&items, &scopes, &empty_cfg, 3);
+        assert_eq!(
+            chunked.iter().map(|(_, b)| b.len()).collect::<Vec<_>>(),
+            vec![3, 3, 1]
+        );
     }
 }
