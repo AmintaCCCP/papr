@@ -10,7 +10,11 @@ import { useUi } from "./store";
 import { reportError } from "./toast";
 import type { TranslatedBlock } from "./types";
 
-export type JobStatus = "translating" | "done" | "error";
+/** `"aborted"` is a non-terminal state: the IPC call returned without a `done`
+ *  event yet, so the reader stops waiting — but a late `done` may still arrive
+ *  and flip the job back to `"done"`. Only a rejected call or a `discarded`
+ *  event is a terminal `"error"`. */
+export type JobStatus = "translating" | "done" | "error" | "aborted";
 
 export interface TranslationJob {
   status: JobStatus;
@@ -111,6 +115,14 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
       }));
 
       let settled = false;
+      let latestTitle = "";
+      let settleTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearSettleTimer = () => {
+        if (settleTimer != null) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+      };
       const onEvent = (
         e: Parameters<typeof api.aiTranslate>[3] extends (e: infer E) => void
           ? E
@@ -122,6 +134,7 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
             total: e.data.total,
           }));
         } else if (e.type === "title") {
+          latestTitle = e.data.title;
           patchIfCurrent(articleId, token, (j) => ({
             ...j,
             title: e.data.title,
@@ -135,14 +148,17 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
           }));
         } else if (e.type === "done") {
           settled = true;
+          clearSettleTimer();
           patchIfCurrent(articleId, token, (j) => ({
             ...j,
             html: e.data.html,
             blocks: mergeBlocks(j.blocks, e.data.blocks),
+            title: j.title || latestTitle,
             status: "done",
           }));
         } else if (e.type === "discarded") {
           settled = true;
+          clearSettleTimer();
           patchIfCurrent(articleId, token, (j) => ({
             ...j,
             html: "",
@@ -163,18 +179,32 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
         : api.aiTranslate(articleId, lang, engine, onEvent, bypass);
       req
         .then(() => {
-          // Only a `done` event marks the translation complete. If the command
-          // returned without emitting `done` (e.g. discarded or aborted), clear
-          // any partial buffers instead of marking stale fragments as done.
+          // Only a `done` event marks the translation complete. In Tauri v2,
+          // `invoke` can resolve before the final `Channel` `done` / `discarded`
+          // callback drains on the webview event loop — give queued channel
+          // events a brief grace window before treating an unsettled return as
+          // an aborted error, so a normal completion never transiently flips to
+          // `"error"` and bounces the reader back to original text.
           if (!settled) {
-            patchIfCurrent(articleId, token, (j) =>
-              j.status === "translating"
-                ? { ...j, html: "", blocks: {}, title: "", status: "error" }
-                : j,
-            );
+            settleTimer = setTimeout(() => {
+              settleTimer = null;
+              if (settled) return;
+              // `invoke` resolving without a `done` event means the channel
+              // hasn't drained *yet* — the run may still finish, so this is not
+              // terminal. Mark the job "aborted" (the reader leaves the
+              // translating state) while keeping the job record alive so a late
+              // `done` can still land its html and flip it back to "done".
+              patchIfCurrent(articleId, token, (j) =>
+                j.status === "translating"
+                  ? { ...j, html: "", blocks: {}, title: "", status: "aborted" }
+                  : j,
+              );
+            }, 200);
           }
         })
         .catch((err) => {
+          settled = true;
+          clearSettleTimer();
           patchIfCurrent(articleId, token, (j) => ({ ...j, status: "error" }));
           reportError(err);
         });
