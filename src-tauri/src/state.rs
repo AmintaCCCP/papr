@@ -856,8 +856,17 @@ mod tests {
         }
         let optimized_ipc_elapsed = optimized_start.elapsed();
 
-        // Wait for the trailing background refresh to settle once.
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        // Wait for the trailing background refresh to settle once. A fixed
+        // sleep flakes on loaded CI runners when the debounce task is delayed;
+        // poll until both callbacks have run (bounded so a real failure still
+        // fails the test instead of hanging).
+        let settle_deadline = Instant::now() + Duration::from_secs(5);
+        while (final_unread.lock().unwrap().is_none()
+            || optimized_tray_rebuilds.load(Ordering::SeqCst) == 0)
+            && Instant::now() < settle_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let baseline_reads = baseline_count_reads.load(Ordering::SeqCst);
         let optimized_reads = optimized_count_reads.load(Ordering::SeqCst);
