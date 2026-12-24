@@ -11,7 +11,6 @@ import {
 } from "../lib/briefingScope";
 import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
-import { registerOverlayEscape } from "../lib/overlay";
 import { isMac } from "../lib/platform";
 import {
   dispatchOpenSettings,
@@ -28,9 +27,9 @@ import { usePlayer } from "../player";
 import { useUi } from "../store";
 import { reportError, toast, useToasts, withUndo } from "../toast";
 import type { AiBriefing, BriefingRun } from "../types";
-import BriefingSchedulesPanel, {
-  computeNextRunLabel,
-} from "./BriefingSchedulesPanel";
+import "../briefingUi.css";
+import BriefingScheduleModal from "./BriefingScheduleModal";
+import { computeNextRunLabel } from "./BriefingSchedulesPanel";
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
@@ -203,11 +202,6 @@ export default function AIBriefingView() {
       setSelectedId(selectedBriefingId);
     }
   }, [selectedBriefingId]);
-
-  useEffect(() => {
-    if (!schedulesOpen) return;
-    return registerOverlayEscape(() => setSchedulesOpen(false));
-  }, [schedulesOpen]);
 
   const selectBriefing = useCallback((id: number) => {
     setSelectedId(id);
@@ -698,6 +692,7 @@ export default function AIBriefingView() {
           <button
             type="button"
             className={`s-btn ${schedulesOpen ? "active" : ""}`}
+            aria-haspopup="dialog"
             aria-expanded={schedulesOpen}
             title={nextRunSummary ?? t("briefing.schedule.title")}
             onClick={() => setSchedulesOpen((v) => !v)}
@@ -726,13 +721,11 @@ export default function AIBriefingView() {
       </div>
 
       {schedulesOpen && (
-        <div className="briefing-schedules-drawer" data-papr-overlay="popover">
-          <BriefingSchedulesPanel
-            defaultDays={days}
-            defaultScopeKey={scopeKey}
-            onClose={() => setSchedulesOpen(false)}
-          />
-        </div>
+        <BriefingScheduleModal
+          defaultDays={days}
+          defaultScopeKey={scopeKey}
+          onClose={() => setSchedulesOpen(false)}
+        />
       )}
 
       {gapList.length > 0 && (
@@ -838,7 +831,9 @@ export default function AIBriefingView() {
                       aria-disabled={streaming}
                       onClick={() => selectBriefing(b.id)}
                     >
-                      <span className="briefing-history-title">{b.title}</span>
+                      <span className="briefing-history-title" title={b.title}>
+                        {b.title}
+                      </span>
                       <span className="briefing-history-meta">
                         <span>{b.createdAt.slice(0, 16)}</span>
                         <span>·</span>
@@ -917,7 +912,7 @@ export default function AIBriefingView() {
             <article className="article reader-content briefing-article">
               {!streaming && activeBriefing ? (
                 <div className="briefing-article-head">
-                  <div>
+                  <div className="briefing-article-title-block">
                     <h1 className="article-title">{activeBriefing.title}</h1>
                     <div className="article-meta">
                       <span>{activeBriefing.createdAt.slice(0, 16)}</span>
