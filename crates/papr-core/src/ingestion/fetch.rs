@@ -1140,6 +1140,9 @@ pub async fn conditional_get_loopback(
             permanent_redirect: None,
         });
     }
+    if resp.status().is_redirection() {
+        return Err(AppError::other("Loopback fetch refused redirect"));
+    }
     let resp = resp.error_for_status()?;
     let final_url = resp.url().to_string();
     let header = |name: reqwest::header::HeaderName| {
@@ -1166,11 +1169,11 @@ pub async fn get_loopback(
     url: &str,
 ) -> AppResult<(Vec<u8>, Option<String>, String)> {
     let parsed = validate_loopback_engine_url(url)?;
-    let resp = client
-        .get(parsed.as_str())
-        .send()
-        .await?
-        .error_for_status()?;
+    let resp = client.get(parsed.as_str()).send().await?;
+    if resp.status().is_redirection() {
+        return Err(AppError::other("Loopback fetch refused redirect"));
+    }
+    let resp = resp.error_for_status()?;
     let final_url = resp.url().to_string();
     let content_type = resp
         .headers()
