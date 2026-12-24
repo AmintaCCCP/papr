@@ -105,4 +105,68 @@ describe("TriageDedupSettingsSection hardening", () => {
       expect(dedupToggle.checked).toBe(false);
     });
   });
+
+  it("serializes rapid dedup_enabled toggles and avoids stale rollback", async () => {
+    h.getSetting.mockImplementation(async (key) =>
+      key === "dedup_enabled" ? "0" : null,
+    );
+
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: () => void;
+    h.setSetting
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByLabelText } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const dedupToggle = getByLabelText(
+      "Smart deduplication",
+    ) as HTMLInputElement;
+    await waitFor(() => expect(dedupToggle.disabled).toBe(false));
+
+    // Toggle ON then immediately back OFF before the first write settles.
+    fireEvent.click(dedupToggle);
+    fireEvent.click(dedupToggle);
+    expect(dedupToggle.checked).toBe(false);
+
+    // Wait for first write to be issued; second must wait behind it.
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledTimes(1));
+    expect(h.setSetting).toHaveBeenNthCalledWith(1, "dedup_enabled", "1");
+
+    rejectFirst(new Error("transient failure"));
+
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledTimes(2));
+    expect(h.setSetting).toHaveBeenNthCalledWith(2, "dedup_enabled", "0");
+    resolveSecond();
+
+    await waitFor(() => {
+      expect(h.reportError).toHaveBeenCalledTimes(1);
+      expect(dedupToggle.checked).toBe(false);
+    });
+
+    // Next toggle ON that fails should still roll back to last committed false.
+    h.setSetting.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(dedupToggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenNthCalledWith(3, "dedup_enabled", "1");
+      expect(dedupToggle.checked).toBe(false);
+    });
+  });
 });

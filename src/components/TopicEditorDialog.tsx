@@ -68,6 +68,7 @@ export const SENSITIVITY: {
 ];
 
 export function clampTopicThreshold(value: number): number {
+  if (!Number.isFinite(value)) return TOPIC_SENSITIVITY_DEFAULT;
   return Math.min(
     TOPIC_SENSITIVITY_MAX,
     Math.max(TOPIC_SENSITIVITY_MIN, value),

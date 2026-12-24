@@ -56,9 +56,9 @@ function parseStrictIntInRange(
   max: number,
 ): number | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) return null;
   const n = Number(trimmed);
-  if (!Number.isInteger(n) || n < min || n > max) return null;
+  if (!Number.isSafeInteger(n) || n < min || n > max) return null;
   return n;
 }
 

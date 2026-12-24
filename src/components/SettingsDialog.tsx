@@ -6649,6 +6649,7 @@ function RuleEditor({
       setPreview(null);
       setPreviewInvalid(false);
       setPreviewError(null);
+      setPreviewing(false);
       return;
     }
     setPreviewing(true);

@@ -111,6 +111,9 @@ export default function TriageDedupSettingsSection({
   const savedDedupCap = useRef("");
   const dedupCapEdited = useRef(false);
   const dedupSaveChain = useRef<Promise<void>>(Promise.resolve());
+  const savedDedupEnabled = useRef(false);
+  const dedupEnabledSeq = useRef(0);
+  const dedupEnabledSaveChain = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     Promise.all([
@@ -119,7 +122,9 @@ export default function TriageDedupSettingsSection({
     ])
       .then(([enabled, cap]) => {
         if (enabled != null && enabled !== "") {
-          setDedupEnabled(enabled === "1");
+          const next = enabled === "1";
+          setDedupEnabled(next);
+          savedDedupEnabled.current = next;
         }
         if (cap) {
           setDedupCap(cap);
@@ -298,15 +303,22 @@ export default function TriageDedupSettingsSection({
             checked={dedupEnabled}
             disabled={!dedupCapLoaded}
             onChange={(v) => {
-              const prev = dedupEnabled;
+              const seq = dedupEnabledSeq.current + 1;
+              dedupEnabledSeq.current = seq;
               setDedupEnabled(v);
-              void persist(
-                "dedup_enabled",
-                v ? "1" : "0",
-                t("settings.advanced.dedup"),
-              ).then((ok) => {
-                if (!ok) setDedupEnabled(prev);
-              });
+              dedupEnabledSaveChain.current =
+                dedupEnabledSaveChain.current.then(async () => {
+                  const ok = await persist(
+                    "dedup_enabled",
+                    v ? "1" : "0",
+                    t("settings.advanced.dedup"),
+                  );
+                  if (ok) {
+                    savedDedupEnabled.current = v;
+                  } else if (dedupEnabledSeq.current === seq) {
+                    setDedupEnabled(savedDedupEnabled.current);
+                  }
+                });
             }}
           />
         </Row>

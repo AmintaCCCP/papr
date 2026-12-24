@@ -187,10 +187,11 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   }, [scriptConfigQuery.data, scriptHydrated]);
 
   const trimmedScriptTimeout = scriptTimeout.trim();
-  const parsedScriptTimeout =
-    trimmedScriptTimeout === "" ? Number.NaN : Number(trimmedScriptTimeout);
+  const parsedScriptTimeout = /^\d+$/.test(trimmedScriptTimeout)
+    ? Number(trimmedScriptTimeout)
+    : Number.NaN;
   const scriptTimeoutValid =
-    Number.isInteger(parsedScriptTimeout) &&
+    Number.isSafeInteger(parsedScriptTimeout) &&
     parsedScriptTimeout >= 1 &&
     parsedScriptTimeout <= 60;
   const currentScriptConfig: CustomScriptConfig = {

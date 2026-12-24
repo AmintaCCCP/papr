@@ -69,6 +69,8 @@ vi.mock("../api", async (importOriginal) => {
 import AddFeedDialog from "./AddFeedDialog";
 import EditFeedDialog from "./EditFeedDialog";
 import TopicEditorDialog, {
+  clampTopicThreshold,
+  TOPIC_SENSITIVITY_DEFAULT,
   TOPIC_SENSITIVITY_MAX,
   TOPIC_SENSITIVITY_MIN,
   TOPIC_SENSITIVITY_STEP,
@@ -169,10 +171,12 @@ describe("AddFeedDialog, EditFeedDialog & Topic dialogs hardening", () => {
     expect((await findByRole("alert")).textContent).toContain("Port");
     expect(h.addNewsletterSource).not.toHaveBeenCalled();
 
-    // Decimal port is also rejected
-    fireEvent.change(portInput, { target: { value: "993.5" } });
-    expect(portInput.getAttribute("aria-invalid")).toBe("true");
-    expect(connectBtn.hasAttribute("disabled")).toBe(true);
+    // Decimal, scientific, and hex ports are also rejected
+    for (const badPort of ["993.5", "1e2", "0x10", "+993"]) {
+      fireEvent.change(portInput, { target: { value: badPort } });
+      expect(portInput.getAttribute("aria-invalid")).toBe("true");
+      expect(connectBtn.hasAttribute("disabled")).toBe(true);
+    }
 
     // Switch to Script tab and test invalid timeout
     fireEvent.click(getByRole("tab", { name: "Custom Script" }));
@@ -302,6 +306,8 @@ describe("AddFeedDialog, EditFeedDialog & Topic dialogs hardening", () => {
     expect(TOPIC_SENSITIVITY_MIN).toBe(0.84);
     expect(TOPIC_SENSITIVITY_MAX).toBe(0.88);
     expect(TOPIC_SENSITIVITY_STEP).toBe(0.02);
+    expect(clampTopicThreshold(Number.NaN)).toBe(TOPIC_SENSITIVITY_DEFAULT);
+    expect(clampTopicThreshold(0.9)).toBe(TOPIC_SENSITIVITY_MAX);
 
     // Legacy 0.90 selects Strict in TopicEditorDialog
     const qc1 = new QueryClient({
