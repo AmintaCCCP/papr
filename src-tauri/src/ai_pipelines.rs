@@ -157,21 +157,40 @@ pub(crate) fn briefing_resurface_enabled(conn: &rusqlite::Connection) -> bool {
 /// requiring any database schema changes. Missing or partial JSON gracefully
 /// falls back to `#[serde(default)]` values.
 pub(crate) fn load_briefing_engine_config(conn: &rusqlite::Connection) -> ai::BriefingEngineConfig {
+    let mut has_explicit_default_profile = false;
     let mut cfg = match db::get_setting(conn, BRIEFING_ENGINE_CONFIG_SETTING)
         .ok()
         .flatten()
     {
-        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                log::warn!("ignoring invalid {BRIEFING_ENGINE_CONFIG_SETTING} JSON: {e}");
-                ai::BriefingEngineConfig::default()
+        Some(raw) if !raw.trim().is_empty() => {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(val) => {
+                    let explicit = val
+                        .as_object()
+                        .is_some_and(|obj| obj.contains_key("defaultProfile"));
+                    match serde_json::from_value::<ai::BriefingEngineConfig>(val) {
+                        Ok(parsed) => {
+                            has_explicit_default_profile = explicit;
+                            parsed
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "ignoring invalid {BRIEFING_ENGINE_CONFIG_SETTING} JSON: {e}"
+                            );
+                            ai::BriefingEngineConfig::default()
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("ignoring invalid {BRIEFING_ENGINE_CONFIG_SETTING} JSON: {e}");
+                    ai::BriefingEngineConfig::default()
+                }
             }
-        },
+        }
         _ => ai::BriefingEngineConfig::default(),
     };
 
-    if cfg.default_profile == ai::ProcessingProfile::Default {
+    if !has_explicit_default_profile {
         if let Some(raw_profile) = db::get_setting(conn, BRIEFING_PROFILE_SETTING)
             .ok()
             .flatten()
@@ -262,11 +281,12 @@ pub(crate) fn build_briefing_prompts_with_context(
     system.push_str(profile.prompt_guidelines());
 
     if has_overflow {
-        system.push_str(
-            "\n- Do not omit any article from the Additional / Overflow list: include a compact \
-             collapsible `<details><summary>...</summary>...</details>` roundup at the end \
-             listing every overflow item with its `[Article Title](papr://article/<id>)` link.",
-        );
+        let overflow_heading = ai::overflow_summary_heading_prefix(lang);
+        system.push_str(&format!(
+            "\n- Do not omit any article from the Additional / Overflow list: end the news \
+             synthesis with a pure Markdown `### {overflow_heading}` section (no raw HTML tags) \
+             listing every overflow item as a bullet with its `[Article Title](papr://article/<id>)` link."
+        ));
     }
     if has_history {
         system.push_str(
@@ -302,21 +322,23 @@ pub(crate) fn build_briefing_prompts_with_context(
                 Some(folder) => format!("{} | {}", a.feed_title, folder),
                 None => a.feed_title.clone(),
             };
-            let body = a.sampled_body.as_deref().unwrap_or(a.snippet.as_str());
-            let sampled = ai::sample_head_middle_tail_with_ratios(
-                body,
-                sampling.featured_max_chars,
-                sampling.head_ratio_pct,
-                sampling.middle_ratio_pct,
-                sampling.tail_ratio_pct,
-            );
+            let body = match a.sampled_body.as_deref() {
+                Some(pre_sampled) => std::borrow::Cow::Borrowed(pre_sampled),
+                None => std::borrow::Cow::Owned(ai::sample_head_middle_tail_with_ratios(
+                    a.snippet.as_str(),
+                    sampling.featured_max_chars,
+                    sampling.head_ratio_pct,
+                    sampling.middle_ratio_pct,
+                    sampling.tail_ratio_pct,
+                )),
+            };
             user.push_str(&format!(
                 "- [id={}] [{}] {} ({}): {}\n",
                 a.id,
                 source,
                 a.title,
                 a.published_at.as_deref().unwrap_or(""),
-                sampled
+                body
             ));
         }
     }
@@ -507,15 +529,18 @@ pub(crate) async fn run_briefing(
                 ai::resolve_processing_profile(&scope_label_for_read, profile_source, &engine_cfg);
 
             // Local BM25 history_search over recent persisted briefings.
-            let history_matches = if engine_cfg.history.enabled && !profile_source.is_empty() {
+            let history_matches = if engine_cfg.history.enabled
+                && engine_cfg.history.max_history_docs > 0
+                && !profile_source.is_empty()
+            {
                 let hist_limit = engine_cfg.history.max_history_docs.clamp(1, 50) as i64;
-                let past_briefings = db::list_ai_briefings(conn, hist_limit).unwrap_or_default();
+                let past_briefings = match as_of_utc.as_deref() {
+                    Some(until) => db::list_ai_briefings_before(conn, until, hist_limit),
+                    None => db::list_ai_briefings(conn, hist_limit),
+                }
+                .unwrap_or_default();
                 let history_docs: Vec<ai::HistoryDocument> = past_briefings
                     .into_iter()
-                    .filter(|b| match as_of_utc.as_deref() {
-                        Some(until) => b.created_at.as_str() <= until,
-                        None => true,
-                    })
                     .map(|b| ai::HistoryDocument {
                         id: b.id,
                         title: b.title,
@@ -614,14 +639,22 @@ pub(crate) async fn run_briefing(
     }
 
     // 100% zero-news-loss post-processing safeguard: if the model omitted any
-    // featured or overflow article, append a collapsible `<details>` roundup
-    // and stream the suffix to the UI sink so live output matches persisted DB.
+    // featured or overflow article, append a pure-Markdown roundup and stream
+    // the suffix to the UI sink so live output matches persisted DB without
+    // duplicated blank lines.
     let base_text = outcome.text.trim().to_string();
     let text_db =
         match ai::build_missing_articles_fallback(&base_text, &plan.featured, &plan.overflow, lang)
         {
             Some(suffix) => {
-                let _ = on_token(&suffix);
+                let live_suffix = if outcome.text.ends_with("\n\n") {
+                    suffix.strip_prefix("\n\n").unwrap_or(&suffix)
+                } else if outcome.text.ends_with('\n') {
+                    suffix.strip_prefix('\n').unwrap_or(&suffix)
+                } else {
+                    &suffix
+                };
+                let _ = on_token(live_suffix);
                 format!("{base_text}{suffix}")
             }
             None => base_text,
@@ -1489,6 +1522,34 @@ mod tests {
         );
         assert_eq!(json_cfg.quota.max_featured_per_feed, 4);
         assert_eq!(json_cfg.quota.max_total_featured, 24);
+
+        // Explicit `{"defaultProfile":"default"}` must NOT be overridden by a
+        // stale `briefing_profile` shorthand key.
+        db::set_setting(&conn, BRIEFING_PROFILE_SETTING, "finance_brief").unwrap();
+        db::set_setting(
+            &conn,
+            BRIEFING_ENGINE_CONFIG_SETTING,
+            r#"{"defaultProfile":"default"}"#,
+        )
+        .unwrap();
+        let explicit_default = load_briefing_engine_config(&conn);
+        assert_eq!(
+            explicit_default.default_profile,
+            ai::ProcessingProfile::Default
+        );
+
+        // When `defaultProfile` is omitted from JSON, shorthand still applies.
+        db::set_setting(
+            &conn,
+            BRIEFING_ENGINE_CONFIG_SETTING,
+            r#"{"quota":{"maxFeaturedPerFeed":3}}"#,
+        )
+        .unwrap();
+        let shorthand_fallback = load_briefing_engine_config(&conn);
+        assert_eq!(
+            shorthand_fallback.default_profile,
+            ai::ProcessingProfile::FinanceBrief
+        );
     }
 
     #[test]
@@ -1604,7 +1665,8 @@ mod tests {
         );
 
         assert!(sys.contains("Profile: Finance Brief"));
-        assert!(sys.contains("<details><summary>"));
+        assert!(sys.contains("### 更多新闻 / 补充速览"));
+        assert!(!sys.contains("<details>"));
         assert!(sys.contains("historical briefing context"));
         assert!(user.contains("### Featured Articles"));
         assert!(user.contains("### Additional / Overflow Articles"));
@@ -1612,5 +1674,39 @@ mod tests {
         assert!(user.contains("[id=2]"));
         assert!(user.contains("前情回顾 / 历史脉络"));
         assert!(user.contains("Prior meeting signaled patience on rates."));
+    }
+
+    #[test]
+    fn briefing_prompts_preserve_pre_sampled_body_without_resampling() {
+        let sampling = ai::SamplingConfig {
+            featured_max_chars: 40,
+            ..ai::SamplingConfig::default()
+        };
+        let pre_sampled = "PRE-SAMPLED-LONG-BODY-MARKER-KEEP-INTACT-OVER-FORTY-CHARACTERS";
+        let plan = ai::BriefingQuotaPlan {
+            featured: vec![ai::BriefingArticleInput {
+                id: 7,
+                feed_id: 1,
+                feed_title: "FeedA".into(),
+                folder_name: None,
+                title: "Pre-sampled".into(),
+                published_at: None,
+                url: None,
+                snippet: "short snippet".into(),
+                sampled_body: Some(pre_sampled.into()),
+            }],
+            overflow: vec![],
+        };
+        let (_, user) = build_briefing_prompts_with_context(
+            "All",
+            1,
+            &plan,
+            ai::ProcessingProfile::Default,
+            &[],
+            &[],
+            &sampling,
+            "",
+        );
+        assert!(user.contains(pre_sampled));
     }
 }

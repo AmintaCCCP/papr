@@ -9080,6 +9080,24 @@ pub fn list_ai_briefings(conn: &Connection, limit: i64) -> AppResult<Vec<AiBrief
     Ok(rows)
 }
 
+/// List recent briefings created at or before `until_utc` (accepts both SQLite
+/// `'YYYY-MM-DD HH:MM:SS'` and RFC3339 timestamps by normalizing via SQLite's
+/// `datetime()` before filtering and ordering).
+pub fn list_ai_briefings_before(
+    conn: &Connection,
+    until_utc: &str,
+    limit: i64,
+) -> AppResult<Vec<AiBriefing>> {
+    let mut stmt = conn.prepare(&format!(
+        "{AI_BRIEFING_SELECT} WHERE datetime(created_at) <= datetime(?1) \
+         ORDER BY datetime(created_at) DESC, id DESC LIMIT ?2"
+    ))?;
+    let rows = stmt
+        .query_map(params![until_utc, limit.clamp(1, 100)], row_to_ai_briefing)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub fn save_ai_briefing(
     conn: &Connection,
     title: &str,
@@ -24038,5 +24056,70 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1);
         }
+    }
+
+    #[test]
+    fn list_ai_briefings_before_filters_before_limit_and_normalizes_rfc3339() {
+        let conn = open(Path::new(":memory:")).unwrap();
+
+        // Older briefings that should be returned on a historical backfill.
+        let old1 = save_ai_briefing(&conn, "Old 1", "All", 1, 2, "old content 1")
+            .unwrap()
+            .id;
+        let old2 = save_ai_briefing(&conn, "Old 2", "All", 1, 2, "old content 2")
+            .unwrap()
+            .id;
+        conn.execute(
+            "UPDATE ai_briefings SET created_at = '2026-12-20 08:00:00' WHERE id = ?1",
+            params![old1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ai_briefings SET created_at = '2026-12-25 08:00:00' WHERE id = ?1",
+            params![old2],
+        )
+        .unwrap();
+
+        // A future briefing on the same calendar day with space separator
+        // (`'2026-12-25 23:00:00' < '2026-12-25T08:00:00Z'` lexicographically).
+        let same_day_future = save_ai_briefing(&conn, "Same Day Future", "All", 1, 2, "future")
+            .unwrap()
+            .id;
+        conn.execute(
+            "UPDATE ai_briefings SET created_at = '2026-12-25 23:00:00' WHERE id = ?1",
+            params![same_day_future],
+        )
+        .unwrap();
+
+        // Insert 15 newer briefings so naive `LIMIT 12` before filtering drops all older rows.
+        for i in 1..=15 {
+            let id = save_ai_briefing(&conn, &format!("New {i}"), "All", 1, 2, "newer")
+                .unwrap()
+                .id;
+            conn.execute(
+                "UPDATE ai_briefings SET created_at = ?1 WHERE id = ?2",
+                params![format!("2026-12-26 {:02}:00:00", i), id],
+            )
+            .unwrap();
+        }
+
+        // RFC3339 upper bound must exclude same-day 23:00:00 and all 15 newer rows.
+        let hits = list_ai_briefings_before(&conn, "2026-12-25T08:00:00Z", 12).unwrap();
+        assert_eq!(
+            hits.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![old2, old1]
+        );
+
+        // Positive timezone offset (`+02:00` == `06:00:00Z`) must exclude `08:00:00Z`.
+        let offset_hits = list_ai_briefings_before(&conn, "2026-12-25T08:00:00+02:00", 12).unwrap();
+        assert_eq!(
+            offset_hits.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![old1]
+        );
+
+        // Invalid cutoff yields zero rows instead of leaking future briefings.
+        assert!(list_ai_briefings_before(&conn, "not-a-timestamp", 12)
+            .unwrap()
+            .is_empty());
     }
 }
