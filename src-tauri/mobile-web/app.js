@@ -28,7 +28,7 @@
       highlightsEmpty: "还没有保存的高亮笔记",
       highlightsLoadError: "无法加载高亮笔记",
       highlightNoteTitle: "高亮笔记",
-      highlightNoteOpen: "查看高亮笔记",
+      highlightNoteOpen: "{{text}}（查看高亮笔记）",
       highlightNotFound: "在当前视图中未能定位到该高亮原文",
       highlightViewOriginal: "查看原文",
       backToTop: "回到顶部",
@@ -196,7 +196,7 @@
       highlightsEmpty: "No highlights saved yet",
       highlightsLoadError: "Couldn't load highlights",
       highlightNoteTitle: "Highlight Note",
-      highlightNoteOpen: "View highlight note",
+      highlightNoteOpen: "{{text}} (View highlight note)",
       highlightNotFound: "Couldn't locate this highlight in the current view",
       highlightViewOriginal: "View Original",
       backToTop: "Back to top",
@@ -370,7 +370,7 @@
       highlightsEmpty: "保存されたハイライトはありません",
       highlightsLoadError: "ハイライトを読み込めませんでした",
       highlightNoteTitle: "ハイライトのメモ",
-      highlightNoteOpen: "ハイライトのメモを表示",
+      highlightNoteOpen: "{{text}}（ハイライトのメモを表示）",
       highlightNotFound:
         "現在の表示ではこのハイライトの位置を見つけられませんでした",
       highlightViewOriginal: "原文を表示",
@@ -734,6 +734,7 @@
   function isElementFocusable(el) {
     if (!el || !(el instanceof HTMLElement)) return false;
     if (el.hasAttribute("disabled") || el.hidden) return false;
+    if (el.tabIndex < 0) return false;
     if (el.classList.contains("hidden")) return false;
     if (el.getAttribute("aria-hidden") === "true") return false;
     if (el.closest(".hidden, [hidden], [inert], [aria-hidden='true']")) {
@@ -1207,7 +1208,7 @@
     const sheet = $("confirm-sheet");
     $("confirm-backdrop").classList.remove("hidden");
     sheet.classList.remove("hidden");
-    openOverlay(sheet);
+    openOverlay(sheet, { initialFocus: $("confirm-cancel") });
     return new Promise((resolve) => {
       activeConfirmResolve = resolve;
     });
@@ -3757,10 +3758,15 @@
         mark.dataset.note = "1";
         mark.setAttribute("role", "button");
         mark.setAttribute("tabindex", "0");
-        mark.setAttribute("aria-label", tr("highlightNoteOpen"));
       }
       try {
         range.surroundContents(mark);
+        if (hasNote) {
+          mark.setAttribute(
+            "aria-label",
+            tr("highlightNoteOpen", { text: mark.textContent || "" }),
+          );
+        }
         marks.push(mark);
       } catch {
         // Ignore partial non-text boundary errors rather than breaking rendering.

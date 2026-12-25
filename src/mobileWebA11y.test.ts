@@ -371,7 +371,9 @@ describe("Mobile PWA accessibility primitives", () => {
     expect(document.getElementById("list-view")?.hasAttribute("inert")).toBe(
       true,
     );
-    expect(confirmSheet.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(
+      document.getElementById("confirm-cancel"),
+    );
 
     document.dispatchEvent(
       new KeyboardEvent("keydown", {
@@ -450,7 +452,10 @@ describe("Mobile PWA accessibility primitives", () => {
     expect(noteMark).not.toBeNull();
     expect(noteMark.getAttribute("role")).toBe("button");
     expect(noteMark.getAttribute("tabindex")).toBe("0");
-    expect(noteMark.getAttribute("aria-label")).toBe("View highlight note");
+    expect(noteMark.textContent).toBe("foundry history");
+    expect(noteMark.getAttribute("aria-label")).toBe(
+      "foundry history (View highlight note)",
+    );
 
     noteMark.focus();
     const spaceEv = new KeyboardEvent("keydown", {
@@ -602,6 +607,71 @@ describe("Mobile PWA accessibility primitives", () => {
     expect(document.activeElement).toBe(alignPills[1]);
     expect(alignPills[1].getAttribute("aria-checked")).toBe("true");
     expect(alignPills[1].getAttribute("tabindex")).toBe("0");
+  });
+
+  it("skips tabindex=-1 radio pills for initial focus and traps Shift+Tab on the selected font", async () => {
+    await bootMobileApp();
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+
+    const typoBtn = document.getElementById(
+      "reader-typo-btn",
+    ) as HTMLButtonElement;
+    typoBtn.focus();
+    typoBtn.click();
+    const typoSheet = document.getElementById(
+      "typography-sheet",
+    ) as HTMLElement;
+    const fontPills = Array.from(
+      typoSheet.querySelectorAll<HTMLButtonElement>(
+        "#typo-font-pills .typo-pill",
+      ),
+    );
+    expect(document.activeElement).toBe(fontPills[0]);
+
+    fontPills[1].focus();
+    fontPills[1].click();
+    expect(fontPills[0].getAttribute("tabindex")).toBe("-1");
+    expect(fontPills[1].getAttribute("tabindex")).toBe("0");
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(typoSheet.classList.contains("hidden")).toBe(true);
+    expect(document.activeElement).toBe(typoBtn);
+
+    typoBtn.click();
+    expect(typoSheet.classList.contains("hidden")).toBe(false);
+    expect(document.activeElement).toBe(fontPills[1]);
+
+    const closeBtn = document.getElementById(
+      "typo-close-btn",
+    ) as HTMLButtonElement;
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Tab",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(document.activeElement).toBe(closeBtn);
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(document.activeElement).toBe(fontPills[1]);
   });
 
   it("wires podcast study tabs with aria-controls, role=tabpanel, roving tabindex, arrow/Home/End nav, and preserves focus", async () => {
