@@ -17539,7 +17539,7 @@ mod tests {
             },
             RuleRewrite {
                 from: "MARKER_FROM".into(),
-                to: r#"<svg data-inert-marker="1"></svg>"#.into(),
+                to: r#"<iframe data-inert-marker="1"></iframe>"#.into(),
             },
         ];
         let effects = RuleEffects {
@@ -17579,7 +17579,7 @@ mod tests {
             .unwrap();
         assert!(!rss_html.contains("data:text/plain"));
         assert!(!rss_html.contains("javascript:"));
-        assert!(!rss_html.contains("<svg"));
+        assert!(!rss_html.contains("<iframe"));
         assert!(!rss_html.contains("data-inert-marker"));
 
         let parser_article = NewArticle {
@@ -17615,7 +17615,7 @@ mod tests {
         assert!(parser_html.contains(r#"class="x-tweet""#));
         assert!(parser_html.contains(r#"data-orig-text="t.co/abc""#));
         assert!(!parser_html.contains("javascript:"));
-        assert!(!parser_html.contains("<svg"));
+        assert!(!parser_html.contains("<iframe"));
         assert!(!parser_html.contains("data-inert-marker"));
     }
 
@@ -17752,7 +17752,7 @@ mod tests {
             },
             RuleRewrite {
                 from: "MARKER_FROM".into(),
-                to: r#"<svg data-inert-marker="1"></svg>"#.into(),
+                to: r#"<iframe data-inert-marker="1"></iframe>"#.into(),
             },
             RuleRewrite {
                 from: "TargetAlpha".into(),
@@ -17782,21 +17782,21 @@ mod tests {
         let rss_html = fetch_html(rss_id);
         assert!(!rss_html.contains("data:text/plain"));
         assert!(!rss_html.contains("javascript:"));
-        assert!(!rss_html.contains("<svg"));
+        assert!(!rss_html.contains("<iframe"));
         assert!(!rss_html.contains("data-inert-marker"));
 
         let x_html = fetch_html(x_id);
         assert!(x_html.contains(r#"class="x-tweet""#));
         assert!(x_html.contains(r#"data-orig-text="t.co/xyz""#));
         assert!(!x_html.contains("javascript:"));
-        assert!(!x_html.contains("<svg"));
+        assert!(!x_html.contains("<iframe"));
 
         let ai_html = fetch_html(ai_id);
         assert!(ai_html.contains(r#"<section class="ai-refs">"#));
         assert!(ai_html.contains(r#"href="papr://article/42""#));
         assert!(ai_html.contains(r#"data-ai-position="1""#));
         assert!(!ai_html.contains("data:text/plain"));
-        assert!(!ai_html.contains("<svg"));
+        assert!(!ai_html.contains("<iframe"));
 
         let fts_beta: i64 = conn
             .query_row(

@@ -109,7 +109,7 @@ impl FeedSanitizer {
     pub fn new(base: Option<&str>) -> Self {
         let builder = base.and_then(|b| Url::parse(b).ok()).map(|url| {
             let mut b = base_builder();
-            b.url_relative(UrlRelative::RewriteWithBase(url));
+            b.url_relative(rewrite_with_base(url));
             b
         });
         Self { builder }
@@ -123,8 +123,189 @@ impl FeedSanitizer {
         let html = promote_lazy_images(html);
         let builder = self.builder.as_ref().unwrap_or(&BASE_BUILDER);
         let cleaned = builder.clean(&html).to_string();
+        let cleaned = filter_svg_links(&cleaned);
         filter_code_classes(&cleaned)
     }
+}
+
+/// Rewrite relative URLs against `base` while preserving same-document
+/// `#fragment` references (such as SVG `<use href="#glyph-1">` and in-article
+/// footnote anchors) so they are not turned into external document URLs.
+struct RewriteWithBasePreservingFragments(Url);
+
+impl ammonia::UrlRelativeEvaluate<'_> for RewriteWithBasePreservingFragments {
+    fn evaluate<'url>(&self, url: &'url str) -> Option<Cow<'url, str>> {
+        if url.trim().starts_with('#') {
+            return Some(Cow::Borrowed(url));
+        }
+        self.0.join(url).ok().map(|u| Cow::Owned(u.into()))
+    }
+}
+
+fn rewrite_with_base(base: Url) -> UrlRelative<'static> {
+    UrlRelative::Custom(Box::new(RewriteWithBasePreservingFragments(base)))
+}
+
+/// Safe inline SVG element whitelist for vector diagrams and MathJax/KaTeX
+/// SVG math formulas. Uses exact WHATWG/SVG camelCase names because
+/// `html5ever` adjusts SVG foreign element names and `ammonia` matches
+/// `tags` case-sensitively.
+const SVG_TAGS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "clipPath",
+    "mask",
+    "symbol",
+    "use",
+    "title",
+    "desc",
+    "marker",
+    "pattern",
+];
+
+/// Dangerous tags whose entire subtrees must be discarded rather than
+/// unwrapped (extends ammonia's default `script`/`style`).
+const EXTRA_CLEAN_CONTENT_TAGS: &[&str] = &[
+    "foreignObject",
+    "animate",
+    "set",
+    "animateTransform",
+    "animateMotion",
+    "animateColor",
+    "handler",
+    "iframe",
+    "object",
+    "embed",
+];
+
+/// Safe presentation, transform, clipping, and accessibility attributes shared
+/// across SVG shape/container elements. Applied strictly per SVG tag (never via
+/// `generic_attributes`) so non-SVG HTML sanitization stays unchanged.
+const SVG_COMMON_ATTRS: &[&str] = &[
+    "id",
+    "class",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "clip-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-opacity",
+    "opacity",
+    "transform",
+    "clip-path",
+    "mask",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "color",
+    "vector-effect",
+    "shape-rendering",
+    "aria-hidden",
+    "aria-label",
+    "aria-labelledby",
+    "role",
+];
+
+/// Returns true iff `value` is a same-document fragment reference (`#id`) with
+/// a non-empty fragment identifier and no whitespace or control characters.
+fn is_local_fragment_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some(fragment) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    !fragment.is_empty()
+        && fragment
+            .bytes()
+            .all(|b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+}
+
+/// Validates SVG paint/reference attributes (`fill`, `stroke`, `clip-path`,
+/// `mask`, `marker-*`). Plain colors/keywords pass through, while any `url(...)`
+/// reference is restricted strictly to a single same-document `#fragment`
+/// (preventing external SSRF/tracking fetches via `url(https://...)`).
+fn is_safe_svg_paint_or_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("javascript:") || lower.contains("expression(") {
+        return false;
+    }
+    if !lower.contains("url(") {
+        return true;
+    }
+    if !lower.starts_with("url(") {
+        return false;
+    }
+    let Some(close_idx) = trimmed.find(')') else {
+        return false;
+    };
+    let inner = trimmed[4..close_idx].trim();
+    let unquoted = if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+        || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+    {
+        inner[1..inner.len() - 1].trim()
+    } else {
+        inner
+    };
+    if !is_local_fragment_ref(unquoted) {
+        return false;
+    }
+    // Optional SVG paint fallback after `url(#id)` (e.g. `url(#grad) #000`)
+    // must not introduce a second `url(...)`.
+    let trailing = trimmed[close_idx + 1..].to_ascii_lowercase();
+    !trailing.contains("url(")
+}
+
+/// Fast ASCII case-insensitive check for `<svg` so non-SVG articles skip
+/// `lol_html` in [`filter_svg_links`].
+fn contains_svg_tag(html: &str) -> bool {
+    html.as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<svg"))
+}
+
+/// Strip external `href` / `xlink:href` on `<a>` elements nested inside `<svg>`
+/// so only same-document `#fragment` anchors survive inside SVG, while normal
+/// HTML `<a href="https://...">` links outside `<svg>` remain untouched.
+fn filter_svg_links(html: &str) -> String {
+    if !contains_svg_tag(html) {
+        return html.to_string();
+    }
+    let rewrite = rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!("svg a", |el| {
+                for attr in ["href", "xlink:href"] {
+                    if let Some(val) = el.get_attribute(attr) {
+                        if !is_local_fragment_ref(&val) {
+                            el.remove_attribute(attr);
+                        }
+                    }
+                }
+                Ok(())
+            })],
+            ..RewriteStrSettings::default()
+        },
+    );
+    rewrite.unwrap_or_else(|_| html.to_string())
 }
 
 /// Returns true iff `token` is a safe syntax-highlighting language class of the
@@ -228,7 +409,223 @@ fn base_builder() -> Builder<'static> {
         // weaker policy the feed shipped. Hosts that instead *require* a
         // Referer (e.g. `cdnfile.sspai.com`) are covered by the reader's
         // retry-through-backend path — see `commands::fetch_image`.
-        .set_tag_attribute_value("img", "referrerpolicy", "no-referrer");
+        .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
+        // Allow safe inline SVG diagrams and MathJax/KaTeX SVG math formulas
+        // while dropping dangerous SVG container/animation subtrees wholesale.
+        .add_clean_content_tags(EXTRA_CLEAN_CONTENT_TAGS.iter().copied())
+        .add_tags(SVG_TAGS.iter().copied());
+
+    // Attach shared safe presentation/geometry/accessibility attributes only to
+    // SVG elements (never generically to HTML elements).
+    for &tag in SVG_TAGS {
+        builder.add_tag_attributes(tag, SVG_COMMON_ATTRS.iter().copied());
+    }
+    builder
+        .add_tag_attributes(
+            "svg",
+            [
+                "xmlns",
+                "xlink",
+                "viewBox",
+                "width",
+                "height",
+                "preserveAspectRatio",
+                "x",
+                "y",
+                "overflow",
+                "focusable",
+            ],
+        )
+        .add_tag_attributes(
+            "g",
+            [
+                "font-size",
+                "font-family",
+                "font-weight",
+                "font-style",
+                "text-anchor",
+                "dominant-baseline",
+            ],
+        )
+        .add_tag_attributes("path", ["d", "pathLength"])
+        .add_tag_attributes("rect", ["x", "y", "width", "height", "rx", "ry"])
+        .add_tag_attributes("circle", ["cx", "cy", "r"])
+        .add_tag_attributes("ellipse", ["cx", "cy", "rx", "ry"])
+        .add_tag_attributes("line", ["x1", "y1", "x2", "y2"])
+        .add_tag_attributes("polyline", ["points"])
+        .add_tag_attributes("polygon", ["points"])
+        .add_tag_attributes(
+            "text",
+            [
+                "x",
+                "y",
+                "dx",
+                "dy",
+                "rotate",
+                "textLength",
+                "lengthAdjust",
+                "font-size",
+                "font-family",
+                "font-weight",
+                "font-style",
+                "text-anchor",
+                "dominant-baseline",
+                "alignment-baseline",
+                "letter-spacing",
+                "word-spacing",
+                "text-decoration",
+            ],
+        )
+        .add_tag_attributes(
+            "tspan",
+            [
+                "x",
+                "y",
+                "dx",
+                "dy",
+                "rotate",
+                "textLength",
+                "lengthAdjust",
+                "font-size",
+                "font-family",
+                "font-weight",
+                "font-style",
+                "text-anchor",
+                "dominant-baseline",
+                "alignment-baseline",
+                "letter-spacing",
+                "word-spacing",
+                "text-decoration",
+            ],
+        )
+        .add_tag_attributes(
+            "linearGradient",
+            [
+                "x1",
+                "y1",
+                "x2",
+                "y2",
+                "gradientUnits",
+                "gradientTransform",
+                "spreadMethod",
+                "href",
+            ],
+        )
+        .add_tag_attributes(
+            "radialGradient",
+            [
+                "cx",
+                "cy",
+                "r",
+                "fx",
+                "fy",
+                "fr",
+                "gradientUnits",
+                "gradientTransform",
+                "spreadMethod",
+                "href",
+            ],
+        )
+        .add_tag_attributes(
+            "stop",
+            [
+                "offset",
+                "stop-color",
+                "stop-opacity",
+                "stopColor",
+                "stopOpacity",
+            ],
+        )
+        .add_tag_attributes("clipPath", ["clipPathUnits"])
+        .add_tag_attributes(
+            "mask",
+            ["x", "y", "width", "height", "maskUnits", "maskContentUnits"],
+        )
+        .add_tag_attributes(
+            "symbol",
+            [
+                "viewBox",
+                "preserveAspectRatio",
+                "x",
+                "y",
+                "width",
+                "height",
+                "refX",
+                "refY",
+            ],
+        )
+        // Note: `html5ever` adjusts SVG `xlink:href` to `{ prefix: "xlink", local: "href" }`,
+        // so whitelisting `"href"` allows both `href` and `xlink:href`, and
+        // `attribute_filter` below enforces same-document `#fragment` values on both.
+        .add_tag_attributes("use", ["href", "x", "y", "width", "height"])
+        .add_tag_attributes(
+            "marker",
+            [
+                "viewBox",
+                "preserveAspectRatio",
+                "refX",
+                "refY",
+                "markerWidth",
+                "markerHeight",
+                "markerUnits",
+                "orient",
+            ],
+        )
+        .add_tag_attributes(
+            "pattern",
+            [
+                "viewBox",
+                "preserveAspectRatio",
+                "x",
+                "y",
+                "width",
+                "height",
+                "patternUnits",
+                "patternContentUnits",
+                "patternTransform",
+                "href",
+            ],
+        )
+        .attribute_filter(|element, attribute, value| {
+            // Restrict `<use>`, gradient, and pattern references strictly to
+            // same-document `#fragment` IDs (covers both `href` and `xlink:href`).
+            if matches!(
+                element,
+                "use" | "linearGradient" | "radialGradient" | "pattern"
+            ) && attribute == "href"
+            {
+                let trimmed = value.trim();
+                return is_local_fragment_ref(trimmed).then_some(Cow::Borrowed(trimmed));
+            }
+            // Restrict `url(...)` paint/clip/mask/marker references to local `#id`.
+            if matches!(
+                attribute,
+                "fill"
+                    | "stroke"
+                    | "clip-path"
+                    | "mask"
+                    | "marker-start"
+                    | "marker-mid"
+                    | "marker-end"
+            ) && !is_safe_svg_paint_or_ref(value)
+            {
+                return None;
+            }
+            // Restrict SVG namespace declarations to their standard URIs.
+            if element == "svg"
+                && attribute == "xmlns"
+                && value.trim() != "http://www.w3.org/2000/svg"
+            {
+                return None;
+            }
+            if element == "svg"
+                && attribute == "xlink"
+                && value.trim() != "http://www.w3.org/1999/xlink"
+            {
+                return None;
+            }
+            Some(Cow::Borrowed(value))
+        });
 
     builder
 }
@@ -243,7 +640,7 @@ fn clean_with_base(
 ) -> String {
     if let Some(b) = base.and_then(|b| Url::parse(b).ok()) {
         let mut builder = make_builder();
-        builder.url_relative(UrlRelative::RewriteWithBase(b));
+        builder.url_relative(rewrite_with_base(b));
         builder.clean(html).to_string()
     } else {
         static_builder.clean(html).to_string()
@@ -275,6 +672,7 @@ pub fn sanitize_parser(html: &str, base: Option<&str>) -> String {
     // construction, and running the feed-image recovery here would only add a
     // pass over content we authored.
     let cleaned = clean_with_base(&PARSER_BUILDER, parser_builder, html, base);
+    let cleaned = filter_svg_links(&cleaned);
     keep_parser_classes(&cleaned)
 }
 
@@ -313,6 +711,7 @@ fn keep_parser_classes(html: &str) -> String {
 /// reader can resolve a stale citation back to its provenance snapshot.
 pub fn sanitize_ai_merged(html: &str) -> String {
     let cleaned = AI_MERGED_BUILDER.clean(html).to_string();
+    let cleaned = filter_svg_links(&cleaned);
     filter_ai_merged_attrs(&cleaned)
 }
 
@@ -402,6 +801,7 @@ fn filter_ai_merged_attrs(html: &str) -> String {
 /// timestamp buttons so the reader can seek playback safely.
 pub fn sanitize_transcript(html: &str) -> String {
     let cleaned = TRANSCRIPT_BUILDER.clean(html).to_string();
+    let cleaned = filter_svg_links(&cleaned);
     filter_transcript_attrs(&cleaned)
 }
 
@@ -1269,5 +1669,224 @@ mod tests {
             ]
         );
         assert!(extract_image_urls("<p>No images</p>", 5).is_empty());
+    }
+
+    // --- SVG: safe inline vector diagrams & MathJax/KaTeX SVG math formulas. ---
+
+    #[test]
+    fn sanitize_keeps_safe_svg_vector_diagram_with_gradients_and_clip_path() {
+        let html = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="400" height="200" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Growth chart">
+                <title>Growth chart</title>
+                <desc>Quarterly revenue</desc>
+                <defs>
+                    <linearGradient id="barGrad" x1="0%" y1="0%" x2="0%" y2="100%" gradientUnits="objectBoundingBox" gradientTransform="rotate(15)">
+                        <stop offset="0%" stop-color="#2563eb" stop-opacity="0.9"></stop>
+                        <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.2"></stop>
+                    </linearGradient>
+                    <radialGradient id="dotGrad" cx="50%" cy="50%" r="50%">
+                        <stop offset="0%" stop-color="#ffffff"></stop>
+                        <stop offset="100%" stop-color="#2563eb"></stop>
+                    </radialGradient>
+                    <clipPath id="plotClip" clipPathUnits="userSpaceOnUse">
+                        <rect x="20" y="20" width="360" height="160" rx="4" ry="4"></rect>
+                    </clipPath>
+                    <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                        <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"></path>
+                    </marker>
+                </defs>
+                <g class="chart-layer" clip-path="url(#plotClip)" transform="translate(10, 5)">
+                    <rect x="30" y="60" width="40" height="100" fill="url(#barGrad)" stroke="#1d4ed8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></rect>
+                    <circle cx="150" cy="90" r="12" fill="url(#dotGrad)" opacity="0.85"></circle>
+                    <ellipse cx="220" cy="90" rx="18" ry="10" fill="none" stroke="#111" stroke-dasharray="4 2"></ellipse>
+                    <line x1="20" y1="160" x2="350" y2="160" stroke="#333" marker-end="url(#arrow)"></line>
+                    <polyline points="30,120 150,90 220,70" fill="none" stroke="#2563eb"></polyline>
+                    <polygon points="300,60 320,90 280,90" fill="#10b981" fill-rule="evenodd"></polygon>
+                    <path d="M 10 10 L 90 90" stroke="#000" stroke-opacity="0.5"></path>
+                    <text x="50" y="180" font-size="12" font-family="sans-serif" font-weight="600" text-anchor="middle" dominant-baseline="central">Q1<tspan dx="4" dy="0">2026</tspan></text>
+                </g>
+            </svg>
+        "##;
+        let out = sanitize(html, Some("https://example.com/posts/chart/"));
+
+        for expected in [
+            "<svg",
+            r#"xmlns="http://www.w3.org/2000/svg""#,
+            r#"viewBox="0 0 400 200""#,
+            r#"preserveAspectRatio="xMidYMid meet""#,
+            r#"aria-label="Growth chart""#,
+            "<title>Growth chart</title>",
+            "<desc>Quarterly revenue</desc>",
+            "<defs>",
+            "<linearGradient",
+            r#"id="barGrad""#,
+            r#"gradientUnits="objectBoundingBox""#,
+            r#"gradientTransform="rotate(15)""#,
+            r##"stop-color="#2563eb""##,
+            r#"stop-opacity="0.9""#,
+            "<radialGradient",
+            "<clipPath",
+            r#"id="plotClip""#,
+            r#"clipPathUnits="userSpaceOnUse""#,
+            "<marker",
+            r#"markerWidth="6""#,
+            r#"clip-path="url(#plotClip)""#,
+            r#"fill="url(#barGrad)""#,
+            r#"fill="url(#dotGrad)""#,
+            r#"marker-end="url(#arrow)""#,
+            "<circle",
+            "<ellipse",
+            "<line",
+            "<polyline",
+            "<polygon",
+            "<path",
+            "<text",
+            "<tspan",
+            r#"text-anchor="middle""#,
+            r#"dominant-baseline="central""#,
+        ] {
+            assert!(
+                out.contains(expected),
+                "expected {expected:?} to survive SVG sanitization, got:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_mathjax_katex_svg_with_local_defs_and_use_refs() {
+        // MathJax/KaTeX SVG formulas rely on `<defs>` glyph paths referenced
+        // via `<use href="#...">` or legacy `<use xlink:href="#...">`. Even
+        // when a feed base URL is supplied, local `#id` fragments must NOT be
+        // rewritten into `https://example.com/.../#id`.
+        let html = r##"
+            <p>Inline equation:
+                <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4.5ex" height="2.1ex" viewBox="0 -750 1980 910" role="img" aria-hidden="true">
+                    <defs>
+                        <path id="MJX-1-TEX-I-1D438" d="M492 213Q472 213 472 226Z"></path>
+                        <path id="MJX-1-TEX-N-3D" d="M56 347Q56 360 70 367H707Z"></path>
+                    </defs>
+                    <g stroke="currentColor" fill="currentColor" stroke-width="0" transform="scale(1,-1)">
+                        <use href="#MJX-1-TEX-I-1D438" x="0" y="0"></use>
+                        <use xlink:href="#MJX-1-TEX-N-3D" x="764" y="0"></use>
+                    </g>
+                </svg>
+            </p>
+        "##;
+        let out = sanitize(html, Some("https://example.com/posts/math/"));
+
+        assert!(out.contains(r#"viewBox="0 -750 1980 910""#), "{out}");
+        assert!(out.contains(r#"id="MJX-1-TEX-I-1D438""#), "{out}");
+        assert!(out.contains(r##"href="#MJX-1-TEX-I-1D438""##), "{out}");
+        assert!(out.contains(r##"xlink:href="#MJX-1-TEX-N-3D""##), "{out}");
+        assert!(
+            !out.contains("https://example.com/posts/math/#MJX"),
+            "local fragment ref was wrongly rewritten against base URL: {out}"
+        );
+    }
+
+    #[test]
+    fn sanitize_strips_svg_xss_event_handlers_and_dangerous_tags() {
+        let payloads = [
+            r#"<svg onload="alert(1)"><circle cx="10" cy="10" r="5" onclick="alert(2)"></circle></svg>"#,
+            r#"<svg><script>alert(1)</script><rect width="10" height="10"></rect></svg>"#,
+            r#"<svg><style>body { background: url(https://evil.com/leak); }</style><rect width="10" height="10"></rect></svg>"#,
+            r#"<svg><foreignObject width="100" height="100"><body onload="alert(1)"><p>escaped</p></body></foreignObject></svg>"#,
+            r#"<svg><animate onbegin="alert(1)" attributeName="href" to="javascript:alert(1)"></animate></svg>"#,
+            r#"<svg><set attributeName="onmouseover" to="alert(1)"></set></svg>"#,
+            r#"<svg><animateTransform attributeName="transform" type="rotate" onbegin="alert(1)"></animateTransform></svg>"#,
+            r#"<svg><animateMotion path="M0,0 L10,10" onend="alert(1)"></animateMotion></svg>"#,
+            r#"<svg><handler ev:event="load">alert(1)</handler></svg>"#,
+            r#"<svg><iframe src="https://evil.com"></iframe><object data="https://evil.com"></object><embed src="https://evil.com"></embed></svg>"#,
+            r#"<svg><title><img src="x" onerror="alert(1)"></title><desc><script>alert(1)</script></desc></svg>"#,
+            r#"<svg><image href="https://evil.com/track.png"></image><linearGradient href="https://evil.com/g.svg#g"></linearGradient><pattern xlink:href="https://evil.com/p.svg#p"></pattern></svg>"#,
+        ];
+
+        for payload in payloads {
+            let out = sanitize(payload, Some("https://example.com/post/"));
+            let lower = out.to_ascii_lowercase();
+            for forbidden in [
+                "onload",
+                "onclick",
+                "onerror",
+                "onbegin",
+                "onend",
+                "onmouseover",
+                "alert(1)",
+                "alert(2)",
+                "<script",
+                "<style",
+                "foreignobject",
+                "<animate",
+                "<set",
+                "<handler",
+                "<iframe",
+                "<object",
+                "<embed",
+                "<image",
+                "evil.com",
+                "javascript:",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "dangerous token {forbidden:?} survived for payload {payload:?}:\n{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_strips_external_and_script_hrefs_in_svg_while_keeping_local_fragments() {
+        let html = r##"
+            <p><a href="https://example.com/article">HTML link</a></p>
+            <svg viewBox="0 0 100 100">
+                <defs><circle id="dot" cx="5" cy="5" r="5"></circle></defs>
+                <use href="#dot"></use>
+                <use href="https://evil.com/x.svg#a"></use>
+                <use xlink:href="https://evil.com/y.svg#b"></use>
+                <use href="http://evil.com/z.svg#c"></use>
+                <use href="//evil.com/proto.svg#d"></use>
+                <use href="/relative.svg#e"></use>
+                <use href="data:image/svg+xml,<svg id='a'/>#a"></use>
+                <use xlink:href="javascript:alert(1)"></use>
+                <a href="javascript:alert(1)"><text x="0" y="10">js</text></a>
+                <a href="https://evil.com/phish"><text x="0" y="20">ext</text></a>
+                <a xlink:href="https://evil.com/phish2"><text x="0" y="30">ext2</text></a>
+                <a href="#local-anchor"><text x="0" y="40">local</text></a>
+                <rect width="10" height="10" fill="url(https://evil.com/track.svg#g)" clip-path="url(//evil.com/c.svg#c)" mask="url(data:image/svg+xml,abc)"></rect>
+                <rect width="10" height="10" fill="url(#dot)"></rect>
+            </svg>
+        "##;
+        let out = sanitize(html, Some("https://example.com/post/"));
+
+        // Normal HTML link outside <svg> still works.
+        assert!(
+            out.contains(r#"href="https://example.com/article""#),
+            "normal HTML link was broken: {out}"
+        );
+        // Safe local fragment references inside <svg> survive.
+        assert!(out.contains(r##"href="#dot""##), "local <use> lost: {out}");
+        assert!(
+            out.contains(r##"href="#local-anchor""##),
+            "local <svg><a> lost: {out}"
+        );
+        assert!(
+            out.contains(r#"fill="url(#dot)""#),
+            "local url(#id) fill lost: {out}"
+        );
+
+        // Every external / data / javascript reference inside <svg> is gone.
+        let lower = out.to_ascii_lowercase();
+        for forbidden in [
+            "evil.com",
+            "relative.svg",
+            "data:image/svg",
+            "javascript:",
+            "alert(1)",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "forbidden SVG reference {forbidden:?} survived:\n{out}"
+            );
+        }
     }
 }

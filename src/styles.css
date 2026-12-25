@@ -6262,6 +6262,22 @@ mark[data-hl]:focus-visible {
   margin: 1.2em 0;
   display: block;
 }
+/* Feed-embedded <svg> diagrams and math formulas (see sanitize): clamp wide
+   graphics to the reader column without forcing inline math SVGs onto their
+   own line or overriding explicit height-only inline sizing. */
+.article-body svg {
+  max-width: 100%;
+}
+.article-body svg:not([height]),
+.article-body svg[width] {
+  height: auto;
+}
+/* KaTeX positions stretchy <svg> accents/radicals inside its own wrappers
+   with `height: inherit`; keep its sizing untouched. */
+.article-body .katex svg {
+  max-width: none;
+  height: inherit;
+}
 .article-body table {
   border-collapse: collapse;
   width: 100%;
