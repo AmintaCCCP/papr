@@ -249,6 +249,14 @@ pub fn is_same_origin(a: &url::Url, b: &url::Url) -> bool {
     a.origin() == b.origin()
 }
 
+/// Typed error returned by [`PublicDnsResolver`] and
+/// [`UserEndpointDnsResolver`] when DNS validation blocks a local, internal, or
+/// non-global target address. Callers can walk `std::error::Error::source()`
+/// and downcast to distinguish SSRF rejections from transient network errors.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SsrfBlockedError(pub &'static str);
+
 async fn resolve_host_for_client(
     host: String,
     allow_localhost: bool,
@@ -256,10 +264,8 @@ async fn resolve_host_for_client(
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     let is_localhost = lower == "localhost";
     if is_internal_or_local_domain(&lower) && !(allow_localhost && is_localhost) {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Localhost resolution blocked",
-        )) as Box<dyn std::error::Error + Send + Sync>);
+        return Err(Box::new(SsrfBlockedError("Localhost resolution blocked"))
+            as Box<dyn std::error::Error + Send + Sync>);
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
         .await
@@ -273,8 +279,14 @@ async fn resolve_host_for_client(
             )) as Box<dyn std::error::Error + Send + Sync>);
         }
     } else {
-        validate_resolved_addrs(&addrs)
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        validate_resolved_addrs(&addrs).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                Box::new(SsrfBlockedError("Resolved private IP blocked"))
+                    as Box<dyn std::error::Error + Send + Sync>
+            } else {
+                Box::new(e) as Box<dyn std::error::Error + Send + Sync>
+            }
+        })?;
     }
     let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
     Ok(iter)
