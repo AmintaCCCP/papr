@@ -2003,7 +2003,7 @@
     "triageUnsupportedScope": "当前视图不支持 AI 分拣",
     "aiBudgetExceededNoDetail": "本月云端 AI 预算已用尽。可提高上限、改用本地模型，或仅本次放行。",
     "notionFailedNoDetail": "保存到 Notion 失败",
-    "embeddingModelNotReady": "语义搜索模型尚未就绪，请在 设置 → AI 中下载或配置",
+    "embeddingModelNotReady": "语义搜索模型尚未就绪，请在「设置 → AI」中下载或配置",
     "asrBinaryInstallFailed": "本地语音识别组件安装失败：{{detail}}",
     "smtpConfigSaveFailed": "保存 SMTP 配置失败：{{detail}}",
     "smtpTlsInitFailed": "SMTP TLS 加密初始化失败",

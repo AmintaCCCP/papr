@@ -927,21 +927,26 @@ export default function AIBriefingView() {
                     </div>
                     {activeRun && activeRun.deliveryLogs.length > 0 && (
                       <div className="briefing-delivery-logs">
-                        {activeRun.deliveryLogs.map((log) => (
-                          <span
-                            key={`${log.channel}-${log.targetId}-${log.deliveredAt}`}
-                            className={`briefing-status-pill ${log.status === "ok" ? "ok" : "error"}`}
-                            title={log.error ?? log.deliveredAt}
-                          >
-                            {log.channel === "email"
-                              ? t("briefing.delivery.emailBadge")
-                              : log.targetLabel}
-                            :{" "}
-                            {log.status === "ok"
-                              ? t("briefing.delivery.ok")
-                              : log.error || t("briefing.delivery.failed")}
-                          </span>
-                        ))}
+                        {activeRun.deliveryLogs.map((log) => {
+                          const errorLabel = log.error
+                            ? persistedErrorText(log.error, t)
+                            : t("briefing.delivery.failed");
+                          return (
+                            <span
+                              key={`${log.channel}-${log.targetId}-${log.deliveredAt}`}
+                              className={`briefing-status-pill ${log.status === "ok" ? "ok" : "error"}`}
+                              title={log.error ? errorLabel : log.deliveredAt}
+                            >
+                              {log.channel === "email"
+                                ? t("briefing.delivery.emailBadge")
+                                : log.targetLabel}
+                              :{" "}
+                              {log.status === "ok"
+                                ? t("briefing.delivery.ok")
+                                : errorLabel}
+                            </span>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
