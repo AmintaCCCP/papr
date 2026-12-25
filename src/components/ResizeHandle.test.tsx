@@ -131,8 +131,29 @@ vi.mock("../api", async (importOriginal) => {
 import App from "../App";
 import ResizeHandle from "./ResizeHandle";
 
+// Walk from the active `localStorage` instance up its prototype chain to find
+// the object that actually owns `setItem`. This works across:
+// - jsdom `Storage` (a Proxy whose `setItem` lives on jsdom's `Storage.prototype`)
+// - Node's built-in `Storage` (whose prototype differs from jsdom's `Storage.prototype`)
+// - the plain-object fallback shim installed by `src/test/setup.ts` (own method)
+function spyOnLocalStorageSetItem() {
+  let target: object | null = localStorage;
+  while (target) {
+    const desc = Object.getOwnPropertyDescriptor(target, "setItem");
+    if (
+      desc &&
+      (typeof desc.value === "function" || typeof desc.get === "function")
+    ) {
+      return vi.spyOn(target as Storage, "setItem");
+    }
+    target = Object.getPrototypeOf(target);
+  }
+  return vi.spyOn(localStorage, "setItem");
+}
+
 describe("ResizeHandle direct CSS variable drag", () => {
   beforeEach(() => {
+    localStorage.clear();
     document.documentElement.style.removeProperty("--col-sidebar");
     document.documentElement.style.removeProperty("--col-list");
     document.documentElement.style.removeProperty("--col-ai-chat");
@@ -222,7 +243,7 @@ describe("ResizeHandle direct CSS variable drag", () => {
       />,
     );
 
-    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const setItemSpy = spyOnLocalStorageSetItem();
     setItemSpy.mockClear();
 
     const sep = getByRole("separator", { name: "Resize sidebar" });
@@ -299,7 +320,7 @@ describe("ResizeHandle direct CSS variable drag", () => {
     );
     expect(handles).toHaveLength(3);
 
-    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const setItemSpy = spyOnLocalStorageSetItem();
 
     for (const handle of handles) {
       setItemSpy.mockClear();
