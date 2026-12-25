@@ -63,7 +63,7 @@
     const seen = new Set();
     for (const link of links || []) {
       const rel = (link.rel || "").toLowerCase();
-      const type = (link.type || "").toLowerCase().trim();
+      const type = (link.type || "").split(";")[0].toLowerCase().trim();
       if (!rel.split(/\s+/).includes("alternate")) continue;
       if (FEED_TYPES.indexOf(type) === -1) continue;
       if (!link.href) continue;
@@ -225,9 +225,18 @@
           segments[0] === "c" ||
           segments[0] === "user" ||
           segments[0] === "watch");
-      if (needsChannelHtml && pageHtml) {
-        const id = extractYoutubeChannelId(pageHtml);
-        if (id) return youtubeChannelFeed(id);
+      if (needsChannelHtml) {
+        const liveId =
+          signals && typeof signals.youtubeChannelId === "string"
+            ? signals.youtubeChannelId.trim()
+            : "";
+        if (isYoutubeChannelId(liveId)) {
+          return youtubeChannelFeed(liveId);
+        }
+        if (pageHtml) {
+          const id = extractYoutubeChannelId(pageHtml);
+          if (id) return youtubeChannelFeed(id);
+        }
       }
       return null;
     }
@@ -306,6 +315,7 @@
         generator: cfg.generator,
         hasRelMe: cfg.hasRelMe,
         isMastodon: cfg.isMastodon,
+        youtubeChannelId: cfg.youtubeChannelId,
       }),
     );
     return results;

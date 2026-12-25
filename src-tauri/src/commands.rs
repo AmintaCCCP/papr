@@ -4857,7 +4857,10 @@ pub(crate) fn resolve_ai_for_task(
                     // The verdict is recomputed by the caller's reporting
                     // wrapper so the "paused" banner can render; there is no
                     // resolved call to carry it out of here.
-                    return Err(AppError::code("aiBudgetExceeded"));
+                    return Err(AppError::coded_detail(
+                        "aiBudgetExceeded",
+                        format_ai_budget_detail(used_usd, limit_usd),
+                    ));
                 }
             }
         } else if used_micros >= (limit_micros as f64 * warn_pct as f64 / 100.0).round() as i64 {
@@ -5020,6 +5023,12 @@ pub(crate) fn resolve_for_ui(
             Err(e)
         }
     }
+}
+
+/// Format the monthly cloud AI spend and cap for `error.aiBudgetExceeded`'s
+/// `{{detail}}` placeholder (e.g. `"$5.00 / $5.00"`).
+pub(crate) fn format_ai_budget_detail(used_usd: f64, limit_usd: f64) -> String {
+    format!("${used_usd:.2} / ${limit_usd:.2}")
 }
 
 /// The verdict the hard-block path reports to the banner: the cap is reached
@@ -6584,7 +6593,10 @@ async fn ai_global_chat_inner(
         if !cfg.is_local() && !bypass_budget_once {
             if let Some((used, limit)) = state.db.read(monthly_cap_exceeded).await {
                 emit_budget_status(app, &blocked_budget_status(used, limit));
-                let err = AppError::code("aiBudgetExceeded");
+                let err = AppError::coded_detail(
+                    "aiBudgetExceeded",
+                    format_ai_budget_detail(used, limit),
+                );
                 let _ = on_token.send(AiEvent::Error(err.to_string()));
                 return Err(err);
             }

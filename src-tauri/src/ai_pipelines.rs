@@ -8,9 +8,9 @@
 use crate::ai::{self, CancelSignal};
 use crate::commands::{
     apply_translation_budget_action, blocked_budget_status, build_translate_selection,
-    build_translate_selection_for_ui, emit_budget_status, escape_preview_text, resolve_for_ui,
-    text_for_selector, translate_target_lang, translation_budget_action, usage_status,
-    ResolvedAiCall, TranslateEvent, UsageStamp,
+    build_translate_selection_for_ui, emit_budget_status, escape_preview_text,
+    format_ai_budget_detail, resolve_for_ui, text_for_selector, translate_target_lang,
+    translation_budget_action, usage_status, ResolvedAiCall, TranslateEvent, UsageStamp,
 };
 use crate::db;
 use crate::dedup;
@@ -488,7 +488,10 @@ async fn check_translation_budget(
     if let Some((used, limit)) = apply_translation_budget_action(action, backend, stamp, Some(app))
     {
         emit_budget_status(app, &blocked_budget_status(used, limit));
-        return Err(AppError::code("aiBudgetExceeded"));
+        return Err(AppError::coded_detail(
+            "aiBudgetExceeded",
+            format_ai_budget_detail(used, limit),
+        ));
     }
     Ok(())
 }

@@ -373,6 +373,68 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
     });
   });
 
+  it("localizes coded delivery log errors in visible text and title", async () => {
+    await i18n.changeLanguage("en");
+    const briefing: AiBriefing = {
+      id: 11,
+      title: "Morning Digest",
+      scopeLabel: "All",
+      days: 1,
+      articleCount: 3,
+      content: "## Highlights\n- Item 1",
+      createdAt: "2026-04-04T08:00:00Z",
+      scheduleId: 1,
+      scheduledDate: "2026-04-04",
+    };
+    const run: BriefingRun = {
+      id: 110,
+      scheduleId: 1,
+      scheduleName: "Morning Digest",
+      scheduledDate: "2026-04-04",
+      triggerKind: "scheduled",
+      status: "succeeded",
+      briefingId: 11,
+      errorMessage: null,
+      deliveryLogs: [
+        {
+          channel: "email",
+          targetId: "reader@example.com",
+          targetLabel: "reader@example.com",
+          status: "error",
+          error: "smtpTimeout: 15s",
+          deliveredAt: "2026-04-04T08:01:00Z",
+        },
+        {
+          channel: "email",
+          targetId: "other@example.com",
+          targetLabel: "other@example.com",
+          status: "error",
+          error: "smtpDisabled",
+          deliveredAt: "2026-04-04T08:01:02Z",
+        },
+      ],
+      startedAt: "2026-04-04T08:00:00Z",
+      finishedAt: "2026-04-04T08:01:02Z",
+    };
+    h.aiListBriefings.mockResolvedValue([briefing]);
+    h.briefingListRuns.mockResolvedValue([run]);
+
+    const { container } = renderView();
+
+    await waitFor(() => {
+      const pills = container.querySelectorAll(".briefing-status-pill");
+      expect(pills.length).toBe(2);
+      const timeoutText = "SMTP delivery timed out after 15s";
+      const disabledText = "SMTP email delivery is disabled in Settings";
+      expect(pills[0].textContent).toContain(timeoutText);
+      expect(pills[0].getAttribute("title")).toBe(timeoutText);
+      expect(pills[1].textContent).toContain(disabledText);
+      expect(pills[1].getAttribute("title")).toBe(disabledText);
+      expect(container.textContent).not.toContain("smtpTimeout");
+      expect(container.textContent).not.toContain("smtpDisabled");
+    });
+  });
+
   it("refreshes briefings queries when the briefings-updated Tauri event fires", async () => {
     renderView();
     await waitFor(() => {
@@ -433,18 +495,28 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
 
       fireEvent.click(getByText("New schedule"));
 
-      // Empty webhooks state + Set Up Webhook deep-link
+      // Empty webhooks state + Set Up Webhook deep-link (auto-closes modal)
       const setupWhBtn = await findByText("Set Up Webhook");
       fireEvent.click(setupWhBtn);
       expect(openedSections).toContain("integrations");
+      await waitFor(() => {
+        expect(container.querySelector(".briefing-schedule-modal")).toBeNull();
+      });
 
-      // SMTP disabled warning + Configure SMTP deep-link
+      // Reopen modal for SMTP disabled warning + Configure SMTP deep-link
+      fireEvent.click(getByText("Schedules"));
+      fireEvent.click(await findByText("New schedule"));
       const configSmtpBtn = await findByText("Configure SMTP");
       fireEvent.click(configSmtpBtn);
       expect(openedSections).toContain("ai");
       expect(consumeSettingsScrollTarget("briefing-smtp-section")).toBe(true);
+      await waitFor(() => {
+        expect(container.querySelector(".briefing-schedule-modal")).toBeNull();
+      });
 
-      // Saving with non-empty emailTo while SMTP is disabled pushes a non-blocking warning toast
+      // Reopen modal and save with non-empty emailTo while SMTP is disabled
+      fireEvent.click(getByText("Schedules"));
+      fireEvent.click(await findByText("New schedule"));
       const emailInput = container.querySelector(
         'input[placeholder="you@example.com"]',
       ) as HTMLInputElement;

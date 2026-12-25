@@ -37,7 +37,8 @@ pub(crate) fn save_smtp_config(
     conn: &rusqlite::Connection,
     cfg: &BriefingSmtpConfig,
 ) -> AppResult<()> {
-    let json = serde_json::to_string(cfg).map_err(|e| AppError::other(e.to_string()))?;
+    let json = serde_json::to_string(cfg)
+        .map_err(|e| AppError::coded_detail("smtpConfigSaveFailed", e.to_string()))?;
     db::set_setting(conn, SMTP_SETTING_KEY, &json)
 }
 
@@ -61,12 +62,12 @@ fn sanitize_header_value(value: &str) -> String {
         .to_string()
 }
 
-/// Build a redacted error message for SMTP failures — never includes password,
+/// Build a redacted structured error for SMTP failures — never includes password,
 /// username, or auth payloads.
-fn redact_smtp_error(stage: &str, code: Option<u16>) -> String {
+fn redact_smtp_error(stage: &str, code: Option<u16>) -> AppError {
     match code {
-        Some(c) => format!("SMTP {stage} rejected (code {c})"),
-        None => format!("SMTP {stage} failed"),
+        Some(c) => AppError::coded_detail("smtpCommandRejected", format!("{stage} ({c})")),
+        None => AppError::coded_detail("smtpCommandFailed", stage),
     }
 }
 
@@ -80,7 +81,7 @@ fn build_tls_config() -> AppResult<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|_| AppError::other("SMTP TLS initialization failed"))?
+        .map_err(|_| AppError::code("smtpTlsInitFailed"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))
@@ -96,26 +97,26 @@ async fn read_smtp_code<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> AppR
         let n = reader
             .read_line(&mut line)
             .await
-            .map_err(|_| AppError::other("SMTP read failed"))?;
+            .map_err(|_| AppError::code("smtpReadFailed"))?;
         if n == 0 {
-            return Err(AppError::other("SMTP connection closed unexpectedly"));
+            return Err(AppError::code("smtpConnectionClosed"));
         }
         let bytes = line.as_bytes();
         if bytes.len() < 3 {
-            return Err(AppError::other("SMTP malformed response"));
+            return Err(AppError::code("smtpMalformedResponse"));
         }
         let code_str = std::str::from_utf8(&bytes[..3])
-            .map_err(|_| AppError::other("SMTP malformed response"))?;
+            .map_err(|_| AppError::code("smtpMalformedResponse"))?;
         let code: u16 = code_str
             .parse()
-            .map_err(|_| AppError::other("SMTP malformed response code"))?;
+            .map_err(|_| AppError::code("smtpMalformedResponse"))?;
         last_code = Some(code);
         // Multi-line responses have '-' at byte 3; final line has ' ' or EOL.
         if bytes.get(3) != Some(&b'-') {
             break;
         }
     }
-    last_code.ok_or_else(|| AppError::other("SMTP empty response"))
+    last_code.ok_or_else(|| AppError::code("smtpEmptyResponse"))
 }
 
 async fn send_cmd<S: AsyncRead + AsyncWrite + Unpin>(
@@ -128,20 +129,20 @@ async fn send_cmd<S: AsyncRead + AsyncWrite + Unpin>(
         .get_mut()
         .write_all(cmd.as_bytes())
         .await
-        .map_err(|_| AppError::other(redact_smtp_error(stage, None)))?;
+        .map_err(|_| redact_smtp_error(stage, None))?;
     reader
         .get_mut()
         .write_all(b"\r\n")
         .await
-        .map_err(|_| AppError::other(redact_smtp_error(stage, None)))?;
+        .map_err(|_| redact_smtp_error(stage, None))?;
     reader
         .get_mut()
         .flush()
         .await
-        .map_err(|_| AppError::other(redact_smtp_error(stage, None)))?;
+        .map_err(|_| redact_smtp_error(stage, None))?;
     let code = read_smtp_code(reader).await?;
     if code / 100 != expected_prefix {
-        return Err(AppError::other(redact_smtp_error(stage, Some(code))));
+        return Err(redact_smtp_error(stage, Some(code)));
     }
     Ok(code)
 }
@@ -172,7 +173,7 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
     if expect_greeting {
         let code = read_smtp_code(&mut reader).await?;
         if code != 220 {
-            return Err(AppError::other(redact_smtp_error("greeting", Some(code))));
+            return Err(redact_smtp_error("greeting", Some(code)));
         }
     }
 
@@ -189,7 +190,7 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
         let auth_cmd = format!("AUTH PLAIN {encoded}");
         let code = send_cmd(&mut reader, &auth_cmd, "auth", 2).await?;
         if code != 235 {
-            return Err(AppError::other(redact_smtp_error("auth", Some(code))));
+            return Err(redact_smtp_error("auth", Some(code)));
         }
     }
 
@@ -199,7 +200,7 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
         cfg.from.trim()
     });
     if !from.contains('@') {
-        return Err(AppError::other("SMTP sender address is invalid"));
+        return Err(AppError::code("smtpInvalidSender"));
     }
 
     send_cmd(&mut reader, &format!("MAIL FROM:<{from}>"), "MAIL FROM", 2).await?;
@@ -238,15 +239,15 @@ async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
             .get_mut()
             .write_all(message.as_bytes())
             .await
-            .map_err(|_| AppError::other("SMTP DATA write failed"))?;
+            .map_err(|_| redact_smtp_error("DATA", None))?;
         reader
             .get_mut()
             .flush()
             .await
-            .map_err(|_| AppError::other("SMTP DATA flush failed"))?;
+            .map_err(|_| redact_smtp_error("DATA", None))?;
         let code = read_smtp_code(&mut reader).await?;
         if code / 100 != 2 {
-            return Err(AppError::other(redact_smtp_error("DATA", Some(code))));
+            return Err(redact_smtp_error("DATA", Some(code)));
         }
     }
 
@@ -263,26 +264,26 @@ pub(crate) async fn send_smtp_message(
 ) -> AppResult<()> {
     let host = cfg.host.trim();
     if host.is_empty() || cfg.port == 0 {
-        return Err(AppError::other("SMTP host or port is not configured"));
+        return Err(AppError::code("smtpNotConfigured"));
     }
     if recipients.is_empty() {
-        return Err(AppError::other("no valid email recipients configured"));
+        return Err(AppError::code("smtpNoRecipients"));
     }
 
     let addr = format!("{host}:{}", cfg.port);
     let stream = TcpStream::connect(&addr)
         .await
-        .map_err(|_| AppError::other("SMTP connection failed"))?;
+        .map_err(|_| AppError::code("smtpConnectionFailed"))?;
 
     if cfg.use_tls {
         let tls_cfg = build_tls_config()?;
         let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| AppError::other("SMTP invalid TLS server name"))?;
+            .map_err(|_| AppError::code("smtpInvalidTlsHost"))?;
         let connector = TlsConnector::from(tls_cfg);
         let tls_stream = connector
             .connect(server_name, stream)
             .await
-            .map_err(|_| AppError::other("SMTP TLS handshake failed"))?;
+            .map_err(|_| AppError::code("smtpTlsHandshakeFailed"))?;
         return run_smtp_session(
             BufReader::new(tls_stream),
             cfg,
@@ -298,19 +299,19 @@ pub(crate) async fn send_smtp_message(
         let mut reader = BufReader::new(stream);
         let code = read_smtp_code(&mut reader).await?;
         if code != 220 {
-            return Err(AppError::other(redact_smtp_error("greeting", Some(code))));
+            return Err(redact_smtp_error("greeting", Some(code)));
         }
         send_cmd(&mut reader, "EHLO papr.local", "EHLO", 2).await?;
         send_cmd(&mut reader, "STARTTLS", "STARTTLS", 2).await?;
         let raw_stream = reader.into_inner();
         let tls_cfg = build_tls_config()?;
         let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| AppError::other("SMTP invalid TLS server name"))?;
+            .map_err(|_| AppError::code("smtpInvalidTlsHost"))?;
         let connector = TlsConnector::from(tls_cfg);
         let tls_stream = connector
             .connect(server_name, raw_stream)
             .await
-            .map_err(|_| AppError::other("SMTP STARTTLS handshake failed"))?;
+            .map_err(|_| AppError::code("smtpStarttlsHandshakeFailed"))?;
         return run_smtp_session(
             BufReader::new(tls_stream),
             cfg,
@@ -360,7 +361,7 @@ pub(crate) async fn test_briefing_smtp(
         ),
     )
     .await
-    .map_err(|_| AppError::other(format!("SMTP timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s")))?
+    .map_err(|_| AppError::coded_detail("smtpTimeout", format!("{RULE_WEBHOOK_TIMEOUT_SECS}s")))?
 }
 
 /// Dispatch a generated briefing to all configured outbound channels (custom
@@ -384,7 +385,7 @@ pub(crate) async fn dispatch_briefing_deliveries(
                 target_id: "smtp".to_string(),
                 target_label,
                 status: "error".to_string(),
-                error: Some("SMTP email delivery is disabled in Settings".to_string()),
+                error: Some(AppError::code("smtpDisabled").to_string()),
                 delivered_at,
             });
         } else {
@@ -424,14 +425,17 @@ pub(crate) async fn dispatch_briefing_deliveries(
                     });
                 }
                 Err(_) => {
-                    let msg = format!("SMTP timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s");
-                    log::warn!("briefing email delivery: {msg}");
+                    let err = AppError::coded_detail(
+                        "smtpTimeout",
+                        format!("{RULE_WEBHOOK_TIMEOUT_SECS}s"),
+                    );
+                    log::warn!("briefing email delivery: {err}");
                     logs.push(BriefingDeliveryLog {
                         channel: "email".to_string(),
                         target_id: "smtp".to_string(),
                         target_label,
                         status: "error".to_string(),
-                        error: Some(msg),
+                        error: Some(err.to_string()),
                         delivered_at,
                     });
                 }

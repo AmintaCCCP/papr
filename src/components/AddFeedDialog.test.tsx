@@ -868,4 +868,35 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
       { timeout: 1500 },
     );
   });
+
+  it("resets subscription error banner when switching between tabs", async () => {
+    h.addFeed.mockRejectedValueOnce(new Error("Feed server unreachable"));
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const { container, getByLabelText, getByRole, findByText } = render(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog onClose={() => {}} onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const input = getByLabelText("Feed or site URL");
+    fireEvent.change(input, {
+      target: { value: "https://broken.example.com/feed.xml" },
+    });
+    fireEvent.click(getByRole("button", { name: "Subscribe" }));
+
+    expect(await findByText(/Feed server unreachable/i)).toBeTruthy();
+
+    // Switching to Podcasts tab clears the error banner.
+    fireEvent.click(getByRole("tab", { name: "Podcasts" }));
+    expect(container.querySelector(".modal-error")).toBeNull();
+
+    // Switching back to Feed tab keeps the error cleared.
+    fireEvent.click(getByRole("tab", { name: "Feed / URL" }));
+    expect(container.querySelector(".modal-error")).toBeNull();
+  });
 });

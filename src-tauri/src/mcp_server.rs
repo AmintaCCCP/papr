@@ -174,8 +174,9 @@ pub(crate) async fn start_server_locked(
     {
         Ok(b) => b,
         Err(err) => {
-            set_last_error(&state, Some(err.clone()));
-            return Err(AppError::other(err));
+            let app_err = AppError::coded_detail("mcpHttpBindFailed", err);
+            set_last_error(&state, Some(app_err.to_string()));
+            return Err(app_err);
         }
     };
 
@@ -208,7 +209,8 @@ pub(crate) async fn start_server_locked(
         let st = app_clone.state::<AppState>();
         if let Some(err) = serve_err {
             log::warn!("MCP HTTP server on port {port} exited with error: {err}");
-            set_last_error(&st, Some(err));
+            let app_err = AppError::coded_detail("mcpHttpServeFailed", err);
+            set_last_error(&st, Some(app_err.to_string()));
         }
         server_lifecycle::clear_if_matching_id(&st.mcp_server, server_id);
         log::info!("MCP HTTP server on port {port} stopped");

@@ -119,6 +119,12 @@ export default function HighlightsView({ onToast }: Props) {
   );
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draftNote, setDraftNote] = useState("");
+  const [savingNoteIds, setSavingNoteIds] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const draftNoteRef = useRef("");
+  const noteEditSessionRef = useRef(0);
+  const savingNoteIdsRef = useRef<Set<number>>(new Set());
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
@@ -349,17 +355,22 @@ export default function HighlightsView({ onToast }: Props) {
     query.trim() || colorFilter !== null || feedFilter !== null || notesOnly,
   );
 
-  // Items targeted by Export: explicitly selected subset (intersected with
-  // currently visible items), or all currently filtered items when none selected.
+  // Items targeted by Export: in review mode export the due queue; otherwise
+  // export the explicitly selected subset (intersected with visible items) or
+  // all currently filtered items when none selected.
   const exportTargets = useMemo(() => {
+    if (groupMode === "review") return dueHighlights;
     if (selectedIds.size === 0) return filtered;
     const picked = filtered.filter((h) => selectedIds.has(h.id));
     return picked.length > 0 ? picked : filtered;
-  }, [filtered, selectedIds]);
+  }, [groupMode, dueHighlights, filtered, selectedIds]);
 
   const selectedVisibleCount = useMemo(
-    () => filtered.filter((h) => selectedIds.has(h.id)).length,
-    [filtered, selectedIds],
+    () =>
+      groupMode === "review"
+        ? 0
+        : filtered.filter((h) => selectedIds.has(h.id)).length,
+    [groupMode, filtered, selectedIds],
   );
 
   const toggleSelect = (id: number) => {
@@ -384,14 +395,37 @@ export default function HighlightsView({ onToast }: Props) {
   };
 
   const startEditNote = (hl: HighlightWithArticle) => {
+    // Reopening while a save is in flight would seed the draft with the stale
+    // cached note and could overwrite the value being persisted.
+    if (savingNoteIdsRef.current.has(hl.id)) return;
+    noteEditSessionRef.current += 1;
+    draftNoteRef.current = hl.note;
     setEditingId(hl.id);
     setDraftNote(hl.note);
   };
 
+  const updateDraftNote = (value: string) => {
+    draftNoteRef.current = value;
+    setDraftNote(value);
+  };
+
+  const setNoteSaving = (id: number, saving: boolean) => {
+    const next = new Set(savingNoteIdsRef.current);
+    if (saving) next.add(id);
+    else next.delete(id);
+    savingNoteIdsRef.current = next;
+    setSavingNoteIds(next);
+  };
+
   const commitNote = async (hl: HighlightWithArticle) => {
-    const nextNote = draftNote;
-    setEditingId(null);
-    if (nextNote === hl.note) return;
+    if (savingNoteIdsRef.current.has(hl.id) || editingId !== hl.id) return;
+    const nextNote = draftNoteRef.current;
+    if (nextNote === hl.note) {
+      setEditingId(null);
+      return;
+    }
+    const session = noteEditSessionRef.current;
+    setNoteSaving(hl.id, true);
     try {
       await api.updateHighlightNote(hl.id, nextNote);
       qc.setQueryData<HighlightWithArticle[]>(["all-highlights"], (prev) =>
@@ -400,8 +434,18 @@ export default function HighlightsView({ onToast }: Props) {
         ),
       );
       bumpHighlights();
+      // Only close the editor that submitted this save and whose draft is
+      // still exactly what was saved; otherwise keep the newer text visible.
+      if (
+        noteEditSessionRef.current === session &&
+        draftNoteRef.current === nextNote
+      ) {
+        setEditingId(null);
+      }
     } catch (e) {
       reportError(e);
+    } finally {
+      setNoteSaving(hl.id, false);
     }
   };
 
@@ -748,6 +792,7 @@ export default function HighlightsView({ onToast }: Props) {
       (activeHighlightId === null && selectedArticleId === hl.articleId);
     const isSelected = selectedIds.has(hl.id);
     const isEditing = editingId === hl.id;
+    const isSaving = savingNoteIds.has(hl.id);
     const swatch = (
       HIGHLIGHT_COLORS.find((c) => c.key === hl.color) ?? HIGHLIGHT_COLORS[0]
     ).swatch;
@@ -798,7 +843,9 @@ export default function HighlightsView({ onToast }: Props) {
               value={draftNote}
               // biome-ignore lint/a11y/noAutofocus: focus note field when user clicks edit
               autoFocus
-              onChange={(e) => setDraftNote(e.target.value)}
+              readOnly={isSaving}
+              aria-busy={isSaving || undefined}
+              onChange={(e) => updateDraftNote(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape" && !isComposingKey(e.nativeEvent)) {
                   e.stopPropagation();
@@ -815,7 +862,11 @@ export default function HighlightsView({ onToast }: Props) {
               onBlur={() => void commitNote(hl)}
             />
             <div className="hl-lib-note-editor-hint">
-              <span>{t("highlights.noteSaveHint")}</span>
+              <span>
+                {isSaving
+                  ? t("highlights.noteSaving")
+                  : t("highlights.noteSaveHint")}
+              </span>
             </div>
           </div>
         ) : hl.note.trim() ? (
@@ -961,8 +1012,14 @@ export default function HighlightsView({ onToast }: Props) {
             <span className="list-title-text">{t("smart.highlights")}</span>
           </h2>
           <span className="hl-lib-count">
-            {filtered.length}
-            {hasFilters ? ` / ${allItems.length}` : ""}
+            {groupMode === "review" ? (
+              dueHighlights.length
+            ) : (
+              <>
+                {filtered.length}
+                {hasFilters ? ` / ${allItems.length}` : ""}
+              </>
+            )}
           </span>
           <div className="hl-export-wrap" ref={exportWrapRef}>
             <button
@@ -1127,6 +1184,7 @@ export default function HighlightsView({ onToast }: Props) {
               className={groupMode === "review" ? "active" : ""}
               aria-pressed={groupMode === "review"}
               onClick={() => {
+                setExportOpen(false);
                 setReviewClockMs(Date.now());
                 setGroupMode("review");
               }}
@@ -1347,7 +1405,12 @@ export default function HighlightsView({ onToast }: Props) {
                             value={draftNote}
                             // biome-ignore lint/a11y/noAutofocus: focus note field when user edits in review
                             autoFocus
-                            onChange={(e) => setDraftNote(e.target.value)}
+                            readOnly={savingNoteIds.has(currentReviewCard.id)}
+                            aria-busy={
+                              savingNoteIds.has(currentReviewCard.id) ||
+                              undefined
+                            }
+                            onChange={(e) => updateDraftNote(e.target.value)}
                             onKeyDown={(e) => {
                               if (
                                 e.key === "Escape" &&
@@ -1367,7 +1430,11 @@ export default function HighlightsView({ onToast }: Props) {
                             onBlur={() => void commitNote(currentReviewCard)}
                           />
                           <div className="hl-lib-note-editor-hint">
-                            <span>{t("highlights.noteSaveHint")}</span>
+                            <span>
+                              {savingNoteIds.has(currentReviewCard.id)
+                                ? t("highlights.noteSaving")
+                                : t("highlights.noteSaveHint")}
+                            </span>
                           </div>
                         </div>
                       ) : (

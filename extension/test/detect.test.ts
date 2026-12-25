@@ -144,6 +144,44 @@ describe("detectDeclaredFeeds", () => {
     expect(detectDeclaredFeeds(undefined, "https://x.com")).toEqual([]);
     expect(detectDeclaredFeeds([], "https://x.com")).toEqual([]);
   });
+
+  it("strips MIME parameters such as charset before matching feed types", () => {
+    const feeds = detectDeclaredFeeds(
+      [
+        {
+          rel: "alternate",
+          type: "application/rss+xml; charset=utf-8",
+          href: "/rss.xml",
+          title: "RSS",
+        },
+        {
+          rel: "alternate",
+          type: "application/atom+xml; charset=UTF-8",
+          href: "/atom.xml",
+          title: "Atom",
+        },
+        {
+          rel: "alternate",
+          type: "application/feed+json; charset=utf-8",
+          href: "/feed.json",
+          title: "JSON Feed",
+        },
+        {
+          rel: "alternate",
+          type: "application/json; profile=https://jsonfeed.org/version/1.1",
+          href: "/alt.json",
+          title: "JSON",
+        },
+      ],
+      "https://example.com",
+    );
+    expect(feeds.map((f: DetectedFeed) => f.feedUrl)).toEqual([
+      "https://example.com/rss.xml",
+      "https://example.com/atom.xml",
+      "https://example.com/feed.json",
+      "https://example.com/alt.json",
+    ]);
+  });
 });
 
 describe("detectWellKnown — YouTube", () => {
@@ -220,6 +258,39 @@ describe("detectWellKnown — YouTube", () => {
         "https://www.youtube.com/feeds/videos.xml?channel_id=UCXuqSBlHAE6Xw-yeJA0Tunw",
       ),
     ).toBeNull();
+  });
+
+  it("prefers a validated live youtubeChannelId over stale pageHtml", () => {
+    const staleHtml =
+      '<html><script>{"channelId":"UCXuqSBlHAE6Xw-yeJA0Tunw"}</script></html>';
+    const liveId = "UCHnyfMqiRRG1u-2MsSQLbXA";
+    const r = detectFeeds({
+      pageUrl: "https://www.youtube.com/@veritasium",
+      pageHtml: staleHtml,
+      youtubeChannelId: liveId,
+    });
+    expect(r).toEqual([
+      {
+        title: "YouTube channel",
+        feedUrl:
+          "https://www.youtube.com/feeds/videos.xml?channel_id=UCHnyfMqiRRG1u-2MsSQLbXA",
+        kind: "youtube",
+      },
+    ]);
+  });
+
+  it("ignores invalid live youtubeChannelId and falls back to pageHtml when provided", () => {
+    const html =
+      '<html><script>{"channelId":"UCXuqSBlHAE6Xw-yeJA0Tunw"}</script></html>';
+    const r = detectFeeds({
+      pageUrl: "https://www.youtube.com/@linustechtips",
+      pageHtml: html,
+      youtubeChannelId: "not-a-valid-channel-id",
+    });
+    expect(r).toHaveLength(1);
+    expect(r[0].feedUrl).toBe(
+      "https://www.youtube.com/feeds/videos.xml?channel_id=UCXuqSBlHAE6Xw-yeJA0Tunw",
+    );
   });
 });
 

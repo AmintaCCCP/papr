@@ -225,7 +225,7 @@ html.is-standalone .app-shell {
 }
 
 #reader-view {
-  z-index: 2;
+  z-index: 4;
   transform: translateX(100%);
 }
 
@@ -504,6 +504,12 @@ html.is-standalone .app-shell {
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
+}
+
+.load-more-btn:disabled,
+.load-more-btn[aria-busy="true"] {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .empty-state {
@@ -2599,6 +2605,10 @@ html.is-standalone .app-shell {
   box-shadow: 0 -4px 16px rgba(26, 24, 22, 0.08);
 }
 
+.podcast-mini-player.is-error {
+  border-top-color: var(--accent);
+}
+
 .app-shell.is-reader-active .podcast-mini-player {
   bottom: calc(57px + max(8px, var(--safe-bottom)));
 }
@@ -2676,6 +2686,18 @@ html.is-standalone .app-shell {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.podcast-mini-player.is-error .podcast-mini-progress {
+  background: var(--accent-soft);
+}
+
+.podcast-mini-player.is-error .podcast-mini-progress-fill {
+  background: var(--accent);
+}
+
+.podcast-mini-player.is-error .podcast-mini-title {
+  color: var(--accent);
 }
 
 .podcast-mini-actions {

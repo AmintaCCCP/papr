@@ -310,6 +310,117 @@ describe("content.js", () => {
         prevNavigation;
     }
   });
+
+  it("resolves live YouTube channel after yt-navigate-finish instead of stale SSR outerHTML", () => {
+    const sendMessage = vi.fn();
+    let onMessageCb:
+      | ((
+          msg: { type: string },
+          sender: unknown,
+          sendResponse: (resp: unknown) => void,
+        ) => void)
+      | undefined;
+
+    const detectCode = fs.readFileSync(
+      path.join(EXT_DIR, "src/detect.js"),
+      "utf8",
+    );
+    const contentCode = fs.readFileSync(
+      path.join(EXT_DIR, "src/content.js"),
+      "utf8",
+    );
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+    const prevUrl = window.location.href;
+    const oldId = "UCXuqSBlHAE6Xw-yeJA0Tunw";
+    const newId = "UCHnyfMqiRRG1u-2MsSQLbXA";
+
+    try {
+      // Simulate YouTube host via jsdom URL rewrite (same origin workaround via location mock on PaprDetect)
+      document.head.innerHTML = `<script>var ytInitialData={"channelId":"${oldId}"};</script>`;
+      document.body.innerHTML = "";
+
+      g.chrome = {
+        runtime: {
+          sendMessage,
+          onMessage: {
+            addListener: (cb: typeof onMessageCb) => {
+              onMessageCb = cb;
+            },
+          },
+        },
+      };
+
+      vm.runInThisContext(detectCode);
+      const api = g.PaprDetect as {
+        isYoutubeHost: (host: string) => boolean;
+        detectFeeds: (input: Record<string, unknown>) => unknown[];
+      };
+      // Force YouTube host & URL matching in jsdom (which defaults to https://example.com)
+      const origDetectFeeds = api.detectFeeds;
+      let virtualUrl = "https://www.youtube.com/@oldchannel";
+      api.isYoutubeHost = () => true;
+      api.detectFeeds = (input: Record<string, unknown>) =>
+        origDetectFeeds({ ...input, pageUrl: virtualUrl });
+
+      vm.runInThisContext(contentCode);
+
+      // Cold load falls back to SSR script when no live DOM channel exists.
+      const resp1 = vi.fn();
+      onMessageCb?.({ type: "get-feeds" }, {}, resp1);
+      expect(resp1).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feeds: [
+            expect.objectContaining({
+              feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${oldId}`,
+            }),
+          ],
+        }),
+      );
+
+      // SPA navigation via yt-navigate-finish: stale SSR script stays in <head>,
+      // while live DOM now points to the new channel.
+      virtualUrl = "https://www.youtube.com/watch?v=newVideo123";
+      document.body.innerHTML = `<ytd-watch-flexy><ytd-video-owner-renderer><a href="/channel/${newId}">Veritasium</a></ytd-video-owner-renderer></ytd-watch-flexy>`;
+      window.dispatchEvent(new Event("yt-navigate-finish"));
+      vi.advanceTimersByTime(350);
+
+      const resp2 = vi.fn();
+      onMessageCb?.({ type: "get-feeds" }, {}, resp2);
+      expect(resp2).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feeds: [
+            expect.objectContaining({
+              feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${newId}`,
+            }),
+          ],
+        }),
+      );
+
+      // Subsequent SPA navigation to a route with no live DOM channel must NOT
+      // fall back to stale SSR outerHTML.
+      virtualUrl = "https://www.youtube.com/@unknownchannel";
+      document.body.innerHTML = "";
+      window.dispatchEvent(new Event("yt-navigate-finish"));
+      vi.advanceTimersByTime(350);
+
+      const resp3 = vi.fn();
+      onMessageCb?.({ type: "get-feeds" }, {}, resp3);
+      expect(resp3).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feeds: [],
+        }),
+      );
+
+      window.dispatchEvent(new Event("pagehide"));
+    } finally {
+      window.history.replaceState({}, "", prevUrl);
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
 });
 
 describe("popup.js", () => {
@@ -502,7 +613,7 @@ describe("popup.js", () => {
       expect(reloadBtn.hidden).toBe(false);
 
       reloadBtn.click();
-      expect(reload).toHaveBeenCalledWith(42);
+      expect(reload).toHaveBeenCalledWith(42, {}, expect.any(Function));
       expect(reloadBtn.disabled).toBe(true);
       expect(reloadBtn.textContent).toBe(
         loadLocale("en").popupReloading.message,
@@ -621,7 +732,7 @@ describe("popup.js", () => {
       expect(reloadBtn.hidden).toBe(false);
 
       reloadBtn.click();
-      expect(reload).toHaveBeenCalledWith(17);
+      expect(reload).toHaveBeenCalledWith(17, {}, expect.any(Function));
       expect(reloadBtn.disabled).toBe(true);
       expect(reloadBtn.textContent).toBe(
         loadLocale("en").popupReloading.message,
@@ -752,6 +863,192 @@ describe("popup.js", () => {
       (
         document as unknown as { execCommand?: (cmd: string) => boolean }
       ).execCommand = prevExecCommand;
+    }
+  });
+
+  it("auto-rescans and renders feeds after reload completes (including brief document_idle retry)", () => {
+    const listeners = new Set<
+      (
+        tabId: number,
+        changeInfo: { status?: string },
+        tab?: { id: number; url?: string },
+      ) => void
+    >();
+    const addListener = vi.fn((fn) => listeners.add(fn));
+    const removeListener = vi.fn((fn) => listeners.delete(fn));
+    let sendCount = 0;
+
+    const runtime: { lastError?: { message: string } } = {
+      lastError: { message: "Receiving end does not exist." },
+    };
+    const reload = vi.fn((_tabId: number, _opts: unknown, cb?: () => void) => {
+      runtime.lastError = undefined;
+      cb?.();
+    });
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime,
+        tabs: {
+          reload,
+          onUpdated: { addListener, removeListener },
+          query: (
+            _q: unknown,
+            cb: (tabs: Array<{ id: number; url?: string }>) => void,
+          ) => cb([{ id: 42, url: "https://blog.example.com/" }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp?: {
+              feeds: Array<{ title: string; feedUrl: string; kind: string }>;
+            }) => void,
+          ) => {
+            sendCount += 1;
+            // First call (initial open) and second call (immediate post-complete) fail;
+            // third call (retry) succeeds once content script attaches at document_idle.
+            if (sendCount < 3) {
+              runtime.lastError = { message: "Receiving end does not exist." };
+              cb(undefined);
+              return;
+            }
+            runtime.lastError = undefined;
+            cb({
+              feeds: [
+                {
+                  title: "Blog RSS",
+                  feedUrl: "https://blog.example.com/feed.xml",
+                  kind: "declared",
+                },
+              ],
+            });
+          },
+        },
+      };
+
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+      );
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+      );
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const reloadBtn = document.getElementById(
+        "reload-btn",
+      ) as HTMLButtonElement;
+      reloadBtn.click();
+      expect(addListener).toHaveBeenCalledTimes(1);
+
+      // Ignore loading status and other tabs.
+      for (const fn of [...listeners]) {
+        fn(99, { status: "complete" }, { id: 99 });
+        fn(42, { status: "loading" }, { id: 42 });
+      }
+      expect(removeListener).not.toHaveBeenCalled();
+
+      // Target tab completes -> listener removed and rescan triggered.
+      for (const fn of [...listeners]) {
+        fn(
+          42,
+          { status: "complete" },
+          { id: 42, url: "https://blog.example.com/" },
+        );
+      }
+      expect(removeListener).toHaveBeenCalledTimes(1);
+
+      // Advance retry timer for document_idle readiness.
+      vi.advanceTimersByTime(250);
+      expect(document.getElementById("empty")?.hidden).toBe(true);
+      expect(document.querySelectorAll("#feeds li")).toHaveLength(1);
+      expect(document.querySelector("#feeds .title")?.textContent).toBe(
+        "Blog RSS",
+      );
+    } finally {
+      window.dispatchEvent(new Event("unload"));
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+
+  it("recovers reload button when chrome.tabs.reload reports lastError or times out", () => {
+    const removeListener = vi.fn();
+    const addListener = vi.fn();
+    const runtime: { lastError?: { message: string } } = {
+      lastError: { message: "Receiving end does not exist." },
+    };
+    let shouldFailCallback = true;
+    const reload = vi.fn((_tabId: number, _opts: unknown, cb?: () => void) => {
+      if (shouldFailCallback) {
+        runtime.lastError = { message: "Cannot reload restricted tab" };
+        cb?.();
+      }
+    });
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime,
+        tabs: {
+          reload,
+          onUpdated: { addListener, removeListener },
+          query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+            cb([{ id: 17 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp?: unknown) => void,
+          ) => cb(undefined),
+        },
+      };
+
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+      );
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+      );
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const reloadBtn = document.getElementById(
+        "reload-btn",
+      ) as HTMLButtonElement;
+
+      // Case 1: chrome.runtime.lastError in reload callback -> recovers immediately.
+      reloadBtn.click();
+      expect(removeListener).toHaveBeenCalledTimes(1);
+      expect(reloadBtn.disabled).toBe(false);
+      expect(reloadBtn.textContent).toBe(
+        loadLocale("en").popupReloadButton.message,
+      );
+
+      // Case 2: reload never completes -> 8000ms timeout cleans up and restores button.
+      shouldFailCallback = false;
+      runtime.lastError = undefined;
+      reloadBtn.click();
+      expect(reloadBtn.disabled).toBe(true);
+      expect(reloadBtn.textContent).toBe(
+        loadLocale("en").popupReloading.message,
+      );
+
+      vi.advanceTimersByTime(8000);
+      expect(removeListener).toHaveBeenCalledTimes(2);
+      expect(reloadBtn.disabled).toBe(false);
+      expect(reloadBtn.textContent).toBe(
+        loadLocale("en").popupReloadButton.message,
+      );
+    } finally {
+      window.dispatchEvent(new Event("unload"));
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
     }
   });
 });
