@@ -1,17 +1,31 @@
-// Quiet editorial keyboard-shortcut cheat sheet opened with `?`.
+// Quiet editorial keyboard-shortcut cheat sheet opened with `?` (or its
+// effective binding).
 //
-// Renders the exact same declarative registry (`SHORTCUT_GROUPS`) as Settings
-// so the two references can never drift. Escape or `?` closes the overlay and
-// `useFocusTrap` restores focus to whatever was active before it opened.
+// Renders the exact same declarative registry (`SHORTCUT_GROUPS`) as Settings,
+// resolved through `getEffectiveShortcutKeys` so user overrides and WCAG 2.1.4
+// character-shortcut modes are always reflected accurately. Escape or the
+// active `keyboard-shortcuts` binding closes the overlay and `useFocusTrap`
+// restores focus to whatever was active before it opened.
 
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
 import { registerOverlayEscape } from "../lib/overlay";
-import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
+import { isMac } from "../lib/platform";
+import {
+  type CharacterShortcutsMode,
+  formatShortcutKey,
+  formatShortcutKeys,
+  getEffectiveShortcutKeys,
+  isEditableTarget,
+  matchesShortcut,
+  SHORTCUT_GROUPS,
+} from "../lib/shortcuts";
+import { useUi } from "../store";
 import Icon from "./Icon";
+import { Select } from "./SettingsControls";
 
 interface Props {
   onClose: () => void;
@@ -20,14 +34,26 @@ interface Props {
 export default function ShortcutsOverlay({ onClose }: Props) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const modeSelectId = useId();
   useFocusTrap(dialogRef);
   const backdropProps = useBackdropClose(onClose);
+
+  const shortcutOverrides = useUi((s) => s.shortcutOverrides);
+  const characterShortcutsMode = useUi((s) => s.prefs.characterShortcutsMode);
+  const setPref = useUi((s) => s.setPref);
 
   useEffect(() => {
     const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e) || e.defaultPrevented) return;
-      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (isEditableTarget(e.target)) return;
+      const st = useUi.getState();
+      if (
+        matchesShortcut(e, "keyboard-shortcuts", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
@@ -39,6 +65,34 @@ export default function ShortcutsOverlay({ onClose }: Props) {
       unregisterEscape();
     };
   }, [onClose]);
+
+  const shortcutOpts = {
+    overrides: shortcutOverrides,
+    characterShortcutsMode,
+  };
+
+  const helpKeys = getEffectiveShortcutKeys("keyboard-shortcuts", shortcutOpts);
+  const footerHint = !helpKeys
+    ? t("settings.shortcuts.overlayHintEscOnly")
+    : helpKeys.length === 1 && helpKeys[0] === "?"
+      ? t("settings.shortcuts.overlayHint")
+      : t("settings.shortcuts.overlayHintCustom", {
+          key: formatShortcutKeys(helpKeys),
+        });
+
+  const modeOptions: readonly {
+    value: CharacterShortcutsMode;
+    label: string;
+  }[] = [
+    { value: "single", label: t("settings.shortcuts.charModeSingle") },
+    {
+      value: "alt",
+      label: isMac
+        ? t("settings.shortcuts.charModeOption")
+        : t("settings.shortcuts.charModeAlt"),
+    },
+    { value: "off", label: t("settings.shortcuts.charModeOff") },
+  ];
 
   return (
     <div
@@ -77,19 +131,31 @@ export default function ShortcutsOverlay({ onClose }: Props) {
               <section className="shortcuts-group" key={group.id}>
                 <h3 className="shortcuts-group-title">{t(group.titleKey)}</h3>
                 <div className="shortcuts-list">
-                  {group.items.map((item) => (
-                    <div className="s-shortcut" key={item.id}>
-                      <span className="desc">{t(item.labelKey)}</span>
-                      <span className="keys">
-                        {item.keys.map((token, idx) => (
-                          // biome-ignore lint/suspicious/noArrayIndexKey: static ordered key tokens
-                          <kbd className="s-key" key={idx}>
-                            {formatShortcutKey(token)}
-                          </kbd>
-                        ))}
-                      </span>
-                    </div>
-                  ))}
+                  {group.items.map((item) => {
+                    const effective = getEffectiveShortcutKeys(
+                      item.id,
+                      shortcutOpts,
+                    );
+                    return (
+                      <div className="s-shortcut" key={item.id}>
+                        <span className="desc">{t(item.labelKey)}</span>
+                        <span className="keys">
+                          {effective ? (
+                            effective.map((token, idx) => (
+                              // biome-ignore lint/suspicious/noArrayIndexKey: ordered key tokens
+                              <kbd className="s-key" key={idx}>
+                                {formatShortcutKey(token)}
+                              </kbd>
+                            ))
+                          ) : (
+                            <span className="s-shortcut-off">
+                              {t("settings.shortcuts.disabledBadge")}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             ))}
@@ -97,7 +163,18 @@ export default function ShortcutsOverlay({ onClose }: Props) {
         </div>
 
         <div className="shortcuts-footer">
-          <span>{t("settings.shortcuts.overlayHint")}</span>
+          <span className="shortcuts-footer-hint">{footerHint}</span>
+          <div className="shortcuts-footer-mode">
+            <label htmlFor={modeSelectId} className="shortcuts-footer-label">
+              {t("settings.shortcuts.charModeLabel")}
+            </label>
+            <Select
+              id={modeSelectId}
+              value={characterShortcutsMode}
+              options={modeOptions}
+              onChange={(v) => setPref({ characterShortcutsMode: v })}
+            />
+          </div>
         </div>
       </div>
     </div>

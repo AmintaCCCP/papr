@@ -5,13 +5,14 @@
 // In-Scope 3). There is intentionally no extra confirm dialog.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import {
-  pushTriageDrawerEmptyToast,
-  useTriageDrawerShortcut,
-} from "../hooks/useTriageDrawerShortcut";
+import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
+import { isComposingKey } from "../lib/ime";
+import { hasActiveOverlay } from "../lib/overlay";
+import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
+import { useUi } from "../store";
 import { reportError, useToasts, withUndo } from "../toast";
 import type { ArticleQuery, ArticleSummary, TriageCounts } from "../types";
 
@@ -52,10 +53,9 @@ export default function TriageDrawer({
 
   const rows = lowQuery.data ?? [];
 
-  // `Alt+D` and the command palette both toggle the drawer.
-  useTriageDrawerShortcut({
-    enabled: true,
-    onToggle: () => {
+  // `Alt+D` (or user override) and the command palette both toggle the drawer.
+  useEffect(() => {
+    const handleToggle = () => {
       // Registered even with an empty queue so the command palette's toggle is
       // not a silent no-op; say why there is nothing to open.
       if (lowCount <= 0) {
@@ -63,8 +63,29 @@ export default function TriageDrawer({
         return;
       }
       setExpanded((v) => !v);
-    },
-  });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingKey(e)) return;
+      const st = useUi.getState();
+      if (st.recordingShortcut) return;
+      if (isEditableTarget(e.target) || hasActiveOverlay()) return;
+      if (
+        matchesShortcut(e, "triage-drawer", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
+        e.preventDefault();
+        handleToggle();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("papr:triage-toggle-drawer", handleToggle);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("papr:triage-toggle-drawer", handleToggle);
+    };
+  }, [lowCount, t]);
 
   if (lowCount <= 0) return null;
 

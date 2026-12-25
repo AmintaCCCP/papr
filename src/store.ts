@@ -5,6 +5,15 @@
 import { create } from "zustand";
 import * as api from "./api";
 import i18n from "./i18n";
+import {
+  CHARACTER_SHORTCUTS_MODES,
+  type CharacterShortcutsMode,
+  SHORTCUT_BY_ID,
+  type ShortcutId,
+  type ShortcutOverride,
+  type ShortcutOverrideMap,
+  sanitizeShortcutOverrides,
+} from "./lib/shortcuts";
 import { ALL_PALETTES, getThemePreset, type Palette } from "./themes";
 import type {
   AiBriefing,
@@ -281,6 +290,60 @@ export interface Prefs {
   podcastAsrLanguage: string;
   /** Selected cloud ASR provider preset when `podcastAsrMode === "cloud"`. */
   podcastAsrCloudProvider: PodcastAsrCloudProvider;
+  /** WCAG 2.2 SC 2.1.4 character-key shortcut mode (`single` | `alt` | `off`). */
+  characterShortcutsMode: CharacterShortcutsMode;
+}
+
+export const CUSTOM_CSS_MAX_BYTES = 262_144;
+export const CUSTOM_CSS_STORAGE_KEY = "customCss";
+export const CUSTOM_CSS_ENABLED_STORAGE_KEY = "customCssEnabled";
+export const SHORTCUT_OVERRIDES_STORAGE_KEY = "pref.shortcutOverrides";
+
+export type CustomCssSaveResult =
+  { ok: true } | { ok: false; reason: "too-large" | "storage-error" };
+
+export function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+export function sanitizeCustomCss(raw: string): string {
+  return raw.replaceAll("\0", "");
+}
+
+function loadCustomCss(): string {
+  try {
+    const raw = localStorage.getItem(CUSTOM_CSS_STORAGE_KEY);
+    if (!raw) return "";
+    const cleaned = sanitizeCustomCss(raw);
+    return utf8ByteLength(cleaned) <= CUSTOM_CSS_MAX_BYTES ? cleaned : "";
+  } catch {
+    return "";
+  }
+}
+
+function loadShortcutOverrides(): ShortcutOverrideMap {
+  try {
+    const raw = localStorage.getItem(SHORTCUT_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeShortcutOverrides(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function persistShortcutOverrides(overrides: ShortcutOverrideMap): void {
+  try {
+    if (Object.keys(overrides).length === 0) {
+      localStorage.removeItem(SHORTCUT_OVERRIDES_STORAGE_KEY);
+    } else {
+      localStorage.setItem(
+        SHORTCUT_OVERRIDES_STORAGE_KEY,
+        JSON.stringify(overrides),
+      );
+    }
+  } catch {
+    /* ignore storage errors */
+  }
 }
 
 const ls = {
@@ -412,6 +475,10 @@ interface UiState {
   readerParagraphGap: number;
   readerLetterSpacing: number;
   readerAlign: ReaderAlign;
+  /** User-authored custom CSS injected into `<style id="papr-custom-css">`. */
+  customCss: string;
+  /** Safe-mode toggle for applying `customCss` without deleting it. */
+  customCssEnabled: boolean;
 
   // draggable pane widths (px)
   sidebarWidth: number;
@@ -421,6 +488,10 @@ interface UiState {
 
   // behavioural preferences
   prefs: Prefs;
+  /** Per-action keyboard shortcut overrides (`null` = individually disabled). */
+  shortcutOverrides: ShortcutOverrideMap;
+  /** Transient flag set while Settings is recording a new keybinding. */
+  recordingShortcut: boolean;
 
   // transient view modes
   focusMode: boolean;
@@ -576,11 +647,18 @@ interface UiState {
     >,
   ) => void;
   resetReaderTypography: () => void;
+  setCustomCss: (css: string) => CustomCssSaveResult;
+  setCustomCssEnabled: (enabled: boolean) => void;
+  resetCustomCss: () => void;
   setPanel: (
     p: Partial<Pick<UiState, "sidebarWidth" | "listWidth" | "aiChatWidth">>,
   ) => void;
 
   setPref: (patch: Partial<Prefs>) => void;
+  setShortcutOverride: (id: ShortcutId, keys: ShortcutOverride) => void;
+  resetShortcut: (id: ShortcutId) => void;
+  resetAllShortcuts: () => void;
+  setRecordingShortcut: (recording: boolean) => void;
 
   setFocusMode: (v: boolean) => void;
   setAiOpen: (v: boolean) => void;
@@ -676,6 +754,7 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "podcastAsrMode",
   "podcastAsrLanguage",
   "podcastAsrCloudProvider",
+  "characterShortcutsMode",
 ];
 
 /** Mirror the active palette + mode into the backend settings table so the Rust
@@ -837,6 +916,11 @@ function loadPrefs(): Prefs {
       ["doubao", "siliconflow", "groq", "openai", "custom"],
       "doubao",
     ),
+    characterShortcutsMode: ls.oneOf<CharacterShortcutsMode>(
+      "pref.characterShortcutsMode",
+      CHARACTER_SHORTCUTS_MODES,
+      "single",
+    ),
   };
 }
 
@@ -904,6 +988,8 @@ export const useUi = create<UiState>((set, get) => ({
     ["left", "justify"],
     READER_DEFAULTS.readerAlign,
   ),
+  customCss: loadCustomCss(),
+  customCssEnabled: ls.bool(CUSTOM_CSS_ENABLED_STORAGE_KEY, true),
 
   sidebarWidth: ls.num(
     "sidebarWidth",
@@ -925,6 +1011,8 @@ export const useUi = create<UiState>((set, get) => ({
   ),
 
   prefs: loadPrefs(),
+  shortcutOverrides: loadShortcutOverrides(),
+  recordingShortcut: false,
 
   focusMode: false,
   aiOpen: false,
@@ -1325,6 +1413,70 @@ export const useUi = create<UiState>((set, get) => ({
     }
     set((s) => ({ prefs: { ...s.prefs, ...patch } }));
   },
+  setCustomCss: (css) => {
+    const cleaned = sanitizeCustomCss(css);
+    if (utf8ByteLength(cleaned) > CUSTOM_CSS_MAX_BYTES) {
+      return { ok: false, reason: "too-large" };
+    }
+    try {
+      if (cleaned.length === 0) {
+        localStorage.removeItem(CUSTOM_CSS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(CUSTOM_CSS_STORAGE_KEY, cleaned);
+      }
+    } catch {
+      return { ok: false, reason: "storage-error" };
+    }
+    set({ customCss: cleaned });
+    return { ok: true };
+  },
+  setCustomCssEnabled: (customCssEnabled) => {
+    try {
+      ls.set(CUSTOM_CSS_ENABLED_STORAGE_KEY, customCssEnabled);
+    } catch {
+      /* ignore storage errors */
+    }
+    set({ customCssEnabled });
+  },
+  resetCustomCss: () => {
+    try {
+      localStorage.removeItem(CUSTOM_CSS_STORAGE_KEY);
+      localStorage.removeItem(CUSTOM_CSS_ENABLED_STORAGE_KEY);
+    } catch {
+      /* ignore storage errors */
+    }
+    set({ customCss: "", customCssEnabled: true });
+  },
+  setShortcutOverride: (id, keys) => {
+    const entry = SHORTCUT_BY_ID[id];
+    if (!entry || !entry.customizable) return;
+    set((s) => {
+      const next: ShortcutOverrideMap = { ...s.shortcutOverrides };
+      if (keys === null) {
+        next[id] = null;
+      } else if (keys.length > 0) {
+        next[id] = [...keys];
+      } else {
+        delete next[id];
+      }
+      persistShortcutOverrides(next);
+      return { shortcutOverrides: next };
+    });
+  },
+  resetShortcut: (id) => {
+    set((s) => {
+      if (!(id in s.shortcutOverrides)) return s;
+      const next: ShortcutOverrideMap = { ...s.shortcutOverrides };
+      delete next[id];
+      persistShortcutOverrides(next);
+      return { shortcutOverrides: next };
+    });
+  },
+  resetAllShortcuts: () => {
+    persistShortcutOverrides({});
+    set({ shortcutOverrides: {} });
+  },
+  setRecordingShortcut: (recordingShortcut) => set({ recordingShortcut }),
 
   setFocusMode: (focusMode) => set({ focusMode }),
   setAiOpen: (aiOpen) => set({ aiOpen }),

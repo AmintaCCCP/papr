@@ -57,7 +57,7 @@ import {
   parseParsers,
   parserReady,
 } from "../lib/parsers";
-import { modCombo } from "../lib/platform";
+import { isMac, modCombo } from "../lib/platform";
 import {
   ASR_LANGUAGE_OPTIONS,
   asrStageLabelKey,
@@ -81,17 +81,30 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "../lib/settingsNav";
-import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
+import {
+  type CharacterShortcutsMode,
+  findConflictsForBinding,
+  findShortcutConflicts,
+  formatShortcutKey,
+  formatShortcutKeys,
+  getEffectiveShortcutKeys,
+  recordShortcutFromEvent,
+  SHORTCUT_BY_ID,
+  SHORTCUT_GROUPS,
+  type ShortcutId,
+} from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
 import { usePlayer } from "../player";
 import { usePodcastAsr } from "../podcastAsr";
 import {
+  CUSTOM_CSS_MAX_BYTES,
   type OpenMode,
   type PodcastTab,
   READER_BOUNDS,
   type ReaderTranslationMode,
   resolveMode,
   useUi,
+  utf8ByteLength,
 } from "../store";
 import {
   CLASSIC_THEMES,
@@ -865,9 +878,83 @@ function AppearanceSection() {
   const setViewMode = useUi((s) => s.setViewMode);
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
+  const customCss = useUi((s) => s.customCss);
+  const customCssEnabled = useUi((s) => s.customCssEnabled);
+  const setCustomCss = useUi((s) => s.setCustomCss);
+  const setCustomCssEnabled = useUi((s) => s.setCustomCssEnabled);
+  const resetCustomCss = useUi((s) => s.resetCustomCss);
   const resolvedMode = resolveMode(mode);
   const einkEnabled = useEinkMode((s) => s.enabled);
   const setEinkEnabled = useEinkMode((s) => s.setEnabled);
+
+  const cssTextareaId = useId();
+  const cssFileInputRef = useRef<HTMLInputElement>(null);
+  const [cssDraft, setCssDraft] = useState(customCss);
+  const [cssError, setCssError] = useState<
+    null | "too-large" | "storage-error"
+  >(null);
+
+  useEffect(() => {
+    setCssDraft(customCss);
+  }, [customCss]);
+
+  const cssBytes = utf8ByteLength(cssDraft);
+
+  const handleCssChange = (next: string) => {
+    setCssDraft(next);
+    const res = setCustomCss(next);
+    if (!res.ok) {
+      setCssError(res.reason);
+      toast.error(
+        res.reason === "too-large"
+          ? t("settings.appearance.customCssTooLarge")
+          : t("settings.appearance.customCssStorageError"),
+      );
+    } else {
+      setCssError(null);
+    }
+  };
+
+  const handleCssFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > CUSTOM_CSS_MAX_BYTES) {
+      setCssError("too-large");
+      toast.error(t("settings.appearance.customCssTooLarge"));
+      return;
+    }
+    try {
+      const text = await file.text();
+      const res = setCustomCss(text);
+      if (!res.ok) {
+        setCssError(res.reason);
+        toast.error(
+          res.reason === "too-large"
+            ? t("settings.appearance.customCssTooLarge")
+            : t("settings.appearance.customCssStorageError"),
+        );
+        return;
+      }
+      setCssDraft(useUi.getState().customCss);
+      setCssError(null);
+      setCustomCssEnabled(true);
+      toast.show(
+        t("settings.appearance.customCssImported", { name: file.name }),
+      );
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  const handleCssReset = () => {
+    resetCustomCss();
+    setCssDraft("");
+    setCssError(null);
+    toast.show(t("settings.appearance.customCssResetDone"));
+  };
 
   return (
     <>
@@ -1044,6 +1131,92 @@ function AppearanceSection() {
             onChange={(v) => setPref({ reduceMotion: v })}
           />
         </Row>
+      </div>
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.appearance.customCss")}
+        </h3>
+        <Row
+          label={t("settings.appearance.customCssEnable")}
+          desc={t("settings.appearance.customCssDesc")}
+        >
+          <Toggle checked={customCssEnabled} onChange={setCustomCssEnabled} />
+        </Row>
+        <div className="s-css-editor">
+          <div className="s-css-header">
+            <label htmlFor={cssTextareaId} className="s-css-label">
+              {t("settings.appearance.customCssEditorLabel")}
+            </label>
+            <span className="s-css-bytes">
+              {cssBytes < 1024
+                ? `${cssBytes} B`
+                : `${(cssBytes / 1024).toFixed(1)} KB`}{" "}
+              / {Math.round(CUSTOM_CSS_MAX_BYTES / 1024)} KB
+            </span>
+          </div>
+          <textarea
+            id={cssTextareaId}
+            className={
+              cssError
+                ? "s-css-textarea s-css-textarea-invalid"
+                : "s-css-textarea"
+            }
+            rows={8}
+            value={cssDraft}
+            onChange={(e) => handleCssChange(e.target.value)}
+            placeholder={t("settings.appearance.customCssPlaceholder")}
+            aria-invalid={cssError ? "true" : undefined}
+            {...NO_AUTOCORRECT}
+          />
+          {cssError && (
+            <p className="s-css-error" role="alert">
+              {cssError === "too-large"
+                ? t("settings.appearance.customCssTooLarge")
+                : t("settings.appearance.customCssStorageError")}
+            </p>
+          )}
+          <div className="s-css-actions">
+            <input
+              ref={cssFileInputRef}
+              type="file"
+              accept=".css,text/css"
+              style={{ display: "none" }}
+              onChange={handleCssFileChange}
+            />
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => cssFileInputRef.current?.click()}
+            >
+              {t("settings.appearance.customCssImport")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={cssDraft.length === 0 && customCssEnabled}
+              onClick={handleCssReset}
+            >
+              {t("settings.appearance.customCssReset")}
+            </button>
+          </div>
+          <details className="s-css-ref">
+            <summary>{t("settings.appearance.customCssRefTitle")}</summary>
+            <div className="s-css-ref-body">
+              <p>{t("settings.appearance.customCssRefTokens")}</p>
+              <code className="s-css-ref-code">
+                --paper, --panel, --reader, --ink, --accent, --hair,
+                --control-border
+              </code>
+              <p>{t("settings.appearance.customCssRefSelectors")}</p>
+              <code className="s-css-ref-code">
+                [data-mode="dark"], .article-body
+              </code>
+              <p className="s-css-ref-note">
+                {t("settings.appearance.customCssRefNote")}
+              </p>
+            </div>
+          </details>
+        </div>
       </div>
     </>
   );
@@ -6694,25 +6867,279 @@ function CustomEditor({
 /* ── shortcuts ───────────────────────────────────────────── */
 function ShortcutsSection() {
   const { t } = useTranslation();
+  const characterShortcutsMode = useUi((s) => s.prefs.characterShortcutsMode);
+  const setPref = useUi((s) => s.setPref);
+  const shortcutOverrides = useUi((s) => s.shortcutOverrides);
+  const setShortcutOverride = useUi((s) => s.setShortcutOverride);
+  const resetShortcut = useUi((s) => s.resetShortcut);
+  const resetAllShortcuts = useUi((s) => s.resetAllShortcuts);
+  const setRecordingShortcut = useUi((s) => s.setRecordingShortcut);
+
+  const [recordingId, setRecordingId] = useState<ShortcutId | null>(null);
+  const [conflictNotice, setConflictNotice] = useState<{
+    id: ShortcutId;
+    keys: string;
+    conflictWith: ShortcutId[];
+  } | null>(null);
+
+  useEffect(() => {
+    setRecordingShortcut(recordingId !== null);
+    return () => setRecordingShortcut(false);
+  }, [recordingId, setRecordingShortcut]);
+
+  useEffect(() => {
+    if (!recordingId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return;
+      if (e.key === "Escape" || e.code === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setRecordingId(null);
+        setConflictNotice(null);
+        return;
+      }
+      if (
+        (e.key === "Backspace" || e.key === "Delete") &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShortcutOverride(recordingId, null);
+        setRecordingId(null);
+        setConflictNotice(null);
+        return;
+      }
+      const recorded = recordShortcutFromEvent(e);
+      if (!recorded) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const conflicts = findConflictsForBinding(
+        recordingId,
+        recorded,
+        shortcutOverrides,
+        characterShortcutsMode,
+      );
+      if (conflicts.length > 0) {
+        setConflictNotice({
+          id: recordingId,
+          keys: formatShortcutKeys(recorded),
+          conflictWith: conflicts,
+        });
+        return;
+      }
+
+      setShortcutOverride(recordingId, recorded);
+      setRecordingId(null);
+      setConflictNotice(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [
+    recordingId,
+    shortcutOverrides,
+    characterShortcutsMode,
+    setShortcutOverride,
+  ]);
+
+  const activeConflicts = useMemo(
+    () => findShortcutConflicts(shortcutOverrides, characterShortcutsMode),
+    [shortcutOverrides, characterShortcutsMode],
+  );
+
+  const shortcutOpts = {
+    overrides: shortcutOverrides,
+    characterShortcutsMode,
+  };
+  const hasOverrides = Object.keys(shortcutOverrides).length > 0;
+
+  const modeOptions: readonly {
+    value: CharacterShortcutsMode;
+    label: string;
+  }[] = [
+    { value: "single", label: t("settings.shortcuts.charModeSingle") },
+    {
+      value: "alt",
+      label: isMac
+        ? t("settings.shortcuts.charModeOption")
+        : t("settings.shortcuts.charModeAlt"),
+    },
+    { value: "off", label: t("settings.shortcuts.charModeOff") },
+  ];
+
   return (
     <>
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.shortcuts.preferencesTitle")}
+        </h3>
+        <Row
+          label={t("settings.shortcuts.charModeLabel")}
+          desc={t("settings.shortcuts.charModeDesc")}
+        >
+          <Select
+            value={characterShortcutsMode}
+            options={modeOptions}
+            onChange={(v) => {
+              setPref({ characterShortcutsMode: v });
+              setConflictNotice(null);
+            }}
+          />
+        </Row>
+        <Row
+          label={t("settings.shortcuts.customizeLabel")}
+          desc={t("settings.shortcuts.customizeDesc")}
+        >
+          <button
+            type="button"
+            className="s-btn"
+            disabled={!hasOverrides}
+            onClick={() => {
+              resetAllShortcuts();
+              setRecordingId(null);
+              setConflictNotice(null);
+            }}
+          >
+            {t("settings.shortcuts.resetAll")}
+          </button>
+        </Row>
+      </div>
       {SHORTCUT_GROUPS.map((g) => (
         <div className="settings-group" key={g.id}>
           <h3 className="settings-group-title">{t(g.titleKey)}</h3>
-          <div className="s-shortcuts">
-            {g.items.map((it) => (
-              <div className="s-shortcut" key={it.id}>
-                <span className="desc">{t(it.labelKey)}</span>
-                <span className="keys">
-                  {it.keys.map((token, j) => (
-                    // biome-ignore lint/suspicious/noArrayIndexKey: static ordered key tokens
-                    <kbd className="s-key" key={j}>
-                      {formatShortcutKey(token)}
-                    </kbd>
-                  ))}
-                </span>
-              </div>
-            ))}
+          <div className="s-shortcuts s-shortcuts-editable">
+            {g.items.map((it) => {
+              const isRecording = recordingId === it.id;
+              const isCustomized = it.id in shortcutOverrides;
+              const isIndividuallyDisabled = shortcutOverrides[it.id] === null;
+              const effective = getEffectiveShortcutKeys(it.id, shortcutOpts);
+              const rowConflictIds =
+                conflictNotice?.id === it.id
+                  ? conflictNotice.conflictWith
+                  : (activeConflicts.get(it.id) ?? []);
+              const conflictNames = rowConflictIds
+                .map((cid) => t(SHORTCUT_BY_ID[cid].labelKey))
+                .join(", ");
+
+              return (
+                <div className="s-shortcut-row" key={it.id}>
+                  <div className="s-shortcut">
+                    <span className="desc">{t(it.labelKey)}</span>
+                    <div className="s-shortcut-controls">
+                      {it.customizable ? (
+                        <>
+                          <button
+                            type="button"
+                            className={`s-shortcut-recorder${isRecording ? " recording" : ""}${rowConflictIds.length > 0 ? " conflict" : ""}`}
+                            aria-pressed={isRecording}
+                            aria-label={`${t(it.labelKey)} — ${
+                              isRecording
+                                ? t("settings.shortcuts.pressKeys")
+                                : effective
+                                  ? formatShortcutKeys(effective)
+                                  : t("settings.shortcuts.disabledBadge")
+                            }`}
+                            onClick={() => {
+                              setConflictNotice(null);
+                              setRecordingId(isRecording ? null : it.id);
+                            }}
+                          >
+                            {isRecording ? (
+                              <span className="s-shortcut-recording-label">
+                                {t("settings.shortcuts.pressKeys")}
+                              </span>
+                            ) : effective ? (
+                              <span className="keys">
+                                {effective.map((token, j) => (
+                                  // biome-ignore lint/suspicious/noArrayIndexKey: ordered key tokens
+                                  <kbd className="s-key" key={j}>
+                                    {formatShortcutKey(token)}
+                                  </kbd>
+                                ))}
+                              </span>
+                            ) : (
+                              <span className="s-shortcut-off">
+                                {t("settings.shortcuts.disabledBadge")}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="s-shortcut-action"
+                            onClick={() => {
+                              setRecordingId(null);
+                              setConflictNotice(null);
+                              if (isIndividuallyDisabled) {
+                                resetShortcut(it.id);
+                              } else {
+                                setShortcutOverride(it.id, null);
+                              }
+                            }}
+                            title={
+                              isIndividuallyDisabled
+                                ? t("settings.shortcuts.enableAction")
+                                : t("settings.shortcuts.disableAction")
+                            }
+                            aria-label={`${
+                              isIndividuallyDisabled
+                                ? t("settings.shortcuts.enableAction")
+                                : t("settings.shortcuts.disableAction")
+                            }: ${t(it.labelKey)}`}
+                          >
+                            {isIndividuallyDisabled
+                              ? t("settings.shortcuts.enableAction")
+                              : t("settings.shortcuts.disableAction")}
+                          </button>
+                          {isCustomized && (
+                            <button
+                              type="button"
+                              className="s-shortcut-action"
+                              onClick={() => {
+                                setRecordingId(null);
+                                setConflictNotice(null);
+                                resetShortcut(it.id);
+                              }}
+                              title={t("settings.shortcuts.resetOne")}
+                              aria-label={`${t("settings.shortcuts.resetOne")}: ${t(it.labelKey)}`}
+                            >
+                              {t("settings.shortcuts.resetOne")}
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <span className="keys">
+                          {(effective ?? it.keys).map((token, j) => (
+                            // biome-ignore lint/suspicious/noArrayIndexKey: static ordered key tokens
+                            <kbd className="s-key" key={j}>
+                              {formatShortcutKey(token)}
+                            </kbd>
+                          ))}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {conflictNotice?.id === it.id && (
+                    <p className="s-shortcut-conflict" role="alert">
+                      {t("settings.shortcuts.conflictBlocked", {
+                        keys: conflictNotice.keys,
+                        action: conflictNames,
+                      })}
+                    </p>
+                  )}
+                  {conflictNotice?.id !== it.id &&
+                    rowConflictIds.length > 0 && (
+                      <p className="s-shortcut-conflict" role="alert">
+                        {t("settings.shortcuts.conflictActive", {
+                          action: conflictNames,
+                        })}
+                      </p>
+                    )}
+                </div>
+              );
+            })}
           </div>
         </div>
       ))}
@@ -7231,6 +7658,8 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
             "readerParagraphGap",
             "readerLetterSpacing",
             "readerAlign",
+            "customCss",
+            "customCssEnabled",
             "collapsedFolders",
           ].includes(k)
         ) {
