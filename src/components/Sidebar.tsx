@@ -14,6 +14,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import { fetchErrorText } from "../lib/errors";
+import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
 import { TAG_PALETTE, tagColor } from "../lib/tagColors";
 import { useUi } from "../store";
@@ -703,23 +704,61 @@ function Sidebar({
     });
   };
 
-  const topicMenu = (topic: Topic): MenuEntry[] => [
-    { label: t("topics.healthBtn"), onClick: () => setTopicHealth(topic) },
-    { label: t("topics.editBtn"), onClick: () => setTopicEditor({ topic }) },
-    {
-      label: topic.pinned ? t("topics.unpinBriefing") : t("topics.pinBriefing"),
-      onClick: () => toggleTopicPinned(topic),
-    },
-    {
-      label: t("topics.markAllRead"),
-      onClick: () => markScopeAllRead({ kind: "topic", value: topic.id }),
-    },
-    {
-      label: t("topics.deleteTopic"),
-      danger: true,
-      onClick: () => deleteTopicWithUndo(topic),
-    },
-  ];
+  const moveTopic = (topicId: number, dir: -1 | 1) => {
+    const list = topicsQuery.data ?? [];
+    const idx = list.findIndex((x) => x.id === topicId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= list.length) return;
+    const next = [...list];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    qc.setQueryData(["topics"], next);
+    api.reorderTopics(next.map((x) => x.id)).catch((e) => {
+      qc.setQueryData(["topics"], list);
+      reportError(e);
+    });
+  };
+
+  const topicMenu = (topic: Topic): MenuEntry[] => {
+    const list = topicsQuery.data ?? [];
+    const idx = list.findIndex((x) => x.id === topic.id);
+    return [
+      { label: t("topics.healthBtn"), onClick: () => setTopicHealth(topic) },
+      { label: t("topics.editBtn"), onClick: () => setTopicEditor({ topic }) },
+      ...(idx > 0
+        ? ([
+            {
+              icon: "arrow-up",
+              label: t("sidebar.moveTagUp"),
+              onClick: () => moveTopic(topic.id, -1),
+            },
+          ] as MenuEntry[])
+        : []),
+      ...(idx >= 0 && idx < list.length - 1
+        ? ([
+            {
+              icon: "arrow-down",
+              label: t("sidebar.moveTagDown"),
+              onClick: () => moveTopic(topic.id, 1),
+            },
+          ] as MenuEntry[])
+        : []),
+      {
+        label: topic.pinned
+          ? t("topics.unpinBriefing")
+          : t("topics.pinBriefing"),
+        onClick: () => toggleTopicPinned(topic),
+      },
+      {
+        label: t("topics.markAllRead"),
+        onClick: () => markScopeAllRead({ kind: "topic", value: topic.id }),
+      },
+      {
+        label: t("topics.deleteTopic"),
+        danger: true,
+        onClick: () => deleteTopicWithUndo(topic),
+      },
+    ];
+  };
 
   const topicRow = (topic: Topic) => {
     const active = isActive({ kind: "topic", value: topic.id });
@@ -742,9 +781,17 @@ function Sidebar({
           setTopicDragId(null);
         }}
         onClick={() => select({ kind: "topic", value: topic.id }, topic.name)}
-        onKeyDown={onActivate(() =>
-          select({ kind: "topic", value: topic.id }, topic.name),
-        )}
+        onKeyDown={(e) => {
+          if (isComposingKey(e.nativeEvent)) return;
+          if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+            e.preventDefault();
+            moveTopic(topic.id, e.key === "ArrowUp" ? -1 : 1);
+            return;
+          }
+          onActivate(() =>
+            select({ kind: "topic", value: topic.id }, topic.name),
+          )(e);
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY, kind: "topic", topic });

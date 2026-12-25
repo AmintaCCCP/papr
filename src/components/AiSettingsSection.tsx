@@ -784,6 +784,7 @@ export default function AiSettingsSection({
           <input
             className="s-text-input"
             type="number"
+            aria-label={t("settings.ai.budgetMonthlyLimit")}
             min={0}
             step={0.5}
             value={config.monthlyLimitUsd}
@@ -802,6 +803,7 @@ export default function AiSettingsSection({
           <input
             className="s-text-input"
             type="number"
+            aria-label={t("settings.ai.budgetWarnPct")}
             min={50}
             max={99}
             step={1}
@@ -890,6 +892,7 @@ export default function AiSettingsSection({
           </p>
           <textarea
             className="rule-input ai-prompt-input"
+            aria-label={t("settings.advanced.aiPromptLabel")}
             {...NO_AUTOCORRECT}
             value={prompt}
             placeholder={defaultPrompt}
@@ -1368,6 +1371,7 @@ function SlotSection({
         <input
           className="s-text-input"
           type="text"
+          aria-label={t("settings.advanced.aiBaseUrl")}
           {...NO_AUTOCORRECT}
           value={slot.baseUrl}
           placeholder={

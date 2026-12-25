@@ -37,6 +37,7 @@ import {
   builtinReady,
   parseIntegrations,
 } from "../lib/integrations";
+import { normalizeBcp47Lang } from "../lib/lang";
 import { renderMarkdown } from "../lib/markdown";
 import {
   hasActiveOverlay,
@@ -1639,12 +1640,26 @@ function Reader({ onToast }: Props) {
     cachedValid &&
     !hasBlocks &&
     !translating;
+  const normalizedTargetLang = useMemo(
+    () => normalizeBcp47Lang(targetLang),
+    [targetLang],
+  );
   const bilingualBody = useMemo(
     () =>
       translationMode === "bilingual" && hasBlocks
-        ? interleaveBilingualHtml(baseBody, translatedBlocks)
+        ? interleaveBilingualHtml(
+            baseBody,
+            translatedBlocks,
+            normalizedTargetLang,
+          )
         : "",
-    [translationMode, hasBlocks, baseBody, translatedBlocks],
+    [
+      translationMode,
+      hasBlocks,
+      baseBody,
+      translatedBlocks,
+      normalizedTargetLang,
+    ],
   );
   const body =
     translationMode === "original"
@@ -2127,6 +2142,35 @@ function Reader({ onToast }: Props) {
     hasPodcastTranscript,
     podcastView,
   ]);
+
+  // Wrap eligible non-link images in a native button so keyboard users can
+  // focus and open them in Lightbox (WCAG 2.1.1).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-run whenever article body HTML or DOM mount changes
+  useEffect(() => {
+    const root = bodyRef.current;
+    if (!root) return;
+    const imgs = root.querySelectorAll<HTMLImageElement>("img");
+    for (const im of imgs) {
+      if (im.closest("a[href], button")) continue;
+      if (im.style.display === "none" || im.dataset.paprState === "error") {
+        continue;
+      }
+      const parent = im.parentNode;
+      if (!parent) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "reader-img-trigger";
+      const altText = im.getAttribute("alt")?.trim();
+      btn.setAttribute(
+        "aria-label",
+        altText
+          ? t("reader.openImageWithAlt", { alt: altText })
+          : t("reader.openImage"),
+      );
+      parent.insertBefore(btn, im);
+      btn.appendChild(im);
+    }
+  }, [bodyHtml, bodyMountVersion, t]);
   const hasBilingualBlocksInBody =
     translationMode === "bilingual" &&
     /class\s*=\s*["'][^"']*\bpapr-bilingual-tr\b/.test(bilingualBody);
@@ -3536,7 +3580,11 @@ function Reader({ onToast }: Props) {
         }
       }
     }
-    const img = target.closest("img") as HTMLImageElement | null;
+    const imgTrigger = target.closest(
+      "button.reader-img-trigger",
+    ) as HTMLButtonElement | null;
+    const img = (imgTrigger?.querySelector("img") ??
+      target.closest("img")) as HTMLImageElement | null;
     if (img && root?.contains(img)) {
       // Use the src the DOM actually renders — a proxied data: URL when the
       // original hotlink-protected host needed a Referer — and skip hidden /
@@ -4399,7 +4447,11 @@ function Reader({ onToast }: Props) {
       ) : (
         // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
         <div
-          className={`reader-scroll${ytDocked ? " has-yt-docked" : ""}`}
+          className={`reader-scroll${ytDocked ? " has-yt-docked" : ""}${
+            readerView !== "web" && showBackToTop && !ytDocked
+              ? " has-back-to-top"
+              : ""
+          }`}
           ref={scrollRef}
           onScroll={onScroll}
           onMouseOver={(e) => {
@@ -4738,16 +4790,28 @@ function Reader({ onToast }: Props) {
               </button>
             )}
             {isXPost ? (
-              <h1 className="sr-only">{translatedTitle || a.title}</h1>
+              <h1
+                className="sr-only"
+                lang={translatedTitle ? normalizedTargetLang : undefined}
+              >
+                {translatedTitle || a.title}
+              </h1>
             ) : translationMode === "bilingual" &&
               translatedTitle &&
               translatedTitle.trim() !== a.title.trim() ? (
               <div className="article-title-bilingual">
-                <h1 className="article-title">{translatedTitle}</h1>
+                <h1 className="article-title" lang={normalizedTargetLang}>
+                  {translatedTitle}
+                </h1>
                 <p className="article-title-orig">{a.title}</p>
               </div>
             ) : (
-              <h1 className="article-title">{translatedTitle || a.title}</h1>
+              <h1
+                className="article-title"
+                lang={translatedTitle ? normalizedTargetLang : undefined}
+              >
+                {translatedTitle || a.title}
+              </h1>
             )}
             {/* An X post's date lives in the card head, so the generic meta line
               would print it twice — it only surfaces here while a full-text
@@ -4837,6 +4901,7 @@ function Reader({ onToast }: Props) {
                 <input
                   // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
                   autoFocus
+                  aria-label={t("topics.milestoneNotePlaceholder")}
                   value={topicNote}
                   maxLength={100}
                   placeholder={t("topics.milestoneNotePlaceholder")}
@@ -5590,6 +5655,7 @@ function Reader({ onToast }: Props) {
                     audioTrack={primaryAudioTrack}
                     translationMode={translationMode}
                     translatedBlocks={translatedBlocks}
+                    translatedLang={normalizedTargetLang}
                     translating={translating}
                     translationProgress={
                       jobForTarget
@@ -5620,6 +5686,11 @@ function Reader({ onToast }: Props) {
               /* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */
               <div
                 className="article-body"
+                lang={
+                  translationMode === "translation" && hasTranslation
+                    ? normalizedTargetLang
+                    : undefined
+                }
                 ref={setBodyRef}
                 onClick={handleBodyClick}
                 // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
@@ -5813,7 +5884,10 @@ function Reader({ onToast }: Props) {
       {lightbox && (
         <Suspense fallback={null}>
           <Lightbox
-            srcs={lightbox.srcs}
+            items={lightbox.items.map((item, idx) => ({
+              src: lightbox.srcs[idx] ?? item.displaySrc ?? item.url,
+              alt: item.alt ?? "",
+            }))}
             index={lightbox.index}
             onClose={() => setLightbox(null)}
             onCopyImage={(idx) => {

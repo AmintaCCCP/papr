@@ -777,4 +777,59 @@ describe("Extension popup & boot splash tokens (WCAG 2.2 AA)", () => {
       },
     ]);
   });
+
+  it("defines --focus-ring and forced-colors fallback with >= 3:1 contrast across all 6 desktop themes", () => {
+    const clean = stripCssComments(stylesCss);
+    expect(clean).toMatch(/--focus-ring\s*:\s*var\(--accent\)/);
+    expect(clean).toMatch(/--focus-ring-width\s*:\s*2px/);
+    expect(clean).toMatch(/@media\s*\(forced-colors:\s*active\)/);
+
+    const palettes: PaletteName[] = ["paper", "frost", "contrast"];
+    const modes: ModeName[] = ["light", "dark"];
+
+    for (const palette of palettes) {
+      for (const mode of modes) {
+        const tokens = resolveDesktopTokens(palette, mode);
+        const accent = tokens["--accent"];
+        for (const surfaceKey of ["--paper", "--panel", "--panel-2"] as const) {
+          const surface = tokens[surfaceKey];
+          const ratio = contrastRatio(parseColor(accent), parseColor(surface));
+          expect(
+            ratio,
+            `${palette}/${mode} --focus-ring (--accent) on ${surfaceKey} contrast ${ratio.toFixed(2)} < ${WCAG_NON_TEXT_AA}`,
+          ).toBeGreaterThanOrEqual(WCAG_NON_TEXT_AA);
+        }
+      }
+    }
+  });
+
+  it("never strips outline on interactive desktop controls without a compensating focus indicator", () => {
+    const clean = stripCssComments(stylesCss);
+    // Selectors that intentionally delegate their visible focus ring to a
+    // parent `:focus-within` container, a custom slider thumb, or `:not(:focus-visible)`.
+    const ALLOWED_OUTLINE_NONE = new Set([
+      ".cp-input input",
+      ".s-slider",
+      ".explore-search input",
+      "#main-content:focus:not(:focus-visible)",
+      ".podcast-transcript-search-input",
+      ".shortcuts-modal",
+      ".hl-lib-search input",
+    ]);
+
+    const offenders: string[] = [];
+    const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
+    for (const match of clean.matchAll(ruleRe)) {
+      const selector = match[1].trim().replace(/\s+/g, " ");
+      const body = match[2];
+      if (!/\boutline\s*:\s*(?:none|0)\b/.test(body)) continue;
+      if (!ALLOWED_OUTLINE_NONE.has(selector)) {
+        offenders.push(selector);
+      }
+    }
+    expect(
+      offenders,
+      `Found bare outline:none/0 without allowlisted focus indicator: ${offenders.join(", ")}`,
+    ).toEqual([]);
+  });
 });

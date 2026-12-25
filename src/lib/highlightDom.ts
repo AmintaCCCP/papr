@@ -70,6 +70,7 @@ function wrapRange(
   start: number,
   end: number,
   group: Highlight[],
+  formatMarkLabel?: (primary: Highlight, group: Highlight[]) => string,
 ): HTMLElement[] {
   const primary = group[0];
   const ids = group.map((h) => h.id);
@@ -95,6 +96,14 @@ function wrapRange(
     if (group.some((h) => h.note.trim())) mark.dataset.note = "1";
     try {
       range.surroundContents(mark);
+      if (marks.length === 0) {
+        mark.tabIndex = 0;
+        mark.setAttribute("role", "button");
+        const label =
+          formatMarkLabel?.(primary, group) ??
+          `Highlight: ${primary.quote.slice(0, 80)}`;
+        mark.setAttribute("aria-label", label);
+      }
       marks.push(mark);
     } catch {
       // surroundContents throws if the range partially selects a non-text
@@ -263,6 +272,7 @@ function findLegacyRewrittenRange(
 export function applyHighlights(
   root: HTMLElement,
   highlights: Highlight[],
+  formatMarkLabel?: (primary: Highlight, group: Highlight[]) => string,
 ): number[] {
   clearHighlights(root);
 
@@ -409,7 +419,7 @@ export function applyHighlights(
     if (resolvedByRange.size === 0) return;
     if (resolvedByRange.size === 1) {
       const [only] = resolvedByRange.values();
-      wrapRange(spans, only.start, only.end, only.members);
+      wrapRange(spans, only.start, only.end, only.members, formatMarkLabel);
       return;
     }
     const orderedBuckets = [...resolvedByRange.values()].sort((a, b) => {

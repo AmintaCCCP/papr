@@ -5,6 +5,7 @@
 
 import type { ListTranslationJob } from "../listTranslation";
 import type { ArticleSummary } from "../types";
+import { normalizeBcp47Lang } from "./lang";
 
 export interface RowTranslation {
   /** A translated title/snippet is being shown. */
@@ -15,11 +16,17 @@ export interface RowTranslation {
   error: string | null;
   /** The primary title to render (translated when available, else the original). */
   title: string;
+  /** BCP 47 lang tag for `title` when `title` is translated, else undefined. */
+  titleLang: string | undefined;
   /** The secondary original title to stack beneath `title` when bilingual list
    *  titles are enabled and the translated title differs from the original. */
   originalTitle: string | null;
   /** The snippet to render (translated when available, else the original). */
   snippet: string | null;
+  /** BCP 47 lang tag for `snippet` when `snippet` is translated, else undefined. */
+  snippetLang: string | undefined;
+  /** Normalized BCP 47 target language when a translation is active. */
+  translatedLang: string | undefined;
 }
 
 /**
@@ -40,6 +47,10 @@ export const resolveRowTranslation = (
   const translated = job?.status === "done" && (!!job.title || !!job.snippet);
   const hasTranslation = show && translated;
   const translatedTitle = hasTranslation ? job?.title?.trim() || "" : "";
+  const translatedSnippet = hasTranslation ? job?.snippet?.trim() || "" : "";
+  const translatedLang = hasTranslation
+    ? normalizeBcp47Lang(job?.lang)
+    : undefined;
   const showOriginalTitle =
     hasTranslation &&
     bilingual &&
@@ -51,7 +62,10 @@ export const resolveRowTranslation = (
       show && (job?.status === "queued" || job?.status === "translating"),
     error: show && job?.status === "error" ? job.error || unknownError : null,
     title: translatedTitle || source.title,
+    titleLang: translatedTitle ? translatedLang : undefined,
     originalTitle: showOriginalTitle ? source.title : null,
     snippet: hasTranslation ? job!.snippet || source.snippet : source.snippet,
+    snippetLang: translatedSnippet ? translatedLang : undefined,
+    translatedLang,
   };
 };

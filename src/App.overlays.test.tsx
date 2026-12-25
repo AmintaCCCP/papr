@@ -244,7 +244,10 @@ function MockReaderHost() {
       )}
       {overlay === "lightbox" && (
         <Lightbox
-          srcs={["https://example.com/1.png", "https://example.com/2.png"]}
+          items={[
+            { src: "https://example.com/1.png", alt: "First image" },
+            { src: "https://example.com/2.png", alt: "Second image" },
+          ]}
           index={0}
           onClose={() => setOverlay(null)}
         />

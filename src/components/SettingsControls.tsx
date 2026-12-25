@@ -1,12 +1,27 @@
 import {
   cloneElement,
+  createContext,
   Fragment,
   isValidElement,
   type ReactElement,
   type ReactNode,
+  useContext,
   useEffect,
+  useId,
   useState,
 } from "react";
+
+export interface SettingsRowContextValue {
+  labelId: string;
+  descId?: string;
+  controlId: string;
+}
+
+const SettingsRowContext = createContext<SettingsRowContextValue | null>(null);
+
+export function useSettingsRow(): SettingsRowContextValue | null {
+  return useContext(SettingsRowContext);
+}
 
 export function Row({
   label,
@@ -21,26 +36,55 @@ export function Row({
   controlClassName?: string;
   children: ReactNode;
 }) {
+  const baseId = useId();
+  const labelId = `${baseId}-label`;
+  const descId = desc ? `${baseId}-desc` : undefined;
+  const controlId = `${baseId}-ctrl`;
+
   // Name the row's control with the row label so screen readers don't just
-  // announce a bare "checkbox" / "slider" / "combobox". The control
-  // components forward the injected aria-label to their element. Skip
-  // Fragments (cannot receive props) and buttons (which already carry their
-  // own visible text label), and preserve any explicit aria-label on a child.
+  // announce a bare "checkbox" / "slider" / "combobox". Built-in primitives
+  // (Toggle, Select, Slider, Segmented) consume SettingsRowContext directly
+  // so they remain wired even when nested inside a wrapper element; direct
+  // native children also receive aria-label/id via cloneElement as fallback.
   const control =
     isValidElement(children) &&
     children.type !== Fragment &&
     children.type !== "button"
-      ? cloneElement(children as ReactElement<{ "aria-label"?: string }>, {
-          "aria-label":
-            (children.props as { "aria-label"?: string })["aria-label"] ??
-            label,
-        })
+      ? cloneElement(
+          children as ReactElement<{
+            "aria-label"?: string;
+            "aria-labelledby"?: string;
+            "aria-describedby"?: string;
+          }>,
+          {
+            "aria-label":
+              (children.props as { "aria-label"?: string })["aria-label"] ??
+              ((children.props as { "aria-labelledby"?: string })[
+                "aria-labelledby"
+              ]
+                ? undefined
+                : label),
+            ...(descId &&
+            !(children.props as { "aria-describedby"?: string })[
+              "aria-describedby"
+            ]
+              ? { "aria-describedby": descId }
+              : {}),
+          },
+        )
       : children;
+
   return (
     <div className={className ? `settings-row ${className}` : "settings-row"}>
       <div className="settings-row-text">
-        <div className="settings-row-label">{label}</div>
-        {desc && <div className="settings-row-desc">{desc}</div>}
+        <label className="settings-row-label" id={labelId} htmlFor={controlId}>
+          {label}
+        </label>
+        {desc && (
+          <div className="settings-row-desc" id={descId}>
+            {desc}
+          </div>
+        )}
       </div>
       <div
         className={
@@ -49,7 +93,9 @@ export function Row({
             : "settings-row-control"
         }
       >
-        {control}
+        <SettingsRowContext.Provider value={{ labelId, descId, controlId }}>
+          {control}
+        </SettingsRowContext.Provider>
       </div>
     </div>
   );
@@ -62,6 +108,8 @@ export function Toggle({
   id,
   className = "s-toggle",
   "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
@@ -69,15 +117,24 @@ export function Toggle({
   id?: string;
   className?: string;
   "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
 }) {
+  const rowCtx = useSettingsRow();
+  const resolvedId = id ?? rowCtx?.controlId;
+  const resolvedLabelledBy =
+    ariaLabelledBy ?? (!ariaLabel ? rowCtx?.labelId : undefined);
+  const resolvedDescribedBy = ariaDescribedBy ?? rowCtx?.descId;
   return (
     <input
       type="checkbox"
       className={className}
-      id={id}
+      id={resolvedId}
       checked={checked}
       disabled={disabled}
       aria-label={ariaLabel}
+      aria-labelledby={resolvedLabelledBy}
+      aria-describedby={resolvedDescribedBy}
       onChange={(e) => onChange(e.target.checked)}
     />
   );
@@ -90,6 +147,8 @@ export function Select<T extends string>({
   disabled,
   id,
   "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
 }: {
   value: T;
   options: readonly { value: T; label: string }[];
@@ -97,14 +156,23 @@ export function Select<T extends string>({
   disabled?: boolean;
   id?: string;
   "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
 }) {
+  const rowCtx = useSettingsRow();
+  const resolvedId = id ?? rowCtx?.controlId;
+  const resolvedLabelledBy =
+    ariaLabelledBy ?? (!ariaLabel ? rowCtx?.labelId : undefined);
+  const resolvedDescribedBy = ariaDescribedBy ?? rowCtx?.descId;
   return (
     <select
       className="s-select"
-      id={id}
+      id={resolvedId}
       value={value}
       disabled={disabled}
       aria-label={ariaLabel}
+      aria-labelledby={resolvedLabelledBy}
+      aria-describedby={resolvedDescribedBy}
       onChange={(e) => onChange(e.target.value as T)}
     >
       {options.map((o) => (
@@ -121,15 +189,29 @@ export function Segmented<T extends string | number>({
   options,
   onChange,
   "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
 }: {
   value: T | undefined;
   options: readonly { value: T; label: string }[];
   onChange: (v: T) => void;
   "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
 }) {
+  const rowCtx = useSettingsRow();
+  const resolvedLabelledBy =
+    ariaLabelledBy ?? (!ariaLabel ? rowCtx?.labelId : undefined);
+  const resolvedDescribedBy = ariaDescribedBy ?? rowCtx?.descId;
   return (
     // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="s-seg" role="group" aria-label={ariaLabel}>
+    <div
+      className="s-seg"
+      role="group"
+      aria-label={ariaLabel}
+      aria-labelledby={resolvedLabelledBy}
+      aria-describedby={resolvedDescribedBy}
+    >
       {options.map((o) => (
         <button
           type="button"
@@ -173,7 +255,10 @@ export function Slider({
   showValue = true,
   onChange,
   onCommit,
+  id,
   "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
 }: {
   value: number;
   min: number;
@@ -187,8 +272,16 @@ export function Slider({
   /** Fires once the drag/keypress settles — for costly side effects (a backend
    *  write, an HTTP-client rebuild) that must not run ~20× across one drag. */
   onCommit?: (v: number) => void;
+  id?: string;
   "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
 }) {
+  const rowCtx = useSettingsRow();
+  const resolvedId = id ?? rowCtx?.controlId;
+  const resolvedLabelledBy =
+    ariaLabelledBy ?? (!ariaLabel ? rowCtx?.labelId : undefined);
+  const resolvedDescribedBy = ariaDescribedBy ?? rowCtx?.descId;
   const [draft, setDraft] = useState(value);
   // Follow external changes (async settings load, reset) when not mid-drag.
   useEffect(() => setDraft(value), [value]);
@@ -198,12 +291,15 @@ export function Slider({
       <input
         type="range"
         className="s-slider"
+        id={resolvedId}
         min={min}
         max={max}
         step={step}
         value={displayed}
         disabled={disabled}
         aria-label={ariaLabel}
+        aria-labelledby={resolvedLabelledBy}
+        aria-describedby={resolvedDescribedBy}
         aria-valuetext={`${displayed}${unit}`}
         onChange={(e) => {
           const v = Number(e.target.value);

@@ -12,6 +12,7 @@
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -21,6 +22,8 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDismiss } from "../hooks/useDismiss";
+import { useOverlaySurface } from "../hooks/useOverlaySurface";
+import { useTextSelectionTrigger } from "../hooks/useTextSelectionTrigger";
 import { captureContext } from "../lib/anchor";
 import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import {
@@ -37,6 +40,7 @@ import {
   isNotionExportReady,
   isSiyuanExportReady,
 } from "../lib/highlightExport";
+import { isComposingKey } from "../lib/ime";
 import { type BuiltinConfig, parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import type { QuotePosterInput } from "../lib/quotePosterCanvas";
@@ -267,7 +271,12 @@ export default function HighlightLayer({
       // re-trigger the callback (which would loop).
       obs?.disconnect();
       if (visibleHighlights.length === 0) clearHighlights(el);
-      else applyHighlights(el, visibleHighlights);
+      else
+        applyHighlights(el, visibleHighlights, (primary) =>
+          t("highlights.markAriaLabel", {
+            quote: primary.quote.slice(0, 60),
+          }),
+        );
       obs?.observe(el, { childList: true, subtree: true });
     };
 
@@ -352,48 +361,49 @@ export default function HighlightLayer({
     t,
   ]);
 
-  // Show the colour toolbar when the user finishes a selection in the body.
-  useEffect(() => {
-    void bodyMountVersion;
+  // Show the colour toolbar when the user finishes a pointer or keyboard selection in the body.
+  const inspectBodySelection = useCallback(() => {
     const el = bodyRef.current;
     if (!el) {
       pendingRef.current = null;
       setToolbar(null);
       return;
     }
-    let timer: number | null = null;
-    const onMouseUp = (e: MouseEvent) => {
-      // Right-click (or macOS Ctrl+Click) opens the context menu and must not
-      // disturb an active selection.
-      if (e.button === 2 || (e.button === 0 && e.ctrlKey)) return;
-      if (timer !== null) window.clearTimeout(timer);
-      // Defer so the browser has committed the selection.
-      timer = window.setTimeout(() => {
-        timer = null;
-        const sel = selectionAnchor(el);
-        if (!sel) {
-          pendingRef.current = null;
-          setToolbar(null);
-          return;
-        }
-        pendingRef.current = sel;
-        const range = window.getSelection()?.getRangeAt(0);
-        const rect = range?.getBoundingClientRect();
-        if (rect) {
-          setToolbar({ x: rect.left + rect.width / 2, y: rect.top });
-        }
-      }, 0);
-    };
-    el.addEventListener("mouseup", onMouseUp);
-    return () => {
-      if (timer !== null) window.clearTimeout(timer);
-      el.removeEventListener("mouseup", onMouseUp);
+    const sel = selectionAnchor(el);
+    if (!sel) {
       pendingRef.current = null;
       setToolbar(null);
-    };
+      return;
+    }
+    pendingRef.current = sel;
+    const range = window.getSelection()?.getRangeAt(0);
+    const rect = range?.getBoundingClientRect();
+    if (rect) {
+      setToolbar({ x: rect.left + rect.width / 2, y: rect.top });
+    }
+  }, [bodyRef]);
+
+  const clearBodySelection = useCallback(() => {
+    pendingRef.current = null;
+    setToolbar(null);
+  }, []);
+
+  useTextSelectionTrigger({
+    containerRef: bodyRef,
+    onSelect: inspectBodySelection,
+    onClear: clearBodySelection,
+    enabled: bodyMountVersion !== undefined,
+  });
+
+  useEffect(() => {
+    void bodyMountVersion;
+    if (!bodyRef.current) {
+      pendingRef.current = null;
+      setToolbar(null);
+    }
   }, [bodyRef, bodyMountVersion]);
 
-  // Clicking an existing highlight <mark> opens its edit popover.
+  // Clicking or activating (Enter/Space) an existing highlight <mark> opens its edit popover.
   useEffect(() => {
     void bodyMountVersion;
     const el = bodyRef.current;
@@ -401,11 +411,7 @@ export default function HighlightLayer({
       setEditing(null);
       return;
     }
-    const onClick = (e: MouseEvent) => {
-      const mark = (e.target as HTMLElement).closest("mark[data-hl]");
-      if (!mark) return;
-      e.preventDefault();
-      e.stopPropagation();
+    const openMarkPopover = (mark: Element) => {
       const elMark = mark as HTMLElement;
       const rawIds = elMark.dataset.hlIds
         ? elMark.dataset.hlIds.split(",").map(Number)
@@ -430,8 +436,29 @@ export default function HighlightLayer({
       const r = mark.getBoundingClientRect();
       setEditing({ hlId: initialId, groupIds, x: r.left, y: r.bottom + 6 });
     };
+    const onClick = (e: MouseEvent) => {
+      const mark = (e.target as HTMLElement).closest("mark[data-hl]");
+      if (!mark) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openMarkPopover(mark);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return;
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const target = e.target as HTMLElement | null;
+      const mark = target?.closest("mark[data-hl]");
+      if (!mark) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openMarkPopover(mark);
+    };
     el.addEventListener("click", onClick, true);
-    return () => el.removeEventListener("click", onClick, true);
+    el.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      el.removeEventListener("click", onClick, true);
+      el.removeEventListener("keydown", onKeyDown, true);
+    };
   }, [bodyRef, visibleHighlights, bodyMountVersion]);
 
   const createHighlight = async (color: string) => {
@@ -965,7 +992,12 @@ function HighlightPopover({
     onClose();
   };
 
-  useDismiss(ref, onClose, { onOutsideClick: save });
+  useOverlaySurface({
+    ref,
+    onClose,
+    onOutsideClick: () => void save(),
+    dismissOnOutsideClick: true,
+  });
 
   const switchMember = async (id: number) => {
     if (id === hl.id) return;
@@ -1055,6 +1087,7 @@ function HighlightPopover({
       </div>
       <textarea
         className="hl-note-input"
+        aria-label={t("highlights.notePlaceholder")}
         placeholder={t("highlights.notePlaceholder")}
         value={note}
         // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
