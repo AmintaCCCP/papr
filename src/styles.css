@@ -6262,6 +6262,25 @@ mark[data-hl]:focus-visible {
   margin: 1.2em 0;
   display: block;
 }
+/* Feed-embedded <svg> diagrams and math formulas (see sanitize): clamp wide
+   graphics to the reader column, clip overflowing primitives, and only scale
+   height automatically when no explicit height exists or a viewBox defines the
+   aspect ratio (so width/height SVGs without viewBox do not collapse). */
+.article-body svg {
+  max-width: 100%;
+  overflow: hidden;
+}
+.article-body svg:not([height]),
+.article-body svg[width][viewBox] {
+  height: auto;
+}
+/* KaTeX positions stretchy <svg> accents/radicals inside its own wrappers
+   with `height: inherit`; keep its sizing and overflow untouched. */
+.article-body .katex svg {
+  max-width: none;
+  height: inherit;
+  overflow: visible;
+}
 .article-body table {
   border-collapse: collapse;
   width: 100%;
