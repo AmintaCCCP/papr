@@ -1346,7 +1346,6 @@ pub(crate) async fn run_translation(
 
 /// Load the article metadata and extracted/plain text needed for Article AI
 /// Info Card generation.
-#[allow(dead_code)] // Wired into commands.rs in Phase 2.
 pub(crate) fn load_article_info_card_input(
     conn: &rusqlite::Connection,
     article_id: i64,
@@ -1366,7 +1365,6 @@ pub(crate) fn load_article_info_card_input(
 
 /// Resolve the target language for an Article AI Info Card: explicit override
 /// first, then the user's persisted UI `language` setting.
-#[allow(dead_code)] // Wired into commands.rs in Phase 2.
 pub(crate) fn resolve_info_card_language(
     conn: &rusqlite::Connection,
     target_lang: Option<&str>,
@@ -1384,7 +1382,6 @@ pub(crate) fn resolve_info_card_language(
 /// Load article context by `article_id` and generate a structured
 /// [`ai::ArticleInfoCardData`] payload using Papr's existing AI routing and
 /// usage-ledger infrastructure.
-#[allow(dead_code)] // Wired into commands.rs in Phase 2.
 pub(crate) async fn generate_article_info_card_for_article(
     app: &AppHandle,
     article_id: i64,

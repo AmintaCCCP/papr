@@ -107,6 +107,7 @@ import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
 
+const ArticleInfoCardModal = lazy(() => import("./ArticleInfoCardModal"));
 const Lightbox = lazy(() => import("./Lightbox"));
 const MutePhrasePopover = lazy(() => import("./MutePhrasePopover"));
 const PodcastStudyPanel = lazy(() => import("./PodcastStudyPanel"));
@@ -483,6 +484,7 @@ function Reader({ onToast }: Props) {
   const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
   outlineHeadingsRef.current = outlineHeadings;
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [infoCardOpen, setInfoCardOpen] = useState(false);
   const outlineOpenRef = useRef(false);
   outlineOpenRef.current = outlineOpen;
   const [activeHeadingIdx, setActiveHeadingIdx] = useState(0);
@@ -1134,6 +1136,7 @@ function Reader({ onToast }: Props) {
     setTagPick(null);
     setMutePopover(null);
     setExportMenuOpen(false);
+    setInfoCardOpen(false);
     setHoveredImage(null);
     setHeroStatus("loading");
     setHeroDataUrl(null);
@@ -4123,6 +4126,21 @@ function Reader({ onToast }: Props) {
         </button>
         <button
           type="button"
+          className={`tb-btn ${infoCardOpen ? "on" : ""}`}
+          title={t("reader.tbArticleInfoCard")}
+          aria-label={t("reader.tbArticleInfoCard")}
+          aria-pressed={infoCardOpen}
+          onClick={() => {
+            if (readerView === "web") {
+              setReaderView("reader");
+            }
+            setInfoCardOpen(true);
+          }}
+        >
+          <Icon name="image" size={16} />
+        </button>
+        <button
+          type="button"
           className={`tb-btn ${aiChatOpen ? "on" : ""}`}
           title={t("reader.tbAiChat")}
           aria-label={t("reader.tbAiChat")}
@@ -6236,6 +6254,16 @@ function Reader({ onToast }: Props) {
             />
           );
         })()}
+      {infoCardOpen && (
+        <Suspense fallback={null}>
+          <ArticleInfoCardModal
+            articleId={a.id}
+            articleTitle={a.title}
+            sourceUrl={a.url}
+            onClose={() => setInfoCardOpen(false)}
+          />
+        </Suspense>
+      )}
       {mutePopover && (
         <Suspense fallback={null}>
           <MutePhrasePopover

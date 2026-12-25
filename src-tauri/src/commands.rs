@@ -5557,6 +5557,26 @@ pub async fn ai_summarize(
     Ok(())
 }
 
+/// Generate a structured Teenage Engineering (TE) paper-instrument Article AI
+/// Info Card JSON payload for `article_id`, returning camelCase-serialized
+/// [`ai::ArticleInfoCardData`].
+#[tauri::command]
+pub async fn generate_article_info_card(
+    app: AppHandle,
+    article_id: i64,
+    target_lang: Option<String>,
+    bypass_budget_once: Option<bool>,
+) -> AppResult<ai::ArticleInfoCardData> {
+    crate::ai_pipelines::generate_article_info_card_for_article(
+        &app,
+        article_id,
+        target_lang,
+        bypass_budget_once.unwrap_or(false),
+        None,
+    )
+    .await
+}
+
 async fn stream_ai_with_usage(
     state: &AppState,
     resolved: &ResolvedAiCall,

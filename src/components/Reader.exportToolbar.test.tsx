@@ -192,6 +192,9 @@ describe("Reader export toolbar, study panels, transcript, AI chat, and Highligh
     expect(screen.getByRole("button", { name: /Tags/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /AI summary/i })).toBeTruthy();
     expect(
+      screen.getByRole("button", { name: /Article AI Info Card/i }),
+    ).toBeTruthy();
+    expect(
       screen.getByRole("button", { name: /AI chat about this article/i }),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: /Share/i })).toBeTruthy();

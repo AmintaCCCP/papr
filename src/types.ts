@@ -1500,3 +1500,11 @@ export interface XiaohongshuAuthChangedPayload {
   signedIn: boolean;
   circuitOpen: boolean;
 }
+
+export type {
+  ArticleInfoCardAspect,
+  ArticleInfoCardColumn,
+  ArticleInfoCardData,
+  ArticleInfoCardMetric,
+  ArticleInfoCardSpec,
+} from "./lib/articleInfoCard";
