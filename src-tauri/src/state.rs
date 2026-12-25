@@ -262,6 +262,11 @@ pub struct AppState {
     /// it without an app restart. The lock is only ever held to clone the
     /// (cheap, `Arc`-backed) client out — never across an `.await`.
     pub http: RwLock<Client>,
+    /// Dedicated SSRF-hardened, cookie-less HTTP client for article image
+    /// fetching (desktop `fetch_image`/`copy_image`/`save_image`, background
+    /// media prefetch, and LAN `/api/image`). Honours the persisted `net_proxy`
+    /// setting and is rebuilt alongside `http` in `apply_network_settings`.
+    pub image_http: RwLock<Client>,
     /// Held for the duration of a `refresh_all` run. The manual refresh
     /// command and the periodic scheduler can otherwise fire concurrently —
     /// `try_lock` lets a second run bow out instead of duplicating the work.
@@ -340,6 +345,7 @@ impl AppState {
         podcast_cache_dir: PathBuf,
         scripts_dir: PathBuf,
         http: Client,
+        image_http: Client,
         engine: Arc<EngineManager>,
         webxtract: Arc<WebxtractEngineManager>,
         embeddings: Arc<EmbeddingManager>,
@@ -352,6 +358,7 @@ impl AppState {
             podcast_cache_dir,
             scripts_dir,
             http: RwLock::new(http),
+            image_http: RwLock::new(image_http),
             refresh_lock: Mutex::new(()),
             briefing_scheduler_lock: Mutex::new(()),
             engine,
@@ -552,6 +559,19 @@ impl AppState {
     /// Swap in a freshly built HTTP client (e.g. after a proxy/timeout change).
     pub fn set_http(&self, client: Client) {
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = client;
+    }
+
+    /// Clone the current cookie-less, proxy-aware image HTTP client out for use.
+    pub fn image_http(&self) -> Client {
+        self.image_http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Swap in a freshly built image HTTP client (e.g. after a proxy change).
+    pub fn set_image_http(&self, client: Client) {
+        *self.image_http.write().unwrap_or_else(|e| e.into_inner()) = client;
     }
 }
 

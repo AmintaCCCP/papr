@@ -1829,7 +1829,7 @@ fn normalized_discovery_candidate(query: &str) -> Option<DiscoveryResult> {
 /// returned — so a typo or an offline site does not break discovery.
 #[tauri::command]
 pub async fn search_feed_directory(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     query: String,
     lang: String,
 ) -> AppResult<Vec<DiscoveryResult>> {
@@ -1843,7 +1843,8 @@ pub async fn search_feed_directory(
         } else {
             let target = discovery::normalize_query_url(&query);
             if papr_core::net_guard::validate_public_url(&target).is_ok() {
-                if let Ok((bytes, ct, final_url)) = fetch::get_public(&target).await {
+                let client = state.http();
+                if let Ok((bytes, ct, final_url)) = fetch::get(&client, &target).await {
                     if parse::looks_like_feed(&bytes) {
                         // The pasted URL is itself a feed — surface it directly.
                         let title = parse::parse_feed(&bytes, &final_url)
@@ -2658,7 +2659,7 @@ async fn extract_fulltext_with_options(
         youtube::fetch_and_extract_transcript(&http, &url, preferred_lang.as_deref()).await?
     } else {
         let url = url.ok_or_else(|| AppError::code("noArticleUrl"))?;
-        let (bytes, ct, final_url) = fetch::get_public(&url).await?;
+        let (bytes, ct, final_url) = fetch::get(&http, &url).await?;
         // Decode in the page's declared charset — a non-UTF-8 page (Shift-JIS,
         // GBK, ISO-8859-1, …) would otherwise become mojibake before Readability.
         let html = fetch::decode_html(&bytes, ct.as_deref());
@@ -3275,15 +3276,16 @@ pub(crate) const MAX_IMAGE_BYTES: u64 = papr_core::ingestion::image::MAX_IMAGE_B
 use papr_core::ingestion::image::referer_candidates;
 
 /// Fetch a feed image's bytes through the shared SSRF-safe public image
-/// fetcher (disables automatic redirects and cookies, validates every hop
-/// against [`papr_core::net_guard`], pins DNS, walks `referer_candidates`, and
-/// enforces [`MAX_IMAGE_BYTES`]).
+/// fetcher using the caller's proxy-aware, cookie-less `http` client (disables
+/// automatic redirects and cookies, validates every hop against
+/// [`papr_core::net_guard`], walks `referer_candidates`, and enforces
+/// [`MAX_IMAGE_BYTES`]).
 pub(crate) async fn fetch_image_bytes(
-    _http: &reqwest::Client,
+    http: &reqwest::Client,
     url: &str,
     page_url: Option<&str>,
 ) -> AppResult<Vec<u8>> {
-    papr_core::ingestion::image::fetch_public_image_bytes(url, page_url).await
+    papr_core::ingestion::image::fetch_public_image_bytes_with_client(http, url, page_url).await
 }
 
 fn image_bytes_response(bytes: Vec<u8>) -> Response {
@@ -3299,10 +3301,15 @@ pub(crate) async fn fetch_image_bytes_cached(
     url: &str,
     page_url: Option<&str>,
 ) -> AppResult<Vec<u8>> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(AppError::code("badImageUrl"));
-    }
-    papr_core::net_guard::validate_public_url(url)?;
+    let url = url.trim();
+    papr_core::net_guard::validate_public_url(url).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("Unsupported URL scheme") || msg.contains("Invalid URL") {
+            AppError::code("badImageUrl")
+        } else {
+            e
+        }
+    })?;
 
     let cache = state.media_cache.clone();
     let url_for_get = url.to_string();
@@ -3310,7 +3317,7 @@ pub(crate) async fn fetch_image_bytes_cached(
         return Ok(cached);
     }
 
-    let http = state.http();
+    let http = state.image_http();
     let bytes = fetch_image_bytes(&http, url, page_url).await?;
 
     // Persist to disk cache with configured size cap and saved-article protection.
@@ -7602,8 +7609,17 @@ pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn apply_network_settings(state: State<'_, AppState>) -> AppResult<()> {
     // Pure settings read — use the read pool, not the writer lock.
-    let client = state.db.read(fetch::build_client_from_settings).await;
+    let (client, image_client) = state
+        .db
+        .read(|conn| {
+            (
+                fetch::build_client_from_settings(conn),
+                papr_core::ingestion::image::build_image_client_from_settings(conn),
+            )
+        })
+        .await;
     state.set_http(client);
+    state.set_image_http(image_client);
     Ok(())
 }
 

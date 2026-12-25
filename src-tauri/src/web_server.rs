@@ -33,8 +33,6 @@ use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use papr_core::http_server::{serve_http1, Http1ServerConfig};
-use papr_core::ingestion::image::fetch_public_image_bytes;
-#[cfg(test)]
 use papr_core::ingestion::image::fetch_public_image_bytes_with_client;
 #[cfg(test)]
 use papr_core::net_guard::{
@@ -1358,7 +1356,9 @@ async fn handle_request(
                 ));
             };
             let page_url = params.get("pageUrl").cloned();
-            match fetch_public_image_bytes(&url, page_url.as_deref()).await {
+            let image_http = app.state::<AppState>().image_http();
+            match fetch_public_image_bytes_with_client(&image_http, &url, page_url.as_deref()).await
+            {
                 Ok(bytes) => {
                     let mime = sniff_image_mime(&bytes, &url);
                     Response::builder()

@@ -118,9 +118,23 @@ pub fn validate_public_url(raw: &str) -> AppResult<url::Url> {
     Ok(parsed)
 }
 
+/// Returns `true` for RFC 2544 benchmarking addresses (`198.18.0.0/15`), which
+/// desktop proxy tools (Clash, Mihomo, Surge, Sing-box) universally use as
+/// their TUN Fake-IP pool when intercepting DNS for public domains.
+///
+/// Literal IP URLs (`http://198.18.0.1/...`) are still blocked by
+/// [`validate_public_url`] because [`is_global_ip`] returns `false` for this
+/// range; only DNS-resolved addresses for already-validated public hostnames
+/// accept Fake-IPs via [`validate_resolved_addrs`].
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && matches!(v4.octets()[1], 18 | 19))
+}
+
 /// Validates a slice of resolved `SocketAddr`s, rejecting empty answers and
 /// any answer containing even a single non-global IP (e.g. dual-stack DNS
-/// responses mixing a public IP with a private/loopback IP).
+/// responses mixing a public IP with a private/loopback IP), while permitting
+/// IPv4 TUN Fake-IPs (`198.18.0.0/15`) returned by local proxy TUN resolvers
+/// for validated public domain names.
 pub fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<(), std::io::Error> {
     if addrs.is_empty() {
         return Err(std::io::Error::new(
@@ -129,7 +143,7 @@ pub fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<(), std::io::Erro
         ));
     }
     for addr in addrs {
-        if !is_global_ip(addr.ip()) {
+        if !is_global_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Resolved private IP blocked",
@@ -407,11 +421,16 @@ mod tests {
         let non_globals = [
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 80),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 80),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 80),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 80),
             SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 80),
+            SocketAddr::new(
+                IpAddr::V6(Ipv4Addr::new(198, 18, 0, 1).to_ipv6_mapped()),
+                80,
+            ),
         ];
         for bad in non_globals {
             assert!(
@@ -420,6 +439,22 @@ mod tests {
             );
         }
         assert!(validate_resolved_addrs(&[public]).is_ok());
+
+        // TUN Fake-IP answers (`198.18.0.0/15`) returned by Clash/Mihomo/Surge/
+        // Sing-box for public domains are permitted, while a mixed Fake-IP +
+        // loopback/private answer is still rejected.
+        let fake_ip_start = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 443);
+        let fake_ip_end = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254)), 443);
+        assert!(is_tun_fake_ip(fake_ip_start.ip()));
+        assert!(is_tun_fake_ip(fake_ip_end.ip()));
+        assert!(!is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        assert!(validate_resolved_addrs(&[fake_ip_start]).is_ok());
+        assert!(validate_resolved_addrs(&[fake_ip_end]).is_ok());
+        assert!(validate_resolved_addrs(&[
+            fake_ip_start,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+        ])
+        .is_err());
 
         let resolver = PublicDnsResolver;
         let name: reqwest::dns::Name = "localhost".parse().unwrap();
