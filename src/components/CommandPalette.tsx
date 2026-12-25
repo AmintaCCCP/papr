@@ -10,7 +10,12 @@ import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import { dispatchOpenSettings } from "../lib/settingsNav";
-import { formatShortcutKeys, type ShortcutKeyToken } from "../lib/shortcuts";
+import {
+  formatShortcutKeys,
+  getEffectiveShortcutKeys,
+  type ShortcutId,
+  type ShortcutKeyToken,
+} from "../lib/shortcuts";
 import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
 import FeedAvatar from "./FeedAvatar";
@@ -81,6 +86,7 @@ const EINK_COMMAND_KEYWORDS = [
 export interface CommandActionDef {
   icon: IconName;
   labelKey: string;
+  shortcutId?: ShortcutId;
   keys?: readonly ShortcutKeyToken[];
   action: CommandAction;
   keywords?: readonly string[];
@@ -92,24 +98,28 @@ export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
   {
     icon: "check-all",
     labelKey: "commandPalette.actionMarkAllRead",
+    shortcutId: "mark-all-read",
     keys: ["Shift", "A"],
     action: "mark-all-read",
   },
   {
     icon: "globe",
     labelKey: "commandPalette.actionToggleTheme",
+    shortcutId: "toggle-theme",
     keys: ["Shift", "D"],
     action: "toggle-theme",
   },
   {
     icon: "focus",
     labelKey: "commandPalette.actionToggleFocus",
+    shortcutId: "focus-reading",
     keys: ["F"],
     action: "toggle-focus",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionToggleAi",
+    shortcutId: "ai-summary",
     keys: ["I"],
     action: "toggle-ai",
     articleScoped: true,
@@ -141,6 +151,7 @@ export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
   {
     icon: "chat",
     labelKey: "commandPalette.actionToggleAiChat",
+    shortcutId: "ai-chat",
     keys: ["Mod", "J"],
     action: "toggle-ai-chat",
   },
@@ -157,12 +168,14 @@ export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
   {
     icon: "refresh",
     labelKey: "commandPalette.actionRefresh",
+    shortcutId: "refresh-all",
     keys: ["Mod", "R"],
     action: "refresh",
   },
   {
     icon: "plus",
     labelKey: "commandPalette.actionAddFeed",
+    shortcutId: "add-feed",
     keys: ["A"],
     action: "add-feed",
   },
@@ -189,12 +202,14 @@ export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
   {
     icon: "settings",
     labelKey: "commandPalette.actionOpenSettings",
+    shortcutId: "open-settings",
     keys: ["Mod", ","],
     action: "open-settings",
   },
   {
     icon: "command",
     labelKey: "commandPalette.actionKeyboardShortcuts",
+    shortcutId: "keyboard-shortcuts",
     keys: ["?"],
     action: "open-shortcuts",
   },
@@ -230,12 +245,14 @@ export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
   {
     icon: "sort",
     labelKey: "commandPalette.actionTriageToggleDrawer",
+    shortcutId: "triage-drawer",
     keys: ["Alt", "D"],
     action: "triage-toggle-drawer",
   },
   {
     icon: "pin",
     labelKey: "commandPalette.actionTriageRescue",
+    shortcutId: "triage-rescue",
     keys: ["Shift", "R"],
     action: "triage-rescue",
   },
@@ -272,6 +289,8 @@ export default function CommandPalette({
       s.readerCapabilities.articleId === s.selectedArticleId,
   );
   const searchMode = useUi((s) => s.prefs.searchMode);
+  const characterShortcutsMode = useUi((s) => s.prefs.characterShortcutsMode);
+  const shortcutOverrides = useUi((s) => s.shortcutOverrides);
   const setPref = useUi((s) => s.setPref);
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -375,12 +394,18 @@ export default function CommandPalette({
       ) {
         continue;
       }
+      const effectiveKeys = a.shortcutId
+        ? getEffectiveShortcutKeys(a.shortcutId, {
+            overrides: shortcutOverrides,
+            characterShortcutsMode,
+          })
+        : (a.keys ?? null);
       out.push({
         id: `act-${a.action}`,
         group: "action",
         icon: a.icon,
         label,
-        hint: a.keys?.length ? formatShortcutKeys(a.keys) : "",
+        hint: effectiveKeys?.length ? formatShortcutKeys(effectiveKeys) : "",
         run: () => onAction(a.action),
       });
     }
@@ -444,6 +469,8 @@ export default function CommandPalette({
     hasArticle,
     readerCaps,
     readerCapsMatch,
+    shortcutOverrides,
+    characterShortcutsMode,
     feeds.data,
     articleResults.data,
     onAction,

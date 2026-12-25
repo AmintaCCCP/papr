@@ -37,6 +37,13 @@ import {
   SETTINGS_OPEN_EVENT,
   type SettingsSectionId,
 } from "./lib/settingsNav";
+import {
+  formatShortcutKeys,
+  getEffectiveShortcutKeys,
+  isEditableTarget,
+  matchesShortcut,
+  type ShortcutId,
+} from "./lib/shortcuts";
 import { usePlayer } from "./player";
 import {
   setPodcastAsrQueryClient,
@@ -125,6 +132,8 @@ export default function App() {
   const isZeroFeed = feedsQuery.isSuccess && feedsQuery.data.length === 0;
   const reduceMotion = useUi((s) => s.prefs.reduceMotion);
   const focusMode = useUi((s) => s.focusMode);
+  const customCss = useUi((s) => s.customCss);
+  const customCssEnabled = useUi((s) => s.customCssEnabled);
 
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
@@ -241,6 +250,31 @@ export default function App() {
   useEffect(() => {
     initEinkMode();
   }, []);
+
+  // ── live custom CSS injection (with ?safeCss=1 recovery bypass) ──
+  useEffect(() => {
+    const STYLE_ID = "papr-custom-css";
+    const safeMode =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("safeCss") === "1";
+    const activeCss = !safeMode && customCssEnabled ? customCss.trim() : "";
+    const existing = document.getElementById(STYLE_ID);
+
+    if (!activeCss) {
+      existing?.remove();
+      return;
+    }
+
+    const styleEl =
+      existing instanceof HTMLStyleElement
+        ? existing
+        : document.createElement("style");
+    styleEl.id = STYLE_ID;
+    styleEl.textContent = activeCss;
+    if (!styleEl.isConnected) {
+      document.head.appendChild(styleEl);
+    }
+  }, [customCss, customCssEnabled]);
 
   // Apply the startup view preference once, on first mount.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -817,18 +851,30 @@ export default function App() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      const inField = tag === "INPUT" || tag === "TEXTAREA";
-      const mod = e.metaKey || e.ctrlKey;
+      if (e.defaultPrevented) return;
+      const st = useUi.getState();
+      // While the user is recording a new keybinding in Settings, suspend all
+      // global shortcut dispatch so the recorded key does not trigger actions.
+      if (st.recordingShortcut) return;
 
-      // The modifier-key shortcuts (⌘K / ⌘, / ⌘R) are *application-global* —
-      // they must fire regardless of where focus sits. The INPUT/TEXTAREA
-      // guard below only suppresses the single-key list/reader shortcuts so a
-      // plain "j" typed into a search box doesn't navigate; it must not block
-      // a ⌘-combo. Crucially, the command palette and Settings each own a
-      // focused text field, so gating these on focus would make ⌘K / ⌘, fail
-      // to *close* their own dialog — the one path Escape isn't the only key
-      // for.
+      const inField = isEditableTarget(e.target);
+      const shortcutOpts = {
+        overrides: st.shortcutOverrides,
+        characterShortcutsMode: st.prefs.characterShortcutsMode,
+      };
+
+      // Application-global shortcuts (⌘K / ⌘, / ⌘R / ⌘J by default) fire even
+      // from inside inputs when bound with a non-printable modifier, so ⌘K and
+      // ⌘, can still close their own dialogs. If the user remaps one to a bare
+      // character key, guard it against editable targets and overlays.
+      const matchesGlobal = (id: ShortcutId): boolean => {
+        const effective = getEffectiveShortcutKeys(id, shortcutOpts);
+        if (!effective) return false;
+        if (!effective.includes("Mod")) {
+          if (inField || isComposingKey(e) || hasActiveOverlay()) return false;
+        }
+        return matchesShortcut(e, id, shortcutOpts);
+      };
 
       // ⌘K / ⌘, open their own modal. Firing them while another modal is
       // already open would stack a second dialog on top — two focus traps
@@ -836,60 +882,43 @@ export default function App() {
       // focus to nowhere. So suppress the *open* half when a blocking modal
       // is up; the *close* (toggle-off) half stays live so ⌘K still shuts
       // the command palette and ⌘, still shuts Settings.
-      if (mod && e.key.toLowerCase() === "k") {
+      if (matchesGlobal("command-palette")) {
         e.preventDefault();
         const cpOpen = isOverlayOpen("command-palette");
-        if (
-          !cpOpen &&
-          (useUi.getState().topicModalCount > 0 || hasActiveOverlay())
-        )
-          return;
+        if (!cpOpen && (st.topicModalCount > 0 || hasActiveOverlay())) return;
         setCpOpen((o) => !o);
         return;
       }
-      if (mod && e.key === ",") {
+      if (matchesGlobal("open-settings")) {
         e.preventDefault();
         // Only the real Settings toggles closed here; any other covering
         // overlay (including topic dialogs, reader popovers, or lightbox)
         // blocks the open instead.
         const settingsOpen = isOverlayOpen("settings");
-        if (
-          !settingsOpen &&
-          (useUi.getState().topicModalCount > 0 || hasActiveOverlay())
-        )
+        if (!settingsOpen && (st.topicModalCount > 0 || hasActiveOverlay()))
           return;
         setSettings((s) => ({ open: !s.open }));
         return;
       }
-      if (mod && e.key.toLowerCase() === "r") {
+      if (matchesGlobal("refresh-all")) {
         e.preventDefault();
         doRefresh();
         return;
       }
-      if (mod && e.key.toLowerCase() === "j") {
+      if (matchesGlobal("ai-chat")) {
         e.preventDefault();
-        useUi.getState().setAiChatOpen(!useUi.getState().aiChatOpen);
+        st.setAiChatOpen(!st.aiChatOpen);
         return;
       }
-      if (mod) return;
 
-      // Past this point only the single-key list/reader shortcuts remain —
-      // a bare "j" / "s" / "a" etc. Those must never fire while the user is
-      // typing into a text field, so bail once the modifier combos above
-      // have had their chance.
-      if (inField) return;
-
-      // Skip list/reader shortcuts while any interactive overlay owns the
-      // keyboard (modals, menus, popovers, highlight controls, or lightbox).
-      if (hasActiveOverlay()) return;
+      // Past this point only non-modal workspace shortcuts remain. Never fire
+      // while typing into an editable field, composing in an IME, or while any
+      // interactive overlay owns the keyboard.
+      if (inField || isComposingKey(e) || hasActiveOverlay()) return;
 
       if (
-        e.key === "?" &&
-        !e.altKey &&
-        !isComposingKey(e) &&
-        tag !== "SELECT" &&
-        !(e.target as HTMLElement | null)?.isContentEditable &&
-        useUi.getState().topicModalCount === 0
+        st.topicModalCount === 0 &&
+        matchesShortcut(e, "keyboard-shortcuts", shortcutOpts)
       ) {
         e.preventDefault();
         setShortcutsOpen(true);
@@ -899,30 +928,18 @@ export default function App() {
       // Alt+← returns along the reader's in-app citation back stack (the
       // sticky back bar's keyboard twin). Overlays including `.lightbox` are
       // already filtered out by `hasActiveOverlay()` above.
-      if (
-        e.altKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.shiftKey &&
-        e.key === "ArrowLeft"
-      ) {
-        if (useUi.getState().readerBackStack.length > 0) {
+      if (matchesShortcut(e, "citation-back", shortcutOpts)) {
+        if (st.readerBackStack.length > 0) {
           e.preventDefault();
-          useUi.getState().returnToPreviousArticle();
+          st.returnToPreviousArticle();
           return;
         }
       }
 
-      const st = useUi.getState();
-
       if (st.briefingOpen) {
-        if (
-          e.key.toLowerCase() === "escape" &&
-          !e.defaultPrevented &&
-          !isComposingKey(e)
-        ) {
+        if (e.key.toLowerCase() === "escape" && !e.defaultPrevented) {
           st.setBriefingOpen(false);
-        } else if (e.key.toLowerCase() === "d" && e.shiftKey) {
+        } else if (matchesShortcut(e, "toggle-theme", shortcutOpts)) {
           e.preventDefault();
           st.setMode(resolveMode(st.mode) === "dark" ? "light" : "dark");
         }
@@ -930,17 +947,13 @@ export default function App() {
       }
 
       if (st.highlightsOpen) {
-        if (
-          e.key.toLowerCase() === "escape" &&
-          !e.defaultPrevented &&
-          !isComposingKey(e)
-        ) {
+        if (e.key.toLowerCase() === "escape" && !e.defaultPrevented) {
           st.setFocusMode(false);
           st.setAiOpen(false);
-        } else if (e.key.toLowerCase() === "d" && e.shiftKey) {
+        } else if (matchesShortcut(e, "toggle-theme", shortcutOpts)) {
           e.preventDefault();
           st.setMode(resolveMode(st.mode) === "dark" ? "light" : "dark");
-        } else if (e.key.toLowerCase() === "f") {
+        } else if (matchesShortcut(e, "focus-reading", shortcutOpts)) {
           e.preventDefault();
           st.setFocusMode(!st.focusMode);
         }
@@ -957,92 +970,77 @@ export default function App() {
         if (next) st.openArticle(next.id);
       };
 
-      switch (e.key.toLowerCase()) {
-        case "j":
+      if (matchesShortcut(e, "next-article", shortcutOpts)) {
+        e.preventDefault();
+        go(idx < 0 ? 0 : 1);
+      } else if (matchesShortcut(e, "prev-article", shortcutOpts)) {
+        e.preventDefault();
+        go(-1);
+      } else if (matchesShortcut(e, "open-in-browser", shortcutOpts)) {
+        if (isSafeWebUrl(sel?.url)) {
           e.preventDefault();
-          go(idx < 0 ? 0 : 1);
-          break;
-        case "k":
+          openUrl(sel.url).catch(() => {});
+        }
+      } else if (matchesShortcut(e, "star", shortcutOpts)) {
+        if (sel) {
           e.preventDefault();
-          go(-1);
-          break;
-        case "o":
-          if (isSafeWebUrl(sel?.url)) {
-            e.preventDefault();
-            openUrl(sel.url).catch(() => {});
-          }
-          break;
-        case "s":
-          if (sel) {
-            e.preventDefault();
-            actions.setStarred(sel.id, !sel.isStarred);
-            showToast(
-              sel.isStarred ? t("app.starRemoved") : t("app.starred"),
-              "S",
-            );
-          }
-          break;
-        case "b":
-          if (sel) {
-            e.preventDefault();
-            actions.setReadLater(sel.id, !sel.readLater);
-            showToast(
-              sel.readLater
-                ? t("app.readLaterRemoved")
-                : t("app.readLaterAdded"),
-              "B",
-            );
-          }
-          break;
-        case "u":
-          if (sel) {
-            e.preventDefault();
-            actions.setRead(sel.id, !sel.isRead);
-          }
-          break;
-        case "i":
-          if (st.selectedArticleId != null) {
-            e.preventDefault();
-            toggleAiSummary();
-          }
-          break;
-        case "f":
+          actions.setStarred(sel.id, !sel.isStarred);
+          const starBadge = formatShortcutKeys(
+            getEffectiveShortcutKeys("star", shortcutOpts) ?? [],
+          );
+          showToast(
+            sel.isStarred ? t("app.starRemoved") : t("app.starred"),
+            starBadge || undefined,
+          );
+        }
+      } else if (matchesShortcut(e, "read-later", shortcutOpts)) {
+        if (sel) {
           e.preventDefault();
-          st.setFocusMode(!st.focusMode);
-          break;
-        case "v":
+          actions.setReadLater(sel.id, !sel.readLater);
+          const readLaterBadge = formatShortcutKeys(
+            getEffectiveShortcutKeys("read-later", shortcutOpts) ?? [],
+          );
+          showToast(
+            sel.readLater ? t("app.readLaterRemoved") : t("app.readLaterAdded"),
+            readLaterBadge || undefined,
+          );
+        }
+      } else if (matchesShortcut(e, "toggle-read", shortcutOpts)) {
+        if (sel) {
           e.preventDefault();
-          st.toggleUnreadOnly();
-          break;
-        case "a":
-          if (e.shiftKey) {
-            e.preventDefault();
-            markAllRead();
-          } else {
-            e.preventDefault();
-            openAddSource("feed");
-          }
-          break;
-        case "d":
-          if (e.shiftKey) {
-            e.preventDefault();
-            st.setMode(resolveMode(st.mode) === "dark" ? "light" : "dark");
-          }
-          break;
-        case "escape":
-          // Skip the Escape that was already consumed by an overlay or only
-          // cancels an IME candidate window — it must not collapse focus mode
-          // or the AI card.
-          if (!e.defaultPrevented && !isComposingKey(e)) {
-            if (st.multiSelectMode || st.selectedArticleIds.size > 0) {
-              e.preventDefault();
-              st.clearArticleSelection();
-            } else {
-              st.setFocusMode(false);
-              st.setAiOpen(false);
-            }
-          }
-          break;
+          actions.setRead(sel.id, !sel.isRead);
+        }
+      } else if (matchesShortcut(e, "ai-summary", shortcutOpts)) {
+        if (st.selectedArticleId != null) {
+          e.preventDefault();
+          toggleAiSummary();
+        }
+      } else if (matchesShortcut(e, "focus-reading", shortcutOpts)) {
+        e.preventDefault();
+        st.setFocusMode(!st.focusMode);
+      } else if (matchesShortcut(e, "hide-read", shortcutOpts)) {
+        e.preventDefault();
+        st.toggleUnreadOnly();
+      } else if (matchesShortcut(e, "mark-all-read", shortcutOpts)) {
+        e.preventDefault();
+        markAllRead();
+      } else if (matchesShortcut(e, "add-feed", shortcutOpts)) {
+        e.preventDefault();
+        openAddSource("feed");
+      } else if (matchesShortcut(e, "toggle-theme", shortcutOpts)) {
+        e.preventDefault();
+        st.setMode(resolveMode(st.mode) === "dark" ? "light" : "dark");
+      } else if (e.key.toLowerCase() === "escape" && !e.defaultPrevented) {
+        // Skip the Escape that was already consumed by an overlay or only
+        // cancels an IME candidate window — it must not collapse focus mode
+        // or the AI card.
+        if (st.multiSelectMode || st.selectedArticleIds.size > 0) {
+          e.preventDefault();
+          st.clearArticleSelection();
+        } else {
+          st.setFocusMode(false);
+          st.setAiOpen(false);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
