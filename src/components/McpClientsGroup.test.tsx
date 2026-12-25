@@ -587,4 +587,56 @@ describe("McpClientsGroup", () => {
       );
     });
   });
+
+  it("shows localized error feedback when starting the MCP HTTP server fails", async () => {
+    await i18n.changeLanguage("zh");
+    h.mcpHttpStart.mockRejectedValue({
+      code: "mcpHttpBindFailed",
+      detail: "Address already in use",
+    });
+
+    const { getByRole, getByText } = renderGroup();
+    await waitFor(() => {
+      expect(
+        getByText(i18n.t("settings.integrations.mcp.httpStart")),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(getByText(i18n.t("settings.integrations.mcp.httpStart")));
+
+    await waitFor(() => {
+      expect(getByRole("alert").textContent).toContain(
+        i18n.t("error.mcpHttpBindFailed", { detail: "Address already in use" }),
+      );
+    });
+  });
+
+  it("localizes structured httpLastError and client.configError via persistedErrorText", async () => {
+    await i18n.changeLanguage("zh");
+    const status = makeStatus();
+    status.clients = status.clients.map((c) =>
+      c.id === "cursor"
+        ? { ...c, configError: "mcpConfigInvalidJson: expected value" }
+        : c,
+    );
+    h.mcpGetStatus.mockResolvedValue(status);
+    h.mcpHttpStatus.mockResolvedValue(
+      makeHttpStatus({
+        lastError: "mcpHttpBindFailed: port 14321 in use",
+      }),
+    );
+
+    const { container, getByTestId } = renderGroup();
+    await waitFor(() => {
+      expect(getByTestId("mcp-http-error").textContent).toContain(
+        i18n.t("error.mcpHttpBindFailed", { detail: "port 14321 in use" }),
+      );
+      expect(
+        container.querySelector('[data-client-id="cursor"] .mcp-client-error')
+          ?.textContent,
+      ).toBe(
+        i18n.t("error.mcpConfigInvalidJson", { detail: "expected value" }),
+      );
+    });
+  });
 });

@@ -423,14 +423,14 @@ fn environment() -> AppResult<ort::environment::Environment> {
     static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
     let mut slot = ENV
         .lock()
-        .map_err(|_| AppError::other("ONNX Runtime init lock poisoned"))?;
+        .map_err(|_| AppError::code("embeddingRuntimeInitFailed"))?;
     if let Some(env) = slot.as_ref() {
         return Ok(env.clone());
     }
     let env = ort::init()
         .with_name("papr-embeddings")
         .build()
-        .map_err(|e| AppError::other(format!("ONNX Runtime init failed: {e}")))?;
+        .map_err(|e| AppError::coded_detail("embeddingRuntimeInitFailed", e.to_string()))?;
     *slot = Some(env.clone());
     Ok(env)
 }
@@ -452,14 +452,14 @@ struct BuiltinInner {
 impl BuiltinE5Embedder {
     pub fn load(model_dir: &Path) -> AppResult<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join(BUILTIN_TOKENIZER_FILE))
-            .map_err(|e| AppError::other(format!("embedding tokenizer load failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingTokenizerLoadFailed", e.to_string()))?;
         let env = environment()?;
         let session = ort::session::Session::builder(&env)
-            .map_err(|e| AppError::other(format!("ONNX session builder failed: {e}")))?
+            .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?
             .with_intra_threads(2)
-            .map_err(|e| AppError::other(format!("ONNX thread config failed: {e}")))?
+            .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?
             .commit_from_file(model_dir.join(BUILTIN_MODEL_FILE))
-            .map_err(|e| AppError::other(format!("embedding model load failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?;
         Ok(Self {
             model_id: BUILTIN_E5_MODEL_ID.to_string(),
             inner: Arc::new(BuiltinInner {
@@ -474,7 +474,7 @@ impl BuiltinE5Embedder {
             .inner
             .tokenizer
             .encode(text, true)
-            .map_err(|e| AppError::other(format!("tokenize failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingTokenizeFailed", e.to_string()))?;
         let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
         let mut mask: Vec<i64> = encoding
             .get_attention_mask()
@@ -489,33 +489,33 @@ impl BuiltinE5Embedder {
         }
         let seq = ids.len();
         let ids_tensor = ort::value::Tensor::from_array(([1usize, seq], ids))
-            .map_err(|e| AppError::other(format!("input tensor failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         let mask_tensor = ort::value::Tensor::from_array(([1usize, seq], mask.clone()))
-            .map_err(|e| AppError::other(format!("mask tensor failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         let types_tensor = ort::value::Tensor::from_array(([1usize, seq], types))
-            .map_err(|e| AppError::other(format!("type tensor failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
 
         let mut session = self
             .inner
             .session
             .lock()
-            .map_err(|_| AppError::other("embedding session poisoned"))?;
+            .map_err(|_| AppError::code("embeddingSessionPoisoned"))?;
         let outputs = session
             .run(ort::inputs![
                 "input_ids" => ids_tensor,
                 "attention_mask" => mask_tensor,
                 "token_type_ids" => types_tensor
             ])
-            .map_err(|e| AppError::other(format!("ONNX inference failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         let (shape, data) = outputs["last_hidden_state"]
             .try_extract_tensor::<f32>()
-            .map_err(|e| AppError::other(format!("ONNX output failed: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         if shape.len() != 3 {
-            return Err(AppError::other("unexpected embedding output shape"));
+            return Err(AppError::code("embeddingOutputInvalid"));
         }
         let hidden = shape[2] as usize;
         if hidden != BUILTIN_E5_DIM || data.len() < seq * hidden {
-            return Err(AppError::other("embedding dimension mismatch"));
+            return Err(AppError::code("embeddingOutputInvalid"));
         }
         // Attention-masked mean pooling over the sequence axis.
         let mut pooled = vec![0f32; hidden];
@@ -563,7 +563,7 @@ impl Embedder for BuiltinE5Embedder {
             texts.iter().map(|text| embedder.embed_sync(text)).collect()
         })
         .await
-        .map_err(|e| AppError::other(format!("embedding task failed: {e}")))?
+        .map_err(|e| AppError::coded_detail("embeddingTaskFailed", e.to_string()))?
     }
 }
 
@@ -607,20 +607,20 @@ impl OllamaEmbedder {
                 .send()
                 .await?;
             if !response.status().is_success() {
-                return Err(AppError::other(format!(
-                    "Ollama embedding request failed: HTTP {}",
-                    response.status()
-                )));
+                return Err(AppError::coded_detail(
+                    "embeddingOllamaHttpFailed",
+                    format!("HTTP {}", response.status()),
+                ));
             }
             let body: serde_json::Value = response.json().await?;
             let mut vec: Vec<f32> = body["embedding"]
                 .as_array()
-                .ok_or_else(|| AppError::other("Ollama returned no embedding"))?
+                .ok_or_else(|| AppError::code("embeddingOllamaInvalidResponse"))?
                 .iter()
                 .filter_map(|v| v.as_f64().map(|n| n as f32))
                 .collect();
             if vec.is_empty() {
-                return Err(AppError::other("Ollama returned an empty embedding"));
+                return Err(AppError::code("embeddingOllamaInvalidResponse"));
             }
             l2_normalize(&mut vec);
             out.push(vec);
@@ -673,10 +673,10 @@ impl Embedder for OllamaEmbedder {
                 return Ok(legacy);
             }
             if !response.status().is_success() {
-                return Err(AppError::other(format!(
-                    "Ollama embedding request failed: HTTP {}",
-                    response.status()
-                )));
+                return Err(AppError::coded_detail(
+                    "embeddingOllamaHttpFailed",
+                    format!("HTTP {}", response.status()),
+                ));
             }
 
             let body: serde_json::Value = response.json().await?;
@@ -685,25 +685,24 @@ impl Embedder for OllamaEmbedder {
                 None if chunk.len() == 1 && body["embedding"].is_array() => {
                     std::slice::from_ref(&body["embedding"])
                 }
-                None => return Err(AppError::other("Ollama returned no embeddings")),
+                None => return Err(AppError::code("embeddingOllamaInvalidResponse")),
             };
             if raw_embeddings.len() != chunk.len() {
-                return Err(AppError::other(format!(
-                    "Ollama returned {} embeddings for {} inputs",
-                    raw_embeddings.len(),
-                    chunk.len()
-                )));
+                return Err(AppError::coded_detail(
+                    "embeddingOllamaCountMismatch",
+                    format!("{}/{}", raw_embeddings.len(), chunk.len()),
+                ));
             }
 
             for item in raw_embeddings {
                 let mut vec: Vec<f32> = item
                     .as_array()
-                    .ok_or_else(|| AppError::other("Ollama returned a malformed embedding"))?
+                    .ok_or_else(|| AppError::code("embeddingOllamaInvalidResponse"))?
                     .iter()
                     .filter_map(|v| v.as_f64().map(|n| n as f32))
                     .collect();
                 if vec.is_empty() {
-                    return Err(AppError::other("Ollama returned an empty embedding"));
+                    return Err(AppError::code("embeddingOllamaInvalidResponse"));
                 }
                 l2_normalize(&mut vec);
                 out.push(vec);
@@ -968,9 +967,13 @@ impl EmbeddingManager {
                             // freshly reset manager.
                             if let Ok(mut inner) = self.inner.write() {
                                 if self.generation.load(Ordering::SeqCst) == generation {
-                                    inner.last_error = Some(format!(
-                                        "embedding model load task failed: {join_err}"
-                                    ));
+                                    inner.last_error = Some(
+                                        AppError::coded_detail(
+                                            "embeddingModelLoadFailed",
+                                            join_err.to_string(),
+                                        )
+                                        .to_string(),
+                                    );
                                 }
                             }
                             return None;
@@ -1274,7 +1277,7 @@ impl EmbeddingManager {
             // A download is already running. This method returns the outcome of
             // a download, not "accepted", so a second caller must not be told
             // it succeeded when the first may still fail verification.
-            return Err(AppError::other("model download already in progress"));
+            return Err(AppError::code("embeddingDownloadInProgress"));
         }
         let _guard = DownloadFlagGuard(&self.downloading);
         self.download_pct.store(0f32.to_bits(), Ordering::SeqCst);
@@ -1296,7 +1299,7 @@ impl EmbeddingManager {
     async fn download_builtin_inner<F: Fn(f32)>(&self, on_progress: &F) -> AppResult<()> {
         tokio::fs::create_dir_all(&self.model_dir)
             .await
-            .map_err(|e| AppError::other(format!("failed to create model dir: {e}")))?;
+            .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
         let total = MODEL_BYTES + TOKENIZER_BYTES;
         let done = self
             .download_file(
@@ -1342,21 +1345,21 @@ impl EmbeddingManager {
         let result: AppResult<u64> = async {
             let mut response = self.http.get(url).send().await?;
             if !response.status().is_success() {
-                return Err(AppError::other(format!(
-                    "model download failed: HTTP {} for {file_name}",
-                    response.status()
-                )));
+                return Err(AppError::coded_detail(
+                    "embeddingDownloadHttpFailed",
+                    format!("HTTP {} ({file_name})", response.status()),
+                ));
             }
             let mut file = tokio::fs::File::create(&part)
                 .await
-                .map_err(|e| AppError::other(format!("failed to create model file: {e}")))?;
+                .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
             let mut hasher = Sha256::new();
             let mut written = 0u64;
             while let Some(chunk) = response.chunk().await? {
                 hasher.update(&chunk);
                 file.write_all(&chunk)
                     .await
-                    .map_err(|e| AppError::other(format!("model write failed: {e}")))?;
+                    .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
                 written += chunk.len() as u64;
                 let pct = ((already + written) as f32 / total as f32 * 100.0).clamp(0.0, 100.0);
                 self.download_pct.store(pct.to_bits(), Ordering::SeqCst);
@@ -1364,7 +1367,7 @@ impl EmbeddingManager {
             }
             file.flush()
                 .await
-                .map_err(|e| AppError::other(format!("model flush failed: {e}")))?;
+                .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
             drop(file);
             let digest = hasher
                 .finalize()
@@ -1372,13 +1375,14 @@ impl EmbeddingManager {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
             if digest != expected_sha {
-                return Err(AppError::other(format!(
-                    "checksum mismatch for {file_name}"
-                )));
+                return Err(AppError::coded_detail(
+                    "embeddingChecksumMismatch",
+                    file_name,
+                ));
             }
             tokio::fs::rename(&part, &target)
                 .await
-                .map_err(|e| AppError::other(format!("failed to finalise model file: {e}")))?;
+                .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
             Ok(written)
         }
         .await;
@@ -1392,8 +1396,9 @@ impl EmbeddingManager {
         for name in [BUILTIN_TOKENIZER_FILE, BUILTIN_MODEL_FILE] {
             let path = self.model_dir.join(name);
             if path.exists() {
-                std::fs::remove_file(&path)
-                    .map_err(|e| AppError::other(format!("failed to delete model: {e}")))?;
+                std::fs::remove_file(&path).map_err(|e| {
+                    AppError::coded_detail("embeddingModelDeleteFailed", e.to_string())
+                })?;
             }
         }
         self.invalidate();
@@ -2459,7 +2464,7 @@ mod tests {
             .status(&settings, 0, 0)
             .last_error
             .expect("join error recorded");
-        assert!(err.contains("embedding model load task failed"));
+        assert!(err.starts_with("embeddingModelLoadFailed: "));
 
         // Because `inner.key` was not cached on `JoinError`, the next caller
         // retries immediately without needing `invalidate()`.
@@ -2814,16 +2819,18 @@ mod tests {
 
         // Count mismatch (1 returned for 2 inputs).
         let err = embedder.embed_batch(&texts).await.unwrap_err();
-        assert!(err.to_string().contains("1 embeddings for 2 inputs"));
+        assert_eq!(err.code_str(), "embeddingOllamaCountMismatch");
+        assert!(err.to_string().contains("1/2"));
 
         // Empty vector inside response.
         mode.store(1, Ordering::SeqCst);
         let err = embedder.embed_batch(&texts).await.unwrap_err();
-        assert!(err.to_string().contains("empty embedding"));
+        assert_eq!(err.code_str(), "embeddingOllamaInvalidResponse");
 
         // HTTP 400 propagates cleanly (allowing EmbeddingManager::embed_passages to retry).
         mode.store(2, Ordering::SeqCst);
         let err = embedder.embed_batch(&texts).await.unwrap_err();
+        assert_eq!(err.code_str(), "embeddingOllamaHttpFailed");
         assert!(err.to_string().contains("400"));
 
         server.abort();
@@ -2917,10 +2924,8 @@ mod tests {
             .embed_batch(&texts)
             .await
             .expect_err("a short chunk must fail, not drop entries");
-        assert!(
-            err.to_string().contains("15 embeddings for 16 inputs"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(err.code_str(), "embeddingOllamaCountMismatch");
+        assert!(err.to_string().contains("15/16"), "unexpected error: {err}");
 
         server.abort();
     }
