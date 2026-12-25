@@ -2,12 +2,12 @@
 // Zero-dependency design-token integrity check.
 //
 // Enforces:
-// 1. Every `var(--*)` reference in `src/styles.css` and `src/**/*.{ts,tsx}`
-//    resolves to a CSS custom property declared in `src/styles.css` or an
-//    allowlisted runtime variable set dynamically by `src/App.tsx` or
-//    `src/components/Reader.tsx`.
+// 1. Every `var(--*)` reference in `src/**/*.css` and `src/**/*.{ts,tsx}`
+//    resolves to a CSS custom property declared in `src/**/*.css` (with
+//    `src/styles.css` remaining self-contained) or an allowlisted runtime
+//    variable set dynamically by `src/App.tsx` or `src/components/Reader.tsx`.
 // 2. No hardcoded `#fff` / `#ffffff` or raw hex color literals outside theme
-//    definition blocks in `src/styles.css`.
+//    definition blocks in `src/**/*.css`.
 // 3. No hardcoded `#fff` / `#ffffff` or raw hex color literals in
 //    `src/**/*.{ts,tsx}` outside explicitly allowlisted palette, brand-badge,
 //    QR quiet-zone, or boot-fallback locations.
@@ -18,10 +18,6 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STYLES_PATH = path.join(ROOT, "src/styles.css");
-const EXTRA_STYLES_PATHS = [
-  path.join(ROOT, "src/themePresets.css"),
-  path.join(ROOT, "src/einkMode.css"),
-];
 const SRC_DIR = path.join(ROOT, "src");
 
 // Valid CSS hex color lengths: #RGB, #RGBA, #RRGGBB, #RRGGBBAA. Requiring a
@@ -448,6 +444,39 @@ function isWhiteHex(lower) {
   return lower === "#fff" || lower === "#ffffff";
 }
 
+function toPosixPath(filePath) {
+  return filePath.split(path.sep).join("/");
+}
+
+function normalizePathForComparison(filePath) {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function walkCssFiles(dir, excludePath) {
+  const excluded = excludePath ? normalizePathForComparison(excludePath) : null;
+  const out = [];
+  const visit = (currentDir) => {
+    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+      const full = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.name.endsWith(".css")) {
+        if (excluded && normalizePathForComparison(full) === excluded) {
+          continue;
+        }
+        out.push(full);
+      }
+    }
+  };
+  visit(dir);
+  return out.sort((a, b) => {
+    const pa = toPosixPath(a);
+    const pb = toPosixPath(b);
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
+  });
+}
+
 function walkSourceFiles(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -600,25 +629,30 @@ export function analyzeDesignTokens({
   return {
     declaredCount: declaredVars.size,
     runtimeCount: RUNTIME_VARS.size,
+    checkedStylesheets: stylesheets.map((sheet) => sheet.path),
     errors,
   };
 }
 
 export function checkDesignTokens({
   stylesPath = STYLES_PATH,
-  extraStylesPaths = EXTRA_STYLES_PATHS,
+  extraStylesPaths,
   srcDir = SRC_DIR,
 } = {}) {
+  const resolvedExtraStylesPaths =
+    extraStylesPaths === undefined
+      ? walkCssFiles(srcDir, stylesPath)
+      : extraStylesPaths;
   const css = fs.readFileSync(stylesPath, "utf8");
-  const cssPath = path.relative(ROOT, stylesPath).split(path.sep).join("/");
-  const extraStyles = extraStylesPaths
+  const cssPath = toPosixPath(path.relative(ROOT, stylesPath));
+  const extraStyles = resolvedExtraStylesPaths
     .filter((p) => fs.existsSync(p))
     .map((p) => ({
       css: fs.readFileSync(p, "utf8"),
-      cssPath: path.relative(ROOT, p).split(path.sep).join("/"),
+      cssPath: toPosixPath(path.relative(ROOT, p)),
     }));
   const files = walkSourceFiles(srcDir).map((filePath) => ({
-    rel: path.relative(ROOT, filePath).split(path.sep).join("/"),
+    rel: toPosixPath(path.relative(ROOT, filePath)),
     content: fs.readFileSync(filePath, "utf8"),
   }));
   return analyzeDesignTokens({ css, cssPath, extraStyles, files });
@@ -626,12 +660,10 @@ export function checkDesignTokens({
 
 function isDirectInvocation() {
   if (!process.argv[1]) return false;
-  const invoked = path.resolve(process.argv[1]);
-  const modulePath = fileURLToPath(import.meta.url);
-  if (process.platform === "win32") {
-    return invoked.toLowerCase() === modulePath.toLowerCase();
-  }
-  return invoked === modulePath;
+  return (
+    normalizePathForComparison(process.argv[1]) ===
+    normalizePathForComparison(fileURLToPath(import.meta.url))
+  );
 }
 
 if (isDirectInvocation()) {
