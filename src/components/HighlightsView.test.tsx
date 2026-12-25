@@ -182,6 +182,7 @@ beforeEach(async () => {
     pendingHighlightScroll: null,
     highlightsRevision: 0,
     pendingDeletedHighlightIds: [],
+    prefs: { ...useUi.getState().prefs, characterShortcutsMode: "single" },
   });
 });
 
@@ -415,6 +416,7 @@ describe("HighlightsView", () => {
     const reviewTab = screen.getByRole("button", { name: /Review/ });
     expect(reviewTab.textContent).toContain("2");
     fireEvent.click(reviewTab);
+    reviewTab.focus();
 
     // Note is hidden before reveal
     expect(screen.queryByText("Key design principle")).toBeNull();
@@ -490,7 +492,9 @@ describe("HighlightsView", () => {
     await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
 
     // Switch to Review mode: search/filter controls are hidden
-    fireEvent.click(screen.getByRole("button", { name: /Review/ }));
+    const reviewTab = screen.getByRole("button", { name: /Review/ });
+    fireEvent.click(reviewTab);
+    reviewTab.focus();
     expect(container.querySelector(".hl-lib-search")).toBeNull();
     expect(container.querySelector(".hl-lib-filters")).toBeNull();
 
@@ -534,6 +538,70 @@ describe("HighlightsView", () => {
       ),
     );
     useToasts.getState().clear();
+  });
+
+  it("requires focus inside the review pane for Space and 1-4 shortcuts", async () => {
+    const { container } = renderView();
+    await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
+
+    const reviewTab = screen.getByRole("button", { name: /Review/ });
+    fireEvent.click(reviewTab);
+    expect(document.activeElement).toBe(
+      container.querySelector(".highlights-pane"),
+    );
+
+    // Body focus is not enough: the review pane must own focus.
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    expect(screen.queryByText("Key design principle")).toBeNull();
+
+    reviewTab.focus();
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(window, { key: "3" });
+    expect(h.reviewHighlight).not.toHaveBeenCalled();
+
+    reviewTab.focus();
+    fireEvent.keyDown(window, { key: "3" });
+    await waitFor(() =>
+      expect(h.reviewHighlight).toHaveBeenCalledWith(1, "good"),
+    );
+  });
+
+  it("disables 1-4 rating shortcuts and keycap hints outside single WCAG mode while keeping button ratings", async () => {
+    const { container } = renderView();
+    await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
+
+    const reviewTab = screen.getByRole("button", { name: /Review/ });
+    fireEvent.click(reviewTab);
+    reviewTab.focus();
+
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+    expect(container.querySelectorAll(".hl-review-kbd")).toHaveLength(4);
+
+    act(() => useUi.getState().setPref({ characterShortcutsMode: "off" }));
+    expect(container.querySelectorAll(".hl-review-kbd")).toHaveLength(0);
+    fireEvent.keyDown(window, { key: "3" });
+    fireEvent.keyDown(window, { key: "3", altKey: true });
+    expect(h.reviewHighlight).not.toHaveBeenCalled();
+
+    act(() => useUi.getState().setPref({ characterShortcutsMode: "alt" }));
+    expect(container.querySelectorAll(".hl-review-kbd")).toHaveLength(0);
+    fireEvent.keyDown(window, { key: "3" });
+    fireEvent.keyDown(window, { key: "3", altKey: true });
+    expect(h.reviewHighlight).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Good/ }));
+    await waitFor(() =>
+      expect(h.reviewHighlight).toHaveBeenCalledWith(1, "good"),
+    );
   });
 
   it("preserves note editor and draft on save failure in both list and review modes and prevents duplicate submits", async () => {

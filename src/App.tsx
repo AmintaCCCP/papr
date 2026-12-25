@@ -40,7 +40,6 @@ import {
 import {
   formatShortcutKeys,
   getEffectiveShortcutKeys,
-  isCharacterKeyBinding,
   isEditableTarget,
   matchesShortcut,
   type ShortcutId,
@@ -271,7 +270,7 @@ export default function App() {
         ? existing
         : document.createElement("style");
     styleEl.id = STYLE_ID;
-    styleEl.textContent = customCss;
+    styleEl.textContent = activeCss;
     if (!styleEl.isConnected) {
       document.head.appendChild(styleEl);
     }
@@ -852,6 +851,7 @@ export default function App() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const st = useUi.getState();
       // While the user is recording a new keybinding in Settings, suspend all
       // global shortcut dispatch so the recorded key does not trigger actions.
@@ -870,7 +870,7 @@ export default function App() {
       const matchesGlobal = (id: ShortcutId): boolean => {
         const effective = getEffectiveShortcutKeys(id, shortcutOpts);
         if (!effective) return false;
-        if (isCharacterKeyBinding(effective)) {
+        if (!effective.includes("Mod")) {
           if (inField || isComposingKey(e) || hasActiveOverlay()) return false;
         }
         return matchesShortcut(e, id, shortcutOpts);
