@@ -18,6 +18,7 @@ pub mod cloud_sync;
 pub mod db;
 pub mod dedup;
 pub mod dedup_eval;
+pub mod diagnostics;
 pub mod embeddings;
 pub mod error;
 pub mod extraction;

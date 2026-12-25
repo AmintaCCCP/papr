@@ -10,6 +10,7 @@
 //! the agent CLI drives it directly, forwarding events to stderr.
 
 use crate::db::{self, DbPool};
+use crate::diagnostics::{record_fetch_failure, DiagnosticCategory, DiagnosticLevel};
 use crate::error::AppResult;
 use crate::ingestion::newsletter;
 use crate::ingestion::parsers::transport::jittered_delay_ms;
@@ -840,6 +841,16 @@ pub async fn refresh_core(
                 .await;
             }
             Outcome::Failed { class, message } => {
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::FeedFetch,
+                    format!("Feed refresh failed: {message}"),
+                    Some(&feed_url),
+                    None,
+                    Some(class.as_str()),
+                    Vec::new(),
+                    Some(feed_id),
+                );
                 if !record_feed_error_if_fresh(db, feed_id, &feed_url, message.clone(), class).await
                 {
                     error = Some(message);
@@ -883,6 +894,16 @@ pub async fn refresh_core(
                             .await;
                         }
                         Err(e) => {
+                            record_fetch_failure(
+                                DiagnosticLevel::Warn,
+                                DiagnosticCategory::FeedFetch,
+                                format!("Feed materialize failed: {e}"),
+                                Some(&feed_url),
+                                None,
+                                Some(FeedErrorClass::ParseError.as_str()),
+                                Vec::new(),
+                                Some(feed_id),
+                            );
                             if !record_feed_error_if_fresh(
                                 db,
                                 feed_id,
@@ -1148,7 +1169,16 @@ async fn poll_html_selectors(
                 .await;
             }
             HtmlOutcome::Failed(err_msg) => {
-                log::warn!("html_selector poll failed (feed {feed_id}): {err_msg}");
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::FeedFetch,
+                    format!("html_selector poll failed: {err_msg}"),
+                    Some(&recipe.target_url),
+                    None,
+                    Some(FeedErrorClass::ParseError.as_str()),
+                    Vec::new(),
+                    Some(feed_id),
+                );
                 db.write(move |conn| {
                     let _ = db::set_feed_error(conn, feed_id, &err_msg);
                 })
@@ -1299,7 +1329,16 @@ async fn poll_custom_scripts(
                     err_msg.as_bytes(),
                     custom_script::MAX_STDERR_BYTES,
                 );
-                log::warn!("custom_script poll failed (feed {feed_id}): {truncated}");
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::FeedFetch,
+                    format!("custom_script poll failed: {truncated}"),
+                    None,
+                    None,
+                    Some(FeedErrorClass::ParseError.as_str()),
+                    Vec::new(),
+                    Some(feed_id),
+                );
                 db.write(move |conn| {
                     let _ = db::set_feed_error(conn, feed_id, &truncated);
                 })
@@ -1419,7 +1458,16 @@ async fn poll_newsletters(
                 .await;
             }
             Err(e) => {
-                log::warn!("newsletter poll failed (feed {feed_id}): {e}");
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::FeedFetch,
+                    format!("newsletter poll failed: {e}"),
+                    None,
+                    None,
+                    Some(FeedErrorClass::NetworkError.as_str()),
+                    Vec::new(),
+                    Some(feed_id),
+                );
                 db.write(move |conn| {
                     let _ = db::set_feed_error(conn, feed_id, &e);
                 })

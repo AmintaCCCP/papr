@@ -73,6 +73,7 @@ mod briefing_delivery;
 mod briefing_scheduler;
 mod commands;
 mod dedup_runner;
+mod diagnostics;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
 // Zotero / Obsidian plus custom webhook + URL-scheme senders.
 mod integrations;
@@ -136,6 +137,8 @@ const READ_POOL_SIZE: usize = db::READ_POOL_SIZE;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    diagnostics::init_logger();
+
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -443,6 +446,8 @@ pub fn run() {
             commands::delete_feed,
             commands::move_feed,
             commands::get_feed_health_summary,
+            commands::get_diagnostic_summary,
+            commands::export_diagnostic_report,
             commands::bulk_retry_feeds,
             commands::bulk_set_feeds_paused,
             commands::bulk_move_feeds,

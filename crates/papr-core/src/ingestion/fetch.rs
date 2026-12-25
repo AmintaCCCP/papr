@@ -2,6 +2,7 @@
 //! feeds cost a single 304 round-trip.
 
 use crate::db;
+use crate::diagnostics::{record_fetch_failure, DiagnosticCategory, DiagnosticLevel, RedirectHop};
 use crate::error::{AppError, AppResult};
 use crate::models::FeedErrorClass;
 use crate::net_guard::{
@@ -980,6 +981,25 @@ pub(crate) fn validate_fetch_url(raw: &str) -> AppResult<url::Url> {
     validate_public_url(raw)
 }
 
+/// Record a diagnostic event when a response carries a non-2xx HTTP error
+/// status before propagating `resp.error_for_status()`.
+fn record_non_2xx_if_error(resp: &reqwest::Response, url: &str, redirect_chain: &[RedirectHop]) {
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        let class = classify_status(status).map(|c| c.as_str());
+        record_fetch_failure(
+            DiagnosticLevel::Warn,
+            DiagnosticCategory::FeedFetch,
+            format!("HTTP {} for fetch request", status.as_u16()),
+            Some(url),
+            Some(status.as_u16()),
+            class,
+            redirect_chain.to_vec(),
+            None,
+        );
+    }
+}
+
 /// Manually follow HTTP redirects (up to [`MAX_REDIRECTS`] hops), validating
 /// every hop via [`validate_public_url`] before sending. Preserves conditional
 /// and cookie headers on same-origin redirects and strips them on cross-origin
@@ -990,14 +1010,30 @@ async fn send_public_get_with_redirects(
     etag: Option<&str>,
     last_modified: Option<&str>,
     cookies: &[(String, String)],
-) -> AppResult<(reqwest::Response, String, Option<String>)> {
-    let origin_parsed = validate_fetch_url(initial_url)?;
+) -> AppResult<(reqwest::Response, String, Option<String>, Vec<RedirectHop>)> {
+    let origin_parsed = match validate_fetch_url(initial_url) {
+        Ok(u) => u,
+        Err(e) => {
+            record_fetch_failure(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::Ssrf,
+                format!("URL blocked by SSRF guard: {e}"),
+                Some(initial_url),
+                None,
+                Some("ssrf_blocked"),
+                Vec::new(),
+                None,
+            );
+            return Err(e);
+        }
+    };
     let initial_canonical = origin_parsed.to_string();
     let mut current_parsed = origin_parsed.clone();
     let mut send_conditional = true;
     let mut send_cookies = true;
     let mut permanent_redirect: Option<String> = None;
     let mut prefix_permanent = true;
+    let mut redirect_chain: Vec<RedirectHop> = Vec::new();
 
     for _hop in 0..=MAX_REDIRECTS {
         let mut req = client.get(current_parsed.as_str());
@@ -1018,15 +1054,89 @@ async fn send_public_get_with_redirects(
             req = req.header(reqwest::header::COOKIE, header);
         }
 
-        let resp = req.send().await?;
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let class = classify_reqwest_error(&e);
+                let category = if e.to_string().to_ascii_lowercase().contains("proxy") {
+                    DiagnosticCategory::Proxy
+                } else {
+                    DiagnosticCategory::FeedFetch
+                };
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    category,
+                    format!("HTTP request failed: {e}"),
+                    Some(current_parsed.as_str()),
+                    e.status().map(|s| s.as_u16()),
+                    Some(class.as_str()),
+                    redirect_chain,
+                    None,
+                );
+                return Err(e.into());
+            }
+        };
         if is_redirect_status(resp.status()) {
             let status = resp.status();
-            let loc = extract_redirect_location(resp.headers())
-                .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
-            let next_raw = current_parsed
-                .join(loc)
-                .map_err(|_| AppError::other("Invalid redirect URL"))?;
-            let next_parsed = validate_fetch_url(next_raw.as_str())?;
+            let loc = match extract_redirect_location(resp.headers()) {
+                Some(loc) => loc,
+                None => {
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        DiagnosticCategory::Redirect,
+                        "Redirect missing Location header",
+                        Some(current_parsed.as_str()),
+                        Some(status.as_u16()),
+                        Some("redirect_error"),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(AppError::other("Redirect missing Location header"));
+                }
+            };
+            let next_raw = match current_parsed.join(loc) {
+                Ok(u) => u,
+                Err(_) => {
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        DiagnosticCategory::Redirect,
+                        "Invalid redirect URL",
+                        Some(current_parsed.as_str()),
+                        Some(status.as_u16()),
+                        Some("redirect_error"),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(AppError::other("Invalid redirect URL"));
+                }
+            };
+            let next_parsed = match validate_fetch_url(next_raw.as_str()) {
+                Ok(u) => u,
+                Err(e) => {
+                    redirect_chain.push(RedirectHop::new(
+                        status.as_u16(),
+                        current_parsed.as_str(),
+                        next_raw.as_str(),
+                    ));
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        DiagnosticCategory::Ssrf,
+                        format!("Redirect target blocked by SSRF guard: {e}"),
+                        Some(next_raw.as_str()),
+                        Some(status.as_u16()),
+                        Some("ssrf_blocked"),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(e);
+                }
+            };
+
+            redirect_chain.push(RedirectHop::new(
+                status.as_u16(),
+                current_parsed.as_str(),
+                next_parsed.as_str(),
+            ));
 
             let is_permanent =
                 status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::PERMANENT_REDIRECT;
@@ -1046,9 +1156,19 @@ async fn send_public_get_with_redirects(
 
         let final_url = current_parsed.to_string();
         let healed = permanent_redirect.filter(|t| t != &initial_canonical && t != initial_url);
-        return Ok((resp, final_url, healed));
+        return Ok((resp, final_url, healed, redirect_chain));
     }
 
+    record_fetch_failure(
+        DiagnosticLevel::Warn,
+        DiagnosticCategory::Redirect,
+        format!("Too many redirects (exceeded {MAX_REDIRECTS} hops)"),
+        Some(current_parsed.as_str()),
+        None,
+        Some("redirect_limit"),
+        redirect_chain,
+        None,
+    );
     Err(AppError::other("Too many redirects"))
 }
 
@@ -1192,26 +1312,88 @@ async fn send_public_get_with_proxy(
     initial_url: &str,
     cookies: &[(String, String)],
     proxy: &str,
-) -> AppResult<(reqwest::Response, String)> {
-    let origin_parsed = validate_public_url(initial_url)?;
+) -> AppResult<(reqwest::Response, String, Vec<RedirectHop>)> {
+    let origin_parsed = match validate_public_url(initial_url) {
+        Ok(u) => u,
+        Err(e) => {
+            record_fetch_failure(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::Ssrf,
+                format!("Public URL blocked by SSRF guard: {e}"),
+                Some(initial_url),
+                None,
+                Some("ssrf_blocked"),
+                Vec::new(),
+                None,
+            );
+            return Err(e);
+        }
+    };
     let mut current_parsed = origin_parsed.clone();
     let mut send_cookies = true;
     let mut cached_proxied: Option<(String, Client)> = None;
+    let mut redirect_chain: Vec<RedirectHop> = Vec::new();
 
     for _hop in 0..=MAX_REDIRECTS {
+        let mut used_proxy = false;
         let hop_client = if let Some(proxy_url) = effective_proxy_url(&current_parsed, proxy) {
+            used_proxy = true;
             match &cached_proxied {
                 Some((cached_url, cached_client)) if cached_url == &proxy_url => {
                     cached_client.clone()
                 }
                 _ => {
-                    let client = build_proxied_public_client(&proxy_url)?;
+                    let client = match build_proxied_public_client(&proxy_url) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            record_fetch_failure(
+                                DiagnosticLevel::Error,
+                                DiagnosticCategory::Proxy,
+                                format!("Failed to build proxied client: {e}"),
+                                Some(current_parsed.as_str()),
+                                None,
+                                Some("proxy_error"),
+                                redirect_chain,
+                                None,
+                            );
+                            return Err(e);
+                        }
+                    };
                     cached_proxied = Some((proxy_url, client.clone()));
                     client
                 }
             }
         } else {
-            let (_, host, addrs) = validate_and_resolve_public_url(current_parsed.as_str()).await?;
+            let (_, host, addrs) = match validate_and_resolve_public_url(current_parsed.as_str())
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let msg_lower = msg.to_ascii_lowercase();
+                    let cat = if msg_lower.contains("blocked") || msg_lower.contains("missing host")
+                    {
+                        DiagnosticCategory::Ssrf
+                    } else {
+                        DiagnosticCategory::FeedFetch
+                    };
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        cat,
+                        format!("Direct DNS/SSRF validation failed: {msg}"),
+                        Some(current_parsed.as_str()),
+                        None,
+                        Some(if cat == DiagnosticCategory::Ssrf {
+                            "ssrf_blocked"
+                        } else {
+                            "network_error"
+                        }),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(e);
+                }
+            };
             Client::builder()
                 .user_agent(USER_AGENT)
                 .redirect(reqwest::redirect::Policy::none())
@@ -1235,23 +1417,107 @@ async fn send_public_get_with_proxy(
             req = req.header(reqwest::header::COOKIE, header);
         }
 
-        let resp = req.send().await?;
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let class = classify_reqwest_error(&e);
+                let cat = if used_proxy {
+                    DiagnosticCategory::Proxy
+                } else {
+                    DiagnosticCategory::FeedFetch
+                };
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    cat,
+                    format!("Public HTTP request failed: {e}"),
+                    Some(current_parsed.as_str()),
+                    e.status().map(|s| s.as_u16()),
+                    Some(class.as_str()),
+                    redirect_chain,
+                    None,
+                );
+                return Err(e.into());
+            }
+        };
         if is_redirect_status(resp.status()) {
-            let loc = extract_redirect_location(resp.headers())
-                .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
-            let next_raw = current_parsed
-                .join(loc)
-                .map_err(|_| AppError::other("Invalid redirect URL"))?;
-            let next_parsed = validate_public_url(next_raw.as_str())?;
+            let status = resp.status();
+            let loc = match extract_redirect_location(resp.headers()) {
+                Some(loc) => loc,
+                None => {
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        DiagnosticCategory::Redirect,
+                        "Redirect missing Location header",
+                        Some(current_parsed.as_str()),
+                        Some(status.as_u16()),
+                        Some("redirect_error"),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(AppError::other("Redirect missing Location header"));
+                }
+            };
+            let next_raw = match current_parsed.join(loc) {
+                Ok(u) => u,
+                Err(_) => {
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        DiagnosticCategory::Redirect,
+                        "Invalid redirect URL",
+                        Some(current_parsed.as_str()),
+                        Some(status.as_u16()),
+                        Some("redirect_error"),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(AppError::other("Invalid redirect URL"));
+                }
+            };
+            let next_parsed = match validate_public_url(next_raw.as_str()) {
+                Ok(u) => u,
+                Err(e) => {
+                    redirect_chain.push(RedirectHop::new(
+                        status.as_u16(),
+                        current_parsed.as_str(),
+                        next_raw.as_str(),
+                    ));
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        DiagnosticCategory::Ssrf,
+                        format!("Public redirect target blocked by SSRF guard: {e}"),
+                        Some(next_raw.as_str()),
+                        Some(status.as_u16()),
+                        Some("ssrf_blocked"),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(e);
+                }
+            };
+            redirect_chain.push(RedirectHop::new(
+                status.as_u16(),
+                current_parsed.as_str(),
+                next_parsed.as_str(),
+            ));
             if !is_same_origin(&origin_parsed, &next_parsed) {
                 send_cookies = false;
             }
             current_parsed = next_parsed;
             continue;
         }
-        return Ok((resp, current_parsed.to_string()));
+        return Ok((resp, current_parsed.to_string(), redirect_chain));
     }
 
+    record_fetch_failure(
+        DiagnosticLevel::Warn,
+        DiagnosticCategory::Redirect,
+        format!("Too many redirects (exceeded {MAX_REDIRECTS} hops)"),
+        Some(current_parsed.as_str()),
+        None,
+        Some("redirect_limit"),
+        redirect_chain,
+        None,
+    );
     Err(AppError::other("Too many redirects"))
 }
 
@@ -1264,8 +1530,9 @@ async fn follow_challenge(
     target: &str,
     cookies: &[(String, String)],
 ) -> AppResult<(reqwest::Response, String)> {
-    let (resp, final_url, _) =
+    let (resp, final_url, _, redirect_chain) =
         send_public_get_with_redirects(client, target, None, None, cookies).await?;
+    record_non_2xx_if_error(&resp, &final_url, &redirect_chain);
     Ok((resp.error_for_status()?, final_url))
 }
 
@@ -1276,11 +1543,12 @@ pub async fn conditional_get(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> AppResult<Fetched> {
-    let (resp, final_url, permanent_redirect) =
+    let (resp, final_url, permanent_redirect, redirect_chain) =
         send_public_get_with_redirects(client, url, etag, last_modified, &[]).await?;
     if resp.status() == StatusCode::NOT_MODIFIED {
         return Ok(Fetched::NotModified { permanent_redirect });
     }
+    record_non_2xx_if_error(&resp, &final_url, &redirect_chain);
     let resp = resp.error_for_status()?;
     let header = |name: reqwest::header::HeaderName| {
         resp.headers()
@@ -1357,8 +1625,19 @@ pub async fn conditional_get_loopback(
         });
     }
     if is_redirect_status(resp.status()) {
+        record_fetch_failure(
+            DiagnosticLevel::Warn,
+            DiagnosticCategory::Redirect,
+            "Loopback fetch refused redirect",
+            Some(url),
+            Some(resp.status().as_u16()),
+            Some("redirect_refused"),
+            Vec::new(),
+            None,
+        );
         return Err(AppError::other("Loopback fetch refused redirect"));
     }
+    record_non_2xx_if_error(&resp, url, &[]);
     let resp = resp.error_for_status()?;
     let final_url = resp.url().to_string();
     let header = |name: reqwest::header::HeaderName| {
@@ -1387,8 +1666,19 @@ pub async fn get_loopback(
     let parsed = validate_loopback_engine_url(url)?;
     let resp = client.get(parsed.as_str()).send().await?;
     if is_redirect_status(resp.status()) {
+        record_fetch_failure(
+            DiagnosticLevel::Warn,
+            DiagnosticCategory::Redirect,
+            "Loopback fetch refused redirect",
+            Some(url),
+            Some(resp.status().as_u16()),
+            Some("redirect_refused"),
+            Vec::new(),
+            None,
+        );
         return Err(AppError::other("Loopback fetch refused redirect"));
     }
+    record_non_2xx_if_error(&resp, url, &[]);
     let resp = resp.error_for_status()?;
     let final_url = resp.url().to_string();
     let content_type = resp
@@ -1487,7 +1777,9 @@ pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
 /// auto-discovery and full-text article extraction. Validates every hop via
 /// [`validate_public_url`] and follows redirects manually.
 pub async fn get(client: &Client, url: &str) -> AppResult<(Vec<u8>, Option<String>, String)> {
-    let (resp, final_url, _) = send_public_get_with_redirects(client, url, None, None, &[]).await?;
+    let (resp, final_url, _, redirect_chain) =
+        send_public_get_with_redirects(client, url, None, None, &[]).await?;
+    record_non_2xx_if_error(&resp, &final_url, &redirect_chain);
     let resp = resp.error_for_status()?;
     let content_type = resp
         .headers()
@@ -1528,7 +1820,8 @@ pub async fn get_public_with_proxy(
     url: &str,
     proxy: &str,
 ) -> AppResult<(Vec<u8>, Option<String>, String)> {
-    let (resp, final_url) = send_public_get_with_proxy(url, &[], proxy).await?;
+    let (resp, final_url, redirect_chain) = send_public_get_with_proxy(url, &[], proxy).await?;
+    record_non_2xx_if_error(&resp, &final_url, &redirect_chain);
     let resp = resp.error_for_status()?;
     let content_type = resp
         .headers()
@@ -1547,8 +1840,9 @@ pub async fn get_public_with_proxy(
     let bytes = read_capped(resp).await?;
     if let Some(hop) = js_redirect_target(&bytes, &final_url) {
         challenge_cookies.extend(hop.cookies);
-        let (resp, final_url) =
+        let (resp, final_url, hop_chain) =
             send_public_get_with_proxy(&hop.target, &challenge_cookies, proxy).await?;
+        record_non_2xx_if_error(&resp, &final_url, &hop_chain);
         let resp = resp.error_for_status()?;
         let content_type = resp
             .headers()
@@ -3256,6 +3550,112 @@ location.replace('/real?a=1')</script></html>";
                 "unexpected get_loopback error for {path}: {get_err}"
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn diagnostic_instrumentation_records_http_error_redirect_chain_and_ssrf() {
+        use crate::diagnostics::{global_buffer, DiagnosticCategory};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _guard = super::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = if path.starts_with("/diag-hop1") {
+                        "HTTP/1.1 302 Found\r\nLocation: /diag-final?token=hopSecret99\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/diag-final") {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/diag-loop") {
+                        "HTTP/1.1 302 Found\r\nLocation: /diag-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = super::build_client(10, "none");
+
+        // 1. Redirect chain ending in HTTP 503 with sensitive query param redacted.
+        let start_url = format!("{base}/diag-hop1?api_key=startSecret88");
+        assert!(super::conditional_get(&client, &start_url, None, None)
+            .await
+            .is_err());
+
+        // 2. Too many redirects.
+        let loop_url = format!("{base}/diag-loop");
+        assert!(super::conditional_get(&client, &loop_url, None, None)
+            .await
+            .is_err());
+
+        // 3. SSRF block on cloud metadata IP.
+        let ssrf_url = "http://169.254.169.254/latest/meta-data?token=metaSecret77";
+        assert!(super::conditional_get(&client, ssrf_url, None, None)
+            .await
+            .is_err());
+
+        let events = global_buffer().snapshot();
+
+        let http_503 = events.iter().find(|e| {
+            e.category == DiagnosticCategory::FeedFetch
+                && e.details.as_ref().and_then(|d| d.http_status) == Some(503)
+                && e.details
+                    .as_ref()
+                    .and_then(|d| d.url.as_deref())
+                    .is_some_and(|u| u.contains(&addr.to_string()))
+        });
+        let http_503 = http_503.expect("expected 503 diagnostic event with redirect chain");
+        let details = http_503.details.as_ref().unwrap();
+        assert_eq!(details.redirect_chain.len(), 1);
+        assert_eq!(details.redirect_chain[0].status, 302);
+        assert!(!details.redirect_chain[0].from_url.contains("startSecret88"));
+        assert!(!details.redirect_chain[0].to_url.contains("hopSecret99"));
+
+        let too_many = events.iter().find(|e| {
+            e.category == DiagnosticCategory::Redirect
+                && e.details
+                    .as_ref()
+                    .and_then(|d| d.url.as_deref())
+                    .is_some_and(|u| u.contains(&format!("{addr}/diag-loop")))
+        });
+        let too_many = too_many.expect("expected redirect-limit diagnostic event");
+        assert!(too_many.details.as_ref().unwrap().redirect_chain.len() > 1);
+
+        let ssrf_ev = events.iter().find(|e| {
+            e.category == DiagnosticCategory::Ssrf
+                && e.details
+                    .as_ref()
+                    .and_then(|d| d.url.as_deref())
+                    .is_some_and(|u| u.contains("169.254.169.254"))
+        });
+        let ssrf_ev = ssrf_ev.expect("expected SSRF diagnostic event");
+        assert!(!ssrf_ev
+            .details
+            .as_ref()
+            .unwrap()
+            .url
+            .as_deref()
+            .unwrap()
+            .contains("metaSecret77"));
 
         server.abort();
     }

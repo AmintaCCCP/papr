@@ -2021,6 +2021,31 @@ pub async fn get_feed_health_summary(
         .await
 }
 
+/// Return a lightweight redacted diagnostic overview (feed health counts,
+/// recent fetch/pipeline/runtime error counts, and app environment metadata)
+/// for UI preview before exporting a full diagnostic report.
+#[tauri::command]
+pub async fn get_diagnostic_summary(
+    state: State<'_, AppState>,
+) -> AppResult<papr_core::diagnostics::DiagnosticSummary> {
+    crate::diagnostics::build_diagnostic_summary(&state).await
+}
+
+/// Generate a strictly redacted diagnostic report in `"json"` or `"txt"`
+/// format, returning the redacted content and a suggested filename.
+///
+/// The webview never supplies an arbitrary filesystem path (matching
+/// [`save_text_file`]); callers that want to persist the report to disk pass
+/// the returned content and suggested filename through [`save_text_file`],
+/// which owns destination selection via the native save dialog.
+#[tauri::command]
+pub async fn export_diagnostic_report(
+    state: State<'_, AppState>,
+    format: String,
+) -> AppResult<papr_core::diagnostics::DiagnosticExportResult> {
+    crate::diagnostics::export_diagnostic_report(&state, &format).await
+}
+
 /// Retry a batch of feeds immediately, bypassing backoff and auto-pause.
 #[tauri::command]
 pub async fn bulk_retry_feeds(
