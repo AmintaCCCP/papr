@@ -114,6 +114,7 @@ objc2-app-kit = { version = "0.3", features = ["NSColor", "NSWindow", "NSView", 
 # `test` unlocks `tauri::test::mock_app`, used to assert the budget banner
 # event is emitted on a mid-translation fallback switch.
 tauri = { version = "2", features = ["test"] }
+tempfile = "3"
 
 # `ort` 2.0.0-rc.15 ships no prebuilt ONNX Runtime for Intel macOS, and its
 # x86_64-unknown-linux-gnu build is linked against glibc >= 2.38 while this

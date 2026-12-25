@@ -1364,33 +1364,36 @@ async fn send_public_get_with_proxy(
                 }
             }
         } else {
-            let (_, host, addrs) =
-                match validate_and_resolve_public_url(current_parsed.as_str()).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let cat = if msg.to_ascii_lowercase().contains("blocked") {
-                            DiagnosticCategory::Ssrf
+            let (_, host, addrs) = match validate_and_resolve_public_url(current_parsed.as_str())
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let msg_lower = msg.to_ascii_lowercase();
+                    let cat = if msg_lower.contains("blocked") || msg_lower.contains("missing host")
+                    {
+                        DiagnosticCategory::Ssrf
+                    } else {
+                        DiagnosticCategory::FeedFetch
+                    };
+                    record_fetch_failure(
+                        DiagnosticLevel::Warn,
+                        cat,
+                        format!("Direct DNS/SSRF validation failed: {msg}"),
+                        Some(current_parsed.as_str()),
+                        None,
+                        Some(if cat == DiagnosticCategory::Ssrf {
+                            "ssrf_blocked"
                         } else {
-                            DiagnosticCategory::FeedFetch
-                        };
-                        record_fetch_failure(
-                            DiagnosticLevel::Warn,
-                            cat,
-                            format!("Direct DNS/SSRF validation failed: {msg}"),
-                            Some(current_parsed.as_str()),
-                            None,
-                            Some(if cat == DiagnosticCategory::Ssrf {
-                                "ssrf_blocked"
-                            } else {
-                                "network_error"
-                            }),
-                            redirect_chain,
-                            None,
-                        );
-                        return Err(e);
-                    }
-                };
+                            "network_error"
+                        }),
+                        redirect_chain,
+                        None,
+                    );
+                    return Err(e);
+                }
+            };
             Client::builder()
                 .user_agent(USER_AGENT)
                 .redirect(reqwest::redirect::Policy::none())

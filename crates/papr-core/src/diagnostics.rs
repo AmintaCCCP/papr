@@ -22,8 +22,69 @@ pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
 /// Default bounded capacity of the in-memory diagnostic ring buffer.
 pub const DEFAULT_DIAGNOSTIC_BUFFER_CAPACITY: usize = 800;
 
+/// Maximum retained byte length for any individual text field in a diagnostic
+/// event or failed feed entry (UTF-8 char-boundary safe truncation).
+pub const MAX_DIAGNOSTIC_FIELD_BYTES: usize = 4096;
+
+/// Pre-redaction safety cap applied before running redaction regexes so a
+/// multi-megabyte HTML dump cannot stall logging while still redacting secrets
+/// that start inside the retained prefix.
+const PRE_REDACT_CAP_BYTES: usize = 64 * 1024;
+
+/// Default total byte ceiling for all buffered events in [`DiagnosticBuffer`].
+pub const MAX_DIAGNOSTIC_BUFFER_BYTES: usize = 512 * 1024;
+
+/// Suffix appended when a diagnostic text field exceeds [`MAX_DIAGNOSTIC_FIELD_BYTES`].
+pub const TRUNCATED_SUFFIX: &str = "…[truncated]";
+
 /// Redaction placeholder used throughout logs, URLs, and exported reports.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a
+/// multi-byte character. Appends [`TRUNCATED_SUFFIX`] when truncated and space
+/// permits.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes <= TRUNCATED_SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let budget = max_bytes - TRUNCATED_SUFFIX.len();
+    let mut end = budget;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    out.push_str(&s[..end]);
+    out.push_str(TRUNCATED_SUFFIX);
+    out
+}
+
+fn cap_before_redact(s: &str) -> &str {
+    if s.len() <= PRE_REDACT_CAP_BYTES {
+        return s;
+    }
+    let mut end = PRE_REDACT_CAP_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn redact_and_cap_text(s: &str) -> String {
+    let redacted = redact_text(cap_before_redact(s));
+    truncate_utf8_bytes(&redacted, MAX_DIAGNOSTIC_FIELD_BYTES)
+}
+
+fn redact_and_cap_url(s: &str) -> String {
+    let redacted = redact_url(cap_before_redact(s));
+    truncate_utf8_bytes(&redacted, MAX_DIAGNOSTIC_FIELD_BYTES)
+}
 
 /// Severity level of a structured diagnostic event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,14 +146,18 @@ impl RedirectHop {
     pub fn new(status: u16, from_url: &str, to_url: &str) -> Self {
         Self {
             status,
-            from_url: redact_url(from_url),
-            to_url: redact_url(to_url),
+            from_url: redact_and_cap_url(from_url),
+            to_url: redact_and_cap_url(to_url),
         }
     }
 
     pub fn redact_in_place(&mut self) {
-        self.from_url = redact_url(&self.from_url);
-        self.to_url = redact_url(&self.to_url);
+        self.from_url = redact_and_cap_url(&self.from_url);
+        self.to_url = redact_and_cap_url(&self.to_url);
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<u16>() + self.from_url.len() + self.to_url.len()
     }
 }
 
@@ -125,24 +190,40 @@ impl DiagnosticEventDetails {
 
     pub fn redact_in_place(&mut self) {
         if let Some(url) = self.url.as_mut() {
-            *url = redact_url(url);
+            *url = redact_and_cap_url(url);
         }
         if let Some(cls) = self.error_class.as_mut() {
-            *cls = redact_text(cls);
+            *cls = redact_and_cap_text(cls);
         }
         for hop in &mut self.redirect_chain {
             hop.redact_in_place();
         }
         if let Some(target) = self.target.as_mut() {
-            *target = redact_text(target);
+            *target = redact_and_cap_text(target);
         }
         for (k, v) in self.extra.iter_mut() {
             if is_sensitive_key(k) {
                 *v = REDACTED_PLACEHOLDER.to_string();
             } else {
-                *v = redact_text(v);
+                *v = redact_and_cap_text(v);
             }
         }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.url.as_deref().map_or(0, str::len)
+            + self.error_class.as_deref().map_or(0, str::len)
+            + self.target.as_deref().map_or(0, str::len)
+            + self
+                .redirect_chain
+                .iter()
+                .map(RedirectHop::estimated_bytes)
+                .sum::<usize>()
+            + self
+                .extra
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
     }
 }
 
@@ -164,7 +245,7 @@ pub struct DiagnosticEvent {
 
 impl DiagnosticEvent {
     /// Create a new diagnostic event stamped with the current UTC time and
-    /// immediately redacted.
+    /// immediately redacted and capped.
     pub fn new(
         level: DiagnosticLevel,
         category: DiagnosticCategory,
@@ -174,10 +255,29 @@ impl DiagnosticEvent {
             timestamp: now_rfc3339(),
             level,
             category,
-            message: redact_text(message.as_ref()),
+            message: redact_and_cap_text(message.as_ref()),
             feed_id: None,
             article_id: None,
             details: None,
+        }
+    }
+
+    /// Construct an event whose strings have already been redacted and capped.
+    fn from_redacted(
+        level: DiagnosticLevel,
+        category: DiagnosticCategory,
+        message: String,
+        feed_id: Option<i64>,
+        details: Option<DiagnosticEventDetails>,
+    ) -> Self {
+        Self {
+            timestamp: now_rfc3339(),
+            level,
+            category,
+            message,
+            feed_id,
+            article_id: None,
+            details: details.filter(|d| !d.is_empty()),
         }
     }
 
@@ -200,27 +300,54 @@ impl DiagnosticEvent {
     }
 
     pub fn redact_in_place(&mut self) {
-        self.message = redact_text(&self.message);
+        self.message = redact_and_cap_text(&self.message);
         if let Some(details) = self.details.as_mut() {
             details.redact_in_place();
         }
     }
+
+    /// Approximate heap byte footprint of this event's string content.
+    pub fn estimated_bytes(&self) -> usize {
+        self.timestamp.len()
+            + self.message.len()
+            + self
+                .details
+                .as_ref()
+                .map_or(0, DiagnosticEventDetails::estimated_bytes)
+    }
 }
 
-/// Thread-safe, fixed-capacity ring buffer for diagnostic events.
+struct BufferState {
+    events: VecDeque<DiagnosticEvent>,
+    total_bytes: usize,
+}
+
+/// Thread-safe, count- and byte-bounded ring buffer for diagnostic events.
 pub struct DiagnosticBuffer {
     capacity: usize,
-    events: Mutex<VecDeque<DiagnosticEvent>>,
+    max_bytes: usize,
+    state: Mutex<BufferState>,
     dropped_events: AtomicU64,
 }
 
 impl DiagnosticBuffer {
-    /// Create a ring buffer holding at most `capacity` (minimum 1) recent events.
+    /// Create a ring buffer holding at most `capacity` (minimum 1) recent events
+    /// and at most [`MAX_DIAGNOSTIC_BUFFER_BYTES`] total estimated bytes.
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_limits(capacity, MAX_DIAGNOSTIC_BUFFER_BYTES)
+    }
+
+    /// Create a ring buffer with explicit event count and total byte limits.
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         let cap = capacity.max(1);
+        let byte_cap = max_bytes.max(1);
         Self {
             capacity: cap,
-            events: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
+            max_bytes: byte_cap,
+            state: Mutex::new(BufferState {
+                events: VecDeque::with_capacity(cap.min(1024)),
+                total_bytes: 0,
+            }),
             dropped_events: AtomicU64::new(0),
         }
     }
@@ -230,28 +357,51 @@ impl DiagnosticBuffer {
         self.capacity
     }
 
-    /// Push an event into the ring buffer, redacting it in place and evicting
-    /// the oldest event if the buffer is at capacity.
+    /// Maximum total estimated bytes retained in memory.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Current total estimated bytes of buffered events.
+    pub fn total_bytes(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.total_bytes
+    }
+
+    /// Push an event into the ring buffer, redacting and capping it in place,
+    /// and evicting oldest events until both count and byte limits are met.
     pub fn push(&self, mut event: DiagnosticEvent) {
         event.redact_in_place();
-        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= self.capacity {
-            guard.pop_front();
-            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        self.push_already_redacted(event);
+    }
+
+    /// Push an event that was already redacted and capped once at construction.
+    fn push_already_redacted(&self, event: DiagnosticEvent) {
+        let ev_bytes = event.estimated_bytes();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.events.is_empty()
+            && (guard.events.len() >= self.capacity
+                || guard.total_bytes.saturating_add(ev_bytes) > self.max_bytes)
+        {
+            if let Some(old) = guard.events.pop_front() {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.estimated_bytes());
+                self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        guard.push_back(event);
+        guard.total_bytes = guard.total_bytes.saturating_add(ev_bytes);
+        guard.events.push_back(event);
     }
 
     /// Return a cloned snapshot of all buffered events in chronological order.
     pub fn snapshot(&self) -> Vec<DiagnosticEvent> {
-        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().cloned().collect()
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.events.iter().cloned().collect()
     }
 
     /// Number of currently buffered events.
     pub fn len(&self) -> usize {
-        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        guard.len()
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.events.len()
     }
 
     /// Returns `true` when no events are currently buffered.
@@ -264,10 +414,11 @@ impl DiagnosticBuffer {
         self.dropped_events.load(Ordering::Relaxed)
     }
 
-    /// Clear all buffered events and reset the dropped counter.
+    /// Clear all buffered events and reset the dropped counter and byte total.
     pub fn clear(&self) {
-        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.events.clear();
+        guard.total_bytes = 0;
         self.dropped_events.store(0, Ordering::Relaxed);
     }
 }
@@ -290,26 +441,36 @@ pub fn record_event(event: DiagnosticEvent) {
     global_buffer().push(event);
 }
 
-/// Record a runtime log message into the process-wide ring buffer.
+/// Record a runtime log message into the process-wide ring buffer with a
+/// single redaction pass, returning the redacted/capped message so callers
+/// (such as stderr mirroring) never emit plaintext secrets.
 pub fn record_runtime_log(
     level: DiagnosticLevel,
     category: DiagnosticCategory,
     target: &str,
     message: &str,
-) {
+) -> String {
+    let redacted_msg = redact_and_cap_text(message);
     let details = DiagnosticEventDetails {
         target: if target.is_empty() {
             None
         } else {
-            Some(target.to_string())
+            Some(redact_and_cap_text(target))
         },
         ..Default::default()
     };
-    record_event(DiagnosticEvent::new(level, category, message).with_details(details));
+    global_buffer().push_already_redacted(DiagnosticEvent::from_redacted(
+        level,
+        category,
+        redacted_msg.clone(),
+        None,
+        Some(details),
+    ));
+    redacted_msg
 }
 
 /// Record a structured fetch/redirect/SSRF/proxy failure into the process-wide
-/// ring buffer.
+/// ring buffer with a single redaction pass per field.
 #[allow(clippy::too_many_arguments)]
 pub fn record_fetch_failure(
     level: DiagnosticLevel,
@@ -318,22 +479,29 @@ pub fn record_fetch_failure(
     url: Option<&str>,
     http_status: Option<u16>,
     error_class: Option<&str>,
-    redirect_chain: Vec<RedirectHop>,
+    mut redirect_chain: Vec<RedirectHop>,
     feed_id: Option<i64>,
 ) {
+    let redacted_msg = redact_and_cap_text(message.as_ref());
+    for hop in &mut redirect_chain {
+        hop.from_url = truncate_utf8_bytes(&hop.from_url, MAX_DIAGNOSTIC_FIELD_BYTES);
+        hop.to_url = truncate_utf8_bytes(&hop.to_url, MAX_DIAGNOSTIC_FIELD_BYTES);
+    }
     let details = DiagnosticEventDetails {
-        url: url.map(redact_url),
+        url: url.map(redact_and_cap_url),
         http_status,
-        error_class: error_class.map(str::to_string),
+        error_class: error_class.map(redact_and_cap_text),
         redirect_chain,
         target: None,
         extra: BTreeMap::new(),
     };
-    record_event(
-        DiagnosticEvent::new(level, category, message)
-            .with_feed_id(feed_id)
-            .with_details(details),
-    );
+    global_buffer().push_already_redacted(DiagnosticEvent::from_redacted(
+        level,
+        category,
+        redacted_msg,
+        feed_id,
+        Some(details),
+    ));
 }
 
 /// Format current UTC timestamp as RFC 3339 with millisecond precision.
@@ -351,6 +519,12 @@ const SENSITIVE_KEY_EXACT: &[&str] = &[
     "api-key",
     "x-api-key",
     "x_api_key",
+    "x-goog-api-key",
+    "anthropic-api-key",
+    "private-token",
+    "x-amz-security-token",
+    "aws_secret_access_key",
+    "cf_access_client_secret",
     "token",
     "access_token",
     "access-token",
@@ -381,6 +555,21 @@ const SENSITIVE_KEY_EXACT: &[&str] = &[
     "session",
     "session_id",
     "session-id",
+    "web_session",
+    "a1",
+    "webid",
+    "sapisid",
+    "apisid",
+    "hsid",
+    "ssid",
+    "sidcc",
+    "__secure-1psid",
+    "__secure-3psid",
+    "__secure-1papisid",
+    "__secure-3papisid",
+    "login_info",
+    "visitor_info1_live",
+    "ysc",
     "sid",
     "sig",
     "signature",
@@ -398,6 +587,11 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "set-cookie",
     "x-api-key",
     "x-auth-token",
+    "x-goog-api-key",
+    "anthropic-api-key",
+    "x-amz-security-token",
+    "private-token",
+    "api-key",
 ];
 
 /// Returns `true` if `key` names a sensitive credential, token, cookie, or
@@ -414,8 +608,24 @@ pub fn is_sensitive_key(key: &str) -> bool {
         || lower.contains("apikey")
         || lower.contains("api_key")
         || lower.contains("api-key")
+        || lower.contains("access_key")
+        || lower.contains("access-key")
         || lower.contains("cookie")
         || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("credential")
+        || lower.contains("web_session")
+        || lower.contains("sapisid")
+        || lower.contains("apisid")
+        || lower.contains("sidcc")
+        || lower.contains("1psid")
+        || lower.contains("3psid")
+        || lower.contains("1papisid")
+        || lower.contains("3papisid")
+        || lower.contains("login_info")
+        || lower.contains("visitor_info1_live")
+        || lower.contains("session_id")
+        || lower.contains("session-id")
 }
 
 /// Redact an HTTP header value based on its header name.
@@ -428,12 +638,16 @@ pub fn redact_header(name: &str, value: &str) -> String {
     }
 }
 
-/// Redact credentials and sensitive query parameters from a URL string.
+/// Redact credentials, sensitive path segments, sensitive query parameters, and
+/// fragments from a URL string.
 ///
 /// - Userinfo (`http://user:pass@host`) becomes `http://***@host`.
+/// - Path segments are scrubbed with [`redact_text`].
 /// - Sensitive query parameters (`key`, `api_key`, `token`, `xsec_token`, etc.)
 ///   have their values replaced with `[REDACTED]`.
-/// - Other query values and fragments are scrubbed with [`redact_text`].
+/// - Other query values are scrubbed with [`redact_text`] and properly
+///   percent-encoded while preserving literal `[REDACTED]` placeholders.
+/// - Fragments are scrubbed with [`redact_text`].
 /// - Non-URL or malformed strings fall back to [`redact_text`].
 pub fn redact_url(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -451,17 +665,30 @@ pub fn redact_url(raw: &str) -> String {
         let _ = parsed.set_password(None);
     }
 
+    let orig_path = parsed.path().to_string();
+    if !orig_path.is_empty() {
+        let scrubbed_path = redact_text(&orig_path);
+        if scrubbed_path != orig_path {
+            parsed.set_path(&scrubbed_path);
+        }
+    }
+
     if parsed.query().is_some() {
         let pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(k, v)| {
                 let k_str = k.into_owned();
-                let v_str = if is_sensitive_key(&k_str) {
+                let enc_k: String =
+                    url::form_urlencoded::byte_serialize(k_str.as_bytes()).collect();
+                let enc_v = if is_sensitive_key(&k_str) {
                     REDACTED_PLACEHOLDER.to_string()
                 } else {
-                    redact_text(&v)
+                    let clean = redact_text(&v);
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+                    encoded.replace("%5BREDACTED%5D", REDACTED_PLACEHOLDER)
                 };
-                (k_str, v_str)
+                (enc_k, enc_v)
             })
             .collect();
         if !pairs.is_empty() {
@@ -490,6 +717,17 @@ pub fn redact_proxy_url(raw: &str) -> String {
         "" | "system" => return "system".to_string(),
         "none" => return "none".to_string(),
         _ => {}
+    }
+
+    // Preserve already-redacted proxy URLs (`[redacted-host]` is not RFC-3986
+    // host syntax and would be rejected by `url::Url::parse`).
+    static ALREADY_REDACTED_PROXY_RE: OnceLock<Regex> = OnceLock::new();
+    let already_re = ALREADY_REDACTED_PROXY_RE.get_or_init(|| {
+        Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://(?:\*\*\*@)?\[redacted-host\](?::\d+)?$")
+            .expect("valid redacted proxy regex")
+    });
+    if already_re.is_match(trimmed) {
+        return trimmed.to_string();
     }
 
     let Ok(parsed) = url::Url::parse(trimmed) else {
@@ -527,8 +765,344 @@ fn redact_raw_userinfo_and_text(input: &str) -> String {
     redact_text(&scrubbed)
 }
 
+fn is_ascii_alnum_before(s: &str, pos: usize) -> bool {
+    pos > 0 && s.as_bytes()[pos - 1].is_ascii_alphanumeric()
+}
+
+fn is_encoded_delim_before(s: &str, pos: usize) -> bool {
+    if pos < 3 || s.as_bytes()[pos - 3] != b'%' {
+        return false;
+    }
+    let hex = &s.as_bytes()[pos - 2..pos];
+    matches!(
+        [hex[0].to_ascii_lowercase(), hex[1].to_ascii_lowercase()],
+        [b'3', b'f']
+            | [b'2', b'6']
+            | [b'3', b'b']
+            | [b'2', b'0']
+            | [b'2', b'2']
+            | [b'2', b'7']
+            | [b'2', b'f']
+            | [b'3', b'a']
+            | [b'0', b'a']
+            | [b'0', b'd']
+            | [b'7', b'b']
+            | [b'5', b'b']
+    )
+}
+
+fn find_encoded_value_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    // Consume an existing `[REDACTED]` placeholder whole so re-running redaction
+    // never splits its closing `]` and produces `[REDACTED]]`.
+    if s[start..].starts_with(REDACTED_PLACEHOLDER) {
+        i += REDACTED_PLACEHOLDER.len();
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(
+            b,
+            b' ' | b'\t'
+                | b'\r'
+                | b'\n'
+                | b','
+                | b'&'
+                | b';'
+                | b'}'
+                | b']'
+                | b'"'
+                | b'\''
+                | b'<'
+                | b'>'
+                | b')'
+        ) {
+            break;
+        }
+        if b == b'%' && i + 2 < bytes.len() {
+            let h1 = bytes[i + 1].to_ascii_lowercase();
+            let h2 = bytes[i + 2].to_ascii_lowercase();
+            if matches!(
+                [h1, h2],
+                [b'2', b'6']
+                    | [b'3', b'b']
+                    | [b'2', b'2']
+                    | [b'2', b'7']
+                    | [b'0', b'a']
+                    | [b'0', b'd']
+                    | [b'2', b'0']
+                    | [b'7', b'd']
+                    | [b'5', b'd']
+                    | [b'3', b'e']
+                    | [b'2', b'9']
+                    | [b'2', b'c']
+            ) {
+                break;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+fn redact_encoded_headers(input: &str) -> String {
+    static ENC_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ENC_HEADER_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Anthropic-Api-Key|X-Amz-Security-Token|Private-Token|Api-Key)(%3[Aa])(?:%20|\s)*",
+        )
+        .expect("valid encoded header regex")
+    });
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    for m in re.find_iter(input) {
+        if m.start() < cursor {
+            continue;
+        }
+        let val_start = m.end();
+        let after = &input[val_start..];
+        let token_start = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("bearer%20") {
+            val_start + 9
+        } else if after.len() >= 8 && after[..8].eq_ignore_ascii_case("basic%20") {
+            val_start + 8
+        } else {
+            val_start
+        };
+        let val_end = find_encoded_value_end(input, token_start);
+        if val_end == val_start {
+            continue;
+        }
+        out.push_str(&input[cursor..val_start]);
+        out.push_str(REDACTED_PLACEHOLDER);
+        cursor = val_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn find_ci_subslice(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    if needle_lower.is_empty() || hb.len() < needle_lower.len() {
+        return None;
+    }
+    (0..=hb.len() - needle_lower.len())
+        .find(|&i| hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower))
+}
+
+fn rfind_ci_subslice(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    if needle_lower.is_empty() || hb.len() < needle_lower.len() {
+        return None;
+    }
+    (0..=hb.len() - needle_lower.len())
+        .rev()
+        .find(|&i| hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower))
+}
+
+fn redact_encoded_urls(input: &str) -> String {
+    static ENC_URL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ENC_URL_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b((?:https?|socks5h?|socks4a?|ftp|imaps?|smtps?|postgres(?:ql)?|redis(?:s)?)%3A%2F%2F)((?:\[redacted-host\]|\[REDACTED\]|[^\s"'<>)\]])+)"#,
+        )
+        .expect("valid encoded url regex")
+    });
+    re.replace_all(input, |caps: &regex::Captures<'_>| {
+        let prefix = caps.get(1).map_or("", |m| m.as_str());
+        let rest = caps.get(2).map_or("", |m| m.as_str());
+        let auth_end = [
+            find_ci_subslice(rest, b"%2f"),
+            find_ci_subslice(rest, b"%3f"),
+            rest.find('&'),
+            rest.find(';'),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = rfind_ci_subslice(authority, b"%40") {
+            format!("{prefix}***{}", &rest[at_pos..])
+        } else {
+            format!("{prefix}{rest}")
+        }
+    })
+    .into_owned()
+}
+
+/// Scan the end of a quoted value starting right after its opening delimiter
+/// (`quote_char` preceded by `open_bs` backslashes, where `open_bs == 0` for
+/// normal JSON strings and `open_bs >= 1` for JSON-escaped strings like `\"...\"`).
+/// Returns `(value_end_byte_offset, closing_delim_end_byte_offset)`.
+fn scan_quoted_value_end(s: &str, start: usize, quote_char: u8, open_bs: usize) -> (usize, usize) {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == quote_char {
+            let mut bs = 0;
+            let mut k = i;
+            while k > start && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            let is_closing = if open_bs == 0 {
+                bs % 2 == 0
+            } else if open_bs == 1 {
+                bs < open_bs || bs % 4 == 1
+            } else {
+                bs <= open_bs
+            };
+            if is_closing {
+                let delim_start = i - bs.min(open_bs);
+                return (delim_start, i + 1);
+            }
+        }
+        i += 1;
+    }
+    (bytes.len(), bytes.len())
+}
+
+fn scan_unquoted_value_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    // Consume an existing `[REDACTED]` placeholder whole so re-running redaction
+    // never stops before its closing `]` and produces `[REDACTED]]`.
+    if s[start..].starts_with(REDACTED_PLACEHOLDER) {
+        i += REDACTED_PLACEHOLDER.len();
+    }
+    while i < bytes.len() {
+        if matches!(
+            bytes[i],
+            b' ' | b'\t'
+                | b'\r'
+                | b'\n'
+                | b','
+                | b'&'
+                | b';'
+                | b'}'
+                | b']'
+                | b'"'
+                | b'\''
+                | b'<'
+                | b'>'
+                | b')'
+        ) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    static KV_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = KV_KEY_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<oq>\\+["']|["'])?(?P<k>[A-Za-z0-9_-]*(?:api[_-]?key|apikey|token|secret|password|passwd|pwd|cookie|private[_-]?key|credentials?|session[_-]?id|web[_-]?session|sapisid|apisid|sidcc|1psid|3psid|1papisid|3papisid|login[_-]?info|visitor[_-]?info1[_-]?live|access[_-]?key)|key|auth|authorization|proxy[_-]authorization|set[_-]cookie|x[_-]api[_-]key|x[_-]auth[_-]token|sid|pass|session|sig|signature|a1|webid|hsid|ssid|ysc)(?P<cq>\\+["']|["'])?(?P<sep>\s*[=:]\s*)"#,
+        )
+        .expect("valid kv secret key regex")
+    });
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    for caps in re.captures_iter(input) {
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        if full.start() < cursor {
+            continue;
+        }
+        let oq = caps.name("oq").map_or("", |m| m.as_str());
+        let cq = caps.name("cq").map_or("", |m| m.as_str());
+        if oq != cq {
+            continue;
+        }
+        if oq.is_empty() && is_ascii_alnum_before(input, full.start()) {
+            continue;
+        }
+
+        let val_start = full.end();
+        if val_start >= input.len() {
+            continue;
+        }
+
+        let rest = &input[val_start..];
+        let rest_bytes = rest.as_bytes();
+
+        // Check for optional backslash-escaped or plain opening quote on value.
+        let mut bs = 0;
+        while bs < rest_bytes.len() && rest_bytes[bs] == b'\\' {
+            bs += 1;
+        }
+        if bs < rest_bytes.len() && (rest_bytes[bs] == b'"' || rest_bytes[bs] == b'\'') {
+            let quote_char = rest_bytes[bs];
+            let open_delim_end = val_start + bs + 1;
+            let (val_end, close_delim_end) =
+                scan_quoted_value_end(input, open_delim_end, quote_char, bs);
+            out.push_str(&input[cursor..open_delim_end]);
+            out.push_str(REDACTED_PLACEHOLDER);
+            out.push_str(&input[val_end..close_delim_end]);
+            cursor = close_delim_end;
+        } else {
+            let val_end = scan_unquoted_value_end(input, val_start);
+            if val_end == val_start {
+                continue;
+            }
+            out.push_str(&input[cursor..val_start]);
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = val_end;
+        }
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_encoded_kv_secrets(input: &str) -> String {
+    static ENC_KV_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ENC_KV_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<k>[A-Za-z0-9_-]*(?:api[_-]?key|apikey|token|secret|password|passwd|pwd|cookie|private[_-]?key|credentials?|session[_-]?id|web[_-]?session|sapisid|apisid|sidcc|1psid|3psid|1papisid|3papisid|login[_-]?info|visitor[_-]?info1[_-]?live|access[_-]?key)|key|auth|authorization|proxy[_-]authorization|set[_-]cookie|x[_-]api[_-]key|x[_-]auth[_-]token|sid|pass|session|sig|signature|a1|webid|hsid|ssid|ysc)(?:%3[Dd]|%3[Aa])"#,
+        )
+        .expect("valid encoded kv secret regex")
+    });
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    for m in re.find_iter(input) {
+        if m.start() < cursor {
+            continue;
+        }
+        if is_ascii_alnum_before(input, m.start()) && !is_encoded_delim_before(input, m.start()) {
+            continue;
+        }
+        let val_start = m.end();
+        let after = &input[val_start..];
+        let token_start = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("bearer%20") {
+            val_start + 9
+        } else if after.len() >= 8 && after[..8].eq_ignore_ascii_case("basic%20") {
+            val_start + 8
+        } else {
+            val_start
+        };
+        let val_end = find_encoded_value_end(input, token_start);
+        if val_end == val_start {
+            continue;
+        }
+        out.push_str(&input[cursor..val_start]);
+        out.push_str(REDACTED_PLACEHOLDER);
+        cursor = val_end;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
 /// Thoroughly redact all sensitive tokens, API keys, credentials, headers,
-/// URLs, and proxy passwords from arbitrary text.
+/// URLs, proxy passwords, URL-encoded secrets, local home paths, and email
+/// addresses from arbitrary text.
 ///
 /// Idempotent: calling `redact_text(&redact_text(s))` yields the same output.
 pub fn redact_text(input: &str) -> String {
@@ -536,22 +1110,28 @@ pub fn redact_text(input: &str) -> String {
         return String::new();
     }
 
-    // 1. Sensitive HTTP headers (line-oriented or semicolon-terminated inline).
+    // 1. Sensitive HTTP headers (line-oriented).
     static HEADER_RE: OnceLock<Regex> = OnceLock::new();
     let header_re = HEADER_RE.get_or_init(|| {
         Regex::new(
-            r"(?im)\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie|X-Api-Key|X-Auth-Token)\s*:\s*[^\r\n]+",
+            r"(?im)\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Anthropic-Api-Key|X-Amz-Security-Token|Private-Token|Api-Key)\s*:\s*[^\r\n]+",
         )
         .expect("valid header regex")
     });
     let step1 = header_re.replace_all(input, "$1: [REDACTED]");
 
-    // 2. Embedded URLs (http/https/socks5/socks5h).
+    // 2. URL-encoded sensitive headers (e.g. Authorization%3A%20Bearer%20...).
+    let step2 = redact_encoded_headers(&step1);
+
+    // 3. Embedded URLs (HTTP, HTTPS, SOCKS4/5, FTP, IMAP, SMTP, Postgres, Redis).
     static URL_RE: OnceLock<Regex> = OnceLock::new();
     let url_re = URL_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(https?|socks5h?)://[^\s"'<>)\]]+"#).expect("valid url regex")
+        Regex::new(
+            r#"(?i)\b(https?|socks5h?|socks4a?|ftp|imaps?|smtps?|postgres(?:ql)?|redis(?:s)?)://(?:\[redacted-host\]|\[REDACTED\]|[^\s"'<>)\]])+"#,
+        )
+        .expect("valid url regex")
     });
-    let step2 = url_re.replace_all(&step1, |caps: &regex::Captures<'_>| {
+    let step3 = url_re.replace_all(&step2, |caps: &regex::Captures<'_>| {
         let raw_match = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
         // Trim trailing punctuation that commonly terminates a URL in prose.
         let trimmed = raw_match.trim_end_matches(['.', ',', ';', ':']);
@@ -560,43 +1140,74 @@ pub fn redact_text(input: &str) -> String {
             .get(1)
             .map(|m| m.as_str().to_ascii_lowercase())
             .unwrap_or_default();
-        let redacted = if scheme == "socks5" || scheme == "socks5h" {
-            redact_proxy_url(trimmed)
-        } else {
-            redact_url(trimmed)
-        };
+        let redacted = matches!(scheme.as_str(), "socks5" | "socks5h" | "socks4" | "socks4a")
+            .then(|| redact_proxy_url(trimmed))
+            .unwrap_or_else(|| redact_url(trimmed));
         format!("{redacted}{suffix}")
     });
 
-    // 3. Bearer & Basic auth schemes anywhere in text.
+    // 4. URL-encoded URLs with embedded userinfo credentials.
+    let step4 = redact_encoded_urls(&step3);
+
+    // 5. Bearer & Basic auth schemes anywhere in text (including %20-separated).
     static AUTH_SCHEME_RE: OnceLock<Regex> = OnceLock::new();
     let auth_scheme_re = AUTH_SCHEME_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(Bearer|Basic)\s+(?:\[REDACTED\]|[A-Za-z0-9._~+/=-]{4,})")
-            .expect("valid auth scheme regex")
+        Regex::new(
+            r"(?i)\b(Bearer|Basic)(\s+|%20)(?:\[REDACTED\]|[A-Za-z0-9._~+/=-]{4,}(?:%[0-9A-Fa-f]{2}[A-Za-z0-9._~+/=-]*)*)",
+        )
+        .expect("valid auth scheme regex")
     });
-    let step3 = auth_scheme_re.replace_all(&step2, "$1 [REDACTED]");
+    let step5 = auth_scheme_re.replace_all(&step4, "${1}${2}[REDACTED]");
 
-    // 4. Known API key & token prefixes.
+    // 6. Known API key prefixes & standalone JWTs.
     static API_KEY_RE: OnceLock<Regex> = OnceLock::new();
     let api_key_re = API_KEY_RE.get_or_init(|| {
         Regex::new(
-            r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})",
+            r"(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|ntn_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,})",
         )
         .expect("valid api key regex")
     });
-    let step4 = api_key_re.replace_all(&step3, REDACTED_PLACEHOLDER);
+    let mut step6 = String::with_capacity(step5.len());
+    let mut cursor = 0;
+    for m in api_key_re.find_iter(&step5) {
+        if is_ascii_alnum_before(&step5, m.start()) {
+            continue;
+        }
+        step6.push_str(&step5[cursor..m.start()]);
+        step6.push_str(REDACTED_PLACEHOLDER);
+        cursor = m.end();
+    }
+    step6.push_str(&step5[cursor..]);
 
-    // 5. Generic key=value / key: value secret patterns.
-    static KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
-    let kv_secret_re = KV_SECRET_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|xsec[_-]?token|token|client[_-]?secret|api[_-]?secret|secret|password|passwd|pwd|cookie|session[_-]?id|session|sig|signature|private[_-]?key)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\[REDACTED\]|[^\s,&;}\]]+)"#,
-        )
-        .expect("valid kv secret regex")
+    // 7. Compound, JSON-quoted, JSON-escaped, and cookie key=value secrets.
+    let step7 = redact_kv_secrets(&step6);
+
+    // 8. URL-encoded key%3Dvalue / key%3Avalue secrets.
+    let step8 = redact_encoded_kv_secrets(&step7);
+
+    // 9. PII: Local home directory paths (macOS, Linux, Windows including JSON-escaped).
+    static UNIX_HOME_RE: OnceLock<Regex> = OnceLock::new();
+    let unix_home_re = UNIX_HOME_RE.get_or_init(|| {
+        Regex::new(r#"(/(?:Users|home)/)[^/\s"'<>:;|?*\\]+"#).expect("valid unix home regex")
     });
-    let step5 = kv_secret_re.replace_all(&step4, "${1}${2}[REDACTED]");
+    let step9a = unix_home_re.replace_all(&step8, "${1}[REDACTED]");
 
-    step5.into_owned()
+    static WIN_HOME_RE: OnceLock<Regex> = OnceLock::new();
+    let win_home_re = WIN_HOME_RE.get_or_init(|| {
+        Regex::new(r#"(?i)([A-Za-z]:[/\\]+Users[/\\]+)[^\\/\s"'<>:;|?*]+"#)
+            .expect("valid windows home regex")
+    });
+    let step9b = win_home_re.replace_all(&step9a, "${1}[REDACTED]");
+
+    // 10. PII: Email addresses.
+    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let email_re = EMAIL_RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+            .expect("valid email regex")
+    });
+    email_re
+        .replace_all(&step9b, REDACTED_PLACEHOLDER)
+        .into_owned()
 }
 
 // ── Diagnostic Report & Summary Models ───────────────────────────────────────
@@ -676,10 +1287,10 @@ pub struct DiagnosticFailedFeed {
 
 impl DiagnosticFailedFeed {
     pub fn redact_in_place(&mut self) {
-        self.title = redact_text(&self.title);
-        self.url = redact_url(&self.url);
+        self.title = redact_and_cap_text(&self.title);
+        self.url = redact_and_cap_url(&self.url);
         if let Some(err) = self.last_error.as_mut() {
-            *err = redact_text(err);
+            *err = redact_and_cap_text(err);
         }
     }
 }
@@ -842,14 +1453,20 @@ pub fn build_config_summary(
             as usize,
         refresh_interval_min: db::setting_parsed::<i64>(conn, "refresh_interval_min", 30),
         dedup_enabled: db::setting_flag(conn, "dedup_enabled", false),
-        auto_extract_fulltext: db::setting_flag(conn, "auto_extract_fulltext", false),
+        auto_extract_fulltext: db::setting_flag(
+            conn,
+            crate::media_cache::PREFETCH_FULLTEXT_ENABLED_KEY,
+            true,
+        ),
         webxtract_enabled: db::setting_flag(conn, "webxtract_enabled", false),
         rsshub_installed,
         rsshub_running,
         rsshub_route_count,
         custom_scripts_enabled: db::setting_flag(conn, "custom_scripts_enabled", false),
         freshrss_configured: get_non_empty("freshrss_url").is_some(),
-        cloud_sync_enabled: db::setting_flag(conn, "cloud_sync_enabled", false),
+        cloud_sync_enabled: crate::cloud_sync::CloudSyncProvider::from_setting(
+            get_non_empty("cloud_sync_provider").as_deref(),
+        ) != crate::cloud_sync::CloudSyncProvider::None,
         language: get_non_empty("language"),
     }
 }
@@ -931,7 +1548,7 @@ impl DiagnosticReport {
             }
         }
 
-        let mut report = Self {
+        Self {
             schema_version: DIAGNOSTIC_SCHEMA_VERSION,
             generated_at: now_rfc3339(),
             app,
@@ -941,9 +1558,7 @@ impl DiagnosticReport {
             pipeline_errors,
             runtime_logs,
             buffer_stats,
-        };
-        report.redact_in_place();
-        report
+        }
     }
 
     /// Defense-in-depth redaction across every string field in the report.
@@ -999,18 +1614,19 @@ impl DiagnosticReport {
     }
 
     /// Serialize this report to pretty-printed JSON.
+    ///
+    /// Events, feed health entries, and config summary fields are already
+    /// redacted on collection; callers mutating a report externally should call
+    /// [`Self::redact_in_place`] before serializing.
     pub fn to_json_pretty(&self) -> AppResult<String> {
-        let mut copy = self.clone();
-        copy.redact_in_place();
-        serde_json::to_string_pretty(&copy)
+        serde_json::to_string_pretty(self)
             .map_err(|e| AppError::other(format!("serialize diagnostic report json: {e}")))
     }
 
     /// Format this report as a clean, sectioned, human-readable plain text
     /// document suitable for sharing in bug reports.
     pub fn to_plain_text(&self) -> String {
-        let mut copy = self.clone();
-        copy.redact_in_place();
+        let copy = self;
 
         let mut out = String::with_capacity(4096);
         let _ = writeln!(
@@ -1535,5 +2151,332 @@ mod tests {
         assert_eq!(summary.recent_pipeline_errors, 1);
         assert_eq!(summary.recent_runtime_warnings, 1);
         assert_eq!(summary.recent_runtime_errors, 0);
+    }
+
+    #[test]
+    fn redactor_scrubs_compound_keys_json_escaped_and_headers() {
+        let compound = concat!(
+            "imap_password=imappw1 ",
+            "webdav_password=wdpw2 ",
+            "freshrss_password=frpw3 ",
+            "smtp_password=smtppw4 ",
+            "openai_api_key=oai5 ",
+            "tts_api_key=tts6 ",
+            "folo_token=folo7 ",
+            "web_server_token=wst8 ",
+            "notion_token=nt9 ",
+            "readwise_token=rw10 ",
+            "cubox_token=cb11 ",
+            "siyuan_token=sy12 ",
+            "aws_secret_access_key=aws13 ",
+            "x_api_key=xak14 ",
+            "cf_access_client_secret=cf15 ",
+            "credential=cred16 ",
+            "credentials=cred17 ",
+            "sid=sid18 ",
+            "key=rawkey19 ",
+            "auth=rawauth20"
+        );
+        let redacted = redact_text(compound);
+        for leaked in [
+            "imappw1",
+            "wdpw2",
+            "frpw3",
+            "smtppw4",
+            "oai5",
+            "tts6",
+            "folo7",
+            "wst8",
+            "nt9",
+            "rw10",
+            "cb11",
+            "sy12",
+            "aws13",
+            "xak14",
+            "cf15",
+            "cred16",
+            "cred17",
+            "sid18",
+            "rawkey19",
+            "rawauth20",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "compound secret `{leaked}` leaked in: {redacted}"
+            );
+        }
+        assert_eq!(redact_text(&redacted), redacted);
+
+        // Non-sensitive config flags & ordinary words must not be redacted
+        let safe = "ai_api_key_configured: true, proxy_auth_configured: false, author=alice, keyword=rust, monkey=1, sha1=deadbeef, page=2";
+        assert_eq!(redact_text(safe), safe);
+
+        // JSON-quoted and JSON-escaped keys & values (including escaped inner quotes)
+        let json_plain = r#"{"api_key":"jsonsecret1","password":"p\"inner","ok":"yes"}"#;
+        let red_plain = redact_text(json_plain);
+        assert!(!red_plain.contains("jsonsecret1"), "got: {red_plain}");
+        assert!(!red_plain.contains("inner"), "got: {red_plain}");
+        assert!(red_plain.contains(r#""ok":"yes""#), "got: {red_plain}");
+        assert_eq!(redact_text(&red_plain), red_plain);
+
+        let json_escaped = r#"{\"password\":\"a\\\"b\",\"api_key\":\"escsecret2\",\"safe\":\"v\"}"#;
+        let red_esc = redact_text(json_escaped);
+        assert!(!red_esc.contains("a\\\\"), "got: {red_esc}");
+        assert!(!red_esc.contains("\\\"b"), "got: {red_esc}");
+        assert!(!red_esc.contains("escsecret2"), "got: {red_esc}");
+        assert!(red_esc.contains(r#"\"safe\":\"v\""#), "got: {red_esc}");
+        assert_eq!(redact_text(&red_esc), red_esc);
+
+        // Missing headers
+        let extra_headers = concat!(
+            "x-goog-api-key: googsecret1\n",
+            "anthropic-api-key: antsecret2\n",
+            "x-amz-security-token: amzsecret3\n",
+            "private-token: privsecret4\n",
+            "api-key: apiksecret5\n",
+            "Content-Type: application/json"
+        );
+        let red_headers = redact_text(extra_headers);
+        for leaked in [
+            "googsecret1",
+            "antsecret2",
+            "amzsecret3",
+            "privsecret4",
+            "apiksecret5",
+        ] {
+            assert!(
+                !red_headers.contains(leaked),
+                "header secret `{leaked}` leaked in: {red_headers}"
+            );
+        }
+        assert!(red_headers.contains("Content-Type: application/json"));
+        assert_eq!(redact_text(&red_headers), red_headers);
+    }
+
+    #[test]
+    fn redactor_scrubs_xhs_youtube_cookies_aws_keys_and_jwts() {
+        let cookies = concat!(
+            "a1=xhs_a1_val; web_session=xhs_ws_val; webId=xhs_wid_val; ",
+            "SAPISID=yt_sapi; APISID=yt_api; HSID=yt_hsid; SSID=yt_ssid; SIDCC=yt_sidcc; ",
+            "__Secure-1PSID=yt_1p; __Secure-3PSID=yt_3p; ",
+            "__Secure-1PAPISID=yt_1pa; __Secure-3PAPISID=yt_3pa; ",
+            "LOGIN_INFO=yt_login; VISITOR_INFO1_LIVE=yt_visitor; YSC=yt_ysc"
+        );
+        let red_cookies = redact_text(cookies);
+        for leaked in [
+            "xhs_a1_val",
+            "xhs_ws_val",
+            "xhs_wid_val",
+            "yt_sapi",
+            "yt_api",
+            "yt_hsid",
+            "yt_ssid",
+            "yt_sidcc",
+            "yt_1p",
+            "yt_3p",
+            "yt_1pa",
+            "yt_3pa",
+            "yt_login",
+            "yt_visitor",
+            "yt_ysc",
+        ] {
+            assert!(
+                !red_cookies.contains(leaked),
+                "cookie `{leaked}` leaked in: {red_cookies}"
+            );
+        }
+        assert_eq!(redact_text(&red_cookies), red_cookies);
+
+        let keys = concat!(
+            "AKIA1234567890ABCDEF ",
+            "ASIA0987654321FEDCBA ",
+            "hf_AbCdEfGhIjKlMnOpQrSt ",
+            "gsk_1234567890abcdefghij ",
+            "pplx-1234567890abcdefghij ",
+            "ntn_1234567890abcdefghij ",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        );
+        let red_keys = redact_text(keys);
+        for leaked in [
+            "AKIA1234567890ABCDEF",
+            "ASIA0987654321FEDCBA",
+            "hf_AbCdEfGhIjKlMnOpQrSt",
+            "gsk_1234567890abcdefghij",
+            "pplx-1234567890abcdefghij",
+            "ntn_1234567890abcdefghij",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ] {
+            assert!(
+                !red_keys.contains(leaked),
+                "token `{leaked}` leaked in: {red_keys}"
+            );
+        }
+        assert_eq!(redact_text(&red_keys), red_keys);
+    }
+
+    #[test]
+    fn redactor_scrubs_non_http_urls_encoded_secrets_paths_and_pii() {
+        let urls = concat!(
+            "imap://alice:imappass@imap.example.com:993/INBOX ",
+            "imaps://bob:imapspass@imap.example.com/INBOX ",
+            "ftp://u:ftppass@files.example.com/pub ",
+            "socks4://su:s4pass@proxy.example.com:1080 ",
+            "socks4a://su2:s4apass@proxy.example.com:1080 ",
+            "smtp://mu:smtppass@mail.example.com:587 ",
+            "postgres://pg:pgpass@db.example.com:5432/papr ",
+            "postgresql://pg2:pg2pass@db.example.com:5432/papr ",
+            "redis://rd:rdpass@cache.example.com:6379/0"
+        );
+        let red_urls = redact_text(urls);
+        for leaked in [
+            "imappass",
+            "imapspass",
+            "ftppass",
+            "s4pass",
+            "s4apass",
+            "smtppass",
+            "pgpass",
+            "pg2pass",
+            "rdpass",
+            "proxy.example.com",
+        ] {
+            assert!(
+                !red_urls.contains(leaked),
+                "url secret `{leaked}` leaked in: {red_urls}"
+            );
+        }
+        assert_eq!(redact_text(&red_urls), red_urls);
+
+        // URL-encoded secrets
+        let encoded = "api_key%3Dencsecret1 Authorization%3A%20Bearer%20encjwt2 https%3A%2F%2Fuser%3Aencpass3%40example.com%2Ffeed%3Ftoken%3Dencsecret4%26page%3D2";
+        let red_enc = redact_text(encoded);
+        for leaked in ["encsecret1", "encjwt2", "encpass3", "encsecret4"] {
+            assert!(
+                !red_enc.contains(leaked),
+                "encoded secret `{leaked}` leaked in: {red_enc}"
+            );
+        }
+        assert!(red_enc.contains("page%3D2"), "got: {red_enc}");
+        assert_eq!(redact_text(&red_enc), red_enc);
+
+        // URL path secrets + nested query percent-encoding + idempotency
+        let nested = "https://example.com/hook/sk-pathsecret123456/end?next=https%3A%2F%2Fother.com%2F%3Fapi_key%3Dnestedsecret%26foo%3Dbar&api_key=outersecret&page=3";
+        let red_nested = redact_url(nested);
+        assert!(
+            !red_nested.contains("sk-pathsecret123456"),
+            "got: {red_nested}"
+        );
+        assert!(!red_nested.contains("nestedsecret"), "got: {red_nested}");
+        assert!(!red_nested.contains("outersecret"), "got: {red_nested}");
+        // Nested '&' and '=' must remain percent-encoded inside `next` value
+        assert!(
+            red_nested.contains("next=https%3A%2F%2Fother.com%2F"),
+            "got: {red_nested}"
+        );
+        assert!(red_nested.contains("%26foo%3Dbar"), "got: {red_nested}");
+        assert!(
+            red_nested.contains("api_key=[REDACTED]"),
+            "got: {red_nested}"
+        );
+        assert!(red_nested.contains("page=3"), "got: {red_nested}");
+        assert_eq!(redact_url(&red_nested), red_nested);
+
+        // Home dir paths & emails
+        let pii = r#"mac=/Users/tamina/Library/papr.db linux=/home/alice/.config/papr win=C:\Users\Bob\AppData\papr win_json="C:\\Users\\Carol\\AppData" email=alice.smith@corp.example.com"#;
+        let red_pii = redact_text(pii);
+        for leaked in [
+            "tamina",
+            "alice",
+            "Bob",
+            "Carol",
+            "alice.smith@corp.example.com",
+        ] {
+            assert!(
+                !red_pii.contains(leaked),
+                "PII `{leaked}` leaked in: {red_pii}"
+            );
+        }
+        assert!(
+            red_pii.contains("/Users/[REDACTED]/Library/papr.db"),
+            "got: {red_pii}"
+        );
+        assert!(
+            red_pii.contains("/home/[REDACTED]/.config/papr"),
+            "got: {red_pii}"
+        );
+        assert!(
+            red_pii.contains(r"C:\Users\[REDACTED]\AppData\papr"),
+            "got: {red_pii}"
+        );
+        assert!(
+            red_pii.contains(r"C:\\Users\\[REDACTED]\\AppData"),
+            "got: {red_pii}"
+        );
+        assert_eq!(redact_text(&red_pii), red_pii);
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_preserves_multibyte_boundaries_and_buffer_caps_total_bytes() {
+        let cjk = "你好世界测试诊断日志".repeat(20);
+        let truncated = truncate_utf8_bytes(&cjk, 35);
+        assert!(truncated.len() <= 35, "len={} > 35", truncated.len());
+        assert!(truncated.ends_with(TRUNCATED_SUFFIX));
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+
+        // Tiny budget smaller than suffix
+        let tiny = truncate_utf8_bytes("你好世界", 5);
+        assert_eq!(tiny, "你");
+
+        // Total byte cap evicts oldest entries even below event count limit
+        let buf = DiagnosticBuffer::with_limits(100, 120);
+        for i in 0..5 {
+            buf.push(DiagnosticEvent::new(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::Runtime,
+                format!("ev-{i}-{}", "x".repeat(30)),
+            ));
+        }
+        assert!(
+            buf.total_bytes() <= 120,
+            "total_bytes={}",
+            buf.total_bytes()
+        );
+        assert!(buf.dropped_count() > 0);
+        assert!(buf.len() < 5);
+
+        // Single huge event gets field-capped
+        let big_buf = DiagnosticBuffer::default();
+        big_buf.push(DiagnosticEvent::new(
+            DiagnosticLevel::Error,
+            DiagnosticCategory::FeedFetch,
+            format!("{} api_key=sk-secret1234567890", "中".repeat(5000)),
+        ));
+        let snap = big_buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].message.len() <= MAX_DIAGNOSTIC_FIELD_BYTES);
+        assert!(snap[0].message.ends_with(TRUNCATED_SUFFIX));
+        assert!(!snap[0].message.contains("sk-secret1234567890"));
+    }
+
+    #[test]
+    fn build_config_summary_reads_real_setting_keys() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let conn = db::open(&dir.path().join("papr.db")).expect("open test db");
+
+        // Default: prefetch_fulltext_enabled defaults to true, cloud_sync_provider to none
+        let cfg_default = build_config_summary(&conn, false, false);
+        assert!(cfg_default.auto_extract_fulltext);
+        assert!(!cfg_default.cloud_sync_enabled);
+
+        db::set_setting(&conn, "prefetch_fulltext_enabled", "0").unwrap();
+        db::set_setting(&conn, "cloud_sync_provider", "webdav").unwrap();
+        let cfg_updated = build_config_summary(&conn, false, false);
+        assert!(!cfg_updated.auto_extract_fulltext);
+        assert!(cfg_updated.cloud_sync_enabled);
+
+        db::set_setting(&conn, "cloud_sync_provider", "none").unwrap();
+        let cfg_disabled = build_config_summary(&conn, false, false);
+        assert!(!cfg_disabled.cloud_sync_enabled);
     }
 }

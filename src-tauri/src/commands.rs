@@ -2032,15 +2032,18 @@ pub async fn get_diagnostic_summary(
 }
 
 /// Generate a strictly redacted diagnostic report in `"json"` or `"txt"`
-/// format. When `path` is provided, validates the path and extension before
-/// writing to disk; always returns the redacted content and suggested filename.
+/// format, returning the redacted content and a suggested filename.
+///
+/// The webview never supplies an arbitrary filesystem path (matching
+/// [`save_text_file`]); callers that want to persist the report to disk pass
+/// the returned content and suggested filename through [`save_text_file`],
+/// which owns destination selection via the native save dialog.
 #[tauri::command]
 pub async fn export_diagnostic_report(
     state: State<'_, AppState>,
     format: String,
-    path: Option<String>,
 ) -> AppResult<papr_core::diagnostics::DiagnosticExportResult> {
-    crate::diagnostics::export_diagnostic_report(&state, &format, path).await
+    crate::diagnostics::export_diagnostic_report(&state, &format).await
 }
 
 /// Retry a batch of feeds immediately, bypassing backoff and auto-pause.

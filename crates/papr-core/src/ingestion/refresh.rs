@@ -1169,7 +1169,6 @@ async fn poll_html_selectors(
                 .await;
             }
             HtmlOutcome::Failed(err_msg) => {
-                log::warn!("html_selector poll failed (feed {feed_id}): {err_msg}");
                 record_fetch_failure(
                     DiagnosticLevel::Warn,
                     DiagnosticCategory::FeedFetch,
@@ -1330,7 +1329,6 @@ async fn poll_custom_scripts(
                     err_msg.as_bytes(),
                     custom_script::MAX_STDERR_BYTES,
                 );
-                log::warn!("custom_script poll failed (feed {feed_id}): {truncated}");
                 record_fetch_failure(
                     DiagnosticLevel::Warn,
                     DiagnosticCategory::FeedFetch,
@@ -1460,7 +1458,6 @@ async fn poll_newsletters(
                 .await;
             }
             Err(e) => {
-                log::warn!("newsletter poll failed (feed {feed_id}): {e}");
                 record_fetch_failure(
                     DiagnosticLevel::Warn,
                     DiagnosticCategory::FeedFetch,
