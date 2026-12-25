@@ -47,13 +47,18 @@ const RUNTIME_VARS = new Set([
 ]);
 
 // Files that legitimately store raw hex color tables (palette definitions,
-// QR quiet zone, deterministic feed avatars, third-party brand logos).
+// QR quiet zone, standalone export card canvas/SVG, deterministic feed avatars,
+// third-party brand logos).
 // `#fff` / `#ffffff` is still forbidden in every file except `src/App.tsx`
-// (palette surface definitions) and `src/lib/qrcode.ts` (QR quiet zone).
+// (palette surface definitions), `src/themes.ts`, `src/lib/qrcode.ts` and
+// `src/lib/offlineQrCode.ts` (QR quiet zone), and `src/lib/articleInfoCard.ts`
+// (standalone Teenage Engineering paper-instrument card export + QR quiet zone).
 const RAW_HEX_ALLOWLIST = new Set([
   "src/App.tsx",
   "src/themes.ts",
   "src/lib/qrcode.ts",
+  "src/lib/offlineQrCode.ts",
+  "src/lib/articleInfoCard.ts",
   "src/lib/feedMeta.ts",
   "src/lib/integrations.ts",
   "src/lib/parsers.ts",
@@ -64,6 +69,8 @@ const WHITE_HEX_ALLOWLIST = new Set([
   "src/App.tsx",
   "src/themes.ts",
   "src/lib/qrcode.ts",
+  "src/lib/offlineQrCode.ts",
+  "src/lib/articleInfoCard.ts",
 ]);
 
 // Third-party brand logo badge hex colors in SettingsDialog.tsx (Feedly,
