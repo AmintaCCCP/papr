@@ -39,6 +39,8 @@ const hit = (overrides: Partial<HybridSearchHit> = {}): HybridSearchHit => ({
 const h = vi.hoisted(() => {
   return {
     searchArticlesHybrid: vi.fn(async () => [] as HybridSearchHit[]),
+    searchArticlesDsl: vi.fn(async () => [] as ArticleSummary[]),
+    listSavedViews: vi.fn(async () => []),
     listFeeds: vi.fn(async () => []),
     setSetting: vi.fn(async () => {}),
     getSetting: vi.fn(async () => null),
@@ -81,6 +83,8 @@ describe("CommandPalette hybrid search", () => {
     useUi.getState().setPref({ searchMode: "hybrid" });
     h.searchArticlesHybrid.mockResolvedValue([hit()]);
     h.searchArticlesHybrid.mockClear();
+    h.searchArticlesDsl.mockResolvedValue([]);
+    h.searchArticlesDsl.mockClear();
     h.embeddingGetStatus.mockClear();
   });
   afterEach(cleanup);
@@ -202,5 +206,18 @@ describe("CommandPalette hybrid search", () => {
     const emptyRetryBtn = await screen.findByRole("button", { name: "Retry" });
     fireEvent.click(emptyRetryBtn);
     expect(await screen.findByText("Recovered Hit")).toBeTruthy();
+  });
+
+  it("does not call searchArticlesDsl or flash an error while mid-typing a trailing DSL operator", async () => {
+    h.searchArticlesDsl.mockRejectedValue(
+      new Error("Missing value for operator 'state:'"),
+    );
+    renderPalette();
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "state:" } });
+
+    await new Promise((r) => setTimeout(r, 260));
+    expect(h.searchArticlesDsl).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Search failed/i)).toBeNull();
   });
 });

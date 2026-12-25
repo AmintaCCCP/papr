@@ -19,12 +19,21 @@ import { isMac, modCombo } from "../lib/platform";
 import { TAG_PALETTE, tagColor } from "../lib/tagColors";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
-import type { ArticleQuery, Feed, Folder, Tag, Topic } from "../types";
+import type {
+  ArticleQuery,
+  Feed,
+  Folder,
+  SavedView,
+  Tag,
+  Topic,
+} from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
+import { isSavedViewIcon } from "./SavedViewDialog";
 
 const PromptDialog = lazy(() => import("./PromptDialog"));
+const SavedViewDialog = lazy(() => import("./SavedViewDialog"));
 const TopicEditorDialog = lazy(() => import("./TopicEditorDialog"));
 const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
 
@@ -64,7 +73,8 @@ type Menu =
   | { x: number; y: number; kind: "feed"; feed: Feed }
   | { x: number; y: number; kind: "folder"; folder: Folder }
   | { x: number; y: number; kind: "tag"; tag: Tag }
-  | { x: number; y: number; kind: "topic"; topic: Topic };
+  | { x: number; y: number; kind: "topic"; topic: Topic }
+  | { x: number; y: number; kind: "savedView"; view: SavedView };
 
 type Prompt = {
   title: string;
@@ -156,6 +166,21 @@ function Sidebar({
     queryKey: ["topics"],
     queryFn: api.listTopics,
   });
+  const savedViewsQuery = useQuery({
+    queryKey: ["saved-views"],
+    queryFn: api.listSavedViews,
+  });
+  const savedViewCountsQuery = useQuery({
+    queryKey: ["saved-view-counts"],
+    queryFn: api.listPinnedSavedViewCounts,
+    staleTime: 15_000,
+  });
+  const [savedViewEditor, setSavedViewEditor] = useState<{
+    view?: SavedView | null;
+    initialQuery?: string;
+  } | null>(null);
+  const [showUnpinnedViews, setShowUnpinnedViews] = useState(false);
+  const savedViewReorderSeqRef = useRef(0);
   const [topicEditor, setTopicEditor] = useState<{
     topic?: Topic | null;
     seedTag?: string;
@@ -601,8 +626,21 @@ function Sidebar({
       setTopicEditor({ seedTag: seedTag || undefined });
     };
     window.addEventListener("papr:create-topic-from-tag", onTopicFromTag);
-    return () =>
+    const onOpenSavedView = (event: Event) => {
+      const detail = (event as CustomEvent<{ queryText?: string }>).detail;
+      setSavedViewEditor({
+        view: null,
+        initialQuery: detail?.queryText?.trim() ?? "",
+      });
+    };
+    window.addEventListener("papr:open-saved-view-dialog", onOpenSavedView);
+    return () => {
       window.removeEventListener("papr:create-topic-from-tag", onTopicFromTag);
+      window.removeEventListener(
+        "papr:open-saved-view-dialog",
+        onOpenSavedView,
+      );
+    };
   }, []);
 
   useEffect(() => {
@@ -640,6 +678,144 @@ function Sidebar({
     void qc.invalidateQueries({ queryKey: ["topic-articles"] });
     void qc.invalidateQueries({ queryKey: ["article-topics"] });
     actions.refreshAfterBulk();
+  };
+
+  const refreshSavedViews = () => {
+    void qc.invalidateQueries({ queryKey: ["saved-views"] });
+    void qc.invalidateQueries({ queryKey: ["saved-view-counts"] });
+    actions.refreshAfterBulk();
+  };
+
+  const pinnedSavedViews = useMemo(
+    () => (savedViewsQuery.data ?? []).filter((v) => v.pinned),
+    [savedViewsQuery.data],
+  );
+  const unpinnedSavedViews = useMemo(
+    () => (savedViewsQuery.data ?? []).filter((v) => !v.pinned),
+    [savedViewsQuery.data],
+  );
+  const savedViewCountById = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const c of savedViewCountsQuery.data ?? []) {
+      map.set(c.id, c.unreadCount);
+    }
+    return map;
+  }, [savedViewCountsQuery.data]);
+
+  const moveSavedView = (viewId: number, dir: -1 | 1) => {
+    const list = savedViewsQuery.data ?? [];
+    const idx = list.findIndex((x) => x.id === viewId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= list.length) return;
+    const next = [...list];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    const seq = ++savedViewReorderSeqRef.current;
+    qc.setQueryData(["saved-views"], next);
+    api.reorderSavedViews(next.map((x) => x.id)).catch((e) => {
+      if (savedViewReorderSeqRef.current === seq) {
+        qc.setQueryData(["saved-views"], list);
+      }
+      reportError(e);
+    });
+  };
+
+  const toggleSavedViewPinned = (view: SavedView) => {
+    api
+      .updateSavedView(view.id, {
+        name: view.name,
+        icon: view.icon,
+        queryText: view.queryText,
+        searchMode: view.searchMode,
+        pinned: !view.pinned,
+      })
+      .then(() => {
+        refreshSavedViews();
+        onToast(
+          view.pinned
+            ? t("savedViews.unpinnedToast", { name: view.name })
+            : t("savedViews.pinnedToast", { name: view.name }),
+        );
+      })
+      .catch(reportError);
+  };
+
+  const deleteSavedViewWithUndo = (view: SavedView) => {
+    const restore = () => {
+      qc.setQueryData<SavedView[]>(["saved-views"], (list) => {
+        if (!list || list.some((x) => x.id === view.id)) return list;
+        return [...list, view].sort((a, b) => a.sortOrder - b.sortOrder);
+      });
+    };
+    withUndo({
+      text: t("savedViews.deletedToast", { name: view.name }),
+      apply: () => {
+        qc.setQueryData<SavedView[]>(["saved-views"], (list) =>
+          list ? list.filter((x) => x.id !== view.id) : list,
+        );
+        if (query.kind === "savedView" && query.value === view.id) {
+          select({ kind: "all" }, t("smart.all"));
+        }
+      },
+      commit: () => {
+        api
+          .deleteSavedView(view.id)
+          .then(refreshSavedViews)
+          .catch((e) => {
+            restore();
+            reportError(e);
+          });
+      },
+      revert: restore,
+    });
+  };
+
+  const savedViewMenu = (view: SavedView): MenuEntry[] => {
+    const list = savedViewsQuery.data ?? [];
+    const idx = list.findIndex((x) => x.id === view.id);
+    return [
+      {
+        icon: "settings",
+        label: t("savedViews.editAction"),
+        onClick: () => setSavedViewEditor({ view }),
+      },
+      {
+        icon: "pin",
+        label: view.pinned
+          ? t("savedViews.unpinAction")
+          : t("savedViews.pinAction"),
+        onClick: () => toggleSavedViewPinned(view),
+      },
+      ...(idx > 0
+        ? ([
+            {
+              icon: "arrow-up",
+              label: t("savedViews.moveUp"),
+              onClick: () => moveSavedView(view.id, -1),
+            },
+          ] as MenuEntry[])
+        : []),
+      ...(idx >= 0 && idx < list.length - 1
+        ? ([
+            {
+              icon: "arrow-down",
+              label: t("savedViews.moveDown"),
+              onClick: () => moveSavedView(view.id, 1),
+            },
+          ] as MenuEntry[])
+        : []),
+      {
+        icon: "check-all",
+        label: t("sidebar.markAllRead"),
+        onClick: () => markScopeAllRead({ kind: "savedView", value: view.id }),
+      },
+      { separator: true },
+      {
+        icon: "trash",
+        label: t("savedViews.deleteAction"),
+        danger: true,
+        onClick: () => deleteSavedViewWithUndo(view),
+      },
+    ];
   };
 
   const deleteTopicWithUndo = (topic: Topic) => {
@@ -953,6 +1129,124 @@ function Sidebar({
               active={briefingOpen}
               onClick={() => setBriefingOpen(true)}
             />
+
+            <div className="sb-section-title">
+              <span>{t("savedViews.sectionTitle")}</span>
+              <span className="sb-section-actions">
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  onClick={() => setSavedViewEditor({ view: null })}
+                  title={t("savedViews.newTitle")}
+                  aria-label={t("savedViews.newTitle")}
+                >
+                  <Icon name="plus" size={12} />
+                </button>
+              </span>
+            </div>
+            {(() => {
+              const savedViewRow = (sv: SavedView) => {
+                const active = isActive({ kind: "savedView", value: sv.id });
+                const unread = savedViewCountById.get(sv.id) ?? 0;
+                const iconName: IconName = isSavedViewIcon(sv.icon)
+                  ? sv.icon
+                  : "sparkle";
+                return (
+                  // biome-ignore lint/a11y/useSemanticElements: matches sidebar row accessibility pattern
+                  <div
+                    key={sv.id}
+                    className={`sb-item ${active ? "active" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-current={active || undefined}
+                    title={sv.queryText}
+                    onClick={() =>
+                      select(
+                        { kind: "savedView", value: sv.id },
+                        sv.name || t("smart.savedView"),
+                      )
+                    }
+                    onKeyDown={onActivate(() =>
+                      select(
+                        { kind: "savedView", value: sv.id },
+                        sv.name || t("smart.savedView"),
+                      ),
+                    )}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        kind: "savedView",
+                        view: sv,
+                      });
+                    }}
+                  >
+                    <span className="sb-ico">
+                      <Icon name={iconName} size={15} />
+                    </span>
+                    <span className="sb-label">{sv.name}</span>
+                    {showCounts && sv.pinned && unread > 0 && (
+                      <span className="sb-count">{unread}</span>
+                    )}
+                  </div>
+                );
+              };
+              if (
+                pinnedSavedViews.length === 0 &&
+                unpinnedSavedViews.length === 0
+              ) {
+                return (
+                  !savedViewsQuery.isLoading &&
+                  !savedViewsQuery.isError && (
+                    <button
+                      type="button"
+                      className="sb-topic-empty"
+                      onClick={() => setSavedViewEditor({ view: null })}
+                    >
+                      + {t("savedViews.emptyHint")}
+                    </button>
+                  )
+                );
+              }
+              return (
+                <>
+                  {pinnedSavedViews.map(savedViewRow)}
+                  {unpinnedSavedViews.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="sb-item"
+                        aria-expanded={showUnpinnedViews}
+                        onClick={() => setShowUnpinnedViews((v) => !v)}
+                      >
+                        <span className="sb-ico">
+                          <Icon
+                            name={
+                              showUnpinnedViews
+                                ? "chevron-down"
+                                : "chevron-right"
+                            }
+                            size={13}
+                          />
+                        </span>
+                        <span className="sb-label">
+                          {showUnpinnedViews
+                            ? t("savedViews.hideUnpinned", {
+                                count: unpinnedSavedViews.length,
+                              })
+                            : t("savedViews.showUnpinned", {
+                                count: unpinnedSavedViews.length,
+                              })}
+                        </span>
+                      </button>
+                      {showUnpinnedViews &&
+                        unpinnedSavedViews.map(savedViewRow)}
+                    </>
+                  )}
+                </>
+              );
+            })()}
 
             <div className="sb-section-title">
               <span>{t("topics.sectionTitle")}</span>
@@ -1362,12 +1656,26 @@ function Sidebar({
                 ? folderMenu(menu.folder)
                 : menu.kind === "topic"
                   ? topicMenu(menu.topic)
-                  : tagMenu(menu.tag)
+                  : menu.kind === "savedView"
+                    ? savedViewMenu(menu.view)
+                    : tagMenu(menu.tag)
           }
           onClose={() => setMenu(null)}
         />
       )}
       <Suspense fallback={null}>
+        {savedViewEditor && (
+          <SavedViewDialog
+            view={savedViewEditor.view ?? null}
+            initialQuery={savedViewEditor.initialQuery}
+            onSaved={(saved) => {
+              refreshSavedViews();
+              select({ kind: "savedView", value: saved.id }, saved.name);
+              onToast(t("savedViews.savedToast", { name: saved.name }));
+            }}
+            onClose={() => setSavedViewEditor(null)}
+          />
+        )}
         {topicEditor && (
           <TopicEditorDialog
             topic={topicEditor.topic ?? null}

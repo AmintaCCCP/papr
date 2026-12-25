@@ -1,0 +1,145 @@
+[
+  {
+    "id": "en-ai-engineering",
+    "lang": "en",
+    "title": "AI & Systems Engineering",
+    "description": "Frontier AI research blogs paired with deep software engineering essays.",
+    "folderName": "AI & Engineering",
+    "feedUrls": [
+      "https://openai.com/news/rss.xml",
+      "https://bair.berkeley.edu/blog/feed.xml",
+      "https://thegradient.pub/rss/",
+      "https://importai.substack.com/feed",
+      "https://blog.pragmaticengineer.com/rss/",
+      "https://blog.cloudflare.com/rss/"
+    ]
+  },
+  {
+    "id": "en-indie-programming",
+    "lang": "en",
+    "title": "Software Craft & Languages",
+    "description": "Official language blogs and thoughtful independent engineering writers.",
+    "folderName": "Programming",
+    "feedUrls": [
+      "https://blog.rust-lang.org/feed.xml",
+      "https://go.dev/blog/feed.atom",
+      "https://martinfowler.com/feed.atom",
+      "https://jvns.ca/atom.xml",
+      "https://overreacted.io/rss.xml",
+      "https://danluu.com/atom.xml"
+    ]
+  },
+  {
+    "id": "en-design-culture",
+    "lang": "en",
+    "title": "Design & Longform Culture",
+    "description": "Editorial essays, product design craft, and curious longform reading.",
+    "folderName": "Design & Culture",
+    "feedUrls": [
+      "https://www.smashingmagazine.com/feed/",
+      "https://www.nngroup.com/feed/rss/",
+      "https://web.dev/feed.xml",
+      "https://aeon.co/feed.rss",
+      "https://longreads.com/feed/",
+      "https://www.newyorker.com/feed/everything"
+    ]
+  },
+  {
+    "id": "en-science-business",
+    "lang": "en",
+    "title": "Science & Strategy",
+    "description": "Breakthrough science journalism alongside sharp technology strategy.",
+    "folderName": "Science & Strategy",
+    "feedUrls": [
+      "https://api.quantamagazine.org/feed/",
+      "https://www.nature.com/nature.rss",
+      "https://nautil.us/rss/all",
+      "https://stratechery.com/feed/",
+      "https://www.ben-evans.com/benedictevans?format=rss"
+    ]
+  },
+  {
+    "id": "zh-dev-craft",
+    "lang": "zh",
+    "title": "中文开发与技术博客",
+    "description": "精选中文独立技术博客与一线工程团队的深度实践。",
+    "folderName": "技术开发",
+    "feedUrls": [
+      "https://www.ruanyifeng.com/blog/atom.xml",
+      "https://coolshell.cn/feed",
+      "https://tech.meituan.com/feed/",
+      "https://blog.codingnow.com/atom.xml",
+      "https://hellogithub.com/rss",
+      "https://weekly.tw93.fun/rss.xml"
+    ]
+  },
+  {
+    "id": "zh-tech-news",
+    "lang": "zh",
+    "title": "中文科技与数字生活",
+    "description": "紧跟数码效率工具、科技趋势与互联网行业动态。",
+    "folderName": "科技资讯",
+    "feedUrls": [
+      "https://sspai.com/feed",
+      "https://www.ifanr.com/feed",
+      "https://www.solidot.org/index.rss",
+      "https://www.geekpark.net/rss",
+      "https://www.appinn.com/feed/"
+    ]
+  },
+  {
+    "id": "zh-design-reading",
+    "lang": "zh",
+    "title": "设计灵感与深度阅读",
+    "description": "界面设计、独立周刊与全球深度报道的安静阅读组合。",
+    "folderName": "设计与阅读",
+    "feedUrls": [
+      "https://anyway.fm/rss.xml",
+      "https://www.decohack.com/feed",
+      "https://wanqu.co/feed/",
+      "https://cn.nytimes.com/rss/news.xml",
+      "https://www.gcores.com/rss"
+    ]
+  },
+  {
+    "id": "ja-tech-dev",
+    "lang": "ja",
+    "title": "日本のエンジニア・テック定番",
+    "description": "開発者コミュニティと最新テックニュースをまとめてフォロー。",
+    "folderName": "テック・開発",
+    "feedUrls": [
+      "https://www.publickey1.jp/atom.xml",
+      "https://zenn.dev/feed",
+      "https://qiita.com/popular-items/feed",
+      "https://b.hatena.ne.jp/hotentry/it.rss",
+      "https://rss.itmedia.co.jp/rss/2.0/news_bursts.xml"
+    ]
+  },
+  {
+    "id": "ja-daily-news",
+    "lang": "ja",
+    "title": "デイリーニュース＆カルチャー",
+    "description": "主要ニュースからデザイン・ライフスタイルまで幅広くチェック。",
+    "folderName": "ニュース・暮らし",
+    "feedUrls": [
+      "https://www.nhk.or.jp/rss/news/cat0.xml",
+      "https://news.yahoo.co.jp/rss/topics/top-picks.xml",
+      "https://gigazine.net/news/rss_2.0/",
+      "https://wired.jp/feed/rss",
+      "https://coliss.com/feed"
+    ]
+  },
+  {
+    "id": "ja-game-life",
+    "lang": "ja",
+    "title": "ゲーム＆ライフスタイル",
+    "description": "ゲーム情報と日々の暮らしを豊かにする定番フィード。",
+    "folderName": "ゲーム・暮らし",
+    "feedUrls": [
+      "https://www.4gamer.net/rss/index.xml",
+      "https://b.hatena.ne.jp/hotentry/game.rss",
+      "https://www.lifehacker.jp/feed/index.xml",
+      "https://b.hatena.ne.jp/hotentry/life.rss"
+    ]
+  }
+]

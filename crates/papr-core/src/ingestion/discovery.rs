@@ -18,6 +18,43 @@ use serde::{Deserialize, Serialize};
 /// Tauri resource configuration is required.
 const DIRECTORY_JSON: &str = include_str!("../../resources/feed-directory.json");
 
+/// Curated multi-feed starter packs, embedded alongside the feed directory.
+const STARTER_PACKS_JSON: &str = include_str!("../../resources/starter-packs.json");
+
+/// Raw starter pack definition stored in `starter-packs.json`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StarterPack {
+    pub id: String,
+    pub lang: String,
+    pub title: String,
+    pub description: String,
+    pub folder_name: String,
+    pub feed_urls: Vec<String>,
+}
+
+/// Starter pack with its `feed_urls` resolved against `feed-directory.json`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedStarterPack {
+    pub id: String,
+    pub lang: String,
+    pub title: String,
+    pub description: String,
+    pub folder_name: String,
+    pub feeds: Vec<DirectoryEntry>,
+}
+
+/// Summary returned after one-click bulk subscribing to a starter pack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StarterPackSubscribeResult {
+    pub pack_id: String,
+    pub folder_id: i64,
+    pub added: usize,
+    pub skipped: usize,
+}
+
 /// One entry in the curated feed directory.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +124,63 @@ impl DiscoveryResult {
 /// asset, which is a build-time error rather than a runtime condition.
 pub fn directory() -> Vec<DirectoryEntry> {
     serde_json::from_str(DIRECTORY_JSON).expect("bundled feed-directory.json is valid JSON")
+}
+
+/// Parse the embedded starter packs JSON.
+pub fn raw_starter_packs() -> Vec<StarterPack> {
+    serde_json::from_str(STARTER_PACKS_JSON).expect("bundled starter-packs.json is valid JSON")
+}
+
+fn resolve_pack(
+    pack: &StarterPack,
+    by_url: &std::collections::HashMap<String, DirectoryEntry>,
+) -> ResolvedStarterPack {
+    let feeds = pack
+        .feed_urls
+        .iter()
+        .filter_map(|url| by_url.get(url).cloned())
+        .collect();
+    ResolvedStarterPack {
+        id: pack.id.clone(),
+        lang: pack.lang.clone(),
+        title: pack.title.clone(),
+        description: pack.description.clone(),
+        folder_name: pack.folder_name.clone(),
+        feeds,
+    }
+}
+
+/// Return curated starter packs for `lang` (by primary subtag), falling back
+/// to `"en"` when no packs are authored for the requested language.
+pub fn starter_packs(lang: &str) -> Vec<ResolvedStarterPack> {
+    let packs = raw_starter_packs();
+    let dir = directory();
+    let by_url: std::collections::HashMap<String, DirectoryEntry> =
+        dir.into_iter().map(|e| (e.feed_url.clone(), e)).collect();
+
+    let want = primary_lang(lang);
+    let want = if packs.iter().any(|p| primary_lang(&p.lang) == want) {
+        want
+    } else {
+        "en".to_string()
+    };
+
+    packs
+        .iter()
+        .filter(|p| primary_lang(&p.lang) == want)
+        .map(|p| resolve_pack(p, &by_url))
+        .collect()
+}
+
+/// Look up a single starter pack by its stable ID across all languages.
+pub fn find_starter_pack(pack_id: &str) -> Option<ResolvedStarterPack> {
+    let packs = raw_starter_packs();
+    let pack = packs.iter().find(|p| p.id == pack_id)?;
+    let by_url: std::collections::HashMap<String, DirectoryEntry> = directory()
+        .into_iter()
+        .map(|e| (e.feed_url.clone(), e))
+        .collect();
+    Some(resolve_pack(pack, &by_url))
 }
 
 /// The primary subtag of a BCP-47-ish language tag, lowercased: `"zh-CN"` and
@@ -524,5 +618,58 @@ mod tests {
                 url: "rsshub://github/trending/daily".to_string()
             })
         );
+    }
+
+    #[test]
+    fn starter_packs_reference_valid_unique_directory_urls_and_cover_locales() {
+        let dir = directory();
+        let valid_urls: std::collections::HashSet<&str> =
+            dir.iter().map(|e| e.feed_url.as_str()).collect();
+        let packs = raw_starter_packs();
+        assert!(!packs.is_empty());
+
+        let mut pack_ids = std::collections::HashSet::new();
+        for pack in &packs {
+            assert!(
+                pack_ids.insert(pack.id.as_str()),
+                "duplicate starter pack id: {}",
+                pack.id
+            );
+            assert!(
+                !pack.feed_urls.is_empty(),
+                "starter pack {} must have at least one feed",
+                pack.id
+            );
+            let mut seen_urls = std::collections::HashSet::new();
+            for url in &pack.feed_urls {
+                assert!(
+                    valid_urls.contains(url.as_str()),
+                    "starter pack {} references unknown feedUrl: {}",
+                    pack.id,
+                    url
+                );
+                assert!(
+                    seen_urls.insert(url.as_str()),
+                    "starter pack {} contains duplicate feedUrl: {}",
+                    pack.id,
+                    url
+                );
+            }
+        }
+
+        for lang in ["en", "zh", "ja"] {
+            let resolved = starter_packs(lang);
+            assert!(!resolved.is_empty(), "expected starter packs for {lang}");
+            for p in &resolved {
+                assert_eq!(p.lang, lang);
+                assert!(!p.feeds.is_empty());
+            }
+        }
+
+        // Locale subtag & unknown locale fallback to English
+        assert_eq!(starter_packs("zh-CN"), starter_packs("zh"));
+        assert_eq!(starter_packs("fr-FR"), starter_packs("en"));
+        assert!(find_starter_pack("en-ai-engineering").is_some());
+        assert!(find_starter_pack("non-existent-pack").is_none());
     }
 }

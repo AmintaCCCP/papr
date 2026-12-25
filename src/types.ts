@@ -780,7 +780,113 @@ export type ArticleQuery =
   | { kind: "feed"; value: number }
   | { kind: "folder"; value: number }
   | { kind: "tag"; value: number }
-  | { kind: "topic"; value: number };
+  | { kind: "topic"; value: number }
+  | { kind: "savedView"; value: number };
+
+export interface SavedView {
+  id: number;
+  name: string;
+  icon: string;
+  queryText: string;
+  searchMode: string;
+  sortOrder: number;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SavedViewInput {
+  name: string;
+  icon?: string | null;
+  queryText: string;
+  searchMode?: string | null;
+  pinned?: boolean | null;
+}
+
+export interface SavedViewValidation {
+  valid: boolean;
+  error: string | null;
+  suggestion: string | null;
+  invalidToken: string | null;
+  operatorCount: number;
+  freeTextTerms: number;
+}
+
+export interface SavedViewPreview {
+  validation: SavedViewValidation;
+  totalCount: number;
+  unreadCount: number;
+}
+
+export interface SavedViewCount {
+  id: number;
+  totalCount: number;
+  unreadCount: number;
+}
+
+export type CandidateLifecycleState = "emerging" | "continuing" | "cooling";
+
+export type CandidateTopicStatus =
+  "observing" | "promotable" | "promoted" | "dismissed";
+
+export interface CandidateSampleArticle {
+  articleId: number;
+  title: string;
+  feedTitle: string;
+  publishedAt: string | null;
+}
+
+export interface CandidateTopic {
+  id: number;
+  label: string;
+  normalizedLabel: string;
+  seedTags: string[];
+  hitCount: number;
+  consecutiveDays: number;
+  feedCount: number;
+  state: CandidateLifecycleState;
+  status: CandidateTopicStatus;
+  firstSeenDate: string;
+  lastSeenDate: string;
+  sampleArticles: CandidateSampleArticle[];
+}
+
+export interface CandidateTopicsResponse {
+  candidates: CandidateTopic[];
+  embeddingsEnabled: boolean;
+}
+
+export interface TrendScanReport {
+  scannedArticles: number;
+  clustersFound: number;
+  promotableCount: number;
+  embeddingsUsed: boolean;
+}
+
+export interface DirectoryEntry {
+  title: string;
+  feedUrl: string;
+  siteUrl: string;
+  category: string;
+  description: string;
+  lang: string;
+}
+
+export interface ResolvedStarterPack {
+  id: string;
+  lang: string;
+  title: string;
+  description: string;
+  folderName: string;
+  feeds: DirectoryEntry[];
+}
+
+export interface StarterPackSubscribeResult {
+  packId: string;
+  folderId: number;
+  added: number;
+  skipped: number;
+}
 
 export type MarkDirection = "above" | "below";
 

@@ -9,7 +9,7 @@ import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { importOpmlFile } from "../lib/opml";
 import { isMac } from "../lib/platform";
 import { reportError } from "../toast";
-import type { DiscoveryResult } from "../types";
+import type { DiscoveryResult, ResolvedStarterPack } from "../types";
 
 interface Props {
   onOpenExplore: () => void;
@@ -100,6 +100,40 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
     queryKey: ["directory", i18n.language],
     queryFn: () => api.searchFeedDirectory("", i18n.language),
     staleTime: Infinity,
+  });
+
+  const starterPacks = useQuery({
+    queryKey: ["starter-packs", i18n.language],
+    queryFn: () => api.listStarterPacks(i18n.language),
+    staleTime: Infinity,
+  });
+
+  const [pendingPackId, setPendingPackId] = useState<string | null>(null);
+  const subscribePack = useMutation({
+    mutationFn: (pack: ResolvedStarterPack) =>
+      api.subscribeStarterPack(pack.id, null),
+    onMutate: (pack) => setPendingPackId(pack.id),
+    onSuccess: (res, pack) => {
+      actions.refreshAfterBulk();
+      if (res.skipped > 0) {
+        onToast(
+          t("starterPacks.subscribedWithSkippedToast", {
+            title: pack.title,
+            added: res.added,
+            skipped: res.skipped,
+          }),
+        );
+      } else {
+        onToast(
+          t("starterPacks.subscribedToast", {
+            title: pack.title,
+            added: res.added,
+          }),
+        );
+      }
+    },
+    onError: (e) => reportError(e),
+    onSettled: () => setPendingPackId(null),
   });
 
   const entries = directory.data ?? [];
@@ -249,6 +283,66 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
           <div className="welcome-error" role="alert">
             {urlError}
           </div>
+        )}
+
+        {starterPacks.data && starterPacks.data.length > 0 && (
+          <section
+            className="welcome-section"
+            aria-labelledby="welcome-starter-packs-heading"
+          >
+            <h2
+              id="welcome-starter-packs-heading"
+              className="welcome-section-title"
+            >
+              {t("starterPacks.sectionTitle")}
+            </h2>
+            <p className="starter-packs-subtitle">
+              {t("starterPacks.sectionSubtitle")}
+            </p>
+            <div className="starter-packs-grid">
+              {starterPacks.data.map((pack) => {
+                const isPending = pendingPackId === pack.id;
+                return (
+                  <article key={pack.id} className="starter-pack-card">
+                    <div className="starter-pack-head">
+                      <h3 className="starter-pack-title">{pack.title}</h3>
+                      <span className="starter-pack-count">
+                        {t("starterPacks.feedCount", {
+                          count: pack.feeds.length,
+                        })}
+                      </span>
+                    </div>
+                    <p className="starter-pack-desc">{pack.description}</p>
+                    <div className="starter-pack-feeds">
+                      {pack.feeds.slice(0, 4).map((f) => (
+                        <span
+                          key={f.feedUrl}
+                          className="starter-pack-feed-pill"
+                        >
+                          {f.title}
+                        </span>
+                      ))}
+                      {pack.feeds.length > 4 && (
+                        <span className="starter-pack-feed-pill is-more">
+                          +{pack.feeds.length - 4}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="s-btn primary starter-pack-btn"
+                      disabled={pendingPackId !== null}
+                      onClick={() => subscribePack.mutate(pack)}
+                    >
+                      {isPending
+                        ? t("starterPacks.subscribing")
+                        : t("starterPacks.subscribePack")}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
         )}
 
         <section

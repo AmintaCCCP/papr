@@ -5,7 +5,6 @@
 //! quick actions. It is rebuilt after every refresh and on language change.
 
 use crate::db;
-use crate::models::ArticleQuery;
 use crate::scheduler;
 use crate::state::{AppState, TraySnapshot};
 use chrono::{NaiveDateTime, Utc};
@@ -191,7 +190,7 @@ fn handle_event(app: &AppHandle, event: MenuEvent) {
                         .write(|conn| {
                             let _ = db::mark_all_read(
                                 conn,
-                                &ArticleQuery::All,
+                                &papr_core::models::ArticleQuery::All,
                                 db::is_freshrss_connected(conn),
                             );
                         })

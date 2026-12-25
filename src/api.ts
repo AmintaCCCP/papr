@@ -21,6 +21,7 @@ import type {
   BriefingScheduleInput,
   BriefingSmtpConfig,
   BulkRetryResult,
+  CandidateTopicsResponse,
   CustomScriptConfig,
   CustomScriptListResponse,
   CustomScriptPreviewResponse,
@@ -60,6 +61,7 @@ import type {
   PodcastTranscriptResult,
   RefreshProgress,
   RelatedArticle,
+  ResolvedStarterPack,
   ReviewRating,
   RsshubCatalog,
   RsshubEngineInfo,
@@ -72,8 +74,14 @@ import type {
   RuleCondition,
   RulePreview,
   RuleRewrite,
+  SavedView,
+  SavedViewCount,
+  SavedViewInput,
+  SavedViewPreview,
+  SavedViewValidation,
   SearchMode,
   SmartCounts,
+  StarterPackSubscribeResult,
   Tag,
   TagSuggestion,
   Topic,
@@ -88,6 +96,7 @@ import type {
   TopicPreviewResult,
   TopicTimelineDay,
   TranslateEvent,
+  TrendScanReport,
   TriageCounts,
   TriageFilter,
   TriageProgressEvent,
@@ -1465,3 +1474,44 @@ export const mcpHttpStatus = () =>
 export const mcpHttpStart = (port: number | null, allowWrites: boolean) =>
   invoke<McpHttpServerStatus>("mcp_http_start", { port, allowWrites });
 export const mcpHttpStop = () => invoke<McpHttpServerStatus>("mcp_http_stop");
+
+// ── Saved Views (Smart Views & Query DSL) ──
+export const listSavedViews = () => invoke<SavedView[]>("list_saved_views");
+export const createSavedView = (input: SavedViewInput) =>
+  invoke<SavedView>("create_saved_view", { input });
+export const updateSavedView = (id: number, input: SavedViewInput) =>
+  invoke<SavedView>("update_saved_view", { id, input });
+export const deleteSavedView = (id: number) =>
+  invoke<void>("delete_saved_view", { id });
+export const reorderSavedViews = (ids: number[]) =>
+  invoke<void>("reorder_saved_views", { ids });
+export const validateSavedViewQuery = (queryText: string) =>
+  invoke<SavedViewValidation>("validate_saved_view_query", { queryText });
+export const previewSavedView = (queryText: string) =>
+  invoke<SavedViewPreview>("preview_saved_view", { queryText });
+export const listPinnedSavedViewCounts = () =>
+  invoke<SavedViewCount[]>("list_pinned_saved_view_counts");
+export const searchArticlesDsl = (queryText: string, limit = 10) =>
+  invoke<ArticleSummary[]>("search_articles_dsl", { queryText, limit });
+
+// ── Emerging Trends (Zero-LLM Local Candidate Topics) ──
+export const listCandidateTopics = () =>
+  invoke<CandidateTopicsResponse>("list_candidate_topics");
+export const scanCandidateTopics = () =>
+  invoke<TrendScanReport>("scan_candidate_topics");
+export const promoteCandidateTopic = (candidateId: number) =>
+  invoke<Topic>("promote_candidate_topic", { candidateId });
+export const dismissCandidateTopic = (candidateId: number) =>
+  invoke<void>("dismiss_candidate_topic", { candidateId });
+
+// ── Curated Starter Packs ──
+export const listStarterPacks = (lang: string) =>
+  invoke<ResolvedStarterPack[]>("list_starter_packs", { lang });
+export const subscribeStarterPack = (
+  packId: string,
+  folderId: number | null = null,
+) =>
+  invoke<StarterPackSubscribeResult>("subscribe_starter_pack", {
+    packId,
+    folderId,
+  });
