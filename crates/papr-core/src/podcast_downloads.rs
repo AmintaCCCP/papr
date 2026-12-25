@@ -829,4 +829,168 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn download_episode_handles_non_redirect_3xx_and_location_edge_cases() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{header, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        match req.uri().path() {
+                            "/r304" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r300" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::MULTIPLE_CHOICES)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302-missing" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302-tab" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(
+                                        header::LOCATION,
+                                        header::HeaderValue::from_bytes(b"/audio/\tbad.mp3")
+                                            .unwrap(),
+                                    )
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302-trimmed-utf8" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(
+                                        header::HeaderName::from_static("location"),
+                                        header::HeaderValue::from_bytes(
+                                            "  /audio/播客.mp3  ".as_bytes(),
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/audio/%E6%92%AD%E5%AE%A2.mp3" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "audio/mpeg")
+                                    .body(Full::new(Bytes::from_static(b"ID3utf8ok")))
+                                    .unwrap(),
+                            ),
+                            _ => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancelSignal::new();
+        let test_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+        let base = format!("http://cdn.example.test:{}", addr.port());
+
+        // 304 and 300 report HTTP 3xx rather than "missing Location".
+        for (idx, (path, expected)) in [("/r304", "HTTP 304"), ("/r300", "HTTP 300")]
+            .into_iter()
+            .enumerate()
+        {
+            let err = download_episode_to_cache_inner(
+                tmp.path(),
+                200 + idx as i64,
+                &format!("{base}{path}"),
+                Some("audio/mpeg"),
+                1024 * 1024,
+                Some(&test_client),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect_err(&format!("{path} must fail as non-2xx"))
+            .to_string();
+            assert!(
+                err.contains(expected),
+                "expected {expected} for {path}, got: {err}"
+            );
+            assert!(
+                !err.contains("missing Location"),
+                "{path} must not fail as missing Location: {err}"
+            );
+        }
+
+        // 302 missing Location or containing control char rejects cleanly.
+        for (idx, path) in ["/r302-missing", "/r302-tab"].into_iter().enumerate() {
+            let err = download_episode_to_cache_inner(
+                tmp.path(),
+                210 + idx as i64,
+                &format!("{base}{path}"),
+                Some("audio/mpeg"),
+                1024 * 1024,
+                Some(&test_client),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect_err(&format!("{path} must fail"))
+            .to_string();
+            assert!(
+                err.contains("podcast download redirect missing Location"),
+                "unexpected error for {path}: {err}"
+            );
+        }
+
+        // Trimmed lowercase UTF-8 Location header succeeds.
+        let (_, mime, len) = download_episode_to_cache_inner(
+            tmp.path(),
+            220,
+            &format!("{base}/r302-trimmed-utf8"),
+            Some("audio/mpeg"),
+            1024 * 1024,
+            Some(&test_client),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("trimmed UTF-8 Location redirect should succeed");
+        assert_eq!(mime.as_deref(), Some("audio/mpeg"));
+        assert_eq!(len, 9);
+
+        server.abort();
+    }
 }

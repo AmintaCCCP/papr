@@ -2538,6 +2538,21 @@ location.replace('/real?a=1')</script></html>";
         );
         assert_eq!(super::extract_redirect_location(&ctrl_headers), None);
 
+        // DEL (0x7f) is rejected by HeaderValue construction itself and can never
+        // pass through extract_redirect_location.
+        assert!(
+            HeaderValue::from_bytes(b"https://example.com/\x7fbad").is_err(),
+            "0x7f DEL must not be accepted as a valid HeaderValue"
+        );
+
+        // Invalid UTF-8 bytes (obs-text permitted by HeaderValue) -> None.
+        let mut bad_utf8_headers = HeaderMap::new();
+        bad_utf8_headers.insert(
+            reqwest::header::LOCATION,
+            HeaderValue::from_bytes(&[b'/', 0xff, 0xfe]).unwrap(),
+        );
+        assert_eq!(super::extract_redirect_location(&bad_utf8_headers), None);
+
         // Lowercase header name, surrounding whitespace, and UTF-8 path -> trimmed value.
         let mut ok_headers = HeaderMap::new();
         ok_headers.insert(
@@ -2903,6 +2918,344 @@ location.replace('/real?a=1')</script></html>";
             proxied_missing.contains("Redirect missing Location header"),
             "unexpected proxied missing Location error: {proxied_missing}"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn conditional_get_non_redirect_3xx_and_cross_origin_redirect_to_304() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{header, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        type SeenHeaders = Arc<Mutex<Vec<(String, bool, bool, bool)>>>;
+        let seen_headers: SeenHeaders = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_headers);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let has_inm = req.headers().contains_key(header::IF_NONE_MATCH);
+                            let has_ims = req.headers().contains_key(header::IF_MODIFIED_SINCE);
+                            let has_cookie = req.headers().contains_key(header::COOKIE);
+                            seen.lock()
+                                .unwrap()
+                                .push((path.clone(), has_inm, has_ims, has_cookie));
+
+                            match path.as_str() {
+                                "/r300" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::MULTIPLE_CHOICES)
+                                        .body(Full::new(Bytes::from_static(b"choices-body")))
+                                        .unwrap(),
+                                ),
+                                "/r305" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::USE_PROXY)
+                                        .body(Full::new(Bytes::from_static(b"use-proxy-body")))
+                                        .unwrap(),
+                                ),
+                                "/r306" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::from_u16(306).unwrap())
+                                        .body(Full::new(Bytes::from_static(b"unused-306-body")))
+                                        .unwrap(),
+                                ),
+                                "/cross-301-to-304" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::MOVED_PERMANENTLY)
+                                        .header(
+                                            header::LOCATION,
+                                            format!(
+                                                "http://other.example.test:{}/always-304",
+                                                addr.port()
+                                            ),
+                                        )
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/always-304" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_MODIFIED)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/cross-301-check-stripped" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::MOVED_PERMANENTLY)
+                                        .header(
+                                            header::LOCATION,
+                                            format!(
+                                                "http://other.example.test:{}/check-cond",
+                                                addr.port()
+                                            ),
+                                        )
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/check-cond" => {
+                                    if has_inm || has_ims {
+                                        Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::NOT_MODIFIED)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap(),
+                                        )
+                                    } else {
+                                        Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(
+                                                    b"<rss>fresh</rss>",
+                                                )))
+                                                .unwrap(),
+                                        )
+                                    }
+                                }
+                                _ => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+
+        // 300, 305, 306 without Location must return Fetched::Body cleanly.
+        for (path, expected) in [
+            ("/r300", b"choices-body".as_slice()),
+            ("/r305", b"use-proxy-body".as_slice()),
+            ("/r306", b"unused-306-body".as_slice()),
+        ] {
+            let url = format!("http://feed.example.test:{}{path}", addr.port());
+            match super::conditional_get(&client, &url, Some("\"v1\""), None)
+                .await
+                .unwrap_or_else(|e| panic!("conditional_get({path}) failed: {e}"))
+            {
+                super::Fetched::Body { bytes, .. } => assert_eq!(bytes, expected),
+                super::Fetched::NotModified { .. } => panic!("expected body for {path}"),
+            }
+        }
+
+        // Cross-origin 301 -> 304 strips conditional headers and preserves permanent_redirect.
+        let cross_304_url = format!("http://feed.example.test:{}/cross-301-to-304", addr.port());
+        let expected_target_304 = format!("http://other.example.test:{}/always-304", addr.port());
+        match super::conditional_get(
+            &client,
+            &cross_304_url,
+            Some("\"v1\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+        )
+        .await
+        .expect("cross-origin 301 -> 304 must succeed")
+        {
+            super::Fetched::NotModified { permanent_redirect } => {
+                assert_eq!(
+                    permanent_redirect.as_deref(),
+                    Some(expected_target_304.as_str())
+                );
+            }
+            super::Fetched::Body { .. } => panic!("expected Fetched::NotModified"),
+        }
+
+        // Cross-origin 301 -> endpoint checking conditional headers receives none.
+        let cross_check_url = format!(
+            "http://feed.example.test:{}/cross-301-check-stripped",
+            addr.port()
+        );
+        let expected_target_check = format!("http://other.example.test:{}/check-cond", addr.port());
+        match super::conditional_get(
+            &client,
+            &cross_check_url,
+            Some("\"v1\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+        )
+        .await
+        .expect("cross-origin 301 check must succeed")
+        {
+            super::Fetched::Body {
+                bytes,
+                permanent_redirect,
+                ..
+            } => {
+                assert_eq!(bytes, b"<rss>fresh</rss>");
+                assert_eq!(
+                    permanent_redirect.as_deref(),
+                    Some(expected_target_check.as_str())
+                );
+            }
+            super::Fetched::NotModified { .. } => {
+                panic!("conditional headers should have been stripped on cross-origin redirect")
+            }
+        }
+
+        let captured = seen_headers.lock().unwrap();
+        for target_path in ["/always-304", "/check-cond"] {
+            let entry = captured
+                .iter()
+                .find(|(p, _, _, _)| p == target_path)
+                .unwrap_or_else(|| panic!("missing request for {target_path}"));
+            assert!(!entry.1, "If-None-Match leaked to {target_path}");
+            assert!(!entry.2, "If-Modified-Since leaked to {target_path}");
+            assert!(!entry.3, "Cookie leaked to {target_path}");
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_get_and_conditional_get_handle_304_300_and_refuse_301_302() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{header, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        match req.uri().path() {
+                            "/r304" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r300" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::MULTIPLE_CHOICES)
+                                    .body(Full::new(Bytes::from_static(b"<choices/>")))
+                                    .unwrap(),
+                            ),
+                            "/r301" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::MOVED_PERMANENTLY)
+                                    .header(header::LOCATION, "/other")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(header::LOCATION, "/other")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            _ => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        // conditional_get_loopback: 304 -> NotModified.
+        match super::conditional_get_loopback(
+            &client,
+            &format!("{base}/r304"),
+            Some("\"v1\""),
+            None,
+        )
+        .await
+        .expect("loopback 304 must return NotModified")
+        {
+            super::Fetched::NotModified { permanent_redirect } => {
+                assert_eq!(permanent_redirect, None);
+            }
+            super::Fetched::Body { .. } => panic!("expected NotModified"),
+        }
+
+        // conditional_get_loopback & get_loopback: 300 passes through without redirect refusal.
+        match super::conditional_get_loopback(&client, &format!("{base}/r300"), None, None)
+            .await
+            .expect("loopback conditional 300 must not refuse redirect")
+        {
+            super::Fetched::Body { bytes, .. } => assert_eq!(bytes, b"<choices/>"),
+            super::Fetched::NotModified { .. } => panic!("expected Body"),
+        }
+        let (get_300, _, _) = super::get_loopback(&client, &format!("{base}/r300"))
+            .await
+            .expect("loopback get 300 must not refuse redirect");
+        assert_eq!(get_300, b"<choices/>");
+
+        // get_loopback: 304 passes through with empty body.
+        let (get_304, _, _) = super::get_loopback(&client, &format!("{base}/r304"))
+            .await
+            .expect("loopback get 304 must not refuse redirect");
+        assert!(get_304.is_empty());
+
+        // conditional_get_loopback & get_loopback: 301 and 302 are refused.
+        for path in ["/r301", "/r302"] {
+            let url = format!("{base}{path}");
+            let cond_err = match super::conditional_get_loopback(&client, &url, None, None).await {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("loopback conditional redirect must fail for {path}"),
+            };
+            assert!(
+                cond_err.contains("Loopback fetch refused redirect"),
+                "unexpected conditional_get_loopback error for {path}: {cond_err}"
+            );
+            let get_err = super::get_loopback(&client, &url)
+                .await
+                .expect_err("loopback get redirect must fail")
+                .to_string();
+            assert!(
+                get_err.contains("Loopback fetch refused redirect"),
+                "unexpected get_loopback error for {path}: {get_err}"
+            );
+        }
 
         server.abort();
     }
