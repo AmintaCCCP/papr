@@ -288,9 +288,9 @@
 [data-palette="frosted-bento"] .list,
 [data-palette="frosted-bento"] .reader,
 [data-palette="frosted-bento"] .ai-chat,
-[data-palette="frosted-bento"] .briefing,
-[data-palette="frosted-bento"] .highlights-view,
-[data-palette="frosted-bento"] .welcome {
+[data-palette="frosted-bento"] .briefing-view,
+[data-palette="frosted-bento"] .highlights-pane,
+[data-palette="frosted-bento"] .welcome-canvas {
   border-radius: 14px;
   border: 1px solid var(--bento-border);
   box-shadow: var(--bento-shadow);
@@ -329,6 +329,17 @@
 }
 
 [data-palette="frosted-bento"] .art.active {
+  background: var(--accent-soft);
+  box-shadow:
+    var(--bento-card-glow),
+    inset 0 0 0 1px var(--bento-border);
+}
+
+[data-palette="frosted-bento"] .topic-timeline-item {
+  border-radius: 10px;
+}
+
+[data-palette="frosted-bento"] .topic-timeline-item.active {
   background: var(--accent-soft);
   box-shadow:
     var(--bento-card-glow),

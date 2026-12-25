@@ -207,4 +207,60 @@ describe("einkMode state, clamping, persistence, and optical vars", () => {
     expect(css).toContain("grayscale(100%)");
     expect(css).not.toMatch(/filter:\s*blur\(/i);
   });
+
+  it("overrides every preset-private token from themePresets.css and declares ambient swatches in unconditional :root", () => {
+    const themeCss = readFileSync("src/themePresets.css", "utf8");
+    const einkCss = readFileSync("src/einkMode.css", "utf8");
+
+    const privateTokens = Array.from(
+      new Set(
+        themeCss.match(/--(?:wb|bento|botanical|nocturne)-[a-z0-9-]+/g) ?? [],
+      ),
+    ).sort();
+    expect(privateTokens.length).toBeGreaterThan(0);
+
+    for (const token of privateTokens) {
+      expect(
+        einkCss,
+        `src/einkMode.css is missing an override for ${token}`,
+      ).toMatch(new RegExp(`${token}\\s*:`));
+    }
+
+    const rootMatch = einkCss.match(/(?:^|\n):root\s*\{([\s\S]*?)\}/);
+    expect(
+      rootMatch,
+      "expected unconditional :root block in einkMode.css",
+    ).toBeTruthy();
+    const rootBody = rootMatch?.[1] ?? "";
+    expect(rootBody).toContain("--eink-swatch-window:");
+    expect(rootBody).toContain("--eink-swatch-sunlight:");
+    expect(rootBody).toContain("--eink-swatch-lamp:");
+
+    expect(einkCss).toMatch(/\.eink-switch-row\.is-muted/);
+    expect(einkCss).toContain(':root[data-eink="on"] .briefing-view');
+    expect(einkCss).toContain(':root[data-eink="on"] .highlights-pane');
+    expect(einkCss).toContain(':root[data-eink="on"] .welcome-canvas');
+    expect(einkCss).toContain(':root[data-eink="on"] .ai-chat');
+
+    // frosted-bento uses actual rendered container classes instead of stale names.
+    expect(themeCss).toContain('[data-palette="frosted-bento"] .briefing-view');
+    expect(themeCss).toContain(
+      '[data-palette="frosted-bento"] .highlights-pane',
+    );
+    expect(themeCss).toContain(
+      '[data-palette="frosted-bento"] .welcome-canvas',
+    );
+    expect(themeCss).toContain(
+      '[data-palette="frosted-bento"] .topic-timeline-item',
+    );
+    expect(themeCss).not.toMatch(
+      /\[data-palette="frosted-bento"\]\s+\.briefing(?![-\w])/,
+    );
+    expect(themeCss).not.toMatch(
+      /\[data-palette="frosted-bento"\]\s+\.highlights-view(?![-\w])/,
+    );
+    expect(themeCss).not.toMatch(
+      /\[data-palette="frosted-bento"\]\s+\.welcome(?![-\w])/,
+    );
+  });
 });

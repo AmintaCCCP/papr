@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
@@ -10,6 +10,16 @@ import type { DedupCleanupMode } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import { Row, Select, Slider, Toggle } from "./SettingsControls";
 
+function pickLocaleCopy(
+  lang: string,
+  copy: { en: string; zh: string; ja: string },
+): string {
+  const normalized = lang.toLowerCase();
+  if (normalized.startsWith("zh")) return copy.zh;
+  if (normalized.startsWith("ja")) return copy.ja;
+  return copy.en;
+}
+
 /** Dedicated Triage & Dedup settings section: AI triage thresholds,
  *  Interest Profile tag weights, and Smart Deduplication controls
  *  (`dedup_enabled` + `dedup_max_candidates`). */
@@ -18,7 +28,7 @@ export default function TriageDedupSettingsSection({
 }: {
   onToast: (m: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
 
   // ── Triage settings & interest profile ──
@@ -116,7 +126,10 @@ export default function TriageDedupSettingsSection({
    *  "clean expired" action must stay unavailable instead of guessing. */
   const [dedupRetentionKnown, setDedupRetentionKnown] = useState(true);
   const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
-  const [cleaningDigests, setCleaningDigests] = useState(false);
+  const [cleaningMode, setCleaningMode] = useState<DedupCleanupMode | null>(
+    null,
+  );
+  const cleaningDigests = cleaningMode !== null;
   const [confirmCleanupMode, setConfirmCleanupMode] =
     useState<DedupCleanupMode | null>(null);
   const savedDedupCap = useRef("");
@@ -139,7 +152,7 @@ export default function TriageDedupSettingsSection({
     queryFn: api.dedupDigestStats,
   });
 
-  useEffect(() => {
+  const loadDedupSettings = useCallback(() => {
     // Each key settles independently: one failed read must not leave the whole
     // section on fabricated defaults (a wrong retention window shown next to a
     // destructive "clean expired" button is worse than an unknown state).
@@ -151,7 +164,7 @@ export default function TriageDedupSettingsSection({
           return { ok: false as const, value: null };
         },
       );
-    Promise.all([
+    return Promise.all([
       settle(api.getSetting("dedup_enabled")),
       settle(api.getSetting("dedup_max_candidates")),
       settle(api.getSetting("dedup_retention_days")),
@@ -194,9 +207,13 @@ export default function TriageDedupSettingsSection({
       .finally(() => setDedupCapLoaded(true));
   }, []);
 
+  useEffect(() => {
+    void loadDedupSettings();
+  }, [loadDedupSettings]);
+
   const runDigestCleanup = async (mode: DedupCleanupMode) => {
     if (cleaningDigests) return;
-    setCleaningDigests(true);
+    setCleaningMode(mode);
     try {
       const opts =
         mode === "expired"
@@ -231,20 +248,28 @@ export default function TriageDedupSettingsSection({
     } catch (e) {
       reportError(e);
     } finally {
-      setCleaningDigests(false);
+      setCleaningMode(null);
     }
   };
 
   const digestStats = digestStatsQ.data;
-  const cleanupDesc =
-    digestStats && digestStats.total > 0
-      ? t("dedup.cleanupStats", {
-          total: digestStats.total,
-          unread: digestStats.unread,
-          protected: digestStats.protected,
-        })
-      : t("dedup.cleanupEmpty");
+  const cleanupDesc = digestStatsQ.isLoading
+    ? t("common.loading")
+    : digestStatsQ.isError
+      ? t("common.loadFailed")
+      : digestStats && digestStats.total > 0
+        ? t("dedup.cleanupStats", {
+            total: digestStats.total,
+            unread: digestStats.unread,
+            protected: digestStats.protected,
+          })
+        : t("dedup.cleanupEmpty");
   const hasDigests = (digestStats?.total ?? 0) > 0;
+  const cleaningLabel = pickLocaleCopy(i18n.language, {
+    en: "Cleaning…",
+    zh: "正在清理…",
+    ja: "クリーンアップ中…",
+  });
 
   return (
     <>
@@ -548,14 +573,18 @@ export default function TriageDedupSettingsSection({
             <button
               type="button"
               className="s-btn"
+              aria-busy={cleaningMode === "read"}
               disabled={cleaningDigests || !hasDigests}
               onClick={() => setConfirmCleanupMode("read")}
             >
-              {t("dedup.cleanReadBtn")}
+              {cleaningMode === "read"
+                ? cleaningLabel
+                : t("dedup.cleanReadBtn")}
             </button>
             <button
               type="button"
               className="s-btn"
+              aria-busy={cleaningMode === "expired"}
               disabled={
                 cleaningDigests ||
                 !hasDigests ||
@@ -564,18 +593,71 @@ export default function TriageDedupSettingsSection({
               }
               onClick={() => setConfirmCleanupMode("expired")}
             >
-              {t("dedup.cleanExpiredBtn")}
+              {cleaningMode === "expired"
+                ? cleaningLabel
+                : t("dedup.cleanExpiredBtn")}
             </button>
             <button
               type="button"
               className="s-btn danger"
+              aria-busy={cleaningMode === "all"}
               disabled={cleaningDigests || !hasDigests}
               onClick={() => setConfirmCleanupMode("all")}
             >
-              {t("dedup.cleanAllBtn")}
+              {cleaningMode === "all" ? cleaningLabel : t("dedup.cleanAllBtn")}
             </button>
           </div>
         </Row>
+        {digestStatsQ.isError && (
+          <div
+            role="alert"
+            className="settings-group-desc"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
+              marginTop: "6px",
+              color: "var(--danger)",
+            }}
+          >
+            <span>{t("common.loadFailed")}</span>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => void digestStatsQ.refetch()}
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
+        {dedupCapLoaded && !dedupRetentionKnown && (
+          <div
+            role="alert"
+            className="settings-group-desc"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
+              marginTop: "6px",
+              color: "var(--danger)",
+            }}
+          >
+            <span>
+              {pickLocaleCopy(i18n.language, {
+                en: "Could not load retention settings, so Clean expired is disabled to avoid removing the wrong digests.",
+                zh: "无法读取保留期配置，为避免误删摘要已暂时禁用「清理过期」。",
+                ja: "保持期間の設定を読み込めなかったため、誤削除を防ぐために「期限切れを削除」を無効にしています。",
+              })}
+            </span>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => void loadDedupSettings()}
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
       </div>
       {confirmCleanupMode && (
         <ConfirmDialog
@@ -590,9 +672,21 @@ export default function TriageDedupSettingsSection({
             confirmCleanupMode === "read"
               ? t("dedup.cleanReadConfirmMessage")
               : confirmCleanupMode === "expired"
-                ? t("dedup.cleanExpiredConfirmMessage", {
+                ? `${t("dedup.cleanExpiredConfirmMessage", {
                     days: dedupRetention,
-                  })
+                  })} ${
+                    dedupRetentionReadOnly
+                      ? pickLocaleCopy(i18n.language, {
+                          en: "Only read digests will be removed; unread digests are preserved.",
+                          zh: "当前仅清理已读摘要，未读摘要会保留。",
+                          ja: "現在は既読のダイジェストのみ削除され、未読は保持されます。",
+                        })
+                      : pickLocaleCopy(i18n.language, {
+                          en: "Includes unread expired digests as well.",
+                          zh: "当前包含未读在内的所有过期摘要。",
+                          ja: "未読を含むすべての期限切れダイジェストが対象です。",
+                        })
+                  }`
                 : t("dedup.cleanAllConfirmMessage")
           }
           confirmLabel={

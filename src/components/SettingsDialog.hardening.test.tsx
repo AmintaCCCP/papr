@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
 import "../i18n";
 import i18n from "../i18n";
 import type { Feed, Rule, RulePreview } from "../types";
@@ -31,6 +32,48 @@ const h = vi.hoisted(() => ({
     skippedUnchanged: true,
   })),
   cloudSyncDisconnect: vi.fn(async () => {}),
+  cloudSyncPickFolder: vi.fn<() => Promise<string | null>>(async () => null),
+  getPodcastAsrStatus: vi.fn(async () => ({
+    modelInstalled: false,
+    modelSizeBytes: 0,
+    modelPath: "",
+  })),
+  getPodcastAsrConfig: vi.fn(async () => ({
+    mode: "cloud" as const,
+    language: "auto",
+    cloudProvider: "openai" as const,
+    cloudBaseUrl: "https://api.openai.com/v1",
+    cloudModel: "whisper-1",
+    hasCloudApiKey: false,
+  })),
+  savePodcastAsrConfig: vi.fn(),
+  listPodcastDownloads: vi.fn<() => Promise<Array<Record<string, unknown>>>>(
+    async () => [],
+  ),
+  getArticle: vi.fn(),
+  engineStatus: vi.fn<
+    () => Promise<{
+      installed: boolean;
+      running: boolean;
+      info: Record<string, unknown> | null;
+    }>
+  >(async () => ({
+    installed: false,
+    running: false,
+    info: null,
+  })),
+  engineUninstall: vi.fn(async () => {}),
+  webServerStatus: vi.fn(async () => ({
+    running: false,
+    port: 14320,
+    token: "",
+    urls: [],
+    lanUrls: [],
+    pairCode: null,
+    pairCodeExpiresInSecs: null,
+  })),
+  webServerStart: vi.fn(async () => {}),
+  webServerStop: vi.fn(async () => {}),
   mobileWebStatus: vi.fn(async () => ({
     running: false,
     enabled: false,
@@ -68,6 +111,17 @@ vi.mock("../api", async (importOriginal) => {
     cloudSyncSave: h.cloudSyncSave,
     cloudSyncNow: h.cloudSyncNow,
     cloudSyncDisconnect: h.cloudSyncDisconnect,
+    cloudSyncPickFolder: h.cloudSyncPickFolder,
+    getPodcastAsrStatus: h.getPodcastAsrStatus,
+    getPodcastAsrConfig: h.getPodcastAsrConfig,
+    savePodcastAsrConfig: h.savePodcastAsrConfig,
+    listPodcastDownloads: h.listPodcastDownloads,
+    getArticle: h.getArticle,
+    engineStatus: h.engineStatus,
+    engineUninstall: h.engineUninstall,
+    webServerStatus: h.webServerStatus,
+    webServerStart: h.webServerStart,
+    webServerStop: h.webServerStop,
     mobileWebStatus: h.mobileWebStatus,
     syncStatus: h.syncStatus,
     listFeeds: h.listFeeds,
@@ -79,6 +133,10 @@ vi.mock("../api", async (importOriginal) => {
 
 vi.mock("../toast", () => ({
   reportError: h.reportError,
+  toast: {
+    show: vi.fn(),
+    error: vi.fn(),
+  },
 }));
 
 import SettingsDialog from "./SettingsDialog";
@@ -114,8 +172,16 @@ const SAMPLE_RULE: Rule = {
 };
 
 function renderSettings(
-  initialSection: "subscriptions" | "sync" | "filters",
+  initialSection:
+    | "appearance"
+    | "podcast"
+    | "subscriptions"
+    | "sync"
+    | "filters"
+    | "integrations"
+    | "parsers",
   feeds: Feed[] = [SAMPLE_FEED],
+  onClose: () => void = () => {},
 ) {
   h.listFeeds.mockResolvedValue(feeds);
   const qc = new QueryClient({
@@ -125,7 +191,7 @@ function renderSettings(
     <QueryClientProvider client={qc}>
       <SettingsDialog
         initialSection={initialSection}
-        onClose={() => {}}
+        onClose={onClose}
         onToast={() => {}}
         onAddFeed={() => {}}
         onOpenMarketplace={() => {}}
@@ -342,5 +408,201 @@ describe("SettingsDialog hardening", () => {
       expect(group2.textContent).toContain("sync timeout");
     });
     expect(h.reportError).not.toHaveBeenCalled();
+  });
+
+  it("shows E-Ink override banner in Appearance and disables E-Ink on click", async () => {
+    useEinkMode.getState().setEnabled(true);
+    try {
+      const view = renderSettings("appearance");
+      const banner = view.container.querySelector(
+        '[data-eink-override-banner="true"]',
+      );
+      expect(banner).toBeTruthy();
+
+      fireEvent.click(view.getByRole("button", { name: "Turn off E-Ink" }));
+      expect(useEinkMode.getState().enabled).toBe(false);
+      expect(
+        view.container.querySelector('[data-eink-override-banner="true"]'),
+      ).toBeNull();
+    } finally {
+      applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
+      useEinkMode.setState({ ...DEFAULT_EINK_STATE });
+    }
+  });
+
+  it("rolls back Podcast ASR save failures with alert + retry and resolves real cached episode titles", async () => {
+    h.savePodcastAsrConfig.mockRejectedValueOnce(new Error("asr disk error"));
+    h.listPodcastDownloads.mockResolvedValueOnce([
+      {
+        articleId: 505,
+        url: "https://cdn.example.com/ep505.mp3",
+        filePath: "/cache/ep505.mp3",
+        status: "completed",
+        downloadedBytes: 1024,
+        totalBytes: 1024,
+      },
+    ]);
+    h.getArticle.mockResolvedValueOnce({
+      id: 505,
+      title: "Episode 505: Deep Dive into SQLite",
+    });
+
+    const view = renderSettings("podcast");
+    await waitFor(() => {
+      expect(view.getByText("Episode 505: Deep Dive into SQLite")).toBeTruthy();
+    });
+
+    const baseUrlInput = view.getByDisplayValue("https://api.openai.com/v1");
+    fireEvent.change(baseUrlInput, {
+      target: { value: "https://broken.example.com/v1" },
+    });
+    fireEvent.blur(baseUrlInput);
+
+    await waitFor(() => {
+      const alert = view.getByRole("alert");
+      expect(alert.textContent).toContain("asr disk error");
+    });
+    expect(h.reportError).toHaveBeenCalledTimes(1);
+
+    h.savePodcastAsrConfig.mockResolvedValueOnce({
+      mode: "cloud",
+      language: "auto",
+      cloudProvider: "openai",
+      cloudBaseUrl: "https://broken.example.com/v1",
+      cloudModel: "whisper-1",
+      hasCloudApiKey: false,
+    });
+    fireEvent.click(view.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(h.savePodcastAsrConfig).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("blurs focused integration inputs on Escape, picks Obsidian vault folder, shows CustomEditor reasons, and uses common.edit", async () => {
+    const integrationsBlob = JSON.stringify({
+      useAiSummary: false,
+      builtins: {
+        obsidian: { enabled: true, vaultPath: "/old/vault" },
+      },
+      customs: [
+        {
+          id: "c1",
+          name: "My Hook",
+          kind: "webhook",
+          enabled: true,
+          method: "POST",
+          url: "https://example.com/hook",
+        },
+      ],
+    });
+    h.getSetting.mockImplementation(async (k) =>
+      k === "integrations" ? integrationsBlob : null,
+    );
+    h.cloudSyncPickFolder.mockResolvedValueOnce("/Users/alice/ObsidianVault");
+
+    const onClose = vi.fn();
+    const view = renderSettings("integrations", [SAMPLE_FEED], onClose);
+
+    // Custom integration edit button uses common.edit ("Edit")
+    const editBtn = await view.findByRole("button", { name: "Edit" });
+    expect(editBtn.getAttribute("title")).toBe("Edit");
+
+    // CustomEditor shows inline validation reasons when required fields are missing
+    fireEvent.click(
+      view.getByRole("button", {
+        name: i18n.t("settings.integrations.addCustom"),
+      }),
+    );
+    const editor = view.container.querySelector(".integ-editor") as HTMLElement;
+    expect(editor).toBeTruthy();
+    const alert = await within(editor).findByRole("alert");
+    expect(alert.textContent).toContain("Name is required");
+    expect(alert.textContent).toContain("Webhook URL is required");
+    fireEvent.click(within(editor).getByRole("button", { name: "Cancel" }));
+
+    // Open Obsidian card and pick folder
+    const obsidianCard = view.getByText("Obsidian").closest(".integ-card");
+    expect(obsidianCard).toBeTruthy();
+    fireEvent.click(
+      within(obsidianCard as HTMLElement).getByTitle("Configure"),
+    );
+    fireEvent.click(
+      within(obsidianCard as HTMLElement).getByRole("button", {
+        name: "Choose folder…",
+      }),
+    );
+    await waitFor(() => {
+      expect(h.cloudSyncPickFolder).toHaveBeenCalledTimes(1);
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "integrations",
+        expect.stringContaining("/Users/alice/ObsidianVault"),
+      );
+    });
+
+    // Focus Obsidian input, edit without blurring, press Escape -> commits before closing
+    const vaultInput = within(obsidianCard as HTMLElement).getByRole(
+      "textbox",
+    ) as HTMLInputElement;
+    vaultInput.focus();
+    fireEvent.change(vaultInput, { target: { value: "/edited/before-esc" } });
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(h.setSetting).toHaveBeenCalledWith(
+      "integrations",
+      expect.stringContaining("/edited/before-esc"),
+    );
+  });
+
+  it("confirms RSSHub engine uninstall and rejects invalid Mobile Web ports with an alert", async () => {
+    h.engineStatus.mockResolvedValueOnce({
+      installed: true,
+      running: false,
+      info: {
+        rsshubVersion: "1.0.0",
+        bunVersion: "1.2.0",
+        flavor: "standard",
+      },
+    });
+    const view1 = renderSettings("parsers");
+    const uninstallBtn = await view1.findByRole("button", {
+      name: i18n.t("settings.rsshub.engineUninstall"),
+    });
+    fireEvent.click(uninstallBtn);
+    const confirmDialog = await view1.findByRole("alertdialog");
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(h.engineUninstall).not.toHaveBeenCalled();
+
+    fireEvent.click(uninstallBtn);
+    const confirmDialog2 = await view1.findByRole("alertdialog");
+    fireEvent.click(
+      within(confirmDialog2).getByRole("button", {
+        name: i18n.t("settings.rsshub.engineUninstall"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.engineUninstall).toHaveBeenCalledTimes(1);
+    });
+    cleanup();
+
+    h.webServerStart.mockClear();
+    const view2 = renderSettings("sync");
+    const portInput = (await view2.findByLabelText(
+      i18n.t("settings.sync.mobileWebPort"),
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(h.webServerStatus).toHaveBeenCalled();
+    });
+    fireEvent.change(portInput, { target: { value: "80" } });
+    fireEvent.click(
+      view2.getByRole("button", {
+        name: i18n.t("settings.sync.mobileWebStart"),
+      }),
+    );
+    const alert = await view2.findByRole("alert");
+    expect(alert.textContent).toContain("1024");
+    expect(h.webServerStart).not.toHaveBeenCalled();
   });
 });

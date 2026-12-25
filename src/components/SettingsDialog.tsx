@@ -13,6 +13,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useEinkMode } from "../einkMode";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -143,6 +144,25 @@ interface Props {
   onOpenFeedHealth?: () => void;
 }
 
+function pickLocaleCopy(
+  lang: string,
+  copy: { en: string; zh: string; ja: string },
+): string {
+  const normalized = lang.toLowerCase();
+  if (normalized.startsWith("zh")) return copy.zh;
+  if (normalized.startsWith("ja")) return copy.ja;
+  return copy.en;
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /** The app version read from the Tauri bundle config at runtime, cached so the
  *  one IPC round-trip is shared between the sidebar footer and the About pane.
  *  Sourcing it live keeps the displayed version from drifting out of sync with
@@ -203,6 +223,14 @@ export default function SettingsDialog({
       );
     const unregisterEscape = registerOverlayEscape(() => {
       if (hasNestedModal()) return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        windowRef.current?.contains(active) &&
+        (active.tagName === "INPUT" || active.tagName === "TEXTAREA")
+      ) {
+        active.blur();
+      }
       onClose();
     });
     const onKey = (e: KeyboardEvent) => {
@@ -838,6 +866,8 @@ function AppearanceSection() {
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
   const resolvedMode = resolveMode(mode);
+  const einkEnabled = useEinkMode((s) => s.enabled);
+  const setEinkEnabled = useEinkMode((s) => s.setEnabled);
 
   return (
     <>
@@ -860,6 +890,45 @@ function AppearanceSection() {
         <h3 className="settings-group-title">
           {t("settings.appearance.theme")}
         </h3>
+        {einkEnabled && (
+          <div
+            role="status"
+            data-eink-override-banner="true"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+              padding: "10px 12px",
+              marginBottom: "12px",
+              borderRadius: "8px",
+              border: "1px solid var(--hair-strong)",
+              background: "var(--panel)",
+              fontSize: "12.5px",
+              color: "var(--ink-2)",
+            }}
+          >
+            <span>
+              {pickLocaleCopy(i18n.language, {
+                en: "E-Ink mode is currently enabled and overrides theme colors and light/dark appearance. Your selections are still saved for when E-Ink is turned off.",
+                zh: "墨水屏模式当前已开启，正在覆盖主题配色与明暗外观。您仍可修改偏好，关闭墨水屏后立即生效。",
+                ja: "現在 E-Ink モードが有効なため、テーマ配色とライト/ダーク外観を上書きしています。変更は保存され、E-Ink をオフにすると反映されます。",
+              })}
+            </span>
+            <button
+              type="button"
+              className="s-btn"
+              style={{ flexShrink: 0 }}
+              onClick={() => setEinkEnabled(false)}
+            >
+              {pickLocaleCopy(i18n.language, {
+                en: "Turn off E-Ink",
+                zh: "关闭墨水屏",
+                ja: "E-Ink をオフ",
+              })}
+            </button>
+          </div>
+        )}
         <p className="theme-gallery-desc">
           {t("settings.appearance.paletteDesc")}
         </p>
@@ -1300,7 +1369,7 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
 /* ── podcast / listen-and-read ───────────────────────────── */
 
 function PodcastSection() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
@@ -1357,9 +1426,59 @@ function PodcastSection() {
     setQuotaError(null);
   }, [activeQuotaMb]);
 
-  const completedDownloads = podcastDownloads.filter(
-    (item) => item.status === "completed",
+  const completedDownloads = useMemo(
+    () => podcastDownloads.filter((item) => item.status === "completed"),
+    [podcastDownloads],
   );
+  const completedDownloadIdsKey = useMemo(
+    () => completedDownloads.map((item) => item.articleId).join(","),
+    [completedDownloads],
+  );
+  const [episodeTitles, setEpisodeTitles] = useState<Record<number, string>>(
+    {},
+  );
+  const fetchedEpisodeIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    if (typeof api.getArticle !== "function" || !completedDownloadIdsKey)
+      return;
+    const missingIds = completedDownloadIdsKey
+      .split(",")
+      .map((s) => Number(s))
+      .filter(
+        (id) => Number.isFinite(id) && !fetchedEpisodeIdsRef.current.has(id),
+      );
+    if (missingIds.length === 0) return;
+
+    let cancelled = false;
+    void Promise.all(
+      missingIds.map(async (articleId) => {
+        try {
+          const article = await api.getArticle(articleId);
+          const title = article?.title?.trim();
+          return title ? ([articleId, title] as const) : null;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      for (const id of missingIds) {
+        fetchedEpisodeIdsRef.current.add(id);
+      }
+      const updates: Record<number, string> = {};
+      for (const entry of entries) {
+        if (entry) updates[entry[0]] = entry[1];
+      }
+      if (Object.keys(updates).length > 0) {
+        setEpisodeTitles((prev) => ({ ...prev, ...updates }));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [completedDownloadIdsKey]);
   const totalCachedBytes = completedDownloads.reduce(
     (sum, item) => sum + (item.totalBytes ?? item.downloadedBytes ?? 0),
     0,
@@ -1430,6 +1549,20 @@ function PodcastSection() {
   const [cloudKeyDirty, setCloudKeyDirty] = useState(false);
   const [showCloudKey, setShowCloudKey] = useState(false);
   const [savingAsr, setSavingAsr] = useState(false);
+  const [asrSaveError, setAsrSaveError] = useState<string | null>(null);
+  const [lastFailedAsrPayload, setLastFailedAsrPayload] = useState<Partial<{
+    mode: "local" | "cloud";
+    language: string;
+    cloudProvider: "doubao" | "siliconflow" | "groq" | "openai" | "custom";
+    cloudBaseUrl: string;
+    cloudModel: string;
+    cloudApiKey: string;
+  }> | null>(null);
+  const [cloudKeySavedNotice, setCloudKeySavedNotice] = useState(false);
+  const [cloudCheckResult, setCloudCheckResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const modelDownload = usePodcastAsr((s) => s.modelDownload);
   const downloadingModel = modelDownload.downloading;
   const downloadStage = modelDownload.stage;
@@ -1474,11 +1607,21 @@ function PodcastSection() {
       cloudApiKey: string;
     }>,
   ) => {
+    const prevPrefs = {
+      podcastAsrMode: prefs.podcastAsrMode,
+      podcastAsrLanguage: prefs.podcastAsrLanguage,
+      podcastAsrCloudProvider: prefs.podcastAsrCloudProvider,
+    };
+    const prevCachedConfig = qc.getQueryData<PodcastAsrConfig>([
+      "podcast-asr-config",
+    ]);
     const mode = next.mode ?? activeMode;
     const language = next.language ?? activeLanguage;
     const cloudProvider = next.cloudProvider ?? activeProvider;
     const baseUrl = next.cloudBaseUrl ?? cloudBaseUrl;
     const model = next.cloudModel ?? cloudModel;
+    setAsrSaveError(null);
+    setLastFailedAsrPayload(null);
     setPref({
       podcastAsrMode: mode,
       podcastAsrLanguage: language,
@@ -1513,13 +1656,77 @@ function PodcastSection() {
       });
       qc.setQueryData(["podcast-asr-config"], saved);
       if (next.cloudApiKey !== undefined) {
+        const hadKey = next.cloudApiKey.trim().length > 0;
         setCloudApiKey("");
         setCloudKeyDirty(false);
+        setCloudKeySavedNotice(hadKey);
+        if (hadKey) {
+          toast.show(
+            pickLocaleCopy(i18n.language, {
+              en: "API key saved",
+              zh: "API 密钥已保存",
+              ja: "API キーを保存しました",
+            }),
+          );
+        }
       }
-    } catch {
-      // Non-fatal in mock/offline tests; localStorage prefs remain updated.
+    } catch (err) {
+      setPref(prevPrefs);
+      if (prevCachedConfig !== undefined) {
+        qc.setQueryData(["podcast-asr-config"], prevCachedConfig);
+      }
+      reportError(err);
+      setAsrSaveError(errorText(err));
+      setLastFailedAsrPayload(next);
     } finally {
       setSavingAsr(false);
+    }
+  };
+
+  const validateCloudAsrConfig = () => {
+    const trimmedUrl = (cloudBaseUrl || activePreset.baseUrl || "").trim();
+    const trimmedModel = (cloudModel || activePreset.defaultModel || "").trim();
+    const hasKey =
+      Boolean(asrConfig?.hasCloudApiKey) || cloudApiKey.trim().length > 0;
+    const issues: string[] = [];
+    if (!trimmedUrl || !isValidHttpUrl(trimmedUrl)) {
+      issues.push(
+        pickLocaleCopy(i18n.language, {
+          en: "Base URL must be a valid http:// or https:// address",
+          zh: "Base URL 需为有效的 http:// 或 https:// 地址",
+          ja: "Base URL は有効な http:// または https:// アドレスである必要があります",
+        }),
+      );
+    }
+    if (!trimmedModel) {
+      issues.push(
+        pickLocaleCopy(i18n.language, {
+          en: "Model name is required",
+          zh: "请填写模型名称",
+          ja: "モデル名を入力してください",
+        }),
+      );
+    }
+    if (!hasKey) {
+      issues.push(
+        pickLocaleCopy(i18n.language, {
+          en: "API key is missing",
+          zh: "尚未配置 API 密钥",
+          ja: "API キーが未設定です",
+        }),
+      );
+    }
+    if (issues.length > 0) {
+      setCloudCheckResult({ ok: false, message: issues.join("；") });
+    } else {
+      setCloudCheckResult({
+        ok: true,
+        message: pickLocaleCopy(i18n.language, {
+          en: "Cloud transcription configuration looks valid.",
+          zh: "云端转写配置完整，可正常使用。",
+          ja: "クラウド文字起こし設定は有効です。",
+        }),
+      });
     }
   };
 
@@ -1847,6 +2054,82 @@ function PodcastSection() {
                 </button>
               </div>
             </Row>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "10px",
+                flexWrap: "wrap",
+                marginTop: "8px",
+              }}
+            >
+              <button
+                type="button"
+                className="s-btn"
+                onClick={validateCloudAsrConfig}
+              >
+                {pickLocaleCopy(i18n.language, {
+                  en: "Check configuration",
+                  zh: "校验配置",
+                  ja: "設定を確認",
+                })}
+              </button>
+              {cloudKeySavedNotice && (
+                <span
+                  role="status"
+                  style={{ fontSize: "12px", color: "var(--success)" }}
+                >
+                  {pickLocaleCopy(i18n.language, {
+                    en: "API key saved",
+                    zh: "API 密钥已保存",
+                    ja: "API キーを保存しました",
+                  })}
+                </span>
+              )}
+              {cloudCheckResult && (
+                <span
+                  role={cloudCheckResult.ok ? "status" : "alert"}
+                  style={{
+                    fontSize: "12px",
+                    color: cloudCheckResult.ok
+                      ? "var(--success)"
+                      : "var(--danger)",
+                  }}
+                >
+                  {cloudCheckResult.message}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+        {asrSaveError && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "10px",
+              marginTop: "10px",
+              padding: "8px 12px",
+              borderRadius: "8px",
+              border: "1px solid var(--danger-line)",
+              background: "var(--danger-soft)",
+              color: "var(--danger)",
+              fontSize: "12.5px",
+            }}
+          >
+            <span>{asrSaveError}</span>
+            {lastFailedAsrPayload && (
+              <button
+                type="button"
+                className="s-btn"
+                disabled={savingAsr}
+                onClick={() => void persistAsrConfig(lastFailedAsrPayload)}
+              >
+                {t("common.retry")}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1983,9 +2266,10 @@ function PodcastSection() {
                   >
                     <div className="settings-podcast-cache-meta">
                       <span className="settings-podcast-cache-title">
-                        {t("settings.podcast.cacheEpisodeFallback", {
-                          id: item.articleId,
-                        })}
+                        {episodeTitles[item.articleId] ||
+                          t("settings.podcast.cacheEpisodeFallback", {
+                            id: item.articleId,
+                          })}
                       </span>
                       <span
                         className="settings-podcast-cache-sub"
@@ -2466,8 +2750,9 @@ function useEngineUpdateResult(): EngineUpdateResult {
 }
 
 function RsshubEngineGroup() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
   const status = useQuery({
     queryKey: ["rsshub-engine"],
     queryFn: api.engineStatus,
@@ -2635,8 +2920,9 @@ function RsshubEngineGroup() {
                 type="button"
                 className="icon-btn"
                 title={t("settings.rsshub.engineUninstall")}
+                aria-label={t("settings.rsshub.engineUninstall")}
                 disabled={busy}
-                onClick={uninstall}
+                onClick={() => setConfirmUninstall(true)}
               >
                 <Icon name="trash" size={13} />
               </button>
@@ -2716,6 +3002,22 @@ function RsshubEngineGroup() {
           )}
         </Row>
       )}
+      {confirmUninstall && (
+        <ConfirmDialog
+          title={t("settings.rsshub.engineUninstall")}
+          message={pickLocaleCopy(i18n.language, {
+            en: "Uninstall the local RSSHub engine? You can reinstall it later from Settings.",
+            zh: "确定要卸载本地 RSSHub 引擎吗？之后可随时在设置中重新安装。",
+            ja: "ローカル RSSHub エンジンをアンインストールしますか？後から設定で再インストールできます。",
+          })}
+          confirmLabel={t("settings.rsshub.engineUninstall")}
+          onConfirm={() => {
+            setConfirmUninstall(false);
+            void uninstall();
+          }}
+          onClose={() => setConfirmUninstall(false)}
+        />
+      )}
     </div>
   );
 }
@@ -2778,8 +3080,9 @@ function useWebxtractUpdateResult(): WebxtractUpdateResult {
 }
 
 function WebxtractEngineGroup() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
   const status = useQuery({
     queryKey: ["webxtract-engine"],
     queryFn: api.webxtractEngineStatus,
@@ -2955,7 +3258,7 @@ function WebxtractEngineGroup() {
                 title={t("settings.webxtract.uninstall")}
                 aria-label={t("settings.webxtract.uninstall")}
                 disabled={busy}
-                onClick={uninstall}
+                onClick={() => setConfirmUninstall(true)}
               >
                 <Icon name="trash" size={13} />
               </button>
@@ -2992,6 +3295,22 @@ function WebxtractEngineGroup() {
       >
         <Toggle checked={cnMirror} disabled={busy} onChange={toggleCnMirror} />
       </Row>
+      {confirmUninstall && (
+        <ConfirmDialog
+          title={t("settings.webxtract.uninstall")}
+          message={pickLocaleCopy(i18n.language, {
+            en: "Uninstall the local Webxtract engine? You can reinstall it later from Settings.",
+            zh: "确定要卸载本地 Webxtract 引擎吗？之后可随时在设置中重新安装。",
+            ja: "ローカル Webxtract エンジンをアンインストールしますか？後から設定で再インストールできます。",
+          })}
+          confirmLabel={t("settings.webxtract.uninstall")}
+          onConfirm={() => {
+            setConfirmUninstall(false);
+            void uninstall();
+          }}
+          onClose={() => setConfirmUninstall(false)}
+        />
+      )}
     </div>
   );
 }
@@ -3005,13 +3324,14 @@ function formatCountdown(totalSecs: number): string {
 }
 
 export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const webStatus = useQuery({
     queryKey: ["web-server-status"],
     queryFn: api.webServerStatus,
   });
   const [portInput, setPortInput] = useState("14320");
+  const [portError, setPortError] = useState<string | null>(null);
   const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
   const [busy, setBusy] = useState(false);
   const [refreshingQr, setRefreshingQr] = useState(false);
@@ -3109,18 +3429,36 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   }, [accessUrl]);
 
   const toggleServer = async () => {
+    if (!running) {
+      const trimmed = portInput.trim();
+      const parsed = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : NaN;
+      if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 65535) {
+        setPortError(
+          pickLocaleCopy(i18n.language, {
+            en: "Port must be an integer between 1024 and 65535.",
+            zh: "端口必须为 1024–65535 之间的整数。",
+            ja: "ポート番号は 1024〜65535 の整数で指定してください。",
+          }),
+        );
+        return;
+      }
+      setPortError(null);
+      setBusy(true);
+      try {
+        await api.webServerStart(parsed);
+      } catch (e) {
+        reportError(e);
+      } finally {
+        await qc.invalidateQueries({ queryKey: ["web-server-status"] });
+        setBusy(false);
+      }
+      return;
+    }
+
+    setPortError(null);
     setBusy(true);
     try {
-      if (running) {
-        await api.webServerStop();
-      } else {
-        const parsed = parseInt(portInput, 10);
-        const validPort =
-          Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535
-            ? parsed
-            : 14320;
-        await api.webServerStart(validPort);
-      }
+      await api.webServerStop();
     } catch (e) {
       reportError(e);
     } finally {
@@ -3225,7 +3563,10 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             max={65535}
             disabled={running || busy}
             value={portInput}
-            onChange={(e) => setPortInput(e.target.value)}
+            onChange={(e) => {
+              setPortInput(e.target.value);
+              if (portError) setPortError(null);
+            }}
           />
         </label>
         <button
@@ -3254,6 +3595,19 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
           </button>
         )}
       </div>
+
+      {portError && (
+        <div
+          role="alert"
+          style={{
+            marginTop: 8,
+            fontSize: 12,
+            color: "var(--danger)",
+          }}
+        >
+          {portError}
+        </div>
+      )}
 
       {running && accessUrl && (
         <div
@@ -4697,10 +5051,12 @@ function IntegrationsSection() {
                 </div>
               </div>
               <div className="actions">
+                {/* Use common.edit (not common.rename) because this opens the full connector editor. */}
                 <button
                   type="button"
                   className="icon-btn"
-                  title={t("common.rename")}
+                  title={t("common.edit")}
+                  aria-label={t("common.edit")}
                   onClick={() => setEditing(c)}
                 >
                   <Icon name="settings" size={13} />
@@ -4767,11 +5123,70 @@ function BuiltinCard({
   onChange: (cfg: BuiltinConfig) => void;
   onIconChange: (icon: string | undefined) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const meta = BUILTIN_META[idKey];
   const ready = builtinReady(idKey, cfg);
   const [open, setOpen] = useState(false);
+  const [checkResult, setCheckResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const hasImage = resolveIntegrationIcon(cfg.icon, meta.icon).kind === "image";
+
+  const pickObsidianVault = async () => {
+    try {
+      const picked = await api.cloudSyncPickFolder();
+      if (picked) {
+        onChange({ ...cfg, vaultPath: picked });
+        setCheckResult(null);
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const checkBuiltinConfig = () => {
+    const issues: string[] = [];
+    if (!builtinReady(idKey, cfg)) {
+      issues.push(
+        pickLocaleCopy(i18n.language, {
+          en: "Required fields are incomplete.",
+          zh: "必填项尚未填写完整。",
+          ja: "必須項目が未入力です。",
+        }),
+      );
+    }
+    if (cfg.apiUrl?.trim() && !isValidHttpUrl(cfg.apiUrl)) {
+      issues.push(
+        pickLocaleCopy(i18n.language, {
+          en: "API URL must start with http:// or https://.",
+          zh: "API URL 需以 http:// 或 https:// 开头。",
+          ja: "API URL は http:// または https:// で始まる必要があります。",
+        }),
+      );
+    }
+    if (cfg.endpoint?.trim() && !isValidHttpUrl(cfg.endpoint)) {
+      issues.push(
+        pickLocaleCopy(i18n.language, {
+          en: "Server URL must start with http:// or https://.",
+          zh: "服务地址需以 http:// 或 https:// 开头。",
+          ja: "サーバー URL は http:// または https:// で始まる必要があります。",
+        }),
+      );
+    }
+    if (issues.length > 0) {
+      setCheckResult({ ok: false, message: issues.join(" ") });
+    } else {
+      setCheckResult({
+        ok: true,
+        message: pickLocaleCopy(i18n.language, {
+          en: "Configuration format looks ready.",
+          zh: "配置项校验通过，已就绪。",
+          ja: "設定形式は有効で準備完了です。",
+        }),
+      });
+    }
+  };
   return (
     <div className="integ-card">
       <div className="s-service">
@@ -4818,16 +5233,79 @@ function BuiltinCard({
           ) : idKey === "ankiconnect" ? (
             <AnkiConnectConfigFields cfg={cfg} onChange={onChange} />
           ) : (
-            BUILTIN_FIELDS[idKey].map((f) => (
-              <IntegTextField
-                key={f.key}
-                label={t(`settings.integrations.field.${f.key}`)}
-                password={f.password}
-                placeholder={f.placeholder}
-                value={cfg[f.key]}
-                onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
-              />
-            ))
+            <>
+              {BUILTIN_FIELDS[idKey].map((f) =>
+                idKey === "obsidian" && f.key === "vaultPath" ? (
+                  <div className="integ-field" key={f.key}>
+                    <span>{t(`settings.integrations.field.${f.key}`)}</span>
+                    <div className="integ-picker-row">
+                      <IntegInlineInput
+                        ariaLabel={t(`settings.integrations.field.${f.key}`)}
+                        placeholder={f.placeholder}
+                        value={cfg[f.key]}
+                        onCommit={(v) => {
+                          setCheckResult(null);
+                          onChange({ ...cfg, [f.key]: v || undefined });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={() => void pickObsidianVault()}
+                      >
+                        {t("settings.sync.cloudChooseFolder")}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <IntegTextField
+                    key={f.key}
+                    label={t(`settings.integrations.field.${f.key}`)}
+                    password={f.password}
+                    placeholder={f.placeholder}
+                    value={cfg[f.key]}
+                    onCommit={(v) => {
+                      setCheckResult(null);
+                      onChange({ ...cfg, [f.key]: v || undefined });
+                    }}
+                  />
+                ),
+              )}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "10px",
+                  flexWrap: "wrap",
+                  marginTop: "6px",
+                }}
+              >
+                <button
+                  type="button"
+                  className="s-btn"
+                  onClick={checkBuiltinConfig}
+                >
+                  {pickLocaleCopy(i18n.language, {
+                    en: "Validate config",
+                    zh: "校验配置",
+                    ja: "設定を確認",
+                  })}
+                </button>
+                {checkResult && (
+                  <span
+                    role={checkResult.ok ? "status" : "alert"}
+                    style={{
+                      fontSize: "12px",
+                      color: checkResult.ok
+                        ? "var(--success)"
+                        : "var(--danger)",
+                    }}
+                  >
+                    {checkResult.message}
+                  </span>
+                )}
+              </div>
+            </>
           )}
           {idKey !== "ankiconnect" && (
             <IconPicker
@@ -4952,6 +5430,7 @@ function NotionConfigFields({
   const { t } = useTranslation();
   const [databases, setDatabases] = useState<api.NotionDatabaseInfo[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [draftToken, setDraftToken] = useState(cfg.token ?? "");
   const autoLoadedRef = useRef(false);
 
@@ -4982,6 +5461,7 @@ function NotionConfigFields({
       onChange({ ...cfg, token });
     }
     setLoading(true);
+    setLoadError(null);
     try {
       const list = await api.listNotionDatabases(token);
       setDatabases(list);
@@ -5002,6 +5482,7 @@ function NotionConfigFields({
         }
       }
     } catch (e) {
+      setLoadError(errorText(e));
       if (!silent) reportError(e);
     } finally {
       setLoading(false);
@@ -5043,6 +5524,30 @@ function NotionConfigFields({
       />
       <div className="integ-field">
         <span>{t("settings.integrations.field.databaseId")}</span>
+        {loadError && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              fontSize: "12px",
+              color: "var(--danger)",
+              marginBottom: "6px",
+            }}
+          >
+            <span>{loadError}</span>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={loading}
+              onClick={() => void loadDatabases(false)}
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
         <div className="integ-picker-row">
           {databases.length > 0 ? (
             <select
@@ -5179,6 +5684,7 @@ function SiYuanConfigFields({
   const { t } = useTranslation();
   const [notebooks, setNotebooks] = useState<api.SiYuanNotebook[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [draftEndpoint, setDraftEndpoint] = useState(cfg.endpoint ?? "");
   const [draftToken, setDraftToken] = useState(cfg.token ?? "");
   const autoLoadedRef = useRef(false);
@@ -5204,6 +5710,7 @@ function SiYuanConfigFields({
       onChange({ ...cfg, endpoint, token });
     }
     setLoading(true);
+    setLoadError(null);
     try {
       const list = await api.listSiyuanNotebooks(endpoint, token);
       const openList = list.filter((n) => !n.closed);
@@ -5223,6 +5730,7 @@ function SiYuanConfigFields({
         }
       }
     } catch (e) {
+      setLoadError(errorText(e));
       if (!silent) reportError(e);
     } finally {
       setLoading(false);
@@ -5263,6 +5771,30 @@ function SiYuanConfigFields({
       />
       <div className="integ-field">
         <span>{t("settings.integrations.field.notebookId")}</span>
+        {loadError && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              fontSize: "12px",
+              color: "var(--danger)",
+              marginBottom: "6px",
+            }}
+          >
+            <span>{loadError}</span>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={loading}
+              onClick={() => void loadNotebooks(false)}
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
         <div className="integ-picker-row">
           {notebooks.length > 0 ? (
             <select
@@ -5911,7 +6443,7 @@ function CustomEditor({
   onCancel: () => void;
   onSave: (c: CustomIntegration) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [name, setName] = useState(custom?.name ?? "");
   const [kind, setKind] = useState<CustomIntegration["kind"]>(
     custom?.kind ?? "webhook",
@@ -5926,11 +6458,46 @@ function CustomEditor({
     Object.entries(custom?.headers ?? {}).map(([k, v]) => ({ k, v })),
   );
 
-  const valid =
-    name.trim().length > 0 &&
-    (kind === "webhook"
-      ? url.trim().length > 0 && method.length > 0
-      : schemeStaticallyValid(scheme.trim()));
+  const validationReasons: string[] = [];
+  if (name.trim().length === 0) {
+    validationReasons.push(
+      pickLocaleCopy(i18n.language, {
+        en: "Name is required",
+        zh: "请填写连接器名称",
+        ja: "名前を入力してください",
+      }),
+    );
+  }
+  if (kind === "webhook") {
+    if (url.trim().length === 0) {
+      validationReasons.push(
+        pickLocaleCopy(i18n.language, {
+          en: "Webhook URL is required",
+          zh: "请填写 Webhook URL",
+          ja: "Webhook URL を入力してください",
+        }),
+      );
+    }
+    if (method.length === 0) {
+      validationReasons.push(
+        pickLocaleCopy(i18n.language, {
+          en: "HTTP method is required",
+          zh: "请选择 HTTP 方法",
+          ja: "HTTP メソッドを選択してください",
+        }),
+      );
+    }
+  } else if (!schemeStaticallyValid(scheme.trim())) {
+    validationReasons.push(
+      pickLocaleCopy(i18n.language, {
+        en: "Enter a valid URL scheme (e.g. obsidian://new?…)",
+        zh: "请填写有效的 URL Scheme（如 obsidian://new?…）",
+        ja: "有効な URL スキームを入力してください（例: obsidian://new?…）",
+      }),
+    );
+  }
+
+  const valid = validationReasons.length === 0;
 
   const save = () => {
     if (!valid) return;
@@ -6095,6 +6662,18 @@ function CustomEditor({
           ))}
         </div>
       </div>
+      {!valid && (
+        <div
+          role="alert"
+          style={{
+            fontSize: "12px",
+            color: "var(--danger)",
+            marginTop: "6px",
+          }}
+        >
+          {validationReasons.join(" · ")}
+        </div>
+      )}
       <div className="rule-card-actions">
         <button type="button" className="s-btn" onClick={onCancel}>
           {t("common.cancel")}

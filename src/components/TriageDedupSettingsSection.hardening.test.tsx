@@ -356,4 +356,196 @@ describe("TriageDedupSettingsSection hardening", () => {
     });
     useDedupJob.getState().dismissBanner();
   });
+
+  it("distinguishes digest stats loading and error with retry instead of showing cleanupEmpty", async () => {
+    let rejectStats!: (err: Error) => void;
+    h.dedupDigestStats.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStats = reject;
+        }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole, queryByText } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    // Loading state must not falsely show cleanupEmpty.
+    expect(queryByText(i18n.t("dedup.cleanupEmpty"))).toBeNull();
+
+    // Error state shows alert + retry button, still not cleanupEmpty.
+    rejectStats(new Error("stats failed"));
+    const alert = await waitFor(() => getByRole("alert"));
+    expect(alert).toBeTruthy();
+    expect(queryByText(i18n.t("dedup.cleanupEmpty"))).toBeNull();
+
+    // Clicking retry refetches stats and resolves cleanly.
+    h.dedupDigestStats.mockResolvedValueOnce({
+      total: 3,
+      unread: 1,
+      read: 2,
+      protected: 0,
+    });
+    const retryBtn = alert.querySelector("button");
+    expect(retryBtn).toBeTruthy();
+    fireEvent.click(retryBtn!);
+    await waitFor(() => expect(h.dedupDigestStats).toHaveBeenCalledTimes(2));
+  });
+
+  it("explains unknown retention settings and allows reloading when dedup settings fail to load", async () => {
+    h.dedupDigestStats.mockResolvedValue({
+      total: 4,
+      unread: 1,
+      read: 3,
+      protected: 0,
+    });
+    let failRetention = true;
+    h.getSetting.mockImplementation(async (key) => {
+      if (key === "dedup_retention_days" && failRetention) {
+        throw new Error("settings unavailable");
+      }
+      if (key === "dedup_retention_days") return "14";
+      return null;
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const retentionSelect = getByLabelText(
+      i18n.t("dedup.retentionLabel"),
+    ) as HTMLSelectElement;
+    const cleanExpiredBtn = getByRole("button", {
+      name: i18n.t("dedup.cleanExpiredBtn"),
+    }) as HTMLButtonElement;
+
+    const alert = await waitFor(() => getByRole("alert"));
+    expect(alert.textContent).toContain("retention");
+    expect(cleanExpiredBtn.disabled).toBe(true);
+
+    failRetention = false;
+    const reloadBtn = alert.querySelector("button");
+    expect(reloadBtn).toBeTruthy();
+    fireEvent.click(reloadBtn!);
+
+    await waitFor(() => {
+      expect(cleanExpiredBtn.disabled).toBe(false);
+      expect(retentionSelect.value).toBe("14");
+    });
+  });
+
+  it("shows in-progress label and aria-busy on active cleanup button while disabling others", async () => {
+    h.dedupDigestStats.mockResolvedValue({
+      total: 4,
+      unread: 1,
+      read: 3,
+      protected: 0,
+    });
+    let resolveCleanup!: (v: {
+      removedCount: number;
+      removedArticleIds: number[];
+    }) => void;
+    h.dedupCleanupDigests.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCleanup = resolve;
+        }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const cleanReadBtn = getByRole("button", {
+      name: i18n.t("dedup.cleanReadBtn"),
+    }) as HTMLButtonElement;
+    const cleanAllBtn = getByRole("button", {
+      name: i18n.t("dedup.cleanAllBtn"),
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(cleanReadBtn.disabled).toBe(false));
+
+    fireEvent.click(cleanReadBtn);
+    const dialog = getByRole("alertdialog");
+    const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent === i18n.t("dedup.cleanReadBtn"),
+    );
+    fireEvent.click(confirmBtn!);
+
+    await waitFor(() => {
+      expect(cleanReadBtn.getAttribute("aria-busy")).toBe("true");
+      expect(cleanReadBtn.textContent).toContain("Cleaning");
+      expect(cleanReadBtn.disabled).toBe(true);
+      expect(cleanAllBtn.disabled).toBe(true);
+    });
+
+    resolveCleanup({ removedCount: 1, removedArticleIds: [701] });
+    await waitFor(() => {
+      expect(cleanReadBtn.getAttribute("aria-busy")).not.toBe("true");
+      expect(cleanReadBtn.textContent).toBe(i18n.t("dedup.cleanReadBtn"));
+    });
+  });
+
+  it("differentiates expired cleanup confirmation copy based on dedupRetentionReadOnly", async () => {
+    h.getSetting.mockImplementation(async (key) => {
+      if (key === "dedup_retention_days") return "14";
+      if (key === "dedup_retention_read_only") return "1";
+      return null;
+    });
+    h.dedupDigestStats.mockResolvedValue({
+      total: 4,
+      unread: 2,
+      read: 2,
+      protected: 0,
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDedupSettingsSection onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const cleanExpiredBtn = getByRole("button", {
+      name: i18n.t("dedup.cleanExpiredBtn"),
+    }) as HTMLButtonElement;
+    const readOnlyToggle = getByLabelText(
+      i18n.t("dedup.retentionReadOnlyLabel"),
+    ) as HTMLInputElement;
+    await waitFor(() => {
+      expect(cleanExpiredBtn.disabled).toBe(false);
+      expect(readOnlyToggle.checked).toBe(true);
+    });
+
+    // When read-only is ON:
+    fireEvent.click(cleanExpiredBtn);
+    const readOnlyMsg = getByRole("alertdialog").textContent ?? "";
+    expect(readOnlyMsg).toMatch(/read/i);
+    fireEvent.click(getByRole("button", { name: i18n.t("common.cancel") }));
+
+    // Toggle read-only OFF:
+    fireEvent.click(readOnlyToggle);
+    await waitFor(() => expect(readOnlyToggle.checked).toBe(false));
+
+    fireEvent.click(cleanExpiredBtn);
+    const allExpiredMsg = getByRole("alertdialog").textContent ?? "";
+    expect(allExpiredMsg).toMatch(/unread/i);
+    expect(allExpiredMsg).not.toBe(readOnlyMsg);
+  });
 });

@@ -1032,6 +1032,13 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
       name: i18n.t("settings.webxtract.uninstall"),
     });
     fireEvent.click(uninstallBtn);
+    const confirmDialog = await findByRole("alertdialog");
+    expect(h.webxtractEngineUninstall).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", {
+        name: i18n.t("settings.webxtract.uninstall"),
+      }),
+    );
     await waitFor(() => {
       expect(h.webxtractEngineUninstall).toHaveBeenCalledTimes(1);
     });

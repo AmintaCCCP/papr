@@ -223,7 +223,10 @@ export default function EinkControlPopover() {
               aria-checked={monoImages}
               aria-label={t("eink.monoImagesLabel")}
               className="eink-switch"
-              onClick={() => setMonoImages(!monoImages)}
+              onClick={() => {
+                if (!enabled) setEnabled(true);
+                setMonoImages(!monoImages);
+              }}
             >
               <span className="eink-switch-thumb" aria-hidden="true" />
             </button>
