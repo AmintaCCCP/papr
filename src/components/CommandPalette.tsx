@@ -72,9 +72,15 @@ interface Item {
 }
 
 const DSL_OPERATOR_RE = /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):/i;
+const INCOMPLETE_DSL_OPERATOR_RE =
+  /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):$/i;
 
 export function hasDslSyntax(query: string): boolean {
   return DSL_OPERATOR_RE.test(query);
+}
+
+export function hasIncompleteDslOperator(query: string): boolean {
+  return INCOMPLETE_DSL_OPERATOR_RE.test(query.trim());
 }
 
 /** Hybrid → exact → semantic, in the Tab / pill cycle order. */
@@ -349,6 +355,7 @@ export default function CommandPalette({
   });
 
   const isDslQuery = hasDslSyntax(debounced);
+  const isIncompleteDsl = isDslQuery && hasIncompleteDslOperator(debounced);
 
   const articleResults = useQuery({
     queryKey: ["cp-search", debounced, searchMode],
@@ -362,7 +369,7 @@ export default function CommandPalette({
       typeof api.searchArticlesDsl === "function"
         ? api.searchArticlesDsl(debounced, 10)
         : Promise.resolve([]),
-    enabled: open && debounced.length > 0 && isDslQuery,
+    enabled: open && debounced.length > 0 && isDslQuery && !isIncompleteDsl,
   });
 
   // Lightweight index status for the footer strip; the model download itself
@@ -390,16 +397,18 @@ export default function CommandPalette({
   const liveQuery = query.trim().toLowerCase();
   const debouncedLower = debounced.toLowerCase();
   const activeArticleFetching = isDslQuery
-    ? dslResults.isFetching
+    ? !isIncompleteDsl && dslResults.isFetching
     : articleResults.isFetching;
   const activeArticleError = isDslQuery
-    ? dslResults.isError
+    ? !isIncompleteDsl && dslResults.isError
     : articleResults.isError;
   const isArticleSearchPending =
     liveQuery.length > 0 &&
     (liveQuery !== debouncedLower || activeArticleFetching);
   const hasArticleSearchError =
     liveQuery.length > 0 && liveQuery === debouncedLower && activeArticleError;
+  const showDslTypingHint =
+    liveQuery.length > 0 && liveQuery === debouncedLower && isIncompleteDsl;
 
   const items: Item[] = useMemo(() => {
     const q = liveQuery;
@@ -515,7 +524,7 @@ export default function CommandPalette({
     }
 
     if (q && q === debouncedLower) {
-      if (isDslQuery) {
+      if (isDslQuery && !isIncompleteDsl) {
         for (const a of dslResults.data ?? []) {
           out.push({
             id: `article-${a.id}`,
@@ -526,7 +535,7 @@ export default function CommandPalette({
             run: () => onNavigateArticle(a),
           });
         }
-      } else {
+      } else if (!isDslQuery) {
         for (const hit of articleResults.data ?? []) {
           const a = hit.article;
           out.push({
@@ -549,6 +558,7 @@ export default function CommandPalette({
     liveQuery,
     debouncedLower,
     isDslQuery,
+    isIncompleteDsl,
     hasArticle,
     readerCaps,
     readerCapsMatch,
@@ -765,6 +775,8 @@ export default function CommandPalette({
             <div className="cp-empty">
               {isArticleSearchPending ? (
                 <span role="status">{t("commandPalette.searching")}</span>
+              ) : showDslTypingHint ? (
+                <span role="status">{t("savedViews.queryHint")}</span>
               ) : hasArticleSearchError ? (
                 <>
                   <span>{t("commandPalette.searchError")}</span>{" "}
@@ -795,6 +807,11 @@ export default function CommandPalette({
               {isArticleSearchPending && (
                 <div className="cp-notice" role="status">
                   {t("commandPalette.searching")}
+                </div>
+              )}
+              {!isArticleSearchPending && showDslTypingHint && (
+                <div className="cp-notice" role="status">
+                  {t("savedViews.queryHint")}
                 </div>
               )}
               {/* The article search failing must not be masked just because an

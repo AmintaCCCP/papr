@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -75,7 +75,14 @@ export default function SavedViewDialog({
   const [iconMenuOpen, setIconMenuOpen] = useState(false);
   const [queryText, setQueryText] = useState(view?.queryText ?? initialQuery);
   const [pinned, setPinned] = useState(view?.pinned ?? true);
-  const [preview, setPreview] = useState<SavedViewPreview | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    query: string;
+    data: SavedViewPreview;
+  } | null>(null);
+  const [previewError, setPreviewError] = useState<{
+    query: string;
+    message: string;
+  } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -85,40 +92,49 @@ export default function SavedViewDialog({
     return () => popTopicModal();
   }, [pushTopicModal, popTopicModal]);
 
-  useEffect(() => registerOverlayEscape(onClose), [onClose]);
+  const handleEscape = useCallback(() => {
+    if (iconMenuOpen) {
+      setIconMenuOpen(false);
+      return;
+    }
+    onClose();
+  }, [iconMenuOpen, onClose]);
+
+  useEffect(() => registerOverlayEscape(handleEscape), [handleEscape]);
 
   useEffect(() => {
     const id = setTimeout(() => {
-      if (initialQuery && !view) {
-        nameInputRef.current?.focus();
-      } else {
-        nameInputRef.current?.focus();
-      }
+      nameInputRef.current?.focus();
     }, 20);
     return () => clearTimeout(id);
-  }, [initialQuery, view]);
+  }, []);
 
   // Debounced live validation & match count preview
   useEffect(() => {
     const trimmed = queryText.trim();
     if (!trimmed) {
-      setPreview(null);
+      setPreviewState(null);
+      setPreviewError(null);
       setPreviewLoading(false);
       return;
     }
     let cancelled = false;
+    setPreviewError(null);
     setPreviewLoading(true);
     const timer = setTimeout(() => {
       void api
         .previewSavedView(trimmed)
         .then((res) => {
           if (!cancelled) {
-            setPreview(res);
+            setPreviewState({ query: trimmed, data: res });
+            setPreviewError(null);
             setPreviewLoading(false);
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (!cancelled) {
+            setPreviewState(null);
+            setPreviewError({ query: trimmed, message: errorText(err) });
             setPreviewLoading(false);
           }
         });
@@ -139,12 +155,22 @@ export default function SavedViewDialog({
 
   const trimmedName = name.trim();
   const trimmedQuery = queryText.trim();
+  const preview =
+    previewState?.query === trimmedQuery ? previewState.data : null;
+  const activePreviewError =
+    previewError?.query === trimmedQuery ? previewError.message : null;
   const validation = preview?.validation ?? null;
-  const queryInvalid = validation !== null && !validation.valid;
+  const queryInvalid =
+    activePreviewError !== null || (validation !== null && !validation.valid);
+  const queryValidated =
+    preview !== null &&
+    preview.validation.valid &&
+    activePreviewError === null &&
+    !previewLoading;
   const canSave =
     trimmedName.length > 0 &&
     trimmedQuery.length > 0 &&
-    !queryInvalid &&
+    queryValidated &&
     !saving;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -296,6 +322,11 @@ export default function SavedViewDialog({
                 </span>
               ) : previewLoading ? (
                 <span className="sv-status-muted">{t("common.loading")}</span>
+              ) : activePreviewError ? (
+                <span className="sv-status-error">
+                  <Icon name="alert" size={14} />
+                  <span>{activePreviewError}</span>
+                </span>
               ) : queryInvalid ? (
                 <span className="sv-status-error">
                   <Icon name="alert" size={14} />

@@ -7,7 +7,8 @@
 //! - `feed:` (matches `feeds.title` substring case-insensitively, or numeric feed id)
 //! - `folder:` (matches `folders.name` substring case-insensitively)
 //! - `has:` (`highlights`, `notes`)
-//! - `saved:` relative time ranges (`7d..`, `..24h`, `30d..7d`)
+//! - `saved:` relative time ranges (`7d..`, `..24h`, `30d..7d`) against
+//!   `COALESCE(a.published_at, a.fetched_at)`
 //! - Free-text terms (compiled via `search::build_lexical_where_clause` FTS5/trigram/LIKE)
 //!
 //! **SQL safety invariant**: every user-supplied value is bound via
@@ -19,6 +20,11 @@ use crate::search;
 use rusqlite::{params_from_iter, types::Value, Connection};
 
 const ARTICLE_TIME_EXPR: &str = "datetime(COALESCE(a.published_at, a.fetched_at))";
+
+/// Maximum allowed byte length for a DSL query string.
+pub const MAX_QUERY_LEN: usize = 1024;
+/// Maximum allowed total tokens (structured operators + free-text terms).
+pub const MAX_QUERY_TOKENS: usize = 32;
 
 /// Supported `state:` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,12 +164,26 @@ pub fn validate_query(input: &str) -> SavedViewValidation {
 
 /// Parse a DSL query string into structured predicates and free-text terms.
 pub fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
+    if input.len() > MAX_QUERY_LEN {
+        return Err(ParseError {
+            message: format!("Query exceeds maximum length of {MAX_QUERY_LEN} bytes"),
+            invalid_token: String::new(),
+            suggestion: Some("Shorten the query or remove redundant terms".into()),
+        });
+    }
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
         return Err(ParseError {
             message: "Query cannot be empty".into(),
             invalid_token: String::new(),
             suggestion: Some("Try state:unread saved:7d..".into()),
+        });
+    }
+    if tokens.len() > MAX_QUERY_TOKENS {
+        return Err(ParseError {
+            message: format!("Query exceeds maximum of {MAX_QUERY_TOKENS} terms"),
+            invalid_token: tokens[MAX_QUERY_TOKENS].clone(),
+            suggestion: Some("Reduce the number of operators or keywords".into()),
         });
     }
 
@@ -226,6 +246,10 @@ pub fn compile_parsed(conn: &Connection, parsed: &ParsedQuery) -> CompiledQuery 
         {
             clauses.push(fts_clause);
             binds.append(&mut fts_binds);
+        } else {
+            // Punctuation-only free text yields no searchable tokens; emit a
+            // false predicate instead of silently dropping it and matching all.
+            clauses.push("1=0".into());
         }
     }
 
@@ -508,15 +532,21 @@ fn parse_saved_range(value: &str, raw: &str) -> Result<SavedRange, ParseError> {
 
 fn parse_duration(spec: &str, raw: &str) -> Result<RelativeDuration, ParseError> {
     let s = spec.trim();
-    if s.len() < 2 {
+    let Some((split_idx, unit_ch)) = s.char_indices().next_back() else {
+        return Err(ParseError {
+            message: format!("Invalid duration '{spec}'"),
+            invalid_token: raw.to_string(),
+            suggestion: operator_suggestion("saved"),
+        });
+    };
+    let num_part = &s[..split_idx];
+    if num_part.is_empty() {
         return Err(ParseError {
             message: format!("Invalid duration '{spec}'"),
             invalid_token: raw.to_string(),
             suggestion: operator_suggestion("saved"),
         });
     }
-    let split_idx = s.len() - 1;
-    let (num_part, unit_part) = s.split_at(split_idx);
     let amount: i64 = num_part.parse().map_err(|_| ParseError {
         message: format!("Invalid duration number in '{spec}'"),
         invalid_token: raw.to_string(),
@@ -529,29 +559,29 @@ fn parse_duration(spec: &str, raw: &str) -> Result<RelativeDuration, ParseError>
             suggestion: operator_suggestion("saved"),
         });
     }
-    match unit_part.to_ascii_lowercase().as_str() {
-        "m" => Ok(RelativeDuration {
+    match unit_ch.to_ascii_lowercase() {
+        'm' => Ok(RelativeDuration {
             amount,
             unit: "minutes",
             minutes: amount,
         }),
-        "h" => Ok(RelativeDuration {
+        'h' => Ok(RelativeDuration {
             amount,
             unit: "hours",
             minutes: amount.saturating_mul(60),
         }),
-        "d" => Ok(RelativeDuration {
+        'd' => Ok(RelativeDuration {
             amount,
             unit: "days",
             minutes: amount.saturating_mul(60 * 24),
         }),
-        "w" => Ok(RelativeDuration {
+        'w' => Ok(RelativeDuration {
             amount: amount.saturating_mul(7),
             unit: "days",
             minutes: amount.saturating_mul(60 * 24 * 7),
         }),
         _ => Err(ParseError {
-            message: format!("Unknown duration unit '{unit_part}' in '{spec}'"),
+            message: format!("Unknown duration unit '{unit_ch}' in '{spec}'"),
             invalid_token: raw.to_string(),
             suggestion: Some("Use m (minutes), h (hours), d (days), or w (weeks)".into()),
         }),
@@ -806,5 +836,116 @@ mod tests {
         assert_eq!(counts[0].id, view.id);
         assert_eq!(counts[0].total_count, 1);
         assert_eq!(counts[0].unread_count, 1);
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_duration_units_without_panicking() {
+        for bad in ["saved:7天..", "saved:..3時", "saved:€..", "saved:天.."] {
+            let res = validate_query(bad);
+            assert!(!res.valid, "expected invalid for {bad}");
+            assert!(res.error.is_some());
+        }
+    }
+
+    #[test]
+    fn enforces_max_query_length_and_token_count() {
+        let too_long = "a".repeat(MAX_QUERY_LEN + 1);
+        let v_long = validate_query(&too_long);
+        assert!(!v_long.valid);
+        assert!(v_long.error.as_deref().unwrap_or("").contains("length"));
+
+        let too_many = (0..=MAX_QUERY_TOKENS)
+            .map(|i| format!("tag:t{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let v_tokens = validate_query(&too_many);
+        assert!(!v_tokens.valid);
+        assert!(v_tokens.error.as_deref().unwrap_or("").contains("terms"));
+    }
+
+    #[test]
+    fn punctuation_only_free_text_matches_nothing() {
+        let conn = test_conn();
+        let feed_id = db::insert_feed(
+            &conn,
+            "https://p.example.com/rss",
+            None,
+            "Punct Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, body_text, published_at, is_read)
+             VALUES (1, ?1, 'p1', 'Normal Article', 'Body text', datetime('now'), 0)",
+            [feed_id],
+        )
+        .unwrap();
+
+        let compiled = compile_to_sql(&conn, "!@#$").unwrap();
+        assert_eq!(compiled.clauses, vec!["1=0"]);
+        let (total, unread) = count_compiled(&conn, &compiled).unwrap();
+        assert_eq!((total, unread), (0, 0));
+
+        let combined = preview_query(&conn, "state:unread !@#$").unwrap();
+        assert_eq!(combined.total_count, 0);
+        assert_eq!(combined.unread_count, 0);
+    }
+
+    #[test]
+    fn supports_negated_numeric_feed_id_and_rfc3339_saved_ranges() {
+        let conn = test_conn();
+        let f1 = db::insert_feed(
+            &conn,
+            "https://one.example.com/rss",
+            None,
+            "Feed One",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let f2 = db::insert_feed(
+            &conn,
+            "https://two.example.com/rss",
+            None,
+            "Feed Two",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let recent_rfc3339: String = conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 days')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old_rfc3339: String = conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-20 days')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, body_text, published_at, is_read)
+             VALUES (1, ?1, 'g1', 'Recent One', 'body', ?3, 0),
+                    (2, ?2, 'g2', 'Recent Two', 'body', ?3, 0),
+                    (3, ?2, 'g3', 'Old Two', 'body', ?4, 0)",
+            rusqlite::params![f1, f2, recent_rfc3339, old_rfc3339],
+        )
+        .unwrap();
+
+        let negated = preview_query(&conn, &format!("-feed:{f1} saved:7d..")).unwrap();
+        assert!(negated.validation.valid);
+        assert_eq!(negated.total_count, 1);
+
+        let older = preview_query(&conn, "saved:30d..7d").unwrap();
+        assert_eq!(older.total_count, 1);
     }
 }

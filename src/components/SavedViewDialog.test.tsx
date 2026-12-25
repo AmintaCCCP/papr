@@ -123,4 +123,52 @@ describe("SavedViewDialog", () => {
     }) as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
   });
+
+  it("closes the icon menu on Escape before closing the dialog", () => {
+    const onClose = vi.fn();
+    render(<SavedViewDialog onSaved={vi.fn()} onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose icon" }));
+    expect(screen.getByRole("menu", { name: "Choose icon" })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Choose icon" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears stale preview count, surfaces error, and disables save when preview rejects", async () => {
+    const onClose = vi.fn();
+    render(<SavedViewDialog onSaved={vi.fn()} onClose={onClose} />);
+
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "My View" },
+    });
+    fireEvent.change(screen.getByLabelText("Query"), {
+      target: { value: "state:unread" },
+    });
+    await waitFor(() => {
+      expect(screen.getByText("42 matching articles")).toBeTruthy();
+    });
+
+    const saveBtn = screen.getByRole("button", {
+      name: "Save Smart View",
+    }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+
+    // Changing the query immediately disables save while debouncing so stale validity cannot submit.
+    apiMock.previewSavedView.mockRejectedValueOnce(new Error("Preview failed"));
+    fireEvent.change(screen.getByLabelText("Query"), {
+      target: { value: "state:starred" },
+    });
+    expect(saveBtn.disabled).toBe(true);
+
+    await waitFor(() => {
+      expect(screen.getByText("Preview failed")).toBeTruthy();
+    });
+    expect(screen.queryByText("42 matching articles")).toBeNull();
+    expect(saveBtn.disabled).toBe(true);
+  });
 });

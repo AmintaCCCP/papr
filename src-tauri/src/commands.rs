@@ -9887,8 +9887,15 @@ pub async fn subscribe_starter_pack(
     };
     if result.added > 0 {
         let app2 = app.clone();
+        let target_folder = result.folder_id;
         tauri::async_runtime::spawn(async move {
-            let _ = scheduler::refresh_all(&app2, None, true, scheduler::RefreshScope::All).await;
+            let _ = scheduler::refresh_all(
+                &app2,
+                None,
+                true,
+                scheduler::RefreshScope::Folder(target_folder),
+            )
+            .await;
         });
     }
     Ok(result)

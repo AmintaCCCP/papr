@@ -179,6 +179,7 @@ function Sidebar({
     view?: SavedView | null;
     initialQuery?: string;
   } | null>(null);
+  const [showUnpinnedViews, setShowUnpinnedViews] = useState(false);
   const savedViewReorderSeqRef = useRef(0);
   const [topicEditor, setTopicEditor] = useState<{
     topic?: Topic | null;
@@ -689,6 +690,10 @@ function Sidebar({
     () => (savedViewsQuery.data ?? []).filter((v) => v.pinned),
     [savedViewsQuery.data],
   );
+  const unpinnedSavedViews = useMemo(
+    () => (savedViewsQuery.data ?? []).filter((v) => !v.pinned),
+    [savedViewsQuery.data],
+  );
   const savedViewCountById = useMemo(() => {
     const map = new Map<number, number>();
     for (const c of savedViewCountsQuery.data ?? []) {
@@ -1139,64 +1144,109 @@ function Sidebar({
                 </button>
               </span>
             </div>
-            {pinnedSavedViews.length > 0
-              ? pinnedSavedViews.map((sv) => {
-                  const active = isActive({ kind: "savedView", value: sv.id });
-                  const unread = savedViewCountById.get(sv.id) ?? 0;
-                  const iconName: IconName = isSavedViewIcon(sv.icon)
-                    ? sv.icon
-                    : "sparkle";
-                  return (
-                    // biome-ignore lint/a11y/useSemanticElements: matches sidebar row accessibility pattern
-                    <div
-                      key={sv.id}
-                      className={`sb-item ${active ? "active" : ""}`}
-                      role="button"
-                      tabIndex={0}
-                      aria-current={active || undefined}
-                      title={sv.queryText}
-                      onClick={() =>
-                        select(
-                          { kind: "savedView", value: sv.id },
-                          sv.name || t("smart.savedView"),
-                        )
-                      }
-                      onKeyDown={onActivate(() =>
-                        select(
-                          { kind: "savedView", value: sv.id },
-                          sv.name || t("smart.savedView"),
-                        ),
-                      )}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setMenu({
-                          x: e.clientX,
-                          y: e.clientY,
-                          kind: "savedView",
-                          view: sv,
-                        });
-                      }}
-                    >
-                      <span className="sb-ico">
-                        <Icon name={iconName} size={15} />
-                      </span>
-                      <span className="sb-label">{sv.name}</span>
-                      {showCounts && unread > 0 && (
-                        <span className="sb-count">{unread}</span>
-                      )}
-                    </div>
-                  );
-                })
-              : !savedViewsQuery.isLoading &&
-                !savedViewsQuery.isError && (
-                  <button
-                    type="button"
-                    className="sb-topic-empty"
-                    onClick={() => setSavedViewEditor({ view: null })}
+            {(() => {
+              const savedViewRow = (sv: SavedView) => {
+                const active = isActive({ kind: "savedView", value: sv.id });
+                const unread = savedViewCountById.get(sv.id) ?? 0;
+                const iconName: IconName = isSavedViewIcon(sv.icon)
+                  ? sv.icon
+                  : "sparkle";
+                return (
+                  // biome-ignore lint/a11y/useSemanticElements: matches sidebar row accessibility pattern
+                  <div
+                    key={sv.id}
+                    className={`sb-item ${active ? "active" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-current={active || undefined}
+                    title={sv.queryText}
+                    onClick={() =>
+                      select(
+                        { kind: "savedView", value: sv.id },
+                        sv.name || t("smart.savedView"),
+                      )
+                    }
+                    onKeyDown={onActivate(() =>
+                      select(
+                        { kind: "savedView", value: sv.id },
+                        sv.name || t("smart.savedView"),
+                      ),
+                    )}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        kind: "savedView",
+                        view: sv,
+                      });
+                    }}
                   >
-                    + {t("savedViews.emptyHint")}
-                  </button>
-                )}
+                    <span className="sb-ico">
+                      <Icon name={iconName} size={15} />
+                    </span>
+                    <span className="sb-label">{sv.name}</span>
+                    {showCounts && sv.pinned && unread > 0 && (
+                      <span className="sb-count">{unread}</span>
+                    )}
+                  </div>
+                );
+              };
+              if (
+                pinnedSavedViews.length === 0 &&
+                unpinnedSavedViews.length === 0
+              ) {
+                return (
+                  !savedViewsQuery.isLoading &&
+                  !savedViewsQuery.isError && (
+                    <button
+                      type="button"
+                      className="sb-topic-empty"
+                      onClick={() => setSavedViewEditor({ view: null })}
+                    >
+                      + {t("savedViews.emptyHint")}
+                    </button>
+                  )
+                );
+              }
+              return (
+                <>
+                  {pinnedSavedViews.map(savedViewRow)}
+                  {unpinnedSavedViews.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="sb-item"
+                        aria-expanded={showUnpinnedViews}
+                        onClick={() => setShowUnpinnedViews((v) => !v)}
+                      >
+                        <span className="sb-ico">
+                          <Icon
+                            name={
+                              showUnpinnedViews
+                                ? "chevron-down"
+                                : "chevron-right"
+                            }
+                            size={13}
+                          />
+                        </span>
+                        <span className="sb-label">
+                          {showUnpinnedViews
+                            ? t("savedViews.hideUnpinned", {
+                                count: unpinnedSavedViews.length,
+                              })
+                            : t("savedViews.showUnpinned", {
+                                count: unpinnedSavedViews.length,
+                              })}
+                        </span>
+                      </button>
+                      {showUnpinnedViews &&
+                        unpinnedSavedViews.map(savedViewRow)}
+                    </>
+                  )}
+                </>
+              );
+            })()}
 
             <div className="sb-section-title">
               <span>{t("topics.sectionTitle")}</span>

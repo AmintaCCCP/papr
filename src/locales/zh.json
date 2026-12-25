@@ -2614,6 +2614,8 @@
     "editAction": "编辑智能视图",
     "pinAction": "固定到侧边栏",
     "unpinAction": "取消固定",
+    "showUnpinned": "未固定 ({{count}})",
+    "hideUnpinned": "收起未固定 ({{count}})",
     "moveUp": "上移",
     "moveDown": "下移",
     "deleteAction": "删除智能视图",

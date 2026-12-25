@@ -2614,6 +2614,8 @@
     "editAction": "Edit Smart View",
     "pinAction": "Pin to sidebar",
     "unpinAction": "Unpin from sidebar",
+    "showUnpinned": "Unpinned ({{count}})",
+    "hideUnpinned": "Hide unpinned ({{count}})",
     "moveUp": "Move up",
     "moveDown": "Move down",
     "deleteAction": "Delete Smart View",

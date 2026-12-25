@@ -26,9 +26,10 @@ use crate::models::{
     CandidateLifecycleState, CandidateSampleArticle, CandidateTopic, CandidateTopicStatus,
     CandidateTopicsResponse, Topic, TopicInput, TrendScanReport,
 };
+use crate::search;
 use crate::topics;
 use crate::triage;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
 /// Default scan lookback window in days.
@@ -37,6 +38,8 @@ pub const DEFAULT_WINDOW_DAYS: i64 = 14;
 pub const DEFAULT_UPGRADE_THRESHOLD: i64 = 3;
 /// Minimum distinct feeds required to form or increment a candidate cluster.
 pub const MIN_FEED_COUNT: usize = 2;
+/// Bounded chunk size for `WHERE article_id IN (...)` lookups (stays well under SQLite variable cap).
+const ID_CHUNK_SIZE: usize = 500;
 /// Cosine similarity threshold for grouping unmatched articles when embeddings exist.
 const VECTOR_CLUSTER_COSINE: f32 = 0.86;
 /// Same library-wide broad-tag filter constants as `topics.rs`.
@@ -49,7 +52,9 @@ const STOPWORDS: &[&str] = &[
     "was", "were", "will", "would", "could", "should", "been", "being", "than", "then", "them",
     "they", "more", "most", "some", "such", "only", "just", "very", "also", "new", "how", "why",
     "who", "all", "not", "but", "out", "our", "its", "can", "may", "one", "two", "using", "via",
-    "news", "post", "blog", "update", "daily", "weekly", "report", "guide", "review",
+    "news", "post", "blog", "update", "daily", "weekly", "report", "guide", "review", "to", "in",
+    "on", "of", "at", "by", "is", "it", "an", "as", "be", "do", "go", "if", "no", "or", "so", "up",
+    "us", "we",
 ];
 
 #[derive(Debug, Clone)]
@@ -68,6 +73,7 @@ struct DiscoveredCluster {
     normalized_label: String,
     seed_tags: Vec<String>,
     article_ids: Vec<(i64, f64, Option<String>)>,
+    feed_ids: HashSet<i64>,
     feed_count: usize,
     daily_counts: HashMap<String, usize>,
     centroid: Option<Vec<f32>>,
@@ -76,7 +82,7 @@ struct DiscoveredCluster {
 /// Deterministic lifecycle classifier based on recent daily article counts.
 ///
 /// - `emerging`: first appearance (`consecutive_days <= 1`) or sharp recent rise
-///   (`latest_count >= 2 * baseline_avg` and `latest_count > 0`).
+///   (`latest_count >= 1.75 * baseline_avg` and `latest_count > 0`).
 /// - `cooling`: zero articles on `today` (after prior activity) or recent volume
 ///   drops below 50% of the prior baseline average.
 /// - `continuing`: sustained multi-day volume holding near or above baseline.
@@ -134,7 +140,7 @@ pub fn discover_candidate_topics_on_date(
 
     let embeddings_used = articles.iter().any(|a| a.embedding.is_some());
     let clusters = if embeddings_used {
-        let mut vec_clusters = cluster_by_embeddings(&articles, &broad_tags);
+        let mut combined = cluster_by_embeddings(&articles, &broad_tags);
         // Also run tag/phrase surge on articles lacking embeddings so partial
         // embedding coverage still surfaces surges.
         let unembedded: Vec<UnmatchedArticle> = articles
@@ -143,19 +149,11 @@ pub fn discover_candidate_topics_on_date(
             .cloned()
             .collect();
         if unembedded.len() >= MIN_FEED_COUNT {
-            let existing_keys: HashSet<String> = vec_clusters
-                .iter()
-                .map(|c| c.normalized_label.clone())
-                .collect();
-            for c in cluster_by_tags_and_phrases(&unembedded, &broad_tags) {
-                if !existing_keys.contains(&c.normalized_label) {
-                    vec_clusters.push(c);
-                }
-            }
+            combined.extend(cluster_by_tags_and_phrases(&unembedded, &broad_tags));
         }
-        vec_clusters
+        merge_clusters_by_label(combined)
     } else {
-        cluster_by_tags_and_phrases(&articles, &broad_tags)
+        merge_clusters_by_label(cluster_by_tags_and_phrases(&articles, &broad_tags))
     };
 
     let clusters_found = clusters.len();
@@ -311,6 +309,9 @@ pub fn promote_candidate_topic(conn: &Connection, candidate_id: i64) -> AppResul
     if status == "dismissed" {
         return Err(AppError::other("Candidate topic was dismissed"));
     }
+    if status == "promoted" {
+        return Err(AppError::other("Candidate topic was already promoted"));
+    }
 
     let seed_tags: Vec<String> = serde_json::from_str(&seed_tags_json).unwrap_or_default();
     let input = TopicInput {
@@ -401,7 +402,7 @@ fn load_unmatched_articles(
             AND a.id NOT IN (SELECT article_id FROM topic_articles)
             AND date(COALESCE(a.published_at, a.fetched_at)) >= date(?1, ?2)
             AND date(COALESCE(a.published_at, a.fetched_at)) <= date(?1)
-          ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC
+          ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
           LIMIT 1500",
     )?;
     let raw_articles = art_stmt
@@ -419,38 +420,40 @@ fn load_unmatched_articles(
         return Ok((broad_tags, Vec::new()));
     }
 
-    let id_set: HashSet<i64> = raw_articles.iter().map(|(id, _, _, _)| *id).collect();
+    let article_ids: Vec<i64> = raw_articles.iter().map(|(id, _, _, _)| *id).collect();
     let mut tag_map: HashMap<i64, Vec<String>> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT article_id, tag_norm
-               FROM article_ai_tags",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (aid, tag) = row?;
-            if id_set.contains(&aid) && !tag.trim().is_empty() {
-                tag_map.entry(aid).or_default().push(tag);
-            }
+    for (aid, tags) in db::article_ai_tags_by_ids(conn, &article_ids)? {
+        let filtered: Vec<String> = tags
+            .into_iter()
+            .map(|(norm, _)| norm)
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        if !filtered.is_empty() {
+            tag_map.insert(aid, filtered);
         }
     }
 
     let mut emb_map: HashMap<i64, Vec<f32>> = HashMap::new();
     if let Some(model) = active_model {
-        let mut stmt = conn.prepare(
-            "SELECT article_id, vector
-               FROM article_embeddings
-              WHERE model_id = ?1",
-        )?;
-        let rows = stmt.query_map([model], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        for row in rows {
-            let (aid, blob) = row?;
-            if id_set.contains(&aid) {
+        for chunk in article_ids.chunks(ID_CHUNK_SIZE) {
+            let sql = embedding_chunk_sql(chunk.len());
+            let mut binds: Vec<Value> = Vec::with_capacity(chunk.len() + 1);
+            binds.push(Value::Text(model.to_string()));
+            for &id in chunk {
+                binds.push(Value::Integer(id));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(binds.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (aid, blob) = row?;
                 let vec = decode_f32_blob(&blob);
                 if !vec.is_empty() {
-                    emb_map.insert(aid, normalize_vec(vec));
+                    let norm = normalize_vec(vec);
+                    if !norm.is_empty() {
+                        emb_map.insert(aid, norm);
+                    }
                 }
             }
         }
@@ -559,11 +562,99 @@ fn cluster_by_embeddings(
             seed_tags,
             article_ids,
             feed_count: feeds.len(),
+            feed_ids: feeds,
             daily_counts,
             centroid: Some(g.centroid),
         });
     }
-    clusters
+    merge_clusters_by_label(clusters)
+}
+
+fn embedding_chunk_sql(chunk_len: usize) -> String {
+    let placeholders = vec!["?"; chunk_len].join(",");
+    format!(
+        "SELECT article_id, vector
+           FROM article_embeddings
+          WHERE model_id = ?
+            AND article_id IN ({placeholders})"
+    )
+}
+
+/// Merge discovered clusters that share the same `normalized_label` so a single
+/// scan never silently overwrites one cluster's centroid/stats with another.
+fn merge_clusters_by_label(clusters: Vec<DiscoveredCluster>) -> Vec<DiscoveredCluster> {
+    let mut index_by_label: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<DiscoveredCluster> = Vec::new();
+    let mut centroid_sums: Vec<Option<(Vec<f32>, f32)>> = Vec::new();
+
+    for c in clusters {
+        if let Some(&idx) = index_by_label.get(&c.normalized_label) {
+            let target = &mut out[idx];
+            // Union article_ids by id, keeping highest score and non-empty tag.
+            let mut art_pos: HashMap<i64, usize> = target
+                .article_ids
+                .iter()
+                .enumerate()
+                .map(|(i, (aid, _, _))| (*aid, i))
+                .collect();
+            for (aid, score, tag) in c.article_ids {
+                if let Some(&pos) = art_pos.get(&aid) {
+                    if score > target.article_ids[pos].1 {
+                        target.article_ids[pos].1 = score;
+                    }
+                    if target.article_ids[pos].2.is_none() {
+                        target.article_ids[pos].2 = tag;
+                    }
+                } else {
+                    art_pos.insert(aid, target.article_ids.len());
+                    target.article_ids.push((aid, score, tag));
+                }
+            }
+            target.feed_ids.extend(c.feed_ids);
+            target.feed_count = target.feed_ids.len();
+            for tag in c.seed_tags {
+                if !target.seed_tags.contains(&tag) && target.seed_tags.len() < 4 {
+                    target.seed_tags.push(tag);
+                }
+            }
+            for (day, count) in c.daily_counts {
+                *target.daily_counts.entry(day).or_default() += count;
+            }
+            if let Some(vec) = c.centroid {
+                match &mut centroid_sums[idx] {
+                    Some((sum, weight)) if sum.len() == vec.len() => {
+                        for (s, v) in sum.iter_mut().zip(vec.iter()) {
+                            *s += *v;
+                        }
+                        *weight += 1.0;
+                    }
+                    None => {
+                        centroid_sums[idx] = Some((vec, 1.0));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let idx = out.len();
+            index_by_label.insert(c.normalized_label.clone(), idx);
+            let cent = c.centroid.clone().map(|v| (v, 1.0));
+            centroid_sums.push(cent);
+            out.push(c);
+        }
+    }
+
+    for (cluster, sum_opt) in out.iter_mut().zip(centroid_sums) {
+        if let Some((mut sum, weight)) = sum_opt {
+            if weight > 1.0 {
+                for x in &mut sum {
+                    *x /= weight;
+                }
+            }
+            let norm = normalize_vec(sum);
+            cluster.centroid = (!norm.is_empty()).then_some(norm);
+        }
+    }
+    out
 }
 
 fn cluster_by_tags_and_phrases(
@@ -578,7 +669,10 @@ fn cluster_by_tags_and_phrases(
         let mut seen_tags: HashSet<String> = HashSet::new();
         for tag in &art.tags {
             let norm = normalize_label(tag);
-            if norm.len() >= 2 && !broad_tags.contains(&norm) && seen_tags.insert(norm.clone()) {
+            if norm.chars().count() >= 2
+                && !broad_tags.contains(&norm)
+                && seen_tags.insert(norm.clone())
+            {
                 by_key.entry(norm.clone()).or_default().push(idx);
                 key_is_tag.insert(norm);
             }
@@ -638,6 +732,7 @@ fn cluster_by_tags_and_phrases(
             seed_tags,
             article_ids,
             feed_count: feeds.len(),
+            feed_ids: feeds,
             daily_counts,
             centroid: None,
         });
@@ -803,18 +898,42 @@ fn top_shared_phrase(members: &[usize], articles: &[&UnmatchedArticle]) -> Optio
 }
 
 fn extract_title_phrases(title: &str) -> Vec<String> {
-    let words: Vec<String> = title
-        .split(|c: char| !c.is_alphanumeric())
-        .map(|w| w.to_lowercase())
-        .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(&w.as_str()))
-        .collect();
     let mut out = HashSet::new();
+
+    if search::contains_cjk(title) {
+        let mut cjk_run: Vec<char> = Vec::new();
+        let flush_cjk = |run: &mut Vec<char>, out: &mut HashSet<String>| {
+            if run.len() >= 2 {
+                for w in run.windows(2) {
+                    out.insert(w.iter().collect());
+                }
+                for w in run.windows(3) {
+                    out.insert(w.iter().collect());
+                }
+            }
+            run.clear();
+        };
+        for ch in title.chars() {
+            if search::is_cjk_char(ch) {
+                cjk_run.push(ch);
+            } else {
+                flush_cjk(&mut cjk_run, &mut out);
+            }
+        }
+        flush_cjk(&mut cjk_run, &mut out);
+    }
+
+    let words: Vec<String> = title
+        .split(|c: char| !c.is_alphanumeric() || search::is_cjk_char(c))
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(&w.as_str()))
+        .collect();
     for pair in words.windows(2) {
         out.insert(format!("{} {}", pair[0], pair[1]));
     }
     if out.is_empty() {
         for w in words {
-            if w.chars().count() >= 4 {
+            if w.chars().count() >= 2 {
                 out.insert(w);
             }
         }
@@ -858,21 +977,32 @@ fn decode_f32_blob(blob: &[u8]) -> Vec<f32> {
     if !blob.len().is_multiple_of(4) {
         return Vec::new();
     }
-    blob.as_chunks::<4>()
+    let vec: Vec<f32> = blob
+        .as_chunks::<4>()
         .0
         .iter()
         .map(|c| f32::from_le_bytes(*c))
-        .collect()
+        .collect();
+    if vec.iter().all(|x| x.is_finite()) {
+        vec
+    } else {
+        Vec::new()
+    }
 }
 
 fn normalize_vec(mut v: Vec<f32>) -> Vec<f32> {
+    if !v.iter().all(|x| x.is_finite()) {
+        return Vec::new();
+    }
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 1e-6 {
+    if norm.is_finite() && norm > 1e-6 {
         for x in &mut v {
             *x /= norm;
         }
+        v
+    } else {
+        Vec::new()
     }
-    v
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -1167,5 +1297,165 @@ mod tests {
         }
         let report = discover_candidate_topics_on_date(&conn, "2026-05-01", 14, 1).unwrap();
         assert_eq!(report.promotable_count, 0);
+    }
+
+    #[test]
+    fn double_promote_returns_error() {
+        let conn = test_conn();
+        let f1 = db::insert_feed(
+            &conn,
+            "https://dp1.example/rss",
+            None,
+            "Feed A",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let f2 = db::insert_feed(
+            &conn,
+            "https://dp2.example/rss",
+            None,
+            "Feed B",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        insert_article_with_tag(&conn, f1, "dp1", "Story 1", "2026-05-01", &["zig-lang"]);
+        insert_article_with_tag(&conn, f2, "dp2", "Story 2", "2026-05-01", &["zig-lang"]);
+
+        discover_candidate_topics_on_date(&conn, "2026-05-01", 14, 1).unwrap();
+        let cand_id = list_promotable_candidates(&conn).unwrap().candidates[0].id;
+        promote_candidate_topic(&conn, cand_id).unwrap();
+        let err = promote_candidate_topic(&conn, cand_id).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("already promoted"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn merges_duplicate_normalized_label_clusters() {
+        let c1 = DiscoveredCluster {
+            label: "Edge Ai".into(),
+            normalized_label: "edge ai".into(),
+            seed_tags: vec!["edge ai".into(), "npu".into()],
+            article_ids: vec![(1, 0.9, Some("edge ai".into())), (2, 0.88, None)],
+            feed_ids: [10, 20].into_iter().collect(),
+            feed_count: 2,
+            daily_counts: [("2026-05-01".into(), 2)].into_iter().collect(),
+            centroid: Some(vec![1.0, 0.0]),
+        };
+        let c2 = DiscoveredCluster {
+            label: "Edge AI".into(),
+            normalized_label: "edge ai".into(),
+            seed_tags: vec!["edge ai".into(), "onnx".into()],
+            article_ids: vec![(2, 0.92, Some("onnx".into())), (3, 0.87, None)],
+            feed_ids: [20, 30].into_iter().collect(),
+            feed_count: 2,
+            daily_counts: [("2026-05-02".into(), 2)].into_iter().collect(),
+            centroid: Some(vec![0.0, 1.0]),
+        };
+
+        let merged = merge_clusters_by_label(vec![c1, c2]);
+        assert_eq!(merged.len(), 1);
+        let m = &merged[0];
+        assert_eq!(m.article_ids.len(), 3);
+        assert_eq!(m.feed_count, 3);
+        let art2 = m.article_ids.iter().find(|(id, _, _)| *id == 2).unwrap();
+        assert!((art2.1 - 0.92).abs() < 1e-6);
+        assert_eq!(art2.2.as_deref(), Some("onnx"));
+        let cent = m.centroid.as_ref().unwrap();
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((cent[0] - expected).abs() < 1e-5);
+        assert!((cent[1] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rejects_non_finite_embedding_vectors() {
+        assert!(decode_f32_blob(&encode_f32_blob(&[1.0, f32::NAN])).is_empty());
+        assert!(decode_f32_blob(&encode_f32_blob(&[f32::INFINITY, 0.0])).is_empty());
+        assert!(decode_f32_blob(&encode_f32_blob(&[0.0, f32::NEG_INFINITY])).is_empty());
+        assert!(normalize_vec(vec![1.0, f32::NAN]).is_empty());
+        assert!(normalize_vec(vec![f32::INFINITY, 1.0]).is_empty());
+        assert!(normalize_vec(vec![0.0, 0.0]).is_empty());
+    }
+
+    #[test]
+    fn clusters_cjk_title_phrases_across_feeds() {
+        let conn = test_conn();
+        let f1 = db::insert_feed(
+            &conn,
+            "https://cjk1.example/rss",
+            None,
+            "源一",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let f2 = db::insert_feed(
+            &conn,
+            "https://cjk2.example/rss",
+            None,
+            "源二",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        insert_article_with_tag(&conn, f1, "c1", "端侧推理加速新突破", "2026-05-01", &[]);
+        insert_article_with_tag(&conn, f2, "c2", "深度解析端侧推理芯片", "2026-05-01", &[]);
+
+        let report = discover_candidate_topics_on_date(&conn, "2026-05-01", 14, 1).unwrap();
+        assert!(report.promotable_count >= 1);
+        let listed = list_promotable_candidates(&conn).unwrap();
+        assert!(
+            listed
+                .candidates
+                .iter()
+                .any(|c| c.normalized_label.contains("端侧") || c.normalized_label.contains("推理")),
+            "expected CJK cluster, got {:?}",
+            listed
+                .candidates
+                .iter()
+                .map(|c| &c.normalized_label)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn trend_lookups_use_primary_key_indexes_not_full_scans() {
+        let conn = test_conn();
+        let tag_sql = "SELECT article_id, tag_norm, tag_display FROM article_ai_tags WHERE article_id IN (?, ?) ORDER BY article_id, rowid";
+        let tag_plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {tag_sql}"))
+            .unwrap()
+            .query_map(params![1_i64, 2_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            tag_plan.iter().any(|d| d.contains("SEARCH"))
+                && !tag_plan.iter().any(|d| d.contains("SCAN article_ai_tags")),
+            "unexpected tag query plan: {tag_plan:?}"
+        );
+
+        let emb_sql = embedding_chunk_sql(2);
+        let emb_plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {emb_sql}"))
+            .unwrap()
+            .query_map(params!["model", 1_i64, 2_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            emb_plan.iter().any(|d| d.contains("SEARCH"))
+                && !emb_plan
+                    .iter()
+                    .any(|d| d.contains("SCAN article_embeddings")),
+            "unexpected embedding query plan: {emb_plan:?}"
+        );
     }
 }
