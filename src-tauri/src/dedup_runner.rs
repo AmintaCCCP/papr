@@ -179,22 +179,22 @@ fn looks_like_secret_key(s: &str) -> bool {
 }
 
 /// Returns `true` when a Stage 2 error looks like a transient network or
-/// upstream rate-limit/5xx failure worth one short bounded retry.
+/// upstream rate-limit/5xx failure worth bounded retry. Hard quota/free-tier
+/// exhaustion (`AiRateLimitKind::QuotaExhausted`) is NOT transient.
 fn is_transient_stage2_error(err: &AppError) -> bool {
+    if let Some(rl) = ai::parse_ai_rate_limit(err) {
+        return rl.kind == ai::AiRateLimitKind::Transient;
+    }
     match err {
         // Only genuinely transient transport failures retry: a DNS, TLS, or
         // decoding error is deterministic, so retrying it just doubles the wait.
         AppError::Http(e) => e.is_timeout() || e.is_connect(),
         AppError::Other(msg) => {
             let lower = msg.to_ascii_lowercase();
-            lower.contains("ai api error 429")
-                || lower.contains("ai api error 500")
+            lower.contains("ai api error 500")
                 || lower.contains("ai api error 502")
                 || lower.contains("ai api error 503")
                 || lower.contains("ai api error 504")
-                || lower.contains("ai api error 529")
-                || lower.contains("too many requests")
-                || lower.contains("rate limit")
                 || lower.contains("timed out")
                 || lower.contains("timeout")
                 || lower.contains("connection reset")
@@ -205,15 +205,352 @@ fn is_transient_stage2_error(err: &AppError) -> bool {
     }
 }
 
-/// Execute a single Stage 2 cluster synthesis call with bounded recovery:
-/// - On `outcome.completed == false` (`aiDedupIncomplete`), retry once with a
+/// Tuning parameters for the run-level AI dedup rate-limit coordinator.
+#[derive(Debug, Clone)]
+struct RateLimitPolicy {
+    /// Initial request concurrency before any 429 is observed.
+    initial_concurrency: usize,
+    /// Base backoff delay when the server does not return a `Retry-After` header.
+    base_backoff: Duration,
+    /// Upper bound for exponential backoff + jitter.
+    max_backoff: Duration,
+    /// Maximum random jitter added to exponential backoff.
+    max_jitter: Duration,
+    /// Gentle minimum spacing enforced between requests after recovering from a 429.
+    degraded_pacing: Duration,
+    /// Consecutive transient 429s across the run before tripping the circuit breaker.
+    max_consecutive_rate_limits: u32,
+    /// Maximum transient 429 retries per Stage 1 batch or Stage 2 cluster.
+    max_retries_per_item: u32,
+}
+
+impl Default for RateLimitPolicy {
+    fn default() -> Self {
+        Self {
+            initial_concurrency: dedup::STAGE2_CONCURRENCY,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+            max_jitter: Duration::from_millis(500),
+            degraded_pacing: Duration::from_millis(1500),
+            max_consecutive_rate_limits: 4,
+            max_retries_per_item: 2,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RateLimitState {
+    degraded_to_serial: bool,
+    consecutive_rate_limits: u32,
+    cooldown_until: Option<tokio::time::Instant>,
+    next_pacing_at: Option<tokio::time::Instant>,
+    tripped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RateLimitDecision {
+    /// Cooldown was recorded; caller may retry after `before_request` waits it out.
+    RetryAfterCooldown,
+    /// Run-level circuit breaker tripped; abort remaining batches/clusters with this summary.
+    CircuitTripped(String),
+}
+
+struct RateLimitRequestSlot {
+    _sem_permit: tokio::sync::OwnedSemaphorePermit,
+    _serial_permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Format a clear, sanitized, actionable circuit-breaker message that
+/// distinguishes hard free-tier/account quota limits from sustained RPM limits.
+fn format_rate_limit_breaker_message(kind: ai::AiRateLimitKind, raw_err: &AppError) -> String {
+    let raw_sanitized = sanitize_dedup_error(&raw_err.to_string());
+    let summary = match kind {
+        ai::AiRateLimitKind::QuotaExhausted => format!(
+            "AI API quota/free-tier limit reached (HTTP 429); skipped remaining clusters. Switch model/provider or upgrade plan ({raw_sanitized})"
+        ),
+        ai::AiRateLimitKind::Transient => format!(
+            "AI API rate limit (HTTP 429) persisted after backoff; skipped remaining clusters. Retry later or switch to a higher-limit model ({raw_sanitized})"
+        ),
+    };
+    sanitize_dedup_error(&summary)
+}
+
+/// Run-level shared rate-limit coordinator spanning Stage 1 and Stage 2:
+/// - Adaptive concurrency: drops effective concurrency to 1 (serialized) on the
+///   first HTTP 429 / 529 and keeps gentle pacing after recovery.
+/// - Shared cooldown: all workers honor a shared cooldown deadline (preferring
+///   server `Retry-After`, else exponential backoff + jitter).
+/// - Circuit breaker: immediately trips on hard quota/free-tier exhaustion or
+///   after repeated consecutive 429s so remaining clusters fail fast without
+///   hammering the API.
+/// - Cancellable: all waits respond immediately to `CancelSignal` or breaker trip.
+struct DedupRateLimitCoordinator {
+    policy: RateLimitPolicy,
+    concurrency_sem: Arc<tokio::sync::Semaphore>,
+    serial_gate: Arc<tokio::sync::Mutex<()>>,
+    breaker_notify: tokio::sync::Notify,
+    state: std::sync::Mutex<RateLimitState>,
+}
+
+impl DedupRateLimitCoordinator {
+    fn new(policy: RateLimitPolicy) -> Self {
+        let initial = policy.initial_concurrency.max(1);
+        Self {
+            policy,
+            concurrency_sem: Arc::new(tokio::sync::Semaphore::new(initial)),
+            serial_gate: Arc::new(tokio::sync::Mutex::new(())),
+            breaker_notify: tokio::sync::Notify::new(),
+            state: std::sync::Mutex::new(RateLimitState::default()),
+        }
+    }
+
+    fn max_retries_per_item(&self) -> u32 {
+        self.policy.max_retries_per_item
+    }
+
+    fn breaker_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tripped_reason
+            .clone()
+    }
+
+    fn is_tripped(&self) -> bool {
+        self.breaker_error().is_some()
+    }
+
+    #[cfg(test)]
+    fn is_degraded_to_serial(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .degraded_to_serial
+    }
+
+    async fn wait_or_abort<F, T>(&self, cancel: &CancelSignal, fut: F) -> AppResult<Option<T>>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let notified = self.breaker_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(reason) = self.breaker_error() {
+            return Err(AppError::other(reason));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Ok(None),
+            _ = &mut notified => {
+                if let Some(reason) = self.breaker_error() {
+                    Err(AppError::other(reason))
+                } else {
+                    Ok(None)
+                }
+            }
+            val = fut => Ok(Some(val)),
+        }
+    }
+
+    async fn acquire_stage2_admission(
+        &self,
+        sem: &Arc<tokio::sync::Semaphore>,
+        cancel: &CancelSignal,
+    ) -> AppResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match self
+            .wait_or_abort(cancel, Arc::clone(sem).acquire_owned())
+            .await?
+        {
+            Some(Ok(permit)) => Ok(Some(permit)),
+            Some(Err(e)) => Err(AppError::other(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    async fn sleep_cancellable(&self, dur: Duration, cancel: &CancelSignal) -> AppResult<bool> {
+        if dur.is_zero() {
+            return Ok(!cancel.is_cancelled());
+        }
+        Ok(self
+            .wait_or_abort(cancel, tokio::time::sleep(dur))
+            .await?
+            .is_some())
+    }
+
+    async fn before_request(
+        &self,
+        cancel: &CancelSignal,
+    ) -> AppResult<Option<RateLimitRequestSlot>> {
+        let sem_permit = match self
+            .wait_or_abort(cancel, Arc::clone(&self.concurrency_sem).acquire_owned())
+            .await?
+        {
+            Some(Ok(permit)) => permit,
+            Some(Err(e)) => return Err(AppError::other(e.to_string())),
+            None => return Ok(None),
+        };
+
+        let mut serial_permit: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let (need_serial, wait_until, tripped) = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(reason) = st.tripped_reason.clone() {
+                    (false, None, Some(reason))
+                } else if st.degraded_to_serial && serial_permit.is_none() {
+                    (true, None, None)
+                } else {
+                    let now = tokio::time::Instant::now();
+                    let target = match (st.cooldown_until, st.next_pacing_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    if let Some(deadline) = target {
+                        if deadline > now {
+                            (false, Some(deadline), None)
+                        } else {
+                            st.cooldown_until = None;
+                            if st.degraded_to_serial && !self.policy.degraded_pacing.is_zero() {
+                                st.next_pacing_at = Some(now + self.policy.degraded_pacing);
+                            } else {
+                                st.next_pacing_at = None;
+                            }
+                            (false, None, None)
+                        }
+                    } else {
+                        if st.degraded_to_serial && !self.policy.degraded_pacing.is_zero() {
+                            st.next_pacing_at = Some(now + self.policy.degraded_pacing);
+                        }
+                        (false, None, None)
+                    }
+                }
+            };
+
+            if let Some(reason) = tripped {
+                return Err(AppError::other(reason));
+            }
+            if need_serial {
+                let Some(guard) = self
+                    .wait_or_abort(cancel, Arc::clone(&self.serial_gate).lock_owned())
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                serial_permit = Some(guard);
+                continue;
+            }
+            if let Some(deadline) = wait_until {
+                if self
+                    .wait_or_abort(cancel, tokio::time::sleep_until(deadline))
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+            return Ok(Some(RateLimitRequestSlot {
+                _sem_permit: sem_permit,
+                _serial_permit: serial_permit,
+            }));
+        }
+    }
+
+    fn record_success(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.consecutive_rate_limits = 0;
+        st.cooldown_until = None;
+        if st.degraded_to_serial && !self.policy.degraded_pacing.is_zero() {
+            let next = tokio::time::Instant::now() + self.policy.degraded_pacing;
+            st.next_pacing_at = Some(st.next_pacing_at.map_or(next, |prev| prev.max(next)));
+        }
+    }
+
+    fn compute_backoff(&self, consecutive: u32) -> Duration {
+        let shift = consecutive.saturating_sub(1).min(10);
+        let factor = 1u32 << shift;
+        let base = self
+            .policy
+            .base_backoff
+            .saturating_mul(factor)
+            .min(self.policy.max_backoff);
+        let jitter_ms = self.policy.max_jitter.as_millis() as u64;
+        let jitter = if jitter_ms > 0 {
+            use rand::Rng;
+            Duration::from_millis(rand::thread_rng().gen_range(0..=jitter_ms))
+        } else {
+            Duration::ZERO
+        };
+        base.saturating_add(jitter).min(self.policy.max_backoff)
+    }
+
+    fn record_rate_limit(
+        &self,
+        info: ai::AiRateLimitInfo,
+        raw_err: &AppError,
+    ) -> RateLimitDecision {
+        let mut should_notify = false;
+        let decision = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = st.tripped_reason.clone() {
+                RateLimitDecision::CircuitTripped(reason)
+            } else {
+                st.degraded_to_serial = true;
+                if info.kind == ai::AiRateLimitKind::QuotaExhausted {
+                    let msg = format_rate_limit_breaker_message(info.kind, raw_err);
+                    st.tripped_reason = Some(msg.clone());
+                    should_notify = true;
+                    RateLimitDecision::CircuitTripped(msg)
+                } else {
+                    st.consecutive_rate_limits = st.consecutive_rate_limits.saturating_add(1);
+                    if st.consecutive_rate_limits >= self.policy.max_consecutive_rate_limits.max(1)
+                    {
+                        let msg = format_rate_limit_breaker_message(info.kind, raw_err);
+                        st.tripped_reason = Some(msg.clone());
+                        should_notify = true;
+                        RateLimitDecision::CircuitTripped(msg)
+                    } else {
+                        let delay = info
+                            .retry_after
+                            .unwrap_or_else(|| self.compute_backoff(st.consecutive_rate_limits));
+                        let deadline = tokio::time::Instant::now() + delay;
+                        st.cooldown_until = Some(
+                            st.cooldown_until
+                                .map_or(deadline, |prev| prev.max(deadline)),
+                        );
+                        RateLimitDecision::RetryAfterCooldown
+                    }
+                }
+            }
+        };
+        if should_notify {
+            self.breaker_notify.notify_waiters();
+        }
+        decision
+    }
+}
+
+/// Execute a single Stage 2 cluster synthesis call with bounded recovery and
+/// run-level rate-limit coordination:
+/// - Acquires a concurrency/cooldown slot via `coordinator` before each request.
+/// - On `outcome.completed == false` (`aiDedupIncomplete`), retries once with a
 ///   concise anti-redundancy suffix.
-/// - On transient network / HTTP 429 / 5xx errors, sleep briefly (cancellable)
-///   and retry once.
+/// - On HTTP 429 / 529 rate limits, delegates to `coordinator` for adaptive
+///   serialization, shared cooldown (`Retry-After` or exponential backoff), and
+///   circuit breaking (immediate on free-tier/account quota exhaustion).
+/// - On non-429 transient network / 5xx errors, sleeps briefly (cancellable)
+///   and retries once.
 async fn run_stage2_with_recovery<F, Fut>(
     base_user_prompt: &str,
     cancel: &CancelSignal,
     retry_delay: Duration,
+    coordinator: &DedupRateLimitCoordinator,
     mut call: F,
 ) -> AppResult<Option<ai::ChatOutcome>>
 where
@@ -223,13 +560,21 @@ where
     let mut prompt = base_user_prompt.to_string();
     let mut retried_incomplete = false;
     let mut retried_transient = false;
+    let mut rate_limit_retries = 0u32;
 
     loop {
-        if cancel.is_cancelled() {
+        let Some(slot) = coordinator.before_request(cancel).await? else {
             return Ok(None);
-        }
-        match call(prompt.clone()).await {
+        };
+        let call_res = call(prompt.clone()).await;
+        // Release the concurrency/serial slot immediately after the HTTP call
+        // finishes so cooldown sleeps or circuit-breaker transitions never
+        // hold locks longer than needed.
+        drop(slot);
+
+        match call_res {
             Ok(outcome) => {
+                coordinator.record_success();
                 if cancel.is_cancelled() {
                     return Ok(None);
                 }
@@ -247,14 +592,24 @@ where
                 if cancel.is_cancelled() {
                     return Ok(None);
                 }
+                if let Some(rl_info) = ai::parse_ai_rate_limit(&err) {
+                    match coordinator.record_rate_limit(rl_info, &err) {
+                        RateLimitDecision::CircuitTripped(msg) => {
+                            return Err(AppError::other(msg));
+                        }
+                        RateLimitDecision::RetryAfterCooldown => {
+                            if rate_limit_retries < coordinator.max_retries_per_item() {
+                                rate_limit_retries += 1;
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 if !retried_transient && is_transient_stage2_error(&err) {
                     retried_transient = true;
-                    if !retry_delay.is_zero() {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Ok(None),
-                            _ = tokio::time::sleep(retry_delay) => {}
-                        }
+                    if !coordinator.sleep_cancellable(retry_delay, cancel).await? {
+                        return Ok(None);
                     }
                     continue;
                 }
@@ -522,6 +877,7 @@ struct Stage1BatchContext<'a> {
     http: &'a reqwest::Client,
     bypass_budget_once: bool,
     cancel: &'a CancelSignal,
+    rate_limiter: &'a DedupRateLimitCoordinator,
 }
 
 fn collect_stage1_batch_sources(
@@ -560,6 +916,7 @@ async fn run_stage1_batch_step(
         batch.lead_chars,
         ctx.bypass_budget_once,
         ctx.cancel,
+        ctx.rate_limiter,
         first_resolved,
     )
     .await
@@ -633,28 +990,55 @@ async fn execute_stage1_call(
     max_tokens: u32,
     valid_ids: &HashSet<i64>,
     cancel: &CancelSignal,
+    rate_limiter: &DedupRateLimitCoordinator,
 ) -> AppResult<Stage1BatchOutcome> {
-    let stamp = UsageStamp::new(resolved);
-    let outcome = match ai::complete_chat_cancellable(
-        http,
-        &resolved.cfg,
-        dedup::STAGE1_SYSTEM_PROMPT,
-        user_prompt,
-        max_tokens,
-        Some(cancel),
-    )
-    .await
-    {
-        Ok(outcome) => {
-            let status = usage_status(outcome.completed, cancel.is_cancelled());
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-            outcome
-        }
-        Err(e) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-            return Err(e);
+    let mut rate_limit_retries = 0u32;
+    let outcome = loop {
+        let Some(slot) = rate_limiter.before_request(cancel).await? else {
+            return Ok(Stage1BatchOutcome::Cancelled);
+        };
+        let stamp = UsageStamp::new(resolved);
+        let res = ai::complete_chat_cancellable(
+            http,
+            &resolved.cfg,
+            dedup::STAGE1_SYSTEM_PROMPT,
+            user_prompt,
+            max_tokens,
+            Some(cancel),
+        )
+        .await;
+        drop(slot);
+
+        match res {
+            Ok(outcome) => {
+                rate_limiter.record_success();
+                let status = usage_status(outcome.completed, cancel.is_cancelled());
+                stamp.record_pool(&state.db, outcome.usage, status).await;
+                break outcome;
+            }
+            Err(e) => {
+                stamp
+                    .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                    .await;
+                if cancel.is_cancelled() {
+                    return Ok(Stage1BatchOutcome::Cancelled);
+                }
+                if let Some(rl_info) = ai::parse_ai_rate_limit(&e) {
+                    match rate_limiter.record_rate_limit(rl_info, &e) {
+                        RateLimitDecision::CircuitTripped(msg) => {
+                            return Err(AppError::other(msg));
+                        }
+                        RateLimitDecision::RetryAfterCooldown => {
+                            if rate_limit_retries < rate_limiter.max_retries_per_item() {
+                                rate_limit_retries += 1;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                return Err(e);
+            }
         }
     };
 
@@ -687,10 +1071,14 @@ async fn verify_stage1_batch_with_recovery(
     lead_chars: usize,
     bypass_budget_once: bool,
     cancel: &CancelSignal,
+    rate_limiter: &DedupRateLimitCoordinator,
     first_resolved: &mut Option<crate::commands::ResolvedAiCall>,
 ) -> AppResult<Stage1BatchOutcome> {
     if cancel.is_cancelled() {
         return Ok(Stage1BatchOutcome::Cancelled);
+    }
+    if let Some(reason) = rate_limiter.breaker_error() {
+        return Err(AppError::other(reason));
     }
     let resolved =
         match resolve_stage1_config(app, state, bypass_budget_once, first_resolved).await? {
@@ -710,6 +1098,7 @@ async fn verify_stage1_batch_with_recovery(
         base_tokens,
         &valid_ids,
         cancel,
+        rate_limiter,
     )
     .await?;
     let first_err = match first {
@@ -739,6 +1128,7 @@ async fn verify_stage1_batch_with_recovery(
         retry_tokens,
         &valid_ids,
         cancel,
+        rate_limiter,
     )
     .await?;
     let retry_err = match retry_res {
@@ -775,6 +1165,7 @@ async fn verify_stage1_batch_with_recovery(
                 half_tokens,
                 &half_ids,
                 cancel,
+                rate_limiter,
             )
             .await?
             {
@@ -997,12 +1388,14 @@ pub(crate) async fn run_dedup_job(
         })
         .collect();
     drop(candidates);
+    let rate_limiter = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy::default()));
     let stage1_ctx = Stage1BatchContext {
         app: &app,
         state: &state,
         http: &http,
         bypass_budget_once,
         cancel: cancel.as_ref(),
+        rate_limiter: rate_limiter.as_ref(),
     };
     let mut batch_clusters: Vec<Vec<dedup::ValidatedCluster>> =
         Vec::with_capacity(plan.batches.len());
@@ -1067,6 +1460,9 @@ pub(crate) async fn run_dedup_job(
                 Ok(Some(Stage1BatchOutcome::BudgetExceeded(_))) => break,
                 Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(_))) | Err(_) => {
                     // Best-effort reconciliation: keep all Stage 1 clusters intact.
+                    if rate_limiter.is_tripped() {
+                        break;
+                    }
                 }
             }
         }
@@ -1115,6 +1511,7 @@ pub(crate) async fn run_dedup_job(
         let http_task = http.clone();
         let cancel_task = Arc::clone(&cancel);
         let sem_task = Arc::clone(&sem);
+        let rate_limiter_task = Arc::clone(&rate_limiter);
         let bypass_task = bypass_budget_once;
         let run_id_task = run_id.clone();
         let query_task = query.clone();
@@ -1137,12 +1534,17 @@ pub(crate) async fn run_dedup_job(
             let mut provider_label = "unresolved".to_string();
             let mut model_label = "unresolved".to_string();
             let result: AppResult<Option<(i64, String, Vec<i64>)>> = async {
-                let _permit = sem_task
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| AppError::other(e.to_string()))?;
+                let Some(_permit) = rate_limiter_task
+                    .acquire_stage2_admission(&sem_task, cancel_task.as_ref())
+                    .await?
+                else {
+                    return Ok(None);
+                };
                 if cancel_task.is_cancelled() {
                     return Ok(None);
+                }
+                if let Some(reason) = rate_limiter_task.breaker_error() {
+                    return Err(AppError::other(reason));
                 }
                 let resolved = {
                     let state_task = app_task.state::<AppState>();
@@ -1170,6 +1572,7 @@ pub(crate) async fn run_dedup_job(
                     &base_user_prompt,
                     cancel_task.as_ref(),
                     STAGE2_TRANSIENT_RETRY_DELAY,
+                    rate_limiter_task.as_ref(),
                     |user_prompt| {
                         let app_call = app_task.clone();
                         let http_call = http_task.clone();
@@ -1564,30 +1967,48 @@ mod tests {
             "AI API error 400 Bad Request: invalid model"
         )));
         assert!(!is_transient_stage2_error(&AppError::code("noAiKey")));
+        // Free-user / hard quota 429 must NOT be treated as a transient retryable error.
+        assert!(!is_transient_stage2_error(&AppError::other(
+            "AI API error 429 Too Many Requests: You’ve reached the API rate limit for free users. Upgrade to an Agent Plan."
+        )));
+    }
+
+    fn fast_test_coordinator() -> DedupRateLimitCoordinator {
+        DedupRateLimitCoordinator::new(RateLimitPolicy {
+            initial_concurrency: 2,
+            base_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            max_jitter: Duration::ZERO,
+            degraded_pacing: Duration::ZERO,
+            max_consecutive_rate_limits: 4,
+            max_retries_per_item: 2,
+        })
     }
 
     #[tokio::test]
     async fn run_stage2_with_recovery_retries_incomplete_once_with_compact_hint() {
         let cancel = CancelSignal::new();
+        let coord = fast_test_coordinator();
         let mut prompts = Vec::new();
-        let outcome = run_stage2_with_recovery("BASE PROMPT", &cancel, Duration::ZERO, |p| {
-            prompts.push(p);
-            let attempt = prompts.len();
-            async move {
-                Ok(ai::ChatOutcome {
-                    text: if attempt == 1 {
-                        "partial".to_string()
-                    } else {
-                        "TITLE: Done\n\nBody.".to_string()
-                    },
-                    completed: attempt > 1,
-                    usage: ai::TokenUsage::default(),
-                })
-            }
-        })
-        .await
-        .expect("retry succeeds")
-        .expect("not cancelled");
+        let outcome =
+            run_stage2_with_recovery("BASE PROMPT", &cancel, Duration::ZERO, &coord, |p| {
+                prompts.push(p);
+                let attempt = prompts.len();
+                async move {
+                    Ok(ai::ChatOutcome {
+                        text: if attempt == 1 {
+                            "partial".to_string()
+                        } else {
+                            "TITLE: Done\n\nBody.".to_string()
+                        },
+                        completed: attempt > 1,
+                        usage: ai::TokenUsage::default(),
+                    })
+                }
+            })
+            .await
+            .expect("retry succeeds")
+            .expect("not cancelled");
 
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0], "BASE PROMPT");
@@ -1599,8 +2020,9 @@ mod tests {
     #[tokio::test]
     async fn run_stage2_with_recovery_retries_transient_error_once_and_fails_fast_on_400() {
         let cancel = CancelSignal::new();
+        let coord = fast_test_coordinator();
         let mut attempts = 0usize;
-        let outcome = run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, |_| {
+        let outcome = run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, &coord, |_| {
             attempts += 1;
             let cur = attempts;
             async move {
@@ -1622,7 +2044,7 @@ mod tests {
         assert!(outcome.completed);
 
         let mut bad_attempts = 0usize;
-        let err = match run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, |_| {
+        let err = match run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, &coord, |_| {
             bad_attempts += 1;
             async move { Err(AppError::other("AI API error 400 Bad Request: bad model")) }
         })
@@ -1633,6 +2055,211 @@ mod tests {
         };
         assert_eq!(bad_attempts, 1);
         assert!(err.to_string().contains("400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_coordinator_degrades_to_serial_and_applies_shared_exponential_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let coord = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy {
+            initial_concurrency: 2,
+            base_backoff: Duration::from_millis(40),
+            max_backoff: Duration::from_millis(200),
+            max_jitter: Duration::ZERO,
+            degraded_pacing: Duration::from_millis(20),
+            max_consecutive_rate_limits: 4,
+            max_retries_per_item: 2,
+        }));
+        let cancel = Arc::new(CancelSignal::new());
+
+        // First transient 429 degrades concurrency to 1 and sets ~40ms shared cooldown.
+        assert!(!coord.is_degraded_to_serial());
+        let err = AppError::other("AI API error 429 Too Many Requests: RPM limit");
+        let info = ai::parse_ai_rate_limit(&err).unwrap();
+        assert_eq!(
+            coord.record_rate_limit(info, &err),
+            RateLimitDecision::RetryAfterCooldown
+        );
+        assert!(coord.is_degraded_to_serial());
+
+        // Exponential backoff doubles on 2nd consecutive 429: 40ms -> 80ms.
+        assert_eq!(coord.compute_backoff(1), Duration::from_millis(40));
+        assert_eq!(coord.compute_backoff(2), Duration::from_millis(80));
+        assert_eq!(coord.compute_backoff(3), Duration::from_millis(160));
+        assert_eq!(coord.compute_backoff(4), Duration::from_millis(200));
+
+        // Spawn 3 concurrent workers after degradation; verify max in-flight concurrency == 1
+        // and that the first worker waits out the shared cooldown.
+        let started = tokio::time::Instant::now();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut join = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let c = Arc::clone(&coord);
+            let sig = Arc::clone(&cancel);
+            let act = Arc::clone(&active);
+            let max_act = Arc::clone(&max_active);
+            join.spawn(async move {
+                let slot = c.before_request(&sig).await.unwrap().unwrap();
+                let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                max_act.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                act.fetch_sub(1, Ordering::SeqCst);
+                c.record_success();
+                drop(slot);
+            });
+        }
+        while let Some(res) = join.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "after 429 degradation, effective concurrency must drop to 1"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(35),
+            "workers must honor shared cooldown before issuing requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn free_user_quota_429_trips_circuit_breaker_immediately_and_skips_remaining_clusters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let coord = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy {
+            initial_concurrency: 1,
+            base_backoff: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(30),
+            max_jitter: Duration::ZERO,
+            degraded_pacing: Duration::ZERO,
+            max_consecutive_rate_limits: 4,
+            max_retries_per_item: 2,
+        }));
+        let cancel = Arc::new(CancelSignal::new());
+        let api_calls = Arc::new(AtomicUsize::new(0));
+        let mut errors = Vec::new();
+
+        for _ in 0..6 {
+            let calls = Arc::clone(&api_calls);
+            let res = run_stage2_with_recovery(
+                "PROMPT",
+                &cancel,
+                Duration::ZERO,
+                coord.as_ref(),
+                |_| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(AppError::other(
+                            "AI API error 429 Too Many Requests: {error:{code:,message:You’ve reached the API rate limit for free users. Upgrade to an Agent Plan to unlock higher limits and continue using the API without interruption.}}",
+                        ))
+                    }
+                },
+            )
+            .await;
+            errors.push(res.err().expect("cluster must fail").to_string());
+        }
+
+        assert_eq!(
+            api_calls.load(Ordering::SeqCst),
+            1,
+            "hard free-user quota 429 must trip breaker on first call with zero retries and zero calls for remaining clusters"
+        );
+        assert!(coord.is_tripped());
+        for msg in &errors {
+            assert!(
+                msg.contains("quota/free-tier") && msg.contains("upgrade plan"),
+                "expected actionable quota summary, got: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_transient_429s_trip_circuit_breaker_and_stop_remaining_clusters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let coord = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy {
+            initial_concurrency: 1,
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+            max_jitter: Duration::ZERO,
+            degraded_pacing: Duration::ZERO,
+            max_consecutive_rate_limits: 3,
+            max_retries_per_item: 2,
+        }));
+        let cancel = Arc::new(CancelSignal::new());
+        let api_calls = Arc::new(AtomicUsize::new(0));
+        let mut errors = Vec::new();
+
+        for _ in 0..8 {
+            let calls = Arc::clone(&api_calls);
+            let res =
+                run_stage2_with_recovery("PROMPT", &cancel, Duration::ZERO, coord.as_ref(), |_| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(AppError::other(
+                            "AI API error 429 Too Many Requests: Rate limit reached for RPM",
+                        ))
+                    }
+                })
+                .await;
+            errors.push(res.err().expect("cluster must fail").to_string());
+        }
+
+        assert_eq!(
+            api_calls.load(Ordering::SeqCst),
+            3,
+            "circuit breaker must trip after 3 consecutive transient 429s and block the remaining clusters"
+        );
+        assert!(coord.is_tripped());
+        for msg in &errors {
+            assert!(
+                msg.contains("persisted after backoff") && msg.contains("Retry later"),
+                "expected actionable transient rate-limit summary, got: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cooldown_backoff_wait_responds_immediately_to_cancellation() {
+        let coord = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy {
+            initial_concurrency: 1,
+            base_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(60),
+            max_jitter: Duration::ZERO,
+            degraded_pacing: Duration::ZERO,
+            max_consecutive_rate_limits: 4,
+            max_retries_per_item: 2,
+        }));
+        let cancel = Arc::new(CancelSignal::new());
+
+        // Trigger a 30-second cooldown.
+        let err = AppError::other("AI API error 429 Too Many Requests (retry-after: 30s): RPM");
+        let info = ai::parse_ai_rate_limit(&err).unwrap();
+        assert_eq!(
+            coord.record_rate_limit(info, &err),
+            RateLimitDecision::RetryAfterCooldown
+        );
+
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = tokio::time::Instant::now();
+        let slot = coord
+            .before_request(&cancel)
+            .await
+            .expect("cancellation returns Ok(None)");
+        assert!(slot.is_none(), "cancelled wait must return Ok(None)");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation must interrupt 30s backoff wait immediately (elapsed: {:?})",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -22,10 +22,264 @@ use std::time::Duration;
 /// command runtime (and any multi-threaded executor) demands it.
 pub type DeltaSink<'a> = dyn FnMut(&str) -> bool + Send + 'a;
 
+/// Minimum clamped duration for parsed `Retry-After` / reset headers so a
+/// zero or past timestamp never causes a tight retry spin-loop.
+pub const RATE_LIMIT_RETRY_AFTER_MIN: Duration = Duration::from_millis(500);
+
+/// Maximum clamped duration for parsed `Retry-After` / reset headers so a
+/// misconfigured or multi-hour header never stalls a user-facing job.
+pub const RATE_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(120);
+
+/// Classification of an AI API rate-limit, quota, or overload error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiRateLimitKind {
+    /// Temporary RPM/TPM/concurrency throttle or upstream overload (e.g. HTTP
+    /// 429 / 529). Safe to retry after backoff or `Retry-After`.
+    Transient,
+    /// Account-level or free-tier quota exhaustion (e.g. free user limit,
+    /// billing/credit exhaustion, daily quota exceeded). Retrying immediately
+    /// will not recover.
+    QuotaExhausted,
+}
+
+/// Structured metadata extracted from a rate-limited AI API error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiRateLimitInfo {
+    pub kind: AiRateLimitKind,
+    /// Optional server-suggested wait duration parsed from `Retry-After` /
+    /// `retry-after-ms` / `x-ratelimit-reset-*` headers (clamped to
+    /// [`RATE_LIMIT_RETRY_AFTER_MIN`]..=[`RATE_LIMIT_RETRY_AFTER_MAX`]).
+    pub retry_after: Option<Duration>,
+}
+
+fn clamp_retry_after(dur: Duration) -> Duration {
+    dur.clamp(RATE_LIMIT_RETRY_AFTER_MIN, RATE_LIMIT_RETRY_AFTER_MAX)
+}
+
+/// Parse a `Retry-After` header value (delta-seconds or RFC 2822 / IMF-fixdate
+/// HTTP-date) relative to `now`, clamping to safe bounds.
+pub fn parse_retry_after_value(
+    value: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(clamp_retry_after(Duration::from_secs(secs)));
+    }
+    if let Ok(secs_f) = trimmed.parse::<f64>() {
+        if secs_f.is_finite() && secs_f >= 0.0 {
+            let clamped_secs = secs_f.min(RATE_LIMIT_RETRY_AFTER_MAX.as_secs_f64());
+            return Some(clamp_retry_after(Duration::from_secs_f64(clamped_secs)));
+        }
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let delta_ms = (dt.with_timezone(&chrono::Utc) - now).num_milliseconds();
+        let dur = if delta_ms <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(delta_ms as u64)
+        };
+        return Some(clamp_retry_after(dur));
+    }
+    None
+}
+
+/// Parse Go-style compact duration strings used by `x-ratelimit-reset-requests`
+/// / `x-ratelimit-reset-tokens` (e.g. `"500ms"`, `"6s"`, `"1m30s"`, `"2.5s"`).
+fn parse_reset_duration_value(value: &str) -> Option<Duration> {
+    let s = value.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let mut rest = s.as_str();
+    let mut total_ms: f64 = 0.0;
+    let mut matched_any = false;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let num: f64 = rest[..num_end].parse().ok()?;
+        if !num.is_finite() || num < 0.0 {
+            return None;
+        }
+        rest = &rest[num_end..];
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+        let mult_ms = match unit {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => return None,
+        };
+        total_ms += num * mult_ms;
+        matched_any = true;
+    }
+    if !matched_any {
+        return None;
+    }
+    let clamped_ms = total_ms.min(RATE_LIMIT_RETRY_AFTER_MAX.as_millis() as f64);
+    Some(clamp_retry_after(Duration::from_millis(
+        clamped_ms.round() as u64
+    )))
+}
+
+/// Extract a suggested retry delay from HTTP rate-limit headers:
+/// 1. `retry-after-ms` (milliseconds, e.g. OpenAI / Azure gateways)
+/// 2. `retry-after` (RFC 9110 seconds or HTTP-date)
+/// 3. `x-ratelimit-reset-requests` (compact duration fallback)
+fn parse_retry_after_headers(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    if let Some(val) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(ms) = val.parse::<u64>() {
+            return Some(clamp_retry_after(Duration::from_millis(ms)));
+        }
+        if let Ok(ms_f) = val.parse::<f64>() {
+            if ms_f.is_finite() && ms_f >= 0.0 {
+                let capped = ms_f.min(RATE_LIMIT_RETRY_AFTER_MAX.as_millis() as f64);
+                return Some(clamp_retry_after(Duration::from_millis(
+                    capped.round() as u64
+                )));
+            }
+        }
+    }
+    if let Some(val) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(dur) = parse_retry_after_value(val, now) {
+            return Some(dur);
+        }
+    }
+    if let Some(val) = headers
+        .get("x-ratelimit-reset-requests")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(dur) = parse_reset_duration_value(val) {
+            return Some(dur);
+        }
+    }
+    None
+}
+
+fn format_retry_after_hint(dur: Duration) -> String {
+    if dur.subsec_millis() == 0 {
+        format!("{}s", dur.as_secs())
+    } else {
+        format!("{}ms", dur.as_millis())
+    }
+}
+
+fn extract_embedded_retry_after(msg: &str) -> Option<Duration> {
+    let lower = msg.to_ascii_lowercase();
+    let marker = "(retry-after: ";
+    let start = lower.find(marker)? + marker.len();
+    let rest = &lower[start..];
+    let end = rest.find(')')?;
+    let token = rest[..end].trim();
+    if let Some(ms_str) = token.strip_suffix("ms") {
+        let ms = ms_str.trim().parse::<u64>().ok()?;
+        return Some(clamp_retry_after(Duration::from_millis(ms)));
+    }
+    if let Some(s_str) = token.strip_suffix('s') {
+        let secs = s_str.trim().parse::<u64>().ok()?;
+        return Some(clamp_retry_after(Duration::from_secs(secs)));
+    }
+    None
+}
+
+/// Classify a raw AI error message as a rate-limit / quota / overload error,
+/// distinguishing temporary RPM/TPM throttling from free-tier / account quota
+/// exhaustion and extracting any embedded `(retry-after: ...)` hint.
+pub fn classify_rate_limit_message(msg: &str) -> Option<AiRateLimitInfo> {
+    let normalized = msg
+        .replace(['\u{2019}', '\u{2018}', '\u{2032}'], "'")
+        .to_lowercase();
+
+    let is_rate_limit = normalized.contains("ai api error 429")
+        || normalized.contains("429 too many requests")
+        || normalized.contains("too many requests")
+        || normalized.contains("rate limit")
+        || normalized.contains("rate_limit")
+        || normalized.contains("ratelimit")
+        || normalized.contains("ai api error 529")
+        || normalized.contains("overloaded_error")
+        || normalized.contains("insufficient_quota")
+        || normalized.contains("insufficient quota")
+        || normalized.contains("quota exceeded")
+        || normalized.contains("quota_exceeded")
+        || normalized.contains("exceeded your current quota")
+        || (normalized.contains("free users") && normalized.contains("limit"));
+
+    if !is_rate_limit {
+        return None;
+    }
+
+    let is_quota_exhausted = normalized.contains("rate limit for free users")
+        || (normalized.contains("free users")
+            && (normalized.contains("upgrade") || normalized.contains("limit")))
+        || normalized.contains("upgrade to")
+        || normalized.contains("upgrade your plan")
+        || normalized.contains("agent plan")
+        || normalized.contains("paid plan")
+        || normalized.contains("insufficient_quota")
+        || normalized.contains("insufficient quota")
+        || normalized.contains("quota exceeded")
+        || normalized.contains("quota_exceeded")
+        || normalized.contains("exceeded your current quota")
+        || normalized.contains("daily limit")
+        || normalized.contains("monthly limit")
+        || normalized.contains("credit balance")
+        || normalized.contains("out of credits")
+        || normalized.contains("no credits")
+        || normalized.contains("insufficient balance")
+        || normalized.contains("billing")
+        || normalized.contains("free tier")
+        || normalized.contains("account limit");
+
+    let kind = if is_quota_exhausted {
+        AiRateLimitKind::QuotaExhausted
+    } else {
+        AiRateLimitKind::Transient
+    };
+    let retry_after = extract_embedded_retry_after(msg);
+    Some(AiRateLimitInfo { kind, retry_after })
+}
+
+/// Inspect an [`AppError`] returned by the AI layer and return structured
+/// rate-limit metadata when it represents HTTP 429 / 529 or an upstream
+/// rate-limit/quota error.
+pub fn parse_ai_rate_limit(err: &AppError) -> Option<AiRateLimitInfo> {
+    match err {
+        AppError::Other(msg) => classify_rate_limit_message(msg),
+        _ => None,
+    }
+}
+
 /// Map a non-success HTTP response to an `AppError` naming the service and
 /// carrying the response body; returns the response unchanged on success.
 /// When `cancel` is given, a user cancellation interrupts a slow error-body
 /// read instead of waiting it out (the plain error is returned either way).
+/// For HTTP 429 / 529 / 503 responses, any `Retry-After` / reset header is
+/// preserved in a structured `(retry-after: ...)` hint so callers can pace
+/// retries without losing server-supplied backoff guidance.
 async fn ensure_success(
     resp: Response,
     service: &str,
@@ -35,6 +289,14 @@ async fn ensure_success(
         return Ok(resp);
     }
     let status = resp.status();
+    let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.as_u16() == 529
+        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        parse_retry_after_headers(resp.headers(), chrono::Utc::now())
+    } else {
+        None
+    };
     let detail = if let Some(sig) = cancel {
         tokio::select! {
             biased;
@@ -44,9 +306,15 @@ async fn ensure_success(
     } else {
         resp.text().await.unwrap_or_default()
     };
-    Err(AppError::other(format!(
-        "{service} error {status}: {detail}"
-    )))
+    match retry_after {
+        Some(dur) => Err(AppError::other(format!(
+            "{service} error {status} (retry-after: {}): {detail}",
+            format_retry_after_hint(dur)
+        ))),
+        None => Err(AppError::other(format!(
+            "{service} error {status}: {detail}"
+        ))),
+    }
 }
 
 /// Per-request cap for AI streaming. The shared HTTP client carries the
@@ -2797,5 +3065,179 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_retry_after_value_handles_seconds_http_date_and_clamping() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T13:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Integer and fractional delta-seconds.
+        assert_eq!(
+            super::parse_retry_after_value("7", now),
+            Some(std::time::Duration::from_secs(7))
+        );
+        assert_eq!(
+            super::parse_retry_after_value("2.5", now),
+            Some(std::time::Duration::from_millis(2500))
+        );
+
+        // Clamped to lower and upper bounds.
+        assert_eq!(
+            super::parse_retry_after_value("0", now),
+            Some(super::RATE_LIMIT_RETRY_AFTER_MIN)
+        );
+        assert_eq!(
+            super::parse_retry_after_value("3600", now),
+            Some(super::RATE_LIMIT_RETRY_AFTER_MAX)
+        );
+        assert_eq!(super::parse_retry_after_value("-5", now), None);
+        assert_eq!(super::parse_retry_after_value("", now), None);
+
+        // RFC 2822 / IMF-fixdate HTTP-date: future date yields exact delta; past clamps to min.
+        assert_eq!(
+            super::parse_retry_after_value("Fri, 25 Dec 2026 13:05:18 GMT", now),
+            Some(std::time::Duration::from_secs(18))
+        );
+        assert_eq!(
+            super::parse_retry_after_value("Fri, 25 Dec 2026 13:04:00 GMT", now),
+            Some(super::RATE_LIMIT_RETRY_AFTER_MIN)
+        );
+        assert_eq!(
+            super::parse_retry_after_value("Fri, 25 Dec 2026 14:00:00 GMT", now),
+            Some(super::RATE_LIMIT_RETRY_AFTER_MAX)
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_headers_prefers_ms_then_standard_then_reset_duration() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T13:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after-ms", "1500".parse().unwrap());
+        h.insert(reqwest::header::RETRY_AFTER, "9".parse().unwrap());
+        assert_eq!(
+            super::parse_retry_after_headers(&h, now),
+            Some(std::time::Duration::from_millis(1500))
+        );
+
+        let mut h2 = reqwest::header::HeaderMap::new();
+        h2.insert("retry-after-ms", "50".parse().unwrap());
+        assert_eq!(
+            super::parse_retry_after_headers(&h2, now),
+            Some(super::RATE_LIMIT_RETRY_AFTER_MIN)
+        );
+
+        let mut h3 = reqwest::header::HeaderMap::new();
+        h3.insert("x-ratelimit-reset-requests", "1m30s".parse().unwrap());
+        assert_eq!(
+            super::parse_retry_after_headers(&h3, now),
+            Some(std::time::Duration::from_secs(90))
+        );
+
+        let mut h4 = reqwest::header::HeaderMap::new();
+        h4.insert("x-ratelimit-reset-requests", "650ms".parse().unwrap());
+        assert_eq!(
+            super::parse_retry_after_headers(&h4, now),
+            Some(std::time::Duration::from_millis(650))
+        );
+    }
+
+    #[test]
+    fn classify_rate_limit_distinguishes_transient_rpm_from_free_user_quota() {
+        // Verbatim user error with curly apostrophe (`’`).
+        let free_user_err = crate::error::AppError::other(
+            "AI API error 429 Too Many Requests: {error:{code:,message:You’ve reached the API rate limit for free users. Upgrade to an Agent Plan to unlock higher limits and continue using the API without interruption.}}",
+        );
+        let parsed = super::parse_ai_rate_limit(&free_user_err).expect("must classify 429");
+        assert_eq!(parsed.kind, super::AiRateLimitKind::QuotaExhausted);
+        assert_eq!(parsed.retry_after, None);
+
+        // Straight apostrophe and billing/quota variants.
+        let billing_err = crate::error::AppError::other(
+            "AI API error 429 Too Many Requests (retry-after: 15s): You've exceeded your current quota, please check your plan and billing details.",
+        );
+        let parsed_billing =
+            super::parse_ai_rate_limit(&billing_err).expect("must classify quota 429");
+        assert_eq!(parsed_billing.kind, super::AiRateLimitKind::QuotaExhausted);
+        assert_eq!(
+            parsed_billing.retry_after,
+            Some(std::time::Duration::from_secs(15))
+        );
+
+        // Temporary RPM/TPM throttle with embedded retry-after.
+        let transient_err = crate::error::AppError::other(
+            "AI API error 429 Too Many Requests (retry-after: 4s): Rate limit reached for requests per min (RPM).",
+        );
+        let parsed_transient =
+            super::parse_ai_rate_limit(&transient_err).expect("must classify transient 429");
+        assert_eq!(parsed_transient.kind, super::AiRateLimitKind::Transient);
+        assert_eq!(
+            parsed_transient.retry_after,
+            Some(std::time::Duration::from_secs(4))
+        );
+
+        // Anthropic 529 overloaded with sub-second retry-after.
+        let overloaded = crate::error::AppError::other(
+            "AI API error 529 (retry-after: 750ms): {\"type\":\"overloaded_error\"}",
+        );
+        let parsed_overloaded =
+            super::parse_ai_rate_limit(&overloaded).expect("must classify 529 overload");
+        assert_eq!(parsed_overloaded.kind, super::AiRateLimitKind::Transient);
+        assert_eq!(
+            parsed_overloaded.retry_after,
+            Some(std::time::Duration::from_millis(750))
+        );
+
+        // Non-rate-limit errors must return None.
+        assert_eq!(
+            super::parse_ai_rate_limit(&crate::error::AppError::other(
+                "AI API error 400 Bad Request: invalid model"
+            )),
+            None
+        );
+        assert_eq!(
+            super::parse_ai_rate_limit(&crate::error::AppError::code("noAiKey")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_success_preserves_retry_after_header_on_429() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf);
+            let body = "{\"error\":{\"message\":\"Rate limit reached for RPM\"}}";
+            write!(
+                socket,
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 9\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            socket.flush().ok();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+        let err = super::ensure_success(resp, "AI API", None)
+            .await
+            .expect_err("429 must error");
+        server.join().unwrap();
+
+        let info = super::parse_ai_rate_limit(&err).expect("must parse 429 metadata");
+        assert_eq!(info.kind, super::AiRateLimitKind::Transient);
+        assert_eq!(info.retry_after, Some(std::time::Duration::from_secs(9)));
+        assert!(err.to_string().starts_with("AI API error 429"));
     }
 }
