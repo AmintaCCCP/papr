@@ -1459,4 +1459,42 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     fireEvent.click(hideSummaryToggle);
     expect(useUi.getState().prefs.hideListSummary).toBe(true);
   });
+
+  it("rolls back close_to_tray toggle and reports an error toast when setSetting rejects", async () => {
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "close_to_tray" ? "1" : null,
+    );
+    h.setSetting.mockRejectedValueOnce(new Error("settings write failed"));
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByLabelText } = render(
+      <QueryClientProvider client={qc}>
+        <SettingsDialog
+          onClose={vi.fn()}
+          onToast={vi.fn()}
+          onAddFeed={vi.fn()}
+          onOpenMarketplace={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const closeToTrayToggle = (await waitFor(() =>
+      getByLabelText(i18n.t("settings.general.closeToTray")),
+    )) as HTMLInputElement;
+    expect(closeToTrayToggle.checked).toBe(true);
+
+    fireEvent.click(closeToTrayToggle);
+
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("close_to_tray", "0");
+      expect(closeToTrayToggle.checked).toBe(true);
+      expect(
+        useToasts
+          .getState()
+          .toasts.some((t) => t.text.includes("settings write failed")),
+      ).toBe(true);
+    });
+  });
 });

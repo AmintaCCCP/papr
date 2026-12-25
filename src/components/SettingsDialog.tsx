@@ -670,6 +670,17 @@ function GeneralSection() {
       .catch(() => {});
   };
 
+  const changeCloseToTray = async (v: boolean) => {
+    const prev = closeToTray;
+    setCloseToTray(v);
+    try {
+      await api.setSetting("close_to_tray", v ? "1" : "0");
+    } catch (e) {
+      setCloseToTray((cur) => (cur === v ? prev : cur));
+      reportError(e);
+    }
+  };
+
   return (
     <>
       <div className="settings-group">
@@ -752,13 +763,7 @@ function GeneralSection() {
           label={t("settings.general.closeToTray")}
           desc={t("settings.general.closeToTrayDesc")}
         >
-          <Toggle
-            checked={closeToTray}
-            onChange={(v) => {
-              setCloseToTray(v);
-              api.setSetting("close_to_tray", v ? "1" : "0").catch(() => {});
-            }}
-          />
+          <Toggle checked={closeToTray} onChange={changeCloseToTray} />
         </Row>
         <Row
           label={t("settings.general.startupView")}

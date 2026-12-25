@@ -1435,6 +1435,9 @@ button.art:focus-visible {
 .art.card {
   padding: 14px calc(var(--list-px) - 4px);
 }
+.art.card.no-summary {
+  padding: 12px calc(var(--list-px) - 4px);
+}
 .art.card .art-thumb {
   width: 100%;
   aspect-ratio: 16 / 9;

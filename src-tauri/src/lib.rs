@@ -270,11 +270,18 @@ pub fn run() {
                 let win_ref = main_win.clone();
                 main_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        if close_handle
-                            .state::<AppState>()
-                            .should_hide_on_close_request()
-                        {
+                        let should_hide = close_handle
+                            .try_state::<AppState>()
+                            .map(|s| s.should_hide_on_close_request())
+                            .unwrap_or(false);
+                        if should_hide {
                             api.prevent_close();
+                            // Exit native macOS fullscreen before hiding so
+                            // closing to tray does not strand an empty Space.
+                            #[cfg(target_os = "macos")]
+                            if win_ref.is_fullscreen().unwrap_or(false) {
+                                let _ = win_ref.set_fullscreen(false);
+                            }
                             let _ = win_ref.hide();
                         }
                     }

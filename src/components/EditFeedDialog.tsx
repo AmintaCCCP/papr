@@ -224,7 +224,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     };
   }, []);
 
-  const feedUrlToCopy = url.trim() || feed.feedUrl;
+  const feedUrlToCopy = url.trim() || feed.feedUrl.trim();
   const copyFeedUrl = async () => {
     if (!feedUrlToCopy) return;
     const ok = await copyTextToClipboard(feedUrlToCopy);

@@ -553,7 +553,9 @@ function ArticleList({ onToast }: Props) {
     (multiSelectMode || selectedArticleIds.size > 0);
   const rowEstimate =
     viewMode === "card"
-      ? 320
+      ? hideListSummary
+        ? 276
+        : 320
       : hideListSummary
         ? density === "compact"
           ? 54
@@ -733,13 +735,15 @@ function ArticleList({ onToast }: Props) {
               0,
               measuredStart - anchor.offsetInViewport,
             );
-            el.scrollTop = targetScrollTop;
             pendingPrependAnchorRef.current = {
               id: anchor.id,
               index: anchorAfter,
               offsetInViewport: anchor.offsetInViewport,
-              lastAppliedScrollTop: el.scrollTop,
+              lastAppliedScrollTop: targetScrollTop,
             };
+            el.scrollTop = targetScrollTop;
+            pendingPrependAnchorRef.current.lastAppliedScrollTop = el.scrollTop;
+            lastScrollTopRef.current = el.scrollTop;
             schedulePrependSettle();
           } else {
             const added = scrollCompensation(
@@ -749,6 +753,7 @@ function ArticleList({ onToast }: Props) {
               fallback,
             );
             el.scrollTop += added * rowEstimate;
+            lastScrollTopRef.current = el.scrollTop;
           }
         } else {
           const added = scrollCompensation(
@@ -758,6 +763,7 @@ function ArticleList({ onToast }: Props) {
             fallback,
           );
           el.scrollTop += added * rowEstimate;
+          lastScrollTopRef.current = el.scrollTop;
         }
       }
     }
@@ -1052,6 +1058,7 @@ function ArticleList({ onToast }: Props) {
     listContextSig,
     markReadOnListScroll,
     markReadOnHover,
+    multiSelectMode,
     clearScrollMarkQueue,
     cancelHoverMarkRead,
   ]);
@@ -1066,6 +1073,7 @@ function ArticleList({ onToast }: Props) {
   // Dismiss any hover preview when the list scrolls so a detached or shifted
   // row never leaves a stale preview floating over unrelated rows. Also drive
   // opt-in "mark as read on list scroll" when scrolling downward past unread rows.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reattach listener when .list-scroll remounts after exiting timeline/topic view
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -1083,6 +1091,7 @@ function ArticleList({ onToast }: Props) {
         multiSelectModeRef.current ||
         browseBusyRef.current ||
         revealRef.current != null ||
+        pendingPrependAnchorRef.current != null ||
         currentTop <= prevTop
       ) {
         return;
@@ -1123,6 +1132,8 @@ function ArticleList({ onToast }: Props) {
     cancelHoverMarkRead,
     markReadOnListScroll,
     flushScrollMarkQueue,
+    timelineMode,
+    topicDetailMode,
   ]);
 
   // Dismiss any hover preview (shown or still pending) when the list contents
@@ -1338,6 +1349,7 @@ function ArticleList({ onToast }: Props) {
         const targetId = a.id;
         hoverMarkTimerRef.current = setTimeout(() => {
           hoverMarkTimerRef.current = null;
+          if (multiSelectModeRef.current) return;
           if (autoReadInFlightRef.current.has(targetId)) return;
           const latest = itemsRef.current.find((item) => item.id === targetId);
           if (!latest || latest.isRead) return;

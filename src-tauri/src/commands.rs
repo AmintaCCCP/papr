@@ -4441,6 +4441,34 @@ pub async fn get_setting(state: State<'_, AppState>, key: String) -> AppResult<O
     state.db.read(move |conn| db::get_setting(conn, &key)).await
 }
 
+async fn persist_setting_and_sync_state(
+    state: &AppState,
+    key: String,
+    value: String,
+) -> AppResult<()> {
+    let close_to_tray_update = if key == crate::state::SETTING_CLOSE_TO_TRAY {
+        Some(crate::state::parse_close_to_tray_value(Some(
+            value.as_str(),
+        )))
+    } else {
+        None
+    };
+    state
+        .db
+        .write(move |conn| db::set_setting(conn, &key, &value))
+        .await?;
+    if let Some(enabled) = close_to_tray_update {
+        state.set_close_to_tray(enabled);
+    }
+    Ok(())
+}
+
+async fn reset_settings_and_sync_state(state: &AppState) -> AppResult<()> {
+    state.db.write(db::reset_settings).await?;
+    state.set_close_to_tray(crate::state::DEFAULT_CLOSE_TO_TRAY);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn set_setting(
     app: AppHandle,
@@ -4472,20 +4500,7 @@ pub async fn set_setting(
             .await?;
         let _ = app.emit("triage-updated", ());
     } else {
-        let close_to_tray_update = if key == crate::state::SETTING_CLOSE_TO_TRAY {
-            Some(crate::state::parse_close_to_tray_value(Some(
-                value.as_str(),
-            )))
-        } else {
-            None
-        };
-        state
-            .db
-            .write(move |conn| db::set_setting(conn, &key, &value))
-            .await?;
-        if let Some(enabled) = close_to_tray_update {
-            state.set_close_to_tray(enabled);
-        }
+        persist_setting_and_sync_state(state.inner(), key, value).await?;
         if embedding_changed {
             if embedding_model_changed {
                 state.embeddings.clear_vector_cache();
@@ -7787,9 +7802,7 @@ pub async fn vacuum_db(state: State<'_, AppState>) -> AppResult<()> {
 /// Clear every stored setting (AI keys, sync credentials, preferences).
 #[tauri::command]
 pub async fn reset_settings(state: State<'_, AppState>) -> AppResult<()> {
-    state.db.write(db::reset_settings).await?;
-    state.set_close_to_tray(crate::state::DEFAULT_CLOSE_TO_TRAY);
-    Ok(())
+    reset_settings_and_sync_state(state.inner()).await
 }
 
 /// Delete all feeds, folders, articles, and cached media. Irreversible.
@@ -11628,5 +11641,110 @@ mod tests {
             normalized_discovery_candidate("https://example.com/feed.xml"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn set_setting_and_reset_settings_sync_close_to_tray_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-cmd-close-to-tray-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("papr.db");
+        let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
+        let http = papr_core::ingestion::fetch::build_client(10, "none");
+        let image_http = papr_core::ingestion::fetch::build_client_no_cookies(10, "none");
+        let engine = std::sync::Arc::new(crate::ingestion::rsshub::engine::EngineManager::new(
+            dir.join("rsshub-engine"),
+        ));
+        let webxtract = std::sync::Arc::new(crate::extraction::WebxtractEngineManager::new(
+            dir.join("webxtract-engine"),
+            Vec::new(),
+        ));
+        let embeddings = std::sync::Arc::new(crate::embeddings::EmbeddingManager::new(
+            dir.join("models"),
+            http.clone(),
+        ));
+        let media_cache =
+            std::sync::Arc::new(crate::media_cache::MediaCache::new(dir.join("media-cache")));
+        let state = AppState::new(
+            pool,
+            db_path,
+            dir.join("models"),
+            dir.join("podcast-cache"),
+            dir.join("scripts"),
+            http,
+            image_http,
+            engine,
+            webxtract,
+            embeddings,
+            media_cache,
+        );
+
+        assert_eq!(
+            state.close_to_tray_enabled(),
+            crate::state::DEFAULT_CLOSE_TO_TRAY
+        );
+        assert!(state.should_hide_on_close_request());
+
+        // Disabling via the command helper updates both SQLite and the cached flag.
+        persist_setting_and_sync_state(
+            &state,
+            crate::state::SETTING_CLOSE_TO_TRAY.to_string(),
+            "0".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(!state.close_to_tray_enabled());
+        assert!(!state.should_hide_on_close_request());
+        let persisted = state
+            .db
+            .read(|conn| db::get_setting(conn, crate::state::SETTING_CLOSE_TO_TRAY))
+            .await
+            .unwrap();
+        assert_eq!(persisted.as_deref(), Some("0"));
+
+        // Re-enabling via "true" restores both SQLite and cache.
+        persist_setting_and_sync_state(
+            &state,
+            crate::state::SETTING_CLOSE_TO_TRAY.to_string(),
+            "true".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(state.close_to_tray_enabled());
+        assert!(state.should_hide_on_close_request());
+
+        // Disable again, then reset_settings should restore default in both SQLite and cache.
+        persist_setting_and_sync_state(
+            &state,
+            crate::state::SETTING_CLOSE_TO_TRAY.to_string(),
+            "false".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(!state.close_to_tray_enabled());
+
+        reset_settings_and_sync_state(&state).await.unwrap();
+        assert_eq!(
+            state.close_to_tray_enabled(),
+            crate::state::DEFAULT_CLOSE_TO_TRAY
+        );
+        let after_reset = state
+            .db
+            .read(|conn| db::get_setting(conn, crate::state::SETTING_CLOSE_TO_TRAY))
+            .await
+            .unwrap();
+        assert_eq!(after_reset, None);
+
+        // Explicit quit always bypasses close-to-tray even when enabled.
+        state.mark_quitting();
+        assert!(!state.should_hide_on_close_request());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

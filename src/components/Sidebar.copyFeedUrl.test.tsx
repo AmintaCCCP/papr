@@ -81,7 +81,9 @@ describe("Sidebar feed context menu — Copy Feed URL", () => {
     const { getByText } = renderSidebar(onToast);
 
     const feedItem = await waitFor(() => getByText("Rust Weekly"));
-    fireEvent.contextMenu(feedItem.closest(".sb-item")!);
+    const row = feedItem.closest(".sb-item");
+    if (!row) throw new Error("Expected sidebar item row");
+    fireEvent.contextMenu(row);
 
     const copyBtn = await waitFor(() =>
       getByText(i18n.t("sidebar.copyFeedUrl")),
@@ -109,7 +111,9 @@ describe("Sidebar feed context menu — Copy Feed URL", () => {
     const { getByText } = renderSidebar(onToast);
 
     const feedItem = await waitFor(() => getByText("Rust Weekly"));
-    fireEvent.contextMenu(feedItem.closest(".sb-item")!);
+    const row = feedItem.closest(".sb-item");
+    if (!row) throw new Error("Expected sidebar item row");
+    fireEvent.contextMenu(row);
 
     const copyBtn = await waitFor(() =>
       getByText(i18n.t("sidebar.copyFeedUrl")),

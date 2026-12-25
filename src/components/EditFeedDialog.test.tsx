@@ -429,4 +429,63 @@ describe("EditFeedDialog for custom_script feeds", () => {
       );
     });
   });
+
+  it("copies targetUrl for html_selector feeds and disables copy when URL is empty", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onToast = vi.fn();
+
+    const { getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <EditFeedDialog feed={HTML_FEED} onToast={onToast} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    const urlInput = (await waitFor(() =>
+      getByLabelText(i18n.t("addFeed.htmlUrlLabel")),
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(urlInput.value).toBe(SAVED_RECIPE.targetUrl);
+    });
+
+    const copyBtn = getByRole("button", {
+      name: i18n.t("editFeed.copyUrl"),
+    }) as HTMLButtonElement;
+    expect(copyBtn.disabled).toBe(false);
+    fireEvent.click(copyBtn);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(SAVED_RECIPE.targetUrl);
+      expect(onToast).toHaveBeenCalledWith(i18n.t("editFeed.toastUrlCopied"));
+    });
+
+    cleanup();
+
+    // When both input URL and feed.feedUrl are empty/whitespace, copy is disabled.
+    const emptyFeed: Feed = {
+      ...HTML_FEED,
+      id: 90,
+      feedUrl: "   ",
+      sourceType: "rss",
+      fetchError: null,
+    };
+    const qcEmpty = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderedEmpty = render(
+      <QueryClientProvider client={qcEmpty}>
+        <EditFeedDialog feed={emptyFeed} onToast={vi.fn()} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    const disabledBtn = renderedEmpty.getByRole("button", {
+      name: i18n.t("editFeed.copyUrl"),
+    }) as HTMLButtonElement;
+    expect(disabledBtn.disabled).toBe(true);
+  });
 });
