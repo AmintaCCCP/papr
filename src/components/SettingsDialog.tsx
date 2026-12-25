@@ -633,6 +633,7 @@ function GeneralSection() {
   const setPref = useUi((s) => s.setPref);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [refreshMins, setRefreshMins] = useState(30);
+  const [closeToTray, setCloseToTray] = useState(true);
 
   useEffect(() => {
     api
@@ -650,6 +651,14 @@ function GeneralSection() {
         }
       })
       .catch(() => {});
+    api
+      .getSetting("close_to_tray")
+      .then((v) => {
+        if (v != null) {
+          setCloseToTray(v === "1" || v === "true");
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const writeInterval = (auto: boolean, mins: number) => {
@@ -659,6 +668,17 @@ function GeneralSection() {
         auto ? String(mins) : String(OFF_INTERVAL),
       )
       .catch(() => {});
+  };
+
+  const changeCloseToTray = async (v: boolean) => {
+    const prev = closeToTray;
+    setCloseToTray(v);
+    try {
+      await api.setSetting("close_to_tray", v ? "1" : "0");
+    } catch (e) {
+      setCloseToTray((cur) => (cur === v ? prev : cur));
+      reportError(e);
+    }
   };
 
   return (
@@ -715,12 +735,36 @@ function GeneralSection() {
             onChange={(v) => setPref({ markReadOnScroll: v })}
           />
         </Row>
+        <Row
+          label={t("settings.general.markReadOnListScroll")}
+          desc={t("settings.general.markReadOnListScrollDesc")}
+        >
+          <Toggle
+            checked={prefs.markReadOnListScroll}
+            onChange={(v) => setPref({ markReadOnListScroll: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.general.markReadOnHover")}
+          desc={t("settings.general.markReadOnHoverDesc")}
+        >
+          <Toggle
+            checked={prefs.markReadOnHover}
+            onChange={(v) => setPref({ markReadOnHover: v })}
+          />
+        </Row>
       </div>
       <div className="settings-group">
         <h3 className="settings-group-title">
           {t("settings.general.startup")}
         </h3>
         <LaunchAtLogin />
+        <Row
+          label={t("settings.general.closeToTray")}
+          desc={t("settings.general.closeToTrayDesc")}
+        >
+          <Toggle checked={closeToTray} onChange={changeCloseToTray} />
+        </Row>
         <Row
           label={t("settings.general.startupView")}
           desc={t("settings.general.startupViewDesc")}
@@ -1130,6 +1174,15 @@ function AppearanceSection() {
           <Toggle
             checked={prefs.showCardThumbs}
             onChange={(v) => setPref({ showCardThumbs: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.appearance.hideListSummary")}
+          desc={t("settings.appearance.hideListSummaryDesc")}
+        >
+          <Toggle
+            checked={prefs.hideListSummary}
+            onChange={(v) => setPref({ hideListSummary: v })}
           />
         </Row>
         <Row

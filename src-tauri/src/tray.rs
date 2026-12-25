@@ -10,7 +10,7 @@ use crate::state::{AppState, TraySnapshot};
 use chrono::{NaiveDateTime, Utc};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 const TRAY_ID: &str = "papr-tray";
@@ -163,8 +163,9 @@ fn build_menu(
     )
 }
 
-fn show_window(app: &AppHandle) {
+pub(crate) fn show_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
     }
@@ -204,7 +205,10 @@ fn handle_event(app: &AppHandle, event: MenuEvent) {
             show_window(app);
             let _ = app.emit("tray-open-settings", ());
         }
-        "tray_quit" => app.exit(0),
+        "tray_quit" => {
+            app.state::<AppState>().mark_quitting();
+            app.exit(0);
+        }
         _ => {}
     }
 }
@@ -218,8 +222,27 @@ pub fn build(app: &AppHandle, lang: &str, unread: i64, last: Option<&str>) -> ta
         .icon_as_template(true)
         .tooltip("Papr")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        // macOS menu-bar extras open their menu on left click; on Windows and
+        // Linux left-clicking the tray icon restores the hidden window while
+        // right-click opens the context menu.
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(handle_event)
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } if !cfg!(target_os = "macos") => {
+                show_window(tray.app_handle());
+            }
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                show_window(tray.app_handle());
+            }
+            _ => {}
+        })
         .build(app)?;
     if unread > 0 {
         let _ = tray.set_title(Some(unread.to_string()));

@@ -393,6 +393,100 @@ export function useArticleActions(onError?: (msg: string) => void) {
         onError?.(errorText(e));
       }
     },
+    async setManyRead(ids: number[], read: boolean) {
+      const uniqueIds = Array.from(new Set(ids));
+      if (uniqueIds.length === 0) return;
+
+      const cachedFeeds = qc.getQueryData<Feed[]>(["feeds"]);
+      const targets: Array<{
+        id: number;
+        prev: CachedArticleState | null;
+        changed: boolean;
+        folderId: number | null;
+      }> = [];
+      let totalDelta = 0;
+      const feedDeltas = new Map<number, number>();
+      const folderDeltas = new Map<number, number>();
+      let hasMissingCachedArticle = false;
+      let hasMissingFeedInCache = false;
+
+      for (const id of uniqueIds) {
+        const prev = findCachedArticle(qc, id);
+        if (prev != null && prev.isRead === read) continue;
+        const changed = prev != null && prev.isRead !== read;
+        const delta = changed ? (read ? -1 : 1) : 0;
+        if (prev == null) {
+          hasMissingCachedArticle = true;
+        }
+        const feed =
+          prev != null ? cachedFeeds?.find((f) => f.id === prev.feedId) : null;
+        const folderId = feed?.folderId ?? null;
+        if (prev != null && feed == null && changed) {
+          hasMissingFeedInCache = true;
+        }
+        targets.push({ id, prev, changed, folderId });
+        totalDelta += delta;
+        if (changed && prev != null && feed != null) {
+          feedDeltas.set(
+            prev.feedId,
+            (feedDeltas.get(prev.feedId) ?? 0) + delta,
+          );
+        }
+        if (changed && folderId != null) {
+          folderDeltas.set(folderId, (folderDeltas.get(folderId) ?? 0) + delta);
+        }
+      }
+
+      if (targets.length === 0) return;
+      const targetIds = targets.map((t) => t.id);
+
+      for (const t of targets) {
+        patch(t.id, { isRead: read });
+      }
+      const appliedCountsDelta = applySmartCountDelta(qc, "unread", totalDelta);
+      const appliedFeedDeltas = new Map<number, number>();
+      for (const [feedId, delta] of feedDeltas) {
+        const applied = applyFeedUnreadDelta(qc, feedId, delta);
+        if (applied !== 0) appliedFeedDeltas.set(feedId, applied);
+      }
+      const appliedFolderDeltas = new Map<number, number>();
+      for (const [folderId, delta] of folderDeltas) {
+        const applied = applyFolderUnreadDelta(qc, folderId, delta);
+        if (applied !== 0) appliedFolderDeltas.set(folderId, applied);
+      }
+
+      try {
+        await api.markArticlesReadIds(targetIds, read);
+        markArticleListsStale();
+        if (hasMissingCachedArticle) {
+          void qc.invalidateQueries({ queryKey: ["counts"] });
+          void qc.invalidateQueries({ queryKey: ["feeds"] });
+          scheduleTrailingInvalidation(qc, {
+            includeTopics: true,
+            includeFolders: true,
+          });
+        } else {
+          scheduleTrailingInvalidation(qc, {
+            includeTopics: true,
+            includeFolders: hasMissingFeedInCache,
+          });
+        }
+      } catch (e) {
+        for (const t of targets) {
+          if (t.prev != null) {
+            patch(t.id, { isRead: t.prev.isRead });
+          }
+        }
+        applySmartCountDelta(qc, "unread", -appliedCountsDelta);
+        for (const [feedId, applied] of appliedFeedDeltas) {
+          applyFeedUnreadDelta(qc, feedId, -applied);
+        }
+        for (const [folderId, applied] of appliedFolderDeltas) {
+          applyFolderUnreadDelta(qc, folderId, -applied);
+        }
+        onError?.(errorText(e));
+      }
+    },
     async setStarred(id: number, starred: boolean) {
       const prev = findCachedArticle(qc, id);
       const changed = prev != null && prev.isStarred !== starred;

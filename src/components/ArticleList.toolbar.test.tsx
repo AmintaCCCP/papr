@@ -83,7 +83,12 @@ describe("ArticleList toolbar controls", () => {
     const toolbar = container.querySelector(".list-toolbar");
     const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
     expect(toolbarActions).toBeTruthy();
-    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(6);
+    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(7);
+    expect(
+      toolbarActions?.querySelector(
+        `button[aria-label="${i18n.t("articleList.hideSummary")}"]`,
+      ),
+    ).toBeTruthy();
     expect(
       toolbarActions?.querySelector(
         `button[aria-label="${i18n.t("triage.criteria.openBtn")}"]`,
