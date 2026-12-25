@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import {
   lazy,
@@ -48,6 +49,8 @@ import {
 import { importOpmlFile } from "../lib/opml";
 import { registerOverlayEscape } from "../lib/overlay";
 import {
+  clampXhsMaxDetails,
+  effectiveXhsFetchDetails,
   PARSER_FIELDS,
   PARSER_KEYS,
   PARSER_META,
@@ -56,6 +59,9 @@ import {
   type ParsersSettings,
   parseParsers,
   parserReady,
+  XHS_DEFAULT_MAX_DETAILS_PER_REFRESH,
+  XHS_MAX_DETAILS_PER_REFRESH,
+  XHS_MIN_DETAILS_PER_REFRESH,
 } from "../lib/parsers";
 import { isMac, modCombo } from "../lib/platform";
 import {
@@ -114,6 +120,7 @@ import {
 import { reportError, toast } from "../toast";
 import type {
   Feed,
+  PlatformAuthStatus,
   PodcastAsrConfig,
   RsshubEngineUpdateInfo,
   Rule,
@@ -516,7 +523,10 @@ export default function SettingsDialog({
             {section === "sync" && <SyncSection onToast={onToast} />}
             {section === "integrations" && <IntegrationsSection />}
             {section === "parsers" && (
-              <ParsersSection onOpenMarketplace={onOpenMarketplace} />
+              <ParsersSection
+                onOpenMarketplace={onOpenMarketplace}
+                onToast={onToast}
+              />
             )}
             {section === "shortcuts" && <ShortcutsSection />}
             {section === "notifications" && <NotificationsSection />}
@@ -6299,8 +6309,10 @@ function IntegTextField({
 
 function ParsersSection({
   onOpenMarketplace,
+  onToast,
 }: {
   onOpenMarketplace: () => void;
+  onToast: (msg: string) => void;
 }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -6312,6 +6324,51 @@ function ParsersSection({
     () => parseParsers(settingsQ.data ?? null),
     [settingsQ.data],
   );
+  const authStatusesQ = useQuery({
+    queryKey: ["platform-auth-statuses"],
+    queryFn: api.listPlatformAuthStatuses,
+  });
+  const xhsStatus = useMemo(
+    () =>
+      authStatusesQ.data?.find((s) => s.platform === "xiaohongshu") ??
+      api.defaultPlatformAuthStatus("xiaohongshu"),
+    [authStatusesQ.data],
+  );
+  const ytStatus = useMemo(
+    () =>
+      authStatusesQ.data?.find((s) => s.platform === "youtube") ??
+      api.defaultPlatformAuthStatus("youtube"),
+    [authStatusesQ.data],
+  );
+  const [authBusy, setAuthBusy] = useState(false);
+
+  // Keep platform auth and circuit-breaker state synced live with backend events.
+  useEffect(() => {
+    let alive = true;
+    const unlisteners: Array<() => void> = [];
+    const register = (eventName: string, refreshParsers: boolean) => {
+      void listen(eventName, () => {
+        if (!alive) return;
+        qc.invalidateQueries({ queryKey: ["platform-auth-statuses"] });
+        if (refreshParsers) {
+          qc.invalidateQueries({ queryKey: ["parsers"] });
+        }
+      })
+        .then((fn) => {
+          if (alive) unlisteners.push(fn);
+          else fn();
+        })
+        .catch(() => {});
+    };
+    register("platform-auth-changed", true);
+    register("xiaohongshu-auth-changed", true);
+    register("youtube-auth-changed", false);
+    return () => {
+      alive = false;
+      for (const fn of unlisteners) fn();
+    };
+  }, [qc]);
+
   const [configuring, setConfiguring] = useState<ParserKey | null>(null);
   // Marketplace entry: installed route count + engine presence, so the card
   // can warn before the user goes hunting for routes they cannot run yet.
@@ -6326,10 +6383,19 @@ function ParsersSection({
   const routeCount = routes.data?.length ?? 0;
   const engineReady = engine.data?.installed ?? false;
 
-  /** Persist a new blob. The query cache is patched optimistically first, so
-   *  edits that land before the refetch compose instead of clobbering. */
-  const update = (key: ParserKey, cfg: ParserConfig) => {
-    const next: ParsersSettings = { ...settings, [key]: cfg };
+  /** Persist a new blob. Reads the latest cached blob first and patches it
+   *  optimistically so rapid back-to-back edits compose instead of clobbering. */
+  const update = (
+    key: ParserKey,
+    updater: ParserConfig | ((prev: ParserConfig) => ParserConfig),
+  ) => {
+    const latestRaw = qc.getQueryData<string | null>(["parsers"]);
+    const base = parseParsers(
+      latestRaw !== undefined ? latestRaw : (settingsQ.data ?? null),
+    );
+    const nextCfg =
+      typeof updater === "function" ? updater(base[key]) : updater;
+    const next: ParsersSettings = { ...base, [key]: nextCfg };
     const blob = JSON.stringify(next);
     qc.setQueryData(["parsers"], blob);
     api
@@ -6339,6 +6405,25 @@ function ParsersSection({
         reportError(e);
         qc.invalidateQueries({ queryKey: ["parsers"] });
       });
+  };
+
+  const runAuthAction = async (
+    action: () => Promise<unknown>,
+    refreshParsers = false,
+  ) => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    try {
+      await action();
+      qc.invalidateQueries({ queryKey: ["platform-auth-statuses"] });
+      if (refreshParsers) {
+        qc.invalidateQueries({ queryKey: ["parsers"] });
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   return (
@@ -6351,6 +6436,14 @@ function ParsersSection({
             key={key}
             idKey={key}
             cfg={settings[key]}
+            xhsStatus={key === "xiaohongshu" ? xhsStatus : undefined}
+            authBusy={authBusy}
+            onXhsSignin={() => runAuthAction(() => api.openXiaohongshuSignin())}
+            onXhsResetBreaker={() =>
+              runAuthAction(() =>
+                api.resetPlatformCircuitBreaker("xiaohongshu"),
+              )
+            }
             onChange={(cfg) => update(key, cfg)}
             onConfigure={() => setConfiguring(key)}
           />
@@ -6392,12 +6485,135 @@ function ParsersSection({
           </div>
         </div>
       </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.platformAuth.title")}
+        </h3>
+        <p className="settings-group-desc">{t("settings.platformAuth.desc")}</p>
+        <div className="integ-card">
+          <div className="s-service">
+            <div className="logo" style={{ background: "var(--danger)" }}>
+              <span
+                style={{
+                  color: "var(--on-accent)",
+                  fontWeight: 700,
+                  fontSize: 13,
+                  lineHeight: 1,
+                }}
+                aria-hidden="true"
+              >
+                YT
+              </span>
+            </div>
+            <div className="info">
+              <div className="title">
+                {t("settings.platformAuth.youtube.title")}
+              </div>
+              <div className="desc">
+                {t("settings.platformAuth.youtube.desc")}
+              </div>
+            </div>
+            <span
+              className={`status ${
+                ytStatus.needsReauth ? "danger" : ytStatus.signedIn ? "on" : ""
+              }`}
+              role="status"
+            >
+              {ytStatus.needsReauth
+                ? t("settings.platformAuth.youtube.needsReauth")
+                : ytStatus.signedIn
+                  ? t("settings.platformAuth.youtube.signedIn")
+                  : t("settings.platformAuth.youtube.notSignedIn")}
+            </span>
+            <div className="s-service-actions">
+              <button
+                type="button"
+                className={ytStatus.needsReauth ? "s-btn primary" : "s-btn"}
+                disabled={authBusy}
+                onClick={() => runAuthAction(() => api.openYoutubeSignin())}
+              >
+                {ytStatus.needsReauth
+                  ? t("settings.platformAuth.youtube.reSignIn")
+                  : ytStatus.signedIn
+                    ? t("settings.platformAuth.youtube.switchAccount")
+                    : t("settings.platformAuth.youtube.signIn")}
+              </button>
+              <button
+                type="button"
+                className="s-btn"
+                title={t("settings.platformAuth.youtube.clearAuthHint")}
+                disabled={
+                  authBusy || (!ytStatus.signedIn && !ytStatus.needsReauth)
+                }
+                onClick={() =>
+                  runAuthAction(async () => {
+                    const next = await api.clearPlatformAuth("youtube");
+                    qc.setQueryData<PlatformAuthStatus[] | undefined>(
+                      ["platform-auth-statuses"],
+                      (cur) => {
+                        if (!cur) return [next];
+                        return cur.some((s) => s.platform === "youtube")
+                          ? cur.map((s) =>
+                              s.platform === "youtube" ? next : s,
+                            )
+                          : [...cur, next];
+                      },
+                    );
+                    onToast(t("settings.platformAuth.youtube.clearedToast"));
+                  })
+                }
+              >
+                {t("settings.platformAuth.youtube.clearAuth")}
+              </button>
+            </div>
+          </div>
+          <p className="integ-hint platform-auth-hint">
+            {t("settings.platformAuth.youtube.clearAuthHint")}
+          </p>
+          {ytStatus.needsReauth && (
+            <div className="platform-auth-inline-alert" role="alert">
+              <Icon name="alert" size={14} />
+              <span>
+                {t("settings.platformAuth.youtube.reauthAlert")}
+                {ytStatus.reason ? ` (${ytStatus.reason})` : ""}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
       <RsshubEngineGroup />
       <WebxtractEngineGroup />
       {configuring && (
         <ParserSettingsModal
+          key={configuring}
           parserKey={configuring}
           cfg={settings[configuring]}
+          xhsStatus={configuring === "xiaohongshu" ? xhsStatus : undefined}
+          authBusy={authBusy}
+          onXhsSignin={() => runAuthAction(() => api.openXiaohongshuSignin())}
+          onXhsSync={() =>
+            runAuthAction(() => api.syncPlatformCookies("xiaohongshu"), true)
+          }
+          onXhsClearAuth={() =>
+            runAuthAction(async () => {
+              const next = await api.clearPlatformAuth("xiaohongshu");
+              qc.setQueryData<PlatformAuthStatus[] | undefined>(
+                ["platform-auth-statuses"],
+                (cur) => {
+                  if (!cur) return [next];
+                  return cur.some((s) => s.platform === "xiaohongshu")
+                    ? cur.map((s) => (s.platform === "xiaohongshu" ? next : s))
+                    : [...cur, next];
+                },
+              );
+              onToast(t("settings.parsers.xiaohongshu.clearedToast"));
+            }, true)
+          }
+          onXhsResetBreaker={() =>
+            runAuthAction(() => api.resetPlatformCircuitBreaker("xiaohongshu"))
+          }
           onChange={(cfg) => update(configuring, cfg)}
           onClose={() => setConfiguring(null)}
         />
@@ -6412,17 +6628,45 @@ function ParsersSection({
 function ParserCard({
   idKey,
   cfg,
+  xhsStatus,
+  authBusy,
+  onXhsSignin,
+  onXhsResetBreaker,
   onChange,
   onConfigure,
 }: {
   idKey: ParserKey;
   cfg: ParserConfig;
-  onChange: (cfg: ParserConfig) => void;
+  xhsStatus?: PlatformAuthStatus;
+  authBusy?: boolean;
+  onXhsSignin?: () => void;
+  onXhsResetBreaker?: () => void;
+  onChange: (
+    updater: ParserConfig | ((prev: ParserConfig) => ParserConfig),
+  ) => void;
   onConfigure: () => void;
 }) {
   const { t } = useTranslation();
   const meta = PARSER_META[idKey];
   const ready = parserReady(idKey, cfg);
+  const isXhs = idKey === "xiaohongshu";
+  const circuitOpen = Boolean(isXhs && xhsStatus?.circuitOpen);
+  const signedIn = Boolean(isXhs && xhsStatus?.signedIn);
+  const statusClass = circuitOpen
+    ? "status danger"
+    : signedIn || ready
+      ? "status on"
+      : "status";
+  const statusLabel = circuitOpen
+    ? t("settings.parsers.xiaohongshu.circuitOpenBadge")
+    : signedIn
+      ? t("settings.parsers.xiaohongshu.signedInBadge")
+      : t(
+          ready
+            ? "settings.integrations.configured"
+            : "settings.integrations.notConfigured",
+        );
+
   return (
     <div className="integ-card">
       <div className="s-service">
@@ -6443,12 +6687,8 @@ function ParserCard({
           <div className="title">{t(meta.nameKey)}</div>
           <div className="desc">{t(meta.descKey)}</div>
         </div>
-        <span className={`status ${ready ? "on" : ""}`}>
-          {t(
-            ready
-              ? "settings.integrations.configured"
-              : "settings.integrations.notConfigured",
-          )}
+        <span className={statusClass} role={isXhs ? "status" : undefined}>
+          {statusLabel}
         </span>
         <div className="s-service-actions">
           <button
@@ -6461,11 +6701,45 @@ function ParserCard({
           </button>
           <Toggle
             checked={cfg.enabled}
-            onChange={(v) => onChange({ ...cfg, enabled: v })}
+            onChange={(v) => onChange((prev) => ({ ...prev, enabled: v }))}
             aria-label={t(meta.nameKey)}
           />
         </div>
       </div>
+      {circuitOpen && (
+        <div className="platform-auth-inline-alert" role="alert">
+          <Icon name="alert" size={14} />
+          <div className="platform-auth-inline-alert-body">
+            <span>
+              {t("settings.parsers.xiaohongshu.circuitOpenDesc")}
+              {xhsStatus?.reason ? ` (${xhsStatus.reason})` : ""}
+            </span>
+            {xhsStatus?.recommendAltAccount && (
+              <span className="platform-auth-inline-alert-sub">
+                {t("settings.parsers.xiaohongshu.altAccountNotice")}
+              </span>
+            )}
+          </div>
+          <div className="platform-auth-inline-alert-actions">
+            <button
+              type="button"
+              className="s-btn primary"
+              disabled={authBusy}
+              onClick={onXhsSignin}
+            >
+              {t("platformAuth.actions.verifyNow")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={authBusy}
+              onClick={onXhsResetBreaker}
+            >
+              {t("platformAuth.actions.resetBreaker")}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -6477,28 +6751,66 @@ function ParserCard({
 function ParserSettingsModal({
   parserKey,
   cfg,
+  xhsStatus,
+  authBusy,
+  onXhsSignin,
+  onXhsSync,
+  onXhsClearAuth,
+  onXhsResetBreaker,
   onChange,
   onClose,
 }: {
   parserKey: ParserKey;
   cfg: ParserConfig;
-  onChange: (cfg: ParserConfig) => void;
+  xhsStatus?: PlatformAuthStatus;
+  authBusy?: boolean;
+  onXhsSignin?: () => void;
+  onXhsSync?: () => void;
+  onXhsClearAuth?: () => void;
+  onXhsResetBreaker?: () => void;
+  onChange: (
+    updater: ParserConfig | ((prev: ParserConfig) => ParserConfig),
+  ) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef);
   const meta = PARSER_META[parserKey];
+  const isXhs = parserKey === "xiaohongshu";
+  const fetchDetailsId = useId();
+  const maxDetailsId = useId();
 
   const [testHandle, setTestHandle] = useState("");
   const [testing, setTesting] = useState(false);
   const [testOk, setTestOk] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const effectiveMaxDetails = clampXhsMaxDetails(
+    cfg.maxDetailsPerRefresh ?? XHS_DEFAULT_MAX_DETAILS_PER_REFRESH,
+  );
+  const [maxDetailsDraft, setMaxDetailsDraft] = useState(
+    String(effectiveMaxDetails),
+  );
+  const maxDetailsFocusedRef = useRef(false);
+  useEffect(() => {
+    if (!maxDetailsFocusedRef.current) {
+      setMaxDetailsDraft(String(effectiveMaxDetails));
+    }
+  }, [effectiveMaxDetails]);
 
   // Escape must close the dialog regardless of which control has focus —
   // an input-level handler dies as soon as the user tabs to a button.
   // `registerOverlayEscape` skips IME composition cancels in capture phase.
   useEffect(() => registerOverlayEscape(onClose), [onClose]);
+
+  const commitMaxDetails = (raw: string) => {
+    const parsed = Number(raw);
+    const clamped = clampXhsMaxDetails(
+      raw.trim() === "" ? XHS_DEFAULT_MAX_DETAILS_PER_REFRESH : parsed,
+    );
+    setMaxDetailsDraft(String(clamped));
+    onChange((prev) => ({ ...prev, maxDetailsPerRefresh: clamped }));
+  };
 
   const runTest = async () => {
     const handle = testHandle.trim();
@@ -6523,12 +6835,23 @@ function ParserSettingsModal({
   };
 
   const clear = () => {
-    // Wipe exactly the fields this parser shows — the others stay absent.
-    const wiped = { ...cfg };
-    for (const f of PARSER_FIELDS[parserKey]) {
-      delete wiped[f.key];
+    if (isXhs && authBusy) return;
+    if (isXhs && onXhsClearAuth) {
+      // Sequence exclusively through `clearPlatformAuth` so we do not race
+      // a separate `setSetting("parsers", ...)` write against the same SQLite
+      // blob; the backend clears the cookie and resets the circuit breaker
+      // atomically, then invalidates `["parsers"]`.
+      onXhsClearAuth();
+    } else {
+      // Wipe exactly the fields this parser shows — the others stay absent.
+      onChange((prev) => {
+        const wiped = { ...prev };
+        for (const f of PARSER_FIELDS[parserKey]) {
+          delete wiped[f.key];
+        }
+        return wiped;
+      });
     }
-    onChange(wiped);
     setTestOk(false);
     setTestResult(null);
   };
@@ -6541,7 +6864,7 @@ function ParserSettingsModal({
     >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
-        className="modal"
+        className="modal parser-settings-modal"
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
@@ -6551,13 +6874,172 @@ function ParserSettingsModal({
         <h2 id="parser-dialog-title">
           {t(meta.nameKey)} · {t("settings.parsers.configure")}
         </h2>
+
+        {isXhs && xhsStatus && (
+          <div className="xhs-auth-panel">
+            <div className="xhs-auth-header">
+              <span className="xhs-auth-label">
+                {t("settings.parsers.xiaohongshu.authSectionTitle")}
+              </span>
+              <span
+                className={`status ${
+                  xhsStatus.circuitOpen
+                    ? "danger"
+                    : xhsStatus.signedIn
+                      ? "on"
+                      : ""
+                }`}
+                role="status"
+              >
+                {xhsStatus.circuitOpen
+                  ? t("settings.parsers.xiaohongshu.circuitOpenBadge")
+                  : xhsStatus.signedIn
+                    ? t("settings.parsers.xiaohongshu.signedInBadge")
+                    : t("settings.parsers.xiaohongshu.notSignedInBadge")}
+              </span>
+            </div>
+
+            {xhsStatus.recommendAltAccount && (
+              <p className="xhs-alt-notice" role="note">
+                <Icon name="alert" size={14} />
+                <span>
+                  {t("settings.parsers.xiaohongshu.altAccountNotice")}
+                </span>
+              </p>
+            )}
+
+            {xhsStatus.circuitOpen && (
+              <div className="xhs-circuit-alert" role="alert">
+                <div className="xhs-circuit-alert-text">
+                  <Icon name="alert" size={14} />
+                  <span>
+                    {t("settings.parsers.xiaohongshu.circuitOpenDesc")}
+                    {xhsStatus.reason ? ` (${xhsStatus.reason})` : ""}
+                  </span>
+                </div>
+                <div className="xhs-circuit-alert-actions">
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    disabled={authBusy}
+                    onClick={onXhsSignin}
+                  >
+                    {t("platformAuth.actions.verifyNow")}
+                  </button>
+                  <button
+                    type="button"
+                    className="s-btn"
+                    disabled={authBusy}
+                    onClick={onXhsResetBreaker}
+                  >
+                    {t("platformAuth.actions.resetBreaker")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="xhs-auth-actions">
+              <button
+                type="button"
+                className="s-btn primary"
+                disabled={authBusy}
+                onClick={onXhsSignin}
+              >
+                {t("settings.parsers.xiaohongshu.inAppSignIn")}
+              </button>
+              <button
+                type="button"
+                className="s-btn"
+                disabled={authBusy}
+                onClick={onXhsSync}
+              >
+                {t("settings.parsers.xiaohongshu.syncCookies")}
+              </button>
+              <button
+                type="button"
+                className="s-btn"
+                title={t("settings.parsers.xiaohongshu.clearAuthHint")}
+                disabled={
+                  authBusy ||
+                  (!xhsStatus.signedIn && !xhsStatus.circuitOpen && !cfg.cookie)
+                }
+                onClick={clear}
+              >
+                {t("settings.parsers.xiaohongshu.clearAuth")}
+              </button>
+            </div>
+            <p className="integ-hint">
+              {t("settings.parsers.xiaohongshu.clearAuthHint")}
+            </p>
+          </div>
+        )}
+
+        {isXhs && (
+          <div className="xhs-lowfreq-group">
+            <div className="xhs-lowfreq-row">
+              <label htmlFor={fetchDetailsId} className="xhs-lowfreq-label">
+                {t("settings.parsers.xiaohongshu.fetchDetailsLabel")}
+              </label>
+              <Toggle
+                id={fetchDetailsId}
+                checked={effectiveXhsFetchDetails(cfg, xhsStatus?.signedIn)}
+                onChange={(v) =>
+                  onChange((prev) => ({ ...prev, fetchDetails: v }))
+                }
+              />
+            </div>
+            <div className="xhs-lowfreq-row">
+              <label htmlFor={maxDetailsId} className="xhs-lowfreq-label">
+                {t("settings.parsers.xiaohongshu.maxDetailsLabel")}
+              </label>
+              <input
+                id={maxDetailsId}
+                type="number"
+                className="s-text-input xhs-max-details-input"
+                min={XHS_MIN_DETAILS_PER_REFRESH}
+                max={XHS_MAX_DETAILS_PER_REFRESH}
+                step={1}
+                value={maxDetailsDraft}
+                onFocus={() => {
+                  maxDetailsFocusedRef.current = true;
+                }}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setMaxDetailsDraft(next);
+                  const n = Number(next);
+                  if (next.trim() !== "" && Number.isFinite(n)) {
+                    onChange((prev) => ({
+                      ...prev,
+                      maxDetailsPerRefresh: clampXhsMaxDetails(n),
+                    }));
+                  }
+                }}
+                onBlur={() => {
+                  maxDetailsFocusedRef.current = false;
+                  commitMaxDetails(maxDetailsDraft);
+                }}
+              />
+            </div>
+            <p className="integ-hint">
+              {t("settings.parsers.xiaohongshu.lowFreqHint")}
+            </p>
+          </div>
+        )}
+
         {PARSER_FIELDS[parserKey].map((f) => (
           <IntegTextField
             key={f.key}
             label={t(`settings.parsers.field.${f.key}`)}
             password={f.password}
             value={cfg[f.key]}
-            onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
+            onCommit={(v) =>
+              onChange((prev) => {
+                const next = { ...prev };
+                if (v) next[f.key] = v;
+                else delete next[f.key];
+                return next;
+              })
+            }
           />
         ))}
         <p className="integ-hint">{t(meta.cookieHintKey)}</p>
@@ -6610,7 +7092,16 @@ function ParserSettingsModal({
             marginTop: 16,
           }}
         >
-          <button type="button" className="s-btn" onClick={clear}>
+          <button
+            type="button"
+            className="s-btn"
+            disabled={
+              (isXhs && Boolean(authBusy)) ||
+              (!PARSER_FIELDS[parserKey].some((f) => Boolean(cfg[f.key])) &&
+                !(isXhs && (xhsStatus?.signedIn || xhsStatus?.circuitOpen)))
+            }
+            onClick={clear}
+          >
             {t("settings.parsers.clear")}
           </button>
           <button type="button" className="s-btn primary" onClick={onClose}>

@@ -167,6 +167,11 @@ const EMPTY_BODY_META: ParsedBodyMeta = {
   hasReadableText: false,
 };
 
+const YOUTUBE_AUTH_ERROR_CODES = new Set([
+  "youtubeSignInRequired",
+  "youtubeAuthInvalid",
+]);
+
 const YOUTUBE_PLAYABILITY_ERROR_CODES = new Set([
   "youtubeSignInRequired",
   "youtubeAuthInvalid",
@@ -602,8 +607,11 @@ function Reader({ onToast }: Props) {
   const ytSyncBoundsRef = useRef<((immediate?: boolean) => void) | null>(null);
   const [ytNativeFailed, setYtNativeFailed] = useState(false);
   const [ytSignedIn, setYtSignedIn] = useState(false);
+  const [ytNeedsReauth, setYtNeedsReauth] = useState(false);
   const ytSignedInRef = useRef(false);
   ytSignedInRef.current = ytSignedIn;
+  const ytNeedsReauthRef = useRef(false);
+  ytNeedsReauthRef.current = ytNeedsReauth;
   const [activeYtSec, setActiveYtSec] = useState<number | null>(null);
   const [ytSlotAbove, setYtSlotAbove] = useState(false);
   const [ytMiniDismissed, setYtMiniDismissed] = useState(false);
@@ -616,6 +624,7 @@ function Reader({ onToast }: Props) {
     articleId: number;
     kind: "no_captions" | "error";
     message: string | null;
+    code?: string | null;
   } | null>(null);
   // Preserves the active text selection (or right-clicked link visual state)
   // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
@@ -1458,6 +1467,9 @@ function Reader({ onToast }: Props) {
     },
     onError: (e, articleId) => {
       const code = errorCode(e);
+      if (code === "youtubeAuthInvalid") {
+        setYtNeedsReauth(true);
+      }
       if (useUi.getState().selectedArticleId === articleId) {
         setYtExtractIssue({
           articleId,
@@ -1466,6 +1478,7 @@ function Reader({ onToast }: Props) {
             code && YOUTUBE_PLAYABILITY_ERROR_CODES.has(code)
               ? errorText(e)
               : null,
+          code,
         });
       }
       reportError(e);
@@ -3392,27 +3405,82 @@ function Reader({ onToast }: Props) {
   useEffect(() => {
     if (!tauriDesktop || !isYoutubeArticle) return;
     let active = true;
+    let authVersion = 0;
+    const initVersion = authVersion;
     void api
-      .getYoutubeAuthStatus()
-      .then((signedIn) => {
-        if (active) setYtSignedIn(Boolean(signedIn));
+      .getPlatformAuthStatus("youtube")
+      .then((status) => {
+        if (!active || !status || authVersion !== initVersion) return;
+        const signedIn = Boolean(status.signedIn);
+        const needsReauth = Boolean(status.needsReauth);
+        ytSignedInRef.current = signedIn;
+        ytNeedsReauthRef.current = needsReauth;
+        setYtSignedIn(signedIn);
+        setYtNeedsReauth(needsReauth);
       })
       .catch(() => {});
 
-    let unlisten: (() => void) | null = null;
+    const applyYoutubeAuthUpdate = (
+      signedIn: boolean,
+      needsReauth: boolean,
+    ) => {
+      const prev = ytSignedInRef.current;
+      const prevNeedsReauth = ytNeedsReauthRef.current;
+      ytSignedInRef.current = signedIn;
+      ytNeedsReauthRef.current = needsReauth;
+      setYtSignedIn(signedIn);
+      setYtNeedsReauth(needsReauth);
+      setActiveYtSec(null);
+      if (signedIn && !needsReauth) {
+        setYtExtractIssue((cur) =>
+          cur?.code && YOUTUBE_AUTH_ERROR_CODES.has(cur.code) ? null : cur,
+        );
+        if (!prev || prevNeedsReauth) {
+          onToast(t("reader.ytSignedInToast"));
+        }
+      }
+    };
+
+    let unlistenYt: (() => void) | null = null;
+    let unlistenPlatform: (() => void) | null = null;
     void listen<{ signedIn?: boolean }>("youtube-auth-changed", (event) => {
       if (!active) return;
+      authVersion += 1;
       const next = Boolean(event.payload?.signedIn);
-      const prev = ytSignedInRef.current;
-      setYtSignedIn(next);
-      setActiveYtSec(null);
-      if (next && !prev) {
-        onToast(t("reader.ytSignedInToast"));
+      // Closing `yt-signin` unverified emits `{ signedIn: true }` while
+      // backend `needs_reauth` stays `true`. Let `platform-auth-changed`
+      // drive clearing `ytNeedsReauth`, auth errors, and the signed-in toast.
+      if (ytNeedsReauthRef.current) {
+        setYtSignedIn(next);
+        if (!next) ytSignedInRef.current = false;
+        return;
       }
+      applyYoutubeAuthUpdate(next, false);
     })
       .then((fn) => {
         if (active) {
-          unlisten = fn;
+          unlistenYt = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    void listen<{
+      platform?: string;
+      signedIn?: boolean;
+      needsReauth?: boolean;
+    }>("platform-auth-changed", (event) => {
+      if (!active || event.payload?.platform !== "youtube") return;
+      authVersion += 1;
+      applyYoutubeAuthUpdate(
+        Boolean(event.payload.signedIn),
+        Boolean(event.payload.needsReauth),
+      );
+    })
+      .then((fn) => {
+        if (active) {
+          unlistenPlatform = fn;
         } else {
           fn();
         }
@@ -3421,7 +3489,8 @@ function Reader({ onToast }: Props) {
 
     return () => {
       active = false;
-      unlisten?.();
+      unlistenYt?.();
+      unlistenPlatform?.();
     };
   }, [tauriDesktop, isYoutubeArticle, onToast, t]);
 
@@ -4222,15 +4291,21 @@ function Reader({ onToast }: Props) {
           <>
             <button
               type="button"
-              className={`tb-btn tb-yt-signin${ytSignedIn ? " is-signed-in" : ""}`}
+              className={`tb-btn tb-yt-signin${ytSignedIn && !ytNeedsReauth ? " is-signed-in" : ""}${ytNeedsReauth ? " is-reauth" : ""}`}
               title={
-                ytSignedIn
-                  ? t("reader.ytAccountHint")
-                  : t("reader.ytSignInHint")
+                ytNeedsReauth
+                  ? t("reader.ytReSignInHint")
+                  : ytSignedIn
+                    ? t("reader.ytAccountHint")
+                    : t("reader.ytSignInHint")
               }
               onClick={handleYoutubeSignin}
             >
-              {ytSignedIn ? t("reader.ytSignedIn") : t("reader.ytSignIn")}
+              {ytNeedsReauth
+                ? t("reader.ytReSignIn")
+                : ytSignedIn
+                  ? t("reader.ytSignedIn")
+                  : t("reader.ytSignIn")}
             </button>
             <button
               type="button"
@@ -4370,15 +4445,21 @@ function Reader({ onToast }: Props) {
               <>
                 <button
                   type="button"
-                  className="reader-yt-bar-util"
+                  className={`reader-yt-bar-util${ytNeedsReauth ? " is-reauth" : ""}`}
                   title={
-                    ytSignedIn
-                      ? t("reader.ytAccountHint")
-                      : t("reader.ytSignInHint")
+                    ytNeedsReauth
+                      ? t("reader.ytReSignInHint")
+                      : ytSignedIn
+                        ? t("reader.ytAccountHint")
+                        : t("reader.ytSignInHint")
                   }
                   onClick={handleYoutubeSignin}
                 >
-                  {ytSignedIn ? t("reader.ytSignedIn") : t("reader.ytSignIn")}
+                  {ytNeedsReauth
+                    ? t("reader.ytReSignIn")
+                    : ytSignedIn
+                      ? t("reader.ytSignedIn")
+                      : t("reader.ytSignIn")}
                 </button>
                 <button
                   type="button"
@@ -5102,6 +5183,15 @@ function Reader({ onToast }: Props) {
                     ytExtractIssue?.articleId === a.id
                       ? ytExtractIssue.message
                       : null;
+                  const issueCodeForArticle =
+                    ytExtractIssue?.articleId === a.id
+                      ? ytExtractIssue.code
+                      : null;
+                  const isAuthIssue = Boolean(
+                    issueCodeForArticle &&
+                      YOUTUBE_AUTH_ERROR_CODES.has(issueCodeForArticle),
+                  );
+                  const needsReauthButton = ytNeedsReauth || isAuthIssue;
                   const barState = isLoadingTranscript
                     ? "loading"
                     : hasExtracted
@@ -5113,6 +5203,10 @@ function Reader({ onToast }: Props) {
                         : issueForArticle === "error"
                           ? "error"
                           : "idle";
+                  const isInitialSignInRequired =
+                    needsReauthButton &&
+                    issueCodeForArticle === "youtubeSignInRequired" &&
+                    !ytSignedIn;
                   return (
                     <div
                       className={`reader-yt-bar reader-yt-bar--${barState}`}
@@ -5120,8 +5214,10 @@ function Reader({ onToast }: Props) {
                     >
                       <span
                         className="reader-yt-bar-status"
-                        role="status"
-                        aria-live="polite"
+                        role={barState === "error" ? "alert" : "status"}
+                        aria-live={
+                          barState === "error" ? "assertive" : "polite"
+                        }
                       >
                         <span
                           className="reader-yt-bar-dot"
@@ -5145,17 +5241,25 @@ function Reader({ onToast }: Props) {
                           <>
                             <button
                               type="button"
-                              className="reader-yt-bar-util"
+                              className={`reader-yt-bar-util${needsReauthButton ? " is-reauth" : ""}`}
                               title={
-                                ytSignedIn
-                                  ? t("reader.ytAccountHint")
-                                  : t("reader.ytSignInHint")
+                                isInitialSignInRequired
+                                  ? t("reader.ytSignInHint")
+                                  : needsReauthButton
+                                    ? t("reader.ytReSignInHint")
+                                    : ytSignedIn
+                                      ? t("reader.ytAccountHint")
+                                      : t("reader.ytSignInHint")
                               }
                               onClick={handleYoutubeSignin}
                             >
-                              {ytSignedIn
-                                ? t("reader.ytSignedIn")
-                                : t("reader.ytSignIn")}
+                              {isInitialSignInRequired
+                                ? t("reader.ytSignIn")
+                                : needsReauthButton
+                                  ? t("reader.ytReSignIn")
+                                  : ytSignedIn
+                                    ? t("reader.ytSignedIn")
+                                    : t("reader.ytSignIn")}
                             </button>
                             <button
                               type="button"

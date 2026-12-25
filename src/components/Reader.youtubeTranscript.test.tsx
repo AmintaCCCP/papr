@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { useUi } from "../store";
 import { useToasts } from "../toast";
+import type { PlatformAuthStatus } from "../types";
 import Reader from "./Reader";
 
 const h = vi.hoisted(() => {
@@ -57,6 +58,19 @@ const h = vi.hoisted(() => {
     reloadYoutubeView: vi.fn(async () => {}),
     openYoutubeSignin: vi.fn(async () => {}),
     getYoutubeAuthStatus: vi.fn(async () => false),
+    getPlatformAuthStatus: vi.fn(
+      async (): Promise<PlatformAuthStatus> => ({
+        platform: "youtube",
+        signedIn: false,
+        circuitOpen: false,
+        needsReauth: false,
+        errorCode: null,
+        reason: null,
+        trippedAt: null,
+        cookieUpdatedAt: null,
+        recommendAltAccount: false,
+      }),
+    ),
     listenHandlers: new Map<string, (event: { payload: unknown }) => void>(),
     openUrl: vi.fn(async () => {}),
   };
@@ -76,6 +90,7 @@ vi.mock("../api", async (importOriginal) => {
     reloadYoutubeView: h.reloadYoutubeView,
     openYoutubeSignin: h.openYoutubeSignin,
     getYoutubeAuthStatus: h.getYoutubeAuthStatus,
+    getPlatformAuthStatus: h.getPlatformAuthStatus,
     listFeeds: vi.fn(async () => []),
     getSetting: vi.fn(async () => null),
     getRuleActions: vi.fn(async () => []),
@@ -200,6 +215,17 @@ describe("Reader YouTube jump-to-time transcript", () => {
     h.reloadYoutubeView.mockReset().mockResolvedValue(undefined);
     h.openYoutubeSignin.mockReset().mockResolvedValue(undefined);
     h.getYoutubeAuthStatus.mockReset().mockResolvedValue(false);
+    h.getPlatformAuthStatus.mockReset().mockResolvedValue({
+      platform: "youtube",
+      signedIn: false,
+      circuitOpen: false,
+      needsReauth: false,
+      errorCode: null,
+      reason: null,
+      trippedAt: null,
+      cookieUpdatedAt: null,
+      recommendAltAccount: false,
+    });
     h.listenHandlers.clear();
     h.extractFulltext.mockReset();
     h.getYoutubeEmbedOrigin.mockReset();
@@ -1163,6 +1189,286 @@ describe("Reader YouTube jump-to-time transcript", () => {
         height: 360,
         visible: true,
       });
+    });
+  });
+
+  it("prompts re-sign-in on youtubeAuthInvalid and clears the error on platform-auth-changed recovery", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const authArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 509,
+      extractedHtml: null,
+    };
+    h.getArticle.mockResolvedValue(authArticle);
+    h.getYoutubeAuthStatus.mockResolvedValue(true);
+    h.getPlatformAuthStatus.mockResolvedValue({
+      platform: "youtube",
+      signedIn: true,
+      circuitOpen: false,
+      needsReauth: false,
+      errorCode: null,
+      reason: null,
+      trippedAt: null,
+      cookieUpdatedAt: null,
+      recommendAltAccount: false,
+    });
+    h.extractFulltext
+      .mockRejectedValueOnce({
+        code: "youtubeAuthInvalid",
+        detail: "LOGIN_REQUIRED",
+      })
+      .mockResolvedValueOnce(
+        '<div class="youtube-transcript"><p><a class="yt-ts" href="#t=0">0:00</a> Hello</p></div>',
+      );
+    useUi.setState({ selectedArticleId: 509 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn);
+
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("error");
+      expect(
+        bar?.querySelector(".reader-yt-bar-status")?.getAttribute("role"),
+      ).toBe("alert");
+      const reSignInBtn = bar?.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar-util",
+      );
+      expect(reSignInBtn?.textContent).toBe("Re-sign in");
+      expect(reSignInBtn?.classList.contains("is-reauth")).toBe(true);
+    });
+
+    // Clicking Re-sign in opens the in-app YouTube sign-in window.
+    const reSignInBtn = container.querySelector<HTMLButtonElement>(
+      ".reader-yt-bar .reader-yt-bar-util",
+    )!;
+    fireEvent.click(reSignInBtn);
+    await waitFor(() => {
+      expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
+    });
+
+    // Backend emits platform-auth-changed after re-sign-in succeeds -> clears error.
+    await waitFor(() => {
+      expect(h.listenHandlers.has("platform-auth-changed")).toBe(true);
+    });
+    act(() => {
+      h.listenHandlers.get("platform-auth-changed")?.({
+        payload: {
+          platform: "youtube",
+          signedIn: true,
+          circuitOpen: false,
+          needsReauth: false,
+          errorCode: null,
+          reason: null,
+          trippedAt: null,
+          cookieUpdatedAt: "2026-12-25T10:05:00Z",
+          recommendAltAccount: false,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("idle");
+      expect(
+        bar?.querySelector<HTMLButtonElement>(".reader-yt-bar-util")
+          ?.textContent,
+      ).toBe("YouTube account");
+    });
+
+    // One-click retry now succeeds.
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      )!,
+    );
+    await waitFor(() => {
+      expect(h.extractFulltext).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("does not clear ytNeedsReauth, auth error, or toast when youtube-auth-changed fires unverified", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const authArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 510,
+      extractedHtml: null,
+    };
+    h.getArticle.mockResolvedValue(authArticle);
+    h.getPlatformAuthStatus.mockResolvedValue({
+      platform: "youtube",
+      signedIn: false,
+      circuitOpen: false,
+      needsReauth: true,
+      errorCode: "youtubeAuthInvalid",
+      reason: "LOGIN_REQUIRED",
+      trippedAt: "2026-12-25T10:00:00Z",
+      cookieUpdatedAt: null,
+      recommendAltAccount: false,
+    });
+    h.extractFulltext.mockRejectedValueOnce({
+      code: "youtubeAuthInvalid",
+      detail: "LOGIN_REQUIRED",
+    });
+    const onToast = vi.fn();
+    useUi.setState({ selectedArticleId: 510 });
+
+    const { container } = renderWithQc(<Reader onToast={onToast} />);
+
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn);
+
+    await waitFor(() => {
+      expect(
+        container.querySelector(".reader-yt-bar")?.getAttribute("data-state"),
+      ).toBe("error");
+      expect(h.listenHandlers.has("youtube-auth-changed")).toBe(true);
+      expect(h.listenHandlers.has("platform-auth-changed")).toBe(true);
+    });
+
+    // Closing yt-signin unverified emits youtube-auth-changed `{ signedIn: true }`.
+    act(() => {
+      h.listenHandlers.get("youtube-auth-changed")?.({
+        payload: { signedIn: true },
+      });
+    });
+
+    // Error state, re-auth button, and absence of signed-in toast must hold.
+    expect(
+      container.querySelector(".reader-yt-bar")?.getAttribute("data-state"),
+    ).toBe("error");
+    expect(
+      container
+        .querySelector(".reader-yt-bar .reader-yt-bar-util")
+        ?.classList.contains("is-reauth"),
+    ).toBe(true);
+    expect(
+      container.querySelector(".tb-yt-signin")?.classList.contains("is-reauth"),
+    ).toBe(true);
+    expect(onToast).not.toHaveBeenCalled();
+
+    // Authoritative platform-auth-changed clears re-auth & error and toasts.
+    act(() => {
+      h.listenHandlers.get("platform-auth-changed")?.({
+        payload: {
+          platform: "youtube",
+          signedIn: true,
+          circuitOpen: false,
+          needsReauth: false,
+          errorCode: null,
+          reason: null,
+          trippedAt: null,
+          cookieUpdatedAt: "2026-12-25T10:05:00Z",
+          recommendAltAccount: false,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        container.querySelector(".reader-yt-bar")?.getAttribute("data-state"),
+      ).toBe("idle");
+      expect(onToast).toHaveBeenCalledWith(
+        "Signed in to YouTube — video reloaded",
+      );
+    });
+  });
+
+  it("reflects ytNeedsReauth in webview-mode toolbar and matches Sign in tooltip on youtubeSignInRequired when signed out", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const authArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 511,
+      extractedHtml: null,
+    };
+    h.getArticle.mockResolvedValue(authArticle);
+    h.getPlatformAuthStatus.mockResolvedValue({
+      platform: "youtube",
+      signedIn: false,
+      circuitOpen: false,
+      needsReauth: false,
+      errorCode: null,
+      reason: null,
+      trippedAt: null,
+      cookieUpdatedAt: null,
+      recommendAltAccount: false,
+    });
+    h.extractFulltext.mockRejectedValueOnce({
+      code: "youtubeSignInRequired",
+      detail: "sign in",
+    });
+    useUi.setState({ selectedArticleId: 511 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn);
+
+    await waitFor(() => {
+      const barBtn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-util",
+      );
+      expect(barBtn?.textContent).toBe("Sign in");
+      expect(barBtn?.getAttribute("title")).toBe(
+        "Sign in to YouTube if playback asks to confirm you’re not a bot",
+      );
+    });
+
+    // Switch to webview mode and trigger needsReauth via platform-auth-changed.
+    const webBtn = container.querySelector<HTMLButtonElement>(
+      'button[title="Original web page"]',
+    );
+    if (webBtn) fireEvent.click(webBtn);
+
+    act(() => {
+      h.listenHandlers.get("platform-auth-changed")?.({
+        payload: {
+          platform: "youtube",
+          signedIn: true,
+          circuitOpen: false,
+          needsReauth: true,
+          errorCode: "youtubeAuthInvalid",
+          reason: "bot check",
+          trippedAt: "2026-12-25T10:00:00Z",
+          cookieUpdatedAt: null,
+          recommendAltAccount: false,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const webviewYtBtn = container.querySelector<HTMLButtonElement>(
+        ".reader-webview-bar .reader-yt-bar-util",
+      );
+      if (webviewYtBtn) {
+        expect(webviewYtBtn.textContent).toBe("Re-sign in");
+        expect(webviewYtBtn.classList.contains("is-reauth")).toBe(true);
+      }
+      expect(
+        container
+          .querySelector(".tb-yt-signin")
+          ?.classList.contains("is-reauth"),
+      ).toBe(true);
     });
   });
 });
