@@ -23,6 +23,7 @@ mod integrations;
 mod mcp_server;
 mod notify;
 mod page_view;
+mod platform_auth;
 // The tauri-coupled refresh scheduler (progress channels, AppHandle) — built on
 // top of `papr_core::ingestion`. Was `ingestion::scheduler` before the split.
 mod scheduler;
@@ -618,6 +619,12 @@ pub fn run() {
             yt_embed::reload_youtube_view,
             yt_embed::open_youtube_signin,
             yt_embed::get_youtube_auth_status,
+            platform_auth::open_xiaohongshu_signin,
+            platform_auth::get_platform_auth_status,
+            platform_auth::list_platform_auth_statuses,
+            platform_auth::clear_platform_auth,
+            platform_auth::reset_platform_circuit_breaker,
+            platform_auth::sync_platform_cookies,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

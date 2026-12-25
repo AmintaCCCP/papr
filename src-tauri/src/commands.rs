@@ -359,8 +359,16 @@ pub async fn add_feed(
         match sources::normalize_source(&url) {
             Normalized::Feed { url, source_type } => (url, Some(source_type)),
             Normalized::NeedsYoutubeResolution { page_url } => {
-                let (page_bytes, ct, _) = fetch::get(&client, &page_url).await?;
-                let html = fetch::decode_html(&page_bytes, ct.as_deref());
+                let auth = crate::platform_auth::extract_youtube_auth_context(&app);
+                // Jar-less client with matching proxy/TLS/timeout settings so
+                // rotated `Set-Cookie` headers never enter the shared jar.
+                let yt_client = state
+                    .db
+                    .read(fetch::build_client_no_cookies_from_settings)
+                    .await;
+                let html =
+                    youtube::fetch_youtube_page_with_auth(&yt_client, &page_url, auth.as_ref())
+                        .await?;
                 let channel_id = sources::extract_channel_id(&html)
                     .ok_or_else(|| AppError::code("youtubeChannelNotFound"))?;
                 (
@@ -407,7 +415,7 @@ pub async fn add_feed(
     }
     // Xiaohongshu profile URLs run through their parser the same way.
     if forced_type == Some(SourceType::Xiaohongshu) {
-        return add_xiaohongshu_feed(state, &effective_url, folder_id).await;
+        return add_xiaohongshu_feed(&app, state, &effective_url, folder_id).await;
     }
     // Kuaishou profile URLs run through their parser.
     if forced_type == Some(SourceType::Kuaishou) {
@@ -975,6 +983,7 @@ async fn resolve_kuaishou_short_url(
 /// include note ids, and the newest notes' detail pages are fetched for the
 /// full body. The gate order mirrors `add_x_feed`: enabled → duplicate.
 async fn add_xiaohongshu_feed(
+    app: &AppHandle,
     state: State<'_, AppState>,
     feed_url: &str,
     folder_id: Option<i64>,
@@ -985,48 +994,97 @@ async fn add_xiaohongshu_feed(
         feed_url,
     )
     .await?;
-    let cookie = state
+    let (cookie, fetch_details, max_details, proxy_mode, circuit_open) = state
         .db
-        .read(|conn| parsers::cookie_credentials(conn, parsers::XIAOHONGSHU))
+        .read(|conn| {
+            let settings = parsers::load_settings(conn);
+            let cookie = parsers::cookie_credentials(conn, parsers::XIAOHONGSHU);
+            let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
+            let xhs_state = parsers::xiaohongshu::XhsState::load(conn);
+            (
+                cookie,
+                settings.xiaohongshu.effective_fetch_details(),
+                settings.xiaohongshu.effective_max_details_per_refresh(),
+                papr_core::bun_runtime::EngineProxyMode::from_setting(proxy_setting.as_deref()),
+                xhs_state.is_circuit_open(),
+            )
+        })
         .await;
+    if circuit_open {
+        return Err(AppError::code(parsers::xiaohongshu::CODE_CIRCUIT_OPEN));
+    }
     let profile_id = parsers::xiaohongshu::profile_id_from_feed_url(feed_url)
         .ok_or_else(|| AppError::code(parsers::xiaohongshu::CODE_HANDLE_INVALID))?;
 
-    let client = state.db.read(fetch::build_parser_client).await;
-    let page = parsers::xiaohongshu::fetch_user_notes(&client, &profile_id, cookie.as_deref())
-        .await
-        .map_err(parsers::xiaohongshu::XhsError::into_app_error)?;
+    let runtime = state.engine.browser_runtime_paths();
+    let page = match parsers::xiaohongshu::fetch_user_notes_with_browser(
+        runtime.as_ref(),
+        &profile_id,
+        cookie.as_deref(),
+        &proxy_mode,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            if e.is_risk_control() {
+                crate::platform_auth::record_xhs_circuit_trip(
+                    app,
+                    &state,
+                    e.code().unwrap_or(parsers::xiaohongshu::CODE_BLOCKED),
+                    e.to_string(),
+                )
+                .await;
+            }
+            return Err(e.into_app_error());
+        }
+    };
 
-    // Cookie mode: fetch details for the newest notes so the first sync
-    // already carries full text. Capped and paced exactly like the refresh
-    // leg; a failed detail still yields a complete card article, and notes
-    // beyond the cap join the pending queue (keyed after the feed insert).
+    // Cookie mode with detail fetching explicitly enabled: fetch details for
+    // the newest notes up to the configured per-refresh cap. A failed detail
+    // still yields a complete card article; a risk-control error trips the
+    // circuit breaker and stops detail fetching immediately.
     let mut articles: Vec<db::NewArticle> = Vec::with_capacity(page.notes.len());
     let mut deferred: Vec<parsers::xiaohongshu::XhsPendingNote> = Vec::new();
     let mut details_used = 0usize;
+    let mut breaker_tripped = false;
     for note in &page.notes {
         let mut detail = None;
-        if parsers::xiaohongshu::detail_fetchable(note, cookie.as_deref())
-            && details_used < parsers::xiaohongshu::MAX_DETAILS_PER_REFRESH
+        if !breaker_tripped
+            && parsers::xiaohongshu::detail_fetch_allowed(note, cookie.as_deref(), fetch_details)
+            && details_used < max_details
         {
             details_used += 1;
             parsers::xiaohongshu::pace_details().await;
-            detail = match parsers::xiaohongshu::fetch_note_detail(
-                &client,
+            detail = match parsers::xiaohongshu::fetch_note_detail_with_browser(
+                runtime.as_ref(),
                 note.note_id.as_deref().unwrap_or_default(),
                 note.xsec_token.as_deref().unwrap_or_default(),
                 cookie.as_deref().unwrap_or_default(),
+                &proxy_mode,
             )
             .await
             {
                 Ok(parsed) => Some(parsed),
                 Err(e) => {
                     log::warn!("xiaohongshu parser: add-time detail failed: {e}");
+                    if e.is_risk_control() {
+                        crate::platform_auth::record_xhs_circuit_trip(
+                            app,
+                            &state,
+                            e.code().unwrap_or(parsers::xiaohongshu::CODE_BLOCKED),
+                            e.to_string(),
+                        )
+                        .await;
+                        breaker_tripped = true;
+                    }
                     None
                 }
             };
         }
-        if detail.is_none() && parsers::xiaohongshu::detail_fetchable(note, cookie.as_deref()) {
+        if detail.is_none()
+            && parsers::xiaohongshu::detail_fetch_allowed(note, cookie.as_deref(), fetch_details)
+        {
             deferred.push(parsers::xiaohongshu::XhsPendingNote {
                 note_id: note.note_id.clone().unwrap_or_default(),
                 xsec_token: note.xsec_token.clone(),
@@ -1546,6 +1604,7 @@ async fn add_rsshub_feed(
 /// `kuaishouCaptcha`, …).
 #[tauri::command]
 pub async fn test_parser(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     handle: String,
@@ -1588,19 +1647,45 @@ pub async fn test_parser(
         parsers::XIAOHONGSHU => {
             let profile_id = parsers::xiaohongshu::sanitize_profile_input(&handle)
                 .ok_or_else(|| AppError::code(parsers::xiaohongshu::CODE_HANDLE_INVALID))?;
-            let (cookie, client) = state
+            let (cookie, proxy_mode, circuit_open) = state
                 .db
                 .read(|conn| {
+                    let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
                     (
                         parsers::cookie_credentials(conn, parsers::XIAOHONGSHU),
-                        fetch::build_parser_client(conn),
+                        papr_core::bun_runtime::EngineProxyMode::from_setting(
+                            proxy_setting.as_deref(),
+                        ),
+                        parsers::xiaohongshu::XhsState::load(conn).is_circuit_open(),
                     )
                 })
                 .await;
-            let page =
-                parsers::xiaohongshu::fetch_user_notes(&client, &profile_id, cookie.as_deref())
-                    .await
-                    .map_err(parsers::xiaohongshu::XhsError::into_app_error)?;
+            if circuit_open {
+                return Err(AppError::code(parsers::xiaohongshu::CODE_CIRCUIT_OPEN));
+            }
+            let runtime = state.engine.browser_runtime_paths();
+            let page = match parsers::xiaohongshu::fetch_user_notes_with_browser(
+                runtime.as_ref(),
+                &profile_id,
+                cookie.as_deref(),
+                &proxy_mode,
+            )
+            .await
+            {
+                Ok(page) => page,
+                Err(e) => {
+                    if e.is_risk_control() {
+                        crate::platform_auth::record_xhs_circuit_trip(
+                            &app,
+                            &state,
+                            e.code().unwrap_or(parsers::xiaohongshu::CODE_BLOCKED),
+                            e.to_string(),
+                        )
+                        .await;
+                    }
+                    return Err(e.into_app_error());
+                }
+            };
             Ok(ParserTestResult {
                 article_count: page.notes.len(),
             })
@@ -2576,28 +2661,34 @@ pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> 
 /// deterministic pipeline + optional `webxtract` fallback when enabled).
 /// Stores the result so subsequent reads are instant/offline.
 #[tauri::command]
-pub async fn extract_fulltext(state: State<'_, AppState>, article_id: i64) -> AppResult<String> {
-    extract_fulltext_with_options(&state, article_id, false).await
+pub async fn extract_fulltext(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<String> {
+    extract_fulltext_with_options(Some(&app), &state, article_id, false).await
 }
 
 /// Explicitly invoke deep extraction (`webxtract` engine when enabled and
 /// installed, falling back to native extraction otherwise).
 #[tauri::command]
 pub async fn extract_fulltext_deep(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
 ) -> AppResult<String> {
-    extract_fulltext_with_options(&state, article_id, true).await
+    extract_fulltext_with_options(Some(&app), &state, article_id, true).await
 }
 
 pub(crate) async fn extract_fulltext_with_state(
     state: &AppState,
     article_id: i64,
 ) -> AppResult<String> {
-    extract_fulltext_with_options(state, article_id, false).await
+    extract_fulltext_with_options(None, state, article_id, false).await
 }
 
 async fn extract_fulltext_with_options(
+    app: Option<&AppHandle>,
     state: &AppState,
     article_id: i64,
     force_webxtract: bool,
@@ -2656,7 +2747,53 @@ async fn extract_fulltext_with_options(
         (html, None)
     } else if is_youtube {
         let url = url.ok_or_else(|| AppError::code("noArticleUrl"))?;
-        youtube::fetch_and_extract_transcript(&http, &url, preferred_lang.as_deref()).await?
+        let auth = app.and_then(crate::platform_auth::extract_youtube_auth_context);
+        // Jar-less client with matching proxy/TLS/timeout settings so rotated
+        // `Set-Cookie` headers never enter the shared jar.
+        let yt_client = state
+            .db
+            .read(fetch::build_client_no_cookies_from_settings)
+            .await;
+        match youtube::fetch_and_extract_transcript_with_auth(
+            &yt_client,
+            &url,
+            preferred_lang.as_deref(),
+            auth.as_ref(),
+        )
+        .await
+        {
+            Ok(extracted) => {
+                // Clear the re-auth flag only when the signed-in session is
+                // what produced this transcript (`auth_used`), never on the
+                // anonymous fast path.
+                if extracted.auth_used {
+                    if let Some(app_handle) = app {
+                        crate::platform_auth::clear_youtube_reauth_required(app_handle, state)
+                            .await;
+                    }
+                }
+                (extracted.html, extracted.image_url)
+            }
+            Err(err) => {
+                // Only a session YouTube actually rejected (`youtubeAuthInvalid`)
+                // asks for a re-auth; the anonymous `youtubeSignInRequired`
+                // (never signed in, or a private video) must not.
+                if youtube::youtube_reauth_action(false, Some(err.code_str()), false)
+                    == youtube::ReauthAction::MarkRequired
+                {
+                    if let Some(app_handle) = app {
+                        crate::platform_auth::mark_youtube_reauth_required(
+                            app_handle,
+                            state,
+                            err.code_str(),
+                            &err.to_string(),
+                        )
+                        .await;
+                    }
+                }
+                return Err(err);
+            }
+        }
     } else {
         let url = url.ok_or_else(|| AppError::code("noArticleUrl"))?;
         let (bytes, ct, final_url) = fetch::get(&http, &url).await?;

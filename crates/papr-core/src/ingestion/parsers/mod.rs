@@ -44,26 +44,66 @@ pub fn is_parser_source_type(source_type: &str) -> bool {
         || source_type == SourceType::Kuaishou.as_str()
 }
 
+/// Default per-refresh cap on Xiaohongshu note-detail fetches when enabled.
+pub const DEFAULT_XHS_MAX_DETAILS_PER_REFRESH: usize = 3;
+/// Hard upper bound on Xiaohongshu note-detail fetches per refresh cycle.
+pub const MAX_XHS_DETAILS_HARD_CAP: usize = 10;
+
 /// Configuration of one parser, edited by the settings UI inside the `parsers`
 /// blob. Only fields a parser needs are ever written; the rest stay absent.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ParserConfig {
     pub enabled: bool,
     /// X: the `auth_token` session cookie.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
     /// X: the `ct0` CSRF cookie (sent back as `X-CSRF-Token`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ct0: Option<String>,
     /// Xiaohongshu / Kuaishou: the pasted `Cookie` header from a logged-in
     /// browser session. Kuaishou's live-api answers anonymous requests with
     /// the captcha gate, so there the cookie is required; xiaohongshu's SSR
     /// also only serves browser-fingerprinted clients anonymously — the
     /// cookie is the reliable path for both.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cookie: Option<String>,
+    /// Xiaohongshu: whether to fetch full note detail pages in addition to
+    /// profile cards. When absent it follows the cookie — on for a signed-in
+    /// session, off for anonymous use (see [`Self::effective_fetch_details`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_details: Option<bool>,
+    /// Xiaohongshu: maximum number of note detail pages fetched in a single
+    /// refresh cycle when detail fetching is enabled. Defaults to 3 and is
+    /// clamped to `0..=10`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_details_per_refresh: Option<usize>,
+}
+
+impl ParserConfig {
+    /// Effective Xiaohongshu detail-fetch toggle. An explicit setting wins;
+    /// absent, a configured cookie means the user is in signed-in mode —
+    /// whose whole point is full note detail — while anonymous use stays on
+    /// profile cards.
+    pub fn effective_fetch_details(&self) -> bool {
+        self.fetch_details.unwrap_or_else(|| {
+            self.cookie
+                .as_deref()
+                .is_some_and(|cookie| !cookie.trim().is_empty())
+        })
+    }
+
+    /// Effective per-refresh Xiaohongshu detail-fetch cap (defaults to 3,
+    /// clamped to `0..=MAX_XHS_DETAILS_HARD_CAP`).
+    pub fn effective_max_details_per_refresh(&self) -> usize {
+        self.max_details_per_refresh
+            .unwrap_or(DEFAULT_XHS_MAX_DETAILS_PER_REFRESH)
+            .min(MAX_XHS_DETAILS_HARD_CAP)
+    }
 }
 
 /// The whole `parsers` settings blob: one entry per parser id.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ParsersSettings {
     pub x: ParserConfig,
@@ -91,12 +131,101 @@ impl ParsersSettings {
 /// Read the `parsers` settings blob. A missing, empty or malformed value
 /// degrades to the default (nothing enabled) rather than failing — the
 /// settings UI owns the blob's shape and repairs it on the next save.
+///
+/// Deserialization is lenient per parser entry and per field so one oddly
+/// typed value (e.g. `maxDetailsPerRefresh: 3.0` or `fetchDetails: "true"`)
+/// only resets that field instead of disabling every parser. Negative
+/// `maxDetailsPerRefresh` values clamp to `0`.
 pub fn load_settings(conn: &Connection) -> ParsersSettings {
-    db::get_setting(conn, "parsers")
+    let Some(raw) = db::get_setting(conn, "parsers").ok().flatten() else {
+        return ParsersSettings::default();
+    };
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&raw) else {
+        return ParsersSettings::default();
+    };
+    ParsersSettings {
+        x: parser_config_from_value(root.get(X)),
+        xiaohongshu: parser_config_from_value(root.get(XIAOHONGSHU)),
+        kuaishou: parser_config_from_value(root.get(KUAISHOU)),
+    }
+}
+
+fn parser_config_from_value(value: Option<&serde_json::Value>) -> ParserConfig {
+    let Some(obj) = value.and_then(serde_json::Value::as_object) else {
+        return ParserConfig::default();
+    };
+    let max_details_per_refresh = obj.get("maxDetailsPerRefresh").and_then(|v| {
+        if let Some(n) = v.as_u64() {
+            Some(usize::try_from(n).unwrap_or(usize::MAX))
+        } else if let Some(n) = v.as_i64() {
+            (n < 0).then_some(0)
+        } else {
+            None
+        }
+    });
+    ParserConfig {
+        enabled: obj
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        auth_token: obj
+            .get("authToken")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
+        ct0: obj
+            .get("ct0")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
+        cookie: obj
+            .get("cookie")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
+        fetch_details: obj.get("fetchDetails").and_then(serde_json::Value::as_bool),
+        max_details_per_refresh,
+    }
+}
+
+/// Update only the `cookie` field for `id` inside the persisted `parsers` JSON
+/// blob while preserving all other parsers and fields (including unknown future
+/// keys written by the frontend).
+pub fn set_parser_cookie(
+    conn: &Connection,
+    id: &str,
+    cookie: Option<&str>,
+) -> crate::error::AppResult<()> {
+    let mut root: serde_json::Value = db::get_setting(conn, "parsers")
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let root_obj = root
+        .as_object_mut()
+        .expect("root JSON value was normalized to an object");
+    let entry = root_obj
+        .entry(id.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    let entry_obj = entry.as_object_mut().expect("parser entry is an object");
+    match cookie.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(value) => {
+            entry_obj.insert(
+                "cookie".into(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+        None => {
+            entry_obj.remove("cookie");
+        }
+    }
+
+    let serialized = serde_json::to_string(&root)
+        .map_err(|e| crate::error::AppError::other(format!("serialize parsers setting: {e}")))?;
+    db::set_setting(conn, "parsers", &serialized)?;
+    Ok(())
 }
 
 /// `true` when parser `id` is switched on. Unknown ids are always off.
@@ -249,6 +378,151 @@ mod tests {
                 PARSER_IDS.contains(&id),
                 "db list has unknown parser '{id}'"
             );
+        }
+    }
+
+    #[test]
+    fn xhs_detail_settings_default_safely_and_deserialize_legacy_blobs() {
+        let conn = conn();
+        // Legacy blob without fetchDetails / maxDetailsPerRefresh must still deserialize.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"cookie":"web_session=abc"}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(&conn);
+        assert!(settings.xiaohongshu.enabled);
+        assert_eq!(
+            settings.xiaohongshu.cookie.as_deref(),
+            Some("web_session=abc")
+        );
+        // Frontend-shaped blob: no `fetchDetails`, but a cookie is configured
+        // — signed-in mode fetches note details, as it did before the field
+        // existed (the lower cap and throttles still apply).
+        assert!(settings.xiaohongshu.effective_fetch_details());
+        assert_eq!(
+            settings.xiaohongshu.effective_max_details_per_refresh(),
+            DEFAULT_XHS_MAX_DETAILS_PER_REFRESH
+        );
+
+        // An explicit `false` keeps a signed-in session on profile cards.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"cookie":"web_session=abc","fetchDetails":false}}"#,
+        )
+        .unwrap();
+        assert!(!load_settings(&conn).xiaohongshu.effective_fetch_details());
+
+        // Anonymous use stays on profile cards.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"cookie":"   "}}"#,
+        )
+        .unwrap();
+        assert!(!load_settings(&conn).xiaohongshu.effective_fetch_details());
+
+        // Explicit values are respected and upper-clamped to MAX_XHS_DETAILS_HARD_CAP.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"fetchDetails":true,"maxDetailsPerRefresh":999}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(&conn);
+        assert!(settings.xiaohongshu.effective_fetch_details());
+        assert_eq!(
+            settings.xiaohongshu.effective_max_details_per_refresh(),
+            MAX_XHS_DETAILS_HARD_CAP
+        );
+
+        // Zero cap is respected.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"fetchDetails":true,"maxDetailsPerRefresh":0}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(&conn);
+        assert_eq!(settings.xiaohongshu.effective_max_details_per_refresh(), 0);
+    }
+
+    #[test]
+    fn set_parser_cookie_preserves_other_parsers_and_fields() {
+        let conn = conn();
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"x":{"enabled":true,"authToken":"t1","ct0":"c1"},"xiaohongshu":{"enabled":true,"fetchDetails":true,"maxDetailsPerRefresh":2,"extraUiFlag":42}}"#,
+        )
+        .unwrap();
+
+        set_parser_cookie(&conn, XIAOHONGSHU, Some(" web_session=xyz; a1=123 ")).unwrap();
+        let settings = load_settings(&conn);
+        assert_eq!(x_credentials(&conn), Some(("t1".into(), "c1".into())));
+        assert!(settings.xiaohongshu.enabled);
+        assert!(settings.xiaohongshu.effective_fetch_details());
+        assert_eq!(settings.xiaohongshu.effective_max_details_per_refresh(), 2);
+        assert_eq!(
+            cookie_credentials(&conn, XIAOHONGSHU).as_deref(),
+            Some("web_session=xyz; a1=123")
+        );
+        // Unknown frontend field survives untouched.
+        let raw = db::get_setting(&conn, "parsers").unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["xiaohongshu"]["extraUiFlag"], 42);
+
+        // Clearing cookie removes only cookie, keeping enabled and settings.
+        set_parser_cookie(&conn, XIAOHONGSHU, None).unwrap();
+        assert!(cookie_credentials(&conn, XIAOHONGSHU).is_none());
+        assert!(parser_enabled(&conn, XIAOHONGSHU));
+    }
+
+    #[tokio::test]
+    async fn one_bad_field_must_not_disable_all_parsers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::DbPool::open(&dir.path().join("parsers-lenient.db")).unwrap();
+        for blob in [
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"maxDetailsPerRefresh":3.0}}"#,
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"maxDetailsPerRefresh":-1}}"#,
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"maxDetailsPerRefresh":"3"}}"#,
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"fetchDetails":"true"}}"#,
+        ] {
+            let blob = blob.to_string();
+            let b = blob.clone();
+            let (x_enabled, xhs_enabled, max_details, fetch_details) = db
+                .write(move |conn| {
+                    db::set_setting(conn, "parsers", &b).unwrap();
+                    let s = load_settings(conn);
+                    (
+                        s.x.enabled,
+                        s.xiaohongshu.enabled,
+                        s.xiaohongshu.effective_max_details_per_refresh(),
+                        s.xiaohongshu.fetch_details,
+                    )
+                })
+                .await;
+            assert!(
+                x_enabled,
+                "blob {blob} made the unrelated X parser look disabled"
+            );
+            assert!(xhs_enabled, "blob {blob} disabled xiaohongshu");
+            if blob.contains("-1") {
+                assert_eq!(max_details, 0, "negative cap should clamp to 0 for {blob}");
+            } else if blob.contains("maxDetailsPerRefresh") {
+                assert_eq!(
+                    max_details, DEFAULT_XHS_MAX_DETAILS_PER_REFRESH,
+                    "bad maxDetailsPerRefresh should fall back to default for {blob}"
+                );
+            }
+            if blob.contains(r#""fetchDetails":"true""#) {
+                assert_eq!(
+                    fetch_details, None,
+                    "bad fetchDetails should fall back to None"
+                );
+            }
         }
     }
 }

@@ -33,6 +33,32 @@ describe("parseParsers", () => {
     expect(parsed.kuaishou.enabled).toBe(false);
   });
 
+  it("preserves fields this UI does not edit across a load → save round trip", () => {
+    // The Rust side reads `fetchDetails` / `maxDetailsPerRefresh` from the
+    // same blob; dropping them on load would silently reset them on the next
+    // Settings → Parsers save.
+    const raw = JSON.stringify({
+      x: { enabled: true },
+      xiaohongshu: {
+        enabled: true,
+        cookie: "web_session=abc",
+        fetchDetails: false,
+        maxDetailsPerRefresh: 5,
+        someFutureFlag: "kept",
+      },
+    });
+    const parsed = parseParsers(raw);
+    expect(parsed.xiaohongshu.fetchDetails).toBe(false);
+    expect(parsed.xiaohongshu.maxDetailsPerRefresh).toBe(5);
+    expect(parsed.xiaohongshu.someFutureFlag).toBe("kept");
+    // A re-save serialises them again, unchanged.
+    expect(JSON.parse(JSON.stringify(parsed)).xiaohongshu).toMatchObject({
+      fetchDetails: false,
+      maxDetailsPerRefresh: 5,
+      someFutureFlag: "kept",
+    });
+  });
+
   it("never lets unknown shapes set enabled without an explicit true", () => {
     expect(parseParsers('{"x":{"enabled":"yes"}}').x.enabled).toBe(false);
     expect(parseParsers('{"x":{"enabled":1}}').x.enabled).toBe(false);
