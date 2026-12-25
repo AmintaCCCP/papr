@@ -38,29 +38,101 @@
     return document.querySelector('link[rel~="me"], a[rel~="me"]') !== null;
   }
 
+  /** Pull a valid `UC…` YouTube channel id out of a `/channel/…` URL string. */
+  function extractChannelIdFromUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return null;
+    const idx = rawUrl.indexOf("/channel/");
+    if (idx === -1) return null;
+    const match = rawUrl
+      .slice(idx + "/channel/".length)
+      .match(/^[A-Za-z0-9_-]+/);
+    if (match && PaprDetect.isYoutubeChannelId(match[0])) {
+      return match[0];
+    }
+    return null;
+  }
+
+  /**
+   * Read the active YouTube channel id from live metadata and visible DOM
+   * containers so SPA route changes resolve the current channel instead of
+   * stale SSR scripts left in `document.documentElement.outerHTML`.
+   */
+  function readLiveYoutubeChannelId() {
+    const metaChannel = document.querySelector('meta[itemprop="channelId"]');
+    if (metaChannel) {
+      const content = (metaChannel.getAttribute("content") || "").trim();
+      if (PaprDetect.isYoutubeChannelId(content)) return content;
+    }
+
+    const metaLinks = document.querySelectorAll(
+      'link[rel="canonical"], link[itemprop="url"]',
+    );
+    for (const el of metaLinks) {
+      const id = extractChannelIdFromUrl(el.getAttribute("href") || "");
+      if (id) return id;
+    }
+
+    const selectors = [
+      'ytd-watch-flexy ytd-video-owner-renderer a[href*="/channel/"]',
+      'ytd-watch-metadata ytd-video-owner-renderer a[href*="/channel/"]',
+      '#owner a[href*="/channel/"]',
+      'ytd-channel-name a[href*="/channel/"]',
+      'ytd-browse[page-subtype="channels"] a[href*="/channel/"]',
+      '#channel-header a[href*="/channel/"]',
+      'yt-page-header-renderer a[href*="/channel/"]',
+      'a[itemprop="url"][href*="/channel/"]',
+    ];
+    for (const sel of selectors) {
+      const anchors = document.querySelectorAll(sel);
+      for (const anchor of anchors) {
+        if (
+          typeof anchor.closest === "function" &&
+          anchor.closest("[hidden]")
+        ) {
+          continue;
+        }
+        const id = extractChannelIdFromUrl(anchor.getAttribute("href") || "");
+        if (id) return id;
+      }
+    }
+    return null;
+  }
+
   // Memoized last detection — `detect()` is called by both `report()` and the
   // popup's `get-feeds` request; cleared on <head> mutations and SPA route
   // changes (and whenever `location.href` changes) so stale feeds are never
   // served.
   let cached = null;
   let cachedHref = "";
+  const initialHref = location.href;
+  let hasSpaNavigated = false;
 
   /** Run detection against the current document (memoized per URL). */
   function detect() {
     const currentHref = location.href;
     if (cached && cachedHref === currentHref) return cached;
-    // `pageHtml` is consulted on YouTube hosts — resolving vanity URLs
-    // (`@handle`, `/c/`, `/user/`) and `/watch` pages to a channel id.
-    // Serializing `outerHTML` on other sites is unnecessary overhead.
+    if (currentHref !== initialHref) {
+      hasSpaNavigated = true;
+    }
+    // `pageHtml` is only consulted on YouTube cold loads when live DOM and
+    // metadata do not yield a channel id. Once an SPA navigation occurs,
+    // `document.documentElement.outerHTML` can still hold stale SSR scripts
+    // from the landing page, so we never fall back to it.
     const isYoutube = PaprDetect.isYoutubeHost(location.hostname);
+    const youtubeChannelId = isYoutube ? readLiveYoutubeChannelId() : null;
+    const pageHtml =
+      isYoutube &&
+      !youtubeChannelId &&
+      !hasSpaNavigated &&
+      document.documentElement
+        ? document.documentElement.outerHTML
+        : "";
     cachedHref = currentHref;
     cached = PaprDetect.detectFeeds({
       pageUrl: currentHref,
       links: readLinks(),
-      pageHtml:
-        isYoutube && document.documentElement
-          ? document.documentElement.outerHTML
-          : "",
+      pageHtml: pageHtml,
+      youtubeChannelId: youtubeChannelId,
       generator: readGenerator(),
       hasRelMe: hasRelMeLink(),
     });
@@ -98,6 +170,11 @@
     timer = setTimeout(report, 300);
   }
 
+  function markSpaNavigationAndInvalidate() {
+    hasSpaNavigated = true;
+    invalidateAndReport();
+  }
+
   // Report once now, and again on <head> mutations or SPA route changes.
   report();
 
@@ -107,9 +184,9 @@
     observer.observe(document.head, { childList: true, subtree: true });
   }
 
-  window.addEventListener("popstate", invalidateAndReport);
+  window.addEventListener("popstate", markSpaNavigationAndInvalidate);
   window.addEventListener("hashchange", invalidateAndReport);
-  window.addEventListener("yt-navigate-finish", invalidateAndReport);
+  window.addEventListener("yt-navigate-finish", markSpaNavigationAndInvalidate);
 
   const nav =
     typeof window !== "undefined" &&
@@ -118,8 +195,8 @@
       ? window.navigation
       : null;
   if (nav) {
-    nav.addEventListener("navigatesuccess", invalidateAndReport);
-    nav.addEventListener("currententrychange", invalidateAndReport);
+    nav.addEventListener("navigatesuccess", markSpaNavigationAndInvalidate);
+    nav.addEventListener("currententrychange", markSpaNavigationAndInvalidate);
   }
 
   // Firefox before the Navigation API (< 147) fires no event for
@@ -132,7 +209,7 @@
       if (document.visibilityState === "hidden") return;
       if (location.href === watchedHref) return;
       watchedHref = location.href;
-      invalidateAndReport();
+      markSpaNavigationAndInvalidate();
     }, 1000);
   }
 
@@ -142,12 +219,21 @@
     // keep its listeners and interval alive for the restore.
     if (event.persisted) return;
     if (observer) observer.disconnect();
-    window.removeEventListener("popstate", invalidateAndReport);
+    window.removeEventListener("popstate", markSpaNavigationAndInvalidate);
     window.removeEventListener("hashchange", invalidateAndReport);
-    window.removeEventListener("yt-navigate-finish", invalidateAndReport);
+    window.removeEventListener(
+      "yt-navigate-finish",
+      markSpaNavigationAndInvalidate,
+    );
     if (nav) {
-      nav.removeEventListener("navigatesuccess", invalidateAndReport);
-      nav.removeEventListener("currententrychange", invalidateAndReport);
+      nav.removeEventListener(
+        "navigatesuccess",
+        markSpaNavigationAndInvalidate,
+      );
+      nav.removeEventListener(
+        "currententrychange",
+        markSpaNavigationAndInvalidate,
+      );
     }
     window.clearInterval(hrefWatch);
     clearTimeout(timer);

@@ -12,6 +12,25 @@
   const SENT_RESET_MS = 2500;
   const COPIED_RESET_MS = 1500;
   const HANDOFF_CLEANUP_MS = 1000;
+  const RELOAD_TIMEOUT_MS = 8000;
+  const RESCAN_RETRY_DELAY_MS = 250;
+  const RESCAN_MAX_RETRIES = 4;
+
+  let cleanupReloadWatcher = null;
+  let rescanRetryTimer = 0;
+
+  /** Clean up any in-flight reload listener or retry timer. */
+  function clearReloadWatcher() {
+    if (rescanRetryTimer) {
+      clearTimeout(rescanRetryTimer);
+      rescanRetryTimer = 0;
+    }
+    if (typeof cleanupReloadWatcher === "function") {
+      const fn = cleanupReloadWatcher;
+      cleanupReloadWatcher = null;
+      fn();
+    }
+  }
 
   /** Read a localized MV3 message with a safe English fallback. */
   function t(key, substitutions, fallback) {
@@ -143,7 +162,7 @@
    * Render one of the graded empty states:
    * "empty", "reload", "unknown", or "restricted".
    */
-  function renderEmptyState(kind, tabId) {
+  function renderEmptyState(kind, tabId, tabUrl) {
     const list = document.getElementById("feeds");
     const empty = document.getElementById("empty");
     const emptyText = document.getElementById("empty-text");
@@ -152,6 +171,7 @@
     const handoffHint = document.getElementById("handoff-hint");
     const subtitle = document.getElementById("subtitle");
 
+    clearReloadWatcher();
     list.textContent = "";
     if (handoffHint) {
       handoffHint.hidden = true;
@@ -194,15 +214,92 @@
           "Reload page",
         );
         reloadBtn.onclick = () => {
+          if (
+            typeof chrome === "undefined" ||
+            !chrome.tabs ||
+            typeof chrome.tabs.reload !== "function" ||
+            typeof tabId !== "number"
+          ) {
+            renderEmptyState("restricted");
+            return;
+          }
+
+          clearReloadWatcher();
           reloadBtn.disabled = true;
           reloadBtn.textContent = t("popupReloading", undefined, "Reloading…");
-          if (
-            typeof chrome !== "undefined" &&
-            chrome.tabs &&
-            typeof chrome.tabs.reload === "function" &&
-            typeof tabId === "number"
-          ) {
-            chrome.tabs.reload(tabId);
+
+          let settled = false;
+          let timeoutId = 0;
+
+          const restoreAfterFailure = () => {
+            const fallbackState = classifyUnavailableTab(tabUrl);
+            if (fallbackState === "restricted") {
+              renderEmptyState("restricted");
+              return;
+            }
+            reloadBtn.disabled = false;
+            reloadBtn.textContent = t(
+              "popupReloadButton",
+              undefined,
+              "Reload page",
+            );
+          };
+
+          const hasOnUpdated = Boolean(
+            chrome.tabs.onUpdated &&
+              typeof chrome.tabs.onUpdated.addListener === "function" &&
+              typeof chrome.tabs.onUpdated.removeListener === "function",
+          );
+
+          const onUpdated = (updatedTabId, changeInfo, updatedTab) => {
+            if (settled || updatedTabId !== tabId) return;
+            if (!changeInfo || changeInfo.status !== "complete") return;
+            settled = true;
+            clearReloadWatcher();
+            const targetTab =
+              updatedTab && typeof updatedTab.id === "number"
+                ? updatedTab
+                : { id: tabId, url: tabUrl };
+            scanTab(targetTab, RESCAN_MAX_RETRIES);
+          };
+
+          if (hasOnUpdated) {
+            chrome.tabs.onUpdated.addListener(onUpdated);
+          }
+
+          timeoutId = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            clearReloadWatcher();
+            restoreAfterFailure();
+          }, RELOAD_TIMEOUT_MS);
+
+          cleanupReloadWatcher = () => {
+            clearTimeout(timeoutId);
+            if (hasOnUpdated) {
+              try {
+                chrome.tabs.onUpdated.removeListener(onUpdated);
+              } catch (_) {
+                /* ignore */
+              }
+            }
+          };
+
+          try {
+            chrome.tabs.reload(tabId, {}, () => {
+              if (settled) return;
+              if (chrome.runtime && chrome.runtime.lastError) {
+                settled = true;
+                clearReloadWatcher();
+                restoreAfterFailure();
+              }
+            });
+          } catch (_) {
+            if (!settled) {
+              settled = true;
+              clearReloadWatcher();
+              restoreAfterFailure();
+            }
           }
         };
       }
@@ -239,6 +336,7 @@
 
   /** Render the list of detected feeds. */
   function render(feeds) {
+    clearReloadWatcher();
     const list = document.getElementById("feeds");
     const empty = document.getElementById("empty");
     const handoffHint = document.getElementById("handoff-hint");
@@ -365,6 +463,35 @@
     }
   }
 
+  /** Ask a tab's content script for its detected feeds, retrying briefly if needed. */
+  function scanTab(tab, retriesRemaining) {
+    if (!tab || typeof tab.id !== "number") {
+      renderEmptyState("restricted");
+      return;
+    }
+    const remaining =
+      typeof retriesRemaining === "number" && retriesRemaining > 0
+        ? retriesRemaining
+        : 0;
+    chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, (resp) => {
+      // No content script on this tab: distinguish reloadable http(s) pages
+      // from restricted browser/store pages.
+      if ((chrome.runtime && chrome.runtime.lastError) || !resp) {
+        if (remaining > 0) {
+          rescanRetryTimer = setTimeout(() => {
+            rescanRetryTimer = 0;
+            scanTab(tab, remaining - 1);
+          }, RESCAN_RETRY_DELAY_MS);
+          return;
+        }
+        const state = classifyUnavailableTab(tab.url);
+        renderEmptyState(state, tab.id, tab.url);
+        return;
+      }
+      render(resp.feeds);
+    });
+  }
+
   /** Query the active tab's content script and render the result. */
   function init() {
     localizeDocument();
@@ -381,18 +508,10 @@
         renderEmptyState("restricted");
         return;
       }
-      chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, (resp) => {
-        // No content script on this tab: distinguish reloadable http(s) pages
-        // from restricted browser/store pages.
-        if (chrome.runtime.lastError || !resp) {
-          const state = classifyUnavailableTab(tab.url);
-          renderEmptyState(state, tab.id);
-          return;
-        }
-        render(resp.feeds);
-      });
+      scanTab(tab, 0);
     });
   }
 
   document.addEventListener("DOMContentLoaded", init);
+  window.addEventListener("unload", clearReloadWatcher);
 })();

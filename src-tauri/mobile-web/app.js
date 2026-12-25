@@ -2623,6 +2623,7 @@
     podcastState.isScrubbing = false;
     podcastState.pendingSeek = null;
     podcastState.loading = false;
+    miniArtFailedUrl = null;
     updateMediaSession();
     updateInlinePodcastPlayerUi();
     updateMiniPlayerUi();
@@ -2746,34 +2747,65 @@
     }
   }
 
+  let miniArtFailedUrl = null;
+
+  function isViewingActivePodcastEpisode() {
+    const readerEl = $("reader-view");
+    const readerActive = Boolean(
+      readerEl && readerEl.classList.contains("active"),
+    );
+    const overlayActive = Boolean(state.briefingOpen || state.highlightsOpen);
+    const track = podcastState.track;
+    return Boolean(
+      readerActive &&
+        !overlayActive &&
+        state.currentArticle &&
+        track &&
+        state.currentArticle.id === track.articleId,
+    );
+  }
+
   function updateMiniPlayerUi() {
     const mini = $("podcast-mini-player");
     const appShell = $("app");
     if (!mini || !appShell) return;
 
     const readerActive = $("reader-view").classList.contains("active");
+    const overlayActive = Boolean(state.briefingOpen || state.highlightsOpen);
     const track = podcastState.track;
-    const viewingActiveEpisode =
-      readerActive &&
-      state.currentArticle &&
-      track &&
-      state.currentArticle.id === track.articleId;
+    const viewingActiveEpisode = isViewingActivePodcastEpisode();
     const show = Boolean(track) && !viewingActiveEpisode;
+    const hasError = Boolean(track && podcastState.error);
 
     mini.classList.toggle("hidden", !show);
+    mini.classList.toggle("is-error", hasError);
+    if (hasError) {
+      mini.setAttribute("aria-live", "polite");
+    } else {
+      mini.removeAttribute("aria-live");
+    }
     appShell.classList.toggle("has-mini-player", show);
-    appShell.classList.toggle("is-reader-active", readerActive);
+    appShell.classList.toggle(
+      "is-reader-active",
+      readerActive && !overlayActive,
+    );
 
     if (!track) return;
 
     const titleEl = $("podcast-mini-title");
-    if (titleEl) setTextIfChanged(titleEl, track.title);
+    if (titleEl) {
+      const displayTitle = hasError
+        ? `${track.title} · ${podcastState.error}`
+        : track.title;
+      setTextIfChanged(titleEl, displayTitle);
+    }
 
     const artEl = $("podcast-mini-art");
     const fallbackEl = $("podcast-mini-art-fallback");
     if (artEl && fallbackEl) {
-      if (track.artwork) {
+      if (track.artwork && track.artwork !== miniArtFailedUrl) {
         if (artEl.getAttribute("src") !== track.artwork) {
+          miniArtFailedUrl = null;
           artEl.setAttribute("src", track.artwork);
         }
         artEl.classList.remove("hidden");
@@ -2795,17 +2827,21 @@
 
     const fillEl = $("podcast-mini-progress-fill");
     if (fillEl) {
-      const pct =
-        podcastState.duration > 0
-          ? Math.min(
-              100,
-              Math.max(
-                0,
-                (podcastState.currentTime / podcastState.duration) * 100,
-              ),
-            )
-          : 0;
-      fillEl.style.width = `${pct.toFixed(1)}%`;
+      if (hasError) {
+        fillEl.style.width = "100%";
+      } else {
+        const pct =
+          podcastState.duration > 0
+            ? Math.min(
+                100,
+                Math.max(
+                  0,
+                  (podcastState.currentTime / podcastState.duration) * 100,
+                ),
+              )
+            : 0;
+        fillEl.style.width = `${pct.toFixed(1)}%`;
+      }
     }
   }
 
@@ -2875,6 +2911,7 @@
       podcastState.error = null;
       clearStallTimer();
       updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
     });
 
     audio.addEventListener("pause", () => {
@@ -2932,6 +2969,9 @@
       updateMediaSession();
       updateInlinePodcastPlayerUi();
       updateMiniPlayerUi();
+      if (!isViewingActivePodcastEpisode()) {
+        showToast(podcastState.error);
+      }
     });
 
     audio.addEventListener("stalled", () => {
@@ -2945,15 +2985,36 @@
         ) {
           podcastState.error = tr("podcastLoadError");
           updateInlinePodcastPlayerUi();
+          updateMiniPlayerUi();
+          if (!isViewingActivePodcastEpisode()) {
+            showToast(podcastState.error);
+          }
         }
       }, PODCAST_STALL_TIMEOUT_MS);
     });
 
+    const miniArt = $("podcast-mini-art");
+    if (miniArt) {
+      miniArt.addEventListener("error", () => {
+        const failedSrc = miniArt.getAttribute("src");
+        if (failedSrc) miniArtFailedUrl = failedSrc;
+        miniArt.classList.add("hidden");
+        const fallbackEl = $("podcast-mini-art-fallback");
+        if (fallbackEl) fallbackEl.classList.remove("hidden");
+      });
+    }
+
     const miniOpen = $("podcast-mini-open");
     if (miniOpen) {
       miniOpen.addEventListener("click", () => {
-        if (podcastState.track) {
-          openArticle(podcastState.track.articleId);
+        if (!podcastState.track) return;
+        const articleId = podcastState.track.articleId;
+        if (state.briefingOpen) {
+          jumpFromBriefingToArticle(articleId);
+        } else if (state.highlightsOpen) {
+          jumpFromHighlightsToArticle(articleId);
+        } else {
+          openArticle(articleId);
         }
       });
     }
@@ -3228,17 +3289,27 @@
 
     if (state.hasMore) {
       let footer = existingFooter;
+      let moreBtn;
       if (!footer) {
         footer = document.createElement("div");
         footer.className = "list-footer";
-        const moreBtn = document.createElement("button");
+        moreBtn = document.createElement("button");
+        moreBtn.type = "button";
         moreBtn.id = "load-more-btn";
         moreBtn.className = "load-more-btn";
         moreBtn.textContent = tr("loadMore");
         footer.appendChild(moreBtn);
       } else {
-        const moreBtn = footer.querySelector("#load-more-btn");
+        moreBtn = footer.querySelector("#load-more-btn");
         if (moreBtn) setTextIfChanged(moreBtn, tr("loadMore"));
+      }
+      if (moreBtn) {
+        moreBtn.disabled = loadingMore;
+        if (loadingMore) {
+          moreBtn.setAttribute("aria-busy", "true");
+        } else {
+          moreBtn.removeAttribute("aria-busy");
+        }
       }
       desired.push(footer);
     }
@@ -4070,21 +4141,30 @@
   ) {
     if (!reset && loadingMore) return false;
     const seq = reset ? ++listSeq : listSeq;
+    const queryKey = currentQueryKey();
+    const isQuerySwitch =
+      reset && lastLoadedQueryKey !== null && queryKey !== lastLoadedQueryKey;
     if (reset) {
+      loadingMore = false;
       state.loadingList = true;
       state.listError = null;
+      if (isQuerySwitch) {
+        state.articles = [];
+        state.hasMore = false;
+        lastLoadedQueryKey = null;
+      }
       if (state.articles.length === 0) {
         renderArticleList();
       }
     } else {
       loadingMore = true;
+      renderArticleList();
     }
     const offset = reset
       ? 0
       : state.articles.filter(matchesCurrentQuery).length;
     const count =
       reset && preserveScroll ? Math.max(40, state.articles.length) : 40;
-    const queryKey = currentQueryKey();
 
     try {
       const rows = await fetchArticles(count, offset, silent);
@@ -4103,6 +4183,7 @@
       }
       state.hasMore = rows.length === count;
       state.loadingList = false;
+      if (!reset) loadingMore = false;
       renderArticleList();
       // A reload can reshuffle (or filter out) the open article, which moves
       // the prev/next window — keep the floating shortcuts honest.
@@ -4111,6 +4192,7 @@
     } catch (e) {
       if (seq === listSeq) {
         state.loadingList = false;
+        if (!reset) loadingMore = false;
         if (!e.authCancelled) {
           const msg = formatApiError(e);
           if (state.articles.length === 0) {
@@ -4125,7 +4207,10 @@
       return false;
     } finally {
       if (seq === listSeq) state.loadingList = false;
-      loadingMore = false;
+      if (!reset) {
+        loadingMore = false;
+        if (seq === listSeq) renderArticleList();
+      }
     }
   }
 
@@ -4278,36 +4363,16 @@
     openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
   }
 
-  function jumpFromBriefingToArticle(targetId) {
-    const activeBriefing =
-      state.briefings.find((b) => b.id === state.briefingId) || null;
-    const title =
-      (activeBriefing && activeBriefing.title && activeBriefing.title.trim()) ||
-      tr("briefing");
-    const scrollTop = $("briefing-content").scrollTop || 0;
-    pushReaderNavFrame({
-      type: "briefing",
-      title,
-      scrollTop,
-    });
-    state.briefingOpen = false;
-    $("briefing-view").classList.remove("active");
-    renderDrawer();
-    $("reader-view").classList.add("active");
-    pushReaderHistoryEntry(targetId, 1);
-    openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
-  }
-
-  function jumpFromHighlightsToArticle(articleId, targetHighlightId) {
-    const listEl = $("highlights-list");
-    const scrollTop = listEl ? listEl.scrollTop || 0 : 0;
-    pushReaderNavFrame({
-      type: "highlights",
-      title: tr("highlights"),
-      scrollTop,
-    });
-    state.highlightsOpen = false;
-    $("highlights-view").classList.remove("active");
+  function jumpFromOverlayToArticle({
+    openKey,
+    viewId,
+    frame,
+    articleId,
+    targetHighlightId,
+  }) {
+    pushReaderNavFrame(frame);
+    state[openKey] = false;
+    $(viewId).classList.remove("active");
     renderDrawer();
     $("reader-view").classList.add("active");
     pushReaderHistoryEntry(articleId, 1);
@@ -4321,6 +4386,41 @@
     openArticle(articleId, openOpts);
   }
 
+  function jumpFromBriefingToArticle(targetId) {
+    const activeBriefing =
+      state.briefings.find((b) => b.id === state.briefingId) || null;
+    const title =
+      (activeBriefing && activeBriefing.title && activeBriefing.title.trim()) ||
+      tr("briefing");
+    const scrollTop = $("briefing-content").scrollTop || 0;
+    jumpFromOverlayToArticle({
+      openKey: "briefingOpen",
+      viewId: "briefing-view",
+      frame: {
+        type: "briefing",
+        title,
+        scrollTop,
+      },
+      articleId: targetId,
+    });
+  }
+
+  function jumpFromHighlightsToArticle(articleId, targetHighlightId) {
+    const listEl = $("highlights-list");
+    const scrollTop = listEl ? listEl.scrollTop || 0 : 0;
+    jumpFromOverlayToArticle({
+      openKey: "highlightsOpen",
+      viewId: "highlights-view",
+      frame: {
+        type: "highlights",
+        title: tr("highlights"),
+        scrollTop,
+      },
+      articleId,
+      targetHighlightId,
+    });
+  }
+
   function stepBackReader(fromHistory) {
     if (state.readerNavStack.length === 0) {
       closeReader(fromHistory);
@@ -4331,22 +4431,27 @@
     updateReaderReturnPill();
 
     if (frame.type === "briefing") {
-      const { pushed } = deactivateReaderView();
+      const { pushed, depth } = deactivateReaderView();
       state.briefingOpen = true;
       $("briefing-view").classList.add("active");
       renderDrawer();
       const content = $("briefing-content");
       if (!content.innerHTML) renderBriefing();
       content.scrollTop = frame.scrollTop || 0;
+      updateMiniPlayerUi();
 
-      if (!fromHistory && pushed) {
-        popReaderHistoryBack(1);
+      if (pushed) {
+        if (!fromHistory) {
+          popReaderHistoryBack(Math.max(1, depth));
+        } else if (depth > 1) {
+          popReaderHistoryBack(depth - 1);
+        }
       }
       return;
     }
 
     if (frame.type === "highlights") {
-      const { pushed } = deactivateReaderView();
+      const { pushed, depth } = deactivateReaderView();
       state.highlightsOpen = true;
       $("highlights-view").classList.add("active");
       renderDrawer();
@@ -4355,9 +4460,14 @@
         if (!list.innerHTML) renderHighlights();
         list.scrollTop = frame.scrollTop || 0;
       }
+      updateMiniPlayerUi();
 
-      if (!fromHistory && pushed) {
-        popReaderHistoryBack(1);
+      if (pushed) {
+        if (!fromHistory) {
+          popReaderHistoryBack(Math.max(1, depth));
+        } else if (depth > 1) {
+          popReaderHistoryBack(depth - 1);
+        }
       }
       return;
     }
@@ -4490,9 +4600,13 @@
         } catch {}
       } else if (readerHistoryEntry) {
         // Prev/next reuses the session's entry — point it at the article now
-        // on screen, so a reload reopens this one, not the first opened.
+        // on screen, preserving the current nav depth so back/forward stays
+        // aligned with any overlay root frame on the history stack.
         try {
-          window.history.replaceState({ paprReader: id, paprNavDepth: 0 }, "");
+          window.history.replaceState(
+            { paprReader: id, paprNavDepth: readerHistoryDepth },
+            "",
+          );
         } catch {}
       }
     }
@@ -4530,7 +4644,7 @@
       if (historyMode === "auto" && readerHistoryEntry) {
         try {
           window.history.replaceState(
-            { paprReader: detail.id, paprNavDepth: 0 },
+            { paprReader: detail.id, paprNavDepth: readerHistoryDepth },
             "",
           );
         } catch {}
@@ -4631,6 +4745,15 @@
   function goAdjacentArticle(delta) {
     const id = adjacentArticleId(delta);
     if (id == null) return;
+    const overlayRoot = state.readerNavStack.find(
+      (f) => f.type === "briefing" || f.type === "highlights",
+    );
+    if (overlayRoot) {
+      state.readerNavStack = [overlayRoot];
+      updateReaderReturnPill();
+      openArticle(id, { preserveStack: true, historyMode: "auto" });
+      return;
+    }
     openArticle(id);
   }
 
@@ -5498,6 +5621,7 @@
     state[config.openKey] = false;
     $(config.viewId).classList.remove("active");
     renderDrawer();
+    updateMiniPlayerUi();
     if (!config.getHistoryEntry()) return;
     config.setHistoryEntry(false);
     if (fromHistory) return;
@@ -5544,6 +5668,7 @@
     closeDrawer();
     $(config.viewId).classList.add("active");
     renderDrawer();
+    updateMiniPlayerUi();
     config.onOpen();
   }
 
