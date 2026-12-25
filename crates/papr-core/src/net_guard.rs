@@ -83,13 +83,22 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Returns `true` for local or internal-only domain names that must never be
-/// targeted by public fetches, even when routing through an explicit proxy
-/// where local DNS resolution is skipped.
+/// Returns `true` for local, internal-only, cloud-metadata, or single-label
+/// hostnames that must never be targeted by public fetches, even when routing
+/// through an explicit/system proxy where local DNS resolution is skipped.
+///
+/// Dotless single-label names (e.g. `redis`, `vault`, `instance-data`) are
+/// rejected because proxies and corporate/VPC resolvers can expand them via
+/// local search domains.
 fn is_internal_or_local_domain(lower: &str) -> bool {
     lower.is_empty()
+        || !lower.contains('.')
         || lower == "localhost"
         || lower.ends_with(".localhost")
+        || lower == "localhost6"
+        || lower.ends_with(".localhost6")
+        || lower == "ip6-localhost"
+        || lower == "ip6-loopback"
         || lower == "local"
         || lower.ends_with(".local")
         || lower == "internal"
@@ -99,11 +108,20 @@ fn is_internal_or_local_domain(lower: &str) -> bool {
         || lower == "home.arpa"
         || lower.ends_with(".home.arpa")
         || lower == "metadata"
+        || lower.ends_with(".metadata")
+        || lower == "metadata.goog"
+        || lower.ends_with(".metadata.goog")
+        || lower == "instance-data"
+        || lower.ends_with(".instance-data")
+        || lower == "svc"
+        || lower.ends_with(".svc")
 }
 
-/// Validates that a URL uses `http`/`https`, is not a local or internal
-/// hostname (`localhost`, `*.localhost`, `*.local`, `*.internal`,
-/// `metadata.google.internal`, `*.localdomain`, `*.home.arpa`, `metadata`,
+/// Validates that a URL uses `http`/`https`, is not a local, internal,
+/// metadata, or dotless single-label hostname (`localhost`, `*.localhost`,
+/// `localhost6`, `ip6-localhost`, `ip6-loopback`, `*.local`, `*.internal`,
+/// `metadata.google.internal`, `metadata.goog`, `instance-data`, `*.metadata`,
+/// `*.svc`, `*.localdomain`, `*.home.arpa`, `metadata`, single-label names,
 /// including trailing-dot forms), and (for literal IPv4/IPv6 hosts matched
 /// directly via `url::Host`) refers to a globally routable IP address.
 pub fn validate_public_url(raw: &str) -> AppResult<url::Url> {
@@ -145,6 +163,16 @@ pub fn validate_public_url(raw: &str) -> AppResult<url::Url> {
 /// blocked by [`validate_public_url`] because [`is_global_ip`] returns `false`
 /// for both ranges; only DNS-resolved addresses for already-validated public
 /// hostnames accept Fake-IPs via [`validate_resolved_addrs`].
+///
+/// # Trust boundary
+/// Transparent TUN proxies operate at the OS network layer even when
+/// `HTTP_PROXY` is unset or an app-level setting is `"none"`, so
+/// [`validate_resolved_addrs`] permits these two Fake-IP pools unconditionally
+/// (matching PR #240 for IPv4 `198.18.0.0/15`). Non-Fake-IP ULA (`fd00::/8`,
+/// `fc00:4000::`+) and IPv4-mapped forms (`::ffff:198.18.0.1`) remain blocked.
+/// Callers routing through an explicit/system proxy rely on the proxy for
+/// DNS resolution (see `fetch::get_public_with_proxy`) while still enforcing
+/// [`validate_public_url`] on every hop.
 pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -402,6 +430,14 @@ mod tests {
             "http://localhost.localdomain/feed.xml",
             "http://router.home.arpa/feed.xml",
             "http://metadata/computeMetadata/v1/",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://db.metadata/v1/",
+            "http://instance-data/latest/meta-data/",
+            "http://db.svc/metrics",
+            "http://localhost6/feed.xml",
+            "http://ip6-localhost/feed.xml",
+            "http://ip6-loopback/feed.xml",
+            "http://redis/feed.xml",
             "http://127.0.0.1/feed.xml",
             "http://10.0.0.1/feed.xml",
             "http://172.16.0.1/feed.xml",
@@ -480,31 +516,40 @@ mod tests {
         let fake_ip_start = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 443);
         let fake_ip_end = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254)), 443);
         let fake_v6_start = SocketAddr::new("fc00::1".parse().unwrap(), 443);
+        let fake_v6_boundary = SocketAddr::new("fc00:3fff::1".parse().unwrap(), 443);
         let fake_v6_end = SocketAddr::new(
             "fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
             443,
         );
         let non_fake_v6_fc = SocketAddr::new("fc00:4000::1".parse().unwrap(), 443);
         let non_fake_v6_fc01 = SocketAddr::new("fc01::1".parse().unwrap(), 443);
-        let non_fake_v6_fd = SocketAddr::new("fd12:3456:789a::1".parse().unwrap(), 443);
+        let non_fake_v6_fd = SocketAddr::new("fd00::1".parse().unwrap(), 443);
+        let non_fake_v6_fd12 = SocketAddr::new("fd12:3456:789a::1".parse().unwrap(), 443);
+        let mapped_fake_v4 = SocketAddr::new("::ffff:198.18.0.1".parse().unwrap(), 443);
 
         assert!(is_tun_fake_ip(fake_ip_start.ip()));
         assert!(is_tun_fake_ip(fake_ip_end.ip()));
         assert!(is_tun_fake_ip(fake_v6_start.ip()));
+        assert!(is_tun_fake_ip(fake_v6_boundary.ip()));
         assert!(is_tun_fake_ip(fake_v6_end.ip()));
         assert!(!is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
         assert!(!is_tun_fake_ip(non_fake_v6_fc.ip()));
         assert!(!is_tun_fake_ip(non_fake_v6_fc01.ip()));
         assert!(!is_tun_fake_ip(non_fake_v6_fd.ip()));
+        assert!(!is_tun_fake_ip(non_fake_v6_fd12.ip()));
+        assert!(!is_tun_fake_ip(mapped_fake_v4.ip()));
 
         assert!(validate_resolved_addrs(&[fake_ip_start]).is_ok());
         assert!(validate_resolved_addrs(&[fake_ip_end]).is_ok());
         assert!(validate_resolved_addrs(&[fake_v6_start]).is_ok());
+        assert!(validate_resolved_addrs(&[fake_v6_boundary]).is_ok());
         assert!(validate_resolved_addrs(&[fake_v6_end]).is_ok());
         assert!(validate_resolved_addrs(&[fake_ip_start, fake_v6_start]).is_ok());
         assert!(validate_resolved_addrs(&[non_fake_v6_fc]).is_err());
         assert!(validate_resolved_addrs(&[non_fake_v6_fc01]).is_err());
         assert!(validate_resolved_addrs(&[non_fake_v6_fd]).is_err());
+        assert!(validate_resolved_addrs(&[non_fake_v6_fd12]).is_err());
+        assert!(validate_resolved_addrs(&[mapped_fake_v4]).is_err());
         assert!(validate_resolved_addrs(&[fake_ip_start, non_fake_v6_fd]).is_err());
         assert!(validate_resolved_addrs(&[
             fake_ip_start,

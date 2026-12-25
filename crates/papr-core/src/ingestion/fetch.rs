@@ -139,6 +139,22 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response) -> AppResult<Vec<u8
     Ok(buf)
 }
 
+/// Parse a proxy URL, permitting only `http` and `https` schemes.
+///
+/// Reqwest's `socks` feature is not enabled here (a future change / #246 can
+/// extend this allowlist to `socks5`/`socks5h` once that feature is enabled).
+/// Checking the scheme explicitly prevents `reqwest::Proxy::all` from silently
+/// accepting unsupported schemes (such as `ftp://` or `socks5://`), which
+/// would otherwise skip DNS pinning and fail later at request time.
+fn parse_validated_proxy(raw: &str) -> Option<reqwest::Proxy> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str()?;
+    reqwest::Proxy::all(raw).ok()
+}
+
 /// Build the shared HTTP client (connection pooling, gzip/brotli, redirects).
 ///
 /// `timeout_secs` bounds the whole request. `proxy` is one of `"system"`
@@ -181,7 +197,7 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
                 .dns_resolver(Arc::new(UserEndpointDnsResolver));
         }
         custom => {
-            if let Ok(p) = reqwest::Proxy::all(custom) {
+            if let Some(p) = parse_validated_proxy(custom) {
                 builder = builder.proxy(p);
             } else {
                 builder = builder
@@ -249,8 +265,10 @@ pub fn build_parser_client(conn: &Connection) -> Client {
         "system" | "" => {}
         "none" => builder = builder.no_proxy(),
         custom => {
-            if let Ok(p) = reqwest::Proxy::all(custom) {
+            if let Some(p) = parse_validated_proxy(custom) {
                 builder = builder.proxy(p);
+            } else {
+                builder = builder.no_proxy();
             }
         }
     }
@@ -952,7 +970,7 @@ async fn send_public_get_with_redirects(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                 .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
             let next_raw = current_parsed
                 .join(loc)
@@ -1051,7 +1069,10 @@ fn effective_proxy_url_with_env(
     match setting {
         "none" => None,
         "system" | "" => {
-            if let Some(no_proxy) = get_env("NO_PROXY").or_else(|| get_env("no_proxy")) {
+            if let Some(no_proxy) = get_env("NO_PROXY")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| get_env("no_proxy").filter(|s| !s.trim().is_empty()))
+            {
                 if matches_no_proxy(parsed, &no_proxy) {
                     return None;
                 }
@@ -1064,7 +1085,7 @@ fn effective_proxy_url_with_env(
             for key in keys {
                 if let Some(val) = get_env(key) {
                     let trimmed = val.trim();
-                    if !trimmed.is_empty() && reqwest::Proxy::all(trimmed).is_ok() {
+                    if !trimmed.is_empty() && parse_validated_proxy(trimmed).is_some() {
                         return Some(trimmed.to_string());
                     }
                 }
@@ -1072,7 +1093,7 @@ fn effective_proxy_url_with_env(
             None
         }
         custom => {
-            if reqwest::Proxy::all(custom).is_ok() {
+            if parse_validated_proxy(custom).is_some() {
                 Some(custom.to_string())
             } else {
                 None
@@ -1085,43 +1106,61 @@ fn effective_proxy_url(parsed: &url::Url, proxy_setting: &str) -> Option<String>
     effective_proxy_url_with_env(parsed, proxy_setting, |k| std::env::var(k).ok())
 }
 
+fn build_proxied_public_client(proxy_url: &str) -> AppResult<Client> {
+    let p = parse_validated_proxy(proxy_url).ok_or_else(|| AppError::other("Invalid proxy URL"))?;
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .cookie_store(false)
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .proxy(p)
+        .build()
+        .map_err(|_| AppError::other("Failed to build proxied HTTP client"))
+}
+
 /// Send an SSRF-hardened GET request, manually following up to
 /// [`MAX_REDIRECTS`] hops and validating every hop with [`validate_public_url`].
 ///
+/// # SSRF trust boundary
 /// - When an explicit/system proxy applies to a hop (and `parsed` has already
 ///   passed [`validate_public_url`], blocking all literal private/metadata/
-///   Fake-IP addresses and local/internal hostnames), the hop is forwarded
-///   through the proxy without local DNS resolution so poisoned local DNS
-///   cannot false-positive block public domains such as `t.me`.
+///   Fake-IP addresses as well as local, internal, metadata, and single-label
+///   hostnames), the hop is forwarded through the proxy without local DNS
+///   resolution so poisoned local DNS cannot false-positive block public
+///   domains such as `t.me`. In this mode, the configured proxy is trusted to
+///   perform DNS resolution and enforce any private-IP egress blocking.
 /// - When connecting directly (`proxy == "none"`, no system proxy, or matched
 ///   by `NO_PROXY`), every hop is resolved and DNS-pinned via
 ///   [`validate_and_resolve_public_url`] + `.no_proxy()` + `.resolve_to_addrs`.
+///   Transparent OS-level TUN Fake-IP ranges (`198.18.0.0/15`, `fc00::/18`)
+///   remain permitted for resolved public domains (see
+///   [`crate::net_guard::is_tun_fake_ip`]).
 async fn send_public_get_with_proxy(
     initial_url: &str,
     cookies: &[(String, String)],
     proxy: &str,
 ) -> AppResult<(reqwest::Response, String)> {
     let origin_parsed = validate_public_url(initial_url)?;
-    let mut current_url = origin_parsed.to_string();
+    let mut current_parsed = origin_parsed.clone();
     let mut send_cookies = true;
+    let mut cached_proxied: Option<(String, Client)> = None;
 
     for _hop in 0..=MAX_REDIRECTS {
-        let parsed = validate_public_url(&current_url)?;
-        let hop_client = if let Some(proxy_url) = effective_proxy_url(&parsed, proxy) {
-            let p = reqwest::Proxy::all(&proxy_url)
-                .map_err(|e| AppError::other(format!("proxy client: {e}")))?;
-            Client::builder()
-                .user_agent(USER_AGENT)
-                .redirect(reqwest::redirect::Policy::none())
-                .cookie_store(false)
-                .use_rustls_tls()
-                .timeout(Duration::from_secs(30))
-                .connect_timeout(Duration::from_secs(10))
-                .proxy(p)
-                .build()
-                .map_err(|e| AppError::other(format!("proxied client: {e}")))?
+        let hop_client = if let Some(proxy_url) = effective_proxy_url(&current_parsed, proxy) {
+            match &cached_proxied {
+                Some((cached_url, cached_client)) if cached_url == &proxy_url => {
+                    cached_client.clone()
+                }
+                _ => {
+                    let client = build_proxied_public_client(&proxy_url)?;
+                    cached_proxied = Some((proxy_url, client.clone()));
+                    client
+                }
+            }
         } else {
-            let (_, host, addrs) = validate_and_resolve_public_url(&current_url).await?;
+            let (_, host, addrs) = validate_and_resolve_public_url(current_parsed.as_str()).await?;
             Client::builder()
                 .user_agent(USER_AGENT)
                 .redirect(reqwest::redirect::Policy::none())
@@ -1132,10 +1171,10 @@ async fn send_public_get_with_proxy(
                 .connect_timeout(Duration::from_secs(10))
                 .resolve_to_addrs(&host, &addrs)
                 .build()
-                .map_err(|e| AppError::other(format!("pinned client: {e}")))?
+                .map_err(|_| AppError::other("Failed to build pinned HTTP client"))?
         };
 
-        let mut req = hop_client.get(parsed.as_str());
+        let mut req = hop_client.get(current_parsed.as_str());
         if send_cookies && !cookies.is_empty() {
             let header = cookies
                 .iter()
@@ -1152,19 +1191,19 @@ async fn send_public_get_with_proxy(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                 .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
-            let next_raw = parsed
+            let next_raw = current_parsed
                 .join(loc)
                 .map_err(|_| AppError::other("Invalid redirect URL"))?;
             let next_parsed = validate_public_url(next_raw.as_str())?;
             if !is_same_origin(&origin_parsed, &next_parsed) {
                 send_cookies = false;
             }
-            current_url = next_parsed.to_string();
+            current_parsed = next_parsed;
             continue;
         }
-        return Ok((resp, parsed.to_string()));
+        return Ok((resp, current_parsed.to_string()));
     }
 
     Err(AppError::other("Too many redirects"))
@@ -2175,6 +2214,66 @@ location.replace('/real?a=1')</script></html>";
             ".corp.example:8443"
         ));
         assert!(super::matches_no_proxy(&https_tme, "*"));
+
+        // Empty/whitespace `NO_PROXY` must fall back to lowercase `no_proxy`.
+        let empty_upper_env = |k: &str| match k {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            "NO_PROXY" => Some("   ".to_string()),
+            "no_proxy" => Some("example.com".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            super::effective_proxy_url_with_env(&other, "system", empty_upper_env),
+            None
+        );
+        assert_eq!(
+            super::effective_proxy_url_with_env(&https_tme, "system", empty_upper_env),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+
+        // Unsupported proxy schemes (e.g. `ftp://`, `socks5://`, `socks5h://`)
+        // must be rejected so they cannot silently disable DNS pinning.
+        for bad_proxy in [
+            "ftp://127.0.0.1:7890",
+            "socks5://127.0.0.1:7890",
+            "socks5h://127.0.0.1:7890",
+            "file:///tmp/proxy",
+            "http:///",
+        ] {
+            let bad_env = |k: &str| match k {
+                "ALL_PROXY" => Some(bad_proxy.to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                super::effective_proxy_url_with_env(&https_tme, "system", bad_env),
+                None,
+                "unsupported env proxy {bad_proxy} must be ignored"
+            );
+            assert_eq!(
+                super::effective_proxy_url_with_env(&https_tme, bad_proxy, |_| None),
+                None,
+                "unsupported explicit proxy {bad_proxy} must be ignored"
+            );
+        }
+
+        // Valid `https://` proxy URLs remain accepted.
+        assert_eq!(
+            super::effective_proxy_url_with_env(
+                &https_tme,
+                "https://proxy.example.com:8443",
+                |_| { None }
+            ),
+            Some("https://proxy.example.com:8443".to_string())
+        );
+
+        // Errors from `build_proxied_public_client` must not echo credentials.
+        let err = super::build_proxied_public_client("socks5://user:supersecret@127.0.0.1:7890")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("supersecret"),
+            "error must not leak creds: {err}"
+        );
     }
 
     #[tokio::test]
