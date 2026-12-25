@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { useUi } from "../store";
+import { useToasts } from "../toast";
 import Reader from "./Reader";
 
 const h = vi.hoisted(() => {
@@ -203,6 +204,7 @@ describe("Reader YouTube jump-to-time transcript", () => {
     h.extractFulltext.mockReset();
     h.getYoutubeEmbedOrigin.mockReset();
     h.openUrl.mockClear();
+    useToasts.getState().clear();
     useUi.setState({
       query: { kind: "all" },
       queryLabel: "All Articles",
@@ -505,6 +507,48 @@ describe("Reader YouTube jump-to-time transcript", () => {
         container.querySelector(".reader-yt-bar")?.getAttribute("data-state"),
       ).toBe("showing");
     });
+  });
+
+  it("localizes YouTube playability errors in the transcript bar and toast", async () => {
+    const signInArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 506,
+      extractedHtml: null,
+    };
+    h.getArticle.mockResolvedValue(signInArticle);
+    h.extractFulltext.mockRejectedValueOnce({
+      code: "youtubeSignInRequired",
+      detail: "Sign in to confirm you're not a bot",
+    });
+    useUi.setState({ selectedArticleId: 506 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn);
+
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("error");
+      expect(bar?.textContent).toContain(
+        "YouTube requires sign-in to access this video",
+      );
+      expect(bar?.textContent).toContain("Sign in to confirm you're not a bot");
+      expect(bar?.textContent).not.toContain("Could not load transcript");
+    });
+    expect(
+      useToasts
+        .getState()
+        .toasts.some((toast) =>
+          toast.text.includes("YouTube requires sign-in to access this video"),
+        ),
+    ).toBe(true);
   });
 
   it("docks without remounting the iframe, supports dismiss/cue re-dock, return-to-top, and resets on article switch", async () => {
