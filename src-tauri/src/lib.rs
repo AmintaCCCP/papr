@@ -8,8 +8,64 @@
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{
     ai, cloud_sync, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup,
-    media_cache, models, opml, podcast_asr, sanitize, search, sync, topics, triage,
+    media_cache, opml, podcast_asr, sanitize, search, sync, topics, triage,
 };
+
+/// Re-exports `papr_core::models` with a dedup-scoped `ArticleQuery` so
+/// `ai_pipelines.rs` stays untouched while `commands.rs` uses
+/// `papr_core::models::ArticleQuery` (including `SavedView(i64)`).
+pub mod models {
+    pub use papr_core::models::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+    pub enum ArticleQuery {
+        All,
+        Unread,
+        Starred,
+        ReadLater,
+        Feed(i64),
+        Folder(i64),
+        Tag(i64),
+        Topic(i64),
+        AiDedup,
+    }
+
+    impl From<ArticleQuery> for papr_core::models::ArticleQuery {
+        fn from(q: ArticleQuery) -> Self {
+            match q {
+                ArticleQuery::All => Self::All,
+                ArticleQuery::Unread => Self::Unread,
+                ArticleQuery::Starred => Self::Starred,
+                ArticleQuery::ReadLater => Self::ReadLater,
+                ArticleQuery::Feed(id) => Self::Feed(id),
+                ArticleQuery::Folder(id) => Self::Folder(id),
+                ArticleQuery::Tag(id) => Self::Tag(id),
+                ArticleQuery::Topic(id) => Self::Topic(id),
+                ArticleQuery::AiDedup => Self::AiDedup,
+            }
+        }
+    }
+
+    impl TryFrom<papr_core::models::ArticleQuery> for ArticleQuery {
+        type Error = ();
+
+        fn try_from(q: papr_core::models::ArticleQuery) -> Result<Self, Self::Error> {
+            match q {
+                papr_core::models::ArticleQuery::All => Ok(Self::All),
+                papr_core::models::ArticleQuery::Unread => Ok(Self::Unread),
+                papr_core::models::ArticleQuery::Starred => Ok(Self::Starred),
+                papr_core::models::ArticleQuery::ReadLater => Ok(Self::ReadLater),
+                papr_core::models::ArticleQuery::Feed(id) => Ok(Self::Feed(id)),
+                papr_core::models::ArticleQuery::Folder(id) => Ok(Self::Folder(id)),
+                papr_core::models::ArticleQuery::Tag(id) => Ok(Self::Tag(id)),
+                papr_core::models::ArticleQuery::Topic(id) => Ok(Self::Topic(id)),
+                papr_core::models::ArticleQuery::AiDedup => Ok(Self::AiDedup),
+                papr_core::models::ArticleQuery::SavedView(_) => Err(()),
+            }
+        }
+    }
+}
 
 mod ai_pipelines;
 mod backing;
@@ -542,6 +598,21 @@ pub fn run() {
             commands::topic_pin_milestone,
             commands::topic_unpin_milestone,
             commands::topic_build_timeline_prompt,
+            commands::list_saved_views,
+            commands::create_saved_view,
+            commands::update_saved_view,
+            commands::delete_saved_view,
+            commands::reorder_saved_views,
+            commands::validate_saved_view_query,
+            commands::preview_saved_view,
+            commands::list_pinned_saved_view_counts,
+            commands::search_articles_dsl,
+            commands::list_candidate_topics,
+            commands::scan_candidate_topics,
+            commands::promote_candidate_topic,
+            commands::dismiss_candidate_topic,
+            commands::list_starter_packs,
+            commands::subscribe_starter_pack,
             commands::list_tags,
             commands::create_tag,
             commands::rename_tag,

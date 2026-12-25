@@ -27,6 +27,7 @@ export const TOPIC_RECONCILE_DELAY_MS = 500;
 
 interface TrailingInvalidator {
   timer: ReturnType<typeof setTimeout> | null;
+  includeTopics: boolean;
   includeFolders: boolean;
 }
 
@@ -35,7 +36,7 @@ const trailingInvalidators = new WeakMap<QueryClient, TrailingInvalidator>();
 function getTrailingInvalidator(qc: QueryClient): TrailingInvalidator {
   let entry = trailingInvalidators.get(qc);
   if (!entry) {
-    entry = { timer: null, includeFolders: false };
+    entry = { timer: null, includeTopics: false, includeFolders: false };
     trailingInvalidators.set(qc, entry);
   }
   return entry;
@@ -48,14 +49,18 @@ function cancelTrailingInvalidation(qc: QueryClient) {
     clearTimeout(entry.timer);
     entry.timer = null;
   }
+  entry.includeTopics = false;
   entry.includeFolders = false;
 }
 
 function scheduleTrailingInvalidation(
   qc: QueryClient,
-  opts: { includeFolders?: boolean } = {},
+  opts: { includeTopics?: boolean; includeFolders?: boolean } = {},
 ) {
   const entry = getTrailingInvalidator(qc);
+  if (opts.includeTopics) {
+    entry.includeTopics = true;
+  }
   if (opts.includeFolders) {
     entry.includeFolders = true;
   }
@@ -63,13 +68,19 @@ function scheduleTrailingInvalidation(
     clearTimeout(entry.timer);
   }
   entry.timer = setTimeout(() => {
+    const includeTopics = entry.includeTopics;
     const includeFolders = entry.includeFolders;
     entry.timer = null;
+    entry.includeTopics = false;
     entry.includeFolders = false;
-    // Topic lanes and the 14-day timeline carry read-derived counts; coalesce
-    // them to one reconciliation pass after a triage burst settles.
-    void qc.invalidateQueries({ queryKey: ["topics"] });
-    void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    // Pinned saved-view counts can depend on read/starred/read_later flags.
+    void qc.invalidateQueries({ queryKey: ["saved-view-counts"] });
+    if (includeTopics) {
+      // Topic lanes and the 14-day timeline carry read-derived counts; coalesce
+      // them to one reconciliation pass after a triage burst settles.
+      void qc.invalidateQueries({ queryKey: ["topics"] });
+      void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    }
     if (includeFolders) {
       void qc.invalidateQueries({ queryKey: ["folders"] });
     }
@@ -275,6 +286,10 @@ export function useArticleActions(onError?: (msg: string) => void) {
     void qc.invalidateQueries({ queryKey: ["search"], refetchType: "none" });
     void qc.invalidateQueries({ queryKey: ["cp-search"], refetchType: "none" });
     void qc.invalidateQueries({
+      queryKey: ["cp-search-dsl"],
+      refetchType: "none",
+    });
+    void qc.invalidateQueries({
       queryKey: ["topic-articles"],
       refetchType: "none",
     });
@@ -298,10 +313,12 @@ export function useArticleActions(onError?: (msg: string) => void) {
       ["topic-timeline"],
       // The lane detail list and its unread counts.
       ["topic-articles"],
+      ["saved-view-counts"],
       ["articles"],
       ["article"],
       ["search"],
       ["cp-search"],
+      ["cp-search-dsl"],
       ...extra,
     ];
     for (const key of keys) {
@@ -352,9 +369,13 @@ export function useArticleActions(onError?: (msg: string) => void) {
         if (prev == null) {
           void qc.invalidateQueries({ queryKey: ["counts"] });
           void qc.invalidateQueries({ queryKey: ["feeds"] });
-          scheduleTrailingInvalidation(qc, { includeFolders: true });
+          scheduleTrailingInvalidation(qc, {
+            includeTopics: true,
+            includeFolders: true,
+          });
         } else {
           scheduleTrailingInvalidation(qc, {
+            includeTopics: true,
             includeFolders: missingFeedInCache && changed,
           });
         }
@@ -383,6 +404,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
       try {
         await api.markStarred(id, starred);
         markArticleListsStale();
+        scheduleTrailingInvalidation(qc);
         if (prev == null) {
           void qc.invalidateQueries({ queryKey: ["counts"] });
         }
@@ -405,6 +427,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
       try {
         await api.markReadLater(id, value);
         markArticleListsStale();
+        scheduleTrailingInvalidation(qc);
         if (prev == null) {
           void qc.invalidateQueries({ queryKey: ["counts"] });
         }

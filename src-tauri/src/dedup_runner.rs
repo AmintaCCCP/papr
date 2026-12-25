@@ -20,6 +20,7 @@
 
 use crate::ai_pipelines::{dedup_scope_kind, resolve_stage1_for_candidates};
 use crate::commands::{resolve_for_ui, usage_status, UsageStamp};
+use crate::models::ArticleQuery as DedupArticleQuery;
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use papr_core::ai::{self, CancelSignal};
 use papr_core::db;
@@ -1195,7 +1196,7 @@ async fn verify_stage1_batch_with_recovery(
 pub(crate) async fn run_dedup_job(
     app: AppHandle,
     run_id: String,
-    query: ArticleQuery,
+    query: DedupArticleQuery,
     window_hours: i64,
     bypass_budget_once: bool,
     cancel: Arc<CancelSignal>,
@@ -1205,6 +1206,8 @@ pub(crate) async fn run_dedup_job(
     let window_hours = window_hours.clamp(12, 168);
 
     // ── Stage 0: load settings, language labels, candidates, and warm vectors ─
+    let (scope_kind, scope_id) = dedup_scope_kind(&query);
+    let query: ArticleQuery = query.into();
     let query_db = query.clone();
     let embeddings_for_read = Arc::clone(&state.embeddings);
     let (
@@ -1353,7 +1356,7 @@ pub(crate) async fn run_dedup_job(
         return Ok(());
     };
 
-    let (scope_kind, scope_id) = dedup_scope_kind(&query);
+    let _ = (scope_kind, scope_id);
     {
         let run_id_create = run_id.clone();
         state
@@ -1780,16 +1783,25 @@ mod tests {
 
     #[test]
     fn dedup_scope_kind_maps_all_article_queries() {
-        assert_eq!(dedup_scope_kind(&ArticleQuery::All), ("all", None));
-        assert_eq!(dedup_scope_kind(&ArticleQuery::Unread), ("unread", None));
-        assert_eq!(dedup_scope_kind(&ArticleQuery::Feed(7)), ("feed", Some(7)));
+        assert_eq!(dedup_scope_kind(&DedupArticleQuery::All), ("all", None));
         assert_eq!(
-            dedup_scope_kind(&ArticleQuery::Folder(3)),
+            dedup_scope_kind(&DedupArticleQuery::Unread),
+            ("unread", None)
+        );
+        assert_eq!(
+            dedup_scope_kind(&DedupArticleQuery::Feed(7)),
+            ("feed", Some(7))
+        );
+        assert_eq!(
+            dedup_scope_kind(&DedupArticleQuery::Folder(3)),
             ("folder", Some(3))
         );
-        assert_eq!(dedup_scope_kind(&ArticleQuery::Tag(9)), ("tag", Some(9)));
         assert_eq!(
-            dedup_scope_kind(&ArticleQuery::Topic(11)),
+            dedup_scope_kind(&DedupArticleQuery::Tag(9)),
+            ("tag", Some(9))
+        );
+        assert_eq!(
+            dedup_scope_kind(&DedupArticleQuery::Topic(11)),
             ("topic", Some(11))
         );
     }

@@ -5,6 +5,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { reportError } from "../toast";
+import type { ResolvedStarterPack } from "../types";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
@@ -52,6 +53,11 @@ export function ExplorePanel({
     // it never goes stale within a session.
     staleTime: Infinity,
   });
+  const starterPacks = useQuery({
+    queryKey: ["starter-packs", i18n.language],
+    queryFn: () => api.listStarterPacks(i18n.language),
+    staleTime: Infinity,
+  });
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
 
   // Already-subscribed feed URLs — entries the user has added flip to a
@@ -72,6 +78,47 @@ export function ExplorePanel({
     onError: (e) => reportError(e),
   });
   const pendingUrl = add.isPending ? (add.variables ?? null) : null;
+
+  const [pendingPackId, setPendingPackId] = useState<string | null>(null);
+  const subscribePack = useMutation({
+    mutationFn: (pack: ResolvedStarterPack) =>
+      api.subscribeStarterPack(pack.id, folderId),
+    onMutate: (pack) => setPendingPackId(pack.id),
+    onSuccess: (res, pack) => {
+      actions.refreshAfterBulk();
+      if (res.skipped > 0) {
+        onToast(
+          t("starterPacks.subscribedWithSkippedToast", {
+            title: pack.title,
+            added: res.added,
+            skipped: res.skipped,
+          }),
+        );
+      } else {
+        onToast(
+          t("starterPacks.subscribedToast", {
+            title: pack.title,
+            added: res.added,
+          }),
+        );
+      }
+    },
+    onError: (e) => reportError(e),
+    onSettled: () => setPendingPackId(null),
+  });
+
+  const visiblePacks = useMemo(() => {
+    if (category !== null) return [];
+    const list = starterPacks.data ?? [];
+    const needle = search.trim().toLowerCase();
+    if (!needle) return list;
+    return list.filter(
+      (p) =>
+        p.title.toLowerCase().includes(needle) ||
+        p.description.toLowerCase().includes(needle) ||
+        p.feeds.some((f) => f.title.toLowerCase().includes(needle)),
+    );
+  }, [starterPacks.data, category, search]);
 
   const entries = directory.data ?? [];
 
@@ -143,6 +190,77 @@ export function ExplorePanel({
           ))}
         </div>
       </div>
+
+      {visiblePacks.length > 0 && (
+        <section
+          className="explore-packs"
+          aria-label={t("starterPacks.sectionTitle")}
+        >
+          <div className="explore-packs-header">
+            <h3 className="explore-packs-title">
+              {t("starterPacks.sectionTitle")}
+            </h3>
+            <span className="explore-packs-sub">
+              {t("starterPacks.sectionSubtitle")}
+            </span>
+          </div>
+          <div className="starter-packs-grid">
+            {visiblePacks.map((pack) => {
+              const allSubscribed =
+                pack.feeds.length > 0 &&
+                pack.feeds.every((f) => subscribedUrls.has(f.feedUrl));
+              const isPending = pendingPackId === pack.id;
+              return (
+                <article key={pack.id} className="starter-pack-card">
+                  <div className="starter-pack-head">
+                    <h4 className="starter-pack-title">{pack.title}</h4>
+                    <span className="starter-pack-count">
+                      {t("starterPacks.feedCount", {
+                        count: pack.feeds.length,
+                      })}
+                    </span>
+                  </div>
+                  <p className="starter-pack-desc">{pack.description}</p>
+                  <div className="starter-pack-feeds">
+                    {pack.feeds.slice(0, 4).map((f) => (
+                      <span key={f.feedUrl} className="starter-pack-feed-pill">
+                        {f.title}
+                      </span>
+                    ))}
+                    {pack.feeds.length > 4 && (
+                      <span className="starter-pack-feed-pill is-more">
+                        +{pack.feeds.length - 4}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className={`s-btn starter-pack-btn${
+                      allSubscribed ? "" : " primary"
+                    }`}
+                    disabled={allSubscribed || pendingPackId !== null}
+                    onClick={() => subscribePack.mutate(pack)}
+                  >
+                    {allSubscribed ? (
+                      <>
+                        <Icon name="check" size={12} />
+                        <span>{t("explore.subscribed")}</span>
+                      </>
+                    ) : isPending ? (
+                      <span>{t("starterPacks.subscribing")}</span>
+                    ) : (
+                      <>
+                        <Icon name="plus" size={12} />
+                        <span>{t("starterPacks.subscribePack")}</span>
+                      </>
+                    )}
+                  </button>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       <div className="explore-grid">
         {directory.isLoading && (

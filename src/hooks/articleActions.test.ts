@@ -595,4 +595,58 @@ describe("useArticleActions", () => {
     // No duplicate refetch from the cancelled trailing timer.
     expect(fetchTopics).toHaveBeenCalledTimes(1);
   });
+
+  it("invalidates saved-view-counts and cp-search-dsl on article mutations and bulk refresh", async () => {
+    const qc = makeQueryClient();
+    qc.setQueryData(["article", 1], makeDetail(1, { feedId: 10 }));
+    qc.setQueryData<SmartCounts>(["counts"], {
+      unread: 2,
+      starred: 0,
+      readLater: 0,
+      aiDedup: 0,
+    });
+    qc.setQueryData<Feed[]>(["feeds"], [makeFeed(10, 100, 2)]);
+    qc.setQueryData<Folder[]>(["folders"], [makeFolder(100, 2)]);
+    qc.setQueryData(["cp-search-dsl", "state:unread"], []);
+
+    const fetchSavedViewCounts = vi.fn(async () => []);
+    apiMocks.markRead.mockResolvedValue(undefined);
+    apiMocks.markStarred.mockResolvedValue(undefined);
+
+    const { result } = renderHook(
+      () => {
+        useQuery({
+          queryKey: ["saved-view-counts"],
+          queryFn: fetchSavedViewCounts,
+        });
+        return useArticleActions();
+      },
+      { wrapper: TestQueryWrapper },
+    );
+    fetchSavedViewCounts.mockClear();
+
+    await act(async () => {
+      await result.current.setRead(1, true);
+    });
+    expect(
+      qc.getQueryState(["cp-search-dsl", "state:unread"])?.isInvalidated,
+    ).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TOPIC_RECONCILE_DELAY_MS);
+    });
+    expect(fetchSavedViewCounts).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.setStarred(1, true);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TOPIC_RECONCILE_DELAY_MS);
+    });
+    expect(fetchSavedViewCounts).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      result.current.refreshAfterBulk();
+    });
+    expect(fetchSavedViewCounts).toHaveBeenCalledTimes(3);
+  });
 });

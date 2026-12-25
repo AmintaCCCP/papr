@@ -257,7 +257,7 @@ pub async fn refresh_all(
                     &app,
                     state.inner(),
                     run_id,
-                    crate::models::ArticleQuery::All,
+                    papr_core::models::ArticleQuery::All,
                     true,
                     false,
                     crate::triage::REFRESH_TRIAGE_LIMIT,

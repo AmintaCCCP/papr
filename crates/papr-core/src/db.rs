@@ -1141,6 +1141,96 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                AND strftime('%Y-%m-%d %H:%M:%S', created_at) IS NOT NULL;
             "#,
         ),
+        // v48: Composable query DSL smart views (`saved_views`) + cloud sync triggers.
+        M::up(
+            r#"
+            CREATE TABLE saved_views (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT 'layers',
+                query_text TEXT NOT NULL,
+                search_mode TEXT NOT NULL DEFAULT 'exact',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_saved_views_pinned_order
+                ON saved_views(pinned, sort_order, id);
+
+            CREATE TRIGGER cloud_sync_saved_views_ai
+            AFTER INSERT ON saved_views
+            BEGIN
+                INSERT OR IGNORE INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('saved_views', new.id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            END;
+
+            CREATE TRIGGER cloud_sync_saved_views_au
+            AFTER UPDATE ON saved_views
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES (
+                    'saved_views',
+                    new.id,
+                    COALESCE(
+                        (SELECT sync_key FROM cloud_sync_entity_meta WHERE domain = 'saved_views' AND local_id = new.id),
+                        lower(hex(randomblob(16)))
+                    ),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+                ON CONFLICT(domain, local_id) DO UPDATE SET updated_at = excluded.updated_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_saved_views_ad
+            AFTER DELETE ON saved_views
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'saved_views', sync_key, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM cloud_sync_entity_meta
+                WHERE domain = 'saved_views' AND local_id = old.id
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'saved_views' AND local_id = old.id;
+            END;
+            "#,
+        ),
+        // v49: Local zero-LLM candidate topic discovery tables (`candidate_topics`,
+        // `candidate_topic_articles`).
+        M::up(
+            r#"
+            CREATE TABLE candidate_topics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                label TEXT NOT NULL,
+                normalized_label TEXT NOT NULL UNIQUE,
+                seed_tags_json TEXT NOT NULL DEFAULT '[]',
+                centroid BLOB,
+                centroid_model TEXT,
+                centroid_dim INTEGER,
+                hit_count INTEGER NOT NULL DEFAULT 1,
+                consecutive_days INTEGER NOT NULL DEFAULT 1,
+                feed_count INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'emerging',
+                status TEXT NOT NULL DEFAULT 'observing',
+                first_seen_date TEXT NOT NULL,
+                last_seen_date TEXT NOT NULL,
+                promoted_topic_id INTEGER REFERENCES topics(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_candidate_topics_status_hits
+                ON candidate_topics(status, hit_count DESC, last_seen_date DESC);
+
+            CREATE TABLE candidate_topic_articles (
+                candidate_id INTEGER NOT NULL REFERENCES candidate_topics(id) ON DELETE CASCADE,
+                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                score REAL NOT NULL DEFAULT 0.0,
+                matched_tag TEXT,
+                added_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (candidate_id, article_id)
+            );
+            CREATE INDEX idx_candidate_topic_articles_article
+                ON candidate_topic_articles(article_id);
+            "#,
+        ),
     ])
 });
 
@@ -4616,7 +4706,11 @@ fn insert_article_row_with_raw_body(
 /// never drift in *which* rows they consider (a drift would put a located
 /// article at an index the list doesn't agree with). The returned clauses
 /// assume the `articles a JOIN feeds f` aliases used by both callers.
-fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<Value>) {
+fn article_filter(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+) -> (Vec<String>, Vec<Value>) {
     let mut where_clauses: Vec<String> = vec!["1=1".into()];
     let mut binds: Vec<Value> = Vec::new();
 
@@ -4644,6 +4738,27 @@ fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<
             binds.push(Value::Integer(*id));
         }
         ArticleQuery::AiDedup => where_clauses.push("a.article_kind = 'ai_merged'".into()),
+        ArticleQuery::SavedView(id) => {
+            let query_text: Option<String> = conn
+                .query_row(
+                    "SELECT query_text FROM saved_views WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(qt) = query_text {
+                if let Ok(mut compiled) = crate::saved_views::compile_to_sql(conn, &qt) {
+                    where_clauses.append(&mut compiled.clauses);
+                    binds.append(&mut compiled.binds);
+                } else {
+                    where_clauses.push("1=0".into());
+                }
+            } else {
+                where_clauses.push("1=0".into());
+            }
+        }
     }
     if unread_only && !matches!(query, ArticleQuery::Unread) {
         where_clauses.push("a.is_read = 0".into());
@@ -4757,7 +4872,7 @@ pub fn article_index(
     article_id: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
-    let (mut where_clauses, base_binds) = article_filter(query, unread_only);
+    let (mut where_clauses, base_binds) = article_filter(conn, query, unread_only);
     // Must mirror `list_articles_impl` exactly, or paging lands on a different
     // row than the visible window (e.g. folded `low` rows inflate the index).
     if let Some(cond) = triage_condition(query, triage_filter) {
@@ -4885,7 +5000,10 @@ fn triage_condition(
 ) -> Option<&'static str> {
     if matches!(
         query,
-        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+        ArticleQuery::Starred
+            | ArticleQuery::ReadLater
+            | ArticleQuery::AiDedup
+            | ArticleQuery::SavedView(_)
     ) {
         return None;
     }
@@ -4905,7 +5023,7 @@ pub fn count_articles_with_triage(
     unread_only: bool,
     triage_filter: TriageFilter,
 ) -> AppResult<i64> {
-    let (mut where_clauses, binds) = article_filter(query, unread_only);
+    let (mut where_clauses, binds) = article_filter(conn, query, unread_only);
     if let Some(cond) = triage_condition(query, Some(triage_filter)) {
         where_clauses.push(cond.into());
     }
@@ -4930,7 +5048,7 @@ fn list_articles_impl(
     offset: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Vec<ArticleSummary>> {
-    let (mut where_clauses, mut binds) = article_filter(query, unread_only);
+    let (mut where_clauses, mut binds) = article_filter(conn, query, unread_only);
 
     // Saved / merged views must never fold `low` rows into a drawer: the user
     // explicitly kept these articles, so hiding them would defeat the point.
@@ -6646,6 +6764,42 @@ pub fn mark_all_read_ids(
     query: &ArticleQuery,
     enqueue_sync: bool,
 ) -> AppResult<Vec<i64>> {
+    if let ArticleQuery::SavedView(_) = query {
+        let tx = conn.unchecked_transaction()?;
+        let (where_clauses, binds) = article_filter(&tx, query, true);
+        let where_sql = where_clauses.join(" AND ");
+        let ids: Vec<i64> = {
+            let mut sel = tx.prepare(&format!(
+                "SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE {where_sql}"
+            ))?;
+            let rows = sel.query_map(params_from_iter(binds.iter()), |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        if ids.is_empty() {
+            tx.commit()?;
+            return Ok(ids);
+        }
+        if enqueue_sync {
+            tx.execute(
+                &format!(
+                    "INSERT INTO sync_queue(article_id, field, value)
+                     SELECT a.id, 'read', 1 FROM articles a JOIN feeds f ON f.id = a.feed_id
+                     WHERE {where_sql} AND a.article_kind <> 'ai_merged'
+                     ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
+                ),
+                params_from_iter(binds.iter()),
+            )?;
+        }
+        tx.execute(
+            &format!(
+                "UPDATE articles SET is_read = 1 WHERE id IN (SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE {where_sql})"
+            ),
+            params_from_iter(binds.iter()),
+        )?;
+        tx.commit()?;
+        return Ok(ids);
+    }
+
     // WHERE fragment selecting the articles in the current view, plus an
     // optional bound id (feed / folder / tag). `pred` is a fixed literal.
     let (pred, id): (&str, Option<i64>) = match query {
@@ -6666,6 +6820,7 @@ pub fn mark_all_read_ids(
             Some(*id),
         ),
         ArticleQuery::AiDedup => ("article_kind = 'ai_merged'", None),
+        ArticleQuery::SavedView(_) => unreachable!(),
     };
     let bind: Vec<&dyn rusqlite::ToSql> = id.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
 
@@ -6753,7 +6908,7 @@ pub fn mark_direction_read(
         return Ok(Vec::new());
     };
 
-    let (mut where_clauses, mut binds) = article_filter(query, true);
+    let (mut where_clauses, mut binds) = article_filter(&tx, query, true);
     if let Some(cond) = triage_condition(query, triage_filter) {
         where_clauses.push(cond.into());
     }
@@ -10050,7 +10205,7 @@ pub fn list_dedup_stage1_candidates(
     window_hours: i64,
     limit: i64,
 ) -> AppResult<Vec<DedupStage1Candidate>> {
-    let (where_clauses, mut binds) = article_filter(query, true);
+    let (where_clauses, mut binds) = article_filter(conn, query, true);
     let modifier = format!("-{window_hours} hours");
     let sql = format!(
         "SELECT a.id, a.guid, a.feed_id, f.feed_url, f.title, a.title,
@@ -10140,7 +10295,7 @@ pub fn list_dedup_candidates(
     window_hours: i64,
     limit: i64,
 ) -> AppResult<Vec<DedupCandidateRow>> {
-    let (where_clauses, binds) = article_filter(query, true);
+    let (where_clauses, binds) = article_filter(conn, query, true);
     let modifier = format!("-{window_hours} hours");
     let sql = format!(
         "SELECT a.id, a.guid, a.feed_id, f.feed_url, f.folder_id, f.title, a.title, a.url,
@@ -10364,7 +10519,10 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
             }
         }
         // The command layer refuses these scopes before any work starts.
-        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
+        ArticleQuery::Starred
+        | ArticleQuery::ReadLater
+        | ArticleQuery::AiDedup
+        | ArticleQuery::SavedView(_) => {
             return Err(AppError::code("dedupUnsupportedScope"));
         }
     };
@@ -11132,7 +11290,7 @@ pub fn get_triage_counts(
     } else {
         "(t.status IS NULL OR t.status != 'low')"
     };
-    let (clauses, binds) = article_filter(query, unread_only);
+    let (clauses, binds) = article_filter(conn, query, unread_only);
     let sql = format!(
         "SELECT
              COALESCE(SUM(CASE WHEN {visible} THEN 1 ELSE 0 END), 0),
@@ -11319,7 +11477,7 @@ pub fn pending_triage_articles(
             }
             (clauses, Vec::<Value>::new())
         }
-        _ => article_filter(query, unread_only),
+        _ => article_filter(conn, query, unread_only),
     };
     let status_clause = if include_failed {
         "(t.status IS NULL OR t.status = 'failed')"
@@ -12512,6 +12670,283 @@ pub fn upsert_playback_position(
     get_playback_position(conn, article_id)
 }
 
+// ───────────────────────── Saved Views (Smart Views) ─────────────────────────
+
+fn row_to_saved_view(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedView> {
+    Ok(SavedView {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        icon: r.get(2)?,
+        query_text: r.get(3)?,
+        search_mode: r.get(4)?,
+        sort_order: r.get(5)?,
+        pinned: r.get::<_, i64>(6)? != 0,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+pub fn list_saved_views(conn: &Connection) -> AppResult<Vec<SavedView>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, icon, query_text, search_mode, sort_order, pinned, created_at, updated_at
+           FROM saved_views
+          ORDER BY pinned DESC, sort_order ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_saved_view)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_saved_view(conn: &Connection, id: i64) -> AppResult<Option<SavedView>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name, icon, query_text, search_mode, sort_order, pinned, created_at, updated_at
+               FROM saved_views
+              WHERE id = ?1",
+            [id],
+            row_to_saved_view,
+        )
+        .optional()?)
+}
+
+pub fn create_saved_view(conn: &Connection, input: &SavedViewInput) -> AppResult<SavedView> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::other("Saved view name cannot be empty"));
+    }
+    let query_text = input.query_text.trim();
+    let validation = crate::saved_views::validate_query(query_text);
+    if !validation.valid {
+        return Err(AppError::other(
+            validation
+                .error
+                .unwrap_or_else(|| "Invalid saved view query".into()),
+        ));
+    }
+    let icon = input
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("layers");
+    let search_mode = input
+        .search_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("exact");
+    let pinned = input.pinned.unwrap_or(true);
+    let next_order: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM saved_views",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO saved_views(name, icon, query_text, search_mode, sort_order, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            name,
+            icon,
+            query_text,
+            search_mode,
+            next_order,
+            i64::from(pinned)
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    get_saved_view(conn, id)?.ok_or_else(|| AppError::code("savedViewNotFound"))
+}
+
+pub fn update_saved_view(
+    conn: &Connection,
+    id: i64,
+    input: &SavedViewInput,
+) -> AppResult<SavedView> {
+    let existing = get_saved_view(conn, id)?.ok_or_else(|| AppError::code("savedViewNotFound"))?;
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::other("Saved view name cannot be empty"));
+    }
+    let query_text = input.query_text.trim();
+    let validation = crate::saved_views::validate_query(query_text);
+    if !validation.valid {
+        return Err(AppError::other(
+            validation
+                .error
+                .unwrap_or_else(|| "Invalid saved view query".into()),
+        ));
+    }
+    let icon = input
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.icon);
+    let search_mode = input
+        .search_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.search_mode);
+    let pinned = input.pinned.unwrap_or(existing.pinned);
+    conn.execute(
+        "UPDATE saved_views
+            SET name = ?2,
+                icon = ?3,
+                query_text = ?4,
+                search_mode = ?5,
+                pinned = ?6,
+                updated_at = datetime('now')
+          WHERE id = ?1",
+        params![id, name, icon, query_text, search_mode, i64::from(pinned)],
+    )?;
+    get_saved_view(conn, id)?.ok_or_else(|| AppError::code("savedViewNotFound"))
+}
+
+pub fn delete_saved_view(conn: &Connection, id: i64) -> AppResult<()> {
+    conn.execute("DELETE FROM saved_views WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub fn reorder_saved_views(conn: &Connection, ids: &[i64]) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (idx, id) in ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE saved_views SET sort_order = ?2, updated_at = datetime('now') WHERE id = ?1",
+            params![id, idx as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_pinned_saved_view_counts(conn: &Connection) -> AppResult<Vec<SavedViewCount>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, query_text
+           FROM saved_views
+          WHERE pinned = 1
+          ORDER BY sort_order ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, query_text) in rows {
+        let (total_count, unread_count) =
+            match crate::saved_views::compile_to_sql(conn, &query_text) {
+                Ok(compiled) => crate::saved_views::count_compiled(conn, &compiled)?,
+                Err(_) => (0, 0),
+            };
+        out.push(SavedViewCount {
+            id,
+            total_count,
+            unread_count,
+        });
+    }
+    Ok(out)
+}
+
+/// Preview articles matching a raw DSL query string (used by CommandPalette).
+pub fn search_articles_dsl(
+    conn: &Connection,
+    query_text: &str,
+    limit: i64,
+) -> AppResult<Vec<ArticleSummary>> {
+    let compiled = crate::saved_views::compile_to_sql(conn, query_text)?;
+    let where_sql = if compiled.clauses.is_empty() {
+        "1=1".to_string()
+    } else {
+        compiled.clauses.join(" AND ")
+    };
+    let sql = format!(
+        "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
+                substr(a.body_text,1,{snippet_len}), a.image_url, a.url, a.published_at,
+                a.is_read, a.is_starred, a.read_later,
+                a.article_kind,
+                (SELECT COUNT(*) FROM dedup_merges dm
+                 JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
+                 WHERE dm.merged_article_id = a.id),
+                t.status, t.base_score, t.interest_delta, t.final_score,
+                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {where_sql}
+         ORDER BY {order}
+         LIMIT ?",
+        snippet_len = PREVIEW_SNIPPET_CHARS,
+        order = article_order(false),
+    );
+    let mut binds = compiled.binds;
+    binds.push(Value::Integer(limit.clamp(1, 50)));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(binds.iter()), |r| {
+        Ok(ArticleSummary {
+            id: r.get(0)?,
+            feed_id: r.get(1)?,
+            feed_title: r.get(2)?,
+            source_type: r.get(3)?,
+            title: r.get(4)?,
+            author: r.get(5)?,
+            snippet: r.get(6)?,
+            image_url: r.get(7)?,
+            url: r.get(8)?,
+            published_at: r.get(9)?,
+            is_read: r.get(10)?,
+            is_starred: r.get(11)?,
+            read_later: r.get(12)?,
+            article_kind: r.get(13)?,
+            merged_source_count: r.get(14)?,
+            triage: triage_meta_from_row(r, 15)?,
+            duration_secs: r.get(22)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Transactional one-click bulk subscribe for a curated starter pack.
+///
+/// Reuses `folder_id` when provided, otherwise resolves/creates the pack's
+/// `folder_name` case-insensitively via [`folder_id_by_name`]. Existing feed
+/// URLs are skipped via [`find_feed_by_url`], making repeat calls idempotent.
+pub fn subscribe_starter_pack_tx(
+    conn: &Connection,
+    pack: &crate::ingestion::discovery::ResolvedStarterPack,
+    folder_id: Option<i64>,
+) -> AppResult<crate::ingestion::discovery::StarterPackSubscribeResult> {
+    let tx = conn.unchecked_transaction()?;
+    let target_folder_id = match folder_id {
+        Some(id) => id,
+        None => folder_id_by_name(&tx, &pack.folder_name)?,
+    };
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    for feed in &pack.feeds {
+        if find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
+            skipped += 1;
+            continue;
+        }
+        let source_type = crate::ingestion::parse::detect_source_type(&feed.feed_url);
+        insert_feed(
+            &tx,
+            &feed.feed_url,
+            Some(&feed.site_url),
+            &feed.title,
+            Some(&feed.description),
+            source_type,
+            Some(target_folder_id),
+        )?;
+        added += 1;
+    }
+    tx.commit()?;
+    Ok(crate::ingestion::discovery::StarterPackSubscribeResult {
+        pack_id: pack.id.clone(),
+        folder_id: target_folder_id,
+        added,
+        skipped,
+    })
+}
+
 /// A fully-migrated in-memory connection for tests in other modules that
 /// exercise settings-backed behaviour (parsers, sync, …). Test-only: the
 /// migrations and function registration here mirror [`open`]'s setup.
@@ -12528,6 +12963,75 @@ pub(crate) fn test_conn() -> Connection {
 mod tests {
     use super::*;
     use crate::dedup::MAX_CANDIDATES;
+
+    #[test]
+    fn migration_v48_and_v49_apply_cleanly_from_v47() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 47).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert!(version >= 49, "expected v49+, got {version}");
+
+        // Verify saved_views table + cloud sync trigger work
+        conn.execute(
+            "INSERT INTO saved_views(name, icon, query_text) VALUES ('Unread', 'layers', 'state:unread')",
+            [],
+        )
+        .unwrap();
+        let sync_meta_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_sync_entity_meta WHERE domain = 'saved_views'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sync_meta_count, 1);
+
+        // Verify candidate_topics + candidate_topic_articles tables exist
+        conn.execute(
+            "INSERT INTO candidate_topics(label, normalized_label, first_seen_date, last_seen_date)
+             VALUES ('Rust Async', 'rust async', '2026-05-01', '2026-05-01')",
+            [],
+        )
+        .unwrap();
+        let cand_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM candidate_topics", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cand_count, 1);
+    }
+
+    #[test]
+    fn subscribe_starter_pack_reuses_folder_deduplicates_and_is_idempotent() {
+        let conn = test_conn();
+        let pack = crate::ingestion::discovery::find_starter_pack("en-ai-engineering").unwrap();
+        // Pre-create folder with different casing to verify case-insensitive reuse
+        let existing_folder = folder_id_by_name(&conn, "ai & engineering").unwrap();
+        // Pre-subscribe first feed to verify partial overlap deduplication
+        insert_feed(
+            &conn,
+            &pack.feeds[0].feed_url,
+            None,
+            &pack.feeds[0].title,
+            None,
+            SourceType::Rss,
+            Some(existing_folder),
+        )
+        .unwrap();
+
+        let res1 = subscribe_starter_pack_tx(&conn, &pack, None).unwrap();
+        assert_eq!(res1.folder_id, existing_folder);
+        assert_eq!(res1.skipped, 1);
+        assert_eq!(res1.added, pack.feeds.len() - 1);
+
+        // Second subscription is completely idempotent
+        let res2 = subscribe_starter_pack_tx(&conn, &pack, None).unwrap();
+        assert_eq!(res2.folder_id, existing_folder);
+        assert_eq!(res2.added, 0);
+        assert_eq!(res2.skipped, pack.feeds.len());
+    }
 
     #[test]
     fn embedding_table_token_moves_with_every_write_and_reads_only_the_index() {
@@ -13841,7 +14345,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -13853,7 +14357,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(47)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(49)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -13865,27 +14369,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 48 {
+            if version == 50 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 48).unwrap();
+                conn.pragma_update(None, "user_version", 50).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 48 {
+            if version == 50 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    48
+                    50
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    47
+                    49
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -22627,7 +23131,7 @@ mod tests {
         set_article_tag(&conn, aid, tag_id, true).unwrap();
 
         let explain = |query: &ArticleQuery, oldest_first: bool| -> String {
-            let (where_clauses, base_binds) = article_filter(query, false);
+            let (where_clauses, base_binds) = article_filter(&conn, query, false);
             let (sql, binds) = article_index_count_query(
                 &where_clauses,
                 &base_binds,

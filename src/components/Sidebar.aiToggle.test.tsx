@@ -21,9 +21,12 @@ vi.mock("../api", async (importOriginal) => {
     })),
     listTags: vi.fn(async () => []),
     listTopics: vi.fn(async () => []),
+    listSavedViews: vi.fn(async () => []),
+    listPinnedSavedViewCounts: vi.fn(async () => []),
   };
 });
 
+import * as api from "../api";
 import { modCombo } from "../lib/platform";
 import Sidebar from "./Sidebar";
 
@@ -119,5 +122,70 @@ describe("Sidebar pinned AI Assistant toggle", () => {
     for (const btn of sectionButtons) {
       expect(btn.classList.contains("icon-btn-sm")).toBe(true);
     }
+  });
+
+  it("keeps unpinned saved views reachable for editing and re-pinning", async () => {
+    vi.mocked(api.listFeeds).mockResolvedValueOnce([
+      {
+        id: 1,
+        feedUrl: "https://example.com/rss",
+        siteUrl: "https://example.com",
+        title: "Example Feed",
+        description: null,
+        faviconUrl: null,
+        folderId: null,
+        sourceType: "rss",
+        lastFetchedAt: null,
+        fetchError: null,
+        unreadCount: 1,
+        refreshIntervalMin: null,
+        autoTranslate: false,
+        openMode: null,
+      },
+    ]);
+    vi.mocked(api.listSavedViews).mockResolvedValueOnce([
+      {
+        id: 11,
+        name: "Hidden Research",
+        icon: "sparkle",
+        queryText: "state:unread tag:ai",
+        searchMode: "dsl",
+        sortOrder: 0,
+        pinned: false,
+        createdAt: "2026-04-01T00:00:00Z",
+        updatedAt: "2026-04-01T00:00:00Z",
+      },
+    ]);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole, findByRole, queryByText, getByText } = render(
+      <QueryClientProvider client={qc}>
+        <Sidebar
+          onAddFeed={() => {}}
+          onOpenSettings={() => {}}
+          onSearchClick={() => {}}
+          onEditFeed={() => {}}
+          onRefresh={() => {}}
+          refreshing={false}
+          onToast={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const toggle = await findByRole("button", { name: "Unpinned (1)" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(queryByText("Hidden Research")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(getByRole("button", { name: "Hide unpinned (1)" })).toBeTruthy();
+    const row = getByText("Hidden Research");
+    expect(row).toBeTruthy();
+
+    fireEvent.contextMenu(row);
+    expect(getByText("Edit Smart View")).toBeTruthy();
+    expect(getByText("Pin to sidebar")).toBeTruthy();
+    expect(getByText("Delete Smart View")).toBeTruthy();
   });
 });

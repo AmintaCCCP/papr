@@ -15,6 +15,7 @@ import { useRevealSelected } from "../hooks/useRevealSelected";
 import { useUi } from "../store";
 import { reportError } from "../toast";
 import type { TopicTimelineItem } from "../types";
+import EmergingTrendsSection from "./EmergingTrendsSection";
 import Icon from "./Icon";
 import { Segmented } from "./SettingsControls";
 
@@ -461,6 +462,8 @@ export default function TopicTimelineView({
           ✦ {t("topics.summarize14d")}
         </button>
       </div>
+
+      <EmergingTrendsSection onOpenArticle={openArticle} />
 
       {!timeline.isLoading && !timeline.isError && (
         // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
