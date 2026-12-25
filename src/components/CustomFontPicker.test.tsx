@@ -560,4 +560,164 @@ describe("CustomFontPicker", () => {
         .value,
     ).toBe("");
   });
+
+  it("exposes valid WAI-ARIA combobox attributes on the search input for non-empty and empty results", async () => {
+    listSystemFontsMock.mockResolvedValue([
+      "Georgia",
+      "Iowan Old Style",
+      "PingFang SC",
+    ]);
+
+    const { container } = renderPicker({
+      value: "Georgia",
+      variant: "settings",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose local font" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    const search = container.querySelector(
+      ".custom-font-search",
+    ) as HTMLInputElement;
+    const listbox = screen.getByRole("listbox");
+    const options = screen.getAllByRole("option");
+
+    // Non-empty filtered results: valid combobox semantics referencing mounted listbox
+    expect(search.getAttribute("role")).toBe("combobox");
+    expect(search.getAttribute("aria-autocomplete")).toBe("list");
+    expect(search.getAttribute("aria-expanded")).toBe("true");
+    expect(search.getAttribute("aria-controls")).toBe(listbox.id);
+    expect(search.hasAttribute("aria-activedescendant")).toBe(false);
+
+    // ArrowDown updates aria-activedescendant to the active option's unique id
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[1].id);
+
+    // Empty filtered results: aria-expanded becomes false, aria-controls and aria-activedescendant omitted
+    fireEvent.change(search, { target: { value: "NonExistentFontXYZ" } });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(search.getAttribute("aria-expanded")).toBe("false");
+    expect(search.hasAttribute("aria-controls")).toBe(false);
+    expect(search.hasAttribute("aria-activedescendant")).toBe(false);
+
+    // Clearing the filter restores expanded state and aria-controls while keeping active index reset
+    fireEvent.change(search, { target: { value: "" } });
+    const restoredListbox = screen.getByRole("listbox");
+    expect(search.getAttribute("aria-expanded")).toBe("true");
+    expect(search.getAttribute("aria-controls")).toBe(restoredListbox.id);
+    expect(search.hasAttribute("aria-activedescendant")).toBe(false);
+  });
+
+  it("supports ArrowDown, ArrowUp, Home, End keyboard navigation and roving tabIndex in the listbox", async () => {
+    listSystemFontsMock.mockResolvedValue([
+      "Georgia",
+      "Iowan Old Style",
+      "Noto Serif CJK SC",
+      "PingFang SC",
+    ]);
+
+    const onChange = vi.fn();
+    renderPicker({
+      value: "Georgia",
+      onChange,
+      variant: "settings",
+    });
+
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose local font" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    const listbox = screen.getByRole("listbox");
+    const options = screen.getAllByRole("option") as HTMLButtonElement[];
+
+    // Initial roving tabIndex: first option is focusable, others are -1
+    expect(options.map((opt) => opt.tabIndex)).toEqual([0, -1, -1, -1]);
+
+    // Tabbing into the listbox focuses option 0
+    act(() => {
+      options[0].focus();
+    });
+    expect(document.activeElement).toBe(options[0]);
+    expect(options[0].classList.contains("active")).toBe(true);
+
+    // ArrowDown moves focus and roving tabIndex to option 1
+    fireEvent.keyDown(listbox, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(options[1]);
+    expect(options.map((opt) => opt.tabIndex)).toEqual([-1, 0, -1, -1]);
+    expect(options[1].classList.contains("active")).toBe(true);
+
+    // End jumps to the last option (index 3)
+    fireEvent.keyDown(listbox, { key: "End" });
+    expect(document.activeElement).toBe(options[3]);
+    expect(options.map((opt) => opt.tabIndex)).toEqual([-1, -1, -1, 0]);
+    expect(options[3].classList.contains("active")).toBe(true);
+
+    // ArrowDown from the last option wraps around to option 0
+    fireEvent.keyDown(listbox, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(options[0]);
+    expect(options.map((opt) => opt.tabIndex)).toEqual([0, -1, -1, -1]);
+
+    // ArrowUp from option 0 wraps around to the last option (index 3)
+    fireEvent.keyDown(listbox, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(options[3]);
+    expect(options.map((opt) => opt.tabIndex)).toEqual([-1, -1, -1, 0]);
+
+    // Home jumps back to the first option (index 0)
+    fireEvent.keyDown(listbox, { key: "Home" });
+    expect(document.activeElement).toBe(options[0]);
+    expect(options.map((opt) => opt.tabIndex)).toEqual([0, -1, -1, -1]);
+
+    // Move to option 2 and activate via click (native button Enter/Space behavior)
+    fireEvent.keyDown(listbox, { key: "ArrowDown" });
+    fireEvent.keyDown(listbox, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(options[2]);
+    fireEvent.click(options[2]);
+    expect(onChange).toHaveBeenCalledWith("Noto Serif CJK SC");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(combobox);
+  });
+
+  it("closes dropdown on Escape from the listbox and restores focus to the combobox input", async () => {
+    listSystemFontsMock.mockResolvedValue(["Georgia", "PingFang SC"]);
+
+    renderPicker({
+      value: "Georgia",
+      variant: "popover",
+    });
+
+    const combobox = screen.getByRole("combobox", {
+      name: "Custom font family",
+    }) as HTMLInputElement;
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose local font" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    const options = screen.getAllByRole("option") as HTMLButtonElement[];
+    act(() => {
+      options[0].focus();
+    });
+    expect(document.activeElement).toBe(options[0]);
+
+    // Escape is not swallowed by the listbox handler; overlay Escape stack closes
+    // the dropdown and restores focus to the combobox input without reopening.
+    fireEvent.keyDown(options[0], { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(combobox.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(combobox);
+  });
 });
