@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useDismiss } from "../hooks/useDismiss";
+import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { errorText } from "../lib/errors";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
@@ -197,10 +197,17 @@ export default function PlayerBar() {
     [savePosition],
   );
 
-  // Close popovers on outside click or Escape.
-  useDismiss(barRef, () => setOpenMenu(null), {
-    enabled: openMenu !== null,
-    defer: false,
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  // Close popovers on outside click or Escape, trap focus, and restore trigger focus.
+  useOverlaySurface({
+    ref: popoverRef,
+    open: openMenu !== null,
+    onClose: () => setOpenMenu(null),
+    ignoreRef: barRef,
+    dismissOnOutsideClick: true,
+    deferOutside: false,
+    trapKey: openMenu,
   });
 
   // Cancel any active speechSynthesis/cloud audio and persist podcast position on unload/unmount.
@@ -1344,9 +1351,11 @@ export default function PlayerBar() {
           </button>
           {openMenu === "chapters" && (
             <div
+              ref={popoverRef}
               className="player-popover player-chapters-popover"
               role="menu"
               aria-label={t("player.chapters")}
+              tabIndex={-1}
               data-papr-overlay="popover"
             >
               <div className="player-popover-header">
@@ -1410,9 +1419,11 @@ export default function PlayerBar() {
           </button>
           {openMenu === "sleep" && (
             <div
+              ref={popoverRef}
               className="player-popover player-sleep-popover"
               role="menu"
               aria-label={t("player.sleepTimer")}
+              tabIndex={-1}
               data-papr-overlay="popover"
             >
               <div className="player-popover-header">
@@ -1482,9 +1493,11 @@ export default function PlayerBar() {
           </button>
           {openMenu === "queue" && (
             <div
+              ref={popoverRef}
               className="player-popover player-queue-popover"
               role="dialog"
               aria-label={t("player.queue")}
+              tabIndex={-1}
               data-papr-overlay="popover"
             >
               <div className="player-popover-header">

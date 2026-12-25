@@ -477,7 +477,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const confirmOpen = confirmDiscard || confirmReset;
+  useFocusTrap(dialogRef, true, { paused: confirmOpen });
 
   const mountedRef = useRef(true);
   const previewSeqRef = useRef(0);
@@ -498,8 +501,6 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [draftNote, setDraftNote] = useState<string | null>(null);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
 
   const isDirty = useMemo(
     () => hydrated && !criteriaConfigsEqual(draft, baseline),
@@ -766,6 +767,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     value: string,
   ) => {
     const key = String(id);
+    clearPreview();
     setDraft((prev) => {
       const next = { ...prev[field] };
       if (value.trim().length === 0) {
@@ -905,6 +907,8 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
       <div
         className="modal-backdrop"
         data-papr-overlay="modal"
+        aria-hidden={confirmOpen || undefined}
+        inert={confirmOpen || undefined}
         {...backdropProps}
         style={{ padding: "24px", zIndex: 160 }}
       >
@@ -1131,6 +1135,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         placeholder={t("triage.criteria.profilePlaceholder")}
                         onChange={(e) => {
                           profileEditSeqRef.current += 1;
+                          clearPreview();
                           setDraft((prev) => ({
                             ...prev,
                             readerProfile: truncateChars(
@@ -1212,15 +1217,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                         aria-checked={draft.revote.enabled}
                         aria-label={t("triage.criteria.inlineRevoteAria")}
                         style={switchTrackStyle(draft.revote.enabled)}
-                        onClick={() =>
+                        onClick={() => {
+                          clearPreview();
                           setDraft((prev) => ({
                             ...prev,
                             revote: {
                               ...prev.revote,
                               enabled: !prev.revote.enabled,
                             },
-                          }))
-                        }
+                          }));
+                        }}
                       >
                         <span style={switchThumbStyle(draft.revote.enabled)} />
                       </button>
@@ -1291,15 +1297,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           aria-checked={draft.revote.enabled}
                           aria-label={t("triage.criteria.revoteToggleAria")}
                           style={switchTrackStyle(draft.revote.enabled)}
-                          onClick={() =>
+                          onClick={() => {
+                            clearPreview();
                             setDraft((prev) => ({
                               ...prev,
                               revote: {
                                 ...prev.revote,
                                 enabled: !prev.revote.enabled,
                               },
-                            }))
-                          }
+                            }));
+                          }}
                         >
                           <span
                             style={switchThumbStyle(draft.revote.enabled)}
@@ -1351,15 +1358,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             step={0.1}
                             disabled={!draft.revote.enabled}
                             value={draft.revote.boundaryMargin}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              clearPreview();
                               setDraft((prev) => ({
                                 ...prev,
                                 revote: {
                                   ...prev.revote,
                                   boundaryMargin: Number(e.target.value),
                                 },
-                              }))
-                            }
+                              }));
+                            }}
                           />
                           <span
                             style={{
@@ -1408,15 +1416,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           className="s-select"
                           disabled={!draft.revote.enabled}
                           value={draft.revote.maxExtraVotes}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            clearPreview();
                             setDraft((prev) => ({
                               ...prev,
                               revote: {
                                 ...prev.revote,
                                 maxExtraVotes: Number(e.target.value),
                               },
-                            }))
-                          }
+                            }));
+                          }}
                         >
                           <option value={1}>
                             {t("triage.criteria.maxExtraOption", {

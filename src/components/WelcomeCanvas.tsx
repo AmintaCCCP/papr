@@ -207,6 +207,7 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
         ref={fileRef}
         type="file"
         accept=".opml,.xml"
+        aria-label={t("settings.subscriptions.importOpml")}
         style={{ display: "none" }}
         onChange={(e) => void handleOpmlChange(e)}
       />

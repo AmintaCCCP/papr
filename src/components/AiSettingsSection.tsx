@@ -784,6 +784,7 @@ export default function AiSettingsSection({
           <input
             className="s-text-input"
             type="number"
+            aria-label={t("settings.ai.budgetMonthlyLimit")}
             min={0}
             step={0.5}
             value={config.monthlyLimitUsd}
@@ -802,6 +803,7 @@ export default function AiSettingsSection({
           <input
             className="s-text-input"
             type="number"
+            aria-label={t("settings.ai.budgetWarnPct")}
             min={50}
             max={99}
             step={1}
@@ -890,6 +892,7 @@ export default function AiSettingsSection({
           </p>
           <textarea
             className="rule-input ai-prompt-input"
+            aria-label={t("settings.advanced.aiPromptLabel")}
             {...NO_AUTOCORRECT}
             value={prompt}
             placeholder={defaultPrompt}
@@ -980,6 +983,7 @@ export default function AiSettingsSection({
               <div className="briefing-tts-key-row">
                 <input
                   id="ai-tts-apikey"
+                  aria-label={t("settings.ai.ttsApiKey")}
                   className="s-text-input"
                   type={showTtsKey ? "text" : "password"}
                   {...NO_AUTOCORRECT}
@@ -1060,6 +1064,7 @@ export default function AiSettingsSection({
             >
               <input
                 id="ai-tts-model"
+                aria-label={t("settings.ai.ttsModel")}
                 className="s-text-input"
                 type="text"
                 {...NO_AUTOCORRECT}
@@ -1087,6 +1092,7 @@ export default function AiSettingsSection({
               <>
                 <input
                   id="ai-tts-voice"
+                  aria-label={t("settings.ai.ttsVoice")}
                   className="s-text-input"
                   type="text"
                   list="ai-tts-voice-presets"
@@ -1286,6 +1292,7 @@ function SlotSection({
         <input
           className="s-text-input"
           id={`ai-${which}-apikey`}
+          aria-label={t("settings.advanced.aiApiKey")}
           type="password"
           {...NO_AUTOCORRECT}
           value={slot.apiKey}
@@ -1368,6 +1375,7 @@ function SlotSection({
         <input
           className="s-text-input"
           type="text"
+          aria-label={t("settings.advanced.aiBaseUrl")}
           {...NO_AUTOCORRECT}
           value={slot.baseUrl}
           placeholder={

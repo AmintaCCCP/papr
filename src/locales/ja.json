@@ -370,7 +370,8 @@
     "actionToggleOutline": "記事の目次を切り替え",
     "actionToggleTypography": "閲覧のタイポグラフィ",
     "actionToggleTranslate": "翻訳 / 対訳表示を切り替え",
-    "actionKeyboardShortcuts": "キーボードショートカット"
+    "actionKeyboardShortcuts": "キーボードショートカット",
+    "dialogLabel": "コマンドパレット"
   },
   "ai": {
     "title": "AIアシスタント",
@@ -699,7 +700,17 @@
     "aiRegenerate": "要約を再生成",
     "relatedTitle": "ライブラリ内の関連記事",
     "relatedRefresh": "開閉",
-    "relatedSimilarity": "類似度 {{pct}}%"
+    "relatedSimilarity": "類似度 {{pct}}%",
+    "openImage": "画像を拡大表示",
+    "openImageWithAlt": "画像を拡大表示：{{alt}}",
+    "lightboxLabel": "画像ビューアー",
+    "lightboxZoomIn": "拡大",
+    "lightboxZoomOut": "縮小",
+    "lightboxZoomReset": "ズームをリセット",
+    "lightboxPanUp": "上に移動",
+    "lightboxPanDown": "下に移動",
+    "lightboxPanLeft": "左に移動",
+    "lightboxPanRight": "右に移動"
   },
   "settings": {
     "title": "設定",
@@ -1073,7 +1084,9 @@
         "eq": "が一致",
         "not_eq": "が一致しない",
         "regex": "正規表現に一致"
-      }
+      },
+      "conditionFieldLabel": "条件フィールド",
+      "conditionOperatorLabel": "条件演算子"
     },
     "sync": {
       "mobileWebTitle": "モバイル Web サービス",
@@ -1345,7 +1358,8 @@
         "date": "日付",
         "select": "セレクト",
         "multi_select": "マルチセレクト"
-      }
+      },
+      "bodyLabel": "リクエストボディテンプレート"
     },
     "parsers": {
       "title": "内蔵パーサー",
@@ -2191,7 +2205,8 @@
     "intervalDays": "{{count}}日",
     "intervalMonths": "{{count}}か月",
     "intervalYears": "{{count}}年",
-    "exportAnkiDoneWithDuplicatesPlural": "Anki に {{added}}枚追加しました（重複 {{duplicates}}件をスキップ）"
+    "exportAnkiDoneWithDuplicatesPlural": "Anki に {{added}}枚追加しました（重複 {{duplicates}}件をスキップ）",
+    "markAriaLabel": "ハイライト：{{quote}}"
   },
   "update": {
     "available": "アップデートがあります — v{{version}}",

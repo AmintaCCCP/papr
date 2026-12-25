@@ -5,6 +5,8 @@
 // `t1`, … for tweet cards) is placed directly beneath its exact source block.
 // Pure DOMParser-based helper: runs in the webview and in Vitest/jsdom.
 
+import { normalizeBcp47Lang } from "./lang";
+
 const UNWRAP_TAGS = new Set(["div", "article", "section", "main"]);
 const SKIP_TEXT_TAGS = new Set([
   "script",
@@ -88,10 +90,12 @@ function buildTranslatedNode(
   key: string,
   sourceTag: string,
   translatedHtml: string,
+  lang?: string,
 ): HTMLDivElement {
   const wrap = doc.createElement("div");
   wrap.className = "papr-bilingual-tr";
   wrap.dataset.bilingualKey = key;
+  if (lang) wrap.setAttribute("lang", lang);
 
   if (/^h[1-6]$/.test(sourceTag)) {
     wrap.classList.add("papr-bilingual-heading", `papr-bilingual-${sourceTag}`);
@@ -120,9 +124,11 @@ function buildTranslatedNode(
 export function interleaveBilingualHtml(
   sourceHtml: string,
   blocks: Record<string, string>,
+  targetLang?: string | null,
 ): string {
   if (!sourceHtml || Object.keys(blocks).length === 0) return sourceHtml;
 
+  const lang = normalizeBcp47Lang(targetLang);
   const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
 
   // Parser-rendered tweet cards: keep all card chrome (`.x-tweet-head`,
@@ -138,6 +144,7 @@ export function interleaveBilingualHtml(
       const trNode = doc.createElement("div");
       trNode.className = "papr-bilingual-tr papr-bilingual-tweet-tr";
       trNode.dataset.bilingualKey = key;
+      if (lang) trNode.setAttribute("lang", lang);
       trNode.innerHTML = trHtml;
       bodyEl.appendChild(trNode);
       inserted = true;
@@ -175,7 +182,7 @@ export function interleaveBilingualHtml(
   for (const { el, key, tag } of targets) {
     const trHtml = blocks[key];
     if (!trHtml || !trHtml.trim()) continue;
-    const trNode = buildTranslatedNode(doc, key, tag, trHtml);
+    const trNode = buildTranslatedNode(doc, key, tag, trHtml, lang);
     if (tag === "li" || tag === "figcaption") {
       // Keep list items and figure captions structurally valid by placing
       // their translated block inside the element directly beneath the source.

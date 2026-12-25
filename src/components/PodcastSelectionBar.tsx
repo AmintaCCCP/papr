@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { useTextSelectionTrigger } from "../hooks/useTextSelectionTrigger";
 import { registerOverlayEscape } from "../lib/overlay";
 import { formatTimestamp } from "../lib/podcast";
 import { clampAxis } from "../lib/viewport";
@@ -153,37 +154,12 @@ export default function PodcastSelectionBar({
     return registerOverlayEscape(() => setSel(null));
   }, [isOpen]);
 
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    let timer: number | null = null;
-    const onMouseUp = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      // Defer a tick so the browser finalizes selection range.
-      timer = window.setTimeout(() => {
-        timer = null;
-        updateSelection();
-      }, 0);
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.shiftKey) updateSelection();
-    };
-    const onSelectionChange = () => {
-      const s = window.getSelection();
-      if (!s || s.isCollapsed || !s.toString().trim()) {
-        setSel(null);
-      }
-    };
-    container.addEventListener("mouseup", onMouseUp);
-    container.addEventListener("keyup", onKeyUp);
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => {
-      if (timer !== null) window.clearTimeout(timer);
-      container.removeEventListener("mouseup", onMouseUp);
-      container.removeEventListener("keyup", onKeyUp);
-      document.removeEventListener("selectionchange", onSelectionChange);
-    };
-  }, [containerRef, updateSelection]);
+  const clearSelState = useCallback(() => setSel(null), []);
+  useTextSelectionTrigger({
+    containerRef,
+    onSelect: updateSelection,
+    onClear: clearSelState,
+  });
 
   if (!sel) return null;
 
