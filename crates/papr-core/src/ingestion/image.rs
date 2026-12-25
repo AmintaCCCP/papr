@@ -2,8 +2,10 @@
 //! (`fetch_image`, `copy_image`, `save_image`, background image prefetch) and
 //! the LAN mobile web proxy (`/api/image`).
 
+use crate::db;
 use crate::error::{AppError, AppResult};
-use crate::net_guard::{validate_public_url, PublicDnsResolver};
+use crate::net_guard::{validate_public_url, PublicDnsResolver, UserEndpointDnsResolver};
+use rusqlite::Connection;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -18,7 +20,11 @@ pub const IMAGE_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Maximum number of manual HTTP redirect hops allowed when fetching an image.
-pub const MAX_IMAGE_REDIRECTS: usize = 5;
+pub const MAX_IMAGE_REDIRECTS: usize = 10;
+
+/// Maximum number of `Referer` candidates attempted for a single image fetch,
+/// including any redirected CDN origin discovered along a redirect chain.
+const MAX_REFERER_CANDIDATES: usize = 6;
 
 /// The `Referer` values to try, in order, when fetching an image. Hotlink
 /// protection cuts both ways: blacklist hosts (`*.sinaimg.cn`) 403 a foreign
@@ -44,9 +50,61 @@ pub fn referer_candidates(image_url: &str, page_url: Option<&str>) -> Vec<Option
     out
 }
 
-/// Shared `reqwest::Client` for public image fetching: disables automatic
-/// redirects, cookies, and environment proxies, and pins DNS through
-/// [`PublicDnsResolver`] while preserving TCP connection pooling.
+/// Build an SSRF-hardened `reqwest::Client` for image fetching that honours
+/// Papr's `net_proxy` setting (`"system"`, `"none"`, or an explicit proxy URL).
+///
+/// Always disables automatic redirects and cookies so every hop is validated
+/// against [`validate_public_url`] before connecting and no feed cookies leak
+/// to image CDNs:
+/// - `"none"`: bypasses all proxies and pins DNS via [`PublicDnsResolver`].
+/// - `"system"` / `""`: honours OS / environment proxies and uses
+///   [`UserEndpointDnsResolver`] so a local system proxy on `localhost` can be
+///   reached while direct connections to untrusted image hosts still reject
+///   all non-global IPs (with `localhost` already blocked by
+///   [`validate_public_url`]).
+/// - Explicit proxy URL: routes through the user-configured proxy (falling
+///   back to direct + [`PublicDnsResolver`] if the proxy URL is malformed).
+pub fn build_image_client(proxy: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .use_rustls_tls()
+        .cookie_store(false);
+
+    match proxy.trim() {
+        "system" | "" => {
+            builder = builder.dns_resolver(Arc::new(UserEndpointDnsResolver));
+        }
+        "none" => {
+            builder = builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver));
+        }
+        custom => {
+            if let Ok(p) = reqwest::Proxy::all(custom) {
+                builder = builder.proxy(p);
+            } else {
+                builder = builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver));
+            }
+        }
+    }
+    builder
+        .build()
+        .expect("failed to build image reqwest client")
+}
+
+/// Build the image HTTP client from the persisted `net_proxy` setting.
+pub fn build_image_client_from_settings(conn: &Connection) -> reqwest::Client {
+    let proxy = db::get_setting(conn, "net_proxy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+    build_image_client(&proxy)
+}
+
+/// Shared direct `reqwest::Client` for standalone callers that do not pass a
+/// settings-configured client: disables automatic redirects, cookies, and
+/// environment proxies, and pins DNS through [`PublicDnsResolver`] while
+/// preserving TCP connection pooling.
 pub fn shared_image_client() -> AppResult<&'static reqwest::Client> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let res = CLIENT.get_or_init(|| {
@@ -55,9 +113,6 @@ pub fn shared_image_client() -> AppResult<&'static reqwest::Client> {
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
             .use_rustls_tls()
-            // `PublicDnsResolver` only validates DNS answers resolved inside
-            // this process; an HTTP proxy from the environment would re-resolve
-            // the host elsewhere, so proxied images must connect directly.
             .no_proxy()
             .cookie_store(false)
             .dns_resolver(Arc::new(PublicDnsResolver))
@@ -70,66 +125,88 @@ pub fn shared_image_client() -> AppResult<&'static reqwest::Client> {
     }
 }
 
-/// SSRF-safe image fetch: disables automatic redirects, validates each hop URL
-/// before sending through [`shared_image_client`] whose DNS resolver pins to
-/// globally routable IPs, walks [`referer_candidates`], and streams chunks up
-/// to [`MAX_IMAGE_BYTES`].
+/// SSRF-safe image fetch using [`shared_image_client`]. Desktop and LAN
+/// handlers should prefer [`fetch_public_image_bytes_with_client`] with a
+/// proxy-aware client from [`build_image_client_from_settings`].
 pub async fn fetch_public_image_bytes(raw_url: &str, page_url: Option<&str>) -> AppResult<Vec<u8>> {
     let client = shared_image_client()?;
     fetch_public_image_bytes_with_client(client, raw_url, page_url).await
 }
 
+fn validate_image_hop(raw: &str) -> AppResult<url::Url> {
+    validate_public_url(raw).map_err(|e| {
+        // Preserve the existing `badImageUrl` error code for non-http(s)
+        // schemes so desktop callers handle it consistently, while keeping
+        // descriptive errors for blocked private/loopback targets.
+        let msg = e.to_string();
+        if msg.contains("Unsupported URL scheme") || msg.contains("Invalid URL") {
+            AppError::code("badImageUrl")
+        } else {
+            e
+        }
+    })
+}
+
 /// Same as [`fetch_public_image_bytes`] using a caller-supplied client
-/// (primarily for tests using a custom DNS resolver).
+/// (typically built via [`build_image_client_from_settings`], or a test client
+/// with a custom DNS resolver).
 pub async fn fetch_public_image_bytes_with_client(
     client: &reqwest::Client,
     raw_url: &str,
     page_url: Option<&str>,
 ) -> AppResult<Vec<u8>> {
-    let mut current_url = raw_url.to_string();
-    for _hop in 0..=MAX_IMAGE_REDIRECTS {
-        let parsed = validate_public_url(&current_url).map_err(|e| {
-            // Preserve the existing `badImageUrl` error code for non-http(s)
-            // schemes so desktop callers handle it consistently, while keeping
-            // descriptive errors for blocked private/loopback targets.
-            let msg = e.to_string();
-            if msg.contains("Unsupported URL scheme") || msg.contains("Invalid URL") {
-                AppError::code("badImageUrl")
-            } else {
-                e
-            }
-        })?;
+    let initial_parsed = validate_image_hop(raw_url.trim())?;
+    let mut candidates = referer_candidates(initial_parsed.as_str(), page_url);
+    let mut last_err = AppError::code("badImageUrl");
+    let mut idx = 0;
 
-        let mut redirected_to: Option<String> = None;
-        let mut last_err = AppError::code("badImageUrl");
-        for referer in referer_candidates(parsed.as_str(), page_url) {
-            let mut req = client.get(parsed.as_str()).header("User-Agent", IMAGE_UA);
+    while idx < candidates.len() {
+        let referer = candidates[idx].clone();
+        idx += 1;
+
+        let mut current = initial_parsed.clone();
+        let mut hop_exhausted = true;
+        for _hop in 0..=MAX_IMAGE_REDIRECTS {
+            let mut req = client.get(current.as_str()).header("User-Agent", IMAGE_UA);
             if let Some(r) = &referer {
                 req = req.header("Referer", r.as_str());
             }
-            let mut resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e.into();
-                    break;
-                }
-            };
+            let mut resp = req.send().await?;
+
             if resp.status().is_redirection() {
                 let loc = resp
                     .headers()
                     .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| AppError::other("Redirect missing Location"))?;
-                let next = parsed
+                let next_raw = current
                     .join(loc)
                     .map_err(|_| AppError::other("Invalid redirect URL"))?;
-                redirected_to = Some(next.to_string());
-                break;
-            }
-            if !resp.status().is_success() {
-                last_err = AppError::other(format!("HTTP {}", resp.status()));
+                // Validate every redirect hop immediately; SSRF rejections
+                // abort the fetch without retrying other Referer values.
+                current = validate_image_hop(next_raw.as_str())?;
                 continue;
             }
+
+            hop_exhausted = false;
+            if !resp.status().is_success() {
+                last_err = AppError::other(format!("HTTP {}", resp.status()));
+                // If a redirect landed on a different CDN origin that requires
+                // its own origin as Referer, queue that origin once.
+                if candidates.len() < MAX_REFERER_CANDIDATES {
+                    let origin = current.origin().ascii_serialization();
+                    if origin != "null" {
+                        let candidate = Some(format!("{origin}/"));
+                        if !candidates.contains(&candidate) {
+                            candidates.push(candidate);
+                        }
+                    }
+                }
+                break;
+            }
+
             if resp.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
                 return Err(AppError::code("imageTooLarge"));
             }
@@ -143,13 +220,12 @@ pub async fn fetch_public_image_bytes_with_client(
             return Ok(buf);
         }
 
-        if let Some(next_url) = redirected_to {
-            current_url = next_url;
-            continue;
+        if hop_exhausted {
+            last_err = AppError::other("Too many image redirects");
         }
-        return Err(last_err);
     }
-    Err(AppError::other("Too many image redirects"))
+
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -312,6 +388,211 @@ mod tests {
         .await
         .expect("referer fallback should succeed");
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\nok");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_public_image_bytes_recovers_from_hotlink_redirect_and_handles_utf8_location() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path();
+                        let has_article_ref = req
+                            .headers()
+                            .get(header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|r| r == "https://article.example/post");
+                        match path {
+                            // Simulates a CDN that 302-redirects bare requests to a 403 error
+                            // endpoint, but serves the image when the article Referer is sent.
+                            "/hotlink-redir.png" => {
+                                if has_article_ref {
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "image/png")
+                                            .body(Full::new(Bytes::from_static(b"HOTLINK_OK")))
+                                            .unwrap(),
+                                    )
+                                } else {
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::FOUND)
+                                            .header(header::LOCATION, "/denied")
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    )
+                                }
+                            }
+                            "/denied" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            // Simulates a CDN returning a raw UTF-8 Location header.
+                            "/utf8-redir" => {
+                                let loc = header::HeaderValue::from_bytes(
+                                    "/img/\u{56fe}\u{7247}.png".as_bytes(),
+                                )
+                                .unwrap();
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(header::LOCATION, loc)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                            "/img/%E5%9B%BE%E7%89%87.png" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "image/png")
+                                    .body(Full::new(Bytes::from_static(b"UTF8_OK")))
+                                    .unwrap(),
+                            ),
+                            _ => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .cookie_store(false)
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+
+        let hotlink_redir_url =
+            format!("http://img.example.test:{}/hotlink-redir.png", addr.port());
+        let bytes = fetch_public_image_bytes_with_client(
+            &client,
+            &hotlink_redir_url,
+            Some("https://article.example/post"),
+        )
+        .await
+        .expect("should retry original URL with article referer after 302->403");
+        assert_eq!(bytes, b"HOTLINK_OK");
+
+        let utf8_url = format!("http://img.example.test:{}/utf8-redir", addr.port());
+        let bytes = fetch_public_image_bytes_with_client(&client, &utf8_url, None)
+            .await
+            .expect("UTF-8 Location header should resolve and succeed");
+        assert_eq!(bytes, b"UTF8_OK");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn build_image_client_honours_explicit_proxy_while_still_blocking_ssrf() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+        // Minimal HTTP forward proxy stub: serves requests for public URLs and
+        // records every hit so we verify the client actually routed through it.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&proxy_hits_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            if req.uri().path() == "/via-proxy.png" {
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "image/png")
+                                        .body(Full::new(Bytes::from_static(b"PROXIED_IMG")))
+                                        .unwrap(),
+                                )
+                            } else {
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(header::LOCATION, "http://127.0.0.1/secret")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let client = build_image_client(&proxy_url);
+
+        // Public URL must succeed via the configured proxy (no real DNS needed
+        // because the proxy handles target resolution).
+        let bytes = fetch_public_image_bytes_with_client(
+            &client,
+            "http://nonexistent.invalid/via-proxy.png",
+            None,
+        )
+        .await
+        .expect("image fetch must route through configured proxy");
+        assert_eq!(bytes, b"PROXIED_IMG");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // Private / loopback / metadata URLs must still be blocked before
+        // touching the proxy.
+        for bad in [
+            "http://127.0.0.1/secret.png",
+            "http://localhost/secret.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/secret.png",
+            "http://198.18.0.1/secret.png",
+        ] {
+            assert!(
+                fetch_public_image_bytes_with_client(&client, bad, None)
+                    .await
+                    .is_err(),
+                "proxied image client must still block {bad}"
+            );
+        }
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "blocked URLs must never reach the proxy"
+        );
+
+        // Redirects returned by the proxy to loopback must also be blocked.
+        let err = fetch_public_image_bytes_with_client(
+            &client,
+            "http://nonexistent.invalid/redir-loopback",
+            None,
+        )
+        .await
+        .expect_err("redirect to loopback via proxy must be blocked");
+        assert!(err.to_string().contains("Private IP"), "got: {err}");
 
         server.abort();
     }

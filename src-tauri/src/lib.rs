@@ -132,6 +132,7 @@ pub fn run() {
             };
             // The HTTP client honours the persisted proxy / timeout settings.
             let http = ingestion::fetch::build_client_from_settings(&conn);
+            let image_http = ingestion::image::build_image_client_from_settings(&conn);
             // The local RSSHub engine root lives next to the database; the
             // route marketplace installs engine archives into it and the
             // refresh scheduler spawns the engine from here.
@@ -185,6 +186,7 @@ pub fn run() {
                 podcast_cache_dir,
                 scripts_dir,
                 http,
+                image_http,
                 engine,
                 webxtract,
                 embeddings,
