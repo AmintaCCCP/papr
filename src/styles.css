@@ -15723,9 +15723,10 @@ mark.hl-mark-pulse {
 /* ── Platform auth & Xiaohongshu circuit-breaker UI ── */
 .platform-auth-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px 14px;
   padding: 8px 14px;
   margin: 8px 12px 0;
   font-size: 12.5px;
@@ -15736,7 +15737,7 @@ mark.hl-mark-pulse {
   flex-shrink: 0;
 }
 .platform-auth-banner-body {
-  min-width: 0;
+  min-width: 180px;
   flex: 1;
 }
 .platform-auth-banner-text {
@@ -15754,6 +15755,7 @@ mark.hl-mark-pulse {
 }
 .platform-auth-banner-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
@@ -15779,8 +15781,9 @@ mark.hl-mark-pulse {
 
 .platform-auth-inline-alert {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 10px 14px;
   margin: -4px 0 10px;
   border: 1px solid var(--danger-line);
@@ -15798,7 +15801,7 @@ mark.hl-mark-pulse {
   flex-direction: column;
   gap: 2px;
   flex: 1;
-  min-width: 0;
+  min-width: 160px;
 }
 .platform-auth-inline-alert-sub {
   color: var(--muted);
@@ -15806,9 +15809,14 @@ mark.hl-mark-pulse {
 }
 .platform-auth-inline-alert-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+.platform-auth-hint {
+  margin: -4px 0 10px;
+  padding: 0 2px;
 }
 
 .modal.parser-settings-modal {

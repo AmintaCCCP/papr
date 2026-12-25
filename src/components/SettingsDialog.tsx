@@ -50,6 +50,7 @@ import { importOpmlFile } from "../lib/opml";
 import { registerOverlayEscape } from "../lib/overlay";
 import {
   clampXhsMaxDetails,
+  effectiveXhsFetchDetails,
   PARSER_FIELDS,
   PARSER_KEYS,
   PARSER_META,
@@ -522,7 +523,10 @@ export default function SettingsDialog({
             {section === "sync" && <SyncSection onToast={onToast} />}
             {section === "integrations" && <IntegrationsSection />}
             {section === "parsers" && (
-              <ParsersSection onOpenMarketplace={onOpenMarketplace} />
+              <ParsersSection
+                onOpenMarketplace={onOpenMarketplace}
+                onToast={onToast}
+              />
             )}
             {section === "shortcuts" && <ShortcutsSection />}
             {section === "notifications" && <NotificationsSection />}
@@ -6305,8 +6309,10 @@ function IntegTextField({
 
 function ParsersSection({
   onOpenMarketplace,
+  onToast,
 }: {
   onOpenMarketplace: () => void;
+  onToast: (msg: string) => void;
 }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -6536,17 +6542,35 @@ function ParsersSection({
               <button
                 type="button"
                 className="s-btn"
+                title={t("settings.platformAuth.youtube.clearAuthHint")}
                 disabled={
                   authBusy || (!ytStatus.signedIn && !ytStatus.needsReauth)
                 }
                 onClick={() =>
-                  runAuthAction(() => api.clearPlatformAuth("youtube"))
+                  runAuthAction(async () => {
+                    const next = await api.clearPlatformAuth("youtube");
+                    qc.setQueryData<PlatformAuthStatus[] | undefined>(
+                      ["platform-auth-statuses"],
+                      (cur) => {
+                        if (!cur) return [next];
+                        return cur.some((s) => s.platform === "youtube")
+                          ? cur.map((s) =>
+                              s.platform === "youtube" ? next : s,
+                            )
+                          : [...cur, next];
+                      },
+                    );
+                    onToast(t("settings.platformAuth.youtube.clearedToast"));
+                  })
                 }
               >
-                {t("settings.platformAuth.clearAuth")}
+                {t("settings.platformAuth.youtube.clearAuth")}
               </button>
             </div>
           </div>
+          <p className="integ-hint platform-auth-hint">
+            {t("settings.platformAuth.youtube.clearAuthHint")}
+          </p>
           {ytStatus.needsReauth && (
             <div className="platform-auth-inline-alert" role="alert">
               <Icon name="alert" size={14} />
@@ -6563,6 +6587,7 @@ function ParsersSection({
       <WebxtractEngineGroup />
       {configuring && (
         <ParserSettingsModal
+          key={configuring}
           parserKey={configuring}
           cfg={settings[configuring]}
           xhsStatus={configuring === "xiaohongshu" ? xhsStatus : undefined}
@@ -6572,7 +6597,19 @@ function ParsersSection({
             runAuthAction(() => api.syncPlatformCookies("xiaohongshu"), true)
           }
           onXhsClearAuth={() =>
-            runAuthAction(() => api.clearPlatformAuth("xiaohongshu"), true)
+            runAuthAction(async () => {
+              const next = await api.clearPlatformAuth("xiaohongshu");
+              qc.setQueryData<PlatformAuthStatus[] | undefined>(
+                ["platform-auth-statuses"],
+                (cur) => {
+                  if (!cur) return [next];
+                  return cur.some((s) => s.platform === "xiaohongshu")
+                    ? cur.map((s) => (s.platform === "xiaohongshu" ? next : s))
+                    : [...cur, next];
+                },
+              );
+              onToast(t("settings.parsers.xiaohongshu.clearedToast"));
+            }, true)
           }
           onXhsResetBreaker={() =>
             runAuthAction(() => api.resetPlatformCircuitBreaker("xiaohongshu"))
@@ -6604,7 +6641,9 @@ function ParserCard({
   authBusy?: boolean;
   onXhsSignin?: () => void;
   onXhsResetBreaker?: () => void;
-  onChange: (cfg: ParserConfig) => void;
+  onChange: (
+    updater: ParserConfig | ((prev: ParserConfig) => ParserConfig),
+  ) => void;
   onConfigure: () => void;
 }) {
   const { t } = useTranslation();
@@ -6662,7 +6701,7 @@ function ParserCard({
           </button>
           <Toggle
             checked={cfg.enabled}
-            onChange={(v) => onChange({ ...cfg, enabled: v })}
+            onChange={(v) => onChange((prev) => ({ ...prev, enabled: v }))}
             aria-label={t(meta.nameKey)}
           />
         </div>
@@ -6752,8 +6791,11 @@ function ParserSettingsModal({
   const [maxDetailsDraft, setMaxDetailsDraft] = useState(
     String(effectiveMaxDetails),
   );
+  const maxDetailsFocusedRef = useRef(false);
   useEffect(() => {
-    setMaxDetailsDraft(String(effectiveMaxDetails));
+    if (!maxDetailsFocusedRef.current) {
+      setMaxDetailsDraft(String(effectiveMaxDetails));
+    }
   }, [effectiveMaxDetails]);
 
   // Escape must close the dialog regardless of which control has focus —
@@ -6793,14 +6835,22 @@ function ParserSettingsModal({
   };
 
   const clear = () => {
-    // Wipe exactly the fields this parser shows — the others stay absent.
-    const wiped = { ...cfg };
-    for (const f of PARSER_FIELDS[parserKey]) {
-      delete wiped[f.key];
-    }
-    onChange(wiped);
-    if (isXhs) {
-      onXhsClearAuth?.();
+    if (isXhs && authBusy) return;
+    if (isXhs && onXhsClearAuth) {
+      // Sequence exclusively through `clearPlatformAuth` so we do not race
+      // a separate `setSetting("parsers", ...)` write against the same SQLite
+      // blob; the backend clears the cookie and resets the circuit breaker
+      // atomically, then invalidates `["parsers"]`.
+      onXhsClearAuth();
+    } else {
+      // Wipe exactly the fields this parser shows — the others stay absent.
+      onChange((prev) => {
+        const wiped = { ...prev };
+        for (const f of PARSER_FIELDS[parserKey]) {
+          delete wiped[f.key];
+        }
+        return wiped;
+      });
     }
     setTestOk(false);
     setTestResult(null);
@@ -6908,15 +6958,19 @@ function ParserSettingsModal({
               <button
                 type="button"
                 className="s-btn"
+                title={t("settings.parsers.xiaohongshu.clearAuthHint")}
                 disabled={
                   authBusy ||
                   (!xhsStatus.signedIn && !xhsStatus.circuitOpen && !cfg.cookie)
                 }
                 onClick={clear}
               >
-                {t("settings.platformAuth.clearAuth")}
+                {t("settings.parsers.xiaohongshu.clearAuth")}
               </button>
             </div>
+            <p className="integ-hint">
+              {t("settings.parsers.xiaohongshu.clearAuthHint")}
+            </p>
           </div>
         )}
 
@@ -6928,7 +6982,7 @@ function ParserSettingsModal({
               </label>
               <Toggle
                 id={fetchDetailsId}
-                checked={cfg.fetchDetails === true}
+                checked={effectiveXhsFetchDetails(cfg, xhsStatus?.signedIn)}
                 onChange={(v) =>
                   onChange((prev) => ({ ...prev, fetchDetails: v }))
                 }
@@ -6946,6 +7000,9 @@ function ParserSettingsModal({
                 max={XHS_MAX_DETAILS_PER_REFRESH}
                 step={1}
                 value={maxDetailsDraft}
+                onFocus={() => {
+                  maxDetailsFocusedRef.current = true;
+                }}
                 onChange={(e) => {
                   const next = e.target.value;
                   setMaxDetailsDraft(next);
@@ -6957,7 +7014,10 @@ function ParserSettingsModal({
                     }));
                   }
                 }}
-                onBlur={() => commitMaxDetails(maxDetailsDraft)}
+                onBlur={() => {
+                  maxDetailsFocusedRef.current = false;
+                  commitMaxDetails(maxDetailsDraft);
+                }}
               />
             </div>
             <p className="integ-hint">
@@ -6972,7 +7032,14 @@ function ParserSettingsModal({
             label={t(`settings.parsers.field.${f.key}`)}
             password={f.password}
             value={cfg[f.key]}
-            onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
+            onCommit={(v) =>
+              onChange((prev) => {
+                const next = { ...prev };
+                if (v) next[f.key] = v;
+                else delete next[f.key];
+                return next;
+              })
+            }
           />
         ))}
         <p className="integ-hint">{t(meta.cookieHintKey)}</p>
@@ -7025,7 +7092,16 @@ function ParserSettingsModal({
             marginTop: 16,
           }}
         >
-          <button type="button" className="s-btn" onClick={clear}>
+          <button
+            type="button"
+            className="s-btn"
+            disabled={
+              (isXhs && Boolean(authBusy)) ||
+              (!PARSER_FIELDS[parserKey].some((f) => Boolean(cfg[f.key])) &&
+                !(isXhs && (xhsStatus?.signedIn || xhsStatus?.circuitOpen)))
+            }
+            onClick={clear}
+          >
             {t("settings.parsers.clear")}
           </button>
           <button type="button" className="s-btn primary" onClick={onClose}>

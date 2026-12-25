@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   clampXhsMaxDetails,
   defaultParsers,
+  effectiveXhsFetchDetails,
   isParserSourceType,
   PARSER_KEYS,
   PARSER_SOURCE_TYPES,
@@ -73,9 +74,9 @@ describe("parseParsers", () => {
     ).toBeUndefined();
   });
 
-  it("clamps Xiaohongshu maxDetailsPerRefresh to 1–10 and drops invalid types", () => {
-    expect(clampXhsMaxDetails(0)).toBe(1);
-    expect(clampXhsMaxDetails(-5)).toBe(1);
+  it("clamps Xiaohongshu maxDetailsPerRefresh to 0–10 and drops invalid types", () => {
+    expect(clampXhsMaxDetails(0)).toBe(0);
+    expect(clampXhsMaxDetails(-5)).toBe(0);
     expect(clampXhsMaxDetails(25)).toBe(10);
     expect(clampXhsMaxDetails(4.8)).toBe(4);
     expect(clampXhsMaxDetails(Number.NaN)).toBe(
@@ -95,6 +96,37 @@ describe("parseParsers", () => {
     expect(parsed.xiaohongshu.fetchDetails).toBeUndefined();
     expect(parsed.xiaohongshu.maxDetailsPerRefresh).toBe(10);
     expect(parsed.xiaohongshu.extraField).toBe(42);
+    expect(
+      parseParsers(
+        JSON.stringify({
+          xiaohongshu: { enabled: true, maxDetailsPerRefresh: 0 },
+        }),
+      ).xiaohongshu.maxDetailsPerRefresh,
+    ).toBe(0);
+  });
+
+  it("mirrors backend effective_fetch_details semantics", () => {
+    expect(effectiveXhsFetchDetails({ enabled: true })).toBe(false);
+    expect(effectiveXhsFetchDetails({ enabled: true, cookie: "   " })).toBe(
+      false,
+    );
+    expect(
+      effectiveXhsFetchDetails({ enabled: true, cookie: "web_session=abc" }),
+    ).toBe(true);
+    expect(
+      effectiveXhsFetchDetails({
+        enabled: true,
+        cookie: "web_session=abc",
+        fetchDetails: false,
+      }),
+    ).toBe(false);
+    expect(
+      effectiveXhsFetchDetails({ enabled: true, fetchDetails: true }),
+    ).toBe(true);
+    expect(effectiveXhsFetchDetails({ enabled: true }, true)).toBe(true);
+    expect(
+      effectiveXhsFetchDetails({ enabled: true, fetchDetails: false }, true),
+    ).toBe(false);
   });
 
   it("covers every registered parser key", () => {

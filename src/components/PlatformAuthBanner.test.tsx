@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { useToasts } from "../toast";
 import type { PlatformAuthStatus } from "../types";
 import PlatformAuthBanner from "./PlatformAuthBanner";
 
@@ -75,6 +76,7 @@ function renderBanner() {
 describe("PlatformAuthBanner", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
+    useToasts.getState().clear();
     h.listenHandlers.clear();
     h.getPlatformAuthStatus.mockReset().mockResolvedValue(closedStatus);
     h.openXiaohongshuSignin.mockReset().mockResolvedValue(undefined);
@@ -136,6 +138,92 @@ describe("PlatformAuthBanner", () => {
       h.listenHandlers.get("platform-auth-changed")?.({ payload: openStatus });
     });
 
+    await findByRole("alert");
+
+    act(() => {
+      h.listenHandlers.get("xiaohongshu-auth-changed")?.({
+        payload: { signedIn: true, circuitOpen: false },
+      });
+    });
+
+    await waitFor(() => {
+      expect(queryByRole("alert")).toBeNull();
+    });
+  });
+
+  it("ignores stale initial getPlatformAuthStatus response when a live event arrives first", async () => {
+    let resolveInitial!: (value: PlatformAuthStatus) => void;
+    h.getPlatformAuthStatus.mockReturnValueOnce(
+      new Promise<PlatformAuthStatus>((resolve) => {
+        resolveInitial = resolve;
+      }),
+    );
+
+    const { findByRole, queryByRole } = renderBanner();
+
+    await waitFor(() => {
+      expect(h.listenHandlers.has("platform-auth-changed")).toBe(true);
+    });
+
+    // Live event trips breaker before initial fetch resolves.
+    act(() => {
+      h.listenHandlers.get("platform-auth-changed")?.({ payload: openStatus });
+    });
+    await findByRole("alert");
+
+    // Stale closed response resolves later and must NOT hide the banner.
+    await act(async () => {
+      resolveInitial(closedStatus);
+      await Promise.resolve();
+    });
+
+    expect(queryByRole("alert")).not.toBeNull();
+  });
+
+  it("re-enables action buttons and reports errors when verify or reset rejects", async () => {
+    h.getPlatformAuthStatus.mockResolvedValueOnce(openStatus);
+    h.openXiaohongshuSignin.mockRejectedValueOnce(new Error("signin failed"));
+    h.resetPlatformCircuitBreaker.mockRejectedValueOnce(
+      new Error("reset failed"),
+    );
+
+    const { findByRole, getByRole } = renderBanner();
+    await findByRole("alert");
+
+    const verifyBtn = getByRole("button", {
+      name: i18n.t("platformAuth.actions.verifyNow"),
+    }) as HTMLButtonElement;
+    fireEvent.click(verifyBtn);
+    await waitFor(() => {
+      expect(verifyBtn.disabled).toBe(false);
+      expect(
+        useToasts
+          .getState()
+          .toasts.some((t) => t.text.includes("signin failed")),
+      ).toBe(true);
+    });
+
+    const resetBtn = getByRole("button", {
+      name: i18n.t("platformAuth.actions.resetBreaker"),
+    }) as HTMLButtonElement;
+    fireEvent.click(resetBtn);
+    await waitFor(() => {
+      expect(resetBtn.disabled).toBe(false);
+      expect(
+        useToasts
+          .getState()
+          .toasts.some((t) => t.text.includes("reset failed")),
+      ).toBe(true);
+    });
+  });
+
+  it("clears stale reason/error metadata when xiaohongshu-auth-changed closes the breaker", async () => {
+    h.getPlatformAuthStatus.mockResolvedValueOnce(openStatus);
+    const { findByRole, queryByRole } = renderBanner();
+
+    await waitFor(() => {
+      expect(h.listenHandlers.has("xiaohongshu-auth-changed")).toBe(true);
+    });
     await findByRole("alert");
 
     act(() => {

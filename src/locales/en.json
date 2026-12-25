@@ -1382,9 +1382,12 @@
         "altAccountNotice": "Strongly recommended: sign in with a secondary / alt Xiaohongshu account to isolate risk-control impact on your main account.",
         "inAppSignIn": "In-app sign in / Verify",
         "syncCookies": "Sync cookies",
+        "clearAuth": "Clear saved cookie",
+        "clearAuthHint": "Clears the saved cookie and resets the risk-control pause, without signing out of the persistent in-app WebView.",
+        "clearedToast": "Saved Xiaohongshu cookie cleared and pause reset (WebView remains signed in).",
         "fetchDetailsLabel": "Fetch full note details",
-        "maxDetailsLabel": "Max note details per refresh (1–10)",
-        "lowFreqHint": "Low-frequency anti-ban mode: leaving detail fetching off fetches only profile cards (lowest risk). When enabled, Papr caps detail fetches per refresh cycle (default 3, max 10) with randomized delays."
+        "maxDetailsLabel": "Max note details per refresh (0–10)",
+        "lowFreqHint": "Low-frequency anti-ban mode: leaving detail fetching off fetches only profile cards (lowest risk). Defaults to on when a cookie is configured. When enabled, Papr caps detail fetches per refresh cycle (0–10, default 3) with randomized delays."
       },
       "kuaishou": {
         "name": "Kuaishou",
@@ -1418,7 +1421,6 @@
     "platformAuth": {
       "title": "Platform authentication",
       "desc": "Manage persistent in-app sign-in sessions used for authenticated playback and transcript extraction.",
-      "clearAuth": "Clear session",
       "youtube": {
         "title": "YouTube",
         "desc": "Shared with the in-app YouTube player and transcript extractor to avoid bot checks.",
@@ -1428,6 +1430,9 @@
         "signIn": "Sign in",
         "reSignIn": "Re-sign in",
         "switchAccount": "Switch account",
+        "clearAuth": "Reset session flag",
+        "clearAuthHint": "Resets the expired-session / re-auth flag only. Does not sign out of the in-app YouTube WebView.",
+        "clearedToast": "YouTube session flag reset (WebView remains signed in).",
         "reauthAlert": "YouTube rejected the current session during background fetch or transcript extraction. Sign in again to restore access."
       }
     },

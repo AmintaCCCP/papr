@@ -1382,9 +1382,12 @@
         "altAccountNotice": "メインアカウントへのリスク影響を避けるため、サブアカウントでのログインを強く推奨します。",
         "inAppSignIn": "アプリ内でログイン / 認証",
         "syncCookies": "Cookie を同期",
+        "clearAuth": "保存済み Cookie を消去",
+        "clearAuthHint": "保存済み Cookie を削除してリスク制御の一時停止を解除します（アプリ内 WebView のログイン状態は維持されます）。",
+        "clearedToast": "小红书の保存済み Cookie を消去し一時停止を解除しました（WebView のログイン状態は維持）。",
         "fetchDetailsLabel": "ノート詳細を取得",
-        "maxDetailsLabel": "更新ごとの詳細取得上限（1〜10）",
-        "lowFreqHint": "低頻度リスク対策：詳細取得をオフにするとプロフィールカードのみ取得します（最小リスク）。オン時は更新ごとの詳細取得件数を制限（既定 3 件、最大 10 件）し、ランダムな間隔を空けます。"
+        "maxDetailsLabel": "更新ごとの詳細取得上限（0〜10）",
+        "lowFreqHint": "低頻度リスク対策：詳細取得をオフにするとプロフィールカードのみ取得します（最小リスク）。Cookie 設定時の既定はオンです。オン時は更新ごとの詳細取得件数を制限（0〜10 件、既定 3 件）し、ランダムな間隔を空けます。"
       },
       "kuaishou": {
         "name": "快手",
@@ -1418,7 +1421,6 @@
     "platformAuth": {
       "title": "プラットフォーム認証",
       "desc": "動画再生や字幕・全文取得に使われるアプリ内の永続ログインセッションを管理します。",
-      "clearAuth": "ログイン状態を消去",
       "youtube": {
         "title": "YouTube",
         "desc": "アプリ内 YouTube プレーヤーおよび字幕取得とセッションを共有し、ボット確認を抑えます。",
@@ -1428,6 +1430,9 @@
         "signIn": "ログイン",
         "reSignIn": "再ログイン",
         "switchAccount": "アカウント切替",
+        "clearAuth": "セッション状態をリセット",
+        "clearAuthHint": "期限切れ・再認証フラグのみをリセットします。アプリ内 YouTube WebView からはログアウトされません。",
+        "clearedToast": "YouTube のセッション状態をリセットしました（WebView のログイン状態は維持）。",
         "reauthAlert": "バックグラウンド取得または字幕抽出時に YouTube セッションが拒否されました。再度ログインしてください。"
       }
     },

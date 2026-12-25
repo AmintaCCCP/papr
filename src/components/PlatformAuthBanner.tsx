@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { dispatchOpenSettings } from "../lib/settingsNav";
@@ -22,13 +22,17 @@ export default function PlatformAuthBanner() {
   const qc = useQueryClient();
   const [status, setStatus] = useState<PlatformAuthStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const statusVersionRef = useRef(0);
 
   useEffect(() => {
     let alive = true;
+    const initVersion = statusVersionRef.current;
     void api
       .getPlatformAuthStatus("xiaohongshu")
       .then((next) => {
-        if (alive && next) setStatus(next);
+        if (alive && next && statusVersionRef.current === initVersion) {
+          setStatus(next);
+        }
       })
       .catch(() => {});
 
@@ -38,6 +42,7 @@ export default function PlatformAuthBanner() {
     void listen<PlatformAuthChangedPayload>("platform-auth-changed", (e) => {
       if (!alive || !e.payload) return;
       if (e.payload.platform === "xiaohongshu") {
+        statusVersionRef.current += 1;
         setStatus(e.payload);
       }
       qc.invalidateQueries({ queryKey: ["platform-auth-statuses"] });
@@ -52,11 +57,16 @@ export default function PlatformAuthBanner() {
       "xiaohongshu-auth-changed",
       (e) => {
         if (!alive || !e.payload) return;
+        statusVersionRef.current += 1;
+        const circuitOpen = Boolean(e.payload.circuitOpen);
         setStatus((prev) => ({
           ...(prev ?? api.defaultPlatformAuthStatus("xiaohongshu")),
           signedIn: Boolean(e.payload.signedIn),
-          circuitOpen: Boolean(e.payload.circuitOpen),
-          needsReauth: Boolean(e.payload.circuitOpen),
+          circuitOpen,
+          needsReauth: circuitOpen,
+          ...(circuitOpen
+            ? {}
+            : { reason: null, errorCode: null, trippedAt: null }),
         }));
         qc.invalidateQueries({ queryKey: ["platform-auth-statuses"] });
       },
@@ -93,6 +103,7 @@ export default function PlatformAuthBanner() {
     setBusy(true);
     try {
       const next = await api.resetPlatformCircuitBreaker("xiaohongshu");
+      statusVersionRef.current += 1;
       setStatus(next);
       qc.invalidateQueries({ queryKey: ["platform-auth-statuses"] });
     } catch (e) {

@@ -35,12 +35,12 @@ export function isParserSourceType(sourceType: string): boolean {
 
 /** Default per-refresh cap on Xiaohongshu note-detail fetches when enabled. */
 export const XHS_DEFAULT_MAX_DETAILS_PER_REFRESH = 3;
-/** Minimum allowed per-refresh cap on Xiaohongshu note-detail fetches in UI. */
-export const XHS_MIN_DETAILS_PER_REFRESH = 1;
+/** Minimum allowed per-refresh cap on Xiaohongshu note-detail fetches (matches backend 0..=10). */
+export const XHS_MIN_DETAILS_PER_REFRESH = 0;
 /** Maximum allowed per-refresh cap on Xiaohongshu note-detail fetches. */
 export const XHS_MAX_DETAILS_PER_REFRESH = 10;
 
-/** Clamp a Xiaohongshu `maxDetailsPerRefresh` input to an integer in 1–10. */
+/** Clamp a Xiaohongshu `maxDetailsPerRefresh` input to an integer in 0–10. */
 export function clampXhsMaxDetails(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return XHS_DEFAULT_MAX_DETAILS_PER_REFRESH;
@@ -63,14 +63,27 @@ export interface ParserConfig {
    *  browser session. Optional — see the per-parser credential notes. */
   cookie?: string;
   /** Xiaohongshu: whether to fetch full note detail pages in addition to
-   *  profile cards. Defaults safely off in the UI unless explicitly enabled. */
+   *  profile cards. When omitted, mirrors backend `effective_fetch_details()`:
+   *  defaults to `true` when a non-empty cookie is configured, `false` when
+   *  anonymous. */
   fetchDetails?: boolean;
   /** Xiaohongshu: maximum number of note detail pages fetched per refresh
-   *  cycle (1–10, default 3). */
+   *  cycle (0–10, default 3). */
   maxDetailsPerRefresh?: number;
   /** Any other field stored for this parser in the blob is preserved across
    *  a load → save round trip. */
   [field: string]: unknown;
+}
+
+/** Effective Xiaohongshu detail-fetch setting mirroring backend
+ *  `ParserConfig::effective_fetch_details()`. An explicit boolean wins;
+ *  otherwise a non-empty cookie (or active signed-in session) implies `true`. */
+export function effectiveXhsFetchDetails(
+  cfg: ParserConfig,
+  signedIn?: boolean,
+): boolean {
+  if (typeof cfg.fetchDetails === "boolean") return cfg.fetchDetails;
+  return Boolean(cfg.cookie?.trim()) || Boolean(signedIn);
 }
 
 export interface ParsersSettings {
