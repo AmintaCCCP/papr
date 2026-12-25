@@ -762,6 +762,64 @@ describe("HighlightsView", () => {
     );
   });
 
+  it("refuses to reopen a highlight while its save is pending and uses the saved note afterwards", async () => {
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByText("Key design principle"));
+    const textarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Fresh save" } });
+
+    let resolveSave!: () => void;
+    h.updateHighlightNote.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "Fresh save"),
+    );
+
+    // Close the editor, then try to reopen the same highlight mid-save.
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(container.querySelector(".hl-note-input")).toBeNull();
+    fireEvent.click(screen.getByText("Key design principle"));
+    expect(container.querySelector(".hl-note-input")).toBeNull();
+
+    // Once the save lands, the editor opens with the freshly saved note.
+    h.listAllHighlights.mockResolvedValue(
+      SAMPLE_HIGHLIGHTS.map((item) =>
+        item.id === 1 ? { ...item, note: "Fresh save" } : item,
+      ),
+    );
+    resolveSave();
+    await waitFor(() => expect(screen.getByText("Fresh save")).toBeTruthy());
+    fireEvent.click(screen.getByText("Fresh save"));
+    const reopened = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(reopened.value).toBe("Fresh save");
+
+    fireEvent.change(reopened, { target: { value: "Updated again" } });
+    h.updateHighlightNote.mockResolvedValueOnce(undefined);
+    fireEvent.keyDown(reopened, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenLastCalledWith(
+        1,
+        "Updated again",
+      ),
+    );
+    await waitFor(() =>
+      expect(container.querySelector(".hl-note-input")).toBeNull(),
+    );
+  });
+
   it("aligns header count and export targets to dueHighlights in review mode and closes open export menu", async () => {
     const dueItem: HighlightWithArticle = {
       ...SAMPLE_HIGHLIGHTS[0],

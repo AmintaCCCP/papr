@@ -395,6 +395,9 @@ export default function HighlightsView({ onToast }: Props) {
   };
 
   const startEditNote = (hl: HighlightWithArticle) => {
+    // Reopening while a save is in flight would seed the draft with the stale
+    // cached note and could overwrite the value being persisted.
+    if (savingNoteIdsRef.current.has(hl.id)) return;
     noteEditSessionRef.current += 1;
     draftNoteRef.current = hl.note;
     setEditingId(hl.id);
