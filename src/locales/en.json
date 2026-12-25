@@ -1969,6 +1969,8 @@
     "xiaohongshuAuthInvalid": "The Xiaohongshu session was rejected (cookie invalid or expired) — update the cookie in Settings → Parsers, or clear it to stay anonymous.",
     "xiaohongshuAccountUnavailable": "This Xiaohongshu blogger is unavailable (the profile may not exist, be deactivated, or be restricted).",
     "xiaohongshuBlocked": "The request was stopped by Xiaohongshu risk control (rate limiting or a cooldown — anonymous access gets a very small allowance and bounces once it is spent). Without a cookie, paste one in Settings → Parsers for stable access; with one configured, double-check that it is still valid and the profile URL is correct, then retry later.",
+    "xiaohongshuBrowserRuntimeMissing": "Xiaohongshu needs the RSSHub browser runtime (Bun + Patchright), which is not installed. Install it in Settings, then refresh",
+    "xiaohongshuCircuitOpen": "Xiaohongshu paused after a risk-control block. It retries on its own after a while; signing in again also resumes it",
     "xiaohongshuHandleInvalid": "Invalid Xiaohongshu profile URL or user ID (24 hex characters).",
     "kuaishouCaptcha": "Kuaishou refuses anonymous requests (its web signature cannot be reproduced locally). Paste a login cookie in Settings → Parsers (from live.kuaishou.com or www.kuaishou.com alike); or use the Kuaishou route from the RSSHub marketplace (needs the browser engine).",
     "kuaishouAccountUnavailable": "This Kuaishou creator is unavailable (the profile may not exist, be banned, or be restricted).",

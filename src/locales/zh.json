@@ -1969,6 +1969,8 @@
     "xiaohongshuAuthInvalid": "小红书会话已失效（Cookie 无效或过期）——可在 设置 → 解析器 中更新 Cookie，或清除后匿名使用。",
     "xiaohongshuAccountUnavailable": "该小红书博主不可访问（主页可能不存在、已注销或被限制）。",
     "xiaohongshuBlocked": "请求被小红书风控拦截（限流或冷却期内——匿名访问的配额尤其小，用尽后一律拦截）。若尚未配置 Cookie，请到 设置 → 解析器 中粘贴登录 Cookie 后稳定使用；若已配置，请确认 Cookie 仍有效、主页链接无误，稍后重试。",
+    "xiaohongshuBrowserRuntimeMissing": "小红书抓取需要 RSSHub 浏览器版运行时（Bun + Patchright），当前尚未安装。请在设置中安装后刷新",
+    "xiaohongshuCircuitOpen": "小红书因风控拦截暂停抓取，稍后会自动重试；重新登录也可恢复",
     "xiaohongshuHandleInvalid": "无效的小红书博主主页链接或用户 ID（24 位十六进制）。",
     "kuaishouCaptcha": "快手网页端对匿名请求返回风控拦截（其网页签名无法在本地复刻）。请到 设置 → 解析器 中粘贴登录 Cookie（live.kuaishou.com 或 www.kuaishou.com 的均可）；或改用 RSSHub 路由市场的快手路由（需浏览器版引擎）。",
     "kuaishouAccountUnavailable": "该快手创作者不可访问（主页可能不存在、已封禁或被限制）。",

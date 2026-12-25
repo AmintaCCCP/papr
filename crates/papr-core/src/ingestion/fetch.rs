@@ -915,7 +915,9 @@ fn is_allowed_test_loopback(parsed: &url::Url) -> bool {
     set.lock().map(|g| g.contains(&addr)).unwrap_or(false)
 }
 
-fn validate_fetch_url(raw: &str) -> AppResult<url::Url> {
+/// Validate an untrusted fetch target (SSRF guard). Crate-visible so the
+/// authenticated YouTube redirect walker can validate every hop the same way.
+pub(crate) fn validate_fetch_url(raw: &str) -> AppResult<url::Url> {
     if let Ok(parsed) = url::Url::parse(raw) {
         if is_allowed_test_loopback(&parsed) {
             return Ok(parsed);

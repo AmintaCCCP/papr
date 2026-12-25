@@ -116,6 +116,12 @@ fn is_youtube_allowed_cookie_name(name: &str) -> bool {
         )
 }
 
+/// Whether `token` is safe inside a `Cookie` request header: ASCII only, no
+/// cookie delimiter and no line break (mirrors the Xiaohongshu header builder).
+fn is_safe_cookie_token(token: &str) -> bool {
+    token.is_ascii() && !token.contains([';', '\r', '\n'])
+}
+
 fn is_youtube_specific_domain(domain: Option<&str>) -> bool {
     let Some(raw) = domain else {
         return false;
@@ -229,7 +235,15 @@ impl YoutubeAuthContext {
             }
             let name = name.trim();
             let value = value.trim();
-            if name.is_empty() || value.is_empty() || !is_youtube_allowed_cookie_name(name) {
+            if name.is_empty()
+                || value.is_empty()
+                || !is_youtube_allowed_cookie_name(name)
+                // A cookie is a single header token: a delimiter, control
+                // character or non-ASCII byte could smuggle in a second
+                // cookie or header.
+                || !is_safe_cookie_token(name)
+                || !is_safe_cookie_token(value)
+            {
                 continue;
             }
             let yt_specific = is_youtube_specific_domain(domain);
@@ -270,11 +284,14 @@ impl YoutubeAuthContext {
         self.has_auth_session
     }
 
-    pub fn cookie_header(&self) -> &str {
+    /// The raw session cookies, for building the `Cookie` header of an
+    /// authenticated request inside this crate — never for display.
+    pub(crate) fn cookie_header(&self) -> &str {
         &self.cookie_header
     }
 
-    pub fn sapisid(&self) -> Option<&str> {
+    /// The raw SAPISID, for computing `SAPISIDHASH` inside this crate.
+    pub(crate) fn sapisid(&self) -> Option<&str> {
         self.sapisid.as_deref()
     }
 
@@ -283,7 +300,7 @@ impl YoutubeAuthContext {
     }
 
     pub fn sapisidhash_header(&self, origin: &str) -> Option<String> {
-        let sapisid = self.sapisid.as_deref()?;
+        let sapisid = self.sapisid()?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -298,9 +315,18 @@ impl YoutubeAuthContext {
 /// sit under `google.com` (Apps Script, Docs, Mail, …) qualify.
 const YOUTUBE_AUTH_GET_HOSTS: &[&str] = &["youtube.com", "www.youtube.com", "m.youtube.com"];
 
-#[cfg(test)]
+/// Loopback is admitted only in unit tests, where the authenticated flows run
+/// against a mock server; never in a real build.
 fn is_test_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    #[cfg(test)]
+    {
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
+    }
+    #[cfg(not(test))]
+    {
+        let _ = host;
+        false
+    }
 }
 
 /// Whether the authenticated `Cookie` header may be attached to a GET for
@@ -313,14 +339,8 @@ fn can_send_youtube_auth_to_url(raw_url: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
-    if parsed.scheme() == "https" && YOUTUBE_AUTH_GET_HOSTS.contains(&host.as_str()) {
-        return true;
-    }
-    #[cfg(test)]
-    if is_test_loopback_host(&host) {
-        return true;
-    }
-    false
+    (parsed.scheme() == "https" && YOUTUBE_AUTH_GET_HOSTS.contains(&host.as_str()))
+        || is_test_loopback_host(&host)
 }
 
 /// The only endpoint that may receive `Authorization: SAPISIDHASH` (with the
@@ -328,18 +348,11 @@ fn can_send_youtube_auth_to_url(raw_url: &str) -> bool {
 /// Loopback is admitted in unit tests so the authenticated flow can be driven
 /// against a mock server.
 fn innertube_endpoint_accepts_auth(endpoint: &str) -> bool {
-    if endpoint == INNERTUBE_PLAYER_ENDPOINT {
-        return true;
-    }
-    #[cfg(test)]
-    if Url::parse(endpoint)
-        .ok()
-        .and_then(|u| u.host_str().map(is_test_loopback_host))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    false
+    endpoint == INNERTUBE_PLAYER_ENDPOINT
+        || Url::parse(endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(is_test_loopback_host))
+            .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1761,6 +1774,9 @@ async fn get_youtube_url(
 
     let mut current = Url::parse(url)?;
     for _ in 0..5 {
+        // Every hop gets the same untrusted-fetch validation as `fetch::get`:
+        // a redirect must not lead this walker to a non-public host.
+        current = fetch::validate_fetch_url(current.as_str())?;
         let mut req = http.get(current.as_str());
         if let Some(ua) = ctx.user_agent() {
             req = req.header(USER_AGENT, ua);
@@ -4073,6 +4089,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        // The authenticated walker validates every hop like an untrusted
+        // fetch; admit this mock's loopback address.
+        let _loopback = fetch::allow_test_loopback_addr(listener.local_addr().unwrap());
         let base = format!("http://127.0.0.1:{port}");
         let base_srv = base.clone();
 
@@ -4495,6 +4514,97 @@ mod tests {
         assert_eq!(
             youtube_reauth_action(false, Some(err.code_str()), false),
             ReauthAction::None
+        );
+    }
+
+    #[test]
+    fn cookie_entries_with_delimiters_or_non_ascii_are_dropped() {
+        let ctx = YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".youtube.com"), "PREF", "hl=en; SID=smuggled"),
+                (Some(".youtube.com"), "GPS", "a\r\nX-Injected: 1"),
+                (Some(".youtube.com"), "YSC", "café"),
+                (Some(".youtube.com"), "SID", "real_sid"),
+            ],
+            None,
+        )
+        .unwrap();
+        let header = ctx.cookie_header();
+        assert!(header.contains("SID=real_sid"));
+        for smuggled in ["SID=smuggled", "\r", "X-Injected", "PREF", "GPS", "YSC"] {
+            assert!(
+                !header.contains(smuggled),
+                "{header:?} contains {smuggled:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authed_redirect_walker_refuses_a_non_public_hop() {
+        // A 302 to a non-public host: the cookie is withheld, and the walker
+        // must refuse the hop altogether rather than follow it anonymously.
+        let (base, requests) = auth_mock_server(|base, req| {
+            if req.starts_with("GET /start") {
+                let target = base.replacen("127.0.0.1", "0.0.0.0", 1);
+                (
+                    "302 Found",
+                    "text/plain",
+                    String::new(),
+                    Some(format!("Location: {target}/hop-evil\r\n")),
+                )
+            } else {
+                ("200 OK", "text/html", "<html>evil</html>".to_string(), None)
+            }
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let result =
+            get_youtube_url(&http, &format!("{base}/start"), Some(&test_auth_session())).await;
+
+        assert!(
+            result.is_err(),
+            "a hop to a non-public host must be refused: {result:?}"
+        );
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().any(|r| r.starts_with("GET /start")));
+        assert!(
+            requests.iter().all(|r| !r.starts_with("GET /hop-evil")),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn sha1_reference_vectors() {
+        // Digests computed independently with `printf 'a'*n | shasum -a 1`;
+        // the lengths straddle SHA-1's 64-byte block padding boundaries.
+        for (len, digest) in [
+            (0_usize, "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            (3, "7e240de74fb1ed08fa08d38063f6a6a91462a815"),
+            (55, "c1c8bbdc22796e28c0e15163d20899b65621d65a"),
+            (56, "c2db330f6083854c99d4b5bfb6e8f29f201be699"),
+            (63, "03f09f5b158a7a8cdad920bddc29b81c18a551f5"),
+            (64, "0098ba824b5c16427bd7a1122a5a442a25ec644d"),
+            (65, "11655326c708d70319be2610e8a57d9a5b959d3b"),
+            (119, "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56"),
+            (120, "f34c1488385346a55709ba056ddd08280dd4c6d6"),
+            (121, "fa6b5a6f8ac27182f838fe7841ec6d2aef3ade29"),
+            (128, "ad5b3fdbcb526778c2839d2f151ea753995e26a0"),
+            (1_000_000, "34aa973cd4c4daa4f61eeb2bdbad27316534016f"),
+        ] {
+            assert_eq!(sha1_hex(&vec![b'a'; len]), digest, "length {len}");
+        }
+        // SAPISIDHASH hashes the payload `<timestamp> <sapisid> <origin>`.
+        assert_eq!(
+            compute_sapisidhash("my_sapisid_value", "https://www.youtube.com", 1_700_000_000),
+            "SAPISIDHASH 1700000000_ed3d9f788365ee6e9b6c51d61e352e24301ed6c4"
+        );
+        assert_eq!(
+            compute_sapisidhash(
+                "1769000000AbC_123-x/9~",
+                "https://www.youtube.com",
+                1_769_000_000
+            ),
+            "SAPISIDHASH 1769000000_bd8ee5b0eb915560535469bdf7fc120f51d94d8a"
         );
     }
 }

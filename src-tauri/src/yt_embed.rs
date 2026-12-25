@@ -272,15 +272,10 @@ pub fn classify_player_navigation(url: &url::Url) -> PlayerNavigationAction {
 /// domain cookies like `.youtube.com` when queried with `www.youtube.com`.
 /// Reading `webview.cookies()` and matching by domain suffix works reliably
 /// across macOS, Windows, and Linux.
+/// One implementation lives in `papr_core::youtube` (the authenticated
+/// transcript flow uses the same domain rule).
 pub fn is_youtube_or_google_cookie_domain(domain: Option<&str>) -> bool {
-    let Some(raw) = domain else {
-        return false;
-    };
-    let normalized = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    normalized == "youtube.com"
-        || normalized.ends_with(".youtube.com")
-        || normalized == "google.com"
-        || normalized.ends_with(".google.com")
+    papr_core::youtube::is_youtube_or_google_cookie_domain(domain)
 }
 
 /// Check whether a list of `(cookie_name, cookie_value)` pairs contains an
