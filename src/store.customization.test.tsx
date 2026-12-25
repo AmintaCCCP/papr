@@ -94,6 +94,24 @@ import App from "./App";
 import CommandPalette from "./components/CommandPalette";
 import SettingsDialog from "./components/SettingsDialog";
 
+// Walk from the active `localStorage` instance up its prototype chain to find
+// the object that actually owns `setItem`. Works across jsdom/Node Storage and
+// the plain-object shim installed by `src/test/setup.ts`.
+function spyOnLocalStorageSetItem() {
+  let target: object | null = localStorage;
+  while (target) {
+    const desc = Object.getOwnPropertyDescriptor(target, "setItem");
+    if (
+      desc &&
+      (typeof desc.value === "function" || typeof desc.get === "function")
+    ) {
+      return vi.spyOn(target as Storage, "setItem");
+    }
+    target = Object.getPrototypeOf(target);
+  }
+  return vi.spyOn(localStorage, "setItem");
+}
+
 describe("custom shortcuts & custom CSS store and UI", () => {
   beforeEach(async () => {
     localStorage.clear();
@@ -149,11 +167,9 @@ describe("custom shortcuts & custom CSS store and UI", () => {
     // Previous valid CSS remains intact
     expect(useUi.getState().customCss).toBe("body { opacity: 0.99; }");
 
-    const setItemSpy = vi
-      .spyOn(Storage.prototype, "setItem")
-      .mockImplementation(() => {
-        throw new DOMException("QuotaExceededError");
-      });
+    const setItemSpy = spyOnLocalStorageSetItem().mockImplementation(() => {
+      throw new DOMException("QuotaExceededError");
+    });
     expect(useUi.getState().setCustomCss("body { color: inherit; }")).toEqual({
       ok: false,
       reason: "storage-error",
