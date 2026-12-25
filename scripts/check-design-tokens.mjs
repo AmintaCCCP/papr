@@ -461,7 +461,12 @@ function walkCssFiles(dir, excludePath) {
       const full = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
         visit(full);
-      } else if (entry.name.endsWith(".css")) {
+      } else if (
+        entry.name.endsWith(".css") &&
+        (entry.isFile() ||
+          (entry.isSymbolicLink() &&
+            fs.statSync(full, { throwIfNoEntry: false })?.isFile() === true))
+      ) {
         if (excluded && normalizePathForComparison(full) === excluded) {
           continue;
         }
