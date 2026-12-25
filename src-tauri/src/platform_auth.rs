@@ -380,8 +380,10 @@ async fn persist_xhs_cookie_sync(
                 parsers::set_parser_cookie(conn, parsers::XIAOHONGSHU, Some(header))?;
                 let mut xhs_state = XhsState::load(conn);
                 xhs_state.mark_cookie_updated();
-                if clear_breaker_on_sync {
-                    xhs_state.clear_circuit_breaker();
+                if clear_breaker_on_sync && xhs_state.clear_circuit_breaker() {
+                    // The breaker just closed: a feed the trip left in backoff
+                    // or auto-paused must be pollable again right away.
+                    let _ = db::recover_xiaohongshu_feeds(conn);
                 }
                 xhs_state.save(conn);
             }
@@ -414,6 +416,13 @@ pub async fn record_xhs_circuit_trip(
     emit_platform_auth_changed(app, status);
 }
 
+/// Whether a background refresh needs the (blocking) webview cookie read to
+/// report the Xiaohongshu breaker: only when it was closed before the cycle
+/// and is open now. A closed breaker never touches the webview.
+fn xhs_status_needs_webview_read(was_open_before: bool, circuit_open_now: bool) -> bool {
+    !was_open_before && circuit_open_now
+}
+
 /// Emit `platform-auth-changed` if a background refresh tripped the
 /// Xiaohongshu circuit breaker.
 pub async fn emit_xhs_status_if_newly_tripped(
@@ -424,14 +433,21 @@ pub async fn emit_xhs_status_if_newly_tripped(
     if was_open_before {
         return;
     }
+    // Cheap DB check first: the webview cookie read blocks the main thread,
+    // so it is only worth its cost when the breaker really tripped.
+    let circuit_open_now = state
+        .db
+        .read(|conn| XhsState::load(conn).is_circuit_open())
+        .await;
+    if !xhs_status_needs_webview_read(was_open_before, circuit_open_now) {
+        return;
+    }
     let (_, webview_signed_in) = read_xhs_cookies_from_webview(app);
     let status = state
         .db
         .read(move |conn| build_xhs_status(conn, webview_signed_in))
         .await;
-    if status.circuit_open {
-        emit_platform_auth_changed(app, status);
-    }
+    emit_platform_auth_changed(app, status);
 }
 
 /// Mark YouTube as needing re-authentication (e.g. after an authenticated
@@ -510,6 +526,23 @@ pub fn on_youtube_auth_changed(app: &AppHandle, signed_in: bool, session_verifie
 }
 
 /* ── Xiaohongshu in-app sign-in / verification window ────────────────── */
+
+/// Decide which Xiaohongshu cookie header a sign-in-window close persists.
+/// A window closed without a session only holds an anonymous jar (`a1`,
+/// `webId`): it must never replace a stored `web_session`. An explicit
+/// [`sync_platform_cookies`] bypasses this and always takes the webview jar.
+fn cookie_header_after_window_close(
+    stored: Option<&str>,
+    webview: Option<&str>,
+    signed_in: bool,
+) -> Option<String> {
+    let webview = webview.map(str::trim).filter(|c| !c.is_empty())?;
+    if signed_in || !stored.is_some_and(|c| c.contains("web_session=")) {
+        Some(webview.to_string())
+    } else {
+        None
+    }
+}
 
 /// Open (or focus) the dedicated in-app Xiaohongshu sign-in / captcha
 /// verification window sharing Papr's persistent WebView cookie store.
@@ -623,8 +656,17 @@ pub async fn open_xiaohongshu_signin(
         if matches!(event, WindowEvent::Destroyed) && !handled_close.swap(true, Ordering::SeqCst) {
             let app_task = app_close.clone();
             tauri::async_runtime::spawn(async move {
-                let (cookie_header, signed_in) = read_xhs_cookies_from_webview(&app_task);
+                let (webview_cookie, signed_in) = read_xhs_cookies_from_webview(&app_task);
                 let state = app_task.state::<AppState>();
+                let stored = state
+                    .db
+                    .read(|conn| parsers::cookie_credentials(conn, parsers::XIAOHONGSHU))
+                    .await;
+                let cookie_header = cookie_header_after_window_close(
+                    stored.as_deref(),
+                    webview_cookie.as_deref(),
+                    signed_in,
+                );
                 // Clear the breaker on window close if we have a session cookie
                 // OR if the user explicitly opened the window while tripped.
                 let clear_breaker = signed_in || was_circuit_open;
@@ -704,7 +746,9 @@ pub async fn clear_platform_auth(
                 .write(|conn| -> AppResult<PlatformAuthStatus> {
                     parsers::set_parser_cookie(conn, parsers::XIAOHONGSHU, None)?;
                     let mut xhs_state = XhsState::load(conn);
-                    xhs_state.clear_circuit_breaker();
+                    if xhs_state.clear_circuit_breaker() {
+                        let _ = db::recover_xiaohongshu_feeds(conn);
+                    }
                     xhs_state.cookie_updated_at = None;
                     xhs_state.save(conn);
                     Ok(build_xhs_status(conn, false))
@@ -744,7 +788,12 @@ pub async fn reset_platform_circuit_breaker(
                 .db
                 .write(move |conn| {
                     let mut xhs_state = XhsState::load(conn);
-                    xhs_state.clear_circuit_breaker();
+                    // A reset is meant to resume polling: the breaker closes
+                    // and a feed the trip left in backoff or auto-paused is
+                    // due again right away.
+                    if xhs_state.clear_circuit_breaker() {
+                        let _ = db::recover_xiaohongshu_feeds(conn);
+                    }
                     xhs_state.save(conn);
                     build_xhs_status(conn, webview_signed_in)
                 })
@@ -893,5 +942,39 @@ mod tests {
         assert!(!youtube_auth_event_clears_reauth(false, false));
         assert!(!youtube_auth_event_clears_reauth(false, true));
         assert!(youtube_auth_event_clears_reauth(true, true));
+    }
+
+    #[test]
+    fn xhs_status_reads_the_webview_only_for_a_new_trip() {
+        assert!(!xhs_status_needs_webview_read(false, false));
+        assert!(!xhs_status_needs_webview_read(true, true));
+        assert!(!xhs_status_needs_webview_read(true, false));
+        assert!(xhs_status_needs_webview_read(false, true));
+    }
+
+    #[test]
+    fn xhs_window_close_never_replaces_a_stored_session_with_an_anonymous_jar() {
+        let stored = "a1=old; webId=old; web_session=valid";
+        // Closed without signing in: the anonymous jar must not win.
+        assert_eq!(
+            cookie_header_after_window_close(Some(stored), Some("a1=x; webId=y"), false),
+            None
+        );
+        // Signed in: the webview session replaces the stored cookie.
+        assert_eq!(
+            cookie_header_after_window_close(Some(stored), Some("a1=x; web_session=fresh"), true)
+                .as_deref(),
+            Some("a1=x; web_session=fresh")
+        );
+        // Nothing to read from the webview: keep whatever is stored.
+        assert_eq!(
+            cookie_header_after_window_close(Some(stored), None, true),
+            None
+        );
+        // Anonymous user (no stored session): anonymous cookies are still kept.
+        assert_eq!(
+            cookie_header_after_window_close(None, Some(" a1=x; webId=y "), false).as_deref(),
+            Some("a1=x; webId=y")
+        );
     }
 }

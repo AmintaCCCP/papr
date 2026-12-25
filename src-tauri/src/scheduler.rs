@@ -182,8 +182,6 @@ pub async fn refresh_all(
     )
     .await?;
 
-    crate::platform_auth::emit_xhs_status_if_newly_tripped(app, &state, xhs_circuit_before).await;
-
     // The refresh finished: the total emit below supersedes anything still
     // pending, so a trailing timer that has not run yet must not fire.
     {
@@ -198,6 +196,10 @@ pub async fn refresh_all(
     if !summary.ran {
         return Ok(0);
     }
+
+    // A cycle that tripped the Xiaohongshu breaker always ran, so reporting
+    // it after the idle exit is enough — an idle tick never pays for it.
+    crate::platform_auth::emit_xhs_status_if_newly_tripped(app, &state, xhs_circuit_before).await;
 
     let total_new = summary.new_articles;
     let _ = app.emit("feeds-updated", total_new);

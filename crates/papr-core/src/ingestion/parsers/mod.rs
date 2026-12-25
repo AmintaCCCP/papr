@@ -44,9 +44,6 @@ pub fn is_parser_source_type(source_type: &str) -> bool {
         || source_type == SourceType::Kuaishou.as_str()
 }
 
-/// Default value for Xiaohongshu note-detail fetching: off by default so
-/// routine refreshes stay on profile cards unless the user opts in.
-pub const DEFAULT_XHS_FETCH_DETAILS: bool = false;
 /// Default per-refresh cap on Xiaohongshu note-detail fetches when enabled.
 pub const DEFAULT_XHS_MAX_DETAILS_PER_REFRESH: usize = 3;
 /// Hard upper bound on Xiaohongshu note-detail fetches per refresh cycle.
@@ -72,20 +69,28 @@ pub struct ParserConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cookie: Option<String>,
     /// Xiaohongshu: whether to fetch full note detail pages in addition to
-    /// profile cards. Defaults to `false` for anti-risk-control safety.
+    /// profile cards. When absent it follows the cookie — on for a signed-in
+    /// session, off for anonymous use (see [`Self::effective_fetch_details`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_details: Option<bool>,
     /// Xiaohongshu: maximum number of note detail pages fetched in a single
-    /// refresh cycle when `fetch_details` is enabled. Defaults to 3 and is
+    /// refresh cycle when detail fetching is enabled. Defaults to 3 and is
     /// clamped to `0..=10`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_details_per_refresh: Option<usize>,
 }
 
 impl ParserConfig {
-    /// Effective Xiaohongshu detail-fetch toggle (defaults to `false`).
+    /// Effective Xiaohongshu detail-fetch toggle. An explicit setting wins;
+    /// absent, a configured cookie means the user is in signed-in mode —
+    /// whose whole point is full note detail — while anonymous use stays on
+    /// profile cards.
     pub fn effective_fetch_details(&self) -> bool {
-        self.fetch_details.unwrap_or(DEFAULT_XHS_FETCH_DETAILS)
+        self.fetch_details.unwrap_or_else(|| {
+            self.cookie
+                .as_deref()
+                .is_some_and(|cookie| !cookie.trim().is_empty())
+        })
     }
 
     /// Effective per-refresh Xiaohongshu detail-fetch cap (defaults to 3,
@@ -346,11 +351,32 @@ mod tests {
             settings.xiaohongshu.cookie.as_deref(),
             Some("web_session=abc")
         );
-        assert!(!settings.xiaohongshu.effective_fetch_details());
+        // Frontend-shaped blob: no `fetchDetails`, but a cookie is configured
+        // — signed-in mode fetches note details, as it did before the field
+        // existed (the lower cap and throttles still apply).
+        assert!(settings.xiaohongshu.effective_fetch_details());
         assert_eq!(
             settings.xiaohongshu.effective_max_details_per_refresh(),
             DEFAULT_XHS_MAX_DETAILS_PER_REFRESH
         );
+
+        // An explicit `false` keeps a signed-in session on profile cards.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"cookie":"web_session=abc","fetchDetails":false}}"#,
+        )
+        .unwrap();
+        assert!(!load_settings(&conn).xiaohongshu.effective_fetch_details());
+
+        // Anonymous use stays on profile cards.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"cookie":"   "}}"#,
+        )
+        .unwrap();
+        assert!(!load_settings(&conn).xiaohongshu.effective_fetch_details());
 
         // Explicit values are respected and upper-clamped to MAX_XHS_DETAILS_HARD_CAP.
         db::set_setting(

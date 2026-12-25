@@ -1179,8 +1179,11 @@ pub async fn fetch_note_detail_with_browser(
 /* ── pending-detail & circuit-breaker state ──────────────────────────── */
 
 /// Platform-level Xiaohongshu risk-control circuit breaker persisted inside
-/// [`XhsState`]. When tripped, background polling pauses immediately until the
-/// user completes in-app verification or resets the breaker manually.
+/// [`XhsState`]. When tripped, background polling pauses immediately. It
+/// recovers on its own: after a cooldown a single feed is polled as a
+/// half-open probe — a clean probe closes it, a failed one backs off
+/// exponentially — and the user can still complete in-app verification or
+/// reset it sooner.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct XhsCircuitBreaker {
@@ -1191,6 +1194,37 @@ pub struct XhsCircuitBreaker {
     pub reason: String,
     /// RFC 3339 UTC timestamp when the breaker tripped.
     pub tripped_at: String,
+    /// Consecutive half-open probes that failed; drives the exponential
+    /// backoff between probes.
+    pub probe_failures: u32,
+    /// Earliest instant (RFC 3339 UTC) a half-open probe may run again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_probe_at: Option<String>,
+}
+
+/// Wait before the first half-open probe of a tripped breaker.
+pub const CIRCUIT_PROBE_COOLDOWN: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+/// Upper bound on the exponential backoff between failed half-open probes.
+pub const CIRCUIT_PROBE_MAX_COOLDOWN: chrono::TimeDelta = chrono::TimeDelta::hours(6);
+
+/// Backoff before the next half-open probe: the base cooldown, doubling per
+/// failed probe and capped, so a tripped breaker always recovers on its own
+/// without hammering a risk-control wall.
+pub fn circuit_probe_cooldown(probe_failures: u32) -> chrono::TimeDelta {
+    CIRCUIT_PROBE_COOLDOWN
+        .checked_mul(1_i32 << probe_failures.min(16))
+        .unwrap_or(CIRCUIT_PROBE_MAX_COOLDOWN)
+        .min(CIRCUIT_PROBE_MAX_COOLDOWN)
+}
+
+fn parse_rfc3339(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+fn rfc3339_after(now: chrono::DateTime<chrono::Utc>, delay: chrono::TimeDelta) -> String {
+    (now + delay).to_rfc3339()
 }
 
 /// One note whose card was ingested but whose detail page has not been
@@ -1248,14 +1282,67 @@ impl XhsState {
     }
 
     /// Trip the platform-level circuit breaker with a structured code and
-    /// safe diagnostic reason.
+    /// safe diagnostic reason. A trip while the breaker is already open is a
+    /// failed half-open probe: the next probe backs off exponentially.
     pub fn trip_circuit_breaker(&mut self, code: &str, reason: impl Into<String>) {
+        let now = chrono::Utc::now();
+        let probe_failures = if self.is_circuit_open() {
+            self.circuit_breaker
+                .as_ref()
+                .map_or(0, |cb| cb.probe_failures)
+                .saturating_add(1)
+        } else {
+            0
+        };
         self.circuit_breaker = Some(XhsCircuitBreaker {
             tripped: true,
             code: code.to_string(),
             reason: reason.into(),
-            tripped_at: chrono::Utc::now().to_rfc3339(),
+            tripped_at: now.to_rfc3339(),
+            probe_failures,
+            next_probe_at: Some(rfc3339_after(now, circuit_probe_cooldown(probe_failures))),
         });
+    }
+
+    /// Whether the open breaker has waited out its cooldown, so the next poll
+    /// may run a single half-open probe.
+    pub fn circuit_probe_due(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let Some(cb) = self.circuit_breaker.as_ref().filter(|cb| cb.tripped) else {
+            return false;
+        };
+        // Breakers persisted before probe state existed count from the trip.
+        let earliest = cb
+            .next_probe_at
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .or_else(|| {
+                parse_rfc3339(&cb.tripped_at).map(|t| t + circuit_probe_cooldown(cb.probe_failures))
+            });
+        earliest.is_some_and(|t| t <= now)
+    }
+
+    /// The half-open probe is starting: whatever happens to this process, the
+    /// next probe is a full cooldown away, so no trigger (background poll or
+    /// manual refresh) can probe twice within one window.
+    pub fn begin_circuit_probe(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        if let Some(cb) = self.circuit_breaker.as_mut() {
+            cb.next_probe_at = Some(rfc3339_after(
+                now,
+                circuit_probe_cooldown(cb.probe_failures),
+            ));
+        }
+    }
+
+    /// The half-open probe failed for a reason that is not itself a
+    /// risk-control trip (e.g. a transport error): stay open and back off.
+    pub fn fail_circuit_probe(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        if let Some(cb) = self.circuit_breaker.as_mut() {
+            cb.probe_failures = cb.probe_failures.saturating_add(1);
+            cb.next_probe_at = Some(rfc3339_after(
+                now,
+                circuit_probe_cooldown(cb.probe_failures),
+            ));
+        }
     }
 
     /// Clear the circuit breaker. Returns `true` if it was previously open.
@@ -1937,5 +2024,62 @@ mod tests {
         let doc = parse_browser_runner_stdout(raw).unwrap();
         assert_eq!(doc.status, 200);
         assert_eq!(doc.final_url, "https://www.xiaohongshu.com/explore");
+    }
+
+    #[test]
+    fn circuit_breaker_recovers_via_cooldown_half_open_probe_and_backoff() {
+        use chrono::TimeDelta;
+        let now = chrono::Utc::now();
+        let mut st = XhsState::default();
+        assert!(!st.circuit_probe_due(now));
+
+        st.trip_circuit_breaker(CODE_BLOCKED, "slider captcha");
+        assert!(st.is_circuit_open());
+        // Not before the cooldown has elapsed, due right after it.
+        assert!(!st.circuit_probe_due(now + TimeDelta::minutes(14)));
+        assert!(st.circuit_probe_due(now + TimeDelta::minutes(16)));
+
+        // Starting the probe reserves the whole window: whatever happens to
+        // the process, no second probe follows within one cooldown.
+        let probe_at = now + TimeDelta::minutes(16);
+        st.begin_circuit_probe(probe_at);
+        assert!(!st.circuit_probe_due(probe_at + TimeDelta::minutes(14)));
+        assert!(st.circuit_probe_due(probe_at + TimeDelta::minutes(16)));
+
+        // A failed probe (non risk-control) doubles the wait.
+        let failed_at = probe_at + TimeDelta::minutes(16);
+        st.fail_circuit_probe(failed_at);
+        assert!(!st.circuit_probe_due(failed_at + TimeDelta::minutes(29)));
+        assert!(st.circuit_probe_due(failed_at + TimeDelta::minutes(31)));
+
+        // A risk-control trip while already open is a failed probe as well.
+        st.trip_circuit_breaker(CODE_BLOCKED, "captcha again");
+        assert_eq!(
+            st.circuit_breaker.as_ref().map(|cb| cb.probe_failures),
+            Some(2)
+        );
+        assert!(!st.circuit_probe_due(chrono::Utc::now() + TimeDelta::minutes(59)));
+        assert!(st.circuit_probe_due(chrono::Utc::now() + TimeDelta::minutes(61)));
+
+        // The backoff is capped.
+        assert_eq!(circuit_probe_cooldown(40), CIRCUIT_PROBE_MAX_COOLDOWN);
+
+        // Breakers persisted before probe state existed count from the trip.
+        let legacy = XhsState {
+            circuit_breaker: Some(XhsCircuitBreaker {
+                tripped: true,
+                code: CODE_BLOCKED.into(),
+                reason: "old trip".into(),
+                tripped_at: (chrono::Utc::now() - TimeDelta::hours(2)).to_rfc3339(),
+                probe_failures: 0,
+                next_probe_at: None,
+            }),
+            ..Default::default()
+        };
+        assert!(legacy.circuit_probe_due(chrono::Utc::now()));
+
+        // Closed: never due again.
+        assert!(st.clear_circuit_breaker());
+        assert!(!st.circuit_probe_due(now + TimeDelta::days(30)));
     }
 }

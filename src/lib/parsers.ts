@@ -44,6 +44,10 @@ export interface ParserConfig {
   /** Xiaohongshu / Kuaishou: the pasted `Cookie` header from a logged-in
    *  browser session. Optional — see the per-parser credential notes. */
   cookie?: string;
+  /** Any other field stored for this parser in the blob — e.g. Xiaohongshu's
+   *  `fetchDetails` / `maxDetailsPerRefresh`, which the Rust side reads but
+   *  this UI does not edit — is preserved across a load → save round trip. */
+  [field: string]: unknown;
 }
 
 export interface ParsersSettings {
@@ -141,7 +145,10 @@ export function parseParsers(raw: unknown): ParsersSettings {
     const rawCfg = (obj as Record<string, unknown>)[key];
     if (typeof rawCfg !== "object" || rawCfg === null) continue;
     const cfg = rawCfg as Record<string, unknown>;
+    // Spread first so fields this model does not own survive; the fields it
+    // does own are then normalised on top.
     out[key] = {
+      ...cfg,
       enabled: cfg.enabled === true,
       authToken: cleanStr(cfg.authToken),
       ct0: cleanStr(cfg.ct0),
