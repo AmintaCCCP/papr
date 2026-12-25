@@ -139,16 +139,16 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response) -> AppResult<Vec<u8
     Ok(buf)
 }
 
-/// Parse a proxy URL, permitting only `http` and `https` schemes.
+/// Parse a proxy URL, permitting `http`, `https`, `socks5`, and `socks5h`
+/// schemes.
 ///
-/// Reqwest's `socks` feature is not enabled here (a future change / #246 can
-/// extend this allowlist to `socks5`/`socks5h` once that feature is enabled).
 /// Checking the scheme explicitly prevents `reqwest::Proxy::all` from silently
-/// accepting unsupported schemes (such as `ftp://` or `socks5://`), which
-/// would otherwise skip DNS pinning and fail later at request time.
-fn parse_validated_proxy(raw: &str) -> Option<reqwest::Proxy> {
+/// accepting unsupported schemes (such as `ftp://`, `file://`, `socks4://`, or
+/// `socks4a://`), which would otherwise skip DNS pinning and fail later at
+/// request time.
+pub(crate) fn parse_validated_proxy(raw: &str) -> Option<reqwest::Proxy> {
     let parsed = url::Url::parse(raw).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
         return None;
     }
     parsed.host_str()?;
@@ -2231,12 +2231,12 @@ location.replace('/real?a=1')</script></html>";
             Some("http://127.0.0.1:7890".to_string())
         );
 
-        // Unsupported proxy schemes (e.g. `ftp://`, `socks5://`, `socks5h://`)
-        // must be rejected so they cannot silently disable DNS pinning.
+        // Unsupported proxy schemes must be rejected so they cannot silently
+        // disable DNS pinning.
         for bad_proxy in [
             "ftp://127.0.0.1:7890",
-            "socks5://127.0.0.1:7890",
-            "socks5h://127.0.0.1:7890",
+            "socks4://127.0.0.1:7890",
+            "socks4a://127.0.0.1:7890",
             "file:///tmp/proxy",
             "http:///",
         ] {
@@ -2256,18 +2256,30 @@ location.replace('/real?a=1')</script></html>";
             );
         }
 
-        // Valid `https://` proxy URLs remain accepted.
-        assert_eq!(
-            super::effective_proxy_url_with_env(
-                &https_tme,
-                "https://proxy.example.com:8443",
-                |_| { None }
-            ),
-            Some("https://proxy.example.com:8443".to_string())
-        );
+        // Valid `https://`, `socks5://`, and `socks5h://` proxy URLs are accepted.
+        for good_proxy in [
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:7890",
+            "socks5h://127.0.0.1:7890",
+        ] {
+            let good_env = |k: &str| match k {
+                "ALL_PROXY" => Some(good_proxy.to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                super::effective_proxy_url_with_env(&https_tme, "system", good_env),
+                Some(good_proxy.to_string()),
+                "supported env proxy {good_proxy} must be accepted"
+            );
+            assert_eq!(
+                super::effective_proxy_url_with_env(&https_tme, good_proxy, |_| None),
+                Some(good_proxy.to_string()),
+                "supported explicit proxy {good_proxy} must be accepted"
+            );
+        }
 
         // Errors from `build_proxied_public_client` must not echo credentials.
-        let err = super::build_proxied_public_client("socks5://user:supersecret@127.0.0.1:7890")
+        let err = super::build_proxied_public_client("ftp://user:supersecret@127.0.0.1:7890")
             .unwrap_err()
             .to_string();
         assert!(

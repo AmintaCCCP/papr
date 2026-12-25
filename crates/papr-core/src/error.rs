@@ -102,22 +102,25 @@ const URL_SCHEMES: &[&str] = &[
 /// Strip credentials (`username:password@`), query strings (`?...`), and
 /// fragments (`#...`) from any HTTP/SOCKS URL embedded in `text`.
 fn sanitize_urls_in_message(text: &str) -> String {
+    // `to_ascii_lowercase` preserves exact byte length and UTF-8 char
+    // boundaries because only ASCII bytes (`A`–`Z`) are modified.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
 
     while cursor < text.len() {
-        let rest = &text[cursor..];
+        let rest_lower = &lower[cursor..];
         let next_match = URL_SCHEMES
             .iter()
-            .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, *scheme)))
+            .filter_map(|scheme| rest_lower.find(scheme).map(|pos| (pos, *scheme)))
             .min_by_key(|(pos, _)| *pos);
 
         let Some((rel_pos, scheme)) = next_match else {
-            out.push_str(rest);
+            out.push_str(&text[cursor..]);
             break;
         };
 
-        out.push_str(&rest[..rel_pos]);
+        out.push_str(&text[cursor..cursor + rel_pos]);
         let url_start = cursor + rel_pos;
         let tail = &text[url_start..];
         let mut raw_end = tail
@@ -209,7 +212,15 @@ pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
         current = e.source();
     }
 
-    truncate_chars(&parts.join(": "), MAX_HTTP_ERROR_CHARS)
+    let mut joined = parts.join(": ");
+    if joined.chars().count() > MAX_HTTP_ERROR_CHARS && parts.len() > 1 {
+        let first_cap = MAX_HTTP_ERROR_CHARS / 2;
+        if parts[0].chars().count() > first_cap {
+            parts[0] = truncate_chars(&parts[0], first_cap);
+            joined = parts.join(": ");
+        }
+    }
+    truncate_chars(&joined, MAX_HTTP_ERROR_CHARS)
 }
 
 impl From<anyhow::Error> for AppError {
@@ -347,5 +358,48 @@ mod tests {
         let formatted = format_error_chain(&err);
         assert_eq!(formatted.chars().count(), MAX_HTTP_ERROR_CHARS);
         assert!(formatted.ends_with('…'));
+    }
+
+    #[test]
+    fn format_error_chain_sanitizes_uppercase_and_utf8_surrounded_urls() {
+        let err = TestChainError::new(
+            "请求失败 HTTPS://alice:secret@host.example/path?token=abc#frag 中文",
+            Some(TestChainError::new(
+                "代理连接失败 SOCKS5H://bob:secret2@127.0.0.1:1080?auth=1",
+                None,
+            )),
+        );
+
+        let formatted = format_error_chain(&err);
+        assert!(
+            !formatted.contains("alice")
+                && !formatted.contains("secret")
+                && !formatted.contains("token=abc")
+                && !formatted.contains("#frag")
+                && !formatted.contains("bob")
+                && !formatted.contains("secret2")
+                && !formatted.contains("auth=1"),
+            "uppercase URL credentials or query leaked: {formatted}"
+        );
+        assert!(formatted.contains("https://host.example/path"));
+        assert!(formatted.contains("socks5h://127.0.0.1:1080"));
+        assert!(formatted.contains("请求失败"));
+        assert!(formatted.contains("中文"));
+    }
+
+    #[test]
+    fn format_error_chain_preserves_root_cause_when_outer_url_is_long() {
+        let long_path = "a".repeat(MAX_HTTP_ERROR_CHARS + 50);
+        let err = TestChainError::new(
+            format!("error sending request for url (https://cdn.example.com/{long_path})"),
+            Some(TestChainError::new("dns error: connection refused", None)),
+        );
+
+        let formatted = format_error_chain(&err);
+        assert!(formatted.chars().count() <= MAX_HTTP_ERROR_CHARS);
+        assert!(
+            formatted.contains("dns error: connection refused"),
+            "root cause must not be crowded out: {formatted}"
+        );
     }
 }

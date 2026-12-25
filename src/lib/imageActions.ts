@@ -135,22 +135,70 @@ async function resolveBlobUrlForTauri(url: string): Promise<string> {
   return blobToDataUrl(blob);
 }
 
+/** Upper bound on web fallback image downloads (25 MiB), matching Rust `MAX_IMAGE_BYTES`. */
+const MAX_WEB_IMAGE_BYTES = 25 * 1024 * 1024;
+
+function isAllowedImageMime(mime: string | null | undefined): boolean {
+  if (!mime) return true;
+  const base = mime.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base) return true;
+  return base.startsWith("image/");
+}
+
+function parseContentLength(
+  headerValue: string | null | undefined,
+): number | null {
+  if (!headerValue) return null;
+  const n = Number(headerValue.trim());
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 async function fetchImageBlobWeb(
   url: string,
   displaySrc?: string,
 ): Promise<Blob> {
   const candidates = Array.from(
-    new Set([displaySrc, url].filter((u): u is string => Boolean(u?.trim()))),
+    new Set(
+      [displaySrc, url].filter(
+        (u): u is string =>
+          typeof u === "string" &&
+          u.trim().length > 0 &&
+          isActionableImageUrl(u),
+      ),
+    ),
   );
+  if (candidates.length === 0) {
+    throw { code: "badImageUrl" };
+  }
   let lastErr: unknown = null;
   for (const candidate of candidates) {
     try {
-      const resp = await fetch(candidate);
+      const resp = await fetch(candidate, { credentials: "omit" });
       if (!resp.ok) {
         lastErr = new Error(`HTTP ${resp.status}`);
         continue;
       }
+      const contentLength = parseContentLength(
+        resp.headers?.get("content-length"),
+      );
+      if (contentLength !== null && contentLength > MAX_WEB_IMAGE_BYTES) {
+        lastErr = { code: "imageTooLarge" };
+        continue;
+      }
+      const contentType = resp.headers?.get("content-type");
+      if (!isAllowedImageMime(contentType)) {
+        lastErr = { code: "badImageUrl" };
+        continue;
+      }
       const blob = await resp.blob();
+      if (blob.size > MAX_WEB_IMAGE_BYTES) {
+        lastErr = { code: "imageTooLarge" };
+        continue;
+      }
+      if (!isAllowedImageMime(blob.type)) {
+        lastErr = { code: "badImageUrl" };
+        continue;
+      }
       if (blob.size > 0) return blob;
     } catch (e) {
       lastErr = e;
@@ -206,7 +254,14 @@ async function rasterizeImageUrlToPngDataUrl(
     throw { code: "imageDecodeFailed" };
   }
   const candidates = Array.from(
-    new Set([displaySrc, url].filter((u): u is string => Boolean(u?.trim()))),
+    new Set(
+      [displaySrc, url].filter(
+        (u): u is string =>
+          typeof u === "string" &&
+          u.trim().length > 0 &&
+          isActionableImageUrl(u),
+      ),
+    ),
   );
   let lastErr: unknown = null;
   for (const src of candidates) {
@@ -263,17 +318,14 @@ async function rasterizeImageUrlToPngDataUrl(
   }
 }
 
-const NON_FALLBACK_COPY_ERROR_CODES = new Set([
-  "badImageUrl",
-  "imageTooLarge",
-  "imageCopyFailed",
-]);
+const FALLBACK_COPY_ERROR_CODES = new Set(["imageDecodeFailed", "network"]);
 
 /** Copy an article image bitmap to the clipboard.
  *  - Desktop (Tauri): delegates to Rust `copy_image` (disk cache + Referer walk + native clipboard).
- *    When Rust cannot decode AVIF/SVG (`imageDecodeFailed`) or fails to fetch an image that is
- *    already rendered in the WebView (e.g. `network` / `other` proxy or transient errors), falls
- *    back to WebView `<canvas>` PNG rasterization while preserving the original error if fallback fails.
+ *    When Rust cannot decode AVIF/SVG (`imageDecodeFailed`) or hits a non-SSRF `network` failure
+ *    for an image already rendered in the WebView, falls back to WebView `<canvas>` PNG rasterization
+ *    while preserving the original error if fallback fails. SSRF rejections (`badImageUrl`), size
+ *    limits, clipboard failures, `"other"`, and unknown non-`AppError` rejections never fall back.
  *  - Web fallback: uses `navigator.clipboard.write` with `ClipboardItem` (converting to PNG if needed). */
 export async function copyArticleImage(
   target: ArticleImageActionTarget,
@@ -282,6 +334,10 @@ export async function copyArticleImage(
   if (!isActionableImageUrl(resolved)) {
     throw { code: "badImageUrl" };
   }
+  const safeDisplaySrc =
+    target.displaySrc && isActionableImageUrl(target.displaySrc)
+      ? target.displaySrc
+      : undefined;
 
   if (isTauriRuntime()) {
     const effectiveUrl = await resolveBlobUrlForTauri(resolved);
@@ -291,14 +347,14 @@ export async function copyArticleImage(
       return;
     } catch (e) {
       const code = errorCode(e);
-      if (code !== null && NON_FALLBACK_COPY_ERROR_CODES.has(code)) {
+      if (code === null || !FALLBACK_COPY_ERROR_CODES.has(code)) {
         throw e;
       }
       let pngDataUrl: string;
       try {
         pngDataUrl = await rasterizeImageUrlToPngDataUrl(
           effectiveUrl,
-          target.displaySrc,
+          safeDisplaySrc,
         );
       } catch {
         // Preserve the original Rust error (e.g. detailed network failure) instead
@@ -318,7 +374,7 @@ export async function copyArticleImage(
     throw { code: "imageCopyUnsupported" };
   }
 
-  const blob = await fetchImageBlobWeb(resolved, target.displaySrc);
+  const blob = await fetchImageBlobWeb(resolved, safeDisplaySrc);
   const pngBlob = await convertBlobToPng(blob);
   try {
     await navigator.clipboard.write([
