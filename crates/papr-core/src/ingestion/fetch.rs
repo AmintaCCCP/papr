@@ -171,7 +171,7 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
     // Ollama/LM Studio servers and self-hosted integrations, where `localhost`
     // is a legitimate target. `UserEndpointDnsResolver` still blocks all other
     // local names and non-loopback answers.
-    match proxy {
+    match proxy.trim() {
         "system" | "" => {
             builder = builder.dns_resolver(Arc::new(UserEndpointDnsResolver));
         }
@@ -245,7 +245,7 @@ pub fn build_parser_client(conn: &Connection) -> Client {
         .brotli(false)
         .timeout(Duration::from_secs(timeout.clamp(5, 300)))
         .connect_timeout(Duration::from_secs(10));
-    match proxy.as_str() {
+    match proxy.trim() {
         "system" | "" => {}
         "none" => builder = builder.no_proxy(),
         custom => {
@@ -950,7 +950,9 @@ async fn send_public_get_with_redirects(
             let loc = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
             let next_raw = current_parsed
                 .join(loc)
@@ -981,32 +983,159 @@ async fn send_public_get_with_redirects(
     Err(AppError::other("Too many redirects"))
 }
 
-/// Send a single-hop DNS-pinned GET request (no automatic redirects, no env
-/// proxy, pinned via `resolve_to_addrs`) and manually follow up to
-/// [`MAX_REDIRECTS`] hops, re-validating and re-pinning every hop.
-async fn send_pinned_public_get(
+/// Returns `true` if `parsed` matches a comma-separated `NO_PROXY` rule list.
+fn matches_no_proxy(parsed: &url::Url, no_proxy: &str) -> bool {
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = parsed.port_or_known_default();
+
+    for entry in no_proxy.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if entry == "*" {
+            return true;
+        }
+        let (rule_host, rule_port) = if let Some(rest) = entry.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, after)) => {
+                    let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                    (h, p)
+                }
+                None => (entry, None),
+            }
+        } else if entry.matches(':').count() == 1 {
+            match entry.split_once(':') {
+                Some((h, p_str)) => match p_str.parse::<u16>() {
+                    Ok(p) => (h, Some(p)),
+                    Err(_) => (entry, None),
+                },
+                None => (entry, None),
+            }
+        } else {
+            (entry, None)
+        };
+
+        if let Some(rp) = rule_port {
+            if port != Some(rp) {
+                continue;
+            }
+        }
+
+        let norm_rule = rule_host
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if norm_rule.is_empty() {
+            continue;
+        }
+        if host == norm_rule || host.ends_with(&format!(".{norm_rule}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the effective proxy URL for `parsed` given a `net_proxy` setting
+/// (`"system"`, `"none"`, or an explicit proxy URL) and an environment variable
+/// lookup function. Returns `None` when the request should connect directly.
+fn effective_proxy_url_with_env(
+    parsed: &url::Url,
+    proxy_setting: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let setting = proxy_setting.trim();
+    match setting {
+        "none" => None,
+        "system" | "" => {
+            if let Some(no_proxy) = get_env("NO_PROXY").or_else(|| get_env("no_proxy")) {
+                if matches_no_proxy(parsed, &no_proxy) {
+                    return None;
+                }
+            }
+            let keys: &[&str] = match parsed.scheme() {
+                "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+                "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+                _ => return None,
+            };
+            for key in keys {
+                if let Some(val) = get_env(key) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() && reqwest::Proxy::all(trimmed).is_ok() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            None
+        }
+        custom => {
+            if reqwest::Proxy::all(custom).is_ok() {
+                Some(custom.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn effective_proxy_url(parsed: &url::Url, proxy_setting: &str) -> Option<String> {
+    effective_proxy_url_with_env(parsed, proxy_setting, |k| std::env::var(k).ok())
+}
+
+/// Send an SSRF-hardened GET request, manually following up to
+/// [`MAX_REDIRECTS`] hops and validating every hop with [`validate_public_url`].
+///
+/// - When an explicit/system proxy applies to a hop (and `parsed` has already
+///   passed [`validate_public_url`], blocking all literal private/metadata/
+///   Fake-IP addresses and local/internal hostnames), the hop is forwarded
+///   through the proxy without local DNS resolution so poisoned local DNS
+///   cannot false-positive block public domains such as `t.me`.
+/// - When connecting directly (`proxy == "none"`, no system proxy, or matched
+///   by `NO_PROXY`), every hop is resolved and DNS-pinned via
+///   [`validate_and_resolve_public_url`] + `.no_proxy()` + `.resolve_to_addrs`.
+async fn send_public_get_with_proxy(
     initial_url: &str,
     cookies: &[(String, String)],
+    proxy: &str,
 ) -> AppResult<(reqwest::Response, String)> {
-    let (origin_parsed, _, _) = validate_and_resolve_public_url(initial_url).await?;
+    let origin_parsed = validate_public_url(initial_url)?;
     let mut current_url = origin_parsed.to_string();
     let mut send_cookies = true;
 
     for _hop in 0..=MAX_REDIRECTS {
-        let (parsed, host, addrs) = validate_and_resolve_public_url(&current_url).await?;
-        let pinned_client = Client::builder()
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .cookie_store(false)
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .resolve_to_addrs(&host, &addrs)
-            .build()
-            .map_err(|e| AppError::other(format!("pinned client: {e}")))?;
+        let parsed = validate_public_url(&current_url)?;
+        let hop_client = if let Some(proxy_url) = effective_proxy_url(&parsed, proxy) {
+            let p = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| AppError::other(format!("proxy client: {e}")))?;
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .cookie_store(false)
+                .use_rustls_tls()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+                .proxy(p)
+                .build()
+                .map_err(|e| AppError::other(format!("proxied client: {e}")))?
+        } else {
+            let (_, host, addrs) = validate_and_resolve_public_url(&current_url).await?;
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .cookie_store(false)
+                .use_rustls_tls()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .map_err(|e| AppError::other(format!("pinned client: {e}")))?
+        };
 
-        let mut req = pinned_client.get(parsed.as_str());
+        let mut req = hop_client.get(parsed.as_str());
         if send_cookies && !cookies.is_empty() {
             let header = cookies
                 .iter()
@@ -1021,7 +1150,9 @@ async fn send_pinned_public_get(
             let loc = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
             let next_raw = parsed
                 .join(loc)
@@ -1294,13 +1425,25 @@ pub async fn get(client: &Client, url: &str) -> AppResult<(Vec<u8>, Option<Strin
     Ok((bytes, content_type, final_url))
 }
 
-/// Strictly SSRF-hardened GET for untrusted article / discovery URLs:
-/// validates and resolves DNS on every hop via
-/// [`validate_and_resolve_public_url`], pins each hop with `.no_proxy()` +
-/// `.resolve_to_addrs(...)` + `Policy::none()`, and validates any JS challenge
-/// redirect through the same pinned path.
+/// Strictly SSRF-hardened GET for untrusted article / discovery URLs.
+///
+/// Honours environment proxies (`HTTP(S)_PROXY`/`ALL_PROXY`, respecting
+/// `NO_PROXY`) for validated public URLs so poisoned local DNS does not block
+/// proxied public domains (such as `t.me`), while pinning DNS on every direct
+/// hop via [`validate_and_resolve_public_url`] + `.no_proxy()` +
+/// `.resolve_to_addrs(...)` + `Policy::none()`. Every initial URL, redirect
+/// hop, and JS challenge target is validated with [`validate_public_url`].
 pub async fn get_public(url: &str) -> AppResult<(Vec<u8>, Option<String>, String)> {
-    let (resp, final_url) = send_pinned_public_get(url, &[]).await?;
+    get_public_with_proxy(url, "system").await
+}
+
+/// Same as [`get_public`] using an explicit `net_proxy` setting (`"system"`,
+/// `"none"`, or a proxy URL such as `"http://127.0.0.1:7890"`).
+pub async fn get_public_with_proxy(
+    url: &str,
+    proxy: &str,
+) -> AppResult<(Vec<u8>, Option<String>, String)> {
+    let (resp, final_url) = send_public_get_with_proxy(url, &[], proxy).await?;
     let resp = resp.error_for_status()?;
     let content_type = resp
         .headers()
@@ -1319,7 +1462,8 @@ pub async fn get_public(url: &str) -> AppResult<(Vec<u8>, Option<String>, String
     let bytes = read_capped(resp).await?;
     if let Some(hop) = js_redirect_target(&bytes, &final_url) {
         challenge_cookies.extend(hop.cookies);
-        let (resp, final_url) = send_pinned_public_get(&hop.target, &challenge_cookies).await?;
+        let (resp, final_url) =
+            send_public_get_with_proxy(&hop.target, &challenge_cookies, proxy).await?;
         let resp = resp.error_for_status()?;
         let content_type = resp
             .headers()
@@ -1976,6 +2120,206 @@ location.replace('/real?a=1')</script></html>";
             .await
             .expect("cross-origin redirect should succeed");
         assert_eq!(cross_origin_had_etag.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[test]
+    fn effective_proxy_url_respects_setting_env_and_no_proxy() {
+        let https_tme = url::Url::parse("https://t.me/s/channel").unwrap();
+        let http_tme = url::Url::parse("http://t.me/s/channel").unwrap();
+        let other = url::Url::parse("https://example.com/post").unwrap();
+
+        let env_map = |k: &str| match k {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            "HTTP_PROXY" => Some("http://127.0.0.1:7891".to_string()),
+            "NO_PROXY" => Some("example.com, .corp.example:8443".to_string()),
+            _ => None,
+        };
+
+        // Explicit proxy URL overrides system/no_proxy and trims whitespace.
+        assert_eq!(
+            super::effective_proxy_url_with_env(&other, "  http://127.0.0.1:8080  ", env_map),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        // `"none"` disables all proxies.
+        assert_eq!(
+            super::effective_proxy_url_with_env(&https_tme, "none", env_map),
+            None
+        );
+        // `"system"` uses scheme-specific env proxy and honours NO_PROXY.
+        assert_eq!(
+            super::effective_proxy_url_with_env(&https_tme, "system", env_map),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            super::effective_proxy_url_with_env(&http_tme, "", env_map),
+            Some("http://127.0.0.1:7891".to_string())
+        );
+        assert_eq!(
+            super::effective_proxy_url_with_env(&other, "system", env_map),
+            None
+        );
+
+        // NO_PROXY boundary checks: sibling domains must not match, port must match.
+        let sibling = url::Url::parse("https://not-example.com/a").unwrap();
+        assert!(!super::matches_no_proxy(&sibling, "example.com"));
+        let sub_port_match = url::Url::parse("https://api.corp.example:8443/a").unwrap();
+        let sub_port_diff = url::Url::parse("https://api.corp.example:443/a").unwrap();
+        assert!(super::matches_no_proxy(
+            &sub_port_match,
+            ".corp.example:8443"
+        ));
+        assert!(!super::matches_no_proxy(
+            &sub_port_diff,
+            ".corp.example:8443"
+        ));
+        assert!(super::matches_no_proxy(&https_tme, "*"));
+    }
+
+    #[tokio::test]
+    async fn explicit_proxy_routes_public_domains_without_local_dns_and_still_blocks_ssrf() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{header, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&proxy_hits_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            match req.uri().path() {
+                                "/s/channel" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                        .body(Full::new(Bytes::from_static(
+                                            b"<html><body><article>Proxied OK</article></body></html>",
+                                        )))
+                                        .unwrap(),
+                                ),
+                                "/redir-loopback" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(header::LOCATION, "http://127.0.0.1/secret")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/redir-internal" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(
+                                            header::LOCATION,
+                                            "http://metadata.google.internal/computeMetadata/v1/",
+                                        )
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                "/redir-fakeip" => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(header::LOCATION, "http://[fc00::1]/secret")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                                _ => Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                ),
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        // Include leading/trailing whitespace to verify proxy setting trimming.
+        let proxy_url = format!("  http://{proxy_addr}  ");
+        let client = super::build_client(10, &proxy_url);
+
+        // Public domain (unresolvable locally, simulating poisoned/blocked local
+        // DNS) must succeed via both `fetch::get` and `fetch::get_public_with_proxy`.
+        let (bytes, _, _) = super::get(&client, "http://nonexistent.invalid/s/channel")
+            .await
+            .expect("fetch::get must route public domain through explicit proxy");
+        assert!(String::from_utf8_lossy(&bytes).contains("Proxied OK"));
+
+        let (bytes2, _, _) =
+            super::get_public_with_proxy("http://nonexistent.invalid/s/channel", &proxy_url)
+                .await
+                .expect("get_public_with_proxy must route public domain through explicit proxy");
+        assert!(String::from_utf8_lossy(&bytes2).contains("Proxied OK"));
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+
+        // Literal private/metadata/Fake-IP URLs and internal hostnames must be
+        // blocked BEFORE touching the proxy.
+        for bad in [
+            "http://127.0.0.1/secret",
+            "http://[::1]/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/secret",
+            "http://198.18.0.1/secret",
+            "http://[fc00::1]/secret",
+            "http://localhost/secret",
+            "http://printer.local/secret",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://service.internal/secret",
+        ] {
+            assert!(
+                super::get(&client, bad).await.is_err(),
+                "proxied fetch::get must block {bad}"
+            );
+            assert!(
+                super::get_public_with_proxy(bad, &proxy_url).await.is_err(),
+                "proxied get_public_with_proxy must block {bad}"
+            );
+        }
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            2,
+            "blocked URLs must never reach the proxy"
+        );
+
+        // Redirects returned by the proxy to loopback, internal hostnames, or
+        // literal Fake-IPs must be blocked before following.
+        for redir in [
+            "http://nonexistent.invalid/redir-loopback",
+            "http://nonexistent.invalid/redir-internal",
+            "http://nonexistent.invalid/redir-fakeip",
+        ] {
+            assert!(
+                super::get(&client, redir).await.is_err(),
+                "proxied fetch::get must block redirect {redir}"
+            );
+            assert!(
+                super::get_public_with_proxy(redir, &proxy_url)
+                    .await
+                    .is_err(),
+                "proxied get_public_with_proxy must block redirect {redir}"
+            );
+        }
 
         server.abort();
     }
