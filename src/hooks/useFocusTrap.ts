@@ -22,17 +22,34 @@ function isVisible(el: HTMLElement): boolean {
   return el.getClientRects().length > 0;
 }
 
+export interface UseFocusTrapOptions {
+  /** Temporarily suspend Tab trapping without restoring focus or clearing the saved trigger. */
+  paused?: boolean;
+  /** Optional key to re-attach the trap and re-enter focus when the target node swaps while open. */
+  trapKey?: string | number | null;
+}
+
 /**
  * Trap Tab / Shift+Tab inside `ref`'s subtree while active.
  *
  * `enabled` lets a component that stays mounted but toggles its modal on and
  * off (rather than mounting fresh each time) re-arm the trap: the effect
  * re-runs when it flips, by which point `ref` points at the now-rendered node.
+ *
+ * `options.paused` disables Tab handling while keeping the original
+ * focus-restore target intact (for example when a nested ConfirmDialog opens
+ * on top of a dialog).
+ *
+ * `options.trapKey` re-attaches the trap and moves focus into `ref` when a
+ * persistent surface swaps between popover nodes while remaining open.
  */
 export function useFocusTrap(
   ref: RefObject<HTMLElement | null>,
   enabled = true,
+  options?: UseFocusTrapOptions,
 ) {
+  const paused = options?.paused ?? false;
+  const trapKey = options?.trapKey;
   const restoreRef = useRef<HTMLElement | null>(null);
   // Captured during render, i.e. before React's commit applies a descendant's
   // `autoFocus`. Reading it in the effect below would save the dialog's own
@@ -44,8 +61,21 @@ export function useFocusTrap(
         ? document.activeElement
         : null;
   }
+
+  // Restore focus only when the trap is fully disabled or unmounted — never
+  // when temporarily paused or swapping between active `trapKey` nodes.
   useEffect(() => {
     if (!enabled) return;
+    return () => {
+      const prev = restoreRef.current;
+      restoreRef.current = null;
+      if (prev?.isConnected) prev.focus({ preventScroll: true });
+    };
+  }, [enabled]);
+
+  useEffect(() => {
+    void trapKey;
+    if (!enabled || paused) return;
     const el = ref.current;
     if (!el) return;
     // Move focus in unless something inside already took it (a dialog's own
@@ -78,10 +108,6 @@ export function useFocusTrap(
     el.addEventListener("keydown", onKey);
     return () => {
       el.removeEventListener("keydown", onKey);
-      // Return focus to the trigger, if it is still in the document.
-      const prev = restoreRef.current;
-      restoreRef.current = null;
-      if (prev?.isConnected) prev.focus({ preventScroll: true });
     };
-  }, [ref, enabled]);
+  }, [ref, enabled, paused, trapKey]);
 }

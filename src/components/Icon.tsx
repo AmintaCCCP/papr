@@ -18,6 +18,7 @@ export type IconName =
   | "rss"
   | "search"
   | "plus"
+  | "minus"
   | "check"
   | "check-all"
   | "check-square"
@@ -37,6 +38,7 @@ export type IconName =
   | "arrow-down"
   | "arrow-up"
   | "arrow-left"
+  | "arrow-right"
   | "eye"
   | "eye-off"
   | "trash"
@@ -200,6 +202,12 @@ export default function Icon({
           <path d="M12 5v14M5 12h14" />
         </svg>
       );
+    case "minus":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M5 12h14" />
+        </svg>
+      );
     case "check":
       return (
         <svg aria-hidden="true" {...p}>
@@ -324,6 +332,13 @@ export default function Icon({
         <svg aria-hidden="true" {...p}>
           <path d="M19 12H5" />
           <path d="m12 19-7-7 7-7" />
+        </svg>
+      );
+    case "arrow-right":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M5 12h14" />
+          <path d="m12 5 7 7-7 7" />
         </svg>
       );
     case "layers":

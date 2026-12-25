@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useDismiss } from "../hooks/useDismiss";
+import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import {
   computeExpiresAt,
   RULE_DURATION_PRESETS,
@@ -58,7 +58,14 @@ export default function MutePhrasePopover({
     setPlace({ left, top });
   }, [x, y]);
 
-  useDismiss(ref, onClose, { capture: true, defer: false });
+  useOverlaySurface({
+    ref,
+    open: true,
+    onClose,
+    dismissOnOutsideClick: true,
+    outsideCapture: true,
+    deferOutside: false,
+  });
 
   const applyPreset = async (preset: RuleDurationPreset) => {
     if (busy) return;
@@ -128,6 +135,7 @@ export default function MutePhrasePopover({
       data-papr-overlay="popover"
       role="dialog"
       aria-label={t("reader.mutePopoverTitle")}
+      tabIndex={-1}
       style={{ left: place.left, top: place.top }}
     >
       <div className="mute-popover-head">

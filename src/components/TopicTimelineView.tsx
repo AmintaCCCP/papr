@@ -121,6 +121,7 @@ const TimelineRow = memo(function TimelineRow({
           <input
             // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
             autoFocus
+            aria-label={t("topics.milestoneNotePlaceholder")}
             value={noteDraft}
             maxLength={100}
             placeholder={t("topics.milestoneNotePlaceholder")}

@@ -394,6 +394,7 @@ const TopicDetailRow = memo(function TopicDetailRow({
         <div className="art-title-stack">
           <h3
             className="art-title"
+            lang={rt.titleLang}
             title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
           >
             {rt.title}

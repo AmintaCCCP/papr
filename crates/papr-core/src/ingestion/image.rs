@@ -4,7 +4,10 @@
 
 use crate::db;
 use crate::error::{AppError, AppResult};
-use crate::net_guard::{validate_public_url, PublicDnsResolver, UserEndpointDnsResolver};
+use crate::ingestion::fetch::parse_validated_proxy;
+use crate::net_guard::{
+    validate_public_url, PublicDnsResolver, SsrfBlockedError, UserEndpointDnsResolver,
+};
 use rusqlite::Connection;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -62,8 +65,10 @@ pub fn referer_candidates(image_url: &str, page_url: Option<&str>) -> Vec<Option
 ///   reached while direct connections to untrusted image hosts still reject
 ///   all non-global IPs (with `localhost` already blocked by
 ///   [`validate_public_url`]).
-/// - Explicit proxy URL: routes through the user-configured proxy (falling
-///   back to direct + [`PublicDnsResolver`] if the proxy URL is malformed).
+/// - Explicit proxy URL: routes through the user-configured proxy when it
+///   uses a validated scheme (`http`, `https`, `socks5`, `socks5h`), falling
+///   back to direct + [`PublicDnsResolver`] (with `.no_proxy()`) if the proxy
+///   URL is malformed or uses an unsupported scheme.
 pub fn build_image_client(proxy: &str) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -80,7 +85,7 @@ pub fn build_image_client(proxy: &str) -> reqwest::Client {
             builder = builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver));
         }
         custom => {
-            if let Ok(p) = reqwest::Proxy::all(custom) {
+            if let Some(p) = parse_validated_proxy(custom) {
                 builder = builder.proxy(p);
             } else {
                 builder = builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver));
@@ -133,18 +138,30 @@ pub async fn fetch_public_image_bytes(raw_url: &str, page_url: Option<&str>) -> 
     fetch_public_image_bytes_with_client(client, raw_url, page_url).await
 }
 
-fn validate_image_hop(raw: &str) -> AppResult<url::Url> {
+/// Validate an image URL or redirect hop against SSRF rules.
+///
+/// Maps all rejections to the non-fallbackable `badImageUrl` error code so
+/// desktop callers never retry blocked targets through the WebView fallback.
+pub fn validate_image_hop(raw: &str) -> AppResult<url::Url> {
     validate_public_url(raw).map_err(|e| {
-        // Preserve the existing `badImageUrl` error code for non-http(s)
-        // schemes so desktop callers handle it consistently, while keeping
-        // descriptive errors for blocked private/loopback targets.
         let msg = e.to_string();
         if msg.contains("Unsupported URL scheme") || msg.contains("Invalid URL") {
             AppError::code("badImageUrl")
         } else {
-            e
+            AppError::coded_detail("badImageUrl", msg)
         }
     })
+}
+
+fn map_image_send_err(err: reqwest::Error) -> AppError {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(e) = current {
+        if let Some(blocked) = e.downcast_ref::<SsrfBlockedError>() {
+            return AppError::coded_detail("badImageUrl", blocked.0);
+        }
+        current = e.source();
+    }
+    AppError::Http(err)
 }
 
 /// Same as [`fetch_public_image_bytes`] using a caller-supplied client
@@ -171,7 +188,7 @@ pub async fn fetch_public_image_bytes_with_client(
             if let Some(r) = &referer {
                 req = req.header("Referer", r.as_str());
             }
-            let mut resp = req.send().await?;
+            let mut resp = req.send().await.map_err(map_image_send_err)?;
 
             if resp.status().is_redirection() {
                 let loc = resp
@@ -287,11 +304,59 @@ mod tests {
             "file:///etc/passwd",
             "javascript:alert(1)",
         ] {
-            assert!(
-                fetch_public_image_bytes(bad, None).await.is_err(),
-                "expected {bad} to be blocked"
+            let err = fetch_public_image_bytes(bad, None)
+                .await
+                .expect_err("expected target to be blocked");
+            assert_eq!(
+                err.code_str(),
+                "badImageUrl",
+                "expected {bad} to return badImageUrl, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_public_image_bytes_maps_dns_pinning_ssrf_block_to_bad_image_url() {
+        struct BlockingResolver;
+        impl reqwest::dns::Resolve for BlockingResolver {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async move {
+                    Err(Box::new(SsrfBlockedError("Resolved private IP blocked"))
+                        as Box<dyn std::error::Error + Send + Sync>)
+                })
+            }
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .cookie_store(false)
+            .dns_resolver(Arc::new(BlockingResolver))
+            .build()
+            .unwrap();
+
+        let err = fetch_public_image_bytes_with_client(
+            &client,
+            "https://rebind.example.test/image.png",
+            None,
+        )
+        .await
+        .expect_err("DNS SSRF block must fail");
+        assert_eq!(err.code_str(), "badImageUrl", "got: {err:?}");
+        assert!(err.to_string().contains("Resolved private IP blocked"));
+    }
+
+    #[test]
+    fn build_image_client_shares_proxy_scheme_allowlist() {
+        assert!(parse_validated_proxy("http://127.0.0.1:7890").is_some());
+        assert!(parse_validated_proxy("https://127.0.0.1:7890").is_some());
+        assert!(parse_validated_proxy("socks5://127.0.0.1:7890").is_some());
+        assert!(parse_validated_proxy("socks5h://127.0.0.1:7890").is_some());
+        assert!(parse_validated_proxy("ftp://127.0.0.1:7890").is_none());
+        assert!(parse_validated_proxy("socks4://127.0.0.1:7890").is_none());
+        // Building with an unsupported scheme must not panic and falls back safely.
+        let _ = build_image_client("ftp://127.0.0.1:7890");
     }
 
     #[tokio::test]
@@ -376,6 +441,7 @@ mod tests {
         let err = fetch_public_image_bytes_with_client(&client, &redirect_url, None)
             .await
             .expect_err("redirect to loopback must be blocked");
+        assert_eq!(err.code_str(), "badImageUrl", "got: {err:?}");
         assert!(err.to_string().contains("Private IP"), "got: {err}");
         assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
 
@@ -570,6 +636,8 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/secret.png",
             "http://198.18.0.1/secret.png",
+            "http://[fc00::1]/secret.png",
+            "http://metadata.google.internal/computeMetadata/v1/",
         ] {
             assert!(
                 fetch_public_image_bytes_with_client(&client, bad, None)
@@ -592,6 +660,7 @@ mod tests {
         )
         .await
         .expect_err("redirect to loopback via proxy must be blocked");
+        assert_eq!(err.code_str(), "badImageUrl", "got: {err:?}");
         assert!(err.to_string().contains("Private IP"), "got: {err}");
 
         server.abort();

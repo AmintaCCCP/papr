@@ -1,6 +1,29 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error ESM verification script has no .d.ts declaration
 import * as tokenCheck from "../../scripts/check-design-tokens.mjs";
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../..",
+);
+const SRC_DIR = path.join(REPO_ROOT, "src");
+
+function collectDiskCssFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectDiskCssFiles(full));
+    } else if (entry.name.endsWith(".css")) {
+      out.push(path.relative(REPO_ROOT, full).split(path.sep).join("/"));
+    }
+  }
+  return out.sort();
+}
 
 const baseCss = ":root { --ink: #1A1816; --on-accent: #FFFEFA; }";
 
@@ -11,11 +34,111 @@ describe("check-design-tokens", () => {
     expect(result.declaredCount).toBeGreaterThan(20);
   });
 
-  it("covers every shipped theme stylesheet, including the E-Ink overlay", () => {
+  it("covers every shipped stylesheet under src/, including briefingUi and E-Ink", () => {
     const result = tokenCheck.checkDesignTokens();
-    // Each extra stylesheet adds its token declarations to the count; a
-    // stylesheet dropped from EXTRA_STYLES_PATHS would silently skip the check.
+    const diskCssFiles = collectDiskCssFiles(SRC_DIR);
+
+    expect(result.checkedStylesheets[0]).toBe("src/styles.css");
+    expect(new Set(result.checkedStylesheets).size).toBe(
+      result.checkedStylesheets.length,
+    );
+    expect([...result.checkedStylesheets].sort()).toEqual(diskCssFiles);
+    expect(result.checkedStylesheets).toEqual(
+      expect.arrayContaining([
+        "src/styles.css",
+        "src/themePresets.css",
+        "src/einkMode.css",
+        "src/briefingUi.css",
+      ]),
+    );
     expect(result.declaredCount).toBeGreaterThan(100);
+  });
+
+  it("auto-discovers new and nested CSS files under srcDir and catches violations", () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "papr-design-tokens-"),
+    );
+    try {
+      const tmpSrc = path.join(tmpDir, "src");
+      const nestedDir = path.join(tmpSrc, "components", "nested");
+      fs.mkdirSync(nestedDir, { recursive: true });
+
+      const stylesPath = path.join(tmpSrc, "styles.css");
+      const briefingPath = path.join(tmpSrc, "briefingUi.css");
+      const nestedCssPath = path.join(nestedDir, "feature.css");
+
+      fs.writeFileSync(stylesPath, `${baseCss}\n.ok { color: var(--ink); }\n`);
+      fs.writeFileSync(
+        briefingPath,
+        ".briefing-card { color: var(--missing-briefing-token); background: #fff; }\n",
+      );
+      fs.writeFileSync(
+        nestedCssPath,
+        ".nested-panel { border-color: var(--missing-nested-token); color: #123456; }\n",
+      );
+
+      // Use a non-canonical stylesPath to confirm path.resolve() deduplication.
+      const nonCanonicalStylesPath = path.join(
+        tmpSrc,
+        "components",
+        "..",
+        "styles.css",
+      );
+      const result = tokenCheck.checkDesignTokens({
+        stylesPath: nonCanonicalStylesPath,
+        srcDir: tmpSrc,
+      });
+
+      expect(result.checkedStylesheets).toHaveLength(3);
+      expect(result.checkedStylesheets[0]).toMatch(/styles\.css$/);
+      expect(result.checkedStylesheets[1]).toMatch(/briefingUi\.css$/);
+      expect(result.checkedStylesheets[2]).toMatch(
+        /components\/nested\/feature\.css$/,
+      );
+
+      expect(
+        result.errors.some(
+          (e: string) =>
+            e.includes("briefingUi.css") &&
+            e.includes(
+              "undefined CSS custom property --missing-briefing-token",
+            ),
+        ),
+      ).toBe(true);
+      expect(
+        result.errors.some(
+          (e: string) =>
+            e.includes("briefingUi.css") && e.includes("hardcoded #fff"),
+        ),
+      ).toBe(true);
+      expect(
+        result.errors.some(
+          (e: string) =>
+            e.includes("components/nested/feature.css") &&
+            e.includes("undefined CSS custom property --missing-nested-token"),
+        ),
+      ).toBe(true);
+      expect(
+        result.errors.some(
+          (e: string) =>
+            e.includes("components/nested/feature.css") &&
+            e.includes("hardcoded hex color #123456"),
+        ),
+      ).toBe(true);
+
+      // Explicit extraStylesPaths: [] must preserve override semantics and not
+      // fall back to auto-discovery.
+      const overrideResult = tokenCheck.checkDesignTokens({
+        stylesPath,
+        srcDir: tmpSrc,
+        extraStylesPaths: [],
+      });
+      expect(overrideResult.checkedStylesheets).toHaveLength(1);
+      expect(overrideResult.checkedStylesheets[0]).toMatch(/styles\.css$/);
+      expect(overrideResult.errors).toEqual([]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("validates the E-Ink overlay stylesheet rather than skipping its tokens", () => {

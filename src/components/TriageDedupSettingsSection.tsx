@@ -146,6 +146,9 @@ export default function TriageDedupSettingsSection({
   const dedupRetentionReadOnlySaveChain = useRef<Promise<void>>(
     Promise.resolve(),
   );
+  const dedupLoadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const [loadingDedupSettings, setLoadingDedupSettings] = useState(false);
 
   const digestStatsQ = useQuery({
     queryKey: ["dedup-digest-stats"],
@@ -153,6 +156,8 @@ export default function TriageDedupSettingsSection({
   });
 
   const loadDedupSettings = useCallback(() => {
+    const seq = ++dedupLoadSeqRef.current;
+    setLoadingDedupSettings(true);
     // Each key settles independently: one failed read must not leave the whole
     // section on fabricated defaults (a wrong retention window shown next to a
     // destructive "clean expired" button is worse than an unknown state).
@@ -160,7 +165,9 @@ export default function TriageDedupSettingsSection({
       p.then(
         (v) => ({ ok: true as const, value: v }),
         (e: unknown) => {
-          reportError(e);
+          if (mountedRef.current && dedupLoadSeqRef.current === seq) {
+            reportError(e);
+          }
           return { ok: false as const, value: null };
         },
       );
@@ -171,6 +178,7 @@ export default function TriageDedupSettingsSection({
       settle(api.getSetting("dedup_retention_read_only")),
     ])
       .then((results) => {
+        if (!mountedRef.current || dedupLoadSeqRef.current !== seq) return;
         const [enabledR, capR, retentionR, readOnlyR] = results;
         setDedupRetentionKnown(retentionR.ok && readOnlyR.ok);
         const enabled = enabledR.value;
@@ -204,11 +212,19 @@ export default function TriageDedupSettingsSection({
           savedDedupRetentionReadOnly.current = next;
         }
       })
-      .finally(() => setDedupCapLoaded(true));
+      .finally(() => {
+        if (!mountedRef.current || dedupLoadSeqRef.current !== seq) return;
+        setDedupCapLoaded(true);
+        setLoadingDedupSettings(false);
+      });
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadDedupSettings();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [loadDedupSettings]);
 
   const runDigestCleanup = async (mode: DedupCleanupMode) => {
@@ -390,6 +406,7 @@ export default function TriageDedupSettingsSection({
           <input
             className="s-text-input"
             type="text"
+            aria-label={t("triage.addSignalPlaceholder")}
             value={newTag}
             placeholder={t("triage.addSignalPlaceholder")}
             onChange={(e) => setNewTag(e.target.value)}
@@ -479,6 +496,7 @@ export default function TriageDedupSettingsSection({
           <input
             className="s-text-input"
             type="number"
+            aria-label={t("settings.advanced.dedupMaxCandidates")}
             min={10}
             max={1000}
             step={1}
@@ -624,6 +642,8 @@ export default function TriageDedupSettingsSection({
             <button
               type="button"
               className="s-btn"
+              disabled={digestStatsQ.isFetching}
+              aria-busy={digestStatsQ.isFetching || undefined}
               onClick={() => void digestStatsQ.refetch()}
             >
               {t("common.retry")}
@@ -652,6 +672,8 @@ export default function TriageDedupSettingsSection({
             <button
               type="button"
               className="s-btn"
+              disabled={loadingDedupSettings}
+              aria-busy={loadingDedupSettings || undefined}
               onClick={() => void loadDedupSettings()}
             >
               {t("common.retry")}
