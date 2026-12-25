@@ -1789,12 +1789,8 @@ async fn get_youtube_url(
             req = req.header(COOKIE, ctx.cookie_header());
         }
         let resp = req.send().await?;
-        if resp.status().is_redirection() {
-            let Some(loc) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            else {
+        if fetch::is_redirect_status(resp.status()) {
+            let Some(loc) = fetch::extract_redirect_location(resp.headers()) else {
                 return Err(AppError::other("youtube redirect missing Location header"));
             };
             let next = current.join(loc)?;
@@ -4583,6 +4579,84 @@ mod tests {
             requests.iter().all(|r| !r.starts_with("GET /hop-evil")),
             "{requests:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn authed_redirect_walker_handles_non_redirect_3xx_and_location_sanitization() {
+        let (base, requests) = auth_mock_server(|_base, req| {
+            let path = req.split_whitespace().nth(1).unwrap_or_default();
+            match path {
+                "/status-304" => ("304 Not Modified", "text/plain", String::new(), None),
+                "/status-300" => (
+                    "300 Multiple Choices",
+                    "text/html",
+                    "<html>choices</html>".to_string(),
+                    None,
+                ),
+                "/redir-missing" => ("302 Found", "text/plain", String::new(), None),
+                "/redir-tab" => (
+                    "302 Found",
+                    "text/plain",
+                    String::new(),
+                    Some("Location: /final/\tbad\r\n".to_string()),
+                ),
+                "/redir-utf8" => (
+                    "302 Found",
+                    "text/plain",
+                    String::new(),
+                    Some("location:   /final/视频  \r\n".to_string()),
+                ),
+                "/final/%E8%A7%86%E9%A2%91" => (
+                    "200 OK",
+                    "text/html",
+                    "<html>utf8-ok</html>".to_string(),
+                    None,
+                ),
+                _ => ("404 Not Found", "text/plain", String::new(), None),
+            }
+        })
+        .await;
+        let http = fetch::build_client_no_cookies(10, "none");
+        let auth = test_auth_session();
+
+        // 304 and 300 without Location must not fail with missing-Location error.
+        let (b304, _, _) = get_youtube_url(&http, &format!("{base}/status-304"), Some(&auth))
+            .await
+            .expect("304 without Location must not fail as missing Location");
+        assert!(b304.is_empty());
+
+        let (b300, _, _) = get_youtube_url(&http, &format!("{base}/status-300"), Some(&auth))
+            .await
+            .expect("300 without Location must not fail as missing Location");
+        assert_eq!(b300, b"<html>choices</html>");
+
+        // 302 missing Location or containing interior control character must fail cleanly.
+        for path in ["/redir-missing", "/redir-tab"] {
+            let err = get_youtube_url(&http, &format!("{base}{path}"), Some(&auth))
+                .await
+                .expect_err(&format!("{path} must fail"))
+                .to_string();
+            assert!(
+                err.contains("youtube redirect missing Location header"),
+                "unexpected error for {path}: {err}"
+            );
+        }
+
+        // Trimmed lowercase UTF-8 Location header must be followed.
+        let (butf8, _, final_url) =
+            get_youtube_url(&http, &format!("{base}/redir-utf8"), Some(&auth))
+                .await
+                .expect("trimmed UTF-8 Location should succeed");
+        assert_eq!(butf8, b"<html>utf8-ok</html>");
+        assert!(
+            final_url.ends_with("/final/%E8%A7%86%E9%A2%91"),
+            "unexpected final_url: {final_url}"
+        );
+
+        let reqs = requests.lock().unwrap();
+        assert!(reqs
+            .iter()
+            .any(|r| r.starts_with("GET /final/%E8%A7%86%E9%A2%91 ")));
     }
 
     #[test]
