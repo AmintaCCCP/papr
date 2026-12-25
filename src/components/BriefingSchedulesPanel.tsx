@@ -15,7 +15,7 @@ import {
   requestSettingsScrollTarget,
   SETTINGS_OPEN_EVENT,
 } from "../lib/settingsNav";
-import { reportError, toast, useToasts } from "../toast";
+import { reportError, toast, useToasts, withUndo } from "../toast";
 import type {
   BriefingCadence,
   BriefingSchedule,
@@ -134,6 +134,9 @@ export default function BriefingSchedulesPanel({
 
   const [editingId, setEditingId] = useState<number | "new" | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<number>>(
+    () => new Set(),
+  );
 
   // Schedule editor form state
   const [name, setName] = useState("");
@@ -220,7 +223,7 @@ export default function BriefingSchedulesPanel({
     setScopeKey(formatBriefingScopeKey(s));
     setDays(s.days);
     setBackfillDays(s.backfillDays);
-    setAutoBackfill(s.autoBackfill);
+    setAutoBackfill(s.backfillDays > 0 ? s.autoBackfill : false);
     setWebhookIds(s.webhookIds);
     setEmailTo(s.emailTo);
   };
@@ -244,6 +247,7 @@ export default function BriefingSchedulesPanel({
         typeof editingId === "number"
           ? (schedules.data ?? []).find((x) => x.id === editingId)
           : null;
+      const clampedBackfillDays = Math.max(0, Math.min(7, backfillDays));
       const input: BriefingScheduleInput = {
         name: name.trim() || `${scope.scopeLabel} · ${days}d`,
         cadence,
@@ -255,8 +259,8 @@ export default function BriefingSchedulesPanel({
         scopeLabel: scope.scopeLabel,
         days,
         enabled: existing ? existing.enabled : true,
-        backfillDays: Math.max(0, Math.min(7, backfillDays)),
-        autoBackfill,
+        backfillDays: clampedBackfillDays,
+        autoBackfill: clampedBackfillDays > 0 ? autoBackfill : false,
         webhookIds,
         emailTo: emailTo.trim(),
       };
@@ -301,16 +305,50 @@ export default function BriefingSchedulesPanel({
     }
   };
 
-  const deleteSchedule = async (id: number) => {
-    try {
-      await api.briefingDeleteSchedule(id);
-      if (editingId === id) setEditingId(null);
-      await qc.invalidateQueries({ queryKey: ["briefing-schedules"] });
-      await qc.invalidateQueries({ queryKey: ["briefing-gaps"] });
-      toast.show(t("briefing.schedule.deleted"));
-    } catch (e) {
-      reportError(e);
-    }
+  const deleteSchedule = (id: number) => {
+    if (pendingDeleteIds.has(id)) return;
+    withUndo({
+      text: t("briefing.schedule.deleted"),
+      apply: () => {
+        setPendingDeleteIds((prev) => {
+          const next = new Set(prev);
+          next.add(id);
+          return next;
+        });
+        setEditingId((prev) => (prev === id ? null : prev));
+      },
+      commit: () => {
+        api
+          .briefingDeleteSchedule(id)
+          .then(async () => {
+            await qc.invalidateQueries({ queryKey: ["briefing-schedules"] });
+            await qc.invalidateQueries({ queryKey: ["briefing-gaps"] });
+            setPendingDeleteIds((prev) => {
+              if (!prev.has(id)) return prev;
+              const next = new Set(prev);
+              next.delete(id);
+              return next;
+            });
+          })
+          .catch((e) => {
+            setPendingDeleteIds((prev) => {
+              if (!prev.has(id)) return prev;
+              const next = new Set(prev);
+              next.delete(id);
+              return next;
+            });
+            reportError(e);
+          });
+      },
+      revert: () => {
+        setPendingDeleteIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      },
+    });
   };
 
   const saveSmtp = async () => {
@@ -338,7 +376,10 @@ export default function BriefingSchedulesPanel({
     }
   };
 
-  const list = schedules.data ?? [];
+  const visibleList = useMemo(
+    () => (schedules.data ?? []).filter((s) => !pendingDeleteIds.has(s.id)),
+    [schedules.data, pendingDeleteIds],
+  );
 
   return (
     <div className="briefing-schedules-panel">
@@ -478,7 +519,11 @@ export default function BriefingSchedulesPanel({
               <select
                 className="s-select"
                 value={backfillDays}
-                onChange={(e) => setBackfillDays(Number(e.target.value))}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setBackfillDays(next);
+                  if (next === 0) setAutoBackfill(false);
+                }}
               >
                 {[0, 1, 2, 3, 5, 7].map((d) => (
                   <option key={d} value={d}>
@@ -493,7 +538,8 @@ export default function BriefingSchedulesPanel({
             <label className="briefing-field briefing-field-check">
               <input
                 type="checkbox"
-                checked={autoBackfill}
+                checked={backfillDays > 0 && autoBackfill}
+                disabled={backfillDays === 0}
                 onChange={(e) => setAutoBackfill(e.target.checked)}
               />
               <span>{t("briefing.schedule.autoBackfill")}</span>
@@ -596,13 +642,29 @@ export default function BriefingSchedulesPanel({
         </div>
       )}
 
-      {list.length === 0 && editingId === null ? (
+      {schedules.isLoading && editingId === null ? (
+        <div className="briefing-schedules-state" role="status">
+          {t("common.loading")}
+        </div>
+      ) : schedules.isError && editingId === null ? (
+        <div className="briefing-schedules-state is-error" role="alert">
+          <span>{t("common.loadFailed")}</span>
+          <button
+            type="button"
+            className="s-btn"
+            onClick={() => void schedules.refetch()}
+            disabled={schedules.isFetching}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      ) : visibleList.length === 0 && editingId === null ? (
         <div className="briefing-schedules-empty">
           {t("briefing.schedule.empty")}
         </div>
       ) : (
         <div className="briefing-schedule-list">
-          {list.map((s) => (
+          {visibleList.map((s) => (
             <div
               key={s.id}
               className={`briefing-schedule-row ${s.enabled ? "" : "paused"}`}
@@ -651,6 +713,12 @@ export default function BriefingSchedulesPanel({
                     </>
                   )}
                 </div>
+                {s.lastStatus === "error" && s.lastError && (
+                  <div className="briefing-schedule-error-banner" role="alert">
+                    <Icon name="alert" size={12} />
+                    <span>{formatScheduleError(s.lastError, t)}</span>
+                  </div>
+                )}
               </div>
               <div className="briefing-schedule-row-actions">
                 <button

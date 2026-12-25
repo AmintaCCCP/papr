@@ -105,7 +105,15 @@ describe("AddFeedDialog Podcasts tab", () => {
       );
     });
     expect(onToast).toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      await screen.findByRole("button", {
+        name: /Subscribed — Syntax - Tasty Web Development Treats/i,
+      }),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("subscribes to a Xiaoyuzhou-backed podcast search result via its canonical Apple Podcasts URL", async () => {
@@ -144,7 +152,77 @@ describe("AddFeedDialog Podcasts tab", () => {
       );
     });
     expect(onToast).toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("shows per-row Adding state with aria-busy and allows subscribing to multiple podcasts continuously", async () => {
+    mockSearchPodcasts.mockResolvedValueOnce([
+      {
+        title: "Syntax",
+        author: "Wes & Scott",
+        feedUrl: "https://feed.syntax.fm/rss",
+        artworkUrl: null,
+        description: "Web Dev",
+        genre: "Technology",
+        trackCount: 800,
+      },
+      {
+        title: "Changelog",
+        author: "Adam & Jerod",
+        feedUrl: "https://changelog.com/podcast/feed",
+        artworkUrl: null,
+        description: "Open Source",
+        genre: "Technology",
+        trackCount: 600,
+      },
+    ]);
+
+    let resolveFirst!: (val: unknown) => void;
+    mockAddFeed.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    mockAddFeed.mockResolvedValueOnce({
+      id: 43,
+      title: "Changelog",
+      feedUrl: "https://changelog.com/podcast/feed",
+      sourceType: "podcast",
+    });
+
+    const { onClose } = renderDialog({ initialTab: "podcasts" });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "dev" } });
+
+    const syntaxBtn = await screen.findByRole("button", { name: /Syntax/i });
+    const changelogBtn = screen.getByRole("button", { name: /Changelog/i });
+
+    fireEvent.click(syntaxBtn);
+    await waitFor(() => {
+      expect(syntaxBtn.getAttribute("aria-busy")).toBe("true");
+    });
+    expect(syntaxBtn.textContent).toContain("Adding");
+    expect(changelogBtn.getAttribute("aria-busy")).toBeNull();
+    expect((changelogBtn as HTMLButtonElement).disabled).toBe(true);
+
+    resolveFirst({
+      id: 42,
+      title: "Syntax",
+      feedUrl: "https://feed.syntax.fm/rss",
+      sourceType: "podcast",
+    });
+
+    await waitFor(() => {
+      expect(syntaxBtn.textContent).toContain("Subscribed");
+    });
+    expect((syntaxBtn as HTMLButtonElement).disabled).toBe(true);
+    expect((changelogBtn as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(changelogBtn);
+    await waitFor(() => {
+      expect(changelogBtn.textContent).toContain("Subscribed");
+    });
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("renders a clear localized error when a podcast feed is inaccessible", async () => {

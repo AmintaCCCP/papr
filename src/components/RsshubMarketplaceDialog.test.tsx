@@ -66,6 +66,8 @@ const h = vi.hoisted(() => ({
   })),
   listFeeds: vi.fn(async () => []),
   rsshubRouteSetEnabled: vi.fn(async () => {}),
+  rsshubRouteInstall: vi.fn(async () => {}),
+  rsshubTestRoute: vi.fn(async () => ({ articleCount: 5 })),
   openUrl: vi.fn(async () => {}),
 }));
 
@@ -82,6 +84,8 @@ vi.mock("../api", async (importOriginal) => {
     engineStatus: h.engineStatus,
     listFeeds: h.listFeeds,
     rsshubRouteSetEnabled: h.rsshubRouteSetEnabled,
+    rsshubRouteInstall: h.rsshubRouteInstall,
+    rsshubTestRoute: h.rsshubTestRoute,
   };
 });
 
@@ -398,5 +402,96 @@ describe("RsshubMarketplacePanel", () => {
     expect(envLink.getAttribute("href")).toBe("https://news.163.com");
     fireEvent.click(envLink);
     expect(h.openUrl).toHaveBeenCalledWith("https://news.163.com/");
+  });
+
+  it("installs a parameterized route without params, shows Installing busy state, and resets test results when switching routes", async () => {
+    useToasts.getState().clear();
+    h.rsshubRoutesInstalled.mockResolvedValue([]);
+    let resolveInstall!: () => void;
+    h.rsshubRouteInstall.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveInstall = resolve;
+        }),
+    );
+
+    let resolveTest!: (res: { articleCount: number }) => void;
+    h.rsshubTestRoute.mockImplementationOnce(
+      () =>
+        new Promise<{ articleCount: number }>((resolve) => {
+          resolveTest = resolve;
+        }),
+    );
+
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const { container, findByText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <RsshubMarketplacePanel
+          folderId={null}
+          onToast={onToast}
+          onOpenEngineSettings={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const firstRoute = await findByText("UP 主投稿");
+    fireEvent.click(firstRoute);
+
+    // Start a test on the first route (prefilled from example), then switch routes before it resolves.
+    const testBtn = getByRole("button", { name: "Test" });
+    fireEvent.click(testBtn);
+    await waitFor(() => {
+      expect(h.rsshubTestRoute).toHaveBeenCalledWith(
+        "/bilibili/user/video/2267573",
+      );
+    });
+
+    // Switch to the second route while first test is in flight.
+    const secondRoute = await findByText("热搜");
+    fireEvent.click(secondRoute);
+
+    // Resolve the stale test response from the previous route — it must not appear on the new route.
+    resolveTest({ articleCount: 12 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(container.textContent).not.toContain("12");
+
+    // Switch back to parameterized route and clear its required param.
+    fireEvent.click(await findByText("UP 主投稿"));
+    const paramInput = container.querySelector(
+      ".rsshub-field input",
+    ) as HTMLInputElement;
+    fireEvent.change(paramInput, { target: { value: "" } });
+
+    // Standalone Install succeeds even without params, showing Installing… and aria-busy.
+    const installBtn = getByRole("button", { name: /^Install$/i });
+    const installAndSubBtn = getByRole("button", {
+      name: /Install & subscribe/i,
+    }) as HTMLButtonElement;
+    expect(installAndSubBtn.disabled).toBe(true);
+
+    fireEvent.click(installBtn);
+    await waitFor(() => {
+      expect(installBtn.getAttribute("aria-busy")).toBe("true");
+    });
+    expect(installBtn.textContent).toContain("Installing");
+    expect((installBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(installAndSubBtn.disabled).toBe(true);
+
+    resolveInstall();
+    await waitFor(() => {
+      expect(h.rsshubRouteInstall).toHaveBeenCalledWith(
+        "/bilibili/user/video/:id",
+      );
+      expect(onToast).toHaveBeenCalled();
+    });
+    expect(
+      useToasts.getState().toasts.some((item) => item.tone === "error"),
+    ).toBe(false);
   });
 });

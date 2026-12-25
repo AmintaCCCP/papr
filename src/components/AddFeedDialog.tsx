@@ -429,6 +429,29 @@ export default function AddFeedDialog({
     },
   });
 
+  const [subscribedPodcastUrls, setSubscribedPodcastUrls] = useState<
+    Set<string>
+  >(() => new Set());
+  const podcastAdd = useMutation({
+    mutationFn: (target: string) => api.addFeed(target, folderId),
+    onSuccess: (feed, target) => {
+      actions.refreshAfterBulk();
+      onToast(t("addFeed.subscribed", { title: feed.title }));
+      setSubscribedPodcastUrls((prev) => {
+        const next = new Set(prev);
+        next.add(target);
+        if (feed.feedUrl) next.add(feed.feedUrl);
+        return next;
+      });
+    },
+  });
+
+  const selectTab = (nextTab: AddSourceTab) => {
+    setTab(nextTab);
+    add.reset();
+    podcastAdd.reset();
+  };
+
   const addNewsletter = useMutation({
     mutationFn: () =>
       api.addNewsletterSource({
@@ -683,7 +706,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "feed"}
               className={`seg-btn${tab === "feed" ? " active" : ""}`}
-              onClick={() => setTab("feed")}
+              onClick={() => selectTab("feed")}
             >
               {t("addFeed.tabFeed")}
             </button>
@@ -692,7 +715,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "explore"}
               className={`seg-btn${tab === "explore" ? " active" : ""}`}
-              onClick={() => setTab("explore")}
+              onClick={() => selectTab("explore")}
             >
               {t("addFeed.tabExplore")}
             </button>
@@ -701,7 +724,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "rsshub"}
               className={`seg-btn${tab === "rsshub" ? " active" : ""}`}
-              onClick={() => setTab("rsshub")}
+              onClick={() => selectTab("rsshub")}
             >
               {t("addFeed.tabRsshub")}
             </button>
@@ -710,7 +733,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "newsletter"}
               className={`seg-btn${tab === "newsletter" ? " active" : ""}`}
-              onClick={() => setTab("newsletter")}
+              onClick={() => selectTab("newsletter")}
             >
               {t("addFeed.tabNewsletter")}
             </button>
@@ -719,7 +742,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "import"}
               className={`seg-btn${tab === "import" ? " active" : ""}`}
-              onClick={() => setTab("import")}
+              onClick={() => selectTab("import")}
             >
               {t("addFeed.tabImport")}
             </button>
@@ -728,7 +751,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "webpage"}
               className={`seg-btn${tab === "webpage" ? " active" : ""}`}
-              onClick={() => setTab("webpage")}
+              onClick={() => selectTab("webpage")}
             >
               {t("addFeed.tabWebPage")}
             </button>
@@ -737,7 +760,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "script"}
               className={`seg-btn${tab === "script" ? " active" : ""}`}
-              onClick={() => setTab("script")}
+              onClick={() => selectTab("script")}
             >
               {t("addFeed.tabScript")}
             </button>
@@ -746,7 +769,7 @@ export default function AddFeedDialog({
               role="tab"
               aria-selected={tab === "podcasts"}
               className={`seg-btn${tab === "podcasts" ? " active" : ""}`}
-              onClick={() => setTab("podcasts")}
+              onClick={() => selectTab("podcasts")}
             >
               {t("addFeed.tabPodcasts")}
             </button>
@@ -884,30 +907,42 @@ export default function AddFeedDialog({
                         {t("addFeed.podcastNoResults")}
                       </div>
                     )}
-                  {(podcastSearch.data ?? []).map((p) => (
-                    <PodcastResultRow
-                      key={p.feedUrl}
-                      result={p}
-                      disabled={add.isPending}
-                      onSubscribe={() => {
-                        if (!add.isPending) add.mutate(p.feedUrl);
-                      }}
-                      addLabel={t("addFeed.discoverAdd")}
-                      episodesLabel={
-                        p.trackCount != null
-                          ? t("addFeed.podcastEpisodes", {
-                              count: p.trackCount,
-                            })
-                          : null
-                      }
-                    />
-                  ))}
+                  {(podcastSearch.data ?? []).map((p) => {
+                    const isAdding =
+                      podcastAdd.isPending &&
+                      podcastAdd.variables === p.feedUrl;
+                    const isSubscribed = subscribedPodcastUrls.has(p.feedUrl);
+                    return (
+                      <PodcastResultRow
+                        key={p.feedUrl}
+                        result={p}
+                        disabled={podcastAdd.isPending || isSubscribed}
+                        isAdding={isAdding}
+                        isSubscribed={isSubscribed}
+                        onSubscribe={() => {
+                          if (!podcastAdd.isPending && !isSubscribed) {
+                            podcastAdd.mutate(p.feedUrl);
+                          }
+                        }}
+                        addLabel={t("addFeed.discoverAdd")}
+                        addingLabel={t("addFeed.adding")}
+                        subscribedLabel={t("settings.rsshub.subscribed")}
+                        episodesLabel={
+                          p.trackCount != null
+                            ? t("addFeed.podcastEpisodes", {
+                                count: p.trackCount,
+                              })
+                            : null
+                        }
+                      />
+                    );
+                  })}
                 </div>
               )}
 
-              {add.isError && (
+              {podcastAdd.isError && (
                 <div className="modal-error" style={{ marginTop: 8 }}>
-                  {errorText(add.error)}
+                  {errorText(podcastAdd.error)}
                 </div>
               )}
             </div>
@@ -1753,19 +1788,32 @@ function DiscoverRow({
 function PodcastResultRow({
   result,
   disabled,
+  isAdding = false,
+  isSubscribed = false,
   onSubscribe,
   addLabel,
+  addingLabel,
+  subscribedLabel,
   episodesLabel,
 }: {
   result: PodcastSearchResult;
   disabled: boolean;
+  isAdding?: boolean;
+  isSubscribed?: boolean;
   onSubscribe: () => void;
   addLabel: string;
+  addingLabel: string;
+  subscribedLabel: string;
   episodesLabel: string | null;
 }) {
   const metaParts = [result.author, result.description, episodesLabel].filter(
     Boolean,
   );
+  const buttonLabel = isSubscribed
+    ? subscribedLabel
+    : isAdding
+      ? addingLabel
+      : addLabel;
   return (
     // biome-ignore lint/a11y/useFocusableInteractive: matches DiscoverRow listbox option semantics
     <div
@@ -1798,10 +1846,15 @@ function PodcastResultRow({
         className="s-btn discover-add"
         onClick={onSubscribe}
         disabled={disabled}
-        aria-label={`${addLabel} — ${result.title}`}
+        aria-busy={isAdding || undefined}
+        aria-label={`${buttonLabel} — ${result.title}`}
       >
-        <Icon name="plus" size={11} />
-        {addLabel}
+        {isSubscribed ? (
+          <Icon name="check" size={11} />
+        ) : !isAdding ? (
+          <Icon name="plus" size={11} />
+        ) : null}
+        {buttonLabel}
       </button>
     </div>
   );

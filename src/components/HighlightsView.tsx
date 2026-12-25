@@ -349,17 +349,22 @@ export default function HighlightsView({ onToast }: Props) {
     query.trim() || colorFilter !== null || feedFilter !== null || notesOnly,
   );
 
-  // Items targeted by Export: explicitly selected subset (intersected with
-  // currently visible items), or all currently filtered items when none selected.
+  // Items targeted by Export: in review mode export the due queue; otherwise
+  // export the explicitly selected subset (intersected with visible items) or
+  // all currently filtered items when none selected.
   const exportTargets = useMemo(() => {
+    if (groupMode === "review") return dueHighlights;
     if (selectedIds.size === 0) return filtered;
     const picked = filtered.filter((h) => selectedIds.has(h.id));
     return picked.length > 0 ? picked : filtered;
-  }, [filtered, selectedIds]);
+  }, [groupMode, dueHighlights, filtered, selectedIds]);
 
   const selectedVisibleCount = useMemo(
-    () => filtered.filter((h) => selectedIds.has(h.id)).length,
-    [filtered, selectedIds],
+    () =>
+      groupMode === "review"
+        ? 0
+        : filtered.filter((h) => selectedIds.has(h.id)).length,
+    [groupMode, filtered, selectedIds],
   );
 
   const toggleSelect = (id: number) => {
@@ -388,10 +393,16 @@ export default function HighlightsView({ onToast }: Props) {
     setDraftNote(hl.note);
   };
 
+  const savingNoteRef = useRef(false);
+
   const commitNote = async (hl: HighlightWithArticle) => {
+    if (savingNoteRef.current || editingId !== hl.id) return;
     const nextNote = draftNote;
-    setEditingId(null);
-    if (nextNote === hl.note) return;
+    if (nextNote === hl.note) {
+      setEditingId(null);
+      return;
+    }
+    savingNoteRef.current = true;
     try {
       await api.updateHighlightNote(hl.id, nextNote);
       qc.setQueryData<HighlightWithArticle[]>(["all-highlights"], (prev) =>
@@ -400,8 +411,11 @@ export default function HighlightsView({ onToast }: Props) {
         ),
       );
       bumpHighlights();
+      setEditingId(null);
     } catch (e) {
       reportError(e);
+    } finally {
+      savingNoteRef.current = false;
     }
   };
 
@@ -961,8 +975,14 @@ export default function HighlightsView({ onToast }: Props) {
             <span className="list-title-text">{t("smart.highlights")}</span>
           </h2>
           <span className="hl-lib-count">
-            {filtered.length}
-            {hasFilters ? ` / ${allItems.length}` : ""}
+            {groupMode === "review" ? (
+              dueHighlights.length
+            ) : (
+              <>
+                {filtered.length}
+                {hasFilters ? ` / ${allItems.length}` : ""}
+              </>
+            )}
           </span>
           <div className="hl-export-wrap" ref={exportWrapRef}>
             <button
@@ -1127,6 +1147,7 @@ export default function HighlightsView({ onToast }: Props) {
               className={groupMode === "review" ? "active" : ""}
               aria-pressed={groupMode === "review"}
               onClick={() => {
+                setExportOpen(false);
                 setReviewClockMs(Date.now());
                 setGroupMode("review");
               }}
