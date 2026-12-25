@@ -126,6 +126,10 @@ pub async fn refresh_all(
         }
     };
 
+    let xhs_circuit_before = state
+        .db
+        .read(|conn| crate::ingestion::parsers::xiaohongshu::XhsState::load(conn).is_circuit_open())
+        .await;
     let client = state.http();
     let emit_state = std::sync::Arc::new(std::sync::Mutex::new(FeedEmitState::default()));
     let summary = refresh::refresh_core(
@@ -192,6 +196,10 @@ pub async fn refresh_all(
     if !summary.ran {
         return Ok(0);
     }
+
+    // A cycle that tripped the Xiaohongshu breaker always ran, so reporting
+    // it after the idle exit is enough — an idle tick never pays for it.
+    crate::platform_auth::emit_xhs_status_if_newly_tripped(app, &state, xhs_circuit_before).await;
 
     let total_new = summary.new_articles;
     let _ = app.emit("feeds-updated", total_new);
