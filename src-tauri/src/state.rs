@@ -11,12 +11,32 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+
+/// SQLite setting key controlling whether closing the main window hides it to
+/// the system tray instead of quitting the process.
+pub const SETTING_CLOSE_TO_TRAY: &str = "close_to_tray";
+
+/// Default value for [`SETTING_CLOSE_TO_TRAY`] when unset in SQLite.
+pub const DEFAULT_CLOSE_TO_TRAY: bool = true;
+
+/// Parse a persisted `close_to_tray` setting value using the same boolean
+/// semantics as `db::setting_flag`.
+pub fn parse_close_to_tray_value(raw: Option<&str>) -> bool {
+    raw.map(|v| v == "1" || v == "true")
+        .unwrap_or(DEFAULT_CLOSE_TO_TRAY)
+}
+
+/// Pure decision helper for `WindowEvent::CloseRequested`: hide to tray only
+/// when `close_to_tray` is enabled and the app is not in an explicit quit flow.
+pub fn should_hide_on_close_request(close_to_tray: bool, quitting: bool) -> bool {
+    close_to_tray && !quitting
+}
 
 /// Trailing idle delay before refreshing the Dock badge and menu-bar tray after
 /// a burst of read mutations.
@@ -333,6 +353,12 @@ pub struct AppState {
     /// Coalesces Dock badge and menu-bar tray refreshes behind a trailing idle
     /// timer for single-article read bursts, with immediate flush for bulk ops.
     pub unread_surfaces: Arc<UnreadSurfaceCoordinator>,
+    /// Cached `close_to_tray` preference read synchronously in
+    /// `WindowEvent::CloseRequested` so the OS main thread never blocks on SQLite.
+    pub close_to_tray: AtomicBool,
+    /// Set to `true` by explicit quit actions (tray "Quit", `RunEvent::ExitRequested`)
+    /// so `CloseRequested` never traps the process in a hide-on-close loop.
+    pub quitting: AtomicBool,
 }
 
 impl AppState {
@@ -382,7 +408,36 @@ impl AppState {
             media_cache,
             prefetch_running: Arc::new(AtomicBool::new(false)),
             unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
+            close_to_tray: AtomicBool::new(DEFAULT_CLOSE_TO_TRAY),
+            quitting: AtomicBool::new(false),
         }
+    }
+
+    /// Whether closing the main window should hide it to the system tray.
+    pub fn close_to_tray_enabled(&self) -> bool {
+        self.close_to_tray.load(Ordering::Acquire)
+    }
+
+    /// Update the cached `close_to_tray` preference.
+    pub fn set_close_to_tray(&self, enabled: bool) {
+        self.close_to_tray.store(enabled, Ordering::Release);
+    }
+
+    /// Whether an explicit application quit has been requested.
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
+    }
+
+    /// Mark the application as explicitly quitting so subsequent window close
+    /// events are never intercepted.
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::Release);
+    }
+
+    /// Decide whether a `WindowEvent::CloseRequested` on the main window should
+    /// be intercepted and hidden to the system tray.
+    pub fn should_hide_on_close_request(&self) -> bool {
+        should_hide_on_close_request(self.close_to_tray_enabled(), self.is_quitting())
     }
 
     /// Return `true` while any interactive AI chat, summary, or manual
@@ -926,5 +981,55 @@ mod tests {
             best_optimized < best_baseline,
             "expected best post-fix IPC latency ({best_optimized:?}) < best baseline ({best_baseline:?})"
         );
+    }
+
+    #[test]
+    fn close_to_tray_decision_respects_preference_and_explicit_quit() {
+        assert!(should_hide_on_close_request(true, false));
+        assert!(!should_hide_on_close_request(false, false));
+        assert!(!should_hide_on_close_request(true, true));
+        assert!(!should_hide_on_close_request(false, true));
+    }
+
+    #[test]
+    fn parse_close_to_tray_value_handles_defaults_and_flags() {
+        assert_eq!(parse_close_to_tray_value(None), DEFAULT_CLOSE_TO_TRAY);
+        assert!(parse_close_to_tray_value(Some("1")));
+        assert!(parse_close_to_tray_value(Some("true")));
+        assert!(!parse_close_to_tray_value(Some("0")));
+        assert!(!parse_close_to_tray_value(Some("false")));
+        assert!(!parse_close_to_tray_value(Some("")));
+    }
+
+    #[tokio::test]
+    async fn close_to_tray_setting_persists_and_resets_in_db() {
+        let (pool, dir) = temp_db_pool("close-to-tray");
+
+        let default_val = pool
+            .read(|conn| db::setting_flag(conn, SETTING_CLOSE_TO_TRAY, DEFAULT_CLOSE_TO_TRAY))
+            .await;
+        assert!(default_val);
+
+        pool.write(|conn| db::set_setting(conn, SETTING_CLOSE_TO_TRAY, "0").unwrap())
+            .await;
+        let disabled_val = pool
+            .read(|conn| db::setting_flag(conn, SETTING_CLOSE_TO_TRAY, DEFAULT_CLOSE_TO_TRAY))
+            .await;
+        assert!(!disabled_val);
+
+        pool.write(|conn| db::set_setting(conn, SETTING_CLOSE_TO_TRAY, "1").unwrap())
+            .await;
+        let enabled_val = pool
+            .read(|conn| db::setting_flag(conn, SETTING_CLOSE_TO_TRAY, DEFAULT_CLOSE_TO_TRAY))
+            .await;
+        assert!(enabled_val);
+
+        pool.write(|conn| db::reset_settings(conn).unwrap()).await;
+        let after_reset = pool
+            .read(|conn| db::setting_flag(conn, SETTING_CLOSE_TO_TRAY, DEFAULT_CLOSE_TO_TRAY))
+            .await;
+        assert_eq!(after_reset, DEFAULT_CLOSE_TO_TRAY);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

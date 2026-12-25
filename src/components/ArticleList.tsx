@@ -68,6 +68,10 @@ const TopicTimelineView = lazy(() => import("./TopicTimelineView"));
 const TriageDrawer = lazy(() => import("./TriageDrawer"));
 
 const PAGE = 60;
+/** Trailing debounce (ms) before flushing articles scrolled past the top of the list. */
+export const SCROLL_MARK_READ_DEBOUNCE_MS = 300;
+/** Dwell delay (ms) before marking an unread article as read on hover. */
+export const HOVER_MARK_READ_DELAY_MS = 450;
 
 interface Props {
   onToast: (msg: string) => void;
@@ -93,6 +97,10 @@ function ArticleList({ onToast }: Props) {
   const viewMode = useUi((s) => s.viewMode);
   const density = useUi((s) => s.density);
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
+  const hideListSummary = useUi((s) => s.prefs.hideListSummary);
+  const markReadOnListScroll = useUi((s) => s.prefs.markReadOnListScroll);
+  const markReadOnHover = useUi((s) => s.prefs.markReadOnHover);
+  const setPref = useUi((s) => s.setPref);
   const triageFilter = useUi((s) => s.triageFilter);
   const setTriageFilter = useUi((s) => s.setTriageFilter);
   const topicViewMode = useUi((s) => s.topicViewMode);
@@ -546,11 +554,17 @@ function ArticleList({ onToast }: Props) {
   const rowEstimate =
     viewMode === "card"
       ? 320
-      : density === "compact"
-        ? 78
-        : density === "spacious"
-          ? 122
-          : 98;
+      : hideListSummary
+        ? density === "compact"
+          ? 54
+          : density === "spacious"
+            ? 80
+            : 66
+        : density === "compact"
+          ? 78
+          : density === "spacious"
+            ? 122
+            : 98;
   const virt = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
@@ -960,15 +974,156 @@ function ArticleList({ onToast }: Props) {
     }
   }, [query, unreadOnly, sortOldest, listAnchor, qc]);
 
+  // Refs for auto-mark-read on list scroll & hover so timers and scroll
+  // listeners stay stable across renders and never fire duplicate requests.
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const virtRef = useRef(virt);
+  virtRef.current = virt;
+  const revealRef = useRef(reveal);
+  revealRef.current = reveal;
+  const multiSelectModeRef = useRef(multiSelectMode);
+  multiSelectModeRef.current = multiSelectMode;
+  const browseBusyRef = useRef(
+    browse.isLoading || browse.isFetchingPreviousPage,
+  );
+  browseBusyRef.current = browse.isLoading || browse.isFetchingPreviousPage;
+
+  const autoReadInFlightRef = useRef<Set<number>>(new Set());
+  const scrollMarkQueueRef = useRef<Set<number>>(new Set());
+  const scrollMarkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverMarkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastScrollTopRef = useRef(0);
+
+  const cancelHoverMarkRead = useCallback(() => {
+    if (hoverMarkTimerRef.current !== null) {
+      clearTimeout(hoverMarkTimerRef.current);
+      hoverMarkTimerRef.current = null;
+    }
+  }, []);
+
+  const clearScrollMarkQueue = useCallback(() => {
+    if (scrollMarkTimerRef.current !== null) {
+      clearTimeout(scrollMarkTimerRef.current);
+      scrollMarkTimerRef.current = null;
+    }
+    scrollMarkQueueRef.current.clear();
+  }, []);
+
+  const flushScrollMarkQueue = useCallback(() => {
+    scrollMarkTimerRef.current = null;
+    const queued = Array.from(scrollMarkQueueRef.current);
+    scrollMarkQueueRef.current.clear();
+    if (queued.length === 0) return;
+
+    const currentById = new Map<number, ArticleSummary>();
+    for (const item of itemsRef.current) {
+      currentById.set(item.id, item);
+    }
+    const idsToMark = queued.filter((id) => {
+      if (autoReadInFlightRef.current.has(id)) return false;
+      const item = currentById.get(id);
+      return item != null && !item.isRead;
+    });
+    if (idsToMark.length === 0) return;
+
+    for (const id of idsToMark) {
+      autoReadInFlightRef.current.add(id);
+    }
+    void actionsRef.current.setManyRead(idsToMark, true).finally(() => {
+      for (const id of idsToMark) {
+        autoReadInFlightRef.current.delete(id);
+      }
+    });
+  }, []);
+
+  // Reset scroll-tracking baseline and cancel pending auto-read timers whenever
+  // the list context changes (switching feed/folder/tag/filter/sort/anchor) or
+  // when toggling the setting so switching views can never misfire.
+  const listContextSig = `${currentListKey(query, unreadOnly, sortOldest, triageFilter)}::${listAnchor}`;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset baseline explicitly on list context & mode changes
+  useEffect(() => {
+    lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
+    clearScrollMarkQueue();
+    cancelHoverMarkRead();
+  }, [
+    listContextSig,
+    markReadOnListScroll,
+    markReadOnHover,
+    clearScrollMarkQueue,
+    cancelHoverMarkRead,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      clearScrollMarkQueue();
+      cancelHoverMarkRead();
+    };
+  }, [clearScrollMarkQueue, cancelHoverMarkRead]);
+
   // Dismiss any hover preview when the list scrolls so a detached or shifted
-  // row never leaves a stale preview floating over unrelated rows.
+  // row never leaves a stale preview floating over unrelated rows. Also drive
+  // opt-in "mark as read on list scroll" when scrolling downward past unread rows.
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const onScroll = () => closeHoverNow();
+    lastScrollTopRef.current = el.scrollTop;
+    const onScroll = () => {
+      closeHoverNow();
+      cancelHoverMarkRead();
+
+      const currentTop = el.scrollTop;
+      const prevTop = lastScrollTopRef.current;
+      lastScrollTopRef.current = currentTop;
+
+      if (
+        !markReadOnListScroll ||
+        multiSelectModeRef.current ||
+        browseBusyRef.current ||
+        revealRef.current != null ||
+        currentTop <= prevTop
+      ) {
+        return;
+      }
+
+      const currentItems = itemsRef.current;
+      const virtualItems = virtRef.current.getVirtualItems();
+      let added = false;
+      for (const vi of virtualItems) {
+        // Only mark rows that completely crossed above the top edge during this
+        // downward scroll step (`end <= currentTop` and `end > prevTop`).
+        if (vi.end <= currentTop && vi.end > prevTop) {
+          const article = currentItems[vi.index];
+          if (
+            article &&
+            !article.isRead &&
+            !autoReadInFlightRef.current.has(article.id)
+          ) {
+            scrollMarkQueueRef.current.add(article.id);
+            added = true;
+          }
+        }
+      }
+      if (added) {
+        if (scrollMarkTimerRef.current !== null) {
+          clearTimeout(scrollMarkTimerRef.current);
+        }
+        scrollMarkTimerRef.current = setTimeout(
+          flushScrollMarkQueue,
+          SCROLL_MARK_READ_DEBOUNCE_MS,
+        );
+      }
+    };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);
-  }, [closeHoverNow]);
+  }, [
+    closeHoverNow,
+    cancelHoverMarkRead,
+    markReadOnListScroll,
+    flushScrollMarkQueue,
+  ]);
 
   // Dismiss any hover preview (shown or still pending) when the list contents
   // change — switching feed/folder/tag, or toggling the unread / sort filters.
@@ -1167,11 +1322,31 @@ function ArticleList({ onToast }: Props) {
   );
 
   const leaveHover = useCallback(() => {
+    cancelHoverMarkRead();
     resetHoverDismissLatch();
     scheduleHoverClose();
-  }, [resetHoverDismissLatch, scheduleHoverClose]);
+  }, [cancelHoverMarkRead, resetHoverDismissLatch, scheduleHoverClose]);
   const onHover = useCallback(
     (a: ArticleSummary, e: React.MouseEvent) => {
+      cancelHoverMarkRead();
+      if (
+        markReadOnHover &&
+        !multiSelectModeRef.current &&
+        !a.isRead &&
+        !autoReadInFlightRef.current.has(a.id)
+      ) {
+        const targetId = a.id;
+        hoverMarkTimerRef.current = setTimeout(() => {
+          hoverMarkTimerRef.current = null;
+          if (autoReadInFlightRef.current.has(targetId)) return;
+          const latest = itemsRef.current.find((item) => item.id === targetId);
+          if (!latest || latest.isRead) return;
+          autoReadInFlightRef.current.add(targetId);
+          void actionsRef.current.setRead(targetId, true).finally(() => {
+            autoReadInFlightRef.current.delete(targetId);
+          });
+        }, HOVER_MARK_READ_DELAY_MS);
+      }
       if (
         e.target instanceof Element &&
         e.target.closest("[data-no-hover-preview]")
@@ -1192,7 +1367,7 @@ function ArticleList({ onToast }: Props) {
         return { article: a, top: rect.top + 4, left: rect.right + 12 };
       }, a.id);
     },
-    [closeHoverNow, openHover],
+    [cancelHoverMarkRead, closeHoverNow, markReadOnHover, openHover],
   );
   const onRowContextMenu = useCallback(
     (a: ArticleSummary, e: React.MouseEvent) => {
@@ -1657,6 +1832,26 @@ function ArticleList({ onToast }: Props) {
                   </button>
                   <button
                     type="button"
+                    className={`list-meta-btn ${hideListSummary ? "on" : ""}`}
+                    onClick={() =>
+                      setPref({ hideListSummary: !hideListSummary })
+                    }
+                    aria-pressed={hideListSummary}
+                    title={
+                      hideListSummary
+                        ? t("articleList.showSummary")
+                        : t("articleList.hideSummary")
+                    }
+                    aria-label={
+                      hideListSummary
+                        ? t("articleList.showSummary")
+                        : t("articleList.hideSummary")
+                    }
+                  >
+                    <Icon name="list" size={12} />
+                  </button>
+                  <button
+                    type="button"
                     className={`list-meta-btn ${multiSelectMode ? "on" : ""}`}
                     onClick={toggleMultiSelectMode}
                     aria-pressed={multiSelectMode}
@@ -1949,6 +2144,7 @@ function ArticleList({ onToast }: Props) {
                       bulkSelected={selectedArticleIds.has(a.id)}
                       viewMode={viewMode}
                       showCardThumbs={showCardThumbs}
+                      hideSummary={hideListSummary}
                       targetLang={targetLang}
                       translateEngine={translateEngine}
                       listTranslateMode={listTranslateMode}
@@ -2611,6 +2807,7 @@ const ArticleListRow = memo(function ArticleListRow({
   bulkSelected,
   viewMode,
   showCardThumbs,
+  hideSummary,
   targetLang,
   translateEngine,
   listTranslateMode,
@@ -2627,6 +2824,7 @@ const ArticleListRow = memo(function ArticleListRow({
   bulkSelected: boolean;
   viewMode: "list" | "card";
   showCardThumbs: boolean;
+  hideSummary: boolean;
   targetLang: string;
   translateEngine: string;
   listTranslateMode: "auto" | "off";
@@ -2652,8 +2850,10 @@ const ArticleListRow = memo(function ArticleListRow({
     /* biome-ignore lint/a11y/useFocusableInteractive: pre-existing accessibility pattern preserved during Biome adoption */
     <div
       className={`art ${viewMode === "card" ? "card" : ""} ${
-        selected ? "active" : ""
-      } ${bulkSelected ? "bulk-selected" : ""} ${a.isRead ? "read" : ""}`}
+        hideSummary ? "no-summary" : ""
+      } ${selected ? "active" : ""} ${bulkSelected ? "bulk-selected" : ""} ${
+        a.isRead ? "read" : ""
+      }`}
       role="option"
       id={`option-article-${a.id}`}
       aria-selected={multiSelectMode ? bulkSelected : selected}
@@ -2748,7 +2948,7 @@ const ArticleListRow = memo(function ArticleListRow({
         </div>
         <TriageBadge triage={a.triage} variant="row" />
       </div>
-      {rt.snippet && (
+      {!hideSummary && rt.snippet && (
         <p
           className="art-snippet"
           lang={rt.snippetLang}

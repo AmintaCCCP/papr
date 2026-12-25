@@ -249,10 +249,16 @@ const PODCAST_TABS: readonly PodcastTab[] = [
 export interface Prefs {
   showSidebarCounts: boolean;
   showCardThumbs: boolean;
+  /** Minimal title-only mode in the article list: hide article summary snippets. */
+  hideListSummary: boolean;
   reduceMotion: boolean;
   showReadingTime: boolean;
   markReadOnOpen: boolean;
   markReadOnScroll: boolean;
+  /** Mark unread articles as read when they scroll completely past the top of the list viewport. */
+  markReadOnListScroll: boolean;
+  /** Mark unread articles as read after briefly hovering over them in the article list. */
+  markReadOnHover: boolean;
   defaultOpenMode: OpenMode;
   startupView: StartupView;
   hideReadOnStartup: boolean;
@@ -731,10 +737,13 @@ interface UiState {
 const PREF_KEYS: (keyof Prefs)[] = [
   "showSidebarCounts",
   "showCardThumbs",
+  "hideListSummary",
   "reduceMotion",
   "showReadingTime",
   "markReadOnOpen",
   "markReadOnScroll",
+  "markReadOnListScroll",
+  "markReadOnHover",
   "defaultOpenMode",
   "startupView",
   "hideReadOnStartup",
@@ -856,10 +865,13 @@ function loadPrefs(): Prefs {
   return {
     showSidebarCounts: ls.bool("pref.showSidebarCounts", true),
     showCardThumbs: ls.bool("pref.showCardThumbs", true),
+    hideListSummary: ls.bool("pref.hideListSummary", false),
     reduceMotion: ls.bool("pref.reduceMotion", false),
     showReadingTime: ls.bool("pref.showReadingTime", true),
     markReadOnOpen: ls.bool("pref.markReadOnOpen", true),
     markReadOnScroll: ls.bool("pref.markReadOnScroll", false),
+    markReadOnListScroll: ls.bool("pref.markReadOnListScroll", false),
+    markReadOnHover: ls.bool("pref.markReadOnHover", false),
     // Migrates the pre-0.15 boolean "auto-extract full text" toggle: a user
     // who had it on keeps auto-extraction as their default open mode.
     defaultOpenMode: ls.oneOf<OpenMode>(

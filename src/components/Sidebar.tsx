@@ -13,6 +13,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { fetchErrorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
@@ -429,6 +430,19 @@ function Sidebar({
         icon: "link",
         label: t("sidebar.editMenu"),
         onClick: () => onEditFeed(f),
+      },
+      {
+        icon: "copy",
+        label: t("sidebar.copyFeedUrl"),
+        onClick: () => {
+          void copyTextToClipboard(f.feedUrl).then((ok) => {
+            onToast(
+              ok
+                ? t("sidebar.toastFeedUrlCopied")
+                : t("sidebar.toastFeedUrlCopyFailed"),
+            );
+          });
+        },
       },
       ...(moves.length ? [{ separator: true } as MenuEntry, ...moves] : []),
       { separator: true },

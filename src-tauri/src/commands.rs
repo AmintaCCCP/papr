@@ -4472,10 +4472,20 @@ pub async fn set_setting(
             .await?;
         let _ = app.emit("triage-updated", ());
     } else {
+        let close_to_tray_update = if key == crate::state::SETTING_CLOSE_TO_TRAY {
+            Some(crate::state::parse_close_to_tray_value(Some(
+                value.as_str(),
+            )))
+        } else {
+            None
+        };
         state
             .db
             .write(move |conn| db::set_setting(conn, &key, &value))
             .await?;
+        if let Some(enabled) = close_to_tray_update {
+            state.set_close_to_tray(enabled);
+        }
         if embedding_changed {
             if embedding_model_changed {
                 state.embeddings.clear_vector_cache();
@@ -7777,7 +7787,9 @@ pub async fn vacuum_db(state: State<'_, AppState>) -> AppResult<()> {
 /// Clear every stored setting (AI keys, sync credentials, preferences).
 #[tauri::command]
 pub async fn reset_settings(state: State<'_, AppState>) -> AppResult<()> {
-    state.db.write(db::reset_settings).await
+    state.db.write(db::reset_settings).await?;
+    state.set_close_to_tray(crate::state::DEFAULT_CLOSE_TO_TRAY);
+    Ok(())
 }
 
 /// Delete all feeds, folders, articles, and cached media. Irreversible.

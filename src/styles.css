@@ -1420,6 +1420,16 @@ button.art:focus-visible {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.art.no-summary {
+  padding-top: calc(var(--row-py) * 0.78);
+  padding-bottom: calc(var(--row-py) * 0.78);
+}
+.art.no-summary .art-title {
+  margin-bottom: 0;
+}
+.art.no-summary .art-title-orig {
+  margin-bottom: 0;
+}
 
 /* card variant */
 .art.card {
@@ -6422,6 +6432,30 @@ mark[data-hl]:focus-visible {
 .modal-input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+.modal-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.modal-input-row .modal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-bottom: 0;
+}
+.modal-copy-btn {
+  flex: 0 0 auto;
+  height: 36px;
+  width: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.modal-copy-btn.copied {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .modal-error {
   font-size: 12px;

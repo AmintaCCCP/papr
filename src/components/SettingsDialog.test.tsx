@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudSyncStatus } from "../api";
 import i18n from "../i18n";
+import { useUi } from "../store";
 import { useToasts } from "../toast";
 import type {
   PlatformAuthStatus,
@@ -1393,5 +1394,69 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
         i18n.t("settings.parsers.xiaohongshu.clearedToast"),
       );
     });
+  });
+
+  it("renders and toggles close-to-tray, list auto-read, and minimal no-summary settings", async () => {
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "close_to_tray" ? "1" : null,
+    );
+    useUi.setState((s) => ({
+      prefs: {
+        ...s.prefs,
+        hideListSummary: false,
+        markReadOnListScroll: false,
+        markReadOnHover: false,
+      },
+    }));
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <SettingsDialog
+          onClose={vi.fn()}
+          onToast={vi.fn()}
+          onAddFeed={vi.fn()}
+          onOpenMarketplace={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const closeToTrayToggle = (await waitFor(() =>
+      getByLabelText(i18n.t("settings.general.closeToTray")),
+    )) as HTMLInputElement;
+    expect(closeToTrayToggle.checked).toBe(true);
+
+    fireEvent.click(closeToTrayToggle);
+    await waitFor(() => {
+      expect(closeToTrayToggle.checked).toBe(false);
+      expect(h.setSetting).toHaveBeenCalledWith("close_to_tray", "0");
+    });
+
+    const listScrollToggle = getByLabelText(
+      i18n.t("settings.general.markReadOnListScroll"),
+    ) as HTMLInputElement;
+    expect(listScrollToggle.checked).toBe(false);
+    fireEvent.click(listScrollToggle);
+    expect(useUi.getState().prefs.markReadOnListScroll).toBe(true);
+
+    const hoverToggle = getByLabelText(
+      i18n.t("settings.general.markReadOnHover"),
+    ) as HTMLInputElement;
+    expect(hoverToggle.checked).toBe(false);
+    fireEvent.click(hoverToggle);
+    expect(useUi.getState().prefs.markReadOnHover).toBe(true);
+
+    // Switch to Appearance tab and toggle minimal no-summary mode.
+    fireEvent.click(
+      getByRole("tab", { name: i18n.t("settings.nav.appearance") }),
+    );
+    const hideSummaryToggle = (await waitFor(() =>
+      getByLabelText(i18n.t("settings.appearance.hideListSummary")),
+    )) as HTMLInputElement;
+    expect(hideSummaryToggle.checked).toBe(false);
+    fireEvent.click(hideSummaryToggle);
+    expect(useUi.getState().prefs.hideListSummary).toBe(true);
   });
 });

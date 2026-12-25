@@ -5,6 +5,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -86,6 +87,8 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ── HTML selector recipe state ──
   const recipeQuery = useQuery({
@@ -214,8 +217,32 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
     };
   }, []);
+
+  const feedUrlToCopy = url.trim() || feed.feedUrl;
+  const copyFeedUrl = async () => {
+    if (!feedUrlToCopy) return;
+    const ok = await copyTextToClipboard(feedUrlToCopy);
+    if (!aliveRef.current) return;
+    if (ok) {
+      setCopiedUrl(true);
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current);
+      }
+      copyResetTimerRef.current = setTimeout(() => {
+        copyResetTimerRef.current = null;
+        if (aliveRef.current) setCopiedUrl(false);
+      }, 2000);
+      onToast(t("editFeed.toastUrlCopied"));
+    } else {
+      onToast(t("editFeed.toastUrlCopyFailed"));
+    }
+  };
 
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
@@ -381,28 +408,44 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
                   ? t("editFeed.urlHint")
                   : t("editFeed.urlHintLocked")}
             </p>
-            <input
-              className="modal-input"
-              type="text"
-              readOnly={saving || !urlEditable}
-              value={url}
-              placeholder={
-                isHtmlSelector
-                  ? t("addFeed.htmlUrlPlaceholder")
-                  : t("editFeed.urlLabel")
-              }
-              aria-label={
-                isHtmlSelector
-                  ? t("addFeed.htmlUrlLabel")
-                  : t("editFeed.urlLabel")
-              }
-              {...NO_AUTOCORRECT}
-              onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) save();
-              }}
-              style={urlEditable ? undefined : { opacity: 0.6 }}
-            />
+            <div className="modal-input-row">
+              <input
+                className="modal-input"
+                type="text"
+                readOnly={saving || !urlEditable}
+                value={url}
+                placeholder={
+                  isHtmlSelector
+                    ? t("addFeed.htmlUrlPlaceholder")
+                    : t("editFeed.urlLabel")
+                }
+                aria-label={
+                  isHtmlSelector
+                    ? t("addFeed.htmlUrlLabel")
+                    : t("editFeed.urlLabel")
+                }
+                {...NO_AUTOCORRECT}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) save();
+                }}
+                style={urlEditable ? undefined : { opacity: 0.6 }}
+              />
+              <button
+                type="button"
+                className={`s-btn modal-copy-btn${copiedUrl ? " copied" : ""}`}
+                disabled={!feedUrlToCopy}
+                onClick={() => void copyFeedUrl()}
+                title={
+                  copiedUrl ? t("editFeed.urlCopied") : t("editFeed.copyUrl")
+                }
+                aria-label={
+                  copiedUrl ? t("editFeed.urlCopied") : t("editFeed.copyUrl")
+                }
+              >
+                <Icon name={copiedUrl ? "check" : "copy"} size={14} />
+              </button>
+            </div>
           </>
         )}
 

@@ -353,4 +353,80 @@ describe("EditFeedDialog for custom_script feeds", () => {
       expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("copies the feed URL with one click and shows copied feedback and toast", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const rssFeed: Feed = {
+      ...HTML_FEED,
+      id: 88,
+      title: "Daring Fireball",
+      feedUrl: "https://daringfireball.net/feeds/main",
+      sourceType: "rss",
+      fetchError: null,
+    };
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onToast = vi.fn();
+
+    const { getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <EditFeedDialog feed={rssFeed} onToast={onToast} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    const copyBtn = getByRole("button", {
+      name: i18n.t("editFeed.copyUrl"),
+    });
+    fireEvent.click(copyBtn);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith(rssFeed.feedUrl);
+      expect(onToast).toHaveBeenCalledWith(i18n.t("editFeed.toastUrlCopied"));
+      expect(
+        getByRole("button", { name: i18n.t("editFeed.urlCopied") }),
+      ).toBeTruthy();
+    });
+  });
+
+  it("shows fallback toast when copying the feed URL fails", async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error("denied");
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const rssFeed: Feed = {
+      ...HTML_FEED,
+      id: 89,
+      feedUrl: "https://example.com/feed.xml",
+      sourceType: "rss",
+      fetchError: null,
+    };
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onToast = vi.fn();
+
+    const { getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <EditFeedDialog feed={rssFeed} onToast={onToast} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(getByRole("button", { name: i18n.t("editFeed.copyUrl") }));
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(rssFeed.feedUrl);
+      expect(onToast).toHaveBeenCalledWith(
+        i18n.t("editFeed.toastUrlCopyFailed"),
+      );
+    });
+  });
 });

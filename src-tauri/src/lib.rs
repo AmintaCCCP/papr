@@ -220,6 +220,11 @@ pub fn run() {
             let mode = db::get_setting(&conn, "mode").ok().flatten();
             let theme = db::get_setting(&conn, "theme").ok().flatten();
             let dark_shade = db::get_setting(&conn, "dark_shade").ok().flatten();
+            let close_to_tray = db::setting_flag(
+                &conn,
+                state::SETTING_CLOSE_TO_TRAY,
+                state::DEFAULT_CLOSE_TO_TRAY,
+            );
 
             // Offline embedding engine: model files live next to the database.
             let models_dir = app.path().app_data_dir()?.join("models");
@@ -239,7 +244,7 @@ pub fn run() {
             let media_cache = std::sync::Arc::new(media_cache::MediaCache::new(media_cache_dir));
 
             let pool = db::DbPool::from_connections(conn, readers);
-            app.manage(AppState::new(
+            let app_state = AppState::new(
                 pool,
                 db_path.clone(),
                 models_dir,
@@ -251,7 +256,30 @@ pub fn run() {
                 webxtract,
                 embeddings,
                 media_cache,
-            ));
+            );
+            app_state.set_close_to_tray(close_to_tray);
+            app.manage(app_state);
+
+            // ── Close-to-tray interception on the main window ─────────
+            // When `close_to_tray` is enabled and no explicit quit is in
+            // progress (e.g. tray "Quit" or Cmd+Q), hide the main window
+            // instead of terminating the app so background refreshes stay alive.
+            #[cfg(desktop)]
+            if let Some(main_win) = app.get_webview_window("main") {
+                let close_handle = app.handle().clone();
+                let win_ref = main_win.clone();
+                main_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if close_handle
+                            .state::<AppState>()
+                            .should_hide_on_close_request()
+                        {
+                            api.prevent_close();
+                            let _ = win_ref.hide();
+                        }
+                    }
+                });
+            }
 
             // ── papr:// deep links (feature F6) ───────────────────────
             // Registered after `app.manage` so the handler can always reach
@@ -705,10 +733,25 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")
-        .run(|app_handle, event| {
+        .run(|app_handle, event| match event {
+            // Explicit quit (Cmd+Q, tray Quit, OS shutdown): mark quitting so
+            // any trailing CloseRequested event never intercepts termination.
+            tauri::RunEvent::ExitRequested { .. } => {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.mark_quitting();
+                }
+            }
+            // Clicking the macOS Dock icon while hidden restores the main window.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                tray::show_window(app_handle);
+            }
             // The local RSSHub engine is a child process — on quit it must be
             // killed, or it would outlive the app holding its port and memory.
-            if matches!(event, tauri::RunEvent::Exit) {
+            tauri::RunEvent::Exit => {
                 web_server::stop_server_sync(app_handle);
                 mcp_server::stop_server_sync(app_handle);
                 yt_embed::stop_server_sync(app_handle);
@@ -719,5 +762,6 @@ pub fn run() {
                     webxtract.shutdown().await;
                 });
             }
+            _ => {}
         });
 }
