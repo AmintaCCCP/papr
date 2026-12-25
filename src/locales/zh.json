@@ -2083,6 +2083,7 @@
     "clearSelection": "取消选择",
     "addNote": "添加笔记",
     "editNote": "编辑笔记",
+    "noteSaving": "保存中…",
     "noteSaveHint": "点击外部或按 ⌘/Ctrl+Enter 保存",
     "unknownFeed": "未知订阅源",
     "untitledArticle": "无标题文章",

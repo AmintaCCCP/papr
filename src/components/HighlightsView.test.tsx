@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -625,6 +626,140 @@ describe("HighlightsView", () => {
       expect(container.querySelector(".hl-note-input")).toBeNull();
     });
     useToasts.getState().clear();
+  });
+
+  it("keeps text typed during a pending note save open and lets it be saved next", async () => {
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByText("Key design principle"));
+    let textarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "First pass" } });
+
+    let resolveSave!: () => void;
+    h.updateHighlightNote.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "First pass"),
+    );
+
+    // Saving state is visible and blocks a duplicate submit.
+    expect(textarea.readOnly).toBe(true);
+    expect(textarea.getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByText("Saving…")).toBeTruthy();
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    expect(h.updateHighlightNote).toHaveBeenCalledTimes(1);
+
+    // Keystrokes that land before the save resolves must survive it.
+    fireEvent.change(textarea, {
+      target: { value: "First pass plus more" },
+    });
+    resolveSave();
+
+    await waitFor(() => {
+      textarea = container.querySelector(
+        ".hl-note-input",
+      ) as HTMLTextAreaElement;
+      expect(textarea).toBeTruthy();
+      expect(textarea.value).toBe("First pass plus more");
+      expect(textarea.readOnly).toBe(false);
+    });
+    expect(
+      screen.getByText("Click outside or press ⌘/Ctrl+Enter to save"),
+    ).toBeTruthy();
+
+    // The newer draft can still be submitted and closes the editor.
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenLastCalledWith(
+        1,
+        "First pass plus more",
+      ),
+    );
+    await waitFor(() =>
+      expect(container.querySelector(".hl-note-input")).toBeNull(),
+    );
+  });
+
+  it("does not close or block another highlight's editor when a pending save resolves", async () => {
+    h.listAllHighlights.mockResolvedValue(
+      SAMPLE_HIGHLIGHTS.map((item) =>
+        item.id === 2 ? { ...item, note: "Second note" } : item,
+      ),
+    );
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByText("Key design principle"));
+    const firstTextarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(firstTextarea, { target: { value: "First draft" } });
+
+    let resolveFirst!: () => void;
+    let firstSave!: Promise<void>;
+    h.updateHighlightNote.mockImplementationOnce(() => {
+      firstSave = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+      return firstSave;
+    });
+    fireEvent.keyDown(firstTextarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "First draft"),
+    );
+
+    // Open and save another highlight while the first request is still pending.
+    fireEvent.click(screen.getByText("Second note"));
+    const secondTextarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(secondTextarea.value).toBe("Second note");
+    fireEvent.change(secondTextarea, { target: { value: "Second draft" } });
+
+    let resolveSecond!: () => void;
+    let secondSave!: Promise<void>;
+    h.updateHighlightNote.mockImplementationOnce(() => {
+      secondSave = new Promise<void>((resolve) => {
+        resolveSecond = resolve;
+      });
+      return secondSave;
+    });
+    fireEvent.keyDown(secondTextarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenLastCalledWith(2, "Second draft"),
+    );
+
+    // The stale first save resolving must leave the second editor untouched.
+    await act(async () => {
+      resolveFirst();
+      await firstSave;
+    });
+    expect(h.updateHighlightNote).toHaveBeenCalledTimes(2);
+    const stillOpen = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(stillOpen).toBeTruthy();
+    expect(stillOpen.value).toBe("Second draft");
+
+    await act(async () => {
+      resolveSecond();
+      await secondSave;
+    });
+    await waitFor(() =>
+      expect(container.querySelector(".hl-note-input")).toBeNull(),
+    );
   });
 
   it("aligns header count and export targets to dueHighlights in review mode and closes open export menu", async () => {

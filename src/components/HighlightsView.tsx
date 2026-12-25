@@ -119,6 +119,12 @@ export default function HighlightsView({ onToast }: Props) {
   );
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draftNote, setDraftNote] = useState("");
+  const [savingNoteIds, setSavingNoteIds] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const draftNoteRef = useRef("");
+  const noteEditSessionRef = useRef(0);
+  const savingNoteIdsRef = useRef<Set<number>>(new Set());
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
@@ -389,20 +395,34 @@ export default function HighlightsView({ onToast }: Props) {
   };
 
   const startEditNote = (hl: HighlightWithArticle) => {
+    noteEditSessionRef.current += 1;
+    draftNoteRef.current = hl.note;
     setEditingId(hl.id);
     setDraftNote(hl.note);
   };
 
-  const savingNoteRef = useRef(false);
+  const updateDraftNote = (value: string) => {
+    draftNoteRef.current = value;
+    setDraftNote(value);
+  };
+
+  const setNoteSaving = (id: number, saving: boolean) => {
+    const next = new Set(savingNoteIdsRef.current);
+    if (saving) next.add(id);
+    else next.delete(id);
+    savingNoteIdsRef.current = next;
+    setSavingNoteIds(next);
+  };
 
   const commitNote = async (hl: HighlightWithArticle) => {
-    if (savingNoteRef.current || editingId !== hl.id) return;
-    const nextNote = draftNote;
+    if (savingNoteIdsRef.current.has(hl.id) || editingId !== hl.id) return;
+    const nextNote = draftNoteRef.current;
     if (nextNote === hl.note) {
       setEditingId(null);
       return;
     }
-    savingNoteRef.current = true;
+    const session = noteEditSessionRef.current;
+    setNoteSaving(hl.id, true);
     try {
       await api.updateHighlightNote(hl.id, nextNote);
       qc.setQueryData<HighlightWithArticle[]>(["all-highlights"], (prev) =>
@@ -411,11 +431,18 @@ export default function HighlightsView({ onToast }: Props) {
         ),
       );
       bumpHighlights();
-      setEditingId(null);
+      // Only close the editor that submitted this save and whose draft is
+      // still exactly what was saved; otherwise keep the newer text visible.
+      if (
+        noteEditSessionRef.current === session &&
+        draftNoteRef.current === nextNote
+      ) {
+        setEditingId(null);
+      }
     } catch (e) {
       reportError(e);
     } finally {
-      savingNoteRef.current = false;
+      setNoteSaving(hl.id, false);
     }
   };
 
@@ -762,6 +789,7 @@ export default function HighlightsView({ onToast }: Props) {
       (activeHighlightId === null && selectedArticleId === hl.articleId);
     const isSelected = selectedIds.has(hl.id);
     const isEditing = editingId === hl.id;
+    const isSaving = savingNoteIds.has(hl.id);
     const swatch = (
       HIGHLIGHT_COLORS.find((c) => c.key === hl.color) ?? HIGHLIGHT_COLORS[0]
     ).swatch;
@@ -812,7 +840,9 @@ export default function HighlightsView({ onToast }: Props) {
               value={draftNote}
               // biome-ignore lint/a11y/noAutofocus: focus note field when user clicks edit
               autoFocus
-              onChange={(e) => setDraftNote(e.target.value)}
+              readOnly={isSaving}
+              aria-busy={isSaving || undefined}
+              onChange={(e) => updateDraftNote(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape" && !isComposingKey(e.nativeEvent)) {
                   e.stopPropagation();
@@ -829,7 +859,11 @@ export default function HighlightsView({ onToast }: Props) {
               onBlur={() => void commitNote(hl)}
             />
             <div className="hl-lib-note-editor-hint">
-              <span>{t("highlights.noteSaveHint")}</span>
+              <span>
+                {isSaving
+                  ? t("highlights.noteSaving")
+                  : t("highlights.noteSaveHint")}
+              </span>
             </div>
           </div>
         ) : hl.note.trim() ? (
@@ -1368,7 +1402,12 @@ export default function HighlightsView({ onToast }: Props) {
                             value={draftNote}
                             // biome-ignore lint/a11y/noAutofocus: focus note field when user edits in review
                             autoFocus
-                            onChange={(e) => setDraftNote(e.target.value)}
+                            readOnly={savingNoteIds.has(currentReviewCard.id)}
+                            aria-busy={
+                              savingNoteIds.has(currentReviewCard.id) ||
+                              undefined
+                            }
+                            onChange={(e) => updateDraftNote(e.target.value)}
                             onKeyDown={(e) => {
                               if (
                                 e.key === "Escape" &&
@@ -1388,7 +1427,11 @@ export default function HighlightsView({ onToast }: Props) {
                             onBlur={() => void commitNote(currentReviewCard)}
                           />
                           <div className="hl-lib-note-editor-hint">
-                            <span>{t("highlights.noteSaveHint")}</span>
+                            <span>
+                              {savingNoteIds.has(currentReviewCard.id)
+                                ? t("highlights.noteSaving")
+                                : t("highlights.noteSaveHint")}
+                            </span>
                           </div>
                         </div>
                       ) : (

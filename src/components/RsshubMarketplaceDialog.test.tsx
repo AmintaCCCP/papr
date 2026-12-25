@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
@@ -416,12 +422,13 @@ describe("RsshubMarketplacePanel", () => {
     );
 
     let resolveTest!: (res: { articleCount: number }) => void;
-    h.rsshubTestRoute.mockImplementationOnce(
-      () =>
-        new Promise<{ articleCount: number }>((resolve) => {
-          resolveTest = resolve;
-        }),
-    );
+    let testPromise!: Promise<{ articleCount: number }>;
+    h.rsshubTestRoute.mockImplementationOnce(() => {
+      testPromise = new Promise<{ articleCount: number }>((resolve) => {
+        resolveTest = resolve;
+      });
+      return testPromise;
+    });
 
     const onToast = vi.fn();
     const qc = new QueryClient({
@@ -457,8 +464,10 @@ describe("RsshubMarketplacePanel", () => {
     fireEvent.click(secondRoute);
 
     // Resolve the stale test response from the previous route — it must not appear on the new route.
-    resolveTest({ articleCount: 12 });
-    await new Promise((r) => setTimeout(r, 20));
+    await act(async () => {
+      resolveTest({ articleCount: 12 });
+      await testPromise;
+    });
     expect(container.textContent).not.toContain("12");
 
     // Switch back to parameterized route and clear its required param.
