@@ -11,7 +11,7 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{AiTier, OllamaModelInfo};
 use reqwest::{Client, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -1770,6 +1770,1224 @@ fn extract_error(v: &Value, provider: Provider) -> Option<String> {
     )
 }
 
+// ─────────────────────────── briefing engine enhancements ───────────────────────────
+
+/// Domain-specific processing profile controlling how an AI briefing analyzes
+/// and structures stories. All variants are backward-compatible via
+/// `#[serde(default)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessingProfile {
+    /// General-purpose briefing (preserves existing default behavior).
+    #[default]
+    Default,
+    /// Time-sensitive news digest: breaking takeaways, key facts, timeline, impact.
+    NewsFlash,
+    /// Technical & engineering deep dive: architecture, mechanisms, trade-offs, insights.
+    TechDeepDive,
+    /// Financial & market brief: key figures, market signals, catalysts, risks, tickers.
+    FinanceBrief,
+}
+
+/// Alias kept for ergonomic Stage 2 configuration & API symmetry.
+pub type BriefingProfile = ProcessingProfile;
+
+impl ProcessingProfile {
+    /// Parse a user-supplied or stored profile identifier (case-insensitive,
+    /// accepts snake_case, kebab-case, camelCase, and common aliases).
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "general" | "auto" => Some(Self::Default),
+            "news_flash" | "news-flash" | "newsflash" | "news" | "flash" => Some(Self::NewsFlash),
+            "tech_deep_dive" | "tech-deep-dive" | "techdeepdive" | "tech" | "engineering" => {
+                Some(Self::TechDeepDive)
+            }
+            "finance_brief" | "finance-brief" | "financebrief" | "finance" | "markets" => {
+                Some(Self::FinanceBrief)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical serialized identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::NewsFlash => "news_flash",
+            Self::TechDeepDive => "tech_deep_dive",
+            Self::FinanceBrief => "finance_brief",
+        }
+    }
+
+    /// Localized display label for prompt framing or metadata.
+    pub fn label(self, lang: &str) -> &'static str {
+        let lower = lang.to_ascii_lowercase();
+        let is_zh = lower.contains("simplified chinese")
+            || lower.contains("chinese")
+            || lower.trim() == "zh";
+        let is_ja = lower.contains("japanese") || lower.trim() == "ja";
+        match (self, is_zh, is_ja) {
+            (Self::Default, true, _) => "综合简报",
+            (Self::Default, _, true) => "総合ブリーフィング",
+            (Self::Default, false, false) => "General Briefing",
+            (Self::NewsFlash, true, _) => "新闻速递",
+            (Self::NewsFlash, _, true) => "ニュース速報",
+            (Self::NewsFlash, false, false) => "News Flash",
+            (Self::TechDeepDive, true, _) => "技术深读",
+            (Self::TechDeepDive, _, true) => "技術深掘り",
+            (Self::TechDeepDive, false, false) => "Tech Deep Dive",
+            (Self::FinanceBrief, true, _) => "财经动态",
+            (Self::FinanceBrief, _, true) => "金融・マーケット速報",
+            (Self::FinanceBrief, false, false) => "Finance Brief",
+        }
+    }
+
+    /// Static, cache-friendly analytical guidelines injected into the system
+    /// prompt prefix for this profile.
+    pub fn prompt_guidelines(self) -> &'static str {
+        match self {
+            Self::Default => {
+                "Profile: General Briefing\n\
+                 - Group related stories into 2–5 themed sections with `##` headers.\n\
+                 - Lead with the most important takeaways and notable trends."
+            }
+            Self::NewsFlash => {
+                "Profile: News Flash\n\
+                 - Prioritize timeliness: lead with high-impact breaking takeaways and key facts (who, what, when).\n\
+                 - Organize into 2–5 crisp themed `##` sections with concise bullet points.\n\
+                 - Highlight timeline progression and immediate downstream impact where clear."
+            }
+            Self::TechDeepDive => {
+                "Profile: Tech Deep Dive\n\
+                 - Focus on architectural highlights, core technical mechanisms, and concrete benchmarks or evidence.\n\
+                 - Organize into 2–5 technical `##` sections.\n\
+                 - Call out engineering trade-offs, system constraints, and reusable insights."
+            }
+            Self::FinanceBrief => {
+                "Profile: Finance Brief\n\
+                 - Lead with concrete figures, macro/market signals, and primary catalysts.\n\
+                 - Organize into 2–5 market-oriented `##` sections.\n\
+                 - Explicitly note key risks and affected companies, sectors, or tickers/assets."
+            }
+        }
+    }
+}
+
+/// Balanced per-feed / per-folder quota settings for briefing article selection.
+/// Articles exceeding featured quotas are NEVER dropped — they are placed in the
+/// compact overflow tier so 100% of input articles are preserved.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BriefingQuotaConfig {
+    /// Maximum featured articles per single feed before spilling into overflow.
+    pub max_featured_per_feed: usize,
+    /// Maximum featured articles per named folder before spilling into overflow.
+    pub max_featured_per_folder: usize,
+    /// Maximum total featured articles across all feeds before spilling into overflow.
+    pub max_total_featured: usize,
+}
+
+impl Default for BriefingQuotaConfig {
+    fn default() -> Self {
+        Self {
+            max_featured_per_feed: 3,
+            max_featured_per_folder: 8,
+            max_total_featured: 24,
+        }
+    }
+}
+
+/// Configuration for lightweight local BM25 historical briefing search.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HistorySearchConfig {
+    /// Enable/disable injecting related past briefing context.
+    pub enabled: bool,
+    /// Maximum number of recent past briefings to scan.
+    pub max_history_docs: usize,
+    /// Maximum number of matched past briefings to inject.
+    pub max_hits: usize,
+    /// Minimum BM25 score required to consider a past briefing relevant.
+    pub min_score: f64,
+    /// Character budget per matched historical excerpt.
+    pub max_excerpt_chars: usize,
+    /// Total character budget across all injected historical excerpts.
+    pub max_total_chars: usize,
+}
+
+impl Default for HistorySearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_history_docs: 12,
+            max_hits: 3,
+            min_score: 1.2,
+            max_excerpt_chars: 360,
+            max_total_chars: 1200,
+        }
+    }
+}
+
+/// Two-stage sampling parameters for coarse overview vs. `head-middle-tail`
+/// long-article refinement. Sampling only affects temporary LLM prompt context
+/// and never mutates stored article content.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SamplingConfig {
+    /// Coarse snippet character cap for overflow / quick-scan stage.
+    pub coarse_snippet_chars: usize,
+    /// Character cap for featured briefing articles using head-middle-tail sampling.
+    pub featured_max_chars: usize,
+    /// Character cap for deep single-article analysis using head-middle-tail sampling.
+    pub deep_article_max_chars: usize,
+    /// Percentage of budget allocated to the opening (head) segment.
+    pub head_ratio_pct: usize,
+    /// Percentage of budget allocated to the central (middle) segment.
+    pub middle_ratio_pct: usize,
+    /// Percentage of budget allocated to the closing (tail) segment.
+    pub tail_ratio_pct: usize,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            coarse_snippet_chars: 160,
+            featured_max_chars: 900,
+            deep_article_max_chars: 6000,
+            head_ratio_pct: 45,
+            middle_ratio_pct: 30,
+            tail_ratio_pct: 25,
+        }
+    }
+}
+
+/// Unified, backward-compatible configuration for the briefing engine.
+/// Stored optionally in `settings` (`"briefing_engine_config"` JSON); every
+/// field carries `#[serde(default)]` so missing or partial payloads deserialize
+/// safely without schema changes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BriefingEngineConfig {
+    pub default_profile: ProcessingProfile,
+    /// Optional explicit folder-name -> profile bindings (matched case-insensitively).
+    pub folder_profiles: std::collections::HashMap<String, ProcessingProfile>,
+    /// Optional explicit feed-id or feed-title -> profile bindings.
+    pub feed_profiles: std::collections::HashMap<String, ProcessingProfile>,
+    /// Automatically infer a profile from folder/feed names and article signals
+    /// when no explicit binding or non-default global profile is set.
+    pub auto_detect_profile: bool,
+    pub quota: BriefingQuotaConfig,
+    pub history: HistorySearchConfig,
+    pub sampling: SamplingConfig,
+}
+
+impl Default for BriefingEngineConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: ProcessingProfile::Default,
+            folder_profiles: std::collections::HashMap::new(),
+            feed_profiles: std::collections::HashMap::new(),
+            auto_detect_profile: true,
+            quota: BriefingQuotaConfig::default(),
+            history: HistorySearchConfig::default(),
+            sampling: SamplingConfig::default(),
+        }
+    }
+}
+
+/// Normalized article entry fed into the briefing quota scheduler and prompt
+/// builder. Decoupled from SQLite models so `papr-core::ai` stays pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefingArticleInput {
+    pub id: i64,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub folder_name: Option<String>,
+    pub title: String,
+    pub published_at: Option<String>,
+    pub url: Option<String>,
+    pub snippet: String,
+    /// Optional Stage-2 `head-middle-tail` sampled full text for featured items.
+    pub sampled_body: Option<String>,
+}
+
+/// Output of balanced quota scheduling: every input article appears in either
+/// `featured` or `overflow`, preserving 100% of articles with zero drops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefingQuotaPlan {
+    pub featured: Vec<BriefingArticleInput>,
+    pub overflow: Vec<BriefingArticleInput>,
+}
+
+/// Partition `articles` into `featured` (round-robin balanced across feeds and
+/// named folders up to configured quotas) and `overflow` (all remaining
+/// articles).
+///
+/// **Invariant**: `plan.featured.len() + plan.overflow.len() == articles.len()`,
+/// and no article is ever dropped or filtered out.
+pub fn partition_briefing_articles(
+    articles: Vec<BriefingArticleInput>,
+    cfg: &BriefingQuotaConfig,
+) -> BriefingQuotaPlan {
+    if articles.is_empty() {
+        return BriefingQuotaPlan {
+            featured: Vec::new(),
+            overflow: Vec::new(),
+        };
+    }
+
+    if cfg.max_total_featured == 0 || cfg.max_featured_per_feed == 0 {
+        return BriefingQuotaPlan {
+            featured: Vec::new(),
+            overflow: articles,
+        };
+    }
+
+    // Group indices by feed_id in first-seen order so round-robin selection
+    // gives every feed fair representation before a high-volume feed takes a
+    // second or third featured slot.
+    let mut feed_order: Vec<i64> = Vec::new();
+    let mut buckets: std::collections::HashMap<i64, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+    for (idx, item) in articles.iter().enumerate() {
+        let entry = buckets.entry(item.feed_id).or_insert_with(|| {
+            feed_order.push(item.feed_id);
+            std::collections::VecDeque::new()
+        });
+        entry.push_back(idx);
+    }
+
+    let mut feed_featured_counts: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::new();
+    let mut folder_featured_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut is_featured = vec![false; articles.len()];
+    let mut featured_indices: Vec<usize> = Vec::new();
+
+    loop {
+        if featured_indices.len() >= cfg.max_total_featured {
+            break;
+        }
+        let mut progressed = false;
+        for &fid in &feed_order {
+            if featured_indices.len() >= cfg.max_total_featured {
+                break;
+            }
+            let feed_count = *feed_featured_counts.get(&fid).unwrap_or(&0);
+            if feed_count >= cfg.max_featured_per_feed {
+                continue;
+            }
+            let Some(queue) = buckets.get_mut(&fid) else {
+                continue;
+            };
+            while let Some(idx) = queue.pop_front() {
+                let folder_key = articles[idx]
+                    .folder_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_lowercase);
+                if let Some(ref fkey) = folder_key {
+                    let folder_count = *folder_featured_counts.get(fkey).unwrap_or(&0);
+                    if cfg.max_featured_per_folder == 0
+                        || folder_count >= cfg.max_featured_per_folder
+                    {
+                        // Folder quota reached; item remains non-featured (overflow).
+                        continue;
+                    }
+                    *folder_featured_counts.entry(fkey.clone()).or_insert(0) += 1;
+                }
+                is_featured[idx] = true;
+                featured_indices.push(idx);
+                *feed_featured_counts.entry(fid).or_insert(0) += 1;
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut slots: Vec<Option<BriefingArticleInput>> = articles.into_iter().map(Some).collect();
+    let mut featured = Vec::with_capacity(featured_indices.len());
+    for idx in featured_indices {
+        if let Some(item) = slots[idx].take() {
+            featured.push(item);
+        }
+    }
+    let mut overflow = Vec::with_capacity(slots.len().saturating_sub(featured.len()));
+    for item in slots.into_iter().flatten() {
+        overflow.push(item);
+    }
+
+    BriefingQuotaPlan { featured, overflow }
+}
+
+/// Check whether `markdown` contains an exact `papr://article/<id>` citation
+/// (ensuring `papr://article/1` does not falsely match `papr://article/12`).
+fn markdown_cites_article(markdown: &str, article_id: i64) -> bool {
+    let needle = format!("papr://article/{article_id}");
+    let bytes = markdown.as_bytes();
+    let mut search_start = 0usize;
+    while let Some(rel) = markdown[search_start..].find(&needle) {
+        let end = search_start + rel + needle.len();
+        let next_is_digit = bytes.get(end).is_some_and(u8::is_ascii_digit);
+        if !next_is_digit {
+            return true;
+        }
+        search_start = end;
+    }
+    false
+}
+
+/// Escape link text so titles containing brackets or newlines never break
+/// Markdown link syntax in fallback roundups.
+fn escape_markdown_link_text(raw: &str) -> String {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('[', "(")
+        .replace(']', ")");
+    if collapsed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Localized `<summary>` heading for the collapsible supplementary roundup.
+pub fn overflow_summary_label(lang: &str, count: usize) -> String {
+    let lower = lang.to_ascii_lowercase();
+    if lower.contains("simplified chinese") || lower.contains("chinese") || lower.trim() == "zh" {
+        format!("更多新闻 / 补充速览（{count} 条）")
+    } else if lower.contains("japanese") || lower.trim() == "ja" {
+        format!("その他のニュース / 補足一覧（{count} 件）")
+    } else {
+        format!("More News / Additional Roundup ({count} items)")
+    }
+}
+
+/// Build the fallback `<details>` suffix for any articles omitted from
+/// `markdown`, returning `None` if 100% of input articles are already cited.
+pub fn build_missing_articles_fallback(
+    markdown: &str,
+    featured: &[BriefingArticleInput],
+    overflow: &[BriefingArticleInput],
+    lang: &str,
+) -> Option<String> {
+    let mut missing: Vec<&BriefingArticleInput> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for item in featured.iter().chain(overflow.iter()) {
+        if !seen_ids.insert(item.id) {
+            continue;
+        }
+        if !markdown_cites_article(markdown, item.id) {
+            missing.push(item);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+
+    let summary = overflow_summary_label(lang, missing.len());
+    let mut out = String::new();
+    out.push_str("\n\n<details>\n<summary>");
+    out.push_str(&summary);
+    out.push_str("</summary>\n\n");
+    for item in missing {
+        let title = escape_markdown_link_text(&item.title);
+        let feed = escape_markdown_link_text(&item.feed_title);
+        let compact = sample_coarse_snippet(&item.snippet, 120);
+        if compact.is_empty() {
+            out.push_str(&format!(
+                "- **[{feed}]** [{title}](papr://article/{})\n",
+                item.id
+            ));
+        } else {
+            out.push_str(&format!(
+                "- **[{feed}]** [{title}](papr://article/{}) — {compact}\n",
+                item.id
+            ));
+        }
+    }
+    out.push_str("\n</details>");
+    Some(out)
+}
+
+/// Post-processing guarantee: verify every article in `featured` and `overflow`
+/// is cited in `markdown`, appending a standard `<details>` supplementary
+/// roundup for any omitted entries so 0% of news is ever lost.
+pub fn ensure_briefing_article_coverage(
+    markdown: &str,
+    featured: &[BriefingArticleInput],
+    overflow: &[BriefingArticleInput],
+    lang: &str,
+) -> String {
+    let trimmed = markdown.trim_end();
+    match build_missing_articles_fallback(trimmed, featured, overflow, lang) {
+        Some(suffix) => format!("{trimmed}{suffix}"),
+        None => markdown.to_string(),
+    }
+}
+
+// ─────────────────────────── two-stage & head-middle-tail sampling ───────────────────────────
+
+/// Collapse whitespace and truncate cleanly to `max_chars` Unicode scalar
+/// values for Stage-1 coarse overview / overflow summaries.
+pub fn sample_coarse_snippet(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        return normalized;
+    }
+    if max_chars <= 3 {
+        return normalized.chars().take(max_chars).collect();
+    }
+    let mut out: String = normalized.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// UTF-8 character-boundary safe `head-middle-tail` sampler using the default
+/// 45% / 30% / 25% proportions. Short texts (`chars <= max_chars`) are returned
+/// untouched without truncation.
+pub fn sample_head_middle_tail(text: &str, max_chars: usize) -> String {
+    let defaults = SamplingConfig::default();
+    sample_head_middle_tail_with_ratios(
+        text,
+        max_chars,
+        defaults.head_ratio_pct,
+        defaults.middle_ratio_pct,
+        defaults.tail_ratio_pct,
+    )
+}
+
+/// UTF-8 character-boundary safe `head-middle-tail` sampler with explicit
+/// ratio weights. Guarantees `output.chars().count() <= max_chars` and never
+/// splits a multi-byte UTF-8 character.
+pub fn sample_head_middle_tail_with_ratios(
+    text: &str,
+    max_chars: usize,
+    head_ratio_pct: usize,
+    middle_ratio_pct: usize,
+    tail_ratio_pct: usize,
+) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let total = chars.len();
+    if total <= max_chars {
+        return trimmed.to_string();
+    }
+
+    const MARKER: &str = "\n[...]\n";
+    let marker_chars = MARKER.chars().count(); // 7
+    let two_markers = marker_chars * 2; // 14
+
+    // For very tight budgets where head+middle+tail markers would leave almost
+    // no room for content, degrade gracefully to a clean prefix ellipsis.
+    if max_chars < two_markers + 18 {
+        if max_chars <= 1 {
+            return chars.into_iter().take(max_chars).collect();
+        }
+        let mut s: String = chars.into_iter().take(max_chars - 1).collect();
+        s.push('…');
+        return s;
+    }
+
+    let budget = max_chars - two_markers;
+    let weight_sum = head_ratio_pct
+        .saturating_add(middle_ratio_pct)
+        .saturating_add(tail_ratio_pct)
+        .max(1);
+    let mut head_len = (budget * head_ratio_pct) / weight_sum;
+    let mut mid_len = (budget * middle_ratio_pct) / weight_sum;
+    let mut tail_len = budget.saturating_sub(head_len + mid_len);
+
+    // Ensure every segment retains at least 1 character when proportions allow.
+    if head_len == 0 && head_ratio_pct > 0 {
+        head_len = 1;
+        tail_len = tail_len.saturating_sub(1);
+    }
+    if mid_len == 0 && middle_ratio_pct > 0 {
+        mid_len = 1;
+        tail_len = tail_len.saturating_sub(1);
+    }
+    if tail_len == 0 && tail_ratio_pct > 0 {
+        tail_len = 1;
+        head_len = head_len.saturating_sub(1);
+    }
+
+    let head_end = head_len.min(total);
+    let tail_start = total.saturating_sub(tail_len).max(head_end);
+    let available_mid = tail_start.saturating_sub(head_end);
+    let actual_mid = mid_len.min(available_mid);
+    let mid_start = head_end + (available_mid.saturating_sub(actual_mid)) / 2;
+    let mid_end = mid_start + actual_mid;
+
+    let head: String = chars[..head_end].iter().collect();
+    let middle: String = chars[mid_start..mid_end].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+
+    if middle.is_empty() {
+        let mut combined = String::with_capacity(trimmed.len().min(max_chars * 4));
+        combined.push_str(head.trim_end());
+        combined.push_str(MARKER);
+        combined.push_str(tail.trim_start());
+        return combined;
+    }
+
+    let mut combined = String::with_capacity(trimmed.len().min(max_chars * 4));
+    combined.push_str(head.trim_end());
+    combined.push_str(MARKER);
+    combined.push_str(middle.trim());
+    combined.push_str(MARKER);
+    combined.push_str(tail.trim_start());
+    combined
+}
+
+// ─────────────────────────── lightweight BM25 history_search ───────────────────────────
+
+/// A past briefing record indexed by [`search_briefing_history`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDocument {
+    pub id: i64,
+    pub title: String,
+    pub created_at: String,
+    pub content: String,
+}
+
+/// Ranked historical briefing hit returned by [`search_briefing_history`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryMatch {
+    pub id: i64,
+    pub title: String,
+    pub created_at: String,
+    pub score: f64,
+    pub excerpt: String,
+    pub matched_terms: Vec<String>,
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+    )
+}
+
+fn is_cjk_stopword(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了'
+            | '在'
+            | '是'
+            | '和'
+            | '与'
+            | '为'
+            | '对'
+            | '等'
+            | '中'
+            | '也'
+            | '都'
+            | '将'
+            | '已'
+            | '被'
+            | '从'
+            | '到'
+            | '上'
+            | '下'
+            | '之'
+            | '于'
+            | '而'
+            | '及'
+            | '以'
+            | '或'
+            | '但'
+            | '并'
+            | '这'
+            | '那'
+            | '个'
+            | '不'
+            | '有'
+            | '无'
+            | '可'
+            | '能'
+            | '会'
+            | '要'
+            | '就'
+            | '把'
+            | '让'
+            | '向'
+            | '按'
+            | '由'
+            | '其'
+            | '该'
+            | '此'
+            | '每'
+            | '各'
+            | '所'
+            | '着'
+            | '过'
+            | '呢'
+            | '吗'
+            | '吧'
+            | '啊'
+            | 'の'
+            | 'に'
+            | 'は'
+            | 'を'
+            | 'た'
+            | 'が'
+            | 'で'
+            | 'て'
+            | 'と'
+            | 'し'
+            | 'れ'
+            | 'さ'
+    )
+}
+
+fn is_en_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "the"
+            | "and"
+            | "for"
+            | "that"
+            | "with"
+            | "from"
+            | "this"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "but"
+            | "you"
+            | "your"
+            | "about"
+            | "into"
+            | "over"
+            | "after"
+            | "more"
+            | "will"
+            | "can"
+            | "all"
+            | "new"
+            | "one"
+            | "out"
+            | "who"
+            | "how"
+            | "why"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "their"
+            | "there"
+            | "they"
+            | "them"
+            | "been"
+            | "being"
+            | "than"
+            | "then"
+            | "also"
+            | "just"
+            | "some"
+            | "such"
+            | "only"
+            | "other"
+            | "very"
+            | "most"
+            | "its"
+            | "our"
+            | "his"
+            | "her"
+            | "she"
+            | "him"
+            | "http"
+            | "https"
+            | "papr"
+            | "article"
+            | "highlight"
+    )
+}
+
+/// Hybrid CJK + English tokenizer for lightweight local BM25 scoring.
+/// - Latin/numeric runs are lowercased and stopword-filtered (len >= 2).
+/// - CJK runs emit overlapping bigrams (for phrase precision) plus non-stopword
+///   unigrams (so short Chinese/Japanese terms match reliably).
+pub fn tokenize_bm25(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 && !is_en_stopword(buf) {
+            out.push(std::mem::take(buf));
+        } else {
+            buf.clear();
+        }
+    };
+
+    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        for &c in run.iter() {
+            if !is_cjk_stopword(c) {
+                out.push(c.to_string());
+            }
+        }
+        for win in run.windows(2) {
+            if !(is_cjk_stopword(win[0]) && is_cjk_stopword(win[1])) {
+                let mut bg = String::with_capacity(win[0].len_utf8() + win[1].len_utf8());
+                bg.push(win[0]);
+                bg.push(win[1]);
+                out.push(bg);
+            }
+        }
+        run.clear();
+    };
+
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            ascii_buf.push(c.to_ascii_lowercase());
+        } else if is_cjk_char(c) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_run.push(c);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_run, &mut tokens);
+    tokens
+}
+
+/// Strip `<details>...</details>` blocks (e.g. past overflow roundups) so
+/// history search indexes and excerpts focus on main briefing synthesis.
+fn strip_details_blocks(content: &str) -> String {
+    let lower = content.to_ascii_lowercase();
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<details") {
+        let abs_start = cursor + rel_start;
+        out.push_str(&content[cursor..abs_start]);
+        if let Some(rel_end) = lower[abs_start..].find("</details>") {
+            cursor = abs_start + rel_end + "</details>".len();
+        } else {
+            cursor = content.len();
+            break;
+        }
+    }
+    if cursor < content.len() {
+        out.push_str(&content[cursor..]);
+    }
+    out
+}
+
+/// Select the most query-relevant paragraph/section from a historical briefing
+/// and cap it to `max_chars` safely on a UTF-8 boundary.
+fn extract_best_history_excerpt(
+    content: &str,
+    query_terms: &std::collections::HashSet<String>,
+    max_chars: usize,
+) -> String {
+    let cleaned = strip_details_blocks(content);
+    let mut best_chunk = "";
+    let mut best_hits = 0usize;
+    for chunk in cleaned.split("\n\n") {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hits = tokenize_bm25(trimmed)
+            .into_iter()
+            .filter(|t| query_terms.contains(t))
+            .count();
+        if hits > best_hits || best_chunk.is_empty() {
+            best_hits = hits;
+            best_chunk = trimmed;
+        }
+    }
+    let chosen = if best_chunk.is_empty() {
+        cleaned.trim()
+    } else {
+        best_chunk
+    };
+    sample_coarse_snippet(chosen, max_chars)
+}
+
+/// Rank past briefings against `query_text` using lightweight local Okapi BM25
+/// (`k1 = 1.5`, `b = 0.75`, non-negative Lucene IDF). Returns an empty vector
+/// with zero overhead when disabled, when `docs` is empty, or when no document
+/// meets `cfg.min_score`.
+pub fn search_briefing_history(
+    query_text: &str,
+    docs: &[HistoryDocument],
+    cfg: &HistorySearchConfig,
+) -> Vec<HistoryMatch> {
+    if !cfg.enabled || docs.is_empty() || cfg.max_hits == 0 || cfg.max_total_chars == 0 {
+        return Vec::new();
+    }
+    let query_tokens = tokenize_bm25(query_text);
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+    let unique_query: std::collections::HashSet<String> = query_tokens.into_iter().collect();
+
+    let scan_docs = &docs[..docs.len().min(cfg.max_history_docs.max(1))];
+    let mut doc_term_freqs: Vec<(usize, std::collections::HashMap<String, usize>)> =
+        Vec::with_capacity(scan_docs.len());
+    let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut total_len = 0usize;
+
+    for doc in scan_docs {
+        let stripped = strip_details_blocks(&doc.content);
+        let combined = format!("{} {}", doc.title, stripped);
+        let tokens = tokenize_bm25(&combined);
+        let len = tokens.len();
+        total_len += len;
+        let mut tf: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for tok in tokens {
+            *tf.entry(tok).or_insert(0) += 1;
+        }
+        for term in tf.keys() {
+            if unique_query.contains(term) {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        doc_term_freqs.push((len, tf));
+    }
+
+    let n = scan_docs.len() as f64;
+    let avgdl = (total_len as f64 / n).max(1.0);
+    const K1: f64 = 1.5;
+    const B: f64 = 0.75;
+
+    let mut scored: Vec<HistoryMatch> = Vec::new();
+    for (doc, (doc_len, tf)) in scan_docs.iter().zip(doc_term_freqs.iter()) {
+        if *doc_len == 0 {
+            continue;
+        }
+        let mut score = 0.0f64;
+        let mut matched_terms: Vec<String> = Vec::new();
+        for term in &unique_query {
+            let Some(&freq) = tf.get(term) else {
+                continue;
+            };
+            let doc_freq = *df.get(term).unwrap_or(&0) as f64;
+            let idf = (1.0 + (n - doc_freq + 0.5) / (doc_freq + 0.5)).ln();
+            let f = freq as f64;
+            let denom = f + K1 * (1.0 - B + B * (*doc_len as f64 / avgdl));
+            score += idf * (f * (K1 + 1.0)) / denom;
+            matched_terms.push(term.clone());
+        }
+        if score >= cfg.min_score {
+            matched_terms.sort();
+            matched_terms.truncate(6);
+            let excerpt =
+                extract_best_history_excerpt(&doc.content, &unique_query, cfg.max_excerpt_chars);
+            if !excerpt.is_empty() {
+                scored.push(HistoryMatch {
+                    id: doc.id,
+                    title: doc.title.clone(),
+                    created_at: doc.created_at.clone(),
+                    score,
+                    excerpt,
+                    matched_terms,
+                });
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let mut out = Vec::new();
+    let mut used_chars = 0usize;
+    for item in scored {
+        if out.len() >= cfg.max_hits {
+            break;
+        }
+        let item_chars = item.title.chars().count() + item.excerpt.chars().count();
+        if !out.is_empty() && used_chars + item_chars > cfg.max_total_chars {
+            break;
+        }
+        used_chars += item_chars;
+        out.push(item);
+    }
+    out
+}
+
+// ─────────────────────────── profile resolution ───────────────────────────
+
+fn lookup_profile_ci(
+    map: &std::collections::HashMap<String, ProcessingProfile>,
+    key: &str,
+) -> Option<ProcessingProfile> {
+    let needle = key.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(&p) = map.get(needle) {
+        return Some(p);
+    }
+    let lower = needle.to_ascii_lowercase();
+    map.iter()
+        .find(|(k, _)| k.trim().to_ascii_lowercase() == lower)
+        .map(|(_, &v)| v)
+}
+
+fn score_profile_keywords(text: &str) -> (usize, usize, usize) {
+    let lower = text.to_ascii_lowercase();
+    const FINANCE_KW: &[&str] = &[
+        "finance",
+        "financial",
+        "market",
+        "markets",
+        "stock",
+        "stocks",
+        "earnings",
+        "macro",
+        "fed",
+        "crypto",
+        "economy",
+        "economic",
+        "invest",
+        "investing",
+        "valuation",
+        "ipo",
+        "revenue",
+        "treasury",
+        "bond",
+        "bonds",
+        "etf",
+        "nasdaq",
+        "sp500",
+        "财经",
+        "金融",
+        "股市",
+        "财报",
+        "宏观",
+        "投资",
+        "市场",
+        "经济",
+        "基金",
+        "券商",
+        "央行",
+        "利率",
+        "通胀",
+    ];
+    const TECH_KW: &[&str] = &[
+        "tech",
+        "technology",
+        "engineering",
+        "rust",
+        "linux",
+        "kernel",
+        "llm",
+        "programming",
+        "developer",
+        "github",
+        "arxiv",
+        "architecture",
+        "database",
+        "cloud",
+        "devops",
+        "security",
+        "compiler",
+        "gpu",
+        "benchmark",
+        "open source",
+        "kubernetes",
+        "技术",
+        "架构",
+        "工程",
+        "开源",
+        "算法",
+        "内核",
+        "开发",
+        "芯片",
+        "大模型",
+        "人工智能",
+        "编程",
+        "系统",
+    ];
+    const NEWS_KW: &[&str] = &[
+        "breaking",
+        "news",
+        "headline",
+        "headlines",
+        "wire",
+        "flash",
+        "bulletin",
+        "politics",
+        "world",
+        "reuters",
+        "associated press",
+        "brief",
+        "daily",
+        "新闻",
+        "快讯",
+        "要闻",
+        "热点",
+        "速递",
+        "时事",
+        "头条",
+        "突发",
+    ];
+
+    let count_hits =
+        |kws: &[&str]| -> usize { kws.iter().filter(|kw| lower.contains(**kw)).count() };
+    (
+        count_hits(NEWS_KW),
+        count_hits(TECH_KW),
+        count_hits(FINANCE_KW),
+    )
+}
+
+/// Resolve the best [`ProcessingProfile`] for a single article (or feed/folder)
+/// using explicit bindings first, then optional keyword inference.
+pub fn resolve_article_profile(
+    article: &BriefingArticleInput,
+    cfg: &BriefingEngineConfig,
+) -> ProcessingProfile {
+    let feed_id_key = article.feed_id.to_string();
+    if let Some(p) = lookup_profile_ci(&cfg.feed_profiles, &feed_id_key)
+        .or_else(|| lookup_profile_ci(&cfg.feed_profiles, &article.feed_title))
+    {
+        return p;
+    }
+    if let Some(folder) = article.folder_name.as_deref() {
+        if let Some(p) = lookup_profile_ci(&cfg.folder_profiles, folder) {
+            return p;
+        }
+    }
+    if cfg.default_profile != ProcessingProfile::Default {
+        return cfg.default_profile;
+    }
+    if !cfg.auto_detect_profile {
+        return ProcessingProfile::Default;
+    }
+    let meta = format!(
+        "{} {} {}",
+        article.folder_name.as_deref().unwrap_or(""),
+        article.feed_title,
+        article.title
+    );
+    let (news, tech, finance) = score_profile_keywords(&meta);
+    let max_score = news.max(tech).max(finance);
+    if max_score < 2 {
+        return ProcessingProfile::Default;
+    }
+    if finance >= tech && finance >= news {
+        ProcessingProfile::FinanceBrief
+    } else if tech >= news {
+        ProcessingProfile::TechDeepDive
+    } else {
+        ProcessingProfile::NewsFlash
+    }
+}
+
+/// Resolve the primary [`ProcessingProfile`] for an entire briefing run:
+/// 1. Explicit binding matching `scope_label`, or uniform feed/folder binding.
+/// 2. Explicit non-default `cfg.default_profile`.
+/// 3. Automatic keyword inference across `scope_label`, folder/feed titles, and
+///    article titles/snippets (when `cfg.auto_detect_profile` is enabled).
+pub fn resolve_processing_profile(
+    scope_label: &str,
+    articles: &[BriefingArticleInput],
+    cfg: &BriefingEngineConfig,
+) -> ProcessingProfile {
+    if let Some(p) = lookup_profile_ci(&cfg.folder_profiles, scope_label)
+        .or_else(|| lookup_profile_ci(&cfg.feed_profiles, scope_label))
+    {
+        return p;
+    }
+
+    // Check if all articles share a single explicit feed/folder binding.
+    let mut explicit_counts: std::collections::HashMap<ProcessingProfile, usize> =
+        std::collections::HashMap::new();
+    for a in articles {
+        let feed_id_key = a.feed_id.to_string();
+        let explicit = lookup_profile_ci(&cfg.feed_profiles, &feed_id_key)
+            .or_else(|| lookup_profile_ci(&cfg.feed_profiles, &a.feed_title))
+            .or_else(|| {
+                a.folder_name
+                    .as_deref()
+                    .and_then(|f| lookup_profile_ci(&cfg.folder_profiles, f))
+            });
+        if let Some(p) = explicit {
+            *explicit_counts.entry(p).or_insert(0) += 1;
+        }
+    }
+    if let Some((&top_profile, &count)) = explicit_counts.iter().max_by_key(|(_, &c)| c) {
+        if count * 2 >= articles.len().max(1) {
+            return top_profile;
+        }
+    }
+
+    if cfg.default_profile != ProcessingProfile::Default {
+        return cfg.default_profile;
+    }
+
+    if !cfg.auto_detect_profile {
+        return ProcessingProfile::Default;
+    }
+
+    // Weight scope_label & folder/feed names strongly, then add article text signals.
+    let (mut news, mut tech, mut finance) = score_profile_keywords(scope_label);
+    news *= 3;
+    tech *= 3;
+    finance *= 3;
+
+    for a in articles.iter().take(24) {
+        let header = format!(
+            "{} {} {}",
+            a.folder_name.as_deref().unwrap_or(""),
+            a.feed_title,
+            a.title
+        );
+        let (n, t, f) = score_profile_keywords(&header);
+        news += n;
+        tech += t;
+        finance += f;
+    }
+
+    let max_score = news.max(tech).max(finance);
+    if max_score < 2 {
+        return ProcessingProfile::Default;
+    }
+    if finance > tech && finance > news {
+        ProcessingProfile::FinanceBrief
+    } else if tech >= news && tech >= finance {
+        ProcessingProfile::TechDeepDive
+    } else {
+        ProcessingProfile::NewsFlash
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3239,5 +4457,286 @@ mod tests {
         assert_eq!(info.kind, super::AiRateLimitKind::Transient);
         assert_eq!(info.retry_after, Some(std::time::Duration::from_secs(9)));
         assert!(err.to_string().starts_with("AI API error 429"));
+    }
+
+    fn make_article(
+        id: i64,
+        feed_id: i64,
+        feed_title: &str,
+        folder_name: Option<&str>,
+        title: &str,
+    ) -> super::BriefingArticleInput {
+        super::BriefingArticleInput {
+            id,
+            feed_id,
+            feed_title: feed_title.to_string(),
+            folder_name: folder_name.map(str::to_string),
+            title: title.to_string(),
+            published_at: Some("2026-12-25T08:00:00Z".to_string()),
+            url: Some(format!("https://example.com/{id}")),
+            snippet: format!("Snippet for {title}"),
+            sampled_body: None,
+        }
+    }
+
+    #[test]
+    fn quota_partition_balances_prolific_feed_and_never_drops_articles() {
+        // Feed 1 publishes 10 items, Feed 2 publishes 2, Feed 3 publishes 2 (14 total).
+        let mut articles = Vec::new();
+        for i in 1..=10 {
+            articles.push(make_article(
+                i,
+                1,
+                "HighVolumeWire",
+                Some("News"),
+                &format!("Wire Story #{i}"),
+            ));
+        }
+        articles.push(make_article(
+            11,
+            2,
+            "SystemsBlog",
+            Some("Tech"),
+            "Kernel Deep Dive",
+        ));
+        articles.push(make_article(
+            12,
+            2,
+            "SystemsBlog",
+            Some("Tech"),
+            "Rust Async Notes",
+        ));
+        articles.push(make_article(
+            13,
+            3,
+            "MacroLetter",
+            Some("Finance"),
+            "Fed Rate Outlook",
+        ));
+        articles.push(make_article(
+            14,
+            3,
+            "MacroLetter",
+            Some("Finance"),
+            "Bond Yield Shift",
+        ));
+
+        let cfg = super::BriefingQuotaConfig {
+            max_featured_per_feed: 2,
+            max_featured_per_folder: 8,
+            max_total_featured: 6,
+        };
+        let plan = super::partition_briefing_articles(articles, &cfg);
+
+        // 2 from Feed 1, 2 from Feed 2, 2 from Feed 3 => 6 featured, 8 overflow = 14 total.
+        assert_eq!(plan.featured.len(), 6);
+        assert_eq!(plan.overflow.len(), 8);
+        let feed1_featured = plan.featured.iter().filter(|a| a.feed_id == 1).count();
+        assert_eq!(feed1_featured, 2);
+
+        // 100% zero-loss invariant: every ID 1..=14 is accounted for exactly once.
+        let mut all_ids: Vec<i64> = plan
+            .featured
+            .iter()
+            .chain(plan.overflow.iter())
+            .map(|a| a.id)
+            .collect();
+        all_ids.sort_unstable();
+        assert_eq!(all_ids, (1..=14).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn quota_partition_zero_cap_moves_all_to_overflow_without_dropping() {
+        let articles = vec![
+            make_article(1, 1, "FeedA", None, "Story A"),
+            make_article(2, 2, "FeedB", None, "Story B"),
+        ];
+        let zero_cfg = super::BriefingQuotaConfig {
+            max_featured_per_feed: 0,
+            max_featured_per_folder: 0,
+            max_total_featured: 0,
+        };
+        let plan = super::partition_briefing_articles(articles, &zero_cfg);
+        assert!(plan.featured.is_empty());
+        assert_eq!(plan.overflow.len(), 2);
+    }
+
+    #[test]
+    fn coverage_postprocess_appends_only_missing_articles_with_exact_id_matching() {
+        let featured = vec![
+            make_article(1, 1, "FeedA", None, "Alpha [Breaking]"),
+            make_article(12, 2, "FeedB", None, "Beta"),
+        ];
+        let overflow = vec![make_article(3, 1, "FeedA", None, "Gamma Overflow")];
+
+        // Model cites id=12, omitting id=1 (must NOT falsely match prefix of 12!) and id=3.
+        let model_output = "## Top Stories\n- [Beta](papr://article/12) covered in detail.";
+        let patched = super::ensure_briefing_article_coverage(
+            model_output,
+            &featured,
+            &overflow,
+            "\n\nAlways write your response in Simplified Chinese.",
+        );
+
+        assert!(patched.contains("<details>"));
+        assert!(patched.contains("更多新闻 / 补充速览（2 条）"));
+        assert!(patched.contains("papr://article/1)"));
+        assert!(patched.contains("papr://article/3)"));
+        // id=12 was already cited, so it must not be duplicated in the fallback details block.
+        assert_eq!(patched.matches("papr://article/12").count(), 1);
+        // Brackets in title are escaped so Markdown link stays valid.
+        assert!(patched.contains("[Alpha (Breaking)](papr://article/1)"));
+
+        // When all articles are already cited, output is returned unchanged.
+        let full_output =
+            "- [A](papr://article/1)\n- [B](papr://article/12)\n- [C](papr://article/3)";
+        assert_eq!(
+            super::ensure_briefing_article_coverage(full_output, &featured, &overflow, ""),
+            full_output
+        );
+    }
+
+    #[test]
+    fn bm25_history_search_ranks_mixed_cjk_and_english_and_degrades_cleanly() {
+        let cfg = super::HistorySearchConfig::default();
+
+        // Empty corpus -> zero-overhead empty result.
+        assert!(super::search_briefing_history("人工智能 Rust", &[], &cfg).is_empty());
+
+        let docs = vec![
+            super::HistoryDocument {
+                id: 1,
+                title: "Daily · 2026-12-20".into(),
+                created_at: "2026-12-20 08:00:00".into(),
+                content: "## 餐饮美食\n本地咖啡馆与烘焙新店开业盘点。".into(),
+            },
+            super::HistoryDocument {
+                id: 2,
+                title: "Daily · 2026-12-23".into(),
+                created_at: "2026-12-23 08:00:00".into(),
+                content: "## 开源与芯片\n大模型推理引擎在 Rust 与 CUDA 内核上实现 2 倍吞吐提升。\n\n<details>\n<summary>更多新闻</summary>\n- 无关尾部\n</details>".into(),
+            },
+            super::HistoryDocument {
+                id: 3,
+                title: "Daily · 2026-12-24".into(),
+                created_at: "2026-12-24 08:00:00".into(),
+                content: "## 宏观市场\n美联储维持利率不变，科技股小幅震荡。".into(),
+            },
+        ];
+
+        let hits = super::search_briefing_history(
+            "Rust 大模型推理引擎 CUDA 内核优化最新进展",
+            &docs,
+            &cfg,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 2);
+        assert!(hits[0].score >= cfg.min_score);
+        assert!(hits[0].excerpt.contains("大模型推理引擎"));
+        assert!(!hits[0].excerpt.contains("无关尾部"));
+
+        // High threshold filters out weak matches cleanly.
+        let strict = super::HistorySearchConfig {
+            min_score: 999.0,
+            ..cfg
+        };
+        assert!(super::search_briefing_history("Rust 大模型", &docs, &strict).is_empty());
+    }
+
+    #[test]
+    fn processing_profile_and_engine_config_serde_default_backward_compat() {
+        // Empty JSON object deserializes with all defaults intact.
+        let cfg: super::BriefingEngineConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.default_profile, super::ProcessingProfile::Default);
+        assert!(cfg.auto_detect_profile);
+        assert_eq!(cfg.quota, super::BriefingQuotaConfig::default());
+        assert_eq!(cfg.history, super::HistorySearchConfig::default());
+        assert_eq!(cfg.sampling, super::SamplingConfig::default());
+
+        // Partial legacy-like payload deserializes cleanly.
+        let partial: super::BriefingEngineConfig = serde_json::from_str(
+            r#"{"defaultProfile":"tech_deep_dive","quota":{"maxFeaturedPerFeed":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.default_profile,
+            super::ProcessingProfile::TechDeepDive
+        );
+        assert_eq!(partial.quota.max_featured_per_feed, 5);
+        assert_eq!(partial.quota.max_total_featured, 24);
+
+        // Distinct profile prompt guidelines.
+        assert_ne!(
+            super::ProcessingProfile::NewsFlash.prompt_guidelines(),
+            super::ProcessingProfile::TechDeepDive.prompt_guidelines()
+        );
+        assert_ne!(
+            super::ProcessingProfile::TechDeepDive.prompt_guidelines(),
+            super::ProcessingProfile::FinanceBrief.prompt_guidelines()
+        );
+        assert_eq!(
+            super::ProcessingProfile::parse_str("finance_brief"),
+            Some(super::ProcessingProfile::FinanceBrief)
+        );
+    }
+
+    #[test]
+    fn processing_profile_auto_detects_finance_and_tech_scopes() {
+        let cfg = super::BriefingEngineConfig::default();
+        let tech_articles = vec![
+            make_article(
+                1,
+                1,
+                "Rust Blog",
+                Some("Engineering"),
+                "Linux kernel architecture & Rust compiler benchmark",
+            ),
+            make_article(
+                2,
+                2,
+                "ArXiv CS",
+                Some("Engineering"),
+                "Open source LLM database system",
+            ),
+        ];
+        assert_eq!(
+            super::resolve_processing_profile("Engineering", &tech_articles, &cfg),
+            super::ProcessingProfile::TechDeepDive
+        );
+
+        let finance_articles = vec![make_article(
+            3,
+            3,
+            "财经早报",
+            Some("金融市场"),
+            "美联储利率与科技股财报观察",
+        )];
+        assert_eq!(
+            super::resolve_processing_profile("财经", &finance_articles, &cfg),
+            super::ProcessingProfile::FinanceBrief
+        );
+    }
+
+    #[test]
+    fn head_middle_tail_sampling_preserves_short_text_and_utf8_boundaries() {
+        // Short text is never truncated.
+        let short = "这是一段简短的中文导语，不需要截断。";
+        assert_eq!(super::sample_head_middle_tail(short, 100), short);
+
+        // Long multi-byte CJK + emoji text preserves head, middle, and tail safely.
+        let head_marker = "开头导语：核心事件背景与起因。";
+        let middle_marker = "中段关键论点：系统架构权衡与实测数据。";
+        let tail_marker = "结尾结论：未来演进方向与总结🚀。";
+        let filler_a = "第一部分详细论述内容，包含多字节汉字与标点符号。".repeat(20);
+        let filler_b = "第二部分实验分析与工程细节记录，持续展开说明。".repeat(20);
+        let long_text = format!("{head_marker}{filler_a}{middle_marker}{filler_b}{tail_marker}");
+
+        let sampled = super::sample_head_middle_tail(&long_text, 220);
+        assert!(sampled.chars().count() <= 220);
+        assert!(sampled.starts_with("开头导语"));
+        assert!(sampled.contains("\n[...]\n"));
+        assert!(sampled.ends_with("总结🚀。"));
+        // Middle segment must come from the middle region, not just head+tail.
+        assert_eq!(sampled.matches("\n[...]\n").count(), 2);
     }
 }

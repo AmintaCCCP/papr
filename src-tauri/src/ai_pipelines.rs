@@ -134,6 +134,14 @@ pub(crate) enum BriefingOutcome {
 /// Resurface section (defaults to enabled when unset).
 pub(crate) const BRIEFING_RESURFACE_SETTING: &str = "briefing_resurface_highlights";
 
+/// Optional JSON setting key carrying [`ai::BriefingEngineConfig`] overrides
+/// (quotas, profile bindings, history search, sampling budgets).
+pub(crate) const BRIEFING_ENGINE_CONFIG_SETTING: &str = "briefing_engine_config";
+
+/// Optional shorthand setting key overriding the default [`ai::ProcessingProfile`]
+/// (e.g. `"news_flash"`, `"tech_deep_dive"`, `"finance_brief"`).
+pub(crate) const BRIEFING_PROFILE_SETTING: &str = "briefing_profile";
+
 pub(crate) fn briefing_resurface_enabled(conn: &rusqlite::Connection) -> bool {
     !matches!(
         db::get_setting(conn, BRIEFING_RESURFACE_SETTING)
@@ -143,6 +151,37 @@ pub(crate) fn briefing_resurface_enabled(conn: &rusqlite::Connection) -> bool {
             .map(str::trim),
         Some("false" | "0")
     )
+}
+
+/// Load [`ai::BriefingEngineConfig`] from existing `settings` KV keys without
+/// requiring any database schema changes. Missing or partial JSON gracefully
+/// falls back to `#[serde(default)]` values.
+pub(crate) fn load_briefing_engine_config(conn: &rusqlite::Connection) -> ai::BriefingEngineConfig {
+    let mut cfg = match db::get_setting(conn, BRIEFING_ENGINE_CONFIG_SETTING)
+        .ok()
+        .flatten()
+    {
+        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                log::warn!("ignoring invalid {BRIEFING_ENGINE_CONFIG_SETTING} JSON: {e}");
+                ai::BriefingEngineConfig::default()
+            }
+        },
+        _ => ai::BriefingEngineConfig::default(),
+    };
+
+    if cfg.default_profile == ai::ProcessingProfile::Default {
+        if let Some(raw_profile) = db::get_setting(conn, BRIEFING_PROFILE_SETTING)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(ai::ProcessingProfile::parse_str)
+        {
+            cfg.default_profile = raw_profile;
+        }
+    }
+    cfg
 }
 
 /// Map the `response_language` prompt directive (or raw language code) to the
@@ -158,54 +197,158 @@ fn resurface_heading_for_lang(lang: &str) -> &'static str {
     }
 }
 
-/// Build the system and user prompts for [`run_briefing`]. When
-/// `resurface_highlights` is non-empty (capped at 3), instructs the model to
-/// append a localized Old Knowledge Resurface section with clickable
-/// `papr://highlight/<article_id>/<highlight_id>` links.
-pub(crate) fn build_briefing_prompts(
+/// Map the `response_language` directive to a localized label for the injected
+/// historical briefing context block.
+fn history_context_heading_for_lang(lang: &str) -> &'static str {
+    let lower = lang.to_ascii_lowercase();
+    if lower.contains("simplified chinese") || lower.contains("chinese") || lower.trim() == "zh" {
+        "前情回顾 / 历史脉络"
+    } else if lower.contains("japanese") || lower.trim() == "ja" {
+        "過去のブリーフィング文脈"
+    } else {
+        "Previous Briefing Context"
+    }
+}
+
+fn tool_hit_to_briefing_input(
+    hit: &crate::models::ToolArticleHit,
+    folder_name: Option<String>,
+) -> ai::BriefingArticleInput {
+    ai::BriefingArticleInput {
+        id: hit.id,
+        feed_id: hit.feed_id,
+        feed_title: hit.feed_title.clone(),
+        folder_name,
+        title: hit.title.clone(),
+        published_at: hit.published_at.clone(),
+        url: hit.url.clone(),
+        snippet: hit.snippet.clone(),
+        sampled_body: None,
+    }
+}
+
+/// Build the Prompt-Cache-friendly system and user prompts for [`run_briefing`].
+///
+/// - **Static prefix (system prompt)**: Contains only deterministic instructions,
+///   citation format rules, profile guidelines, optional section directives, and
+///   language directive — zero dynamic timestamps, article counts, or scope
+///   labels — maximizing Prompt Cache prefix hit rates across providers.
+/// - **Dynamic suffix (user prompt)**: Contains scope metadata, featured
+///   articles (with Stage-2 `head-middle-tail` sampled bodies), compact overflow
+///   articles (guaranteeing 100% zero-news-loss), optional BM25 history context,
+///   and optional saved highlights to resurface.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_briefing_prompts_with_context(
     scope_label: &str,
     days: i64,
-    articles: &[crate::models::ToolArticleHit],
+    plan: &ai::BriefingQuotaPlan,
+    profile: ai::ProcessingProfile,
+    history_matches: &[ai::HistoryMatch],
     resurface_highlights: &[HighlightWithArticle],
+    sampling: &ai::SamplingConfig,
     lang: &str,
 ) -> (String, String) {
-    let article_count = articles.len() as i64;
-    let mut corpus = String::new();
-    for a in articles {
-        corpus.push_str(&format!(
-            "- [id={}] [{}] {} ({}): {}\n",
-            a.id,
-            a.feed_title,
-            a.title,
-            a.published_at.as_deref().unwrap_or(""),
-            truncate_chars(&a.snippet, 300)
-        ));
-    }
-
     let capped_highlights = &resurface_highlights[..resurface_highlights.len().min(3)];
     let resurface_heading = resurface_heading_for_lang(lang);
-    let resurface_instruction = if capped_highlights.is_empty() {
-        String::new()
-    } else {
-        format!(
+    let has_overflow = !plan.overflow.is_empty();
+    let has_history = !history_matches.is_empty();
+
+    let mut system = String::from(
+        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
+         a crisp, skimmable briefing:\n\
+         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
+         - Keep it concise, factual, and free of filler preamble.\n\n",
+    );
+    system.push_str(profile.prompt_guidelines());
+
+    if has_overflow {
+        system.push_str(
+            "\n- Do not omit any article from the Additional / Overflow list: include a compact \
+             collapsible `<details><summary>...</summary>...</details>` roundup at the end \
+             listing every overflow item with its `[Article Title](papr://article/<id>)` link.",
+        );
+    }
+    if has_history {
+        system.push_str(
+            "\n- When an article continues an ongoing story present in the provided historical \
+             briefing context, briefly note the prior context and what changed.",
+        );
+    }
+    if !capped_highlights.is_empty() {
+        system.push_str(&format!(
             "\n- Finish with a dedicated `{resurface_heading}` section that reconnects \
              the provided saved highlights with today's reading (or briefly recaps why each matters). \
              Cite every resurfaced highlight as a clickable markdown link \
              `[Article Title](papr://highlight/<article_id>/<highlight_id>)`."
+        ));
+    }
+    system.push_str(lang);
+
+    let total_count = plan.featured.len() + plan.overflow.len();
+    let mut user = if has_overflow {
+        format!(
+            "Scope: {scope_label} (last {days} day(s), {total_count} articles: {} featured, {} additional)\n",
+            plan.featured.len(),
+            plan.overflow.len()
         )
+    } else {
+        format!("Scope: {scope_label} (last {days} day(s), {total_count} articles)\n")
     };
 
-    let system = format!(
-        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
-         a crisp, skimmable briefing:\n\
-         - Group related stories into 2–5 themed sections with `##` headers.\n\
-         - Lead with the most important takeaways and notable trends.\n\
-         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
-         - Keep it concise, factual, and free of filler preamble.{resurface_instruction}{lang}"
-    );
+    if !plan.featured.is_empty() {
+        user.push_str("\n### Featured Articles\n");
+        for a in &plan.featured {
+            let source = match a.folder_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(folder) => format!("{} | {}", a.feed_title, folder),
+                None => a.feed_title.clone(),
+            };
+            let body = a.sampled_body.as_deref().unwrap_or(a.snippet.as_str());
+            let sampled = ai::sample_head_middle_tail_with_ratios(
+                body,
+                sampling.featured_max_chars,
+                sampling.head_ratio_pct,
+                sampling.middle_ratio_pct,
+                sampling.tail_ratio_pct,
+            );
+            user.push_str(&format!(
+                "- [id={}] [{}] {} ({}): {}\n",
+                a.id,
+                source,
+                a.title,
+                a.published_at.as_deref().unwrap_or(""),
+                sampled
+            ));
+        }
+    }
 
-    let mut user =
-        format!("Scope: {scope_label} (last {days} day(s), {article_count} articles)\n\n{corpus}");
+    if has_overflow {
+        user.push_str("\n### Additional / Overflow Articles (include all in compact roundup)\n");
+        for a in &plan.overflow {
+            let coarse = ai::sample_coarse_snippet(&a.snippet, sampling.coarse_snippet_chars);
+            user.push_str(&format!(
+                "- [id={}] [{}] {} ({}): {}\n",
+                a.id,
+                a.feed_title,
+                a.title,
+                a.published_at.as_deref().unwrap_or(""),
+                coarse
+            ));
+        }
+    }
+
+    if has_history {
+        let hist_heading = history_context_heading_for_lang(lang);
+        user.push_str(&format!(
+            "\n### {hist_heading} (for continuity on ongoing stories)\n"
+        ));
+        for h in history_matches {
+            user.push_str(&format!(
+                "- [{}] ({}): {}\n",
+                h.title, h.created_at, h.excerpt
+            ));
+        }
+    }
+
     if !capped_highlights.is_empty() {
         user.push_str("\nSaved highlights to resurface (use papr://highlight/<article_id>/<highlight_id> links):\n");
         for item in capped_highlights {
@@ -234,6 +377,36 @@ pub(crate) fn build_briefing_prompts(
     (system, user)
 }
 
+/// Build the system and user prompts for [`run_briefing`]. Preserves the
+/// existing signature for backward compatibility while delegating to the
+/// enhanced balanced-quota, profile-aware, cache-optimized prompt builder.
+#[allow(dead_code)]
+pub(crate) fn build_briefing_prompts(
+    scope_label: &str,
+    days: i64,
+    articles: &[crate::models::ToolArticleHit],
+    resurface_highlights: &[HighlightWithArticle],
+    lang: &str,
+) -> (String, String) {
+    let cfg = ai::BriefingEngineConfig::default();
+    let inputs: Vec<ai::BriefingArticleInput> = articles
+        .iter()
+        .map(|a| tool_hit_to_briefing_input(a, None))
+        .collect();
+    let plan = ai::partition_briefing_articles(inputs, &cfg.quota);
+    let profile = ai::resolve_processing_profile(scope_label, &plan.featured, &cfg);
+    build_briefing_prompts_with_context(
+        scope_label,
+        days,
+        &plan,
+        profile,
+        &[],
+        resurface_highlights,
+        &cfg.sampling,
+        lang,
+    )
+}
+
 pub(crate) async fn run_briefing(
     app: &AppHandle,
     req: BriefingRequest,
@@ -248,11 +421,13 @@ pub(crate) async fn run_briefing(
     let unread_only = req.unread_only;
     let starred_only = req.starred_only;
     let as_of_utc = req.as_of_utc.clone();
+    let scope_label_for_read = req.scope_label.clone();
     let now_rfc3339 = chrono::Utc::now().to_rfc3339();
 
-    let (resolved, articles, resurface_highlights, lang) = state
+    let (resolved, plan, profile, history_matches, resurface_highlights, sampling, lang) = state
         .db
         .read(move |conn| {
+            let engine_cfg = load_briefing_engine_config(conn);
             let articles = match as_of_utc.as_deref() {
                 Some(until) => db::tool_list_articles_window(
                     conn,
@@ -276,6 +451,97 @@ pub(crate) async fn run_briefing(
                     40,
                 )?,
             };
+
+            // Map feed_id -> folder_name via existing read-only DB helpers for
+            // folder-balanced quotas and profile resolution.
+            let folder_names: HashMap<i64, String> = db::list_folders(conn)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| (f.id, f.name))
+                .collect();
+            let feed_folder_names: HashMap<i64, String> = db::list_feeds(conn)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|feed| {
+                    let fid = feed.id;
+                    let fname = feed
+                        .folder_id
+                        .and_then(|id| folder_names.get(&id).cloned())?;
+                    Some((fid, fname))
+                })
+                .collect();
+
+            let inputs: Vec<ai::BriefingArticleInput> = articles
+                .iter()
+                .map(|a| {
+                    let folder = feed_folder_names.get(&a.feed_id).cloned();
+                    tool_hit_to_briefing_input(a, folder)
+                })
+                .collect();
+            let mut plan = ai::partition_briefing_articles(inputs, &engine_cfg.quota);
+
+            // Stage-2 read-only enrichment: apply UTF-8 safe head-middle-tail
+            // sampling to featured articles' full text without ever mutating
+            // stored DB articles. Overflow articles remain coarse/compact.
+            for item in &mut plan.featured {
+                if let Ok((_, body)) = db::article_text(conn, item.id) {
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        item.sampled_body = Some(ai::sample_head_middle_tail_with_ratios(
+                            trimmed,
+                            engine_cfg.sampling.featured_max_chars,
+                            engine_cfg.sampling.head_ratio_pct,
+                            engine_cfg.sampling.middle_ratio_pct,
+                            engine_cfg.sampling.tail_ratio_pct,
+                        ));
+                    }
+                }
+            }
+
+            let profile_source = if plan.featured.is_empty() {
+                plan.overflow.as_slice()
+            } else {
+                plan.featured.as_slice()
+            };
+            let profile =
+                ai::resolve_processing_profile(&scope_label_for_read, profile_source, &engine_cfg);
+
+            // Local BM25 history_search over recent persisted briefings.
+            let history_matches = if engine_cfg.history.enabled && !profile_source.is_empty() {
+                let hist_limit = engine_cfg.history.max_history_docs.clamp(1, 50) as i64;
+                let past_briefings = db::list_ai_briefings(conn, hist_limit).unwrap_or_default();
+                let history_docs: Vec<ai::HistoryDocument> = past_briefings
+                    .into_iter()
+                    .filter(|b| match as_of_utc.as_deref() {
+                        Some(until) => b.created_at.as_str() <= until,
+                        None => true,
+                    })
+                    .map(|b| ai::HistoryDocument {
+                        id: b.id,
+                        title: b.title,
+                        created_at: b.created_at,
+                        content: b.content,
+                    })
+                    .collect();
+                if history_docs.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut query_text = String::new();
+                    for item in profile_source.iter().take(12) {
+                        query_text.push_str(&item.title);
+                        query_text.push(' ');
+                        query_text.push_str(&ai::sample_coarse_snippet(
+                            &item.snippet,
+                            engine_cfg.sampling.coarse_snippet_chars,
+                        ));
+                        query_text.push('\n');
+                    }
+                    ai::search_briefing_history(&query_text, &history_docs, &engine_cfg.history)
+                }
+            } else {
+                Vec::new()
+            };
+
             let resurface_highlights = if briefing_resurface_enabled(conn) {
                 db::sample_resurface_highlights(conn, &now_rfc3339, 3)?
             } else {
@@ -283,22 +549,29 @@ pub(crate) async fn run_briefing(
             };
             Ok::<_, AppError>((
                 resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
-                articles,
+                plan,
+                profile,
+                history_matches,
                 resurface_highlights,
+                engine_cfg.sampling,
                 response_language(conn),
             ))
         })
         .await?;
-    if articles.is_empty() {
+    let total_articles = plan.featured.len() + plan.overflow.len();
+    if total_articles == 0 {
         return Err(AppError::code("noArticles"));
     }
 
-    let article_count = articles.len() as i64;
-    let (system, user) = build_briefing_prompts(
+    let article_count = total_articles as i64;
+    let (system, user) = build_briefing_prompts_with_context(
         &req.scope_label,
         days,
-        &articles,
+        &plan,
+        profile,
+        &history_matches,
         &resurface_highlights,
+        &sampling,
         lang,
     );
 
@@ -340,12 +613,25 @@ pub(crate) async fn run_briefing(
         return Ok(BriefingOutcome::Empty);
     }
 
+    // 100% zero-news-loss post-processing safeguard: if the model omitted any
+    // featured or overflow article, append a collapsible `<details>` roundup
+    // and stream the suffix to the UI sink so live output matches persisted DB.
+    let base_text = outcome.text.trim().to_string();
+    let text_db =
+        match ai::build_missing_articles_fallback(&base_text, &plan.featured, &plan.overflow, lang)
+        {
+            Some(suffix) => {
+                let _ = on_token(&suffix);
+                format!("{base_text}{suffix}")
+            }
+            None => base_text,
+        };
+
     let title = match req.scheduled_date.as_deref() {
         Some(date) => format!("{} · {days}d · {date}", req.scope_label),
         None => format!("{} · {days}d", req.scope_label),
     };
     let scope_label_db = req.scope_label;
-    let text_db = outcome.text.trim().to_string();
     let cancel_db = cancel.clone();
     let schedule_id_db = req.schedule_id;
     let scheduled_date_db = req.scheduled_date;
@@ -1175,5 +1461,156 @@ mod tests {
         assert!(!briefing_resurface_enabled(&conn));
         db::set_setting(&conn, BRIEFING_RESURFACE_SETTING, "true").unwrap();
         assert!(briefing_resurface_enabled(&conn));
+    }
+
+    #[test]
+    fn briefing_engine_config_loads_defaults_shorthand_and_partial_json() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        let default_cfg = load_briefing_engine_config(&conn);
+        assert_eq!(default_cfg.default_profile, ai::ProcessingProfile::Default);
+
+        db::set_setting(&conn, BRIEFING_PROFILE_SETTING, "news_flash").unwrap();
+        let shorthand_cfg = load_briefing_engine_config(&conn);
+        assert_eq!(
+            shorthand_cfg.default_profile,
+            ai::ProcessingProfile::NewsFlash
+        );
+
+        db::set_setting(
+            &conn,
+            BRIEFING_ENGINE_CONFIG_SETTING,
+            r#"{"defaultProfile":"finance_brief","quota":{"maxFeaturedPerFeed":4}}"#,
+        )
+        .unwrap();
+        let json_cfg = load_briefing_engine_config(&conn);
+        assert_eq!(
+            json_cfg.default_profile,
+            ai::ProcessingProfile::FinanceBrief
+        );
+        assert_eq!(json_cfg.quota.max_featured_per_feed, 4);
+        assert_eq!(json_cfg.quota.max_total_featured, 24);
+    }
+
+    #[test]
+    fn briefing_prompt_cache_static_prefix_is_identical_across_dynamic_runs() {
+        let sampling = ai::SamplingConfig::default();
+        let plan_day1 = ai::BriefingQuotaPlan {
+            featured: vec![ai::BriefingArticleInput {
+                id: 10,
+                feed_id: 1,
+                feed_title: "Systems".into(),
+                folder_name: Some("Tech".into()),
+                title: "Rust 2026 Release".into(),
+                published_at: Some("2026-12-24T08:00:00Z".into()),
+                url: None,
+                snippet: "Compiler speedups".into(),
+                sampled_body: None,
+            }],
+            overflow: vec![],
+        };
+        let plan_day2 = ai::BriefingQuotaPlan {
+            featured: vec![ai::BriefingArticleInput {
+                id: 99,
+                feed_id: 2,
+                feed_title: "Kernel".into(),
+                folder_name: Some("Systems".into()),
+                title: "Linux 7.0 Scheduler".into(),
+                published_at: Some("2026-12-25T19:30:00Z".into()),
+                url: None,
+                snippet: "Scheduler benchmarks".into(),
+                sampled_body: None,
+            }],
+            overflow: vec![],
+        };
+        let lang = "\n\nAlways write your response in Simplified Chinese.";
+
+        let (sys1, user1) = build_briefing_prompts_with_context(
+            "Tech",
+            1,
+            &plan_day1,
+            ai::ProcessingProfile::TechDeepDive,
+            &[],
+            &[],
+            &sampling,
+            lang,
+        );
+        let (sys2, user2) = build_briefing_prompts_with_context(
+            "All Unread",
+            7,
+            &plan_day2,
+            ai::ProcessingProfile::TechDeepDive,
+            &[],
+            &[],
+            &sampling,
+            lang,
+        );
+
+        // System prompt must be byte-for-byte identical for Prompt Cache prefix hits.
+        assert_eq!(sys1, sys2);
+        assert!(sys1.contains("Profile: Tech Deep Dive"));
+        // Dynamic scope, timestamps, and articles live strictly in the user message.
+        assert_ne!(user1, user2);
+        assert!(user1.contains("Scope: Tech (last 1 day(s), 1 articles)"));
+        assert!(user2.contains("Scope: All Unread (last 7 day(s), 1 articles)"));
+    }
+
+    #[test]
+    fn briefing_prompts_include_overflow_and_history_context_without_dropping() {
+        let sampling = ai::SamplingConfig::default();
+        let plan = ai::BriefingQuotaPlan {
+            featured: vec![ai::BriefingArticleInput {
+                id: 1,
+                feed_id: 1,
+                feed_title: "FeedA".into(),
+                folder_name: Some("Finance".into()),
+                title: "Central Bank Decision".into(),
+                published_at: Some("2026-12-25T08:00:00Z".into()),
+                url: None,
+                snippet: "Rate held steady".into(),
+                sampled_body: Some(
+                    "Opening context\n[...]\nCore rate analysis\n[...]\nClosing guidance".into(),
+                ),
+            }],
+            overflow: vec![ai::BriefingArticleInput {
+                id: 2,
+                feed_id: 1,
+                feed_title: "FeedA".into(),
+                folder_name: Some("Finance".into()),
+                title: "Secondary Market Note".into(),
+                published_at: Some("2026-12-25T07:00:00Z".into()),
+                url: None,
+                snippet: "Compact overflow item".into(),
+                sampled_body: None,
+            }],
+        };
+        let history = vec![ai::HistoryMatch {
+            id: 50,
+            title: "Finance · 2026-12-20".into(),
+            created_at: "2026-12-20 08:00:00".into(),
+            score: 3.4,
+            excerpt: "Prior meeting signaled patience on rates.".into(),
+            matched_terms: vec!["rate".into()],
+        }];
+
+        let (sys, user) = build_briefing_prompts_with_context(
+            "Finance",
+            1,
+            &plan,
+            ai::ProcessingProfile::FinanceBrief,
+            &history,
+            &[],
+            &sampling,
+            "\n\nAlways write your response in Simplified Chinese.",
+        );
+
+        assert!(sys.contains("Profile: Finance Brief"));
+        assert!(sys.contains("<details><summary>"));
+        assert!(sys.contains("historical briefing context"));
+        assert!(user.contains("### Featured Articles"));
+        assert!(user.contains("### Additional / Overflow Articles"));
+        assert!(user.contains("[id=1]"));
+        assert!(user.contains("[id=2]"));
+        assert!(user.contains("前情回顾 / 历史脉络"));
+        assert!(user.contains("Prior meeting signaled patience on rates."));
     }
 }
