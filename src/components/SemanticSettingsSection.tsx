@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { errorText } from "../lib/errors";
+import { errorText, persistedErrorText } from "../lib/errors";
 import type { EmbeddingIndexStatus } from "../types";
 import { Row, Segmented, Select } from "./SettingsControls";
 
@@ -165,7 +165,7 @@ export default function SemanticSettingsSection({
       >
         <div className="semantic-progress-status" role="status">
           {data?.lastError
-            ? data.lastError
+            ? persistedErrorText(data.lastError, t)
             : t("settings.ai.semanticIndexProgress", {
                 indexed: data?.indexedCount ?? 0,
                 total: data?.totalEligible ?? 0,
