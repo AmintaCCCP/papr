@@ -52,8 +52,12 @@ use super::transport::{is_host_or_subdomain, jittered_delay_ms, pace};
 const REGISTRABLE_DOMAIN: &str = "xiaohongshu.com";
 /// The host profile / detail documents are requested from.
 const WEB_HOST: &str = "www.xiaohongshu.com";
-/// Default desktop browser UA used when launching Patchright for Xiaohongshu
-/// if the caller does not supply a platform-matched WebView UA.
+/// The one user-agent every headless Xiaohongshu fetch goes out with.
+///
+/// The fetches run inside Chromium, so the UA must say Chrome: the WebView UA
+/// (Safari on macOS, Edge on Windows) is a mismatch the risk control can
+/// fingerprint, and a UA that differs between the poll and the add/test paths
+/// makes one signed-in session look like several browsers.
 pub const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 /// Pause between per-feed profile fetches (the refresh leg adds ±50% jitter,
@@ -914,6 +918,14 @@ struct XhsBrowserFetchRequest {
     cookies: Vec<BrowserCookie>,
     user_agent: String,
     timeout_ms: u64,
+    /// Proxy server for Chromium (`http://host:port`, `socks5://host:port`)
+    /// when the app's proxy setting names one. Chromium ignores proxy env
+    /// vars on macOS and Windows, so the setting travels in this payload
+    /// rather than only in the Bun environment.
+    proxy_server: Option<String>,
+    /// `true` when Chromium must not use any proxy (`--no-proxy-server`):
+    /// the app's proxy setting is `none` or names an unusable server.
+    direct: bool,
 }
 
 /// Raw document returned by the Patchright browser context.
@@ -945,10 +957,27 @@ for await (const chunk of process.stdin) {
 const req = JSON.parse(Buffer.concat(chunks).toString('utf8'));
 const timeoutMs = Number(req.timeoutMs) || 35000;
 
-const browser = await chromium.launch({
+const launchOptions = {
   headless: true,
   args: ['--disable-blink-features=AutomationControlled'],
-});
+};
+// Chromium ignores HTTP(S)_PROXY on macOS and Windows: the app's proxy
+// setting arrives in the request payload instead. Credentials may be
+// embedded in the server URL (`http://user:pass@host:port`); Chromium's
+// --proxy-server does not read them, so they are handed over separately.
+if (typeof req.proxyServer === 'string' && req.proxyServer.length > 0) {
+  const parsed = new URL(req.proxyServer);
+  launchOptions.proxy = parsed.username || parsed.password
+    ? {
+        server: `${parsed.protocol}//${parsed.host}`,
+        username: decodeURIComponent(parsed.username),
+        password: decodeURIComponent(parsed.password),
+      }
+    : { server: req.proxyServer };
+} else if (req.direct === true) {
+  launchOptions.args.push('--no-proxy-server');
+}
+const browser = await chromium.launch(launchOptions);
 
 try {
   const context = await browser.newContext({
@@ -1071,26 +1100,56 @@ pub fn classify_browser_document(doc: &XhsBrowserDocument, has_cookie: bool) -> 
         .ok_or_else(|| XhsError::Parse("no __INITIAL_STATE__ in browser document".into()))
 }
 
+/// The request for one headless fetch, as a pure function so the wiring can
+/// be pinned without a browser runtime.
+///
+/// - Every fetch carries the same Chromium UA ([`DEFAULT_BROWSER_USER_AGENT`]).
+/// - The app's proxy setting travels in the payload: Chromium ignores proxy
+///   env vars on macOS and Windows, which is the only channel `bun_command`
+///   provides. An explicit server is handed to Chromium as `proxy.server`
+///   (`socks5://` included); `none` launches it with `--no-proxy-server`;
+///   `system` leaves it on the OS proxy settings. An unusable explicit server
+///   behaves like the shared HTTP client's fallback (no proxy).
+fn browser_fetch_request(
+    url: &str,
+    cookie: Option<&str>,
+    proxy: &EngineProxyMode,
+) -> XhsBrowserFetchRequest {
+    let proxy_server = match proxy {
+        EngineProxyMode::System | EngineProxyMode::None => None,
+        EngineProxyMode::Explicit(raw) => {
+            crate::ingestion::fetch::parse_validated_proxy(raw).map(|_| {
+                // Chromium resolves names through a SOCKS5 proxy itself, so
+                // the "socks5h" spelling of the setting names the same proxy.
+                match raw.strip_prefix("socks5h://") {
+                    Some(rest) => format!("socks5://{rest}"),
+                    None => raw.clone(),
+                }
+            })
+        }
+    };
+    XhsBrowserFetchRequest {
+        url: url.to_string(),
+        cookies: cookie
+            .map(parse_cookie_header_for_browser)
+            .unwrap_or_default(),
+        user_agent: DEFAULT_BROWSER_USER_AGENT.to_string(),
+        timeout_ms: 35_000,
+        // No server to hand over and the setting did not say "system": go
+        // to the network directly rather than through the OS proxy.
+        direct: proxy_server.is_none() && *proxy != EngineProxyMode::System,
+        proxy_server,
+    }
+}
+
 /// Execute a page fetch inside the real Patchright headless Chromium context.
 async fn fetch_document_via_browser(
     runtime: &BrowserRuntimePaths,
     url: &str,
     cookie: Option<&str>,
-    user_agent: Option<&str>,
     proxy: &EngineProxyMode,
 ) -> XhsResult<XhsBrowserDocument> {
-    let cookies = cookie
-        .map(parse_cookie_header_for_browser)
-        .unwrap_or_default();
-    let req_payload = XhsBrowserFetchRequest {
-        url: url.to_string(),
-        cookies,
-        user_agent: user_agent
-            .filter(|ua| !ua.trim().is_empty())
-            .unwrap_or(DEFAULT_BROWSER_USER_AGENT)
-            .to_string(),
-        timeout_ms: 35_000,
-    };
+    let req_payload = browser_fetch_request(url, cookie, proxy);
     let req_json = serde_json::to_vec(&req_payload)
         .map_err(|e| XhsError::Transport(format!("serialize browser fetch request: {e}")))?;
 
@@ -1145,12 +1204,11 @@ pub async fn fetch_user_notes_with_browser(
     runtime: Option<&BrowserRuntimePaths>,
     profile_id: &str,
     cookie: Option<&str>,
-    user_agent: Option<&str>,
     proxy: &EngineProxyMode,
 ) -> XhsResult<XhsUserPage> {
     let runtime = runtime.ok_or(XhsError::BrowserRuntimeMissing)?;
     let url = format!("https://{WEB_HOST}/user/profile/{profile_id}");
-    let doc = fetch_document_via_browser(runtime, &url, cookie, user_agent, proxy).await?;
+    let doc = fetch_document_via_browser(runtime, &url, cookie, proxy).await?;
     let json = classify_browser_document(&doc, cookie.is_some())?;
     parse_profile_state(&json)
 }
@@ -1165,13 +1223,12 @@ pub async fn fetch_note_detail_with_browser(
     note_id: &str,
     xsec_token: &str,
     cookie: &str,
-    user_agent: Option<&str>,
     proxy: &EngineProxyMode,
 ) -> XhsResult<XhsNoteDetailParsed> {
     let runtime = runtime.ok_or(XhsError::BrowserRuntimeMissing)?;
     let url =
         format!("https://{WEB_HOST}/explore/{note_id}?xsec_token={xsec_token}&xsec_source=pc_user");
-    let doc = fetch_document_via_browser(runtime, &url, Some(cookie), user_agent, proxy).await?;
+    let doc = fetch_document_via_browser(runtime, &url, Some(cookie), proxy).await?;
     let json = classify_browser_document(&doc, true)?;
     parse_note_detail_state(&json, note_id)
 }
@@ -2005,7 +2062,6 @@ mod tests {
             None,
             "5e47b1ed0000000001006895",
             Some("web_session=abc"),
-            None,
             &EngineProxyMode::None,
         )
         .await
@@ -2016,6 +2072,66 @@ mod tests {
             err.into_app_error().code_str(),
             CODE_BROWSER_RUNTIME_MISSING
         );
+    }
+
+    #[test]
+    fn browser_fetch_request_carries_one_chromium_user_agent_and_the_proxy_setting() {
+        const PROFILE: &str = "https://www.xiaohongshu.com/user/profile/5e47b1ed0000000001006895";
+        let payload = |proxy: &EngineProxyMode| {
+            serde_json::to_value(browser_fetch_request(PROFILE, None, proxy)).unwrap()
+        };
+
+        // Every headless fetch — poll, add, test, detail — claims to be the
+        // same Chromium; no call site can pass a WebView UA any more.
+        for proxy in [
+            EngineProxyMode::System,
+            EngineProxyMode::None,
+            EngineProxyMode::Explicit("http://127.0.0.1:7890".into()),
+        ] {
+            let json = payload(&proxy);
+            assert_eq!(json["userAgent"], DEFAULT_BROWSER_USER_AGENT);
+            assert!(DEFAULT_BROWSER_USER_AGENT.contains("Chrome/"));
+        }
+
+        // `system`: Chromium inherits the OS proxy settings — neither the
+        // server nor the direct flag is set.
+        let system = payload(&EngineProxyMode::System);
+        assert_eq!(system["proxyServer"], Value::Null);
+        assert_eq!(system["direct"], false);
+
+        // `none`: Chromium is told to bypass the OS proxy.
+        let direct = payload(&EngineProxyMode::None);
+        assert_eq!(direct["proxyServer"], Value::Null);
+        assert_eq!(direct["direct"], true);
+
+        // An explicit HTTP or SOCKS server reaches Chromium as `proxy.server`.
+        for server in [
+            "http://127.0.0.1:7890",
+            "socks5://127.0.0.1:1080",
+            "http://user:secret@proxy.example.com:3128",
+        ] {
+            let json = payload(&EngineProxyMode::Explicit(server.to_string()));
+            assert_eq!(json["proxyServer"], server);
+            assert_eq!(json["direct"], false);
+        }
+        // `socks5h://` is the same proxy to Chromium.
+        let socks5h = payload(&EngineProxyMode::Explicit(
+            "socks5h://127.0.0.1:1080".into(),
+        ));
+        assert_eq!(socks5h["proxyServer"], "socks5://127.0.0.1:1080");
+
+        // An unusable server behaves like the shared HTTP client's fallback:
+        // no proxy at all, and not the OS one.
+        let unusable = payload(&EngineProxyMode::Explicit("not a proxy".into()));
+        assert_eq!(unusable["proxyServer"], Value::Null);
+        assert_eq!(unusable["direct"], true);
+
+        // The runner wires both fields into the Chromium launch.
+        let script = XHS_BROWSER_FETCH_SCRIPT;
+        assert!(script.contains("launchOptions.proxy = "));
+        assert!(script.contains("'--no-proxy-server'"));
+        assert!(script.contains("chromium.launch(launchOptions)"));
+        assert!(script.contains("userAgent: req.userAgent"));
     }
 
     #[test]

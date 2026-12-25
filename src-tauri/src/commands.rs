@@ -1010,12 +1010,10 @@ async fn add_xiaohongshu_feed(
         .ok_or_else(|| AppError::code(parsers::xiaohongshu::CODE_HANDLE_INVALID))?;
 
     let runtime = state.engine.browser_runtime_paths();
-    let user_agent = crate::platform_auth::desktop_browser_user_agent();
     let page = match parsers::xiaohongshu::fetch_user_notes_with_browser(
         runtime.as_ref(),
         &profile_id,
         cookie.as_deref(),
-        Some(user_agent),
         &proxy_mode,
     )
     .await
@@ -1056,7 +1054,6 @@ async fn add_xiaohongshu_feed(
                 note.note_id.as_deref().unwrap_or_default(),
                 note.xsec_token.as_deref().unwrap_or_default(),
                 cookie.as_deref().unwrap_or_default(),
-                Some(user_agent),
                 &proxy_mode,
             )
             .await
@@ -1660,12 +1657,10 @@ pub async fn test_parser(
                 return Err(AppError::code(parsers::xiaohongshu::CODE_CIRCUIT_OPEN));
             }
             let runtime = state.engine.browser_runtime_paths();
-            let user_agent = crate::platform_auth::desktop_browser_user_agent();
             let page = match parsers::xiaohongshu::fetch_user_notes_with_browser(
                 runtime.as_ref(),
                 &profile_id,
                 cookie.as_deref(),
-                Some(user_agent),
                 &proxy_mode,
             )
             .await

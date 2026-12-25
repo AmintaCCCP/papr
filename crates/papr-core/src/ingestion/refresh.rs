@@ -2002,7 +2002,6 @@ async fn poll_xiaohongshu_feeds(
                     &pending.note_id,
                     token,
                     cookie.as_deref().unwrap_or_default(),
-                    None,
                     &proxy_mode,
                 )
                 .await
@@ -2099,7 +2098,6 @@ async fn poll_xiaohongshu_feeds(
             browser_runtime.as_ref(),
             &profile_id,
             cookie.as_deref(),
-            None,
             &proxy_mode,
         )
         .await
@@ -2125,7 +2123,6 @@ async fn poll_xiaohongshu_feeds(
                             note.note_id.as_deref().unwrap_or_default(),
                             note.xsec_token.as_deref().unwrap_or_default(),
                             cookie.as_deref().unwrap_or_default(),
-                            None,
                             &proxy_mode,
                         )
                         .await
