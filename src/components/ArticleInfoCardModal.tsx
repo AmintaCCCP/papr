@@ -11,6 +11,7 @@ import {
   getArticleInfoCardDimensions,
   normalizeArticleInfoCardData,
   renderArticleInfoCardToCanvas,
+  sanitizeHttpUrl,
 } from "../lib/articleInfoCard";
 import { errorCode, errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -45,13 +46,26 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function newRunId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return `aic-${crypto.randomUUID()}`;
+  }
+  return `aic-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function sanitizeFilenameStem(raw: string): string {
-  const cleaned = raw
-    .replace(/==/g, "")
-    .trim()
-    .replace(/[/\\:*?"<>|\p{Cc}]+/gu, "-")
-    .replace(/\s+/g, "-")
+  const cleaned = Array.from(
+    raw
+      .replace(/==/g, "")
+      .trim()
+      .replace(/[/\\:*?"<>|\p{Cc}]+/gu, "-")
+      .replace(/\s+/g, "-"),
+  )
     .slice(0, 60)
+    .join("")
     .replace(/^[-.]+|[-.]+$/g, "");
   return cleaned || "papr-info-card";
 }
@@ -99,10 +113,28 @@ export default function ArticleInfoCardModal({
   const dialogRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const runRef = useRef(0);
+  const activeRunIdRef = useRef<string | null>(null);
+  const sourceUrlRef = useRef(sourceUrl);
+  sourceUrlRef.current = sourceUrl;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const cancelActiveRun = useCallback(() => {
+    const runId = activeRunIdRef.current;
+    if (!runId) return;
+    activeRunIdRef.current = null;
+    void api.aiChatAbort(runId).catch(() => {});
+  }, []);
+
+  const handleClose = useCallback(() => {
+    runRef.current += 1;
+    cancelActiveRun();
+    onCloseRef.current();
+  }, [cancelActiveRun]);
 
   useFocusTrap(dialogRef);
-  const backdropProps = useBackdropClose(onClose);
-  useEffect(() => registerOverlayEscape(onClose), [onClose]);
+  const backdropProps = useBackdropClose(handleClose);
+  useEffect(() => registerOverlayEscape(handleClose), [handleClose]);
 
   const [cardData, setCardData] = useState<ArticleInfoCardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -113,22 +145,33 @@ export default function ArticleInfoCardModal({
   const [busyAction, setBusyAction] = useState<"copy" | "save" | "html" | null>(
     null,
   );
+  const isBusy = loading || busyAction !== null;
 
   const brandFooterText = t("articleInfoCard.brandFooterText");
   const brandFooterSubtext = t("articleInfoCard.brandFooterSubtext");
 
   const generate = useCallback(
     async (forceBypassBudget = false) => {
+      cancelActiveRun();
       const run = ++runRef.current;
+      const runId = newRunId();
+      activeRunIdRef.current = runId;
       setLoading(true);
       setError(null);
       try {
         const bypass = forceBypassBudget || useUi.getState().takeBudgetBypass();
-        const raw = await api.generateArticleInfoCard(articleId, null, bypass);
+        const raw = await api.generateArticleInfoCard(
+          articleId,
+          null,
+          bypass,
+          runId,
+        );
         if (runRef.current !== run) return;
         const normalized = normalizeArticleInfoCardData({
           ...raw,
-          sourceUrl: raw.sourceUrl || sourceUrl || "",
+          sourceUrl:
+            sanitizeHttpUrl(raw.sourceUrl) ||
+            sanitizeHttpUrl(sourceUrlRef.current ?? ""),
         });
         setCardData(normalized);
       } catch (err) {
@@ -138,12 +181,15 @@ export default function ArticleInfoCardModal({
           message: errorText(err),
         });
       } finally {
+        if (activeRunIdRef.current === runId) {
+          activeRunIdRef.current = null;
+        }
         if (runRef.current === run) {
           setLoading(false);
         }
       }
     },
-    [articleId, sourceUrl],
+    [articleId, cancelActiveRun],
   );
 
   useEffect(() => {
@@ -151,8 +197,9 @@ export default function ArticleInfoCardModal({
     void generate(false);
     return () => {
       runRef.current += 1;
+      cancelActiveRun();
     };
-  }, [generate]);
+  }, [generate, cancelActiveRun]);
 
   const renderPreview = useCallback(
     (canvas: HTMLCanvasElement, data: ArticleInfoCardData) => {
@@ -174,7 +221,14 @@ export default function ArticleInfoCardModal({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !cardData) return;
-    renderPreview(canvas, cardData);
+    try {
+      renderPreview(canvas, cardData);
+    } catch (err) {
+      setError({
+        code: errorCode(err),
+        message: errorText(err),
+      });
+    }
   }, [cardData, renderPreview]);
 
   const updateCard = useCallback(
@@ -281,6 +335,7 @@ export default function ArticleInfoCardModal({
         className="aic-modal"
         role="dialog"
         aria-modal="true"
+        aria-busy={isBusy}
         aria-label={t("articleInfoCard.title")}
         ref={dialogRef}
         onClick={(e) => e.stopPropagation()}
@@ -296,7 +351,7 @@ export default function ArticleInfoCardModal({
           <button
             type="button"
             className="aic-close-btn"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label={t("common.close")}
             title={t("common.close")}
           >
@@ -348,7 +403,8 @@ export default function ArticleInfoCardModal({
             <button
               type="button"
               className="s-btn"
-              disabled={loading}
+              disabled={isBusy}
+              aria-busy={loading}
               onClick={() => void generate(false)}
             >
               <Icon name="refresh" size={13} />
@@ -361,6 +417,17 @@ export default function ArticleInfoCardModal({
           <div className="aic-state-box" aria-live="polite" aria-busy="true">
             <Icon name="sparkle" size={20} />
             <p className="aic-state-title">{t("articleInfoCard.loading")}</p>
+          </div>
+        )}
+
+        {loading && cardData && (
+          <div
+            className="aic-inline-status"
+            aria-live="polite"
+            aria-busy="true"
+          >
+            <Icon name="sparkle" size={14} />
+            <span>{t("articleInfoCard.loading")}</span>
           </div>
         )}
 
@@ -668,7 +735,8 @@ export default function ArticleInfoCardModal({
                 <button
                   type="button"
                   className="s-btn"
-                  disabled={busyAction !== null || loading}
+                  disabled={isBusy}
+                  aria-busy={busyAction === "copy"}
                   onClick={() => void handleCopyPng()}
                 >
                   <Icon name="copy" size={13} />
@@ -677,7 +745,8 @@ export default function ArticleInfoCardModal({
                 <button
                   type="button"
                   className="s-btn"
-                  disabled={busyAction !== null || loading}
+                  disabled={isBusy}
+                  aria-busy={busyAction === "html"}
                   onClick={() => void handleExportHtml()}
                 >
                   <Icon name="doc" size={13} />
@@ -686,7 +755,8 @@ export default function ArticleInfoCardModal({
                 <button
                   type="button"
                   className="s-btn primary"
-                  disabled={busyAction !== null || loading}
+                  disabled={isBusy}
+                  aria-busy={busyAction === "save"}
                   onClick={() => void handleSavePng()}
                 >
                   <Icon name="download" size={13} />

@@ -108,6 +108,31 @@ vi.mock("../api", async (importOriginal) => {
     ),
     getRuleActions: vi.fn(async () => []),
     getRelatedArticles: vi.fn(async () => []),
+    generateArticleInfoCard: vi.fn(async () => ({
+      topMeta: "EDITORIAL · RSS",
+      title: "Export Parity Article",
+      titleAccent: null,
+      lead: "Summary lead.",
+      columns: [
+        { index: "01", label: "One", body: "Body one" },
+        { index: "02", label: "Two", body: "Body two" },
+        { index: "03", label: "Three", body: "Body three" },
+      ],
+      metrics: [
+        { label: "M1", value: "1" },
+        { label: "M2", value: "2" },
+        { label: "M3", value: "3" },
+        { label: "M4", value: "4" },
+      ],
+      specs: [
+        { label: "S1", value: "A" },
+        { label: "S2", value: "B" },
+      ],
+      claim: "Main claim.",
+      closer: "Closing note.",
+      sourceUrl: "https://example.com/export-parity",
+    })),
+    aiChatAbort: vi.fn(async () => {}),
     aiChatListSessions: vi.fn(async () => [
       {
         id: "sess-1",
@@ -355,5 +380,74 @@ describe("Reader export toolbar, study panels, transcript, AI chat, and Highligh
     expect(
       screen.getByRole("dialog", { name: "Quote Poster Studio" }),
     ).toBeTruthy();
+  });
+
+  it("opens ArticleInfoCardModal from Reader, ignores drag-out clicks, and closes on backdrop click and Escape", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillText: vi.fn(),
+      measureText: vi.fn((t: string) => ({ width: t.length * 8 })),
+    } as unknown as CanvasRenderingContext2D);
+
+    render(
+      <QueryClientProvider client={makeQc()}>
+        <Reader onToast={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Article AI Info Card/i }),
+      ).toBeTruthy(),
+    );
+
+    // Open modal
+    fireEvent.click(
+      screen.getByRole("button", { name: /Article AI Info Card/i }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Article AI Info Card",
+    });
+    const backdrop = dialog.parentElement as HTMLElement;
+
+    // Drag-out (mousedown inside dialog, mouseup/click on backdrop) stays open
+    fireEvent.mouseDown(dialog);
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    expect(
+      screen.getByRole("dialog", { name: "Article AI Info Card" }),
+    ).toBeTruthy();
+
+    // Full backdrop click (both mousedown & mouseup on backdrop) closes modal
+    fireEvent.mouseDown(backdrop);
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Article AI Info Card" }),
+      ).toBe(null),
+    );
+
+    // Re-open and close via LIFO Escape stack
+    fireEvent.click(
+      screen.getByRole("button", { name: /Article AI Info Card/i }),
+    );
+    await screen.findByRole("dialog", { name: "Article AI Info Card" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Article AI Info Card" }),
+      ).toBe(null),
+    );
   });
 });

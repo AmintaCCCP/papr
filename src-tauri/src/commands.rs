@@ -5563,18 +5563,30 @@ pub async fn ai_summarize(
 #[tauri::command]
 pub async fn generate_article_info_card(
     app: AppHandle,
+    state: State<'_, AppState>,
     article_id: i64,
     target_lang: Option<String>,
     bypass_budget_once: Option<bool>,
+    run_id: Option<String>,
 ) -> AppResult<ai::ArticleInfoCardData> {
-    crate::ai_pipelines::generate_article_info_card_for_article(
+    let registered = run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| (id.to_string(), state.register_ai_run(id, None)));
+    let cancel = registered.as_ref().map(|(_, sig)| Arc::clone(sig));
+    let result = crate::ai_pipelines::generate_article_info_card_for_article(
         &app,
         article_id,
         target_lang,
         bypass_budget_once.unwrap_or(false),
-        None,
+        cancel,
     )
-    .await
+    .await;
+    if let Some((id, sig)) = registered {
+        state.finish_ai_run(&id, &sig);
+    }
+    result
 }
 
 async fn stream_ai_with_usage(
