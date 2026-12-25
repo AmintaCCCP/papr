@@ -131,12 +131,58 @@ impl ParsersSettings {
 /// Read the `parsers` settings blob. A missing, empty or malformed value
 /// degrades to the default (nothing enabled) rather than failing — the
 /// settings UI owns the blob's shape and repairs it on the next save.
+///
+/// Deserialization is lenient per parser entry and per field so one oddly
+/// typed value (e.g. `maxDetailsPerRefresh: 3.0` or `fetchDetails: "true"`)
+/// only resets that field instead of disabling every parser. Negative
+/// `maxDetailsPerRefresh` values clamp to `0`.
 pub fn load_settings(conn: &Connection) -> ParsersSettings {
-    db::get_setting(conn, "parsers")
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let Some(raw) = db::get_setting(conn, "parsers").ok().flatten() else {
+        return ParsersSettings::default();
+    };
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&raw) else {
+        return ParsersSettings::default();
+    };
+    ParsersSettings {
+        x: parser_config_from_value(root.get(X)),
+        xiaohongshu: parser_config_from_value(root.get(XIAOHONGSHU)),
+        kuaishou: parser_config_from_value(root.get(KUAISHOU)),
+    }
+}
+
+fn parser_config_from_value(value: Option<&serde_json::Value>) -> ParserConfig {
+    let Some(obj) = value.and_then(serde_json::Value::as_object) else {
+        return ParserConfig::default();
+    };
+    let max_details_per_refresh = obj.get("maxDetailsPerRefresh").and_then(|v| {
+        if let Some(n) = v.as_u64() {
+            Some(usize::try_from(n).unwrap_or(usize::MAX))
+        } else if let Some(n) = v.as_i64() {
+            (n < 0).then_some(0)
+        } else {
+            None
+        }
+    });
+    ParserConfig {
+        enabled: obj
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        auth_token: obj
+            .get("authToken")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
+        ct0: obj
+            .get("ct0")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
+        cookie: obj
+            .get("cookie")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
+        fetch_details: obj.get("fetchDetails").and_then(serde_json::Value::as_bool),
+        max_details_per_refresh,
+    }
 }
 
 /// Update only the `cookie` field for `id` inside the persisted `parsers` JSON
@@ -432,5 +478,51 @@ mod tests {
         set_parser_cookie(&conn, XIAOHONGSHU, None).unwrap();
         assert!(cookie_credentials(&conn, XIAOHONGSHU).is_none());
         assert!(parser_enabled(&conn, XIAOHONGSHU));
+    }
+
+    #[tokio::test]
+    async fn one_bad_field_must_not_disable_all_parsers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::DbPool::open(&dir.path().join("parsers-lenient.db")).unwrap();
+        for blob in [
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"maxDetailsPerRefresh":3.0}}"#,
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"maxDetailsPerRefresh":-1}}"#,
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"maxDetailsPerRefresh":"3"}}"#,
+            r#"{"x":{"enabled":true},"xiaohongshu":{"enabled":true,"fetchDetails":"true"}}"#,
+        ] {
+            let blob = blob.to_string();
+            let b = blob.clone();
+            let (x_enabled, xhs_enabled, max_details, fetch_details) = db
+                .write(move |conn| {
+                    db::set_setting(conn, "parsers", &b).unwrap();
+                    let s = load_settings(conn);
+                    (
+                        s.x.enabled,
+                        s.xiaohongshu.enabled,
+                        s.xiaohongshu.effective_max_details_per_refresh(),
+                        s.xiaohongshu.fetch_details,
+                    )
+                })
+                .await;
+            assert!(
+                x_enabled,
+                "blob {blob} made the unrelated X parser look disabled"
+            );
+            assert!(xhs_enabled, "blob {blob} disabled xiaohongshu");
+            if blob.contains("-1") {
+                assert_eq!(max_details, 0, "negative cap should clamp to 0 for {blob}");
+            } else if blob.contains("maxDetailsPerRefresh") {
+                assert_eq!(
+                    max_details, DEFAULT_XHS_MAX_DETAILS_PER_REFRESH,
+                    "bad maxDetailsPerRefresh should fall back to default for {blob}"
+                );
+            }
+            if blob.contains(r#""fetchDetails":"true""#) {
+                assert_eq!(
+                    fetch_details, None,
+                    "bad fetchDetails should fall back to None"
+                );
+            }
+        }
     }
 }
