@@ -190,13 +190,8 @@ pub async fn fetch_public_image_bytes_with_client(
             }
             let mut resp = req.send().await.map_err(map_image_send_err)?;
 
-            if resp.status().is_redirection() {
-                let loc = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            if super::fetch::is_redirect_status(resp.status()) {
+                let loc = super::fetch::extract_redirect_location(resp.headers())
                     .ok_or_else(|| AppError::other("Redirect missing Location"))?;
                 let next_raw = current
                     .join(loc)

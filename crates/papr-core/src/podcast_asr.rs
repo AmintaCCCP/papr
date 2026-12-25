@@ -812,11 +812,8 @@ async fn send_asr_validated_request(
             (parsed, resp)
         };
 
-        if resp.status().is_redirection() {
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+        if crate::ingestion::fetch::is_redirect_status(resp.status()) {
+            let loc = crate::ingestion::fetch::extract_redirect_location(resp.headers())
                 .ok_or_else(|| "redirect missing Location header".to_string())?;
             let next = parsed
                 .join(loc)
