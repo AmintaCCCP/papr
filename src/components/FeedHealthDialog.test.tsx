@@ -371,4 +371,109 @@ describe("FeedHealthDialog", () => {
     expect(onEditFeed).toHaveBeenCalledWith(1);
     expect(checkbox.checked).toBe(false);
   });
+
+  it("renders ListSkeleton while loading and common.loadFailed with error text and Retry on failure", async () => {
+    let rejectSummary!: (err: Error) => void;
+    h.getFeedHealthSummary.mockImplementationOnce(
+      () =>
+        new Promise<FeedHealthSummary>((_resolve, reject) => {
+          rejectSummary = reject;
+        }),
+    );
+    h.getFeedHealthSummary.mockResolvedValueOnce(makeSummary());
+
+    const { getByRole, findByRole, findByText, queryByText } = renderDialog();
+
+    const skeleton = getByRole("status");
+    expect(skeleton.getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => {
+      rejectSummary(new Error("health query exploded"));
+    });
+
+    const alert = await findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load");
+    expect(alert.textContent).toContain("health query exploded");
+    expect(queryByText(/Couldn't load articles/i)).toBeNull();
+
+    fireEvent.click(getByRole("button", { name: "Retry" }));
+    expect(await findByText("Gone Blog")).toBeTruthy();
+  });
+
+  it("shows aria-busy and loading labels during bulk pause, resume, and move actions", async () => {
+    let resolvePause!: (n: number) => void;
+    let resolveResume!: (n: number) => void;
+    let resolveMove!: (n: number) => void;
+    h.bulkSetFeedsPaused
+      .mockImplementationOnce(
+        () =>
+          new Promise<number>((resolve) => {
+            resolvePause = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<number>((resolve) => {
+            resolveResume = resolve;
+          }),
+      );
+    h.bulkMoveFeeds.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          resolveMove = resolve;
+        }),
+    );
+
+    const { findByText, getByLabelText, getByRole } = renderDialog();
+    await findByText("Flaky News");
+
+    // Bulk pause
+    fireEvent.click(getByLabelText("Flaky News"));
+    const pauseBtn = getByRole("button", { name: /^Pause$/i });
+    fireEvent.click(pauseBtn);
+    await waitFor(() => {
+      expect(pauseBtn.getAttribute("aria-busy")).toBe("true");
+    });
+    expect(pauseBtn.textContent).toContain("Loading");
+
+    await act(async () => {
+      resolvePause(1);
+    });
+    await waitFor(() => {
+      expect(pauseBtn.getAttribute("aria-busy")).toBeNull();
+    });
+
+    // Bulk resume
+    fireEvent.click(getByLabelText("Gone Blog"));
+    const resumeBtn = getByRole("button", { name: /^Resume$/i });
+    fireEvent.click(resumeBtn);
+    await waitFor(() => {
+      expect(resumeBtn.getAttribute("aria-busy")).toBe("true");
+    });
+    expect(resumeBtn.textContent).toContain("Loading");
+
+    await act(async () => {
+      resolveResume(1);
+    });
+    await waitFor(() => {
+      expect(resumeBtn.isConnected).toBe(false);
+    });
+
+    // Bulk move
+    fireEvent.click(getByLabelText("Flaky News"));
+    const moveSelect = getByLabelText("Move to folder…") as HTMLSelectElement;
+    fireEvent.change(moveSelect, { target: { value: "10" } });
+    await waitFor(() => {
+      expect(moveSelect.getAttribute("aria-busy")).toBe("true");
+    });
+    expect(moveSelect.disabled).toBe(true);
+    expect(moveSelect.selectedOptions[0]?.textContent).toContain("Loading");
+
+    await act(async () => {
+      resolveMove(1);
+    });
+    await waitFor(() => {
+      expect(moveSelect.getAttribute("aria-busy")).toBeNull();
+    });
+  });
 });

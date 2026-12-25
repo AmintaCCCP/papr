@@ -2083,6 +2083,7 @@
     "clearSelection": "解除",
     "addNote": "メモを追加",
     "editNote": "メモを編集",
+    "noteSaving": "保存中…",
     "noteSaveHint": "外側をクリックまたは ⌘/Ctrl+Enter で保存",
     "unknownFeed": "不明なフィード",
     "untitledArticle": "無題の記事",

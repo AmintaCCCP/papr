@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { registerOverlayEscape } from "../lib/overlay";
+import { SETTINGS_OPEN_EVENT } from "../lib/settingsNav";
 import BriefingSchedulesPanel from "./BriefingSchedulesPanel";
 import Icon from "./Icon";
 
@@ -24,6 +25,14 @@ export default function BriefingScheduleModal({
   const backdropProps = useBackdropClose(onClose);
 
   useEffect(() => registerOverlayEscape(onClose), [onClose]);
+
+  useEffect(() => {
+    const handleSettingsOpen = () => onClose();
+    window.addEventListener(SETTINGS_OPEN_EVENT, handleSettingsOpen);
+    return () => {
+      window.removeEventListener(SETTINGS_OPEN_EVENT, handleSettingsOpen);
+    };
+  }, [onClose]);
 
   return (
     <div

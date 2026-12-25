@@ -157,4 +157,50 @@ describe("CommandPalette hybrid search", () => {
     expect(onNavigateArticle).not.toHaveBeenCalled();
     expect(useUi.getState().prefs.searchMode).toBe("hybrid");
   });
+
+  it("shows Searching status beneath partial local matches and retries on error in both partial and empty states", async () => {
+    // 1. Partial local match ("Settings") while article search is pending then errors -> retry recovers
+    let rejectFirst!: (err: Error) => void;
+    h.searchArticlesHybrid
+      .mockImplementationOnce(
+        () =>
+          new Promise<HybridSearchHit[]>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce([
+        hit({ article: { ...hit().article, title: "Settings Guide" } }),
+      ]);
+
+    renderPalette();
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "Settings" } });
+
+    // Local action matches synchronously, and trailing searching indicator is shown immediately.
+    expect(screen.getByText("Open Settings…")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("Searching");
+
+    await waitFor(() =>
+      expect(h.searchArticlesHybrid).toHaveBeenCalledTimes(1),
+    );
+    rejectFirst(new Error("network down"));
+
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText(/Search failed/i)).toBeTruthy();
+
+    fireEvent.click(retryBtn);
+    expect(await screen.findByText("Settings Guide")).toBeTruthy();
+    expect(h.searchArticlesHybrid).toHaveBeenCalledTimes(2);
+
+    // 2. Empty local match ("zzzzz") when article search errors -> retry button in empty state
+    h.searchArticlesHybrid.mockRejectedValueOnce(new Error("timeout"));
+    h.searchArticlesHybrid.mockResolvedValueOnce([
+      hit({ article: { ...hit().article, id: 88, title: "Recovered Hit" } }),
+    ]);
+
+    fireEvent.change(input, { target: { value: "zzzzz" } });
+    const emptyRetryBtn = await screen.findByRole("button", { name: "Retry" });
+    fireEvent.click(emptyRetryBtn);
+    expect(await screen.findByText("Recovered Hit")).toBeTruthy();
+  });
 });

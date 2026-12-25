@@ -2083,6 +2083,7 @@
     "clearSelection": "Clear",
     "addNote": "Add note",
     "editNote": "Edit note",
+    "noteSaving": "Saving…",
     "noteSaveHint": "Click outside or press ⌘/Ctrl+Enter to save",
     "unknownFeed": "Unknown feed",
     "untitledArticle": "Untitled article",

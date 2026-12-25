@@ -495,18 +495,28 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
 
       fireEvent.click(getByText("New schedule"));
 
-      // Empty webhooks state + Set Up Webhook deep-link
+      // Empty webhooks state + Set Up Webhook deep-link (auto-closes modal)
       const setupWhBtn = await findByText("Set Up Webhook");
       fireEvent.click(setupWhBtn);
       expect(openedSections).toContain("integrations");
+      await waitFor(() => {
+        expect(container.querySelector(".briefing-schedule-modal")).toBeNull();
+      });
 
-      // SMTP disabled warning + Configure SMTP deep-link
+      // Reopen modal for SMTP disabled warning + Configure SMTP deep-link
+      fireEvent.click(getByText("Schedules"));
+      fireEvent.click(await findByText("New schedule"));
       const configSmtpBtn = await findByText("Configure SMTP");
       fireEvent.click(configSmtpBtn);
       expect(openedSections).toContain("ai");
       expect(consumeSettingsScrollTarget("briefing-smtp-section")).toBe(true);
+      await waitFor(() => {
+        expect(container.querySelector(".briefing-schedule-modal")).toBeNull();
+      });
 
-      // Saving with non-empty emailTo while SMTP is disabled pushes a non-blocking warning toast
+      // Reopen modal and save with non-empty emailTo while SMTP is disabled
+      fireEvent.click(getByText("Schedules"));
+      fireEvent.click(await findByText("New schedule"));
       const emailInput = container.querySelector(
         'input[placeholder="you@example.com"]',
       ) as HTMLInputElement;

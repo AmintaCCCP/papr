@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -533,5 +534,346 @@ describe("HighlightsView", () => {
       ),
     );
     useToasts.getState().clear();
+  });
+
+  it("preserves note editor and draft on save failure in both list and review modes and prevents duplicate submits", async () => {
+    useToasts.getState().clear();
+    h.updateHighlightNote.mockReset();
+
+    const { container } = renderView();
+    await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
+
+    // 1. List mode: start editing note on first highlight
+    const editButtons = screen.getAllByRole("button", { name: /Edit note/i });
+    fireEvent.click(editButtons[0]);
+    const listTextarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(listTextarea).toBeTruthy();
+
+    fireEvent.change(listTextarea, { target: { value: "Unsaved draft" } });
+
+    let rejectListSave!: (err: Error) => void;
+    h.updateHighlightNote.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectListSave = reject;
+        }),
+    );
+
+    // Cmd+Enter followed immediately by blur must only call API once.
+    fireEvent.keyDown(listTextarea, { key: "Enter", metaKey: true });
+    fireEvent.blur(listTextarea);
+    expect(h.updateHighlightNote).toHaveBeenCalledTimes(1);
+
+    rejectListSave(new Error("disk full"));
+
+    await waitFor(() => {
+      expect(
+        useToasts
+          .getState()
+          .toasts.some((toastItem) => toastItem.tone === "error"),
+      ).toBe(true);
+    });
+
+    // Editor remains open with the user's draft intact.
+    const stillOpenList = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(stillOpenList).toBeTruthy();
+    expect(stillOpenList.value).toBe("Unsaved draft");
+
+    // Subsequent retry succeeds and closes editor.
+    h.updateHighlightNote.mockResolvedValueOnce(undefined);
+    fireEvent.keyDown(stillOpenList, { key: "Enter", ctrlKey: true });
+    await waitFor(() => {
+      expect(container.querySelector(".hl-note-input")).toBeNull();
+    });
+
+    // 2. Review mode: reveal card, edit note, fail save -> stays open with draft
+    useToasts.getState().clear();
+    fireEvent.click(screen.getByRole("button", { name: /Review/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Show answer/i }));
+    const reviewNoteBtn = container.querySelector(
+      ".hl-review-note-btn",
+    ) as HTMLButtonElement;
+    fireEvent.click(reviewNoteBtn);
+
+    const reviewTextarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(reviewTextarea, { target: { value: "Review draft" } });
+
+    h.updateHighlightNote.mockRejectedValueOnce(new Error("network failed"));
+    fireEvent.blur(reviewTextarea);
+
+    await waitFor(() => {
+      expect(
+        useToasts
+          .getState()
+          .toasts.some((toastItem) => toastItem.tone === "error"),
+      ).toBe(true);
+    });
+    const stillOpenReview = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(stillOpenReview).toBeTruthy();
+    expect(stillOpenReview.value).toBe("Review draft");
+
+    h.updateHighlightNote.mockResolvedValueOnce(undefined);
+    fireEvent.keyDown(stillOpenReview, { key: "Enter", metaKey: true });
+    await waitFor(() => {
+      expect(container.querySelector(".hl-note-input")).toBeNull();
+    });
+    useToasts.getState().clear();
+  });
+
+  it("keeps text typed during a pending note save open and lets it be saved next", async () => {
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByText("Key design principle"));
+    let textarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "First pass" } });
+
+    let resolveSave!: () => void;
+    h.updateHighlightNote.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "First pass"),
+    );
+
+    // Saving state is visible and blocks a duplicate submit.
+    expect(textarea.readOnly).toBe(true);
+    expect(textarea.getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByText("Saving…")).toBeTruthy();
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    expect(h.updateHighlightNote).toHaveBeenCalledTimes(1);
+
+    // Keystrokes that land before the save resolves must survive it.
+    fireEvent.change(textarea, {
+      target: { value: "First pass plus more" },
+    });
+    resolveSave();
+
+    await waitFor(() => {
+      textarea = container.querySelector(
+        ".hl-note-input",
+      ) as HTMLTextAreaElement;
+      expect(textarea).toBeTruthy();
+      expect(textarea.value).toBe("First pass plus more");
+      expect(textarea.readOnly).toBe(false);
+    });
+    expect(
+      screen.getByText("Click outside or press ⌘/Ctrl+Enter to save"),
+    ).toBeTruthy();
+
+    // The newer draft can still be submitted and closes the editor.
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenLastCalledWith(
+        1,
+        "First pass plus more",
+      ),
+    );
+    await waitFor(() =>
+      expect(container.querySelector(".hl-note-input")).toBeNull(),
+    );
+  });
+
+  it("does not close or block another highlight's editor when a pending save resolves", async () => {
+    h.listAllHighlights.mockResolvedValue(
+      SAMPLE_HIGHLIGHTS.map((item) =>
+        item.id === 2 ? { ...item, note: "Second note" } : item,
+      ),
+    );
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByText("Key design principle"));
+    const firstTextarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(firstTextarea, { target: { value: "First draft" } });
+
+    let resolveFirst!: () => void;
+    let firstSave!: Promise<void>;
+    h.updateHighlightNote.mockImplementationOnce(() => {
+      firstSave = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+      return firstSave;
+    });
+    fireEvent.keyDown(firstTextarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "First draft"),
+    );
+
+    // Open and save another highlight while the first request is still pending.
+    fireEvent.click(screen.getByText("Second note"));
+    const secondTextarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(secondTextarea.value).toBe("Second note");
+    fireEvent.change(secondTextarea, { target: { value: "Second draft" } });
+
+    let resolveSecond!: () => void;
+    let secondSave!: Promise<void>;
+    h.updateHighlightNote.mockImplementationOnce(() => {
+      secondSave = new Promise<void>((resolve) => {
+        resolveSecond = resolve;
+      });
+      return secondSave;
+    });
+    fireEvent.keyDown(secondTextarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenLastCalledWith(2, "Second draft"),
+    );
+
+    // The stale first save resolving must leave the second editor untouched.
+    await act(async () => {
+      resolveFirst();
+      await firstSave;
+    });
+    expect(h.updateHighlightNote).toHaveBeenCalledTimes(2);
+    const stillOpen = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(stillOpen).toBeTruthy();
+    expect(stillOpen.value).toBe("Second draft");
+
+    await act(async () => {
+      resolveSecond();
+      await secondSave;
+    });
+    await waitFor(() =>
+      expect(container.querySelector(".hl-note-input")).toBeNull(),
+    );
+  });
+
+  it("refuses to reopen a highlight while its save is pending and uses the saved note afterwards", async () => {
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByText("Key design principle"));
+    const textarea = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Fresh save" } });
+
+    let resolveSave!: () => void;
+    h.updateHighlightNote.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "Fresh save"),
+    );
+
+    // Close the editor, then try to reopen the same highlight mid-save.
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(container.querySelector(".hl-note-input")).toBeNull();
+    fireEvent.click(screen.getByText("Key design principle"));
+    expect(container.querySelector(".hl-note-input")).toBeNull();
+
+    // Once the save lands, the editor opens with the freshly saved note.
+    h.listAllHighlights.mockResolvedValue(
+      SAMPLE_HIGHLIGHTS.map((item) =>
+        item.id === 1 ? { ...item, note: "Fresh save" } : item,
+      ),
+    );
+    resolveSave();
+    await waitFor(() => expect(screen.getByText("Fresh save")).toBeTruthy());
+    fireEvent.click(screen.getByText("Fresh save"));
+    const reopened = container.querySelector(
+      ".hl-note-input",
+    ) as HTMLTextAreaElement;
+    expect(reopened.value).toBe("Fresh save");
+
+    fireEvent.change(reopened, { target: { value: "Updated again" } });
+    h.updateHighlightNote.mockResolvedValueOnce(undefined);
+    fireEvent.keyDown(reopened, { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(h.updateHighlightNote).toHaveBeenLastCalledWith(
+        1,
+        "Updated again",
+      ),
+    );
+    await waitFor(() =>
+      expect(container.querySelector(".hl-note-input")).toBeNull(),
+    );
+  });
+
+  it("aligns header count and export targets to dueHighlights in review mode and closes open export menu", async () => {
+    const dueItem: HighlightWithArticle = {
+      ...SAMPLE_HIGHLIGHTS[0],
+      id: 1,
+      dueAt: null,
+      reviewSuspended: false,
+    };
+    const futureItem: HighlightWithArticle = {
+      ...SAMPLE_HIGHLIGHTS[1],
+      id: 2,
+      dueAt: "2099-01-01T00:00:00Z",
+      reviewSuspended: false,
+    };
+    h.listAllHighlights.mockResolvedValue([dueItem, futureItem]);
+
+    const { container } = renderView();
+    await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
+
+    // Apply a list filter that hides the due item, select the other item, and open export menu.
+    const searchInput = screen.getByPlaceholderText(
+      /Filter highlights, notes, articles/i,
+    );
+    fireEvent.change(searchInput, { target: { value: "SQLite" } });
+    expect(container.querySelector(".hl-lib-count")?.textContent).toBe("1 / 2");
+
+    const checkboxes = container.querySelectorAll(".hl-lib-check");
+    fireEvent.click(checkboxes[0]);
+
+    const exportBtn = container.querySelector(
+      ".hl-lib-export-btn",
+    ) as HTMLButtonElement;
+    fireEvent.click(exportBtn);
+    expect(container.querySelector(".hl-export-menu")).toBeTruthy();
+
+    // Switch to Review mode: export menu closes, count and export target align to dueHighlights (1 item: dueItem).
+    fireEvent.click(screen.getByRole("button", { name: /Review/ }));
+    expect(container.querySelector(".hl-export-menu")).toBeNull();
+    expect(container.querySelector(".hl-lib-count")?.textContent).toBe("1");
+    expect(exportBtn.disabled).toBe(false);
+    expect(exportBtn.textContent).toContain("Export (1)");
+
+    // Exporting saves only the due highlight, not the filtered/selected list item.
+    h.saveTextFile.mockClear();
+    fireEvent.click(exportBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Save as \.md/i }));
+    await waitFor(() => {
+      expect(h.saveTextFile).toHaveBeenCalledTimes(1);
+    });
+    const exportedMd = String(
+      (h.saveTextFile.mock.calls as unknown[][])[0]?.[0] ?? "",
+    );
+    expect(exportedMd).toContain(
+      "Warm paper surfaces keep focus on the prose.",
+    );
+    expect(exportedMd).not.toContain("SQLite");
   });
 });
