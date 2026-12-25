@@ -132,4 +132,26 @@ describe("EinkControlPopover & EinkOverlay", () => {
     expect(document.documentElement.dataset.eink).toBe("on");
     expect(document.documentElement.dataset.einkAmbient).toBe("sunlight");
   });
+
+  it("marks mono-images row muted while E-Ink is off and auto-enables E-Ink on click", () => {
+    render(<EinkControlPopover />);
+    fireEvent.click(
+      screen.getByRole("button", { name: en.eink.toolbarButton }),
+    );
+
+    const monoSwitch = screen.getByRole("switch", {
+      name: en.eink.monoImagesLabel,
+    });
+    const monoRow = monoSwitch.closest(".eink-switch-row");
+    expect(monoRow?.classList.contains("is-muted")).toBe(true);
+    expect(useEinkMode.getState().enabled).toBe(false);
+    expect(useEinkMode.getState().monoImages).toBe(true);
+
+    fireEvent.click(monoSwitch);
+    expect(useEinkMode.getState().enabled).toBe(true);
+    expect(useEinkMode.getState().monoImages).toBe(false);
+    expect(document.documentElement.dataset.eink).toBe("on");
+    expect(document.documentElement.dataset.einkMonoImages).toBe("off");
+    expect(monoRow?.classList.contains("is-muted")).toBe(false);
+  });
 });

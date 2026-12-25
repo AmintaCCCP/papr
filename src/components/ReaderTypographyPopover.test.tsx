@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
 import "../i18n";
 import { READER_DEFAULTS, useUi } from "../store";
 import Reader from "./Reader";
@@ -263,5 +264,36 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     // Escape when font dropdown is collapsed closes the parent Aa popover
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("shows E-Ink override banner when E-Ink mode is active and turns off E-Ink via quick action", async () => {
+    useEinkMode.getState().setEnabled(true);
+    try {
+      const { container } = renderReader();
+
+      await waitFor(() => {
+        expect(screen.getByText("Typography and Code")).toBeTruthy();
+      });
+
+      const aaBtn = container.querySelector(
+        ".tb-btn.tb-aa",
+      ) as HTMLButtonElement;
+      fireEvent.click(aaBtn);
+
+      const dialog = await screen.findByRole("dialog");
+      const banner = dialog.querySelector('[data-eink-override-banner="true"]');
+      expect(banner).toBeTruthy();
+
+      const disableBtn = screen.getByRole("button", { name: "Turn off E-Ink" });
+      fireEvent.click(disableBtn);
+
+      expect(useEinkMode.getState().enabled).toBe(false);
+      expect(
+        dialog.querySelector('[data-eink-override-banner="true"]'),
+      ).toBeNull();
+    } finally {
+      applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
+      useEinkMode.setState({ ...DEFAULT_EINK_STATE });
+    }
   });
 });

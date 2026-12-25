@@ -500,4 +500,200 @@ describe("TriageCriteriaDialog", () => {
     expect(getByText(i18n.t("triage.criteria.feedsEmpty"))).toBeTruthy();
     expect(queryByLabelText("选择订阅源")).toBeNull();
   });
+
+  it("protects unsaved edits on cancel, close button, Escape, and backdrop click", async () => {
+    invokeMock.mockResolvedValue(savedConfig);
+    const { baseElement, getByLabelText, getByRole, queryByRole, onClose } =
+      renderDialog();
+    const editor = (await waitFor(() =>
+      getByLabelText("全局读者画像 Markdown 编辑器"),
+    )) as HTMLTextAreaElement;
+
+    // Clean state closes immediately on cancel.
+    fireEvent.click(getByRole("button", { name: "取消" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(queryByRole("alertdialog")).toBeNull();
+    onClose.mockClear();
+
+    // Dirty state opens ConfirmDialog on cancel, close, Escape, and backdrop.
+    fireEvent.change(editor, {
+      target: { value: "## 关注方向\n- 未保存修改" },
+    });
+
+    fireEvent.click(getByRole("button", { name: "取消" }));
+    expect(onClose).not.toHaveBeenCalled();
+    const cancelDialog = getByRole("alertdialog");
+    const keepEditingBtn = Array.from(
+      cancelDialog.querySelectorAll("button"),
+    ).find((b) => b.textContent === i18n.t("common.cancel"));
+    expect(keepEditingBtn).toBeTruthy();
+    fireEvent.click(keepEditingBtn!);
+    expect(queryByRole("alertdialog")).toBeNull();
+    expect(editor.value).toBe("## 关注方向\n- 未保存修改");
+
+    // Close icon button
+    fireEvent.click(getByRole("button", { name: "关闭" }));
+    expect(getByRole("alertdialog")).toBeTruthy();
+    fireEvent.click(
+      Array.from(getByRole("alertdialog").querySelectorAll("button")).find(
+        (b) => b.textContent === i18n.t("common.cancel"),
+      )!,
+    );
+
+    // Escape key
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(getByRole("alertdialog")).toBeTruthy();
+    fireEvent.click(
+      Array.from(getByRole("alertdialog").querySelectorAll("button")).find(
+        (b) => b.textContent === i18n.t("common.cancel"),
+      )!,
+    );
+
+    // Backdrop click
+    const backdrop = baseElement.querySelector(
+      ".modal-backdrop",
+    ) as HTMLElement;
+    fireEvent.mouseDown(backdrop);
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    const discardDialog = getByRole("alertdialog");
+    const discardBtn = Array.from(
+      discardDialog.querySelectorAll("button"),
+    ).find((b) => b.textContent?.includes("放弃修改"));
+    expect(discardBtn).toBeTruthy();
+    fireEvent.click(discardBtn!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirms reset defaults and displays draftNote across tabs", async () => {
+    invokeMock.mockResolvedValue(savedConfig);
+    const { getByRole, queryByRole } = renderDialog();
+    await waitFor(() => getByRole("button", { name: /文件夹覆盖/ }));
+
+    // Switch to folders tab and trigger reset defaults.
+    const resetLabel = i18n.t("triage.criteria.resetDefaults");
+    fireEvent.click(getByRole("button", { name: /文件夹覆盖/ }));
+    fireEvent.click(getByRole("button", { name: resetLabel }));
+
+    const confirmDialog = getByRole("alertdialog");
+    expect(confirmDialog).toBeTruthy();
+
+    // Cancel keeps current folder override intact.
+    fireEvent.click(
+      Array.from(confirmDialog.querySelectorAll("button")).find(
+        (b) => b.textContent === i18n.t("common.cancel"),
+      )!,
+    );
+    expect(queryByRole("alertdialog")).toBeNull();
+    expect(getByRole("button", { name: "清空此覆盖" })).toBeTruthy();
+
+    // Confirm resets defaults and shows draftNote right on the folders tab.
+    fireEvent.click(getByRole("button", { name: resetLabel }));
+    const confirmDialog2 = getByRole("alertdialog");
+    const confirmResetBtn = Array.from(
+      confirmDialog2.querySelectorAll("button"),
+    ).find((b) => b.textContent === resetLabel);
+    expect(confirmResetBtn).toBeTruthy();
+    fireEvent.click(confirmResetBtn!);
+
+    await waitFor(() => {
+      expect(getByRole("status").textContent).toContain("已恢复默认配置");
+      expect(queryByRole("button", { name: "清空此覆盖" })).toBeNull();
+    });
+  });
+
+  it("distinguishes loading and error with retry on folders and feeds tabs", async () => {
+    const foldersDeferred =
+      deferred<Array<{ id: number; name: string; sortOrder: number }>>();
+    const feedsDeferred =
+      deferred<
+        Array<{ id: number; title: string; folderId: number; url: string }>
+      >();
+    listFoldersMock.mockReturnValueOnce(foldersDeferred.promise);
+    listFeedsMock.mockReturnValueOnce(feedsDeferred.promise);
+    invokeMock.mockResolvedValue(savedConfig);
+
+    const { getByRole, getByLabelText, getByText, queryByText } =
+      renderDialog();
+    await waitFor(() => getByRole("button", { name: /文件夹覆盖/ }));
+
+    // Folders loading state must not show empty state.
+    fireEvent.click(getByRole("button", { name: /文件夹覆盖/ }));
+    expect(queryByText(i18n.t("triage.criteria.foldersEmpty"))).toBeNull();
+    expect(getByText(i18n.t("common.loading"))).toBeTruthy();
+
+    // Folders error state renders alert + retry button.
+    foldersDeferred.reject(new Error("folders failed"));
+    const folderAlert = await waitFor(() => getByRole("alert"));
+    expect(folderAlert).toBeTruthy();
+    listFoldersMock.mockResolvedValueOnce([
+      { id: 1, name: "系统架构", sortOrder: 0 },
+    ]);
+    fireEvent.click(getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(getByLabelText("选择文件夹")).toBeTruthy());
+
+    // Feeds loading state must not show empty state.
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+    expect(queryByText(i18n.t("triage.criteria.feedsEmpty"))).toBeNull();
+    expect(getByText(i18n.t("common.loading"))).toBeTruthy();
+
+    // Feeds error state renders alert + retry button.
+    feedsDeferred.reject(new Error("feeds failed"));
+    const feedAlert = await waitFor(() => getByRole("alert"));
+    expect(feedAlert).toBeTruthy();
+    listFeedsMock.mockResolvedValueOnce([
+      {
+        id: 10,
+        title: "Ink & Switch",
+        folderId: 1,
+        url: "https://example.com/10",
+      },
+    ]);
+    fireEvent.click(getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(getByLabelText("选择订阅源")).toBeTruthy());
+  });
+
+  it("localizes activeLayers in prompt preview and uses design-system control classes", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "triage_criteria_get_config") return savedConfig;
+      if (cmd === "triage_criteria_preview_prompt") {
+        return {
+          systemPrompt: "LOCALIZED_LAYERS_PROMPT",
+          charCount: 23,
+          activeLayers: [
+            "base",
+            "readerProfile",
+            "folderOverride",
+            "feedOverride",
+          ],
+          precedenceNote: "",
+        };
+      }
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+
+    const { baseElement, getByRole, getByText } = renderDialog();
+    await waitFor(() => getByRole("button", { name: "预览生效提示词" }));
+
+    fireEvent.click(getByRole("button", { name: "预览生效提示词" }));
+    await waitFor(() =>
+      expect(getByText("LOCALIZED_LAYERS_PROMPT")).toBeTruthy(),
+    );
+
+    const modalText = baseElement.textContent ?? "";
+    expect(modalText).toContain("底座 → 读者画像 → 文件夹覆盖 → 订阅源覆盖");
+    expect(modalText).not.toContain("readerProfile");
+    expect(modalText).not.toContain("folderOverride");
+    expect(modalText).not.toContain("feedOverride");
+
+    // Verify design-system classes are applied across controls.
+    expect(baseElement.querySelector(".icon-btn")).toBeTruthy();
+    expect(baseElement.querySelector(".settings-nav-item")).toBeTruthy();
+    expect(baseElement.querySelector(".s-btn")).toBeTruthy();
+    expect(baseElement.querySelector(".s-btn.primary")).toBeTruthy();
+
+    fireEvent.click(getByRole("button", { name: /订阅源覆盖/ }));
+    expect(baseElement.querySelector(".s-select")).toBeTruthy();
+    expect(baseElement.querySelector(".s-text-input")).toBeTruthy();
+  });
 });

@@ -1,5 +1,6 @@
 import { type RefObject, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import {
   READER_BOUNDS,
@@ -18,9 +19,22 @@ interface Props {
 
 const POPOVER_WIDTH = 320;
 
+function pickLocaleCopy(
+  lang: string,
+  copy: { en: string; zh: string; ja: string },
+): string {
+  const normalized = lang.toLowerCase();
+  if (normalized.startsWith("zh")) return copy.zh;
+  if (normalized.startsWith("ja")) return copy.ja;
+  return copy.en;
+}
+
 export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const popRef = useRef<HTMLDivElement>(null);
+
+  const einkEnabled = useEinkMode((s) => s.enabled);
+  const setEinkEnabled = useEinkMode((s) => s.setEnabled);
 
   const palette = useUi((s) => s.palette);
   const mode = useUi((s) => s.mode);
@@ -91,6 +105,44 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
         <div className="reader-typo-label-row">
           <span>{t("settings.appearance.theme")}</span>
         </div>
+        {einkEnabled && (
+          <div
+            role="status"
+            data-eink-override-banner="true"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              padding: "8px 10px",
+              borderRadius: "8px",
+              border: "1px solid var(--hair-strong)",
+              background: "var(--panel)",
+              fontSize: "11.5px",
+              color: "var(--ink-2)",
+            }}
+          >
+            <span>
+              {pickLocaleCopy(i18n.language, {
+                en: "E-Ink mode is active and overriding theme colors.",
+                zh: "墨水屏模式已开启，正在覆盖当前主题配色。",
+                ja: "E-Ink モードが有効なため、テーマ配色を上書きしています。",
+              })}
+            </span>
+            <button
+              type="button"
+              className="s-btn"
+              style={{ flexShrink: 0, fontSize: "11.5px", padding: "3px 8px" }}
+              onClick={() => setEinkEnabled(false)}
+            >
+              {pickLocaleCopy(i18n.language, {
+                en: "Turn off E-Ink",
+                zh: "关闭墨水屏",
+                ja: "E-Ink をオフ",
+              })}
+            </button>
+          </div>
+        )}
         <div className="reader-typo-themes">
           {THEME_PRESETS.map((preset) => {
             const swatch =
