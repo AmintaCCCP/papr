@@ -126,6 +126,10 @@ pub async fn refresh_all(
         }
     };
 
+    let xhs_circuit_before = state
+        .db
+        .read(|conn| crate::ingestion::parsers::xiaohongshu::XhsState::load(conn).is_circuit_open())
+        .await;
     let client = state.http();
     let emit_state = std::sync::Arc::new(std::sync::Mutex::new(FeedEmitState::default()));
     let summary = refresh::refresh_core(
@@ -177,6 +181,8 @@ pub async fn refresh_all(
         },
     )
     .await?;
+
+    crate::platform_auth::emit_xhs_status_if_newly_tripped(app, &state, xhs_circuit_before).await;
 
     // The refresh finished: the total emit below supersedes anything still
     // pending, so a trailing timer that has not run yet must not fire.

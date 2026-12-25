@@ -83,18 +83,7 @@ pub struct YoutubeAuthChangedPayload {
 /// `Version/... Safari/605.1.15`) are rejected by Google Sign-In with
 /// `403: disallowed_useragent` and trigger stricter YouTube bot checks.
 pub fn youtube_browser_user_agent() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
-    }
+    crate::platform_auth::desktop_browser_user_agent()
 }
 
 /// Action taken when `yt-player` requests opening a new window (`target="_blank"` / `window.open`).
@@ -1017,7 +1006,7 @@ pub async fn reload_youtube_view(app: AppHandle) -> AppResult<()> {
     Ok(())
 }
 
-fn check_youtube_signed_in(app: &AppHandle) -> bool {
+pub(crate) fn check_youtube_signed_in(app: &AppHandle) -> bool {
     let webview = app
         .get_webview(YT_WEBVIEW_LABEL)
         .or_else(|| app.get_webview("main"));
@@ -1068,6 +1057,7 @@ fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
         YT_AUTH_CHANGED_EVENT,
         YoutubeAuthChangedPayload { signed_in },
     );
+    crate::platform_auth::on_youtube_auth_changed(app, signed_in);
 }
 
 /// Open (or focus and navigate) the dedicated in-app YouTube sign-in window

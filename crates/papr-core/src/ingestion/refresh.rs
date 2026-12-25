@@ -933,11 +933,12 @@ pub async fn refresh_core(
     // messages as articles, alongside the RSS refresh above.
     total_new += poll_newsletters(db, newsletters, dedup, &rules, &mut post_commit_effects).await;
 
-    // Parser feeds: fetch each X timeline through the built-in X parser, same
-    // cadence as the RSS refresh above.
+    // Parser feeds: fetch each X / Xiaohongshu / Kuaishou timeline through the
+    // built-in parser, same cadence as the RSS refresh above.
     total_new += poll_parsers(
         db,
         client,
+        engine,
         parser_feeds,
         dedup,
         &rules,
@@ -1429,6 +1430,7 @@ async fn poll_newsletters(
 async fn poll_parsers(
     db: &DbPool,
     client: &reqwest::Client,
+    engine: Option<&EngineManager>,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
@@ -1459,28 +1461,17 @@ async fn poll_parsers(
     if !by_x.is_empty() {
         total_new += poll_x_feeds(db, client, by_x, dedup, rules, post_effects).await;
     }
-    // The xiaohongshu / kuaishou legs need the dedicated parser client: the
-    // shared feed client runs a cookie jar that would overwrite their
-    // explicitly-built Cookie headers, and follows redirects their flows must
-    // inspect instead.
-    if !by_xiaohongshu.is_empty() || !by_kuaishou.is_empty() {
+    if !by_xiaohongshu.is_empty() {
+        total_new +=
+            poll_xiaohongshu_feeds(db, engine, by_xiaohongshu, dedup, rules, post_effects).await;
+    }
+    // The kuaishou leg needs the dedicated parser client: the shared feed
+    // client runs a cookie jar that would overwrite its explicitly-built
+    // Cookie headers, and follows redirects its flows must inspect instead.
+    if !by_kuaishou.is_empty() {
         let parser_client = db.read(fetch::build_parser_client).await;
-        if !by_xiaohongshu.is_empty() {
-            total_new += poll_xiaohongshu_feeds(
-                db,
-                &parser_client,
-                by_xiaohongshu,
-                dedup,
-                rules,
-                post_effects,
-            )
-            .await;
-        }
-        if !by_kuaishou.is_empty() {
-            total_new +=
-                poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules, post_effects)
-                    .await;
-        }
+        total_new +=
+            poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules, post_effects).await;
     }
     total_new
 }
@@ -1828,21 +1819,33 @@ async fn poll_x_feeds(
 /// retry phase of the same cycle.
 async fn poll_xiaohongshu_feeds(
     db: &DbPool,
-    client: &reqwest::Client,
+    engine: Option<&EngineManager>,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
     post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
-    let Some((cookie, mut state)) = db
+    let Some((cookie, fetch_details, max_details, proxy_mode, mut state)) = db
         .read(|conn| {
             let tx = conn.unchecked_transaction().ok();
             let conn = tx.as_deref().unwrap_or(conn);
-            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
+            let settings = parsers::load_settings(conn);
+            if !settings.xiaohongshu.enabled {
                 return None;
             }
+            let cookie = settings
+                .xiaohongshu
+                .cookie
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(String::from);
+            let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
             Some((
-                parsers::cookie_credentials(conn, parsers::XIAOHONGSHU),
+                cookie,
+                settings.xiaohongshu.effective_fetch_details(),
+                settings.xiaohongshu.effective_max_details_per_refresh(),
+                crate::bun_runtime::EngineProxyMode::from_setting(proxy_setting.as_deref()),
                 xiaohongshu::XhsState::load(conn),
             ))
         })
@@ -1851,11 +1854,25 @@ async fn poll_xiaohongshu_feeds(
         return 0;
     };
 
+    // Platform-level circuit breaker: when tripped by risk control or invalid
+    // auth, pause all background Xiaohongshu polling until the user re-verifies
+    // or manually resets the breaker.
+    if state.is_circuit_open() {
+        log::info!(
+            "xiaohongshu parser: circuit breaker is open; skipping background poll for {} feed(s)",
+            feeds.len()
+        );
+        return 0;
+    }
+
+    let browser_runtime = engine.and_then(EngineManager::browser_runtime_paths);
+    let mut tripped_this_run: Option<xiaohongshu::XhsCircuitBreaker> = None;
     let mut total_new = 0usize;
+
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
         let feed_id = *feed_id;
         if index > 0 {
-            tokio::time::sleep(Duration::from_millis(jittered_delay_ms(
+            tokio::time::sleep(Duration::from_millis(xiaohongshu::xhs_jittered_delay_ms(
                 xiaohongshu::FEED_THROTTLE_MS,
             )))
             .await;
@@ -1869,32 +1886,23 @@ async fn poll_xiaohongshu_feeds(
             continue;
         };
 
-        // ── pending retry phase (earlier cycles' backlog, cookie mode) ──
-        // The backlog belongs to cookie mode only: without a cookie the
-        // entries stay queued untouched (no detail traffic — the anonymous
-        // contract reads profile cards alone), and the queue keeps its
-        // entries for when a cookie arrives.
-        //
-        // The guid is the one the original card row stored: the detail page's
-        // title/time may differ from the card's, so the retry article pins it
-        // instead of recomputing.
+        // ── pending retry phase (earlier cycles' backlog, cookie + detail mode) ──
         let mut retried: Vec<db::NewArticle> = Vec::new();
         let mut detail_attempts = 0usize;
-        if cookie.is_some() {
-            for pending in state.take(feed_id, xiaohongshu::MAX_DETAILS_PER_REFRESH) {
+        if fetch_details && max_details > 0 && cookie.is_some() {
+            for pending in state.take(feed_id, max_details) {
                 let Some(token) = pending.xsec_token.as_deref() else {
                     continue;
                 };
-                // The budget counts *attempts*, not successes: ten upstream
-                // failures must leave nothing left for this cycle, not open
-                // a second window.
                 detail_attempts += 1;
                 xiaohongshu::pace_details().await;
-                match xiaohongshu::fetch_note_detail(
-                    client,
+                match xiaohongshu::fetch_note_detail_with_browser(
+                    browser_runtime.as_ref(),
                     &pending.note_id,
                     token,
                     cookie.as_deref().unwrap_or_default(),
+                    None,
+                    &proxy_mode,
                 )
                 .await
                 {
@@ -1922,7 +1930,6 @@ async fn poll_xiaohongshu_feeds(
                             "xiaohongshu parser: pending detail retry failed ({}): {e}",
                             pending.note_id
                         );
-                        // Re-queue for the next cycle.
                         state.enqueue(
                             feed_id,
                             xiaohongshu::XhsPendingNote {
@@ -1931,6 +1938,17 @@ async fn poll_xiaohongshu_feeds(
                                 guid: pending.guid.clone(),
                             },
                         );
+                        if e.is_risk_control() {
+                            let code = e.code().unwrap_or(xiaohongshu::CODE_BLOCKED);
+                            state.trip_circuit_breaker(code, e.to_string());
+                            tripped_this_run = state.circuit_breaker.clone();
+                            let message = code.to_string();
+                            db.write(move |conn| {
+                                let _ = db::set_feed_error(conn, feed_id, &message);
+                            })
+                            .await;
+                            break;
+                        }
                     }
                 }
             }
@@ -1946,8 +1964,6 @@ async fn poll_xiaohongshu_feeds(
                 post_effects,
             )
             .await;
-            // Upgraded rows carry the full text the card row lacked — push
-            // the refreshed markup (and enclosures) into them.
             let rules_for_tx = Arc::clone(rules);
             db.write(move |conn| {
                 if let Err(e) =
@@ -1960,37 +1976,43 @@ async fn poll_xiaohongshu_feeds(
             })
             .await;
         }
+        if tripped_this_run.is_some() {
+            break;
+        }
 
         // ── fresh profile page phase ─────────────────────────────────────
-        match xiaohongshu::fetch_user_notes(client, &profile_id, cookie.as_deref()).await {
+        match xiaohongshu::fetch_user_notes_with_browser(
+            browser_runtime.as_ref(),
+            &profile_id,
+            cookie.as_deref(),
+            None,
+            &proxy_mode,
+        )
+        .await
+        {
             Ok(page) => {
                 let profile_url = feed_url.clone();
                 let known = existing_guids(db, feed_id, &profile_id, &page.notes).await;
                 let mut articles: Vec<db::NewArticle> = Vec::with_capacity(page.notes.len());
-                // Rows ingested as genuinely new this cycle — the only ones
-                // whose markup `refresh_parser_article` may rewrite. Re-running
-                // it over existing rows would replace a stored full-text body
-                // with the card the profile page ships.
                 let mut fresh: Vec<db::NewArticle> = Vec::new();
-                // The per-cycle budget counts *detail attempts*, not cards,
-                // and is shared with the retry phase above: a page of existing
-                // cards must not eat it before the first genuinely new note
-                // gets its full text.
                 let mut details_used = detail_attempts;
                 for note in &page.notes {
                     let guid = xiaohongshu::note_guid(&profile_id, note);
                     let is_new = !known.contains(&guid);
-                    let detail = if xiaohongshu::detail_fetchable(note, cookie.as_deref())
+                    let detail = if tripped_this_run.is_none()
+                        && xiaohongshu::detail_fetch_allowed(note, cookie.as_deref(), fetch_details)
                         && is_new
-                        && details_used < xiaohongshu::MAX_DETAILS_PER_REFRESH
+                        && details_used < max_details
                     {
                         details_used += 1;
                         xiaohongshu::pace_details().await;
-                        match xiaohongshu::fetch_note_detail(
-                            client,
+                        match xiaohongshu::fetch_note_detail_with_browser(
+                            browser_runtime.as_ref(),
                             note.note_id.as_deref().unwrap_or_default(),
                             note.xsec_token.as_deref().unwrap_or_default(),
                             cookie.as_deref().unwrap_or_default(),
+                            None,
+                            &proxy_mode,
                         )
                         .await
                         {
@@ -2000,17 +2022,19 @@ async fn poll_xiaohongshu_feeds(
                                     "xiaohongshu parser: note detail failed ({}): {e}",
                                     note.note_id.as_deref().unwrap_or("?")
                                 );
+                                if e.is_risk_control() {
+                                    let code = e.code().unwrap_or(xiaohongshu::CODE_BLOCKED);
+                                    state.trip_circuit_breaker(code, e.to_string());
+                                    tripped_this_run = state.circuit_breaker.clone();
+                                }
                                 None
                             }
                         }
                     } else {
                         None
                     };
-                    // A new note whose detail was capped or failed joins the
-                    // pending queue so a later refresh retries the full text.
-                    // Re-enqueues are deduped by note id in `enqueue`.
                     if detail.is_none()
-                        && xiaohongshu::detail_fetchable(note, cookie.as_deref())
+                        && xiaohongshu::detail_fetch_allowed(note, cookie.as_deref(), fetch_details)
                         && is_new
                     {
                         state.enqueue(
@@ -2060,25 +2084,38 @@ async fn poll_xiaohongshu_feeds(
                     }
                 })
                 .await;
+                if tripped_this_run.is_some() {
+                    break;
+                }
             }
             Err(e) => {
                 log::warn!("xiaohongshu parser: profile fetch failed for {profile_id}: {e}");
                 let message = e.code().map(String::from).unwrap_or_else(|| e.to_string());
+                let is_risk = e.is_risk_control();
+                if is_risk {
+                    let code = e.code().unwrap_or(xiaohongshu::CODE_BLOCKED);
+                    state.trip_circuit_breaker(code, e.to_string());
+                    tripped_this_run = state.circuit_breaker.clone();
+                }
                 db.write(move |conn| {
                     let _ = db::set_feed_error(conn, feed_id, &message);
                 })
                 .await;
+                if is_risk {
+                    break;
+                }
             }
         }
     }
-    // Merge-save: this leg held the state across many network waits, during
-    // which `add_xiaohongshu_feed` may have persisted entries for other
-    // feeds. Overwrite only the queues this leg actually processed and keep
-    // the rest of the latest blob.
+    // Merge-save: preserve queues for other feeds, and apply any circuit
+    // breaker trip that happened during this poll cycle.
     db.write(move |conn| {
         let mut latest = xiaohongshu::XhsState::load(conn);
         for (feed_id, queue) in &state.pending {
             latest.pending.insert(*feed_id, queue.clone());
+        }
+        if let Some(cb) = tripped_this_run {
+            latest.circuit_breaker = Some(cb);
         }
         latest.save(conn);
     })
@@ -4554,5 +4591,67 @@ EOF
         assert_eq!(existing_title, "Enriched Full Article");
         assert!(!tomb_exists, "tombstoned tweet must not be resurrected");
         assert!(new_exists, "unseen tweet must be inserted");
+    }
+
+    #[tokio::test]
+    async fn poll_xiaohongshu_feeds_skips_when_circuit_breaker_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::DbPool::open(&dir.path().join("xhs-cb.db")).unwrap();
+
+        let feed_url =
+            "https://www.xiaohongshu.com/user/profile/5a0000000000000000000001".to_string();
+        let feed_url_db = feed_url.clone();
+        let feed_id = db
+            .write(move |conn| {
+                db::set_setting(
+                    conn,
+                    "parsers",
+                    r#"{"xiaohongshu":{"enabled":true,"cookie":"a1=abc; web_session=xyz"}}"#,
+                )
+                .unwrap();
+                let mut xhs_state = parsers::xiaohongshu::XhsState::load(conn);
+                xhs_state.trip_circuit_breaker(
+                    parsers::xiaohongshu::CODE_BLOCKED,
+                    "slider captcha",
+                );
+                xhs_state.save(conn);
+
+                conn.execute(
+                    "INSERT INTO feeds (feed_url, title, source_type) VALUES (?1, 'XHS User', 'xiaohongshu')",
+                    rusqlite::params![feed_url_db],
+                )
+                .unwrap();
+                conn.last_insert_rowid()
+            })
+            .await;
+
+        let rules: Arc<[crate::models::Rule]> = Arc::from(Vec::new());
+        let mut post_effects = Vec::new();
+        let new_articles = poll_xiaohongshu_feeds(
+            &db,
+            None,
+            vec![(feed_id, feed_url, "XHS User".to_string())],
+            false,
+            &rules,
+            &mut post_effects,
+        )
+        .await;
+
+        assert_eq!(new_articles, 0);
+        assert!(post_effects.is_empty());
+        let fetch_error: Option<String> = db
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT fetch_error FROM feeds WHERE id = ?1",
+                    rusqlite::params![feed_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .await;
+        assert!(
+            fetch_error.is_none(),
+            "open circuit breaker must skip polling without recording a fetch error"
+        );
     }
 }

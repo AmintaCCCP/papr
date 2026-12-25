@@ -44,26 +44,61 @@ pub fn is_parser_source_type(source_type: &str) -> bool {
         || source_type == SourceType::Kuaishou.as_str()
 }
 
+/// Default value for Xiaohongshu note-detail fetching: off by default so
+/// routine refreshes stay on profile cards unless the user opts in.
+pub const DEFAULT_XHS_FETCH_DETAILS: bool = false;
+/// Default per-refresh cap on Xiaohongshu note-detail fetches when enabled.
+pub const DEFAULT_XHS_MAX_DETAILS_PER_REFRESH: usize = 3;
+/// Hard upper bound on Xiaohongshu note-detail fetches per refresh cycle.
+pub const MAX_XHS_DETAILS_HARD_CAP: usize = 10;
+
 /// Configuration of one parser, edited by the settings UI inside the `parsers`
 /// blob. Only fields a parser needs are ever written; the rest stay absent.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ParserConfig {
     pub enabled: bool,
     /// X: the `auth_token` session cookie.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
     /// X: the `ct0` CSRF cookie (sent back as `X-CSRF-Token`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ct0: Option<String>,
     /// Xiaohongshu / Kuaishou: the pasted `Cookie` header from a logged-in
     /// browser session. Kuaishou's live-api answers anonymous requests with
     /// the captcha gate, so there the cookie is required; xiaohongshu's SSR
     /// also only serves browser-fingerprinted clients anonymously — the
     /// cookie is the reliable path for both.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cookie: Option<String>,
+    /// Xiaohongshu: whether to fetch full note detail pages in addition to
+    /// profile cards. Defaults to `false` for anti-risk-control safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_details: Option<bool>,
+    /// Xiaohongshu: maximum number of note detail pages fetched in a single
+    /// refresh cycle when `fetch_details` is enabled. Defaults to 3 and is
+    /// clamped to `0..=10`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_details_per_refresh: Option<usize>,
+}
+
+impl ParserConfig {
+    /// Effective Xiaohongshu detail-fetch toggle (defaults to `false`).
+    pub fn effective_fetch_details(&self) -> bool {
+        self.fetch_details.unwrap_or(DEFAULT_XHS_FETCH_DETAILS)
+    }
+
+    /// Effective per-refresh Xiaohongshu detail-fetch cap (defaults to 3,
+    /// clamped to `0..=MAX_XHS_DETAILS_HARD_CAP`).
+    pub fn effective_max_details_per_refresh(&self) -> usize {
+        self.max_details_per_refresh
+            .unwrap_or(DEFAULT_XHS_MAX_DETAILS_PER_REFRESH)
+            .min(MAX_XHS_DETAILS_HARD_CAP)
+    }
 }
 
 /// The whole `parsers` settings blob: one entry per parser id.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ParsersSettings {
     pub x: ParserConfig,
@@ -97,6 +132,49 @@ pub fn load_settings(conn: &Connection) -> ParsersSettings {
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+/// Update only the `cookie` field for `id` inside the persisted `parsers` JSON
+/// blob while preserving all other parsers and fields (including unknown future
+/// keys written by the frontend).
+pub fn set_parser_cookie(
+    conn: &Connection,
+    id: &str,
+    cookie: Option<&str>,
+) -> crate::error::AppResult<()> {
+    let mut root: serde_json::Value = db::get_setting(conn, "parsers")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let root_obj = root
+        .as_object_mut()
+        .expect("root JSON value was normalized to an object");
+    let entry = root_obj
+        .entry(id.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    let entry_obj = entry.as_object_mut().expect("parser entry is an object");
+    match cookie.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(value) => {
+            entry_obj.insert(
+                "cookie".into(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+        None => {
+            entry_obj.remove("cookie");
+        }
+    }
+
+    let serialized = serde_json::to_string(&root)
+        .map_err(|e| crate::error::AppError::other(format!("serialize parsers setting: {e}")))?;
+    db::set_setting(conn, "parsers", &serialized)?;
+    Ok(())
 }
 
 /// `true` when parser `id` is switched on. Unknown ids are always off.
@@ -250,5 +328,83 @@ mod tests {
                 "db list has unknown parser '{id}'"
             );
         }
+    }
+
+    #[test]
+    fn xhs_detail_settings_default_safely_and_deserialize_legacy_blobs() {
+        let conn = conn();
+        // Legacy blob without fetchDetails / maxDetailsPerRefresh must still deserialize.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"cookie":"web_session=abc"}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(&conn);
+        assert!(settings.xiaohongshu.enabled);
+        assert_eq!(
+            settings.xiaohongshu.cookie.as_deref(),
+            Some("web_session=abc")
+        );
+        assert!(!settings.xiaohongshu.effective_fetch_details());
+        assert_eq!(
+            settings.xiaohongshu.effective_max_details_per_refresh(),
+            DEFAULT_XHS_MAX_DETAILS_PER_REFRESH
+        );
+
+        // Explicit values are respected and upper-clamped to MAX_XHS_DETAILS_HARD_CAP.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"fetchDetails":true,"maxDetailsPerRefresh":999}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(&conn);
+        assert!(settings.xiaohongshu.effective_fetch_details());
+        assert_eq!(
+            settings.xiaohongshu.effective_max_details_per_refresh(),
+            MAX_XHS_DETAILS_HARD_CAP
+        );
+
+        // Zero cap is respected.
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"xiaohongshu":{"enabled":true,"fetchDetails":true,"maxDetailsPerRefresh":0}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(&conn);
+        assert_eq!(settings.xiaohongshu.effective_max_details_per_refresh(), 0);
+    }
+
+    #[test]
+    fn set_parser_cookie_preserves_other_parsers_and_fields() {
+        let conn = conn();
+        db::set_setting(
+            &conn,
+            "parsers",
+            r#"{"x":{"enabled":true,"authToken":"t1","ct0":"c1"},"xiaohongshu":{"enabled":true,"fetchDetails":true,"maxDetailsPerRefresh":2,"extraUiFlag":42}}"#,
+        )
+        .unwrap();
+
+        set_parser_cookie(&conn, XIAOHONGSHU, Some(" web_session=xyz; a1=123 ")).unwrap();
+        let settings = load_settings(&conn);
+        assert_eq!(x_credentials(&conn), Some(("t1".into(), "c1".into())));
+        assert!(settings.xiaohongshu.enabled);
+        assert!(settings.xiaohongshu.effective_fetch_details());
+        assert_eq!(settings.xiaohongshu.effective_max_details_per_refresh(), 2);
+        assert_eq!(
+            cookie_credentials(&conn, XIAOHONGSHU).as_deref(),
+            Some("web_session=xyz; a1=123")
+        );
+        // Unknown frontend field survives untouched.
+        let raw = db::get_setting(&conn, "parsers").unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["xiaohongshu"]["extraUiFlag"], 42);
+
+        // Clearing cookie removes only cookie, keeping enabled and settings.
+        set_parser_cookie(&conn, XIAOHONGSHU, None).unwrap();
+        assert!(cookie_credentials(&conn, XIAOHONGSHU).is_none());
+        assert!(parser_enabled(&conn, XIAOHONGSHU));
     }
 }
