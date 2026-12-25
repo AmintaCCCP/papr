@@ -416,6 +416,9 @@ describe("SettingsDialog", () => {
       i18n.t("settings.advanced.translateEngine"),
     );
     expect(container.textContent).toContain(
+      i18n.t("settings.advanced.translateEngineDesc"),
+    );
+    expect(container.textContent).toContain(
       i18n.t("settings.advanced.translateLang"),
     );
 

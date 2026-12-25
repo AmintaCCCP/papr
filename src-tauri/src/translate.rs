@@ -998,6 +998,26 @@ impl EndpointError {
             retry_after: None,
         }
     }
+
+    fn log_summary(&self) -> String {
+        let summary = match &self.error {
+            AppError::Http(err) if err.is_timeout() => "network timeout".to_string(),
+            AppError::Http(err) if err.is_connect() => "network connection failed".to_string(),
+            AppError::Http(_) => "network request failed".to_string(),
+            AppError::Other(msg) => msg
+                .split_once(": ")
+                .map_or(msg.as_str(), |(prefix, _)| prefix)
+                .to_string(),
+            other => other.code_str().to_string(),
+        };
+        summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(160)
+            .collect()
+    }
 }
 
 impl From<reqwest::Error> for EndpointError {
@@ -1136,9 +1156,9 @@ where
                     endpoint.label(),
                     consecutive,
                     applied.as_secs(),
-                    ep_err.error
+                    ep_err.log_summary()
                 );
-                failures.push(format!("{}: {}", endpoint.label(), ep_err.error));
+                failures.push(format!("{}: {}", endpoint.label(), ep_err.log_summary()));
             }
         }
     }
@@ -1151,10 +1171,10 @@ where
             .collect();
         parts.push(format!("skipped: {}", skipped_desc.join(", ")));
     }
-    Err(AppError::other(format!(
-        "All free translation endpoints failed ({})",
-        parts.join("; ")
-    )))
+    Err(AppError::coded_detail(
+        "freeTranslationAllFailed",
+        parts.join("; "),
+    ))
 }
 
 // ── per-engine target language codes ─────────────────────────────────────────
@@ -1185,13 +1205,13 @@ fn bing_code(target: &str) -> &'static str {
 }
 
 /// Map a non-success HTTP response to an [`EndpointError`] naming the engine,
-/// capturing any `Retry-After` backoff hint, and carrying the response body.
+/// capturing any `Retry-After` backoff hint. The response body is deliberately
+/// dropped so upstream content cannot leak into errors or logs.
 async fn http_error(resp: reqwest::Response, engine: &str) -> EndpointError {
     let status = resp.status();
     let retry_after = parse_retry_after(resp.headers(), SystemTime::now());
-    let detail = resp.text().await.unwrap_or_default();
     EndpointError {
-        error: AppError::other(format!("{engine} translate error {status}: {detail}")),
+        error: AppError::other(format!("{engine} translate error {status}")),
         retry_after,
     }
 }
@@ -1272,19 +1292,32 @@ async fn google_request(
         ))
     })?;
     let parsed = parse_google_segments(&v)?;
-    // The endpoint answers one entry per `q`; a shorter or longer response
-    // would silently misalign every following text node.
-    if parsed.len() != batch.len() {
-        return Err(EndpointError::other(format!(
-            "{engine_label} translate error: segment count mismatch"
-        )));
-    }
-    if !batch.is_empty() && parsed.iter().all(|s| s.trim().is_empty()) {
-        return Err(EndpointError::other(format!(
-            "{engine_label} translate error: empty response"
-        )));
-    }
+    validate_translated_segments(batch, &parsed, engine_label)?;
     Ok(parsed)
+}
+
+/// Reject misaligned responses and any empty translation for non-empty source
+/// text so the caller can fail over instead of blanking an article node.
+fn validate_translated_segments<S: AsRef<str>>(
+    sources: &[S],
+    translated: &[String],
+    engine: &str,
+) -> AppResult<()> {
+    if sources.len() != translated.len() {
+        return Err(AppError::other(format!(
+            "{engine} translate error: segment count mismatch"
+        )));
+    }
+    if sources
+        .iter()
+        .zip(translated)
+        .any(|(source, text)| !source.as_ref().trim().is_empty() && text.trim().is_empty())
+    {
+        return Err(AppError::other(format!(
+            "{engine} translate error: empty translation"
+        )));
+    }
+    Ok(())
 }
 
 /// Parse one `translate_a/t` response body into positionally aligned
@@ -1352,8 +1385,7 @@ async fn deepl_segments(
 
 /// Parse one DeepL JSON-RPC `LMT_handle_texts` response body into positionally
 /// aligned translations, verifying segment count alignment and non-missing text
-/// entries so empty or truncated responses never silently overwrite article body
-/// text.
+/// entries. The caller checks each translated entry against its source.
 fn parse_deepl_segments(v: &Value, expected: usize) -> AppResult<Vec<String>> {
     let arr = v
         .pointer("/result/texts")
@@ -1373,9 +1405,6 @@ fn parse_deepl_segments(v: &Value, expected: usize) -> AppResult<Vec<String>> {
                 .ok_or_else(|| AppError::other("DeepL translate error: malformed response"))
         })
         .collect::<AppResult<Vec<_>>>()?;
-    if expected > 0 && parsed.iter().all(|s| s.trim().is_empty()) {
-        return Err(AppError::other("DeepL translate error: empty response"));
-    }
     Ok(parsed)
 }
 
@@ -1428,7 +1457,9 @@ async fn deepl_free_call(
             "DeepL translate error: decoding response failed ({e})"
         ))
     })?;
-    Ok(parse_deepl_segments(&v, cores.len())?)
+    let parsed = parse_deepl_segments(&v, cores.len())?;
+    validate_translated_segments(cores, &parsed, "DeepL")?;
+    Ok(parsed)
 }
 
 // ── Bing / Edge translator (keyless) ─────────────────────────────────────────
@@ -1469,9 +1500,7 @@ async fn bing_segments(
             ))
         })?;
         let parsed = parse_bing_segments(&v, chunk.len())?;
-        if !chunk.is_empty() && parsed.iter().all(|s| s.trim().is_empty()) {
-            return Err(EndpointError::other("Bing translate error: empty response"));
-        }
+        validate_translated_segments(chunk, &parsed, "Bing")?;
         out.extend(parsed);
     }
     Ok(out)
@@ -2014,7 +2043,7 @@ mod tests {
     }
 
     #[test]
-    fn deepl_parser_validates_alignment_and_rejects_empty_or_malformed() {
+    fn deepl_parser_validates_alignment_and_malformed_bodies() {
         let ok = json!({
             "result": {
                 "texts": [
@@ -2023,7 +2052,11 @@ mod tests {
                 ]
             }
         });
-        assert_eq!(parse_deepl_segments(&ok, 2).unwrap(), vec!["你好", "世界"]);
+        let sources = ["one".to_string(), "two".to_string()];
+        assert_eq!(
+            parse_deepl_segments(&ok, sources.len()).unwrap(),
+            vec!["你好", "世界"]
+        );
         assert!(parse_deepl_segments(&json!({"result": {"texts": []}}), 0)
             .unwrap()
             .is_empty());
@@ -2033,8 +2066,44 @@ mod tests {
         assert!(parse_deepl_segments(&ok, 3).is_err());
         // Missing "text" field must error rather than blanking content.
         assert!(parse_deepl_segments(&json!({"result": {"texts": [{}]}}), 1).is_err());
-        // All-empty translations for non-empty request must error.
-        assert!(parse_deepl_segments(&json!({"result": {"texts": [{"text": "   "}]}}), 1).is_err());
+        // Empty output is rejected by the shared non-empty-source check.
+        let empty =
+            parse_deepl_segments(&json!({"result": {"texts": [{"text": "   "}]}}), 1).unwrap();
+        assert!(validate_translated_segments(&sources[..1], &empty, "DeepL").is_err());
+    }
+
+    #[test]
+    fn translated_segment_validation_rejects_empty_output_for_non_empty_source() {
+        let sources = ["one", "two"];
+        assert!(validate_translated_segments(
+            &sources,
+            &["你好".to_string(), "   ".to_string()],
+            "Google"
+        )
+        .is_err());
+        assert!(validate_translated_segments(&sources, &["你好".to_string()], "Google").is_err());
+        assert!(validate_translated_segments(
+            &["one", "   "],
+            &["你好".to_string(), String::new()],
+            "Google"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn endpoint_error_log_summary_redacts_detail_and_truncates() {
+        let redacted = EndpointError {
+            error: AppError::other(format!(
+                "Google translate error 429: {}",
+                "private article text ".repeat(20)
+            )),
+            retry_after: None,
+        };
+        assert_eq!(redacted.log_summary(), "Google translate error 429");
+        assert!(!redacted.log_summary().contains("private article text"));
+
+        let long = EndpointError::other("x".repeat(400));
+        assert_eq!(long.log_summary().chars().count(), 160);
     }
 
     #[test]
@@ -2239,11 +2308,13 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert_eq!(err.code_str(), "freeTranslationAllFailed");
+        assert!(matches!(
+            &err,
+            AppError::CodedDetail("freeTranslationAllFailed", _)
+        ));
         let msg = err.to_string();
-        assert!(
-            msg.contains("All free translation endpoints failed"),
-            "{msg}"
-        );
+        assert!(msg.contains("freeTranslationAllFailed"), "{msg}");
         assert!(msg.contains("Google (googleapis)"), "{msg}");
         assert!(msg.contains("DeepL"), "{msg}");
         assert!(msg.contains("skipped:"), "{msg}");
