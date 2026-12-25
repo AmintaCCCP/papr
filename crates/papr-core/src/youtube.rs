@@ -1,22 +1,94 @@
 //! Native Rust YouTube caption extractor and transcript formatter.
 //!
-//! Fetches a YouTube watch page, parses `ytInitialPlayerResponse` caption
-//! tracks, selects the best available track (preferring manual captions over
-//! auto-generated ASR tracks and matching the user's preferred language),
-//! fetches and parses `timedtext` payloads (JSON3 or XML), groups short cues
-//! into readable timestamped paragraphs, and emits sanitized semantic HTML
-//! ready for `db::set_extracted_html`, FTS5 search, AI summarization, and
-//! jump-to-time playback in the reader.
+//! Fetches player metadata via YouTube's InnerTube multi-client chain
+//! (`ANDROID`, `IOS`, `ANDROID_VR`) with a `watch?v=` HTML fallback, filters
+//! PO-Token-restricted (`exp=xpe`) caption tracks, detects the original audio
+//! language on multi-audio videos, selects the best available track, fetches
+//! and parses `timedtext` payloads (JSON3, WebVTT, `#EXTM3U` HLS-VTT, or
+//! XML/SRV3) with transient-error retries, groups short cues into readable
+//! timestamped paragraphs, and emits sanitized semantic HTML ready for
+//! `db::set_extracted_html`, FTS5 search, AI summarization, and jump-to-time
+//! playback in the reader.
 
 use crate::error::{AppError, AppResult};
 use crate::extraction;
 use crate::ingestion::fetch;
 use crate::sanitize;
-use reqwest::Client;
+use reqwest::header::{CONTENT_TYPE, ORIGIN, USER_AGENT};
+use reqwest::{Client, StatusCode};
 use scraper::{Html, Selector};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::LazyLock;
+use std::time::Duration;
 use url::Url;
+
+const INNERTUBE_PLAYER_ENDPOINT: &str =
+    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const MAX_TRACK_FETCH_RETRIES: usize = 2;
+const RETRY_BASE_DELAY_MS: u64 = 300;
+const MAX_HLS_SEGMENTS: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+struct InnerTubeClient {
+    name: &'static str,
+    version: &'static str,
+    user_agent: &'static str,
+    client_name_header: &'static str,
+    device_make: Option<&'static str>,
+    device_model: Option<&'static str>,
+    os_name: Option<&'static str>,
+    os_version: Option<&'static str>,
+    android_sdk_version: Option<u32>,
+}
+
+const INNERTUBE_CLIENTS: &[InnerTubeClient] = &[
+    InnerTubeClient {
+        name: "ANDROID",
+        version: "20.10.38",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        client_name_header: "3",
+        device_make: None,
+        device_model: None,
+        os_name: Some("Android"),
+        os_version: Some("14"),
+        android_sdk_version: Some(34),
+    },
+    InnerTubeClient {
+        name: "IOS",
+        version: "20.10.4",
+        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        client_name_header: "5",
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+        android_sdk_version: None,
+    },
+    InnerTubeClient {
+        name: "ANDROID_VR",
+        version: "1.60.19",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        client_name_header: "28",
+        device_make: Some("Oculus"),
+        device_model: Some("Quest 3"),
+        os_name: Some("Android"),
+        os_version: Some("12L"),
+        android_sdk_version: Some(32),
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlayabilityStatus {
+    Ok,
+    LoginRequired(Option<String>),
+    Unplayable(Option<String>),
+    LiveStreamOffline(Option<String>),
+    Error(Option<String>),
+    Other {
+        status: String,
+        reason: Option<String>,
+    },
+}
 
 static XML_TEXT_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("text").expect("text selector is valid"));
@@ -109,9 +181,10 @@ pub fn parse_caption_tracks(watch_html: &str) -> Vec<CaptionTrack> {
     extract_tracks_from_inline_array(watch_html).unwrap_or_default()
 }
 
-fn extract_tracks_from_player_response(html: &str) -> Option<Vec<CaptionTrack>> {
+fn extract_player_response_from_html(html: &str) -> Option<Value> {
     const MARKER: &str = "ytInitialPlayerResponse";
     let mut search_from = 0;
+    let mut first_valid: Option<Value> = None;
 
     while let Some(rel) = html[search_from..].find(MARKER) {
         let after_marker = search_from + rel + MARKER.len();
@@ -133,15 +206,253 @@ fn extract_tracks_from_player_response(html: &str) -> Option<Vec<CaptionTrack>> 
         let Ok(val) = serde_json::from_str::<Value>(json_slice) else {
             continue;
         };
-        let Some(arr) = val
+        if val
             .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
             .and_then(Value::as_array)
-        else {
+            .is_some()
+        {
+            return Some(val);
+        }
+        if first_valid.is_none() {
+            first_valid = Some(val);
+        }
+    }
+    first_valid
+}
+
+fn extract_tracks_from_player_response(html: &str) -> Option<Vec<CaptionTrack>> {
+    let val = extract_player_response_from_html(html)?;
+    let arr = val
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)?;
+    Some(parse_track_array(arr))
+}
+
+fn parse_tracks_from_player_response(player_response: &Value) -> Vec<CaptionTrack> {
+    player_response
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+        .map(|arr| parse_track_array(arr))
+        .unwrap_or_default()
+}
+
+fn build_innertube_player_request(video_id: &str, client: &InnerTubeClient) -> Value {
+    let mut client_obj = serde_json::Map::new();
+    client_obj.insert("clientName".into(), json!(client.name));
+    client_obj.insert("clientVersion".into(), json!(client.version));
+    client_obj.insert("hl".into(), json!("en"));
+    client_obj.insert("gl".into(), json!("US"));
+    if let Some(make) = client.device_make {
+        client_obj.insert("deviceMake".into(), json!(make));
+    }
+    if let Some(model) = client.device_model {
+        client_obj.insert("deviceModel".into(), json!(model));
+    }
+    if let Some(os_name) = client.os_name {
+        client_obj.insert("osName".into(), json!(os_name));
+    }
+    if let Some(os_version) = client.os_version {
+        client_obj.insert("osVersion".into(), json!(os_version));
+    }
+    if let Some(sdk) = client.android_sdk_version {
+        client_obj.insert("androidSdkVersion".into(), json!(sdk));
+    }
+
+    json!({
+        "videoId": video_id,
+        "context": {
+            "client": Value::Object(client_obj),
+        },
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    })
+}
+
+fn parse_playability_status(player_response: &Value) -> Option<PlayabilityStatus> {
+    let ps = player_response.get("playabilityStatus")?;
+    let status = ps.get("status").and_then(Value::as_str)?.trim();
+    if status.is_empty() {
+        return None;
+    }
+    let reason = extract_playability_reason(ps);
+    match status {
+        "OK" => Some(PlayabilityStatus::Ok),
+        "LOGIN_REQUIRED" => Some(PlayabilityStatus::LoginRequired(reason)),
+        "UNPLAYABLE" => Some(PlayabilityStatus::Unplayable(reason)),
+        "LIVE_STREAM_OFFLINE" => Some(PlayabilityStatus::LiveStreamOffline(reason)),
+        "ERROR" => Some(PlayabilityStatus::Error(reason)),
+        other => Some(PlayabilityStatus::Other {
+            status: other.to_string(),
+            reason,
+        }),
+    }
+}
+
+fn extract_playability_reason(ps: &Value) -> Option<String> {
+    if let Some(r) = ps.get("reason").and_then(Value::as_str) {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(msg) = ps
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+    {
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    extract_track_name(ps.pointer("/errorScreen/playerErrorMessageRenderer/subreason")).or_else(
+        || extract_track_name(ps.pointer("/errorScreen/playerErrorMessageRenderer/reason")),
+    )
+}
+
+fn format_playability_error(status: &PlayabilityStatus) -> String {
+    match status {
+        PlayabilityStatus::Ok => "youtubeNoCaptions".to_string(),
+        PlayabilityStatus::LoginRequired(Some(reason)) => {
+            format!("YouTube video requires sign-in: {reason}")
+        }
+        PlayabilityStatus::LoginRequired(None) => {
+            "YouTube video requires sign-in to access".to_string()
+        }
+        PlayabilityStatus::Unplayable(Some(reason)) => {
+            format!("YouTube video is unplayable: {reason}")
+        }
+        PlayabilityStatus::Unplayable(None) => "YouTube video is unplayable".to_string(),
+        PlayabilityStatus::LiveStreamOffline(Some(reason)) => {
+            format!("YouTube live stream is offline: {reason}")
+        }
+        PlayabilityStatus::LiveStreamOffline(None) => "YouTube live stream is offline".to_string(),
+        PlayabilityStatus::Error(Some(reason)) => format!("YouTube video unavailable: {reason}"),
+        PlayabilityStatus::Error(None) => "YouTube video unavailable".to_string(),
+        PlayabilityStatus::Other {
+            status,
+            reason: Some(reason),
+        } => format!("YouTube video unavailable ({status}): {reason}"),
+        PlayabilityStatus::Other {
+            status,
+            reason: None,
+        } => format!("YouTube video unavailable ({status})"),
+    }
+}
+
+fn extract_best_thumbnail(player_response: &Value) -> Option<String> {
+    let thumbnails = player_response
+        .pointer("/videoDetails/thumbnail/thumbnails")
+        .and_then(Value::as_array)?;
+
+    thumbnails
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let url = item.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let width = item.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let height = item.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let area = width.saturating_mul(height);
+            Some(((area, width, idx), url.to_string()))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, url)| url)
+}
+
+fn fallback_thumbnail_url(video_id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+}
+
+/// Detect the creator's original audio language from `streamingData` formats
+/// on multi-audio or AI auto-dubbed videos.
+fn extract_original_audio_language(player_response: &Value) -> Option<String> {
+    let mut best: Option<(u8, String)> = None;
+
+    for pointer in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
+        let Some(formats) = player_response.pointer(pointer).and_then(Value::as_array) else {
             continue;
         };
-        return Some(parse_track_array(arr));
+        for fmt in formats {
+            let Some(audio_track) = fmt.get("audioTrack") else {
+                continue;
+            };
+            let is_auto_dubbed = audio_track.get("isAutoDubbed").and_then(Value::as_bool);
+            if is_auto_dubbed == Some(true) {
+                continue;
+            }
+            let id = audio_track
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let Some(lang) = extract_lang_from_audio_track_id(id) else {
+                continue;
+            };
+            let display_name = audio_track
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let audio_is_default = audio_track
+                .get("audioIsDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let has_original_marker =
+                display_name.to_ascii_lowercase().contains("original") || id.ends_with(".4");
+
+            let rank = if has_original_marker {
+                0
+            } else if is_auto_dubbed == Some(false) && audio_is_default {
+                1
+            } else if is_auto_dubbed == Some(false) {
+                2
+            } else if audio_is_default {
+                3
+            } else {
+                continue;
+            };
+
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, lang));
+            }
+        }
     }
-    None
+
+    best.map(|(_, lang)| lang)
+}
+
+fn extract_lang_from_audio_track_id(id: &str) -> Option<String> {
+    let raw = id.split('.').next()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Sanity check: BCP-47 language tags are ASCII alphanumeric + '-' / '_'.
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a timedtext `baseUrl` carries YouTube's `exp=xpe`
+/// experiment flag, which requires a PO-Token and returns an empty 0-byte body
+/// to unauthenticated fetches.
+fn is_po_token_restricted_url(raw_url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(raw_url) {
+        return parsed.query_pairs().any(|(k, v)| {
+            k.eq_ignore_ascii_case("exp")
+                && v.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("xpe"))
+        });
+    }
+    raw_url.to_ascii_lowercase().contains("exp=xpe")
 }
 
 fn extract_tracks_from_inline_array(html: &str) -> Option<Vec<CaptionTrack>> {
@@ -215,7 +526,7 @@ fn parse_track_array(arr: &[Value]) -> Vec<CaptionTrack> {
             continue;
         };
         let base_url = base_url.trim();
-        if base_url.is_empty() {
+        if base_url.is_empty() || is_po_token_restricted_url(base_url) {
             continue;
         }
         let language_code = item
@@ -273,36 +584,73 @@ pub fn select_best_track<'a>(
     tracks: &'a [CaptionTrack],
     preferred_lang: Option<&str>,
 ) -> Option<&'a CaptionTrack> {
+    select_best_track_with_original(tracks, preferred_lang, None)
+}
+
+fn select_best_track_with_original<'a>(
+    tracks: &'a [CaptionTrack],
+    preferred_lang: Option<&str>,
+    original_lang: Option<&str>,
+) -> Option<&'a CaptionTrack> {
     let pref = preferred_lang
+        .map(normalize_lang_tag)
+        .filter(|s| !s.is_empty());
+    let orig = original_lang
         .map(normalize_lang_tag)
         .filter(|s| !s.is_empty());
 
     tracks
         .iter()
         .enumerate()
-        .min_by_key(|(idx, track)| (track_priority(track, pref.as_deref()), *idx))
+        .min_by_key(|(idx, track)| {
+            (
+                track_priority(track, pref.as_deref(), orig.as_deref()),
+                *idx,
+            )
+        })
         .map(|(_, track)| track)
 }
 
-fn track_priority(track: &CaptionTrack, pref: Option<&str>) -> (u8, u8) {
+fn lang_match_rank(track_lang: &str, target_lang: &str) -> Option<u8> {
+    if track_lang == target_lang {
+        return Some(0);
+    }
+    if primary_lang_subtag(track_lang) == primary_lang_subtag(target_lang) {
+        // For Chinese (`zh`), slightly prefer Simplified (`zh-hans` / `zh-cn`)
+        // when the preference is bare `zh`.
+        if target_lang == "zh" && matches!(track_lang, "zh-hans" | "zh-cn") {
+            return Some(1);
+        }
+        return Some(2);
+    }
+    None
+}
+
+fn track_priority(track: &CaptionTrack, pref: Option<&str>, orig: Option<&str>) -> (u8, u8, u8) {
     let auto_rank = if track.is_auto { 1 } else { 0 };
     let lang = normalize_lang_tag(&track.language_code);
-    let lang_rank = match pref {
-        Some(p) if lang == p => 0,
-        Some(p) if primary_lang_subtag(&lang) == primary_lang_subtag(p) => {
-            // For Chinese (`zh`), slightly prefer Simplified (`zh-hans` / `zh-cn`)
-            // when the preference is bare `zh`.
-            if p == "zh" && matches!(lang.as_str(), "zh-hans" | "zh-cn") {
-                1
-            } else {
-                2
-            }
+
+    if let Some(p) = pref {
+        if let Some(sub_rank) = lang_match_rank(&lang, p) {
+            return (0, auto_rank, sub_rank);
         }
-        _ if lang == "en" => 3,
-        _ if primary_lang_subtag(&lang) == "en" => 4,
-        _ => 5,
+    }
+
+    if let Some(o) = orig {
+        if let Some(sub_rank) = lang_match_rank(&lang, o) {
+            return (1, auto_rank, sub_rank);
+        }
+    }
+
+    let fallback_lang_rank = if lang == "en" {
+        0
+    } else if primary_lang_subtag(&lang) == "en" {
+        1
+    } else {
+        2
     };
-    (auto_rank, lang_rank)
+    let tier = if track.is_auto { 3 } else { 2 };
+    (tier, auto_rank, fallback_lang_rank)
 }
 
 fn normalize_lang_tag(tag: &str) -> String {
@@ -718,65 +1066,522 @@ fn with_json3_format(base_url: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// Parse WebVTT caption payloads into timed cues.
+fn parse_vtt_captions(vtt: &str) -> AppResult<Vec<CaptionCue>> {
+    let normalized = vtt.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut cues = Vec::new();
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let first = lines[0];
+        if first.starts_with("WEBVTT")
+            || first.starts_with("NOTE")
+            || first.starts_with("STYLE")
+            || first.starts_with("REGION")
+        {
+            continue;
+        }
+
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((start_ms, end_ms)) = parse_vtt_timestamp_line(lines[ts_idx]) else {
+            continue;
+        };
+        if ts_idx + 1 >= lines.len() {
+            continue;
+        }
+        let raw_text = lines[ts_idx + 1..].join(" ");
+        let stripped = strip_vtt_tags(&raw_text);
+        let cleaned = clean_cue_text(&decode_entities(&stripped));
+        if cleaned.is_empty() {
+            continue;
+        }
+        cues.push(CaptionCue {
+            start_ms,
+            dur_ms: end_ms.saturating_sub(start_ms),
+            text: cleaned,
+        });
+    }
+
+    Ok(cues)
+}
+
+fn parse_vtt_timestamp_line(line: &str) -> Option<(u64, u64)> {
+    let (left, right) = line.split_once("-->")?;
+    let start_token = left.split_whitespace().next()?;
+    let end_token = right.split_whitespace().next()?;
+    let start_ms = parse_vtt_timestamp(start_token)?;
+    let end_ms = parse_vtt_timestamp(end_token)?;
+    Some((start_ms, end_ms))
+}
+
+fn parse_vtt_timestamp(token: &str) -> Option<u64> {
+    let normalized = token.trim().replace(',', ".");
+    let (hms, frac) = match normalized.split_once('.') {
+        Some((h, f)) => (h, f),
+        None => (normalized.as_str(), "0"),
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [m, s] => (0u64, m.parse::<u64>().ok()?, s.parse::<u64>().ok()?),
+        [h, m, s] => (
+            h.parse::<u64>().ok()?,
+            m.parse::<u64>().ok()?,
+            s.parse::<u64>().ok()?,
+        ),
+        _ => return None,
+    };
+    let ms = match frac.len() {
+        0 => 0,
+        1 => frac.parse::<u64>().ok()? * 100,
+        2 => frac.parse::<u64>().ok()? * 10,
+        _ => frac[..3].parse::<u64>().ok()?,
+    };
+    Some(
+        hours
+            .saturating_mul(3_600_000)
+            .saturating_add(minutes.saturating_mul(60_000))
+            .saturating_add(seconds.saturating_mul(1_000))
+            .saturating_add(ms),
+    )
+}
+
+fn strip_vtt_tags(input: &str) -> String {
+    if !input.contains('<') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parse an `#EXTM3U` HLS playlist and resolve up to `MAX_HLS_SEGMENTS` media
+/// segment URLs against `base_url`.
+fn parse_hls_playlist_urls(playlist: &str, base_url: &str) -> Vec<String> {
+    let base = Url::parse(base_url).ok();
+    let mut urls = Vec::new();
+    for line in playlist.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let resolved = if let Some(ref b) = base {
+            b.join(trimmed)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        };
+        urls.push(resolved);
+        if urls.len() >= MAX_HLS_SEGMENTS {
+            break;
+        }
+    }
+    urls
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn is_retryable_error(err: &AppError) -> bool {
+    match err {
+        AppError::Http(e) => {
+            if let Some(status) = e.status() {
+                is_retryable_status(status)
+            } else {
+                e.is_timeout() || e.is_connect()
+            }
+        }
+        _ => false,
+    }
+}
+
+async fn fetch_innertube_player(
+    http: &Client,
+    endpoint: &str,
+    client: &InnerTubeClient,
+    video_id: &str,
+) -> AppResult<Value> {
+    let body = build_innertube_player_request(video_id, client);
+    let resp = http
+        .post(endpoint)
+        .header(USER_AGENT, client.user_agent)
+        .header(CONTENT_TYPE, "application/json")
+        .header("X-YouTube-Client-Name", client.client_name_header)
+        .header("X-YouTube-Client-Version", client.version)
+        .header(ORIGIN, "https://www.youtube.com")
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    let bytes = fetch::read_capped(resp).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::other(format!("youtube innertube json parse: {e}")))
+}
+
+async fn fetch_text_with_retry(
+    http: &Client,
+    url: &str,
+    max_retries: usize,
+    base_delay_ms: u64,
+) -> AppResult<String> {
+    let mut last_err: Option<AppError> = None;
+
+    for attempt in 0..=max_retries {
+        match fetch::get(http, url).await {
+            Ok((bytes, ct, _)) => {
+                let text = fetch::decode_html(&bytes, ct.as_deref());
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+                if attempt == max_retries {
+                    return Ok(text);
+                }
+                log::debug!(
+                    "youtube track fetch returned empty body (attempt {}/{}) for {}",
+                    attempt + 1,
+                    max_retries + 1,
+                    url
+                );
+            }
+            Err(err) => {
+                let retryable = is_retryable_error(&err);
+                if !retryable || attempt == max_retries {
+                    return Err(err);
+                }
+                log::debug!(
+                    "youtube track fetch transient error (attempt {}/{}): {}",
+                    attempt + 1,
+                    max_retries + 1,
+                    err
+                );
+                last_err = Some(err);
+            }
+        }
+
+        let backoff_ms = base_delay_ms.saturating_mul(1u64 << attempt);
+        if backoff_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| AppError::code("youtubeNoCaptions")))
+}
+
 /// Fetch a YouTube video's best available caption track and return sanitized
 /// transcript HTML along with an optional lead image URL.
 ///
-/// Returns `AppError::code("youtubeNoCaptions")` when the video has no caption
-/// tracks or the fetched track contains no usable cues.
+/// Tries YouTube's InnerTube multi-client chain (`ANDROID`, `IOS`, `ANDROID_VR`)
+/// first, then falls back to scraping the `watch?v=` HTML page. Returns
+/// `AppError::code("youtubeNoCaptions")` when the video is playable but has no
+/// usable captions, or `AppError::other(...)` with the playability reason when
+/// the video is explicitly unplayable (e.g. login required, offline live stream,
+/// or unavailable).
 pub async fn fetch_and_extract_transcript(
     http: &Client,
     url: &str,
     preferred_lang: Option<&str>,
 ) -> AppResult<(String, Option<String>)> {
-    let target = watch_url(url);
-    let (bytes, ct, final_url) = fetch::get(http, &target).await?;
-    let watch_html = fetch::decode_html(&bytes, ct.as_deref());
-    let lead_image = extraction::lead_image(&watch_html, &final_url);
-
-    let tracks = parse_caption_tracks(&watch_html);
-    let Some(track) = select_best_track(&tracks, preferred_lang) else {
-        return Err(AppError::code("youtubeNoCaptions"));
-    };
-
-    let cues = fetch_track_cues(http, &track.base_url).await?;
-    let paragraphs = group_cues_into_paragraphs(&cues);
-    if paragraphs.is_empty() {
-        return Err(AppError::code("youtubeNoCaptions"));
-    }
-
-    let html = render_transcript_html(&paragraphs);
-    Ok((html, lead_image))
+    fetch_and_extract_transcript_with_endpoints(
+        http,
+        url,
+        preferred_lang,
+        INNERTUBE_PLAYER_ENDPOINT,
+        None,
+        RETRY_BASE_DELAY_MS,
+    )
+    .await
 }
 
-async fn fetch_track_cues(http: &Client, base_url: &str) -> AppResult<Vec<CaptionCue>> {
-    if let Some(json3_url) = with_json3_format(base_url) {
-        if let Ok((bytes, ct, _)) = fetch::get(http, &json3_url).await {
-            let body = fetch::decode_html(&bytes, ct.as_deref());
-            let trimmed = body.trim();
-            if trimmed.starts_with('{') {
-                if let Ok(cues) = parse_json3_captions(trimmed) {
-                    if !cues.is_empty() {
-                        return Ok(cues);
+async fn fetch_and_extract_transcript_with_endpoints(
+    http: &Client,
+    url: &str,
+    preferred_lang: Option<&str>,
+    innertube_endpoint: &str,
+    watch_fallback_override: Option<&str>,
+    retry_base_delay_ms: u64,
+) -> AppResult<(String, Option<String>)> {
+    let video_id = extract_video_id(url);
+    let mut lead_image: Option<String> = None;
+    let mut original_audio_lang: Option<String> = None;
+    let mut saw_playable = false;
+    let mut playability_failure: Option<PlayabilityStatus> = None;
+
+    if let Some(ref vid) = video_id {
+        for client in INNERTUBE_CLIENTS {
+            let player_response =
+                match fetch_innertube_player(http, innertube_endpoint, client, vid).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::debug!(
+                            "youtube innertube {} failed for {}: {}",
+                            client.name,
+                            vid,
+                            e
+                        );
+                        continue;
+                    }
+                };
+
+            if lead_image.is_none() {
+                lead_image = extract_best_thumbnail(&player_response);
+            }
+            if original_audio_lang.is_none() {
+                original_audio_lang = extract_original_audio_language(&player_response);
+            }
+
+            if let Some(status) = parse_playability_status(&player_response) {
+                match status {
+                    PlayabilityStatus::Ok => saw_playable = true,
+                    other => {
+                        if playability_failure.is_none() {
+                            playability_failure = Some(other);
+                        }
                     }
                 }
-            } else if trimmed.starts_with('<') {
-                if let Ok(cues) = parse_xml_captions(trimmed) {
-                    if !cues.is_empty() {
-                        return Ok(cues);
+            }
+
+            let tracks = parse_tracks_from_player_response(&player_response);
+            let Some(track) = select_best_track_with_original(
+                &tracks,
+                preferred_lang,
+                original_audio_lang.as_deref(),
+            ) else {
+                continue;
+            };
+
+            match fetch_track_cues_with_backoff(http, &track.base_url, retry_base_delay_ms).await {
+                Ok(cues) => {
+                    let paragraphs = group_cues_into_paragraphs(&cues);
+                    if !paragraphs.is_empty() {
+                        let html = render_transcript_html(&paragraphs);
+                        let image = lead_image.or_else(|| Some(fallback_thumbnail_url(vid)));
+                        return Ok((html, image));
                     }
+                }
+                Err(e) => {
+                    log::debug!(
+                        "youtube track fetch failed for client {} on {}: {}",
+                        client.name,
+                        vid,
+                        e
+                    );
                 }
             }
         }
     }
 
-    let (bytes, ct, _) = fetch::get(http, base_url).await?;
-    let body = fetch::decode_html(&bytes, ct.as_deref());
-    let trimmed = body.trim();
-    if trimmed.starts_with('{') {
-        parse_json3_captions(trimmed)
+    // Fallback to watch page HTML scraping.
+    let target = if let Some(override_url) = watch_fallback_override {
+        override_url.to_string()
+    } else if let Some(ref vid) = video_id {
+        format!("https://www.youtube.com/watch?v={vid}&hl=en")
     } else {
-        parse_xml_captions(trimmed)
+        watch_url(url)
+    };
+
+    let watch_result = fetch::get(http, &target).await;
+    match watch_result {
+        Ok((bytes, ct, final_url)) => {
+            let watch_html = fetch::decode_html(&bytes, ct.as_deref());
+            if let Some(player_response) = extract_player_response_from_html(&watch_html) {
+                if lead_image.is_none() {
+                    lead_image = extract_best_thumbnail(&player_response);
+                }
+                if original_audio_lang.is_none() {
+                    original_audio_lang = extract_original_audio_language(&player_response);
+                }
+                if let Some(status) = parse_playability_status(&player_response) {
+                    match status {
+                        PlayabilityStatus::Ok => saw_playable = true,
+                        other => {
+                            if playability_failure.is_none() {
+                                playability_failure = Some(other);
+                            }
+                        }
+                    }
+                }
+            }
+            if lead_image.is_none() {
+                lead_image = extraction::lead_image(&watch_html, &final_url);
+            }
+            if lead_image.is_none() {
+                if let Some(ref vid) = video_id {
+                    lead_image = Some(fallback_thumbnail_url(vid));
+                }
+            }
+
+            let tracks = parse_caption_tracks(&watch_html);
+            if let Some(track) = select_best_track_with_original(
+                &tracks,
+                preferred_lang,
+                original_audio_lang.as_deref(),
+            ) {
+                let cues =
+                    fetch_track_cues_with_backoff(http, &track.base_url, retry_base_delay_ms)
+                        .await?;
+                let paragraphs = group_cues_into_paragraphs(&cues);
+                if !paragraphs.is_empty() {
+                    let html = render_transcript_html(&paragraphs);
+                    return Ok((html, lead_image));
+                }
+            }
+        }
+        Err(watch_err) => {
+            if !saw_playable {
+                if let Some(ref status) = playability_failure {
+                    return Err(AppError::other(format_playability_error(status)));
+                }
+            }
+            return Err(watch_err);
+        }
     }
+
+    if !saw_playable {
+        if let Some(ref status) = playability_failure {
+            return Err(AppError::other(format_playability_error(status)));
+        }
+    }
+
+    Err(AppError::code("youtubeNoCaptions"))
+}
+
+async fn fetch_track_cues_with_backoff(
+    http: &Client,
+    base_url: &str,
+    retry_base_delay_ms: u64,
+) -> AppResult<Vec<CaptionCue>> {
+    if let Some(json3_url) = with_json3_format(base_url) {
+        if let Ok(body) = fetch_text_with_retry(
+            http,
+            &json3_url,
+            MAX_TRACK_FETCH_RETRIES,
+            retry_base_delay_ms,
+        )
+        .await
+        {
+            if let Ok(cues) =
+                parse_caption_body(http, &json3_url, &body, retry_base_delay_ms, 0).await
+            {
+                if !cues.is_empty() {
+                    return Ok(cues);
+                }
+            }
+        }
+    }
+
+    let body =
+        fetch_text_with_retry(http, base_url, MAX_TRACK_FETCH_RETRIES, retry_base_delay_ms).await?;
+    parse_caption_body(http, base_url, &body, retry_base_delay_ms, 0).await
+}
+
+async fn parse_caption_body(
+    http: &Client,
+    source_url: &str,
+    body: &str,
+    retry_base_delay_ms: u64,
+    hls_depth: u8,
+) -> AppResult<Vec<CaptionCue>> {
+    let trimmed = body.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with("#EXTM3U") {
+        return fetch_hls_vtt_cues(http, source_url, trimmed, retry_base_delay_ms, hls_depth).await;
+    }
+    if trimmed.starts_with('{') {
+        return parse_json3_captions(trimmed);
+    }
+    if trimmed.starts_with("WEBVTT") {
+        return parse_vtt_captions(trimmed);
+    }
+    parse_xml_captions(trimmed)
+}
+
+async fn fetch_hls_vtt_cues(
+    http: &Client,
+    playlist_url: &str,
+    playlist_body: &str,
+    retry_base_delay_ms: u64,
+    hls_depth: u8,
+) -> AppResult<Vec<CaptionCue>> {
+    let segment_urls = parse_hls_playlist_urls(playlist_body, playlist_url);
+    if segment_urls.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut all_cues: Vec<CaptionCue> = Vec::new();
+    for seg_url in segment_urls {
+        let seg_body = match fetch_text_with_retry(
+            http,
+            &seg_url,
+            MAX_TRACK_FETCH_RETRIES,
+            retry_base_delay_ms,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                log::debug!("youtube HLS segment fetch failed for {}: {}", seg_url, e);
+                continue;
+            }
+        };
+        let seg_trimmed = seg_body.trim_start_matches('\u{feff}').trim();
+        if seg_trimmed.starts_with("#EXTM3U") {
+            if hls_depth < 1 {
+                if let Ok(nested) = Box::pin(fetch_hls_vtt_cues(
+                    http,
+                    &seg_url,
+                    seg_trimmed,
+                    retry_base_delay_ms,
+                    hls_depth + 1,
+                ))
+                .await
+                {
+                    if !nested.is_empty() {
+                        return Ok(nested);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let seg_cues = if seg_trimmed.starts_with('{') {
+            parse_json3_captions(seg_trimmed).unwrap_or_default()
+        } else if seg_trimmed.starts_with('<') {
+            parse_xml_captions(seg_trimmed).unwrap_or_default()
+        } else {
+            parse_vtt_captions(seg_trimmed).unwrap_or_default()
+        };
+
+        for cue in seg_cues {
+            let is_dup = all_cues
+                .last()
+                .is_some_and(|prev| prev.start_ms == cue.start_ms && prev.text == cue.text);
+            if !is_dup {
+                all_cues.push(cue);
+            }
+        }
+    }
+
+    Ok(all_cues)
 }
 
 #[cfg(test)]
@@ -1307,5 +2112,637 @@ mod tests {
         assert_eq!(dur_paragraphs[1].text, "No punctuation yet");
         assert_eq!(dur_paragraphs[2].start_sec, 95);
         assert_eq!(dur_paragraphs[2].text, "Forced break");
+    }
+
+    #[test]
+    fn builds_innertube_player_requests_for_all_clients() {
+        assert_eq!(INNERTUBE_CLIENTS.len(), 3);
+        let names: Vec<&str> = INNERTUBE_CLIENTS.iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["ANDROID", "IOS", "ANDROID_VR"]);
+
+        for client in INNERTUBE_CLIENTS {
+            let body = build_innertube_player_request("dQw4w9WgXcQ", client);
+            assert_eq!(body["videoId"], "dQw4w9WgXcQ");
+            assert_eq!(body["context"]["client"]["clientName"], client.name);
+            assert_eq!(body["context"]["client"]["clientVersion"], client.version);
+            assert_eq!(body["context"]["client"]["hl"], "en");
+            assert_eq!(body["contentCheckOk"], true);
+            assert_eq!(body["racyCheckOk"], true);
+        }
+
+        let ios_body = build_innertube_player_request("dQw4w9WgXcQ", &INNERTUBE_CLIENTS[1]);
+        assert_eq!(ios_body["context"]["client"]["deviceMake"], "Apple");
+        assert!(ios_body["context"]["client"]
+            .get("androidSdkVersion")
+            .is_none());
+
+        let android_body = build_innertube_player_request("dQw4w9WgXcQ", &INNERTUBE_CLIENTS[0]);
+        assert_eq!(android_body["context"]["client"]["androidSdkVersion"], 34);
+    }
+
+    #[test]
+    fn parses_playability_status_variants_and_formats_errors() {
+        let ok = json!({"playabilityStatus": {"status": "OK"}});
+        assert_eq!(parse_playability_status(&ok), Some(PlayabilityStatus::Ok));
+
+        let login = json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm your age"
+            }
+        });
+        let login_status = parse_playability_status(&login).unwrap();
+        assert_eq!(
+            login_status,
+            PlayabilityStatus::LoginRequired(Some("Sign in to confirm your age".into()))
+        );
+        assert!(format_playability_error(&login_status).contains("Sign in to confirm your age"));
+
+        let unplayable = json!({
+            "playabilityStatus": {
+                "status": "UNPLAYABLE",
+                "messages": ["Join this channel to get access to members-only content."]
+            }
+        });
+        let unplayable_status = parse_playability_status(&unplayable).unwrap();
+        assert_eq!(
+            unplayable_status,
+            PlayabilityStatus::Unplayable(Some(
+                "Join this channel to get access to members-only content.".into()
+            ))
+        );
+        assert!(format_playability_error(&unplayable_status).contains("members-only"));
+
+        let offline = json!({
+            "playabilityStatus": {
+                "status": "LIVE_STREAM_OFFLINE",
+                "errorScreen": {
+                    "playerErrorMessageRenderer": {
+                        "subreason": {"simpleText": "Premieres in 2 hours"}
+                    }
+                }
+            }
+        });
+        let offline_status = parse_playability_status(&offline).unwrap();
+        assert_eq!(
+            offline_status,
+            PlayabilityStatus::LiveStreamOffline(Some("Premieres in 2 hours".into()))
+        );
+        assert!(format_playability_error(&offline_status).contains("Premieres in 2 hours"));
+
+        let error = json!({
+            "playabilityStatus": {
+                "status": "ERROR",
+                "reason": "Video unavailable"
+            }
+        });
+        let err_status = parse_playability_status(&error).unwrap();
+        assert_eq!(
+            err_status,
+            PlayabilityStatus::Error(Some("Video unavailable".into()))
+        );
+        assert!(format_playability_error(&err_status).contains("Video unavailable"));
+    }
+
+    #[test]
+    fn extracts_highest_resolution_thumbnail_and_fallback() {
+        let resp = json!({
+            "videoDetails": {
+                "thumbnail": {
+                    "thumbnails": [
+                        {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg", "width": 120, "height": 90},
+                        {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg", "width": 1280, "height": 720},
+                        {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "width": 480, "height": 360}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            extract_best_thumbnail(&resp).as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg")
+        );
+        assert_eq!(extract_best_thumbnail(&json!({})), None);
+        assert_eq!(
+            fallback_thumbnail_url("dQw4w9WgXcQ"),
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        );
+    }
+
+    #[test]
+    fn filters_po_token_restricted_exp_xpe_tracks() {
+        assert!(is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=abc&lang=en&exp=xpe"
+        ));
+        assert!(is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=abc&exp=foo,xpe,bar&lang=en"
+        ));
+        assert!(!is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=abc&lang=en&exp=other"
+        ));
+        assert!(!is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=abc&lang=en"
+        ));
+
+        let html = r#"<script>var ytInitialPlayerResponse = {"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[
+            {"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=en&exp=xpe","languageCode":"en","vssId":".en"},
+            {"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=ja&exp=other,xpe","languageCode":"ja","vssId":".ja"},
+            {"baseUrl":"https://www.youtube.com/api/timedtext?v=abc&lang=en","languageCode":"en","vssId":"a.en","kind":"asr"}
+        ]}}};</script>"#;
+        let tracks = parse_caption_tracks(html);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0].base_url,
+            "https://www.youtube.com/api/timedtext?v=abc&lang=en"
+        );
+        assert!(tracks[0].is_auto);
+    }
+
+    #[test]
+    fn detects_original_audio_language_and_prioritizes_original_track() {
+        let player_resp = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "mimeType": "audio/mp4",
+                        "audioTrack": {
+                            "id": "en-US.10",
+                            "displayName": "English (US) (auto-dubbed)",
+                            "audioIsDefault": true,
+                            "isAutoDubbed": true
+                        }
+                    },
+                    {
+                        "mimeType": "audio/mp4",
+                        "audioTrack": {
+                            "id": "ja.4",
+                            "displayName": "Japanese original",
+                            "audioIsDefault": false,
+                            "isAutoDubbed": false
+                        }
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_original_audio_language(&player_resp).as_deref(),
+            Some("ja")
+        );
+
+        let tracks = vec![
+            CaptionTrack {
+                base_url: "https://yt/manual-en".into(),
+                language_code: "en".into(),
+                is_auto: false,
+                name: Some("English".into()),
+            },
+            CaptionTrack {
+                base_url: "https://yt/auto-ja".into(),
+                language_code: "ja".into(),
+                is_auto: true,
+                name: Some("Japanese (auto)".into()),
+            },
+            CaptionTrack {
+                base_url: "https://yt/manual-ja".into(),
+                language_code: "ja".into(),
+                is_auto: false,
+                name: Some("Japanese".into()),
+            },
+        ];
+
+        // Without preferred_lang, chooses manual original audio track (`ja`) over English.
+        assert_eq!(
+            select_best_track_with_original(&tracks, None, Some("ja")).map(|t| t.base_url.as_str()),
+            Some("https://yt/manual-ja")
+        );
+
+        // When only auto original track exists alongside dubbed English manual,
+        // still chooses original audio track (`auto-ja`) when preferred_lang is absent.
+        let tracks_auto_orig = vec![
+            CaptionTrack {
+                base_url: "https://yt/manual-en".into(),
+                language_code: "en".into(),
+                is_auto: false,
+                name: Some("English".into()),
+            },
+            CaptionTrack {
+                base_url: "https://yt/auto-ja".into(),
+                language_code: "ja".into(),
+                is_auto: true,
+                name: Some("Japanese (auto)".into()),
+            },
+        ];
+        assert_eq!(
+            select_best_track_with_original(&tracks_auto_orig, None, Some("ja"))
+                .map(|t| t.base_url.as_str()),
+            Some("https://yt/auto-ja")
+        );
+
+        // Explicit preferred_lang still overrides original audio language.
+        assert_eq!(
+            select_best_track_with_original(&tracks, Some("en"), Some("ja"))
+                .map(|t| t.base_url.as_str()),
+            Some("https://yt/manual-en")
+        );
+    }
+
+    #[test]
+    fn parses_webvtt_and_hls_playlist_with_segment_cap() {
+        let vtt = "\u{feff}WEBVTT\nKind: captions\nLanguage: en\n\nNOTE ignore this --> comment\n\n1\n00:00:01.250 --> 00:00:03.750 align:start position:0%\n<c>Hello</c> <00:00:02.000><c>Tom &amp; Jerry</c>\n\n01:02.500 --> 01:05.000\nSecond cue\nline two\n";
+        let cues = parse_vtt_captions(vtt).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_ms, 1250);
+        assert_eq!(cues[0].dur_ms, 2500);
+        assert_eq!(cues[0].text, "Hello Tom & Jerry");
+        assert_eq!(cues[1].start_ms, 62_500);
+        assert_eq!(cues[1].dur_ms, 2500);
+        assert_eq!(cues[1].text, "Second cue line two");
+
+        let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+        for i in 0..(MAX_HLS_SEGMENTS + 20) {
+            playlist.push_str(&format!("#EXTINF:5.0,\nseg_{i}.vtt\n"));
+        }
+        let urls = parse_hls_playlist_urls(&playlist, "https://cdn.example.com/hls/index.m3u8");
+        assert_eq!(urls.len(), MAX_HLS_SEGMENTS);
+        assert_eq!(urls[0], "https://cdn.example.com/hls/seg_0.vtt");
+        assert_eq!(
+            urls[MAX_HLS_SEGMENTS - 1],
+            format!(
+                "https://cdn.example.com/hls/seg_{}.vtt",
+                MAX_HLS_SEGMENTS - 1
+            )
+        );
+    }
+
+    #[test]
+    fn classifies_retryable_http_statuses() {
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_retryable_status(StatusCode::OK));
+        assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_status(StatusCode::FORBIDDEN));
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn innertube_multi_client_fallback_watch_fallback_and_playability_errors() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Scenario 1: ANDROID fails with 500, IOS returns only exp=xpe track,
+        // ANDROID_VR returns valid original-audio Japanese track + thumbnail.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _guard = fetch::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+        let seen_clients: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clients_srv = Arc::clone(&seen_clients);
+        let base_srv = base.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_clients_srv = Arc::clone(&seen_clients_srv);
+                let base_srv = base_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let (status, ct, body) = if path.starts_with("/youtubei/v1/player") {
+                        let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let parsed: Value = serde_json::from_str(req_body).unwrap_or_default();
+                        let client_name = parsed
+                            .pointer("/context/client/clientName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        seen_clients_srv.lock().unwrap().push(client_name.clone());
+
+                        match client_name.as_str() {
+                            "ANDROID" => ("500 Internal Server Error", "text/plain", "err".to_string()),
+                            "IOS" => (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "playabilityStatus": {"status": "OK"},
+                                    "captions": {
+                                        "playerCaptionsTracklistRenderer": {
+                                            "captionTracks": [
+                                                {
+                                                    "baseUrl": format!("{base_srv}/timedtext?lang=en&exp=xpe"),
+                                                    "languageCode": "en",
+                                                    "vssId": ".en"
+                                                }
+                                            ]
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            "ANDROID_VR" => (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "playabilityStatus": {"status": "OK"},
+                                    "videoDetails": {
+                                        "thumbnail": {
+                                            "thumbnails": [
+                                                {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "width": 480, "height": 360},
+                                                {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg", "width": 1280, "height": 720}
+                                            ]
+                                        }
+                                    },
+                                    "streamingData": {
+                                        "adaptiveFormats": [
+                                            {
+                                                "audioTrack": {
+                                                    "id": "ja.4",
+                                                    "displayName": "Japanese original",
+                                                    "isAutoDubbed": false
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "captions": {
+                                        "playerCaptionsTracklistRenderer": {
+                                            "captionTracks": [
+                                                {
+                                                    "baseUrl": format!("{base_srv}/timedtext?lang=en"),
+                                                    "languageCode": "en",
+                                                    "vssId": ".en"
+                                                },
+                                                {
+                                                    "baseUrl": format!("{base_srv}/timedtext?lang=ja"),
+                                                    "languageCode": "ja",
+                                                    "vssId": ".ja"
+                                                }
+                                            ]
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            _ => ("404 Not Found", "text/plain", "unknown".to_string()),
+                        }
+                    } else if path.contains("lang=ja") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"events":[{"tStartMs":4000,"dDurationMs":2000,"segs":[{"utf8":"原声日文字幕"}]}]}"#
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"events":[{"tStartMs":4000,"dDurationMs":2000,"segs":[{"utf8":"Dubbed English"}]}]}"#
+                                .to_string(),
+                        )
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = fetch::build_client(10, "none");
+        let (html, image) = fetch_and_extract_transcript_with_endpoints(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            None,
+            &format!("{base}/youtubei/v1/player?prettyPrint=false"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ&hl=en")),
+            1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *seen_clients.lock().unwrap(),
+            vec!["ANDROID", "IOS", "ANDROID_VR"]
+        );
+        assert!(html.contains("原声日文字幕"), "{html}");
+        assert_eq!(
+            image.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg")
+        );
+
+        // Scenario 2: All InnerTube clients return LOGIN_REQUIRED and watch HTML has no captions.
+        let unplayable_base = spawn_mock_http(vec![
+            (
+                "/youtubei/v1/player".into(),
+                "application/json".into(),
+                json!({
+                    "playabilityStatus": {
+                        "status": "LOGIN_REQUIRED",
+                        "reason": "Sign in to confirm you're not a bot"
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "/watch".into(),
+                "text/html; charset=utf-8".into(),
+                "<html><body>consent wall</body></html>".into(),
+            ),
+        ])
+        .await;
+
+        let err = fetch_and_extract_transcript_with_endpoints(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{unplayable_base}/youtubei/v1/player?prettyPrint=false"),
+            Some(&format!("{unplayable_base}/watch?v=dQw4w9WgXcQ&hl=en")),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code_str(), "other");
+        assert!(
+            err.to_string()
+                .contains("Sign in to confirm you're not a bot"),
+            "{err}"
+        );
+
+        // Scenario 3: All InnerTube clients return empty tracks -> falls back to watch HTML
+        // and uses hqdefault.jpg fallback when neither InnerTube nor watch HTML supplies a thumbnail.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = listener.local_addr().unwrap();
+        let _fb_guard = fetch::allow_test_loopback_addr(fb_addr);
+        let fb_base = format!("http://{fb_addr}");
+        let fb_base_srv = fb_base.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fb_base_srv = fb_base_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = if path.starts_with("/youtubei/v1/player") {
+                        (
+                            "application/json",
+                            json!({"playabilityStatus": {"status": "OK"}}).to_string(),
+                        )
+                    } else if path.starts_with("/watch") {
+                        (
+                            "text/html; charset=utf-8",
+                            format!(
+                                r#"<html><body><script>var ytInitialPlayerResponse = {{"captions":{{"playerCaptionsTracklistRenderer":{{"captionTracks":[{{"baseUrl":"{fb_base_srv}/timedtext?v=fb","languageCode":"en","vssId":".en"}}]}}}}}};</script></body></html>"#
+                            ),
+                        )
+                    } else {
+                        (
+                            "application/xml; charset=utf-8",
+                            r#"<transcript><text start="2.0" dur="3.0">Watch fallback cue.</text></transcript>"#
+                                .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (fb_html, fb_image) = fetch_and_extract_transcript_with_endpoints(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{fb_base}/youtubei/v1/player?prettyPrint=false"),
+            Some(&format!("{fb_base}/watch?v=dQw4w9WgXcQ&hl=en")),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(fb_html.contains("Watch fallback cue."), "{fb_html}");
+        assert_eq!(
+            fb_image.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_track_cues_retries_on_429_5xx_empty_and_parses_hls_vtt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _guard = fetch::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+
+        let json3_hits = Arc::new(AtomicUsize::new(0));
+        let raw_hits = Arc::new(AtomicUsize::new(0));
+        let seg1_hits = Arc::new(AtomicUsize::new(0));
+
+        let json3_hits_srv = Arc::clone(&json3_hits);
+        let raw_hits_srv = Arc::clone(&raw_hits);
+        let seg1_hits_srv = Arc::clone(&seg1_hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let json3_hits_srv = Arc::clone(&json3_hits_srv);
+                let raw_hits_srv = Arc::clone(&raw_hits_srv);
+                let seg1_hits_srv = Arc::clone(&seg1_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, ct, body): (&str, &str, &str) = if path.contains("fmt=json3") {
+                        let hit = json3_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        match hit {
+                            0 => ("429 Too Many Requests", "text/plain", "rate limited"),
+                            1 => ("503 Service Unavailable", "text/plain", "busy"),
+                            _ => ("200 OK", "application/json", ""),
+                        }
+                    } else if path.starts_with("/timedtext") {
+                        let hit = raw_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        if hit == 0 {
+                            // First attempt returns 200 empty body -> triggers retry.
+                            ("200 OK", "text/plain", "   ")
+                        } else {
+                            (
+                                "200 OK",
+                                "application/vnd.apple.mpegurl",
+                                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\n/hls/seg1.vtt\n#EXTINF:5.0,\n/hls/seg2.vtt\n",
+                            )
+                        }
+                    } else if path == "/hls/seg1.vtt" {
+                        let hit = seg1_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        if hit == 0 {
+                            ("503 Service Unavailable", "text/plain", "retry me")
+                        } else {
+                            (
+                                "200 OK",
+                                "text/vtt",
+                                "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nFirst HLS cue.\n",
+                            )
+                        }
+                    } else if path == "/hls/seg2.vtt" {
+                        (
+                            "200 OK",
+                            "text/vtt",
+                            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nFirst HLS cue.\n\n00:00:06.000 --> 00:00:08.500\nSecond HLS cue.\n",
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", "not found")
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = fetch::build_client(10, "none");
+        let cues = fetch_track_cues_with_backoff(&http, &format!("{base}/timedtext?v=abc"), 1)
+            .await
+            .unwrap();
+
+        assert_eq!(json3_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(raw_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(seg1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_ms, 1000);
+        assert_eq!(cues[0].text, "First HLS cue.");
+        assert_eq!(cues[1].start_ms, 6000);
+        assert_eq!(cues[1].text, "Second HLS cue.");
     }
 }
