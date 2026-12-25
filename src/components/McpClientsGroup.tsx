@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { errorText } from "../lib/errors";
+import { errorText, persistedErrorText } from "../lib/errors";
 import type {
   McpClientId,
   McpClientStatus,
@@ -293,7 +293,8 @@ export default function McpClientsGroup() {
       setPortInput(String(next.port));
       setPortTouched(false);
       void qc.invalidateQueries({ queryKey: ["mcp-status"] });
-    } catch {
+    } catch (err) {
+      setFeedback({ kind: "error", message: errorText(err) });
       void qc.invalidateQueries({ queryKey: ["mcp-http-status"] });
     } finally {
       setHttpBusy(false);
@@ -525,7 +526,7 @@ export default function McpClientsGroup() {
           >
             <Icon name="alert" size={14} />
             <div className="mcp-http-error-body">
-              <span>{httpLastError}</span>
+              <span>{persistedErrorText(httpLastError, t)}</span>
               <span className="mcp-http-error-hint">
                 {t("settings.integrations.mcp.httpErrorHint")}
               </span>
@@ -575,7 +576,9 @@ export default function McpClientsGroup() {
                   {metaText}
                 </div>
                 {client.configError && (
-                  <div className="mcp-client-error">{client.configError}</div>
+                  <div className="mcp-client-error">
+                    {persistedErrorText(client.configError, t)}
+                  </div>
                 )}
               </div>
 

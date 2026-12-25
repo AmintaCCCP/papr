@@ -705,7 +705,7 @@ impl ArticleContext {
         let (markdown, description) =
             tauri::async_runtime::spawn_blocking(move || derive_body(&html))
                 .await
-                .map_err(|e| AppError::other(format!("article context task: {e}")))?;
+                .map_err(|e| AppError::coded_detail("integrationTaskFailed", e.to_string()))?;
         Ok(Self {
             title: non_empty(&article.title).unwrap_or_else(|| url.clone()),
             author: article.author.clone().unwrap_or_default(),
@@ -987,13 +987,11 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Read a response body, aborting past `MAX_RESPONSE_BYTES`.
 async fn read_body_capped(mut resp: reqwest::Response) -> AppResult<String> {
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| AppError::other(describe_reqwest_error(&e)))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        AppError::coded_detail("integrationRequestFailed", describe_reqwest_error(&e))
+    })? {
         if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(AppError::other("response too large"));
+            return Err(AppError::code("integrationResponseTooLarge"));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -1025,17 +1023,19 @@ fn response_snippet(body: &str) -> String {
 /// Send a request, cap the read, and turn a non-2xx into an error carrying
 /// the status and a short server-message snippet.
 async fn finish(req: reqwest::RequestBuilder) -> AppResult<String> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AppError::other(describe_reqwest_error(&e)))?;
+    let resp = req.send().await.map_err(|e| {
+        AppError::coded_detail("integrationRequestFailed", describe_reqwest_error(&e))
+    })?;
     let status = resp.status();
     let body = read_body_capped(resp).await?;
     if !status.is_success() {
-        return Err(AppError::other(format!(
-            "HTTP {status}: {}",
-            response_snippet(&body)
-        )));
+        let snippet = response_snippet(&body);
+        let detail = if snippet.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
+        return Err(AppError::coded_detail("integrationHttpFailed", detail));
     }
     Ok(body)
 }
@@ -1245,7 +1245,7 @@ async fn outline(
             .await?;
             parse_json(&body)
                 .and_then(|v| outline_collection_id(&v, collection))
-                .ok_or_else(|| AppError::other("could not resolve the Outline collection name"))?
+                .ok_or_else(|| AppError::code("outlineCollectionNotFound"))?
         }
     };
 
@@ -1305,7 +1305,9 @@ async fn readeck(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| AppError::other(describe_reqwest_error(&e)))?;
+        .map_err(|e| {
+            AppError::coded_detail("integrationRequestFailed", describe_reqwest_error(&e))
+        })?;
     let location = resp
         .headers()
         .get(LOCATION)
@@ -1314,10 +1316,13 @@ async fn readeck(
     let status = resp.status();
     let body = read_body_capped(resp).await?;
     if !status.is_success() {
-        return Err(AppError::other(format!(
-            "HTTP {status}: {}",
-            response_snippet(&body)
-        )));
+        let snippet = response_snippet(&body);
+        let detail = if snippet.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
+        return Err(AppError::coded_detail("integrationHttpFailed", detail));
     }
     Ok(location)
 }
@@ -1374,12 +1379,9 @@ async fn zotero(
     // Zotero answers 200 even when individual items fail — the write
     // endpoint reports them in the response's `failed` object. Anything but
     // a parseable response counts as a failed send too.
-    let value =
-        parse_json(&body).ok_or_else(|| AppError::other("Zotero returned a non-JSON response"))?;
+    let value = parse_json(&body).ok_or_else(|| AppError::code("zoteroInvalidResponse"))?;
     if let Some(message) = zotero_failure(&value) {
-        return Err(AppError::other(format!(
-            "Zotero rejected the item: {message}"
-        )));
+        return Err(AppError::coded_detail("zoteroRejected", message));
     }
     Ok(None)
 }
@@ -1422,11 +1424,11 @@ async fn obsidian(
             .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()))
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::AlreadyExists => AppError::code("obsidianNoteExists"),
-                _ => AppError::other(format!("could not write the note: {e}")),
+                _ => AppError::coded_detail("obsidianNoteWriteFailed", e.to_string()),
             })
     })
     .await
-    .map_err(|e| AppError::other(format!("note task: {e}")))??;
+    .map_err(|e| AppError::coded_detail("integrationTaskFailed", e.to_string()))??;
     Ok(None)
 }
 
@@ -1498,7 +1500,7 @@ pub async fn export_highlights_obsidian(
         write_obsidian_highlights_file(std::path::Path::new(&vault_path), &filename, &content)
     })
     .await
-    .map_err(|e| AppError::other(format!("export highlights task: {e}")))?
+    .map_err(|e| AppError::coded_detail("integrationTaskFailed", e.to_string()))?
 }
 
 fn write_obsidian_highlights_file(
@@ -1507,9 +1509,7 @@ fn write_obsidian_highlights_file(
     content: &str,
 ) -> AppResult<String> {
     if vault.as_os_str().is_empty() || !vault.is_dir() {
-        return Err(AppError::other(
-            "Obsidian vault path is not a valid directory",
-        ));
+        return Err(AppError::code("obsidianInvalidVault"));
     }
     let raw_stem = filename.strip_suffix(".md").unwrap_or(filename);
     let sanitized = obsidian_note_stem(raw_stem, "Papr Highlights");
@@ -1534,7 +1534,12 @@ fn write_obsidian_highlights_file(
     match try_create(&first_name) {
         Ok(()) => return Ok(first_name),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(AppError::other(format!("could not write the note: {e}"))),
+        Err(e) => {
+            return Err(AppError::coded_detail(
+                "obsidianNoteWriteFailed",
+                e.to_string(),
+            ))
+        }
     }
 
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
@@ -1542,7 +1547,12 @@ fn write_obsidian_highlights_file(
     match try_create(&stamped_name) {
         Ok(()) => return Ok(stamped_name),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(AppError::other(format!("could not write the note: {e}"))),
+        Err(e) => {
+            return Err(AppError::coded_detail(
+                "obsidianNoteWriteFailed",
+                e.to_string(),
+            ))
+        }
     }
 
     for n in 2..=100 {
@@ -1550,7 +1560,12 @@ fn write_obsidian_highlights_file(
         match try_create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(AppError::other(format!("could not write the note: {e}"))),
+            Err(e) => {
+                return Err(AppError::coded_detail(
+                    "obsidianNoteWriteFailed",
+                    e.to_string(),
+                ))
+            }
         }
     }
 
@@ -2620,7 +2635,7 @@ fn classify_notion_http_error(status: reqwest::StatusCode) -> AppError {
         429 => AppError::code("notionRateLimited"),
         400 | 422 => AppError::code("notionInvalidRequest"),
         500..=599 => AppError::code("notionServerError"),
-        _ => AppError::code("notionFailed"),
+        _ => AppError::coded_detail("notionFailed", format!("HTTP {}", status.as_u16())),
     }
 }
 
@@ -2648,7 +2663,7 @@ async fn notion_api_request(
             } else if e.is_connect() {
                 AppError::code("notionUnreachable")
             } else {
-                AppError::code("notionFailed")
+                AppError::coded_detail("notionFailed", describe_reqwest_error(&e))
             }
         })?;
         let status = resp.status();
@@ -3227,9 +3242,10 @@ async fn send_custom_webhook(
             (Ok(n), Ok(v)) => req.header(n, v),
             // Same policy as `header` above: report the header, not its value.
             _ => {
-                return Err(AppError::other(format!(
-                    "invalid header name or value: {name}"
-                )))
+                return Err(AppError::coded_detail(
+                    "integrationInvalidHeader",
+                    name.as_str(),
+                ))
             }
         };
     }
@@ -3300,7 +3316,7 @@ fn url_scheme(
     }
     app.opener()
         .open_url(url, None::<&str>)
-        .map_err(|e| AppError::other(format!("could not open the URL: {e}")))?;
+        .map_err(|e| AppError::coded_detail("externalUrlOpenFailed", e.to_string()))?;
     Ok(None)
 }
 
