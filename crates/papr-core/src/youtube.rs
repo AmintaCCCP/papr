@@ -1763,6 +1763,10 @@ async fn fetch_innertube_player(
 /// `Cookie` header only when `auth` is provided and every request goes to an
 /// exact YouTube host ([`can_send_youtube_auth_to_url`]). Falls back to
 /// [`fetch::get`] when unauthenticated or the URL is not admitted.
+///
+/// Callers passing `auth` should supply a jar-less client
+/// ([`fetch::build_client_no_cookies`] / [`fetch::build_client_no_cookies_from_settings`])
+/// so response `Set-Cookie` headers are not stored and replayed anonymously.
 async fn get_youtube_url(
     http: &Client,
     url: &str,
@@ -1813,6 +1817,10 @@ async fn get_youtube_url(
 /// Fetch a YouTube page (e.g. `@handle` / `/c/` / `/user/` channel page for
 /// channel ID resolution), retrying with `auth` if the anonymous fetch fails
 /// with an auth/bot wall or yields no recognizable channel markup.
+///
+/// Callers passing `auth` should supply a jar-less client
+/// ([`fetch::build_client_no_cookies_from_settings`]) so rotated session
+/// cookies never enter the shared cookie jar.
 pub async fn fetch_youtube_page_with_auth(
     http: &Client,
     page_url: &str,
@@ -1986,6 +1994,10 @@ pub async fn fetch_and_extract_transcript(
 /// If the authenticated retry is still rejected with a login/bot error, returns
 /// `youtubeAuthInvalid` instead of looping. [`ExtractedTranscript::auth_used`]
 /// reports whether the session is what produced a successful result.
+///
+/// Callers passing `auth` should supply a jar-less client
+/// ([`fetch::build_client_no_cookies_from_settings`]) so rotated session
+/// cookies never enter the shared cookie jar.
 pub async fn fetch_and_extract_transcript_with_auth(
     http: &Client,
     url: &str,
@@ -4606,5 +4618,195 @@ mod tests {
             ),
             "SAPISIDHASH 1769000000_bd8ee5b0eb915560535469bdf7fc120f51d94d8a"
         );
+    }
+
+    #[tokio::test]
+    async fn authed_response_cookies_do_not_reach_later_anonymous_requests() {
+        let (base, reqs) = auth_mock_server(|_, req| {
+            if req.starts_with("GET /authed") {
+                (
+                    "200 OK",
+                    "text/html",
+                    "<html>a</html>".into(),
+                    Some("Set-Cookie: SIDCC=rotated; Path=/\r\n".into()),
+                )
+            } else {
+                ("200 OK", "text/html", "<html>b</html>".into(), None)
+            }
+        })
+        .await;
+        let anon_http = fetch::build_client(10, "none");
+        let authed_http = fetch::build_client_no_cookies(10, "none");
+        get_youtube_url(
+            &authed_http,
+            &format!("{base}/authed"),
+            Some(&test_auth_session()),
+        )
+        .await
+        .unwrap();
+        get_youtube_url(&authed_http, &format!("{base}/anon-same"), None)
+            .await
+            .unwrap();
+        get_youtube_url(&anon_http, &format!("{base}/anon"), None)
+            .await
+            .unwrap();
+        for path in ["GET /anon-same", "GET /anon"] {
+            let anon = reqs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.starts_with(path))
+                .cloned()
+                .unwrap();
+            assert!(
+                request_header(&anon, "cookie").is_none(),
+                "anonymous request ({path}) leaked cookie from authenticated response: {anon}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_session_context_is_byte_identical_to_anonymous() {
+        let (base, reqs) = auth_mock_server(|_, _| {
+            (
+                "200 OK",
+                "application/json",
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#.to_string(),
+                None,
+            )
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let non_session = YoutubeAuthContext::from_cookie_entries(
+            [(Some(".youtube.com"), "PREF", "hl=en")],
+            None,
+        )
+        .unwrap();
+        assert!(!non_session.has_auth_session());
+
+        let anon_err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let anon_reqs = std::mem::take(&mut *reqs.lock().unwrap());
+
+        let non_session_err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&non_session),
+        )
+        .await
+        .unwrap_err();
+        let non_session_reqs = std::mem::take(&mut *reqs.lock().unwrap());
+
+        assert_eq!(anon_err.code_str(), CODE_SIGN_IN_REQUIRED);
+        assert_eq!(non_session_err.code_str(), CODE_SIGN_IN_REQUIRED);
+        assert_eq!(anon_reqs.len(), non_session_reqs.len());
+        assert!(!anon_reqs.is_empty());
+        for req in anon_reqs.iter().chain(non_session_reqs.iter()) {
+            assert!(request_header(req, "cookie").is_none(), "{req}");
+            assert!(request_header(req, "authorization").is_none(), "{req}");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_innertube_request_is_consistent() {
+        let (base, reqs) = auth_mock_server(|_, req| {
+            let body = if request_header(req, "authorization")
+                .is_some_and(|v| v.starts_with("SAPISIDHASH "))
+            {
+                r#"{"playabilityStatus":{"status":"OK"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[]}}}"#
+            } else {
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#
+            };
+            ("200 OK", "application/json", body.to_string(), None)
+        })
+        .await;
+        let http = fetch::build_client_no_cookies(10, "none");
+        let _ = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&test_auth_session()),
+        )
+        .await;
+
+        let reqs = reqs.lock().unwrap();
+        let authed = reqs
+            .iter()
+            .find(|r| {
+                r.starts_with("POST /youtubei/v1/player")
+                    && request_header(r, "authorization")
+                        .is_some_and(|v| v.starts_with("SAPISIDHASH "))
+            })
+            .unwrap_or_else(|| panic!("no authenticated WEB innertube request: {reqs:?}"));
+        let (_, body) = authed.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        let client_version = json["context"]["client"]["clientVersion"].as_str().unwrap();
+
+        assert_eq!(request_header(authed, "x-youtube-client-name"), Some("1"));
+        assert_eq!(
+            request_header(authed, "x-youtube-client-version"),
+            Some("2.20250312.04.00")
+        );
+        assert_eq!(client_version, "2.20250312.04.00");
+        assert_eq!(json["context"]["client"]["clientName"], "WEB");
+        assert_eq!(
+            request_header(authed, "origin"),
+            Some("https://www.youtube.com")
+        );
+        assert_eq!(
+            request_header(authed, "x-origin"),
+            Some("https://www.youtube.com")
+        );
+        assert_eq!(request_header(authed, "x-goog-authuser"), Some("0"));
+    }
+
+    #[test]
+    fn youtube_or_google_cookie_domain_rejects_lookalikes() {
+        for allowed in [
+            ".youtube.com",
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            ".google.com",
+            "google.com",
+            "accounts.google.com",
+        ] {
+            assert!(
+                is_youtube_or_google_cookie_domain(Some(allowed)),
+                "{allowed} should be allowed"
+            );
+        }
+        for rejected in [
+            "youtube.com.evil.tld",
+            "xyoutube.com",
+            "notyoutube.com",
+            "google.company",
+            "youtube.com.",
+            ".youtube.com.",
+            "google.com.",
+            "",
+        ] {
+            assert!(
+                !is_youtube_or_google_cookie_domain(Some(rejected)),
+                "{rejected} should be rejected"
+            );
+        }
+        assert!(!is_youtube_or_google_cookie_domain(None));
     }
 }

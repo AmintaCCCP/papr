@@ -360,8 +360,15 @@ pub async fn add_feed(
             Normalized::Feed { url, source_type } => (url, Some(source_type)),
             Normalized::NeedsYoutubeResolution { page_url } => {
                 let auth = crate::platform_auth::extract_youtube_auth_context(&app);
-                let html = youtube::fetch_youtube_page_with_auth(&client, &page_url, auth.as_ref())
-                    .await?;
+                // Jar-less client with matching proxy/TLS/timeout settings so
+                // rotated `Set-Cookie` headers never enter the shared jar.
+                let yt_client = state
+                    .db
+                    .read(fetch::build_client_no_cookies_from_settings)
+                    .await;
+                let html =
+                    youtube::fetch_youtube_page_with_auth(&yt_client, &page_url, auth.as_ref())
+                        .await?;
                 let channel_id = sources::extract_channel_id(&html)
                     .ok_or_else(|| AppError::code("youtubeChannelNotFound"))?;
                 (
@@ -2741,8 +2748,14 @@ async fn extract_fulltext_with_options(
     } else if is_youtube {
         let url = url.ok_or_else(|| AppError::code("noArticleUrl"))?;
         let auth = app.and_then(crate::platform_auth::extract_youtube_auth_context);
+        // Jar-less client with matching proxy/TLS/timeout settings so rotated
+        // `Set-Cookie` headers never enter the shared jar.
+        let yt_client = state
+            .db
+            .read(fetch::build_client_no_cookies_from_settings)
+            .await;
         match youtube::fetch_and_extract_transcript_with_auth(
-            &http,
+            &yt_client,
             &url,
             preferred_lang.as_deref(),
             auth.as_ref(),

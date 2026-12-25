@@ -161,13 +161,23 @@ pub(crate) fn parse_validated_proxy(raw: &str) -> Option<reqwest::Proxy> {
 /// (honour `HTTP(S)_PROXY` env vars), `"none"` (bypass all proxies), or an
 /// explicit proxy URL.
 pub fn build_client(timeout_secs: u64, proxy: &str) -> Client {
-    build_client_inner(timeout_secs.clamp(5, 300), proxy)
+    build_client_inner(timeout_secs.clamp(5, 300), proxy, true)
 }
 
-fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
+/// Build an HTTP client with the same proxy, TLS, redirect, and timeout
+/// settings as [`build_client`], but with **no cookie jar**.
+///
+/// Use this for authenticated requests (e.g. YouTube session fetches) so
+/// response `Set-Cookie` headers are never persisted into the shared client's
+/// jar and replayed on later anonymous requests.
+pub fn build_client_no_cookies(timeout_secs: u64, proxy: &str) -> Client {
+    build_client_inner(timeout_secs.clamp(5, 300), proxy, false)
+}
+
+fn build_client_inner(timeout_secs: u64, proxy: &str, cookie_store: bool) -> Client {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
-        .cookie_store(true)
+        .cookie_store(cookie_store)
         .redirect(reqwest::redirect::Policy::none())
         // rustls, not the platform TLS stack (native-tls → Security.framework
         // on macOS): several feed hosts drop or reject Security.framework's
@@ -219,6 +229,18 @@ pub fn build_client_from_settings(conn: &Connection) -> Client {
     build_client(timeout, &proxy)
 }
 
+/// Build a jar-less HTTP client from the persisted network settings (matching
+/// proxy, TLS, redirect, and timeout configuration of
+/// [`build_client_from_settings`]).
+pub fn build_client_no_cookies_from_settings(conn: &Connection) -> Client {
+    let timeout = db::setting_parsed::<u64>(conn, "net_timeout_sec", 30);
+    let proxy = db::get_setting(conn, "net_proxy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+    build_client_no_cookies(timeout, &proxy)
+}
+
 /// Build the client for large engine downloads: the user's proxy settings
 /// (a release archive may well be behind the same network that needs the
 /// proxy), but a far longer whole-request budget than the feed client's
@@ -230,7 +252,7 @@ pub fn build_download_client(conn: &Connection) -> Client {
         .ok()
         .flatten()
         .unwrap_or_else(|| "system".to_string());
-    build_client_inner(30 * 60, &proxy)
+    build_client_inner(30 * 60, &proxy, true)
 }
 
 /// Build the client the browser-flavor built-in parsers (xiaohongshu,
