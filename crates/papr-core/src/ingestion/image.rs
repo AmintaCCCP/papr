@@ -570,6 +570,8 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/secret.png",
             "http://198.18.0.1/secret.png",
+            "http://[fc00::1]/secret.png",
+            "http://metadata.google.internal/computeMetadata/v1/",
         ] {
             assert!(
                 fetch_public_image_bytes_with_client(&client, bad, None)
