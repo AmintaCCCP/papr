@@ -22,7 +22,7 @@
     <div id="app" class="app-shell">
       <!-- Category / Feed Drawer -->
       <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
-      <aside id="drawer" class="drawer" aria-hidden="true">
+      <aside id="drawer" class="drawer" role="dialog" aria-modal="true" aria-label="Categories" aria-hidden="true" inert>
         <div class="drawer-header">
           <div class="drawer-brand">
             <img src="/icon-128.png" alt="Papr" class="brand-icon" />
@@ -37,7 +37,7 @@
       <section id="list-view" class="view active">
         <header class="top-bar">
           <button id="menu-btn" class="icon-btn" aria-label="Categories">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <line x1="3" y1="6" x2="21" y2="6" />
               <line x1="3" y1="12" x2="21" y2="12" />
               <line x1="3" y1="18" x2="21" y2="18" />
@@ -45,31 +45,31 @@
           </button>
           <button id="title-cat-btn" class="top-title-btn">
             <span id="current-category-title">Papr</span>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
               <polyline points="6 9 12 15 18 9" />
             </svg>
           </button>
           <div class="top-actions">
-            <button id="unread-filter-btn" class="icon-btn" title="Unread only">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <button id="unread-filter-btn" class="icon-btn" title="Unread only" aria-pressed="false">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />
                 <circle cx="12" cy="12" r="3" fill="currentColor" />
               </svg>
             </button>
             <button id="mark-all-btn" class="icon-btn" title="Mark all read">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="20 6 9 17 4 12" />
               </svg>
             </button>
             <button id="sync-btn" class="icon-btn" title="Sync">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="23 4 23 10 17 10" />
                 <polyline points="1 20 1 14 7 14" />
                 <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
               </svg>
             </button>
             <button id="dedup-btn" class="icon-btn" title="AI dedup">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7z" />
                 <path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" />
                 <path d="M4.5 14l.6 1.6 1.6.6-1.6.6-.6 1.6-.6-1.6L2.3 16l1.6-.6z" />
@@ -79,7 +79,7 @@
         </header>
 
         <div class="search-wrap">
-          <input id="search-input" type="search" class="search-input" placeholder="Search articles..." />
+          <input id="search-input" type="search" class="search-input" placeholder="Search articles..." aria-label="Search articles" />
         </div>
 
         <div id="list-connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
@@ -88,7 +88,7 @@
           <button type="button" class="connection-retry-btn"></button>
         </div>
 
-        <div id="dedup-bar" class="dedup-bar hidden">
+        <div id="dedup-bar" class="dedup-bar hidden" role="status" aria-live="polite">
           <span id="dedup-status" class="dedup-status"></span>
           <button id="dedup-cancel-btn" class="dedup-cancel" type="button"></button>
         </div>
@@ -100,7 +100,7 @@
       <section id="briefing-view" class="view briefing-view">
         <header class="top-bar">
           <button id="briefing-back-btn" class="icon-btn back-btn" aria-label="Back">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 18 9 12 15 6" />
             </svg>
           </button>
@@ -112,12 +112,12 @@
           <button type="button" class="connection-retry-btn"></button>
         </div>
         <div class="briefing-controls">
-          <div id="briefing-days" class="briefing-days" role="group">
+          <div id="briefing-days" class="briefing-days" role="group" aria-label="Time range">
             <button type="button" data-days="1" class="active"></button>
             <button type="button" data-days="3"></button>
             <button type="button" data-days="7"></button>
           </div>
-          <select id="briefing-scope" class="briefing-scope"></select>
+          <select id="briefing-scope" class="briefing-scope" aria-label="Briefing scope"></select>
           <button id="briefing-generate" type="button" class="briefing-generate"></button>
         </div>
         <div id="briefing-history" class="briefing-history hidden"></div>
@@ -128,7 +128,7 @@
       <section id="highlights-view" class="view highlights-view">
         <header class="top-bar">
           <button id="highlights-back-btn" class="icon-btn back-btn" aria-label="Back">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 18 9 12 15 6" />
             </svg>
           </button>
@@ -146,20 +146,20 @@
       <section id="reader-view" class="view">
         <header class="top-bar reader-top-bar">
           <button id="back-btn" class="icon-btn back-btn" aria-label="Back">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 18 9 12 15 6" />
             </svg>
           </button>
           <div id="reader-feed-name" class="reader-feed-name"></div>
           <div class="top-actions">
             <button id="reader-typo-btn" class="icon-btn reader-typo-btn" title="Reading appearance" aria-label="Reading appearance" aria-haspopup="dialog" aria-expanded="false">Aa</button>
-            <button id="reader-read-btn" class="icon-btn" title="Toggle read">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <button id="reader-read-btn" class="icon-btn" title="Toggle read" aria-pressed="false">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <circle cx="12" cy="12" r="8" />
               </svg>
             </button>
             <button id="reader-fulltext-btn" class="icon-btn" title="Extract full text">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                 <polyline points="14 2 14 8 20 8" />
                 <line x1="8" y1="13" x2="16" y2="13" />
@@ -213,12 +213,12 @@
           <!-- Prev / next article: outer columns of the bar (list edges
                disable). They keep their ids for updateReaderNav(). -->
           <button id="reader-prev-btn" class="reader-nav-btn is-prev" aria-label="Previous article" disabled>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 18 9 12 15 6" />
             </svg>
           </button>
           <button id="btn-translate" class="bar-btn">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 8l6 6" />
               <path d="M4 14l6-6 2-3" />
               <path d="M2 5h12" />
@@ -229,19 +229,19 @@
             <span data-i18n="translate">翻译</span>
           </button>
           <button id="btn-summarize" class="bar-btn">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3l1.9 5.8L20 10.7l-6.1 1.9L12 18.4l-1.9-5.8L4 10.7l6.1-1.9z" />
             </svg>
             <span data-i18n="summarize">总结</span>
           </button>
           <button id="btn-star" class="bar-btn">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
             </svg>
             <span data-i18n="star">收藏</span>
           </button>
           <button id="btn-more" class="bar-btn" aria-haspopup="dialog" aria-expanded="false">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" />
               <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
               <circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" />
@@ -249,7 +249,7 @@
             <span data-i18n="more">更多</span>
           </button>
           <button id="reader-next-btn" class="reader-nav-btn is-next" aria-label="Next article" disabled>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="9 18 15 12 9 6" />
             </svg>
           </button>
@@ -283,7 +283,7 @@
               class="podcast-mini-art-fallback"
               aria-hidden="true"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
                 <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
               </svg>
@@ -296,6 +296,7 @@
               class="podcast-mini-btn"
               type="button"
               aria-label="Play"
+              aria-pressed="false"
             ></button>
             <button
               id="podcast-mini-close"
@@ -303,7 +304,7 @@
               type="button"
               aria-label="Close"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
                 <line x1="18" y1="6" x2="6" y2="18" />
                 <line x1="6" y1="6" x2="18" y2="18" />
               </svg>
@@ -332,29 +333,29 @@
         <div class="typo-sheet-body">
           <div class="typo-group">
             <div class="typo-row-head"><span id="typo-font-label">字体</span></div>
-            <div id="typo-font-pills" class="typo-pills" role="radiogroup">
-              <button type="button" class="typo-pill" data-font="serif">衬线</button>
-              <button type="button" class="typo-pill" data-font="sans">无衬线</button>
-              <button type="button" class="typo-pill" data-font="mono">等宽</button>
+            <div id="typo-font-pills" class="typo-pills" role="radiogroup" aria-labelledby="typo-font-label">
+              <button type="button" class="typo-pill" role="radio" aria-checked="true" tabindex="0" data-font="serif">衬线</button>
+              <button type="button" class="typo-pill" role="radio" aria-checked="false" tabindex="-1" data-font="sans">无衬线</button>
+              <button type="button" class="typo-pill" role="radio" aria-checked="false" tabindex="-1" data-font="mono">等宽</button>
             </div>
           </div>
           <label class="typo-group">
             <span class="typo-row-head"><span id="typo-size-label">字号</span><span id="typo-size-val" class="typo-val">17px</span></span>
-            <input id="typo-size-range" class="typo-range" type="range" min="14" max="24" step="1" value="17" />
+            <input id="typo-size-range" class="typo-range" type="range" min="14" max="24" step="1" value="17" aria-labelledby="typo-size-label" />
           </label>
           <label class="typo-group">
             <span class="typo-row-head"><span id="typo-leading-label">行高</span><span id="typo-leading-val" class="typo-val">165%</span></span>
-            <input id="typo-leading-range" class="typo-range" type="range" min="130" max="200" step="5" value="165" />
+            <input id="typo-leading-range" class="typo-range" type="range" min="130" max="200" step="5" value="165" aria-labelledby="typo-leading-label" />
           </label>
           <label class="typo-group">
             <span class="typo-row-head"><span id="typo-gap-label">段间距</span><span id="typo-gap-val" class="typo-val">1.05em</span></span>
-            <input id="typo-gap-range" class="typo-range" type="range" min="60" max="200" step="5" value="105" />
+            <input id="typo-gap-range" class="typo-range" type="range" min="60" max="200" step="5" value="105" aria-labelledby="typo-gap-label" />
           </label>
           <div class="typo-group">
             <div class="typo-row-head"><span id="typo-align-label">对齐方式</span></div>
-            <div id="typo-align-pills" class="typo-pills typo-pills-2" role="radiogroup">
-              <button type="button" class="typo-pill" data-align="left">左对齐</button>
-              <button type="button" class="typo-pill" data-align="justify">两端对齐</button>
+            <div id="typo-align-pills" class="typo-pills typo-pills-2" role="radiogroup" aria-labelledby="typo-align-label">
+              <button type="button" class="typo-pill" role="radio" aria-checked="true" tabindex="0" data-align="left">左对齐</button>
+              <button type="button" class="typo-pill" role="radio" aria-checked="false" tabindex="-1" data-align="justify">两端对齐</button>
             </div>
           </div>
         </div>
@@ -404,7 +405,7 @@
       </div>
 
       <!-- Toast -->
-      <div id="toast" class="toast hidden"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     </div>
     <script src="/app.js"></script>
   </body>
