@@ -50,6 +50,8 @@ import type {
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
+  PlatformAuthStatus,
+  PlatformId,
   PlaybackPosition,
   PodcastAsrConfig,
   PodcastAsrConfigInput,
@@ -189,6 +191,81 @@ export const openYoutubeSignin = () => invoke<void>("open_youtube_signin");
  *  YouTube/Google session cookie. */
 export const getYoutubeAuthStatus = () =>
   invoke<boolean>("get_youtube_auth_status");
+
+// ── unified platform auth (Xiaohongshu / YouTube) ──
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function defaultPlatformAuthStatus(
+  platform: PlatformId,
+): PlatformAuthStatus {
+  return {
+    platform,
+    signedIn: false,
+    circuitOpen: false,
+    needsReauth: false,
+    errorCode: null,
+    reason: null,
+    trippedAt: null,
+    cookieUpdatedAt: null,
+    recommendAltAccount: platform === "xiaohongshu",
+  };
+}
+
+/** Open (or focus) the in-app Xiaohongshu sign-in / captcha verification window
+ *  sharing Papr's persistent WebView cookie store. */
+export const openXiaohongshuSignin = (targetUrl?: string | null) => {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("open_xiaohongshu_signin", {
+    targetUrl: targetUrl ?? null,
+  });
+};
+
+/** Query the current auth and circuit-breaker status for one platform. */
+export const getPlatformAuthStatus = (platform: PlatformId) => {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(defaultPlatformAuthStatus(platform));
+  }
+  return invoke<PlatformAuthStatus>("get_platform_auth_status", { platform });
+};
+
+/** Query auth and circuit-breaker statuses for all managed platforms. */
+export const listPlatformAuthStatuses = () => {
+  if (!isTauriRuntime()) {
+    return Promise.resolve([
+      defaultPlatformAuthStatus("xiaohongshu"),
+      defaultPlatformAuthStatus("youtube"),
+    ]);
+  }
+  return invoke<PlatformAuthStatus[]>("list_platform_auth_statuses");
+};
+
+/** Clear stored platform auth credentials / re-auth flags. */
+export const clearPlatformAuth = (platform: PlatformId) => {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(defaultPlatformAuthStatus(platform));
+  }
+  return invoke<PlatformAuthStatus>("clear_platform_auth", { platform });
+};
+
+/** Manually reset a platform's circuit breaker / re-auth pause state. */
+export const resetPlatformCircuitBreaker = (platform: PlatformId) => {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(defaultPlatformAuthStatus(platform));
+  }
+  return invoke<PlatformAuthStatus>("reset_platform_circuit_breaker", {
+    platform,
+  });
+};
+
+/** Explicitly sync cookies from Papr's shared WebView cookie store. */
+export const syncPlatformCookies = (platform: PlatformId) => {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(defaultPlatformAuthStatus(platform));
+  }
+  return invoke<PlatformAuthStatus>("sync_platform_cookies", { platform });
+};
 
 // ── feeds ──
 export const listFeeds = () => invoke<Feed[]>("list_feeds");

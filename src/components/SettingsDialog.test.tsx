@@ -13,6 +13,7 @@ import type { CloudSyncStatus } from "../api";
 import i18n from "../i18n";
 import { useToasts } from "../toast";
 import type {
+  PlatformAuthStatus,
   WebxtractEngineStatus,
   WebxtractEngineUpdateInfo,
 } from "../types";
@@ -151,6 +152,73 @@ const h = vi.hoisted(() => {
       domainsUploaded: 1,
       changesApplied: 3,
     })),
+    listPlatformAuthStatuses: vi.fn(
+      async (): Promise<PlatformAuthStatus[]> => [
+        {
+          platform: "xiaohongshu",
+          signedIn: false,
+          circuitOpen: false,
+          needsReauth: false,
+          errorCode: null,
+          reason: null,
+          trippedAt: null,
+          cookieUpdatedAt: null,
+          recommendAltAccount: true,
+        },
+        {
+          platform: "youtube",
+          signedIn: false,
+          circuitOpen: false,
+          needsReauth: false,
+          errorCode: null,
+          reason: null,
+          trippedAt: null,
+          cookieUpdatedAt: null,
+          recommendAltAccount: false,
+        },
+      ],
+    ),
+    openXiaohongshuSignin: vi.fn(async () => {}),
+    syncPlatformCookies: vi.fn(async () => ({
+      platform: "xiaohongshu" as const,
+      signedIn: true,
+      circuitOpen: false,
+      needsReauth: false,
+      errorCode: null,
+      reason: null,
+      trippedAt: null,
+      cookieUpdatedAt: "2026-12-25T10:00:00Z",
+      recommendAltAccount: true,
+    })),
+    clearPlatformAuth: vi.fn(
+      async (
+        platform: "xiaohongshu" | "youtube",
+      ): Promise<PlatformAuthStatus> => ({
+        platform,
+        signedIn: false,
+        circuitOpen: false,
+        needsReauth: false,
+        errorCode: null,
+        reason: null,
+        trippedAt: null,
+        cookieUpdatedAt: null,
+        recommendAltAccount: platform === "xiaohongshu",
+      }),
+    ),
+    resetPlatformCircuitBreaker: vi.fn(
+      async (platform: "xiaohongshu" | "youtube") => ({
+        platform,
+        signedIn: true,
+        circuitOpen: false,
+        needsReauth: false,
+        errorCode: null,
+        reason: null,
+        trippedAt: null,
+        cookieUpdatedAt: null,
+        recommendAltAccount: platform === "xiaohongshu",
+      }),
+    ),
+    openYoutubeSignin: vi.fn(async () => {}),
   };
 });
 
@@ -199,23 +267,33 @@ vi.mock("../api", async (importOriginal) => {
     cloudSyncSave: h.cloudSyncSave,
     cloudSyncDisconnect: h.cloudSyncDisconnect,
     cloudSyncNow: h.cloudSyncNow,
+    listPlatformAuthStatuses: h.listPlatformAuthStatuses,
+    openXiaohongshuSignin: h.openXiaohongshuSignin,
+    syncPlatformCookies: h.syncPlatformCookies,
+    clearPlatformAuth: h.clearPlatformAuth,
+    resetPlatformCircuitBreaker: h.resetPlatformCircuitBreaker,
+    openYoutubeSignin: h.openYoutubeSignin,
   };
 });
 
-function renderDialog(initialSection?: string, onClose = vi.fn()) {
+function renderDialog(
+  initialSection?: string,
+  onClose = vi.fn(),
+  onToast = vi.fn(),
+) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const result = render(
     <QueryClientProvider client={qc}>
       <SettingsDialog
         initialSection={initialSection}
         onClose={onClose}
-        onToast={() => {}}
+        onToast={onToast}
         onAddFeed={() => {}}
         onOpenMarketplace={() => {}}
       />
     </QueryClientProvider>,
   );
-  return { ...result, onClose };
+  return { ...result, onClose, onToast };
 }
 
 beforeEach(async () => {
@@ -1044,6 +1122,276 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     );
     await waitFor(() => {
       expect(h.webxtractEngineUninstall).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("renders Xiaohongshu circuit breaker alert, in-app auth actions, alt-account notice, and low-frequency controls", async () => {
+    let savedParsers = JSON.stringify({
+      xiaohongshu: { enabled: true, cookie: "web_session=abc" },
+    });
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "parsers" ? savedParsers : null,
+    );
+    h.setSetting.mockImplementation(async (key: string, value: string) => {
+      if (key === "parsers") savedParsers = value;
+    });
+    h.listPlatformAuthStatuses.mockResolvedValue([
+      {
+        platform: "xiaohongshu",
+        signedIn: true,
+        circuitOpen: true,
+        needsReauth: true,
+        errorCode: "xiaohongshuBlocked",
+        reason: "captcha",
+        trippedAt: "2026-12-25T10:00:00Z",
+        cookieUpdatedAt: "2026-12-24T10:00:00Z",
+        recommendAltAccount: true,
+      },
+      {
+        platform: "youtube",
+        signedIn: true,
+        circuitOpen: false,
+        needsReauth: true,
+        errorCode: "youtubeAuthInvalid",
+        reason: "bot check",
+        trippedAt: "2026-12-25T10:00:00Z",
+        cookieUpdatedAt: "2026-12-25T10:00:00Z",
+        recommendAltAccount: false,
+      },
+    ]);
+
+    const { findByText, getAllByRole, getByRole, getByLabelText, onToast } =
+      renderDialog("parsers");
+
+    // Xiaohongshu circuit breaker alert on the card
+    expect(
+      await findByText(
+        new RegExp(i18n.t("settings.parsers.xiaohongshu.circuitOpenDesc")),
+      ),
+    ).toBeTruthy();
+
+    // YouTube needsReauth alert + actions + truthful hint
+    expect(
+      await findByText(
+        new RegExp(i18n.t("settings.platformAuth.youtube.reauthAlert")),
+      ),
+    ).toBeTruthy();
+    expect(
+      await findByText(i18n.t("settings.platformAuth.youtube.clearAuthHint")),
+    ).toBeTruthy();
+    fireEvent.click(
+      getByRole("button", {
+        name: i18n.t("settings.platformAuth.youtube.reSignIn"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(
+      getByRole("button", {
+        name: i18n.t("settings.platformAuth.youtube.clearAuth"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.clearPlatformAuth).toHaveBeenCalledWith("youtube");
+      expect(onToast).toHaveBeenCalledWith(
+        i18n.t("settings.platformAuth.youtube.clearedToast"),
+      );
+    });
+
+    // Open Xiaohongshu configure modal
+    const configureButtons = getAllByRole("button", {
+      name: i18n.t("settings.integrations.configure"),
+    });
+    // Order: x (0), xiaohongshu (1), kuaishou (2)
+    fireEvent.click(configureButtons[1]);
+
+    const modal = await findByText(
+      `${i18n.t("settings.parsers.xiaohongshu.name")} · ${i18n.t("settings.parsers.configure")}`,
+    );
+    const modalEl = modal.closest('[role="dialog"]') as HTMLElement;
+    const modalScope = within(modalEl);
+
+    // Alt-account notice + truthful clear hint + in-app actions
+    expect(
+      modalScope.getByText(
+        i18n.t("settings.parsers.xiaohongshu.altAccountNotice"),
+      ),
+    ).toBeTruthy();
+    expect(
+      modalScope.getByText(
+        i18n.t("settings.parsers.xiaohongshu.clearAuthHint"),
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(
+      modalScope.getByRole("button", {
+        name: i18n.t("settings.parsers.xiaohongshu.inAppSignIn"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.openXiaohongshuSignin).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(
+      modalScope.getByRole("button", {
+        name: i18n.t("settings.parsers.xiaohongshu.syncCookies"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.syncPlatformCookies).toHaveBeenCalledWith("xiaohongshu");
+    });
+
+    fireEvent.click(
+      modalScope.getByRole("button", {
+        name: i18n.t("platformAuth.actions.resetBreaker"),
+      }),
+    );
+    await waitFor(() => {
+      expect(h.resetPlatformCircuitBreaker).toHaveBeenCalledWith("xiaohongshu");
+    });
+
+    // Low-frequency settings: with a cookie and omitted `fetchDetails`,
+    // toggle MUST mirror backend `effective_fetch_details()` (ON).
+    const fetchToggle = getByLabelText(
+      i18n.t("settings.parsers.xiaohongshu.fetchDetailsLabel"),
+    ) as HTMLInputElement;
+    expect(fetchToggle.checked).toBe(true);
+    fireEvent.click(fetchToggle);
+
+    // Rapid editing on `maxDetailsPerRefresh`: typing "0" or "25" must NOT
+    // snap mid-keystroke while focused; blur commits clamped integer.
+    const maxInput = getByLabelText(
+      i18n.t("settings.parsers.xiaohongshu.maxDetailsLabel"),
+    ) as HTMLInputElement;
+    fireEvent.focus(maxInput);
+    fireEvent.change(maxInput, { target: { value: "25" } });
+    expect(maxInput.value).toBe("25");
+    fireEvent.blur(maxInput);
+    expect(maxInput.value).toBe("10");
+
+    fireEvent.focus(maxInput);
+    fireEvent.change(maxInput, { target: { value: "0" } });
+    expect(maxInput.value).toBe("0");
+    fireEvent.blur(maxInput);
+    expect(maxInput.value).toBe("0");
+
+    await waitFor(() => {
+      const parsed = JSON.parse(savedParsers);
+      expect(parsed.xiaohongshu.fetchDetails).toBe(false);
+      expect(parsed.xiaohongshu.maxDetailsPerRefresh).toBe(0);
+    });
+  });
+
+  it("preserves fetchDetails on immediate cookie blur and sequences Xiaohongshu clear without racing setSetting", async () => {
+    let savedParsers = JSON.stringify({
+      xiaohongshu: { enabled: true, cookie: "web_session=abc" },
+    });
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "parsers" ? savedParsers : null,
+    );
+    h.setSetting.mockImplementation(async (key: string, value: string) => {
+      if (key === "parsers") savedParsers = value;
+    });
+    let resolveClear!: (value: PlatformAuthStatus) => void;
+    h.clearPlatformAuth.mockImplementationOnce(
+      () =>
+        new Promise<PlatformAuthStatus>((resolve) => {
+          resolveClear = resolve;
+        }),
+    );
+    h.listPlatformAuthStatuses.mockResolvedValue([
+      {
+        platform: "xiaohongshu",
+        signedIn: true,
+        circuitOpen: true,
+        needsReauth: true,
+        errorCode: "xiaohongshuBlocked",
+        reason: "captcha",
+        trippedAt: "2026-12-25T10:00:00Z",
+        cookieUpdatedAt: "2026-12-24T10:00:00Z",
+        recommendAltAccount: true,
+      },
+      {
+        platform: "youtube",
+        signedIn: false,
+        circuitOpen: false,
+        needsReauth: false,
+        errorCode: null,
+        reason: null,
+        trippedAt: null,
+        cookieUpdatedAt: null,
+        recommendAltAccount: false,
+      },
+    ]);
+
+    const { findByText, getAllByRole, onToast } = renderDialog("parsers");
+    await findByText(
+      new RegExp(i18n.t("settings.parsers.xiaohongshu.circuitOpenDesc")),
+    );
+
+    const configureButtons = getAllByRole("button", {
+      name: i18n.t("settings.integrations.configure"),
+    });
+    fireEvent.click(configureButtons[1]);
+
+    const modal = await findByText(
+      `${i18n.t("settings.parsers.xiaohongshu.name")} · ${i18n.t("settings.parsers.configure")}`,
+    );
+    const modalEl = modal.closest('[role="dialog"]') as HTMLElement;
+    const modalScope = within(modalEl);
+
+    // Toggle fetchDetails OFF and immediately commit cookie edit (no stale clobber).
+    const fetchToggle = modalScope.getByLabelText(
+      i18n.t("settings.parsers.xiaohongshu.fetchDetailsLabel"),
+    ) as HTMLInputElement;
+    expect(fetchToggle.checked).toBe(true);
+    const cookieInput = modalScope.getByLabelText(
+      i18n.t("settings.parsers.field.cookie"),
+    ) as HTMLInputElement;
+    fireEvent.click(fetchToggle);
+    fireEvent.change(cookieInput, { target: { value: "web_session=new" } });
+    fireEvent.blur(cookieInput);
+
+    await waitFor(() => {
+      const parsed = JSON.parse(savedParsers);
+      expect(parsed.xiaohongshu.fetchDetails).toBe(false);
+      expect(parsed.xiaohongshu.cookie).toBe("web_session=new");
+    });
+
+    // Clear via footer button: must call clearPlatformAuth ONLY (no concurrent setSetting),
+    // and disable footer Clear while authBusy is true.
+    h.setSetting.mockClear();
+    const footerClearBtn = modalScope.getByRole("button", {
+      name: i18n.t("settings.parsers.clear"),
+    }) as HTMLButtonElement;
+    fireEvent.click(footerClearBtn);
+
+    await waitFor(() => {
+      expect(h.clearPlatformAuth).toHaveBeenCalledWith("xiaohongshu");
+      expect(footerClearBtn.disabled).toBe(true);
+    });
+    expect(h.setSetting).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveClear({
+        platform: "xiaohongshu",
+        signedIn: false,
+        circuitOpen: false,
+        needsReauth: false,
+        errorCode: null,
+        reason: null,
+        trippedAt: null,
+        cookieUpdatedAt: null,
+        recommendAltAccount: true,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(onToast).toHaveBeenCalledWith(
+        i18n.t("settings.parsers.xiaohongshu.clearedToast"),
+      );
     });
   });
 });

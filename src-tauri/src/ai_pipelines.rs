@@ -1342,6 +1342,125 @@ pub(crate) async fn run_translation(
     })
 }
 
+// ─────────────────────────── article AI info card ───────────────────────────
+
+/// Load the article metadata and extracted/plain text needed for Article AI
+/// Info Card generation.
+#[allow(dead_code)] // Wired into commands.rs in Phase 2.
+pub(crate) fn load_article_info_card_input(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> AppResult<ai::ArticleInfoCardInput> {
+    let detail = db::get_article(conn, article_id)?;
+    let (_, body) = db::article_text(conn, article_id)?;
+    Ok(ai::ArticleInfoCardInput {
+        title: detail.title,
+        body,
+        source_url: detail.url.unwrap_or_default(),
+        feed_title: Some(detail.feed_title).filter(|s| !s.trim().is_empty()),
+        author: detail.author.filter(|s| !s.trim().is_empty()),
+        source_type: Some(detail.source_type).filter(|s| !s.trim().is_empty()),
+        published_at: detail.published_at.filter(|s| !s.trim().is_empty()),
+    })
+}
+
+/// Resolve the target language for an Article AI Info Card: explicit override
+/// first, then the user's persisted UI `language` setting.
+#[allow(dead_code)] // Wired into commands.rs in Phase 2.
+pub(crate) fn resolve_info_card_language(
+    conn: &rusqlite::Connection,
+    target_lang: Option<&str>,
+) -> Option<String> {
+    if let Some(explicit) = target_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(explicit.to_string());
+    }
+    db::get_setting(conn, "language")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Load article context by `article_id` and generate a structured
+/// [`ai::ArticleInfoCardData`] payload using Papr's existing AI routing and
+/// usage-ledger infrastructure.
+#[allow(dead_code)] // Wired into commands.rs in Phase 2.
+pub(crate) async fn generate_article_info_card_for_article(
+    app: &AppHandle,
+    article_id: i64,
+    target_lang: Option<String>,
+    bypass_budget_once: bool,
+    cancel: Option<Arc<CancelSignal>>,
+) -> AppResult<ai::ArticleInfoCardData> {
+    let state = app.state::<AppState>();
+    let app_db = app.clone();
+    let (resolved, input, effective_lang) = state
+        .db
+        .read(move |conn| {
+            let input = load_article_info_card_input(conn, article_id)?;
+            if input.title.trim().is_empty() && input.body.trim().is_empty() {
+                return Err(AppError::code("noArticles"));
+            }
+            let lang = resolve_info_card_language(conn, target_lang.as_deref());
+            let resolved = resolve_for_ui(&app_db, conn, AiTaskKind::Summary, bypass_budget_once)?;
+            Ok::<_, AppError>((resolved, input, lang))
+        })
+        .await?;
+
+    let http = state.http();
+    let stamp = UsageStamp::new(&resolved);
+    let (system, user) = ai::build_article_info_card_prompt(&input, effective_lang.as_deref());
+    let outcome = match ai::complete_chat_cancellable(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        ai::ARTICLE_INFO_CARD_MAX_TOKENS,
+        cancel.as_deref(),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let status = if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), status)
+                .await;
+            return Err(e);
+        }
+    };
+
+    let cancelled = cancel.as_ref().is_some_and(|c| c.is_cancelled());
+    if cancelled || !outcome.completed {
+        let status = usage_status(outcome.completed, cancelled);
+        stamp.record_pool(&state.db, outcome.usage, status).await;
+        return Err(AppError::other(
+            "article info card generation was interrupted",
+        ));
+    }
+
+    let fallback_meta = input.fallback_top_meta();
+    match ai::parse_article_info_card_response(
+        &outcome.text,
+        &input.title,
+        &input.source_url,
+        Some(&fallback_meta),
+    ) {
+        Ok(card) => {
+            stamp.record_pool(&state.db, outcome.usage, "ok").await;
+            Ok(card)
+        }
+        Err(e) => {
+            stamp.record_pool(&state.db, outcome.usage, "error").await;
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,5 +1827,50 @@ mod tests {
             "",
         );
         assert!(user.contains(pre_sampled));
+    }
+
+    #[test]
+    fn info_card_language_prefers_explicit_override_then_ui_setting() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        assert_eq!(resolve_info_card_language(&conn, None), None);
+        assert_eq!(
+            resolve_info_card_language(&conn, Some(" ja ")),
+            Some("ja".to_string())
+        );
+
+        db::set_setting(&conn, "language", "zh").unwrap();
+        assert_eq!(
+            resolve_info_card_language(&conn, None),
+            Some("zh".to_string())
+        );
+        assert_eq!(
+            resolve_info_card_language(&conn, Some("en")),
+            Some("en".to_string())
+        );
+    }
+
+    #[test]
+    fn load_article_info_card_input_reads_article_metadata_and_body() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds (id, title, feed_url, site_url, source_type) VALUES (1, 'Systems Log', 'https://example.com/feed.xml', 'https://example.com', 'rss')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles (id, feed_id, guid, title, author, url, body_text, published_at) \
+             VALUES (10, 1, 'guid-10', 'Zero-Copy Parsing', 'Ada', 'https://example.com/zero-copy', 'Body paragraph with exact numbers: 42ms.', '2026-12-24T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let input = load_article_info_card_input(&conn, 10).unwrap();
+        assert_eq!(input.title, "Zero-Copy Parsing");
+        assert_eq!(input.body, "Body paragraph with exact numbers: 42ms.");
+        assert_eq!(input.source_url, "https://example.com/zero-copy");
+        assert_eq!(input.feed_title.as_deref(), Some("Systems Log"));
+        assert_eq!(input.author.as_deref(), Some("Ada"));
+        assert_eq!(input.source_type.as_deref(), Some("rss"));
+        assert_eq!(input.published_at.as_deref(), Some("2026-12-24T10:00:00Z"));
     }
 }
