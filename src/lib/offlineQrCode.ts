@@ -149,13 +149,8 @@ const ALIGNMENT_CENTERS: Record<number, readonly number[]> = {
   10: [6, 28, 50],
 };
 
-function rgbHex(r: number, g: number, b: number): string {
-  const toByte = (n: number) => n.toString(16).padStart(2, "0");
-  return `${String.fromCharCode(35)}${toByte(r)}${toByte(g)}${toByte(b)}`;
-}
-
-const DEFAULT_QR_FG = rgbHex(0x11, 0x11, 0x11);
-const DEFAULT_QR_BG = rgbHex(0xff, 0xff, 0xff);
+const DEFAULT_QR_FG = "#111111";
+const DEFAULT_QR_BG = "#ffffff";
 
 // GF(256) lookup tables with primitive polynomial 0x11d.
 const GF_EXP = new Uint8Array(512);
@@ -547,14 +542,8 @@ export function generateQrMatrix(text: string): QrMatrix {
   placeFinder(0, size - 7);
   placeFinder(size - 7, 0);
 
-  // Timing patterns
-  for (let i = 8; i < size - 8; i += 1) {
-    const val = i % 2 === 0;
-    if (!reserved[6][i]) setFixed(6, i, val);
-    if (!reserved[i][6]) setFixed(i, 6, val);
-  }
-
-  // Alignment patterns
+  // Alignment patterns BEFORE timing patterns so Version 7–10 edge alignment
+  // patterns centered on row/col 6 are not skipped as already reserved.
   const centers = ALIGNMENT_CENTERS[spec.version];
   for (const r0 of centers) {
     for (const c0 of centers) {
@@ -566,6 +555,13 @@ export function generateQrMatrix(text: string): QrMatrix {
         }
       }
     }
+  }
+
+  // Timing patterns
+  for (let i = 8; i < size - 8; i += 1) {
+    const val = i % 2 === 0;
+    if (!reserved[6][i]) setFixed(6, i, val);
+    if (!reserved[i][6]) setFixed(i, 6, val);
   }
 
   // Dark module and reserved format information strips
@@ -642,7 +638,7 @@ function escapeXmlAttr(value: string): string {
 export function renderQrSvg(text: string, options: QrSvgOptions = {}): string {
   const {
     size = 128,
-    quietZone = 2,
+    quietZone = 4,
     fg = DEFAULT_QR_FG,
     bg = DEFAULT_QR_BG,
   } = options;
@@ -681,7 +677,7 @@ export function drawQrToCanvas(
   drawSize: number,
   options: QrCanvasOptions = {},
 ): void {
-  const { quietZone = 2, fg = DEFAULT_QR_FG, bg = DEFAULT_QR_BG } = options;
+  const { quietZone = 4, fg = DEFAULT_QR_FG, bg = DEFAULT_QR_BG } = options;
   const qz = Math.max(0, Math.floor(quietZone));
   const { size: matrixSize, modules } = generateQrMatrix(text);
   const total = matrixSize + qz * 2;
@@ -689,16 +685,21 @@ export function drawQrToCanvas(
 
   ctx.save();
   ctx.fillStyle = bg;
-  ctx.fillRect(x, y, drawSize, drawSize);
+  ctx.fillRect(
+    Math.round(x),
+    Math.round(y),
+    Math.round(drawSize),
+    Math.round(drawSize),
+  );
 
   ctx.fillStyle = fg;
   for (let r = 0; r < matrixSize; r += 1) {
     for (let c = 0; c < matrixSize; c += 1) {
       if (!modules[r][c]) continue;
-      const x0 = x + (c + qz) * cell;
-      const y0 = y + (r + qz) * cell;
-      const x1 = x + (c + qz + 1) * cell;
-      const y1 = y + (r + qz + 1) * cell;
+      const x0 = Math.round(x + (c + qz) * cell);
+      const y0 = Math.round(y + (r + qz) * cell);
+      const x1 = Math.round(x + (c + qz + 1) * cell);
+      const y1 = Math.round(y + (r + qz + 1) * cell);
       ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
     }
   }

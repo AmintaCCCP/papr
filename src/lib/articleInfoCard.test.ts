@@ -8,6 +8,7 @@ import {
   parseAccentSegments,
   renderArticleInfoCardPngBlob,
   renderArticleInfoCardToCanvas,
+  sanitizeHttpUrl,
   stripEmoji,
   TE_CARD_PALETTE,
   truncateDisplayUrl,
@@ -52,7 +53,13 @@ const SAMPLE_CARD: ArticleInfoCardData = {
 };
 
 function makeMockCtx() {
-  const fillTexts: Array<{ text: string; fillStyle: string }> = [];
+  const fillTexts: Array<{
+    text: string;
+    fillStyle: string;
+    x: number;
+    y: number;
+    width: number;
+  }> = [];
   const fillRects: Array<{
     x: number;
     y: number;
@@ -80,10 +87,16 @@ function makeMockCtx() {
     fillText: vi.fn(function (
       this: { fillStyle: string },
       text: string,
-      _x: number,
-      _y: number,
+      x: number,
+      y: number,
     ) {
-      fillTexts.push({ text, fillStyle: this.fillStyle });
+      fillTexts.push({
+        text,
+        fillStyle: this.fillStyle,
+        x,
+        y,
+        width: text.length * 8,
+      });
     }),
     measureText: vi.fn((text: string) => ({ width: text.length * 8 })),
     fillStyle: "",
@@ -274,6 +287,112 @@ describe("articleInfoCard", () => {
     expect(htmlNoBrand).toContain('data-aspect="5:2"');
     expect(htmlNoBrand).toContain('data-show-brand-footer="false"');
     expect(htmlNoBrand).not.toContain("Summarized by Papr");
+  });
+
+  it("returns resolved 1:1 aspect on invalid runtime input", () => {
+    expect(getArticleInfoCardDimensions("invalid" as "1:1", 0)).toEqual({
+      aspect: "1:1",
+      logicalWidth: 1200,
+      logicalHeight: 1200,
+      scale: 2,
+      pixelWidth: 2400,
+      pixelHeight: 2400,
+    });
+    expect(getArticleInfoCardDimensions("toString" as "1:1", -1).aspect).toBe(
+      "1:1",
+    );
+  });
+
+  it("strips Emoji including BMP ranges and handles unclosed == markers", () => {
+    expect(stripEmoji("⌚ ⏩ ⭐ ⭕ ‼️ ⁉️ 测试 👨‍👩‍👧‍👦 👩🏻‍💻 标题")).toBe(
+      "测试 标题",
+    );
+    const normalized = normalizeArticleInfoCardData({
+      ...SAMPLE_CARD,
+      title: "SQLite ==WAL2 unclosed 🔥 家庭👨‍👩‍👧‍👦",
+      lead: "Lead ⌚ with ⏩ ZWJ 👩🏻‍💻",
+      closer: "Closer ==accented== extra ==unclosed ⭐",
+    });
+    expect(normalized.title).toBe("SQLite WAL2 unclosed 家庭");
+    expect(normalized.titleAccent).toBeNull();
+    expect(normalized.lead).toBe("Lead with ZWJ");
+    expect(normalized.closer).toBe("Closer ==accented== extra unclosed");
+  });
+
+  it("rejects non-http(s) sourceUrl schemes in normalizer and HTML exporter", () => {
+    for (const bad of [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "file:///etc/passwd",
+      "https://example.com/\nfoo",
+      "not-a-url",
+    ]) {
+      expect(sanitizeHttpUrl(bad)).toBe("");
+      const norm = normalizeArticleInfoCardData({
+        ...SAMPLE_CARD,
+        sourceUrl: bad,
+      });
+      expect(norm.sourceUrl).toBe("");
+      const html = buildArticleInfoCardHtml(
+        { ...SAMPLE_CARD, sourceUrl: bad },
+        { aspect: "1:1" },
+      );
+      expect(html).toContain('data-source-url=""');
+      expect(html).not.toContain("javascript:");
+      expect(html).not.toContain("file:///etc/passwd");
+    }
+    expect(sanitizeHttpUrl("https://papr.app/read/1")).toBe(
+      "https://papr.app/read/1",
+    );
+    expect(sanitizeHttpUrl("http://example.com/a")).toBe(
+      "http://example.com/a",
+    );
+  });
+
+  it("hard-breaks and truncates 200-char unbroken tokens within maxWidth and maxLines across card sections", () => {
+    const longToken = "X".repeat(200);
+    const longAccentTitle = `==${"A".repeat(200)}==`;
+    const longCloser = `Prefix ==${"C".repeat(200)}==`;
+    const overflowCard: ArticleInfoCardData = {
+      ...SAMPLE_CARD,
+      title: longAccentTitle,
+      lead: longToken,
+      columns: [
+        { index: "01", label: longToken, body: longToken },
+        { index: "02", label: longToken, body: longToken },
+        { index: "03", label: longToken, body: longToken },
+      ],
+      claim: longToken,
+      closer: longCloser,
+    };
+
+    for (const aspect of ["1:1", "3:4", "5:2"] as const) {
+      const dims = getArticleInfoCardDimensions(aspect, 2);
+      const canvas = document.createElement("canvas");
+      const { ctx, fillTexts } = makeMockCtx();
+      vi.spyOn(canvas, "getContext").mockReturnValue(ctx);
+
+      renderArticleInfoCardToCanvas(overflowCard, { aspect }, canvas);
+
+      // Every rendered text line must end within the card's horizontal bounds
+      // and must not overflow past the bottom safe margin.
+      const padX = aspect === "5:2" ? 48 : 64;
+      const rightEdge = dims.logicalWidth - padX;
+      for (const item of fillTexts) {
+        expect(item.x + item.width).toBeLessThanOrEqual(rightEdge + 20);
+        expect(item.y).toBeLessThan(dims.logicalHeight - 40);
+      }
+
+      // Accented title must be truncated with an ellipsis rather than overflowing.
+      const titleAccentRendered = fillTexts.filter(
+        (t) => t.fillStyle === TE_CARD_PALETTE.accent && t.text.includes("A"),
+      );
+      expect(titleAccentRendered.length).toBeLessThanOrEqual(
+        aspect === "3:4" ? 3 : 2,
+      );
+      expect(fillTexts.some((t) => t.text.includes("…"))).toBe(true);
+    }
   });
 
   it("truncates long URLs cleanly for footer display", () => {

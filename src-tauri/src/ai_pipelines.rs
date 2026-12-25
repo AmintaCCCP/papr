@@ -1409,19 +1409,18 @@ pub(crate) async fn generate_article_info_card_for_article(
 
     let http = state.http();
     let stamp = UsageStamp::new(&resolved);
-    match ai::generate_article_info_card(
+    let (system, user) = ai::build_article_info_card_prompt(&input, effective_lang.as_deref());
+    let outcome = match ai::complete_chat_cancellable(
         &http,
         &resolved.cfg,
-        &input,
-        effective_lang.as_deref(),
+        &system,
+        &user,
+        ai::ARTICLE_INFO_CARD_MAX_TOKENS,
         cancel.as_deref(),
     )
     .await
     {
-        Ok((card, usage)) => {
-            stamp.record_pool(&state.db, usage, "ok").await;
-            Ok(card)
-        }
+        Ok(o) => o,
         Err(e) => {
             let status = if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 "cancelled"
@@ -1431,6 +1430,32 @@ pub(crate) async fn generate_article_info_card_for_article(
             stamp
                 .record_pool(&state.db, ai::TokenUsage::default(), status)
                 .await;
+            return Err(e);
+        }
+    };
+
+    let cancelled = cancel.as_ref().is_some_and(|c| c.is_cancelled());
+    if cancelled || !outcome.completed {
+        let status = usage_status(outcome.completed, cancelled);
+        stamp.record_pool(&state.db, outcome.usage, status).await;
+        return Err(AppError::other(
+            "article info card generation was interrupted",
+        ));
+    }
+
+    let fallback_meta = input.fallback_top_meta();
+    match ai::parse_article_info_card_response(
+        &outcome.text,
+        &input.title,
+        &input.source_url,
+        Some(&fallback_meta),
+    ) {
+        Ok(card) => {
+            stamp.record_pool(&state.db, outcome.usage, "ok").await;
+            Ok(card)
+        }
+        Err(e) => {
+            stamp.record_pool(&state.db, outcome.usage, "error").await;
             Err(e)
         }
     }

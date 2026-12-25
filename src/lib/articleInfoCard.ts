@@ -67,19 +67,14 @@ export interface AccentSegment {
   accent: boolean;
 }
 
-function rgbHex(r: number, g: number, b: number): string {
-  const toByte = (n: number) => n.toString(16).padStart(2, "0");
-  return `${String.fromCharCode(35)}${toByte(r)}${toByte(g)}${toByte(b)}`;
-}
-
 /** Canonical Teenage Engineering (TE) paper-instrument color tokens. */
 export const TE_CARD_PALETTE = Object.freeze({
-  paper: rgbHex(0xf4, 0xf3, 0xf0),
-  ink: rgbHex(0x11, 0x11, 0x11),
-  muted: rgbHex(0x6e, 0x6e, 0x6e),
-  accent: rgbHex(0xe6, 0x32, 0x1e),
-  rule: rgbHex(0xd4, 0xd2, 0xcc),
-  qrBg: rgbHex(0xff, 0xff, 0xff),
+  paper: "#f4f3f0",
+  ink: "#111111",
+  muted: "#6e6e6e",
+  accent: "#e6321e",
+  rule: "#d4d2cc",
+  qrBg: "#ffffff",
 });
 
 const FONT_SANS =
@@ -104,10 +99,12 @@ export function getArticleInfoCardDimensions(
   aspect: ArticleInfoCardAspect = "1:1",
   scale = 2,
 ): ArticleInfoCardDimensions {
-  const preset = ASPECT_LOGICAL_SIZE[aspect] ?? ASPECT_LOGICAL_SIZE["1:1"];
+  const resolvedAspect: ArticleInfoCardAspect =
+    aspect === "1:1" || aspect === "3:4" || aspect === "5:2" ? aspect : "1:1";
+  const preset = ASPECT_LOGICAL_SIZE[resolvedAspect];
   const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 2;
   return {
-    aspect,
+    aspect: resolvedAspect,
     logicalWidth: preset.width,
     logicalHeight: preset.height,
     scale: safeScale,
@@ -127,14 +124,43 @@ function isEmojiCodePoint(cp: number): boolean {
     (cp >= 0x1f800 && cp <= 0x1f8ff) ||
     (cp >= 0x1f900 && cp <= 0x1f9ff) ||
     (cp >= 0x1fa00 && cp <= 0x1faff) ||
+    (cp >= 0x231a && cp <= 0x231b) ||
+    (cp >= 0x23e9 && cp <= 0x23fa) ||
     (cp >= 0x2600 && cp <= 0x26ff) ||
     (cp >= 0x2700 && cp <= 0x27bf) ||
+    cp === 0x203c ||
+    cp === 0x2049 ||
+    cp === 0x2b50 ||
+    cp === 0x2b55 ||
     cp === 0xfe0e ||
     cp === 0xfe0f ||
     cp === 0x200d ||
     cp === 0x20e3 ||
     (cp >= 0xe0020 && cp <= 0xe007f)
   );
+}
+
+/**
+ * Restrict `raw` to a well-formed `http:` or `https:` URL with a non-empty host
+ * and no control characters. Returns `""` for unsafe or invalid inputs.
+ */
+export function sanitizeHttpUrl(raw: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  for (const ch of trimmed) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f) return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    if (!parsed.hostname) return "";
+    return trimmed;
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -299,7 +325,7 @@ export function normalizeArticleInfoCardData(
   const claim = stripAccentMarkers(data.claim) || lead;
   const closerSegs = parseAccentSegments(data.closer, 1);
   const closer = serializeAccentSegments(closerSegs);
-  const sourceUrl = (data.sourceUrl ?? "").trim();
+  const sourceUrl = sanitizeHttpUrl(data.sourceUrl);
 
   return {
     topMeta,
@@ -419,6 +445,10 @@ function wrapPlainText(
       for (const ch of tok) {
         if (ctx.measureText(part + ch).width > maxWidth && part) {
           pushLine(part);
+          if (lines.length >= maxLines) {
+            part = "";
+            break;
+          }
           part = ch;
         } else {
           part += ch;
@@ -438,11 +468,14 @@ function wrapPlainText(
     const compactOrig = clean.replace(/\s+/g, "");
     const compactJoined = joined.replace(/\s+/g, "");
     if (compactJoined.length < compactOrig.length) {
-      let last = lines[maxLines - 1];
-      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) {
-        last = last.slice(0, -1);
+      const chars = Array.from(lines[maxLines - 1]);
+      while (
+        chars.length > 1 &&
+        ctx.measureText(`${chars.join("")}…`).width > maxWidth
+      ) {
+        chars.pop();
       }
-      lines[maxLines - 1] = `${last.trimEnd()}…`;
+      lines[maxLines - 1] = `${chars.join("").trimEnd()}…`;
     }
   }
 
@@ -460,6 +493,7 @@ function wrapAccentSegments(
   maxWidth: number,
   maxLines: number,
 ): StyledToken[][] {
+  if (maxLines <= 0) return [];
   const atoms: StyledToken[] = [];
   for (const seg of segments) {
     for (const tok of tokenizeForWrap(seg.text)) {
@@ -470,6 +504,17 @@ function wrapAccentSegments(
   const lines: StyledToken[][] = [];
   let current: StyledToken[] = [];
   let currentWidth = 0;
+  let truncated = false;
+
+  const pushPart = (text: string, accent: boolean, width: number) => {
+    const prev = current[current.length - 1];
+    if (prev && prev.accent === accent) {
+      prev.text += text;
+    } else {
+      current.push({ text, accent });
+    }
+    currentWidth += width;
+  };
 
   const pushCurrent = () => {
     while (
@@ -478,29 +523,83 @@ function wrapAccentSegments(
     ) {
       current.pop();
     }
-    lines.push(current);
+    if (current.length > 0) {
+      lines.push(current);
+    }
     current = [];
     currentWidth = 0;
+  };
+
+  const hardBreakAtom = (atom: StyledToken) => {
+    const chars = Array.from(atom.text);
+    for (const ch of chars) {
+      const chW = ctx.measureText(ch).width;
+      if (currentWidth + chW > maxWidth && current.length > 0) {
+        pushCurrent();
+        if (lines.length >= maxLines) {
+          truncated = true;
+          return;
+        }
+      }
+      pushPart(ch, atom.accent, chW);
+    }
   };
 
   for (const atom of atoms) {
     if (atom.text === " " && current.length === 0) continue;
     const w = ctx.measureText(atom.text).width;
-    if (currentWidth + w <= maxWidth || current.length === 0) {
-      current.push(atom);
-      currentWidth += w;
-    } else {
+    if (currentWidth + w <= maxWidth) {
+      pushPart(atom.text, atom.accent, w);
+      continue;
+    }
+    if (current.length > 0) {
       pushCurrent();
-      if (lines.length >= maxLines) break;
-      if (atom.text !== " ") {
-        current.push(atom);
-        currentWidth = w;
+      if (lines.length >= maxLines) {
+        truncated = true;
+        break;
       }
+      if (atom.text === " ") continue;
+    }
+    if (w <= maxWidth) {
+      pushPart(atom.text, atom.accent, w);
+    } else {
+      hardBreakAtom(atom);
+      if (truncated) break;
     }
   }
   if (current.length > 0 && lines.length < maxLines) {
     pushCurrent();
   }
+
+  if (truncated && lines.length > 0) {
+    const lastLine = lines[lines.length - 1];
+    const measureLine = () =>
+      ctx.measureText(lastLine.map((t) => t.text).join("")).width;
+    const ellipsisW = ctx.measureText("…").width;
+    while (lastLine.length > 0 && measureLine() + ellipsisW > maxWidth) {
+      const lastTok = lastLine[lastLine.length - 1];
+      const chars = Array.from(lastTok.text);
+      if (chars.length <= 1) {
+        if (lastLine.length === 1) break;
+        lastLine.pop();
+      } else {
+        chars.pop();
+        lastTok.text = chars.join("");
+      }
+    }
+    while (lastLine.length > 0) {
+      const lastTok = lastLine[lastLine.length - 1];
+      const trimmed = lastTok.text.trimEnd();
+      if (trimmed.length === 0 && lastLine.length > 1) {
+        lastLine.pop();
+      } else {
+        lastTok.text = trimmed;
+        break;
+      }
+    }
+    lastLine.push({ text: "…", accent: false });
+  }
+
   return lines;
 }
 
@@ -735,7 +834,7 @@ function renderVerticalCard(
   drawRule(ctx, padX, footerTop, width - padX, footerTop);
   const qrY = footerTop + 20;
   drawQrToCanvas(ctx, card.sourceUrl || "https://papr.app", padX, qrY, qrSize, {
-    quietZone: 2,
+    quietZone: 4,
     fg: TE_CARD_PALETTE.ink,
     bg: TE_CARD_PALETTE.qrBg,
   });
@@ -922,7 +1021,7 @@ function renderWideCoverCard(
     qrY,
     qrSize,
     {
-      quietZone: 2,
+      quietZone: 4,
       fg: TE_CARD_PALETTE.ink,
       bg: TE_CARD_PALETTE.qrBg,
     },
@@ -1087,7 +1186,7 @@ export function buildArticleInfoCardHtml(
   const qrSize = aspect === "3:4" ? 88 : aspect === "5:2" ? 72 : 76;
   const qrSvg = renderQrSvg(card.sourceUrl || "https://papr.app", {
     size: qrSize,
-    quietZone: 2,
+    quietZone: 4,
     fg: TE_CARD_PALETTE.ink,
     bg: TE_CARD_PALETTE.qrBg,
   });
