@@ -1,7 +1,6 @@
 import {
   cloneElement,
   createContext,
-  Fragment,
   isValidElement,
   type ReactElement,
   type ReactNode,
@@ -41,33 +40,59 @@ export function Row({
   const descId = desc ? `${baseId}-desc` : undefined;
   const controlId = `${baseId}-ctrl`;
 
+  const isDirectNativeControl =
+    isValidElement(children) &&
+    (children.type === "input" ||
+      children.type === "select" ||
+      children.type === "textarea");
+  const isLabelablePrimitive =
+    isValidElement(children) &&
+    (children.type === Toggle ||
+      children.type === Select ||
+      children.type === Slider);
+  const isSegmented = isValidElement(children) && children.type === Segmented;
+  const childProps = isValidElement(children)
+    ? (children.props as {
+        id?: string;
+        "aria-label"?: string;
+        "aria-labelledby"?: string;
+        "aria-describedby"?: string;
+      })
+    : null;
+  const explicitChildId =
+    typeof childProps?.id === "string" && childProps.id.length > 0
+      ? childProps.id
+      : undefined;
+  const htmlFor =
+    isDirectNativeControl || isLabelablePrimitive
+      ? (explicitChildId ?? controlId)
+      : undefined;
+
   // Name the row's control with the row label so screen readers don't just
   // announce a bare "checkbox" / "slider" / "combobox". Built-in primitives
   // (Toggle, Select, Slider, Segmented) consume SettingsRowContext directly
-  // so they remain wired even when nested inside a wrapper element; direct
-  // native children also receive aria-label/id via cloneElement as fallback.
+  // so they remain wired even when nested inside a wrapper element; only
+  // direct native controls or built-in primitives receive cloneElement props
+  // so generic wrapper <div>s never get invalid aria-label attributes.
+  const shouldCloneControl =
+    isDirectNativeControl || isLabelablePrimitive || isSegmented;
   const control =
-    isValidElement(children) &&
-    children.type !== Fragment &&
-    children.type !== "button"
+    shouldCloneControl && isValidElement(children)
       ? cloneElement(
           children as ReactElement<{
+            id?: string;
             "aria-label"?: string;
             "aria-labelledby"?: string;
             "aria-describedby"?: string;
           }>,
           {
+            ...(isDirectNativeControl && !explicitChildId
+              ? { id: controlId }
+              : {}),
             "aria-label":
-              (children.props as { "aria-label"?: string })["aria-label"] ??
-              ((children.props as { "aria-labelledby"?: string })[
-                "aria-labelledby"
-              ]
-                ? undefined
-                : label),
-            ...(descId &&
-            !(children.props as { "aria-describedby"?: string })[
-              "aria-describedby"
-            ]
+              childProps?.["aria-label"] ??
+              (childProps?.["aria-labelledby"] ? undefined : label),
+            ...(descId && !childProps?.["aria-describedby"]
               ? { "aria-describedby": descId }
               : {}),
           },
@@ -77,9 +102,15 @@ export function Row({
   return (
     <div className={className ? `settings-row ${className}` : "settings-row"}>
       <div className="settings-row-text">
-        <label className="settings-row-label" id={labelId} htmlFor={controlId}>
-          {label}
-        </label>
+        {htmlFor ? (
+          <label className="settings-row-label" id={labelId} htmlFor={htmlFor}>
+            {label}
+          </label>
+        ) : (
+          <span className="settings-row-label" id={labelId}>
+            {label}
+          </span>
+        )}
         {desc && (
           <div className="settings-row-desc" id={descId}>
             {desc}

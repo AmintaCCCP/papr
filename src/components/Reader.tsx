@@ -1326,6 +1326,10 @@ function Reader({ onToast }: Props) {
       if (img.getAttribute("src") !== BROKEN_IMG_PLACEHOLDER_SRC) {
         img.src = BROKEN_IMG_PLACEHOLDER_SRC;
       }
+      const trigger = img.closest("button.reader-img-trigger");
+      if (trigger) {
+        trigger.replaceWith(img);
+      }
     };
     const recover = async (img: HTMLImageElement) => {
       if (img.dataset.paprState === "error") return;

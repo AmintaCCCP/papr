@@ -392,6 +392,7 @@ export default function HighlightLayer({
     containerRef: bodyRef,
     onSelect: inspectBodySelection,
     onClear: clearBodySelection,
+    mountKey: bodyMountVersion,
     enabled: bodyMountVersion !== undefined,
   });
 

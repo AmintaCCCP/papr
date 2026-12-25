@@ -1944,6 +1944,7 @@ function ArticleList({ onToast }: Props) {
                       article={a}
                       feed={feed}
                       selected={selectedId === a.id}
+                      hoverPreviewOpen={hover?.article.id === a.id}
                       multiSelectMode={multiSelectMode}
                       bulkSelected={selectedArticleIds.has(a.id)}
                       viewMode={viewMode}
@@ -2370,6 +2371,8 @@ function HoverPreview({
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: hover continuity keeps passive preview visible per WCAG 1.4.13
     <div
+      id={`hover-preview-${article.id}`}
+      role="tooltip"
       className="hover-preview"
       style={{ top: adjTop, left: adjLeft }}
       onMouseEnter={onMouseEnter}
@@ -2603,6 +2606,7 @@ const ArticleListRow = memo(function ArticleListRow({
   article: a,
   feed,
   selected,
+  hoverPreviewOpen = false,
   multiSelectMode,
   bulkSelected,
   viewMode,
@@ -2618,6 +2622,7 @@ const ArticleListRow = memo(function ArticleListRow({
   article: ArticleSummary;
   feed: Feed | undefined;
   selected: boolean;
+  hoverPreviewOpen?: boolean;
   multiSelectMode: boolean;
   bulkSelected: boolean;
   viewMode: "list" | "card";
@@ -2652,6 +2657,7 @@ const ArticleListRow = memo(function ArticleListRow({
       role="option"
       id={`option-article-${a.id}`}
       aria-selected={multiSelectMode ? bulkSelected : selected}
+      aria-describedby={hoverPreviewOpen ? `hover-preview-${a.id}` : undefined}
       onClick={(e) => onRowClick(a, e)}
       onContextMenu={(e) => onContextMenu(a, e)}
       onMouseEnter={(e) => onHover(a, e)}

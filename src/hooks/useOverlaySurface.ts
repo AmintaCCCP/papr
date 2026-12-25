@@ -21,6 +21,8 @@ export interface UseOverlaySurfaceOptions {
   deferOutside?: boolean;
   /** Trap Tab / Shift+Tab focus inside `ref` and restore focus on close (default true). */
   trapFocus?: boolean;
+  /** Optional key to re-arm the focus trap when swapping between popover nodes while open. */
+  trapKey?: string | number | null;
 }
 
 /**
@@ -44,24 +46,26 @@ export function useOverlaySurface({
   outsideCapture = false,
   deferOutside = true,
   trapFocus = true,
+  trapKey,
 }: UseOverlaySurfaceOptions): void {
   const onCloseRef = useRef(onClose);
   const onOutsideClickRef = useRef(onOutsideClick);
   onCloseRef.current = onClose;
   onOutsideClickRef.current = onOutsideClick;
 
-  useFocusTrap(ref, open && trapFocus);
+  useFocusTrap(ref, open && trapFocus, { trapKey });
 
   // Ensure the container can receive fallback focus when dynamic content
   // empties (e.g. PlayerBar queue cleared while open) without becoming a
   // normal Tab stop.
   useEffect(() => {
+    void trapKey;
     if (!open || !trapFocus) return;
     const el = ref.current;
     if (el && !el.hasAttribute("tabindex")) {
       el.setAttribute("tabindex", "-1");
     }
-  }, [ref, open, trapFocus]);
+  }, [ref, open, trapFocus, trapKey]);
 
   useEffect(() => {
     if (!open) return;

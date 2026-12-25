@@ -6,7 +6,7 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("./api", () => ({
@@ -22,8 +22,10 @@ import {
   Slider,
   Toggle,
 } from "./components/SettingsControls";
+import { useFocusTrap } from "./hooks/useFocusTrap";
 import { useHoverPopover } from "./hooks/useHoverPopover";
 import { useOverlaySurface } from "./hooks/useOverlaySurface";
+import { useTextSelectionTrigger } from "./hooks/useTextSelectionTrigger";
 import i18n from "./i18n";
 import { interleaveBilingualHtml } from "./lib/bilingualHtml";
 import { applyHighlights } from "./lib/highlightDom";
@@ -81,6 +83,100 @@ function OverlayHarness({ onClose }: { onClose: () => void }) {
       <div ref={ref} role="dialog" aria-label="Test surface">
         <button type="button">Inside action</button>
       </div>
+    </div>
+  );
+}
+
+function SelectionTriggerHarness({
+  mountKey,
+  onSelect,
+  onClear,
+}: {
+  mountKey: number;
+  onSelect: () => void;
+  onClear: () => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  useTextSelectionTrigger({
+    containerRef,
+    onSelect,
+    onClear,
+    mountKey,
+    enabled: true,
+  });
+  return (
+    <div key={mountKey} ref={containerRef} data-testid={`sel-host-${mountKey}`}>
+      Selectable text
+    </div>
+  );
+}
+
+function PopoverSwapHarness({
+  activeMenu,
+}: {
+  activeMenu: "chapters" | "sleep" | null;
+}) {
+  const popRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  useOverlaySurface({
+    ref: popRef,
+    open: activeMenu !== null,
+    onClose: () => {},
+    ignoreRef: barRef,
+    trapKey: activeMenu,
+  });
+  return (
+    <div ref={barRef}>
+      <button type="button">Chapters Trigger</button>
+      {activeMenu === "chapters" && (
+        <div ref={popRef} role="menu" aria-label="Chapters">
+          <button type="button" role="menuitem">
+            Chapter 1
+          </button>
+        </div>
+      )}
+      {activeMenu === "sleep" && (
+        <div ref={popRef} role="menu" aria-label="Sleep timer">
+          <button type="button" role="menuitem">
+            15 min
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PausedTrapHarness({
+  paused,
+  open,
+}: {
+  paused: boolean;
+  open: boolean;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, open, { paused });
+  return open ? (
+    <div ref={dialogRef} role="dialog" aria-label="Criteria">
+      <button type="button">Criteria Action</button>
+    </div>
+  ) : null;
+}
+
+function FocusTrapLifecycleHarness() {
+  const [open, setOpen] = useState(false);
+  const [paused, setPaused] = useState(false);
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen(true)}>
+        Open Criteria
+      </button>
+      <button type="button" onClick={() => setPaused((p) => !p)}>
+        Toggle Pause
+      </button>
+      <button type="button" onClick={() => setOpen(false)}>
+        Close Criteria
+      </button>
+      <PausedTrapHarness open={open} paused={paused} />
     </div>
   );
 }
@@ -325,5 +421,140 @@ describe("Desktop accessibility hardening", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("useTextSelectionTrigger re-attaches on mountKey change, ignores macOS Ctrl+Click, and handles ContextMenu key", () => {
+    vi.useFakeTimers();
+    const onSelect = vi.fn();
+    const onClear = vi.fn();
+    const { rerender } = render(
+      <SelectionTriggerHarness
+        mountKey={1}
+        onSelect={onSelect}
+        onClear={onClear}
+      />,
+    );
+
+    const firstHost = screen.getByTestId("sel-host-1");
+    // macOS Ctrl+Click context menu gesture must not trigger selection toolbar.
+    fireEvent.mouseUp(firstHost, { button: 0, ctrlKey: true });
+    act(() => {
+      vi.advanceTimersByTime(10);
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Primary mouseup triggers onSelect.
+    fireEvent.mouseUp(firstHost, { button: 0 });
+    act(() => {
+      vi.advanceTimersByTime(10);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Remounting with new mountKey re-attaches listeners to the new DOM node.
+    rerender(
+      <SelectionTriggerHarness
+        mountKey={2}
+        onSelect={onSelect}
+        onClear={onClear}
+      />,
+    );
+    const secondHost = screen.getByTestId("sel-host-2");
+    fireEvent.mouseUp(secondHost, { button: 0 });
+    act(() => {
+      vi.advanceTimersByTime(10);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(2);
+
+    // ContextMenu key triggers selection check; collapsed selection does not arm onClear.
+    fireEvent.keyUp(secondHost, { key: "ContextMenu" });
+    expect(onSelect).toHaveBeenCalledTimes(3);
+    fireEvent(document, new Event("selectionchange"));
+    expect(onClear).not.toHaveBeenCalled();
+  });
+
+  it("useOverlaySurface moves focus into newly swapped popover when trapKey changes while open", () => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+      { width: 100, height: 24 },
+    ] as unknown as DOMRectList);
+    const { rerender } = render(<PopoverSwapHarness activeMenu="chapters" />);
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: "Chapter 1" }),
+    );
+
+    rerender(<PopoverSwapHarness activeMenu="sleep" />);
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: "15 min" }),
+    );
+  });
+
+  it("useFocusTrap paused mode preserves original restore target across pause/resume", () => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+      { width: 100, height: 24 },
+    ] as unknown as DOMRectList);
+    render(<FocusTrapLifecycleHarness />);
+    const openBtn = screen.getByRole("button", { name: "Open Criteria" });
+    openBtn.focus();
+    fireEvent.click(openBtn);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Criteria Action" }),
+    );
+
+    // Pause (simulating nested ConfirmDialog opening) -> must NOT restore focus to openBtn.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Pause" }));
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Criteria Action" }),
+    );
+
+    // Resume (simulating ConfirmDialog cancelled) -> then close -> restores original openBtn.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Pause" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close Criteria" }));
+    expect(document.activeElement).toBe(openBtn);
+  });
+
+  it("SettingsControls Row does not put aria-label on wrapper div or dangling htmlFor on Segmented", () => {
+    const { container } = render(
+      <div>
+        <Row label="Wrapped control" desc="Desc text">
+          <div className="wrapper-box">
+            <Toggle checked={false} onChange={() => {}} />
+          </div>
+        </Row>
+        <Row label="Segmented group">
+          <Segmented
+            value="a"
+            options={[
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ]}
+            onChange={() => {}}
+          />
+        </Row>
+      </div>,
+    );
+
+    const wrapper = container.querySelector(".wrapper-box")!;
+    expect(wrapper.getAttribute("aria-label")).toBeNull();
+    expect(wrapper.getAttribute("aria-describedby")).toBeNull();
+
+    const rows = container.querySelectorAll(".settings-row");
+    expect(rows[0].querySelector("label")).toBeNull();
+    expect(rows[1].querySelector("label")).toBeNull();
+  });
+
+  it("Lightbox shifts focus off zoomReset button when resetting to 100% disables it", () => {
+    render(
+      <Lightbox
+        items={[{ src: "https://example.com/a.png", alt: "A" }]}
+        index={0}
+        onClose={() => {}}
+      />,
+    );
+    const zoomIn = screen.getByRole("button", { name: /zoom in/i });
+    const resetBtn = screen.getByRole("button", { name: /reset zoom/i });
+    fireEvent.click(zoomIn);
+    resetBtn.focus();
+    fireEvent.click(resetBtn);
+    expect((resetBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(document.activeElement).toBe(zoomIn);
   });
 });

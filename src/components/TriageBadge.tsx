@@ -100,6 +100,7 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
     });
   };
   const hideOnLeave = () => {
+    popover.resetDismissLatch();
     popover.scheduleClose();
   };
   const hideOnBlur = () => {

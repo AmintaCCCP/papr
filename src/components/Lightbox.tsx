@@ -66,6 +66,9 @@ export default function Lightbox({
 
   const rootRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+  const zoomOutBtnRef = useRef<HTMLButtonElement>(null);
+  const zoomResetBtnRef = useRef<HTMLButtonElement>(null);
+  const zoomInBtnRef = useRef<HTMLButtonElement>(null);
 
   // Modal focus trap + LIFO Escape dismissal + focus restoration.
   useOverlaySurface({
@@ -475,32 +478,60 @@ export default function Lightbox({
       {/* biome-ignore lint/a11y/noStaticElementInteractions: controls container only stops backdrop click */}
       <div className="lightbox-controls" onClick={stop}>
         <button
+          ref={zoomOutBtnRef}
           type="button"
           className="lightbox-ctrl-btn"
           aria-label={t("reader.lightboxZoomOut")}
           title={t("reader.lightboxZoomOut")}
           disabled={zoomPct <= Math.round(MIN_SCALE * 100)}
-          onClick={() => zoomBy(1 / ZOOM_STEP)}
+          onClick={() => {
+            const nextPct = Math.round(
+              clamp(view.current.scale / ZOOM_STEP, MIN_SCALE, MAX_SCALE) * 100,
+            );
+            zoomBy(1 / ZOOM_STEP);
+            if (nextPct <= Math.round(MIN_SCALE * 100)) {
+              (zoomInBtnRef.current ?? rootRef.current)?.focus({
+                preventScroll: true,
+              });
+            }
+          }}
         >
           <Icon name="minus" size={14} />
         </button>
         <button
+          ref={zoomResetBtnRef}
           type="button"
           className="lightbox-ctrl-btn lightbox-ctrl-pct"
           aria-label={t("reader.lightboxZoomReset")}
           title={t("reader.lightboxZoomReset")}
           disabled={atFit}
-          onClick={resetView}
+          onClick={() => {
+            resetView();
+            (zoomInBtnRef.current ?? rootRef.current)?.focus({
+              preventScroll: true,
+            });
+          }}
         >
           {zoomPct}%
         </button>
         <button
+          ref={zoomInBtnRef}
           type="button"
           className="lightbox-ctrl-btn"
           aria-label={t("reader.lightboxZoomIn")}
           title={t("reader.lightboxZoomIn")}
           disabled={zoomPct >= Math.round(MAX_SCALE * 100)}
-          onClick={() => zoomBy(ZOOM_STEP)}
+          onClick={() => {
+            const nextPct = Math.round(
+              clamp(view.current.scale * ZOOM_STEP, MIN_SCALE, MAX_SCALE) * 100,
+            );
+            zoomBy(ZOOM_STEP);
+            if (nextPct >= Math.round(MAX_SCALE * 100)) {
+              (zoomOutBtnRef.current ?? rootRef.current)?.focus({
+                preventScroll: true,
+              });
+            }
+          }}
         >
           <Icon name="plus" size={14} />
         </button>

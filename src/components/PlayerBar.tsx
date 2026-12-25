@@ -207,6 +207,7 @@ export default function PlayerBar() {
     ignoreRef: barRef,
     dismissOnOutsideClick: true,
     deferOutside: false,
+    trapKey: openMenu,
   });
 
   // Cancel any active speechSynthesis/cloud audio and persist podcast position on unload/unmount.

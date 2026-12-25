@@ -162,6 +162,7 @@ function Sidebar({
   } | null>(null);
   const [topicHealth, setTopicHealth] = useState<Topic | null>(null);
   const [topicDragId, setTopicDragId] = useState<number | null>(null);
+  const topicReorderSeqRef = useRef(0);
 
   const [collapsed, setCollapsed] = useState<Record<number, boolean>>(() => {
     try {
@@ -697,9 +698,12 @@ function Sidebar({
     const next = [...list];
     const [moved] = next.splice(from, 1);
     next.splice(to, 0, moved);
+    const seq = ++topicReorderSeqRef.current;
     qc.setQueryData(["topics"], next);
     api.reorderTopics(next.map((x) => x.id)).catch((e) => {
-      qc.setQueryData(["topics"], list);
+      if (topicReorderSeqRef.current === seq) {
+        qc.setQueryData(["topics"], list);
+      }
       reportError(e);
     });
   };
@@ -711,9 +715,12 @@ function Sidebar({
     if (idx < 0 || target < 0 || target >= list.length) return;
     const next = [...list];
     [next[idx], next[target]] = [next[target], next[idx]];
+    const seq = ++topicReorderSeqRef.current;
     qc.setQueryData(["topics"], next);
     api.reorderTopics(next.map((x) => x.id)).catch((e) => {
-      qc.setQueryData(["topics"], list);
+      if (topicReorderSeqRef.current === seq) {
+        qc.setQueryData(["topics"], list);
+      }
       reportError(e);
     });
   };

@@ -983,6 +983,7 @@ export default function AiSettingsSection({
               <div className="briefing-tts-key-row">
                 <input
                   id="ai-tts-apikey"
+                  aria-label={t("settings.ai.ttsApiKey")}
                   className="s-text-input"
                   type={showTtsKey ? "text" : "password"}
                   {...NO_AUTOCORRECT}
@@ -1063,6 +1064,7 @@ export default function AiSettingsSection({
             >
               <input
                 id="ai-tts-model"
+                aria-label={t("settings.ai.ttsModel")}
                 className="s-text-input"
                 type="text"
                 {...NO_AUTOCORRECT}
@@ -1090,6 +1092,7 @@ export default function AiSettingsSection({
               <>
                 <input
                   id="ai-tts-voice"
+                  aria-label={t("settings.ai.ttsVoice")}
                   className="s-text-input"
                   type="text"
                   list="ai-tts-voice-presets"
@@ -1289,6 +1292,7 @@ function SlotSection({
         <input
           className="s-text-input"
           id={`ai-${which}-apikey`}
+          aria-label={t("settings.advanced.aiApiKey")}
           type="password"
           {...NO_AUTOCORRECT}
           value={slot.apiKey}

@@ -480,7 +480,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const confirmOpen = confirmDiscard || confirmReset;
-  useFocusTrap(dialogRef, !confirmOpen);
+  useFocusTrap(dialogRef, true, { paused: confirmOpen });
 
   const mountedRef = useRef(true);
   const previewSeqRef = useRef(0);
