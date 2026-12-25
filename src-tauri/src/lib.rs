@@ -509,6 +509,7 @@ pub fn run() {
             commands::ai_clear_usage_logs,
             commands::ai_export_usage_csv,
             commands::ai_summarize,
+            commands::generate_article_info_card,
             commands::ai_podcast_guide,
             commands::ai_podcast_deep_read,
             commands::default_summary_prompt,

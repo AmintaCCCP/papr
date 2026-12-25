@@ -1346,7 +1346,6 @@ pub(crate) async fn run_translation(
 
 /// Load the article metadata and extracted/plain text needed for Article AI
 /// Info Card generation.
-#[allow(dead_code)] // Wired into commands.rs in Phase 2.
 pub(crate) fn load_article_info_card_input(
     conn: &rusqlite::Connection,
     article_id: i64,
@@ -1366,7 +1365,6 @@ pub(crate) fn load_article_info_card_input(
 
 /// Resolve the target language for an Article AI Info Card: explicit override
 /// first, then the user's persisted UI `language` setting.
-#[allow(dead_code)] // Wired into commands.rs in Phase 2.
 pub(crate) fn resolve_info_card_language(
     conn: &rusqlite::Connection,
     target_lang: Option<&str>,
@@ -1381,10 +1379,16 @@ pub(crate) fn resolve_info_card_language(
         .filter(|s| !s.is_empty())
 }
 
+fn ensure_info_card_input_non_empty(input: &ai::ArticleInfoCardInput) -> AppResult<()> {
+    if input.title.trim().is_empty() && input.body.trim().is_empty() {
+        return Err(AppError::code("noArticleBody"));
+    }
+    Ok(())
+}
+
 /// Load article context by `article_id` and generate a structured
 /// [`ai::ArticleInfoCardData`] payload using Papr's existing AI routing and
 /// usage-ledger infrastructure.
-#[allow(dead_code)] // Wired into commands.rs in Phase 2.
 pub(crate) async fn generate_article_info_card_for_article(
     app: &AppHandle,
     article_id: i64,
@@ -1398,9 +1402,7 @@ pub(crate) async fn generate_article_info_card_for_article(
         .db
         .read(move |conn| {
             let input = load_article_info_card_input(conn, article_id)?;
-            if input.title.trim().is_empty() && input.body.trim().is_empty() {
-                return Err(AppError::code("noArticles"));
-            }
+            ensure_info_card_input_non_empty(&input)?;
             let lang = resolve_info_card_language(conn, target_lang.as_deref());
             let resolved = resolve_for_ui(&app_db, conn, AiTaskKind::Summary, bypass_budget_once)?;
             Ok::<_, AppError>((resolved, input, lang))
@@ -1872,5 +1874,26 @@ mod tests {
         assert_eq!(input.author.as_deref(), Some("Ada"));
         assert_eq!(input.source_type.as_deref(), Some("rss"));
         assert_eq!(input.published_at.as_deref(), Some("2026-12-24T10:00:00Z"));
+    }
+
+    #[test]
+    fn ensure_info_card_input_non_empty_returns_no_article_body_code() {
+        let empty = ai::ArticleInfoCardInput {
+            title: "   ".into(),
+            body: "\n\t ".into(),
+            source_url: String::new(),
+            feed_title: None,
+            author: None,
+            source_type: None,
+            published_at: None,
+        };
+        let err = ensure_info_card_input_non_empty(&empty).unwrap_err();
+        assert_eq!(err.code_str(), "noArticleBody");
+
+        let titled = ai::ArticleInfoCardInput {
+            title: "Has Title".into(),
+            ..empty
+        };
+        assert!(ensure_info_card_input_non_empty(&titled).is_ok());
     }
 }

@@ -12,6 +12,7 @@ import type {
   AiUsageSummary,
   AnkiExportResult,
   ArticleDetail,
+  ArticleInfoCardData,
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
@@ -668,6 +669,20 @@ export function aiSummarize(
     bypassBudgetOnce: bypassBudgetOnce ?? null,
   });
 }
+
+/** Generate a structured TE paper-instrument Article AI Info Card payload. */
+export const generateArticleInfoCard = (
+  articleId: number,
+  targetLang?: string | null,
+  bypassBudgetOnce?: boolean,
+  runId?: string | null,
+) =>
+  invoke<ArticleInfoCardData>("generate_article_info_card", {
+    articleId,
+    targetLang: targetLang ?? null,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+    runId: runId ?? null,
+  });
 
 /** Stream and cache an AI-generated Episode Guide (导读) for a podcast episode. */
 export function aiPodcastGuide(
