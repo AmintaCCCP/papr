@@ -1180,6 +1180,7 @@ function AppearanceSection() {
               ref={cssFileInputRef}
               type="file"
               accept=".css,text/css"
+              aria-label={t("settings.appearance.customCssImport")}
               style={{ display: "none" }}
               onChange={handleCssFileChange}
             />
@@ -1636,12 +1637,12 @@ function PodcastSection() {
       }),
     ).then((entries) => {
       if (cancelled) return;
-      for (const id of missingIds) {
-        fetchedEpisodeIdsRef.current.add(id);
-      }
       const updates: Record<number, string> = {};
       for (const entry of entries) {
-        if (entry) updates[entry[0]] = entry[1];
+        if (entry) {
+          fetchedEpisodeIdsRef.current.add(entry[0]);
+          updates[entry[0]] = entry[1];
+        }
       }
       if (Object.keys(updates).length > 0) {
         setEpisodeTitles((prev) => ({ ...prev, ...updates }));
@@ -2157,6 +2158,7 @@ function PodcastSection() {
               <input
                 type="text"
                 className="s-input"
+                aria-label={t("settings.podcast.asrCloudBaseUrl")}
                 value={cloudBaseUrl}
                 placeholder={
                   activePreset.baseUrl || "https://api.example.com/v1"
@@ -2174,6 +2176,7 @@ function PodcastSection() {
                 <input
                   type="text"
                   className="s-input"
+                  aria-label={t("settings.podcast.asrCloudModel")}
                   list={`asr-models-${activeProvider}`}
                   value={cloudModel}
                   placeholder={activePreset.defaultModel || "whisper-1"}
@@ -2198,6 +2201,7 @@ function PodcastSection() {
                 <input
                   type={showCloudKey ? "text" : "password"}
                   className="s-input"
+                  aria-label={t("settings.podcast.asrCloudApiKey")}
                   value={cloudApiKey}
                   placeholder={
                     asrConfig?.hasCloudApiKey
@@ -2556,6 +2560,7 @@ function FoloTokenGroup({ onToast }: { onToast: (m: string) => void }) {
         <input
           className="modal-input"
           type="password"
+          aria-label={t("settings.subscriptions.foloTokenLabel")}
           style={{ width: 240, marginBottom: 0 }}
           {...NO_AUTOCORRECT}
           disabled={stored === null}
@@ -2700,6 +2705,7 @@ function SubscriptionsSection({
         ref={fileRef}
         type="file"
         accept=".opml,.xml"
+        aria-label={t("settings.subscriptions.importOpml")}
         style={{ display: "none" }}
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -2725,6 +2731,7 @@ function SubscriptionsSection({
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              aria-label={t("settings.subscriptions.searchPlaceholder")}
               placeholder={t("settings.subscriptions.searchPlaceholder")}
               {...NO_AUTOCORRECT}
               style={{
@@ -3854,6 +3861,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             {urls.length > 1 && (
               <select
                 className="modal-input"
+                aria-label={t("settings.sync.mobileWebUrl")}
                 style={{ marginBottom: 6 }}
                 value={selectedUrlIdx}
                 onChange={(e) => setSelectedUrlIdx(Number(e.target.value))}
@@ -4777,6 +4785,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
               <input
                 className="modal-input"
                 style={{ margin: 0 }}
+                aria-label={t("settings.sync.serverPlaceholder")}
                 placeholder={t("settings.sync.serverPlaceholder")}
                 {...NO_AUTOCORRECT}
                 value={url}
@@ -4785,6 +4794,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
               <input
                 className="modal-input"
                 style={{ margin: 0 }}
+                aria-label={`${t("settings.nav.sync")} · ${t("settings.sync.userPlaceholder")}`}
                 placeholder={t("settings.sync.userPlaceholder")}
                 {...NO_AUTOCORRECT}
                 value={user}
@@ -4794,6 +4804,11 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 className="modal-input"
                 style={{ margin: 0 }}
                 type="password"
+                aria-label={
+                  provider === "miniflux"
+                    ? `${t("settings.nav.sync")} · ${t("settings.sync.appPassPlaceholder")}`
+                    : `${t("settings.nav.sync")} · ${t("settings.sync.passPlaceholder")}`
+                }
                 placeholder={
                   provider === "miniflux"
                     ? t("settings.sync.appPassPlaceholder")
@@ -5042,6 +5057,7 @@ function IconPicker({
             ref={fileRef}
             type="file"
             accept="image/png,image/jpeg,image/svg+xml"
+            aria-label={t("settings.integrations.iconUpload")}
             hidden
             onChange={(e) => {
               pickFile(e.target.files?.[0]);
@@ -6630,6 +6646,10 @@ function CustomEditor({
   const [headers, setHeaders] = useState<{ k: string; v: string }[]>(
     Object.entries(custom?.headers ?? {}).map(([k, v]) => ({ k, v })),
   );
+  // Defer displaying validation errors until the user interacts with a field
+  // (blur/edit) or attempts to submit, so opening a blank editor doesn't flash
+  // a red alert immediately.
+  const [showValidation, setShowValidation] = useState(false);
 
   const validationReasons: string[] = [];
   if (name.trim().length === 0) {
@@ -6673,6 +6693,7 @@ function CustomEditor({
   const valid = validationReasons.length === 0;
 
   const save = () => {
+    setShowValidation(true);
     if (!valid) return;
     const cleanedHeaders: Record<string, string> = {};
     for (const { k, v } of headers) {
@@ -6700,9 +6721,14 @@ function CustomEditor({
     <div className="rule-card integ-editor">
       <input
         className="rule-input"
+        aria-label={t("settings.integrations.namePlaceholder")}
         {...NO_AUTOCORRECT}
         value={name}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => {
+          setShowValidation(true);
+          setName(e.target.value);
+        }}
+        onBlur={() => setShowValidation(true)}
         placeholder={t("settings.integrations.namePlaceholder")}
       />
       <IconPicker icon={icon} fallback="send" onChange={setIcon} />
@@ -6748,9 +6774,14 @@ function CustomEditor({
             </select>
             <input
               className="rule-input"
+              aria-label={t("settings.integrations.kindWebhook")}
               {...NO_AUTOCORRECT}
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                setShowValidation(true);
+                setUrl(e.target.value);
+              }}
+              onBlur={() => setShowValidation(true)}
               placeholder="https://example.com/hook"
             />
           </div>
@@ -6806,6 +6837,7 @@ function CustomEditor({
           </button>
           <textarea
             className="rule-input integ-body"
+            aria-label={t("settings.integrations.bodyLabel")}
             {...NO_AUTOCORRECT}
             value={body}
             onChange={(e) => setBody(e.target.value)}
@@ -6816,9 +6848,14 @@ function CustomEditor({
       ) : (
         <input
           className="rule-input"
+          aria-label={t("settings.integrations.kindUrlScheme")}
           {...NO_AUTOCORRECT}
           value={scheme}
-          onChange={(e) => setScheme(e.target.value)}
+          onChange={(e) => {
+            setShowValidation(true);
+            setScheme(e.target.value);
+          }}
+          onBlur={() => setShowValidation(true)}
           placeholder="obsidian://new?vault=MyVault&name=[title]&content=[content_markdown]"
         />
       )}
@@ -6835,7 +6872,7 @@ function CustomEditor({
           ))}
         </div>
       </div>
-      {!valid && (
+      {showValidation && !valid && (
         <div
           role="alert"
           style={{
@@ -6855,7 +6892,7 @@ function CustomEditor({
           type="button"
           className="s-btn primary"
           onClick={save}
-          disabled={!valid}
+          aria-disabled={!valid}
         >
           {t("common.save")}
         </button>
@@ -7927,7 +7964,11 @@ function FiltersSection({
           const exp = expiryLabel(r.expiresAt);
           return (
             <div className="rule-row" key={r.id}>
-              <Toggle checked={r.enabled} onChange={() => toggle(r)} />
+              <Toggle
+                checked={r.enabled}
+                aria-label={r.name || t("settings.filters.untitled")}
+                onChange={() => toggle(r)}
+              />
               <div
                 className="rule-text"
                 style={{ opacity: r.enabled && !exp?.expired ? 1 : 0.5 }}
@@ -8249,6 +8290,7 @@ function RuleEditor({
     <div className="rule-card">
       <input
         className="rule-input"
+        aria-label={t("settings.filters.namePlaceholder")}
         {...NO_AUTOCORRECT}
         value={name}
         onChange={(e) => setName(e.target.value)}
@@ -8273,6 +8315,7 @@ function RuleEditor({
                   )}
                   <div className="rule-cond-row">
                     <Select
+                      aria-label={t("settings.filters.conditionFieldLabel")}
                       value={c.field}
                       onChange={(v) =>
                         patchCond(gi, ci, { field: v as RuleField })
@@ -8283,6 +8326,7 @@ function RuleEditor({
                       }))}
                     />
                     <Select
+                      aria-label={t("settings.filters.conditionOperatorLabel")}
                       value={c.operator}
                       onChange={(v) =>
                         patchCond(gi, ci, { operator: v as RuleOperator })
@@ -8294,6 +8338,11 @@ function RuleEditor({
                     />
                     <input
                       className="rule-input rule-cond-value"
+                      aria-label={
+                        c.operator === "regex"
+                          ? t("settings.filters.regexPlaceholder")
+                          : t("settings.filters.valuePlaceholder")
+                      }
                       {...NO_AUTOCORRECT}
                       value={c.value}
                       onChange={(e) =>
@@ -8460,6 +8509,7 @@ function RuleEditor({
             <div className="rule-rewrite-row" key={i}>
               <input
                 className="rule-input"
+                aria-label={t("settings.filters.rewriteFrom")}
                 {...NO_AUTOCORRECT}
                 value={r.from}
                 onChange={(e) => patchRewrite(i, { from: e.target.value })}
@@ -8468,6 +8518,7 @@ function RuleEditor({
               <span className="rule-rewrite-arrow">→</span>
               <input
                 className="rule-input"
+                aria-label={t("settings.filters.rewriteTo")}
                 {...NO_AUTOCORRECT}
                 value={r.to}
                 onChange={(e) => patchRewrite(i, { to: e.target.value })}

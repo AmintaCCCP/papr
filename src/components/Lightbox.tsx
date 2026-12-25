@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { isComposingKey } from "../lib/ime";
-import { registerOverlayEscape } from "../lib/overlay";
 import Icon from "./Icon";
 
+export interface LightboxItem {
+  src: string;
+  alt: string;
+}
+
 interface Props {
-  /** The working (already-loaded, possibly proxied) src of every image in the
-   *  article, in reading order. */
-  srcs: string[];
+  /** The working (already-loaded, possibly proxied) src and alt text of every
+   *  image in the article, in reading order. */
+  items: LightboxItem[];
   /** Index of the image the user clicked. */
   index: number;
   onClose: () => void;
@@ -29,18 +34,20 @@ interface Props {
 // max caps how far in before the pixels blur into mush.
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 4;
+const ZOOM_STEP = 1.25;
+const PAN_STEP_PX = 80;
 
 const clamp = (n: number, lo: number, hi: number) =>
   Math.min(hi, Math.max(lo, n));
 
-/** Full-screen image viewer (issue #87). Opens from a click on an article-body
- *  image and cycles through every image in the article via the on-screen arrows
- *  or the ← / → keys. The wheel zooms (anchored to the cursor), and the image
- *  can be dragged to pan once zoomed in. Videos are intentionally excluded —
- *  sanitize forces `controls` on every `<video>`, so they already have native
- *  fullscreen. */
+/** Full-screen image viewer (issue #87). Opens from a click or keyboard
+ *  activation on an article-body image and cycles through every image in the
+ *  article via the on-screen arrows or the ← / → keys. Supports wheel/pinch
+ *  zoom, drag-to-pan, and single-pointer + keyboard zoom/pan/reset controls
+ *  (WCAG 2.5.7). Videos are intentionally excluded — sanitize forces `controls`
+ *  on every `<video>`, so they already have native fullscreen. */
 export default function Lightbox({
-  srcs,
+  items,
   index,
   onClose,
   onCopyImage,
@@ -52,10 +59,24 @@ export default function Lightbox({
 }: Props) {
   const { t } = useTranslation();
   const [i, setI] = useState(index);
-  const many = srcs.length > 1;
+  const [zoomPct, setZoomPct] = useState(100);
+  const [isPanned, setIsPanned] = useState(false);
+  const many = items.length > 1;
+  const currentItem = items[i] ?? { src: "", alt: "" };
 
   const rootRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+  const zoomOutBtnRef = useRef<HTMLButtonElement>(null);
+  const zoomResetBtnRef = useRef<HTMLButtonElement>(null);
+  const zoomInBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Modal focus trap + LIFO Escape dismissal + focus restoration.
+  useOverlaySurface({
+    ref: rootRef,
+    open: true,
+    onClose,
+  });
+
   // The current zoom/pan transform. Kept in a ref and applied straight to the
   // <img> style — wheel events fire far faster than React can re-render, so
   // state would lag the pointer. Only a change of shown image (below) resets it.
@@ -70,9 +91,19 @@ export default function Lightbox({
   // to the image by pointer capture) can't bubble up and close the lightbox.
   const justDragged = useRef(false);
 
+  const syncControlsState = useCallback(
+    (next: { scale: number; tx: number; ty: number }) => {
+      const pct = Math.round(next.scale * 100);
+      setZoomPct((prev) => (prev === pct ? prev : pct));
+      const panned = Math.abs(next.tx) > 0.5 || Math.abs(next.ty) > 0.5;
+      setIsPanned((prev) => (prev === panned ? prev : panned));
+    },
+    [],
+  );
+
   // Return to the fit view. Called when the shown image changes, so the next
   // image never renders (even for a frame) at the previous one's zoom level.
-  const resetView = () => {
+  const resetView = useCallback(() => {
     view.current = { scale: 1, tx: 0, ty: 0 };
     drag.current = null;
     const el = imgRef.current;
@@ -80,60 +111,131 @@ export default function Lightbox({
       el.style.transform = "";
       el.style.cursor = "";
     }
-  };
+    syncControlsState(view.current);
+  }, [syncControlsState]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
-  const prev = useCallback(() => {
-    resetView();
-    setI((v) => (v - 1 + srcs.length) % srcs.length);
-  }, [srcs.length]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
-  const next = useCallback(() => {
-    resetView();
-    setI((v) => (v + 1) % srcs.length);
-  }, [srcs.length]);
-
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (isComposingKey(e)) return;
-      if (e.key === "ArrowLeft") prev();
-      else if (e.key === "ArrowRight") next();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      unregisterEscape();
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [onClose, prev, next]);
-
-  const applyView = (next: { scale: number; tx: number; ty: number }) => {
-    view.current = next;
-    const el = imgRef.current;
-    if (el) {
-      el.style.transform = `translate3d(${next.tx}px, ${next.ty}px, 0) scale(${next.scale})`;
-      el.style.cursor = "grab";
-    }
-  };
+  const applyView = useCallback(
+    (next: { scale: number; tx: number; ty: number }) => {
+      view.current = next;
+      const el = imgRef.current;
+      if (el) {
+        el.style.transform = `translate3d(${next.tx}px, ${next.ty}px, 0) scale(${next.scale})`;
+        el.style.cursor = "grab";
+      }
+      syncControlsState(next);
+    },
+    [syncControlsState],
+  );
 
   // Zoom to `s1` while keeping the point under (x, y) stationary. With
   // `transform-origin: 0 0`, an element point at screen offset
   // (x - rect.left, y - rect.top) from the image's box must keep that offset
   // under the cursor, so the translation is moved by (1 - ratio) × it.
-  const zoomAt = (s1: number, x: number, y: number) => {
-    const img = imgRef.current;
-    if (!img) return;
-    const v = view.current;
-    const target = clamp(s1, MIN_SCALE, MAX_SCALE);
-    const ratio = target / v.scale;
-    if (ratio === 1) return;
-    const rect = img.getBoundingClientRect();
-    applyView({
-      scale: target,
-      tx: v.tx + (1 - ratio) * (x - rect.left),
-      ty: v.ty + (1 - ratio) * (y - rect.top),
-    });
-  };
+  const zoomAt = useCallback(
+    (s1: number, x: number, y: number) => {
+      const img = imgRef.current;
+      if (!img) return;
+      const v = view.current;
+      const target = clamp(s1, MIN_SCALE, MAX_SCALE);
+      const ratio = target / v.scale;
+      if (ratio === 1) return;
+      const rect = img.getBoundingClientRect();
+      applyView({
+        scale: target,
+        tx: v.tx + (1 - ratio) * (x - rect.left),
+        ty: v.ty + (1 - ratio) * (y - rect.top),
+      });
+    },
+    [applyView],
+  );
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const img = imgRef.current;
+      if (!img) return;
+      const rect = img.getBoundingClientRect();
+      const cx =
+        rect.width > 0 ? rect.left + rect.width / 2 : window.innerWidth / 2;
+      const cy =
+        rect.height > 0 ? rect.top + rect.height / 2 : window.innerHeight / 2;
+      zoomAt(view.current.scale * factor, cx, cy);
+    },
+    [zoomAt],
+  );
+
+  const panBy = useCallback(
+    (dx: number, dy: number) => {
+      const v = view.current;
+      applyView({
+        scale: v.scale,
+        tx: v.tx + dx,
+        ty: v.ty + dy,
+      });
+    },
+    [applyView],
+  );
+
+  const prev = useCallback(() => {
+    if (items.length <= 1) return;
+    resetView();
+    setI((v) => (v - 1 + items.length) % items.length);
+  }, [items.length, resetView]);
+
+  const next = useCallback(() => {
+    if (items.length <= 1) return;
+    resetView();
+    setI((v) => (v + 1) % items.length);
+  }, [items.length, resetView]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomBy(ZOOM_STEP);
+        return;
+      }
+      if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomBy(1 / ZOOM_STEP);
+        return;
+      }
+      if (e.key === "0") {
+        e.preventDefault();
+        resetView();
+        return;
+      }
+      const zoomed = view.current.scale > 1.001;
+      if (zoomed || e.shiftKey) {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          panBy(PAN_STEP_PX, 0);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          panBy(-PAN_STEP_PX, 0);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          panBy(0, PAN_STEP_PX);
+          return;
+        }
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          panBy(0, -PAN_STEP_PX);
+          return;
+        }
+      }
+      if (e.key === "ArrowLeft") prev();
+      else if (e.key === "ArrowRight") next();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [prev, next, zoomBy, panBy, resetView]);
 
   // The wheel handler needs `passive: false` so it can stop the reader behind
   // the lightbox scrolling (and ctrl+wheel page-zoom); React attaches wheel
@@ -158,10 +260,10 @@ export default function Lightbox({
   }, []);
 
   // Reset zoom/pan whenever the shown image changes (arrows, keys).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset view when active image index changes
   useEffect(() => {
     resetView();
-  }, [i]);
+  }, [i, resetView]);
 
   // Dragging pans the image — freely, to any position, at any zoom level.
   const onPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
@@ -216,11 +318,16 @@ export default function Lightbox({
     stop(e);
   };
 
+  const atFit = zoomPct === 100 && !isPanned;
+
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-    // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape is handled by useOverlaySurface
     <div
       className="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("reader.lightboxLabel")}
+      tabIndex={-1}
       data-papr-overlay="lightbox"
       ref={rootRef}
       onClick={() => {
@@ -332,13 +439,13 @@ export default function Lightbox({
         </button>
       )}
 
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: image supports pointer drag pan alongside toolbar/keyboard controls */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: keyboard zoom/pan/navigation handled via Lightbox toolbar and keydown */}
       <img
         ref={imgRef}
         className="lightbox-img"
-        src={srcs[i]}
-        alt=""
+        src={currentItem.src}
+        alt={currentItem.alt}
         onClick={onImgClick}
         onDoubleClick={(e) => {
           // Already zoomed in → back to fit; otherwise jump to 2×.
@@ -367,13 +474,113 @@ export default function Lightbox({
         </button>
       )}
 
-      {many && (
-        // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
-        // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-        <div className="lightbox-counter" onClick={stop}>
-          {i + 1} / {srcs.length}
-        </div>
-      )}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: stops backdrop click propagation on the controls container */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: controls container only stops backdrop click */}
+      <div className="lightbox-controls" onClick={stop}>
+        <button
+          ref={zoomOutBtnRef}
+          type="button"
+          className="lightbox-ctrl-btn"
+          aria-label={t("reader.lightboxZoomOut")}
+          title={t("reader.lightboxZoomOut")}
+          disabled={zoomPct <= Math.round(MIN_SCALE * 100)}
+          onClick={() => {
+            const nextPct = Math.round(
+              clamp(view.current.scale / ZOOM_STEP, MIN_SCALE, MAX_SCALE) * 100,
+            );
+            zoomBy(1 / ZOOM_STEP);
+            if (nextPct <= Math.round(MIN_SCALE * 100)) {
+              (zoomInBtnRef.current ?? rootRef.current)?.focus({
+                preventScroll: true,
+              });
+            }
+          }}
+        >
+          <Icon name="minus" size={14} />
+        </button>
+        <button
+          ref={zoomResetBtnRef}
+          type="button"
+          className="lightbox-ctrl-btn lightbox-ctrl-pct"
+          aria-label={t("reader.lightboxZoomReset")}
+          title={t("reader.lightboxZoomReset")}
+          disabled={atFit}
+          onClick={() => {
+            resetView();
+            (zoomInBtnRef.current ?? rootRef.current)?.focus({
+              preventScroll: true,
+            });
+          }}
+        >
+          {zoomPct}%
+        </button>
+        <button
+          ref={zoomInBtnRef}
+          type="button"
+          className="lightbox-ctrl-btn"
+          aria-label={t("reader.lightboxZoomIn")}
+          title={t("reader.lightboxZoomIn")}
+          disabled={zoomPct >= Math.round(MAX_SCALE * 100)}
+          onClick={() => {
+            const nextPct = Math.round(
+              clamp(view.current.scale * ZOOM_STEP, MIN_SCALE, MAX_SCALE) * 100,
+            );
+            zoomBy(ZOOM_STEP);
+            if (nextPct >= Math.round(MAX_SCALE * 100)) {
+              (zoomOutBtnRef.current ?? rootRef.current)?.focus({
+                preventScroll: true,
+              });
+            }
+          }}
+        >
+          <Icon name="plus" size={14} />
+        </button>
+        <span className="lightbox-ctrl-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="lightbox-ctrl-btn"
+          aria-label={t("reader.lightboxPanUp")}
+          title={t("reader.lightboxPanUp")}
+          onClick={() => panBy(0, PAN_STEP_PX)}
+        >
+          <Icon name="arrow-up" size={14} />
+        </button>
+        <button
+          type="button"
+          className="lightbox-ctrl-btn"
+          aria-label={t("reader.lightboxPanLeft")}
+          title={t("reader.lightboxPanLeft")}
+          onClick={() => panBy(PAN_STEP_PX, 0)}
+        >
+          <Icon name="arrow-left" size={14} />
+        </button>
+        <button
+          type="button"
+          className="lightbox-ctrl-btn"
+          aria-label={t("reader.lightboxPanDown")}
+          title={t("reader.lightboxPanDown")}
+          onClick={() => panBy(0, -PAN_STEP_PX)}
+        >
+          <Icon name="arrow-down" size={14} />
+        </button>
+        <button
+          type="button"
+          className="lightbox-ctrl-btn"
+          aria-label={t("reader.lightboxPanRight")}
+          title={t("reader.lightboxPanRight")}
+          onClick={() => panBy(-PAN_STEP_PX, 0)}
+        >
+          <Icon name="arrow-right" size={14} />
+        </button>
+        {many && (
+          <>
+            <span className="lightbox-ctrl-sep" aria-hidden="true" />
+            <span className="lightbox-counter">
+              {i + 1} / {items.length}
+            </span>
+          </>
+        )}
+      </div>
 
       <div className="lightbox-hint">{t("reader.lightboxHint")}</div>
     </div>

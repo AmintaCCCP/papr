@@ -21,6 +21,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
+import { useHoverPopover } from "../hooks/useHoverPopover";
 import { useReleaseRevealOnInteract } from "../hooks/useRevealSelected";
 import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
@@ -189,8 +190,15 @@ function ArticleList({ onToast }: Props) {
     y: number;
     article: ArticleSummary;
   } | null>(null);
-  const [hover, setHover] = useState<Hover | null>(null);
-  const hoverTimer = useRef<number | undefined>(undefined);
+  const {
+    data: hover,
+    open: openHover,
+    scheduleClose: scheduleHoverClose,
+    enterPopover: onHoverPopoverEnter,
+    leavePopover: onHoverPopoverLeave,
+    closeNow: closeHoverNow,
+    resetDismissLatch: resetHoverDismissLatch,
+  } = useHoverPopover<Hover>({ openDelayMs: 650, closeDelayMs: 150 });
   const [savingTranslateMode, setSavingTranslateMode] = useState(false);
   const savingTranslateModeRef = useRef(false);
 
@@ -530,6 +538,11 @@ function ArticleList({ onToast }: Props) {
   }, [emptyDrawerEnabled, t]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const listboxRef = useRef<HTMLDivElement>(null);
+  const bulkBarVisible =
+    !timelineMode &&
+    !topicDetailMode &&
+    (multiSelectMode || selectedArticleIds.size > 0);
   const rowEstimate =
     viewMode === "card"
       ? 320
@@ -543,6 +556,7 @@ function ArticleList({ onToast }: Props) {
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowEstimate,
     overscan: 8,
+    scrollPaddingEnd: bulkBarVisible ? 116 : 0,
   });
   const vItems = virt.getVirtualItems();
   const lastVirtualIndex = vItems.at(-1)?.index ?? -1;
@@ -946,7 +960,15 @@ function ArticleList({ onToast }: Props) {
     }
   }, [query, unreadOnly, sortOldest, listAnchor, qc]);
 
-  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
+  // Dismiss any hover preview when the list scrolls so a detached or shifted
+  // row never leaves a stale preview floating over unrelated rows.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => closeHoverNow();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [closeHoverNow]);
 
   // Dismiss any hover preview (shown or still pending) when the list contents
   // change — switching feed/folder/tag, or toggling the unread / sort filters.
@@ -955,9 +977,8 @@ function ArticleList({ onToast }: Props) {
   // fires later and measures a now-detached row, placing the preview at 0,0).
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
-    window.clearTimeout(hoverTimer.current);
-    setHover(null);
-  }, [query, unreadOnly, sortOldest]);
+    closeHoverNow();
+  }, [query, unreadOnly, sortOldest, closeHoverNow]);
 
   // Jump back to the top of the list whenever the sidebar selection changes.
   // The scroll container stays mounted across the query swap, so without this
@@ -1146,19 +1167,18 @@ function ArticleList({ onToast }: Props) {
   );
 
   const leaveHover = useCallback(() => {
-    window.clearTimeout(hoverTimer.current);
-    setHover(null);
-  }, []);
+    resetHoverDismissLatch();
+    scheduleHoverClose();
+  }, [resetHoverDismissLatch, scheduleHoverClose]);
   const onHover = useCallback(
     (a: ArticleSummary, e: React.MouseEvent) => {
       if (
         e.target instanceof Element &&
         e.target.closest("[data-no-hover-preview]")
       ) {
-        leaveHover();
+        closeHoverNow();
         return;
       }
-      window.clearTimeout(hoverTimer.current);
       // Hold the row element, not a rect snapshot: the preview only appears
       // 650ms later, and the list is scrollable — measuring at hover time would
       // anchor the preview to where the row *was*, so a scroll during the delay
@@ -1166,12 +1186,13 @@ function ArticleList({ onToast }: Props) {
       // unrelated rows or off-screen. Re-measure inside the timer instead, when
       // the preview actually opens, so it tracks the row's live position.
       const row = e.currentTarget;
-      hoverTimer.current = window.setTimeout(() => {
+      openHover(() => {
+        if (!row.isConnected) return null;
         const rect = row.getBoundingClientRect();
-        setHover({ article: a, top: rect.top + 4, left: rect.right + 12 });
-      }, 650);
+        return { article: a, top: rect.top + 4, left: rect.right + 12 };
+      }, a.id);
     },
-    [leaveHover],
+    [closeHoverNow, openHover],
   );
   const onRowContextMenu = useCallback(
     (a: ArticleSummary, e: React.MouseEvent) => {
@@ -1316,15 +1337,37 @@ function ArticleList({ onToast }: Props) {
     suffix: browse.hasNextPage ? "+" : "",
   });
 
-  // Arrow-key navigation for the listbox (in addition to the global j/k) and
-  // Escape to exit multi-select mode when the listbox holds focus.
+  // Arrow-key navigation and keyboard multi-select for the listbox (in addition
+  // to the global j/k) and Escape to exit multi-select mode when the listbox
+  // holds focus.
   const onListKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposingKey(e.nativeEvent)) return;
     if (
       e.key === "Escape" &&
       (multiSelectMode || selectedArticleIds.size > 0)
     ) {
       e.preventDefault();
       clearArticleSelection();
+      return;
+    }
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      e.key.toLowerCase() === "a" &&
+      multiSelectMode &&
+      items.length > 0
+    ) {
+      e.preventDefault();
+      selectAllLoadedArticles(items.map((x) => x.id));
+      return;
+    }
+    if (
+      (e.key === " " || e.key === "Enter") &&
+      multiSelectMode &&
+      items.length > 0
+    ) {
+      e.preventDefault();
+      const targetId = selectedId ?? items[0].id;
+      toggleArticleSelection(targetId);
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
@@ -1339,6 +1382,14 @@ function ArticleList({ onToast }: Props) {
           : e.key === "ArrowDown"
             ? Math.min(items.length - 1, cur < 0 ? 0 : cur + 1)
             : Math.max(0, cur < 0 ? 0 : cur - 1);
+    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      selectArticleRange(
+        items[next].id,
+        items.map((x) => x.id),
+      );
+      openArticle(items[next].id);
+      return;
+    }
     openArticle(items[next].id);
   };
 
@@ -1766,7 +1817,10 @@ function ArticleList({ onToast }: Props) {
         </Suspense>
       )}
       {!timelineMode && !topicDetailMode && (
-        <div className="list-scroll" ref={scrollRef}>
+        <div
+          className={`list-scroll${bulkBarVisible ? " has-bulk-bar" : ""}`}
+          ref={scrollRef}
+        >
           {browse.isLoading && <ListSkeleton rows={7} />}
 
           {/* A failed fetch must not masquerade as "all caught up". */}
@@ -1845,9 +1899,11 @@ function ArticleList({ onToast }: Props) {
 
           {!browse.isLoading && items.length > 0 && (
             <div
+              ref={listboxRef}
               role="listbox"
               tabIndex={0}
               aria-labelledby="article-list-title"
+              aria-multiselectable={multiSelectMode || undefined}
               aria-activedescendant={
                 selectedId != null ? `option-article-${selectedId}` : undefined
               }
@@ -1888,6 +1944,7 @@ function ArticleList({ onToast }: Props) {
                       article={a}
                       feed={feed}
                       selected={selectedId === a.id}
+                      hoverPreviewOpen={hover?.article.id === a.id}
                       multiSelectMode={multiSelectMode}
                       bulkSelected={selectedArticleIds.has(a.id)}
                       viewMode={viewMode}
@@ -1914,103 +1971,115 @@ function ArticleList({ onToast }: Props) {
         </div>
       )}
 
-      {!timelineMode &&
-        !topicDetailMode &&
-        (multiSelectMode || selectedArticleIds.size > 0) && (
-          <div
-            className="bulk-action-bar"
-            role="toolbar"
-            aria-label={t("articleList.bulkSelectedCount", {
+      <div
+        className="sr-only"
+        role={bulkBarVisible ? "status" : undefined}
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {bulkBarVisible
+          ? t("articleList.bulkSelectedCount", {
               count: selectedArticleIds.size,
-            })}
-          >
-            <div className="bulk-action-bar-head">
-              <span className="bulk-action-count">
-                {t("articleList.bulkSelectedCount", {
-                  count: selectedArticleIds.size,
-                })}
-              </span>
-              <div className="bulk-action-meta">
-                <button
-                  type="button"
-                  className="bulk-action-link"
-                  disabled={bulkBusy || items.length === 0}
-                  onClick={() =>
-                    selectAllLoadedArticles(items.map((x) => x.id))
-                  }
-                >
-                  {t("articleList.bulkSelectAllLoaded")}
-                </button>
-                <button
-                  type="button"
-                  className="bulk-action-link"
-                  disabled={bulkBusy}
-                  onClick={clearArticleSelection}
-                >
-                  {t("articleList.bulkClearSelection")}
-                </button>
-              </div>
-            </div>
-            <div className="bulk-action-buttons">
+            })
+          : ""}
+      </div>
+
+      {bulkBarVisible && (
+        <div
+          className="bulk-action-bar"
+          role="toolbar"
+          aria-label={t("articleList.bulkSelectedCount", {
+            count: selectedArticleIds.size,
+          })}
+        >
+          <div className="bulk-action-bar-head">
+            <span className="bulk-action-count">
+              {t("articleList.bulkSelectedCount", {
+                count: selectedArticleIds.size,
+              })}
+            </span>
+            <div className="bulk-action-meta">
               <button
                 type="button"
-                className="bulk-action-btn"
-                disabled={bulkBusy || selectedArticleIds.size === 0}
-                onClick={() => void runBulkAction("read")}
+                className="bulk-action-link"
+                disabled={bulkBusy || items.length === 0}
+                onClick={() => selectAllLoadedArticles(items.map((x) => x.id))}
               >
-                <Icon name="check" size={12} />
-                <span>{t("articleList.bulkMarkRead")}</span>
+                {t("articleList.bulkSelectAllLoaded")}
               </button>
               <button
                 type="button"
-                className="bulk-action-btn"
-                disabled={bulkBusy || selectedArticleIds.size === 0}
-                onClick={() => void runBulkAction("unread")}
+                className="bulk-action-link"
+                disabled={bulkBusy}
+                onClick={() => {
+                  clearArticleSelection();
+                  listboxRef.current?.focus();
+                }}
               >
-                <Icon name="circle" size={12} />
-                <span>{t("articleList.bulkMarkUnread")}</span>
-              </button>
-              <button
-                type="button"
-                className="bulk-action-btn"
-                disabled={bulkBusy || selectedArticleIds.size === 0}
-                onClick={() =>
-                  void runBulkAction(allSelectedStarred ? "unstar" : "star")
-                }
-              >
-                <Icon
-                  name={allSelectedStarred ? "star-fill" : "star"}
-                  size={12}
-                />
-                <span>
-                  {allSelectedStarred
-                    ? t("articleList.bulkUnstar")
-                    : t("articleList.bulkStar")}
-                </span>
-              </button>
-              <button
-                type="button"
-                className="bulk-action-btn"
-                disabled={bulkBusy || selectedArticleIds.size === 0}
-                onClick={() =>
-                  void runBulkAction(
-                    allSelectedReadLater ? "unReadLater" : "readLater",
-                  )
-                }
-              >
-                <Icon
-                  name={allSelectedReadLater ? "bookmark-fill" : "bookmark"}
-                  size={12}
-                />
-                <span>
-                  {allSelectedReadLater
-                    ? t("articleList.bulkRemoveReadLater")
-                    : t("articleList.bulkReadLater")}
-                </span>
+                {t("articleList.bulkClearSelection")}
               </button>
             </div>
           </div>
-        )}
+          <div className="bulk-action-buttons">
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy || selectedArticleIds.size === 0}
+              onClick={() => void runBulkAction("read")}
+            >
+              <Icon name="check" size={12} />
+              <span>{t("articleList.bulkMarkRead")}</span>
+            </button>
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy || selectedArticleIds.size === 0}
+              onClick={() => void runBulkAction("unread")}
+            >
+              <Icon name="circle" size={12} />
+              <span>{t("articleList.bulkMarkUnread")}</span>
+            </button>
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy || selectedArticleIds.size === 0}
+              onClick={() =>
+                void runBulkAction(allSelectedStarred ? "unstar" : "star")
+              }
+            >
+              <Icon
+                name={allSelectedStarred ? "star-fill" : "star"}
+                size={12}
+              />
+              <span>
+                {allSelectedStarred
+                  ? t("articleList.bulkUnstar")
+                  : t("articleList.bulkStar")}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy || selectedArticleIds.size === 0}
+              onClick={() =>
+                void runBulkAction(
+                  allSelectedReadLater ? "unReadLater" : "readLater",
+                )
+              }
+            >
+              <Icon
+                name={allSelectedReadLater ? "bookmark-fill" : "bookmark"}
+                size={12}
+              />
+              <span>
+                {allSelectedReadLater
+                  ? t("articleList.bulkRemoveReadLater")
+                  : t("articleList.bulkReadLater")}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* The drawer is a second full list; in timeline mode or when there are
           no low-priority items, keep it unmounted so its chunk is not loaded
@@ -2038,7 +2107,14 @@ function ArticleList({ onToast }: Props) {
           </Suspense>
         )}
 
-      {hover && <HoverPreview {...hover} feedTitle={hover.article.feedTitle} />}
+      {hover && (
+        <HoverPreview
+          {...hover}
+          feedTitle={hover.article.feedTitle}
+          onMouseEnter={onHoverPopoverEnter}
+          onMouseLeave={onHoverPopoverLeave}
+        />
+      )}
 
       {menu && (
         <ContextMenu
@@ -2274,7 +2350,13 @@ function HoverPreview({
   top,
   left,
   feedTitle,
-}: Hover & { feedTitle: string }) {
+  onMouseEnter,
+  onMouseLeave,
+}: Hover & {
+  feedTitle: string;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+}) {
   // Clamp the preview inside the viewport. The card is a fixed 340px wide;
   // the 192px height below pairs with the 8px margin to keep the historical
   // `innerHeight - 200` bottom pull-back. The shared helper bounds both edges
@@ -2287,7 +2369,15 @@ function HoverPreview({
     margin: 8,
   });
   return (
-    <div className="hover-preview" style={{ top: adjTop, left: adjLeft }}>
+    // biome-ignore lint/a11y/noStaticElementInteractions: hover continuity keeps passive preview visible per WCAG 1.4.13
+    <div
+      id={`hover-preview-${article.id}`}
+      role="tooltip"
+      className="hover-preview"
+      style={{ top: adjTop, left: adjLeft }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+    >
       <div className="hp-feed">{feedTitle}</div>
       <div className="hp-title">{article.title}</div>
       {article.snippet && <div className="hp-body">{article.snippet}</div>}
@@ -2516,6 +2606,7 @@ const ArticleListRow = memo(function ArticleListRow({
   article: a,
   feed,
   selected,
+  hoverPreviewOpen = false,
   multiSelectMode,
   bulkSelected,
   viewMode,
@@ -2531,6 +2622,7 @@ const ArticleListRow = memo(function ArticleListRow({
   article: ArticleSummary;
   feed: Feed | undefined;
   selected: boolean;
+  hoverPreviewOpen?: boolean;
   multiSelectMode: boolean;
   bulkSelected: boolean;
   viewMode: "list" | "card";
@@ -2565,6 +2657,7 @@ const ArticleListRow = memo(function ArticleListRow({
       role="option"
       id={`option-article-${a.id}`}
       aria-selected={multiSelectMode ? bulkSelected : selected}
+      aria-describedby={hoverPreviewOpen ? `hover-preview-${a.id}` : undefined}
       onClick={(e) => onRowClick(a, e)}
       onContextMenu={(e) => onContextMenu(a, e)}
       onMouseEnter={(e) => onHover(a, e)}
@@ -2644,6 +2737,7 @@ const ArticleListRow = memo(function ArticleListRow({
         <div className="art-title-stack">
           <h3
             className="art-title"
+            lang={rt.titleLang}
             title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
           >
             {rt.title}
@@ -2657,6 +2751,7 @@ const ArticleListRow = memo(function ArticleListRow({
       {rt.snippet && (
         <p
           className="art-snippet"
+          lang={rt.snippetLang}
           title={rt.hasTranslation ? (a.snippet ?? undefined) : undefined}
         >
           {rt.snippet}

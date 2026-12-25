@@ -2,6 +2,7 @@ import { type RefObject, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import {
   READER_BOUNDS,
   type ReaderAlign,
@@ -63,6 +64,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
     fallbackWidth: POPOVER_WIDTH,
     fallbackHeight: 420,
   });
+  useFocusTrap(popRef, true);
 
   const fontOptions: Array<{ value: ReaderFont; label: string }> = [
     { value: "serif", label: t("settings.reading.serif") },
@@ -88,6 +90,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
       data-papr-overlay="popover"
       role="dialog"
       aria-label={t("reader.tbTypography")}
+      tabIndex={-1}
       style={{ left: pos.left, top: pos.top }}
     >
       <div className="reader-typo-head">

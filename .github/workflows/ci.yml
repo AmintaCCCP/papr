@@ -156,6 +156,10 @@ jobs:
         if: needs.changes.outputs.frontend == 'true'
         run: pnpm check:tokens
 
+      - name: Check form control accessible labels
+        if: needs.changes.outputs.frontend == 'true'
+        run: pnpm check:a11y-labels
+
       - name: Build (tsc + vite)
         if: needs.changes.outputs.frontend == 'true'
         run: pnpm build

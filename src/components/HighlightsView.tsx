@@ -840,6 +840,7 @@ export default function HighlightsView({ onToast }: Props) {
           <div className="hl-lib-note-editor">
             <textarea
               className="hl-note-input"
+              aria-label={t("highlights.notePlaceholder")}
               placeholder={t("highlights.notePlaceholder")}
               value={draftNote}
               // biome-ignore lint/a11y/noAutofocus: focus note field when user clicks edit
@@ -1408,6 +1409,7 @@ export default function HighlightsView({ onToast }: Props) {
                         <div className="hl-lib-note-editor">
                           <textarea
                             className="hl-note-input"
+                            aria-label={t("highlights.notePlaceholder")}
                             placeholder={t("highlights.notePlaceholder")}
                             value={draftNote}
                             // biome-ignore lint/a11y/noAutofocus: focus note field when user edits in review
