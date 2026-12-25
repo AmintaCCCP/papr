@@ -582,7 +582,9 @@
     "ytPlayerFailed": "動画プレーヤーを起動できませんでした",
     "ytSignIn": "ログイン",
     "ytSignedIn": "YouTube アカウント",
+    "ytReSignIn": "再ログイン",
     "ytSignInHint": "ボット確認が表示される場合は YouTube にログインしてください",
+    "ytReSignInHint": "YouTube セッションが期限切れまたは拒否されました。再度ログインして字幕取得を再開してください",
     "ytAccountHint": "YouTube アカウントを管理・切り替え",
     "ytReloadPlayer": "動画プレーヤーを再読み込み",
     "ytSignedInToast": "YouTube にログインしました — 動画を再読み込みしました",
@@ -1371,7 +1373,18 @@
       },
       "xiaohongshu": {
         "name": "小红书（RED）",
-        "desc": "小红书のブロガープロフィールを購読し、最新のノートを取得します（匿名で利用可能、Cookie で全文取得に対応）。"
+        "desc": "小红书のブロガープロフィールを購読し、最新のノートを取得します（匿名で利用可能、Cookie で全文取得に対応）。",
+        "authSectionTitle": "アプリ内ログインとリスク対策",
+        "signedInBadge": "ログイン済み",
+        "notSignedInBadge": "未ログイン",
+        "circuitOpenBadge": "リスク制御で一時停止",
+        "circuitOpenDesc": "小红书のリスク制御またはセッション失効により、バックグラウンド取得を一時停止しました。",
+        "altAccountNotice": "メインアカウントへのリスク影響を避けるため、サブアカウントでのログインを強く推奨します。",
+        "inAppSignIn": "アプリ内でログイン / 認証",
+        "syncCookies": "Cookie を同期",
+        "fetchDetailsLabel": "ノート詳細を取得",
+        "maxDetailsLabel": "更新ごとの詳細取得上限（1〜10）",
+        "lowFreqHint": "低頻度リスク対策：詳細取得をオフにするとプロフィールカードのみ取得します（最小リスク）。オン時は更新ごとの詳細取得件数を制限（既定 3 件、最大 10 件）し、ランダムな間隔を空けます。"
       },
       "kuaishou": {
         "name": "快手",
@@ -1401,6 +1414,22 @@
       "testing": "テスト中…",
       "testOk": "接続成功：{{count}} {{item}}を取得しました",
       "clear": "認証情報を消去"
+    },
+    "platformAuth": {
+      "title": "プラットフォーム認証",
+      "desc": "動画再生や字幕・全文取得に使われるアプリ内の永続ログインセッションを管理します。",
+      "clearAuth": "ログイン状態を消去",
+      "youtube": {
+        "title": "YouTube",
+        "desc": "アプリ内 YouTube プレーヤーおよび字幕取得とセッションを共有し、ボット確認を抑えます。",
+        "signedIn": "ログイン済み",
+        "notSignedIn": "未ログイン",
+        "needsReauth": "再ログインが必要",
+        "signIn": "ログイン",
+        "reSignIn": "再ログイン",
+        "switchAccount": "アカウント切替",
+        "reauthAlert": "バックグラウンド取得または字幕抽出時に YouTube セッションが拒否されました。再度ログインしてください。"
+      }
     },
     "rsshub": {
       "tabMarket": "マーケット",
@@ -2649,5 +2678,16 @@
     "subscribing": "購読中…",
     "subscribedToast": "「{{title}}」を購読しました（{{added}} 件追加）",
     "subscribedWithSkippedToast": "「{{title}}」を購読しました（{{added}} 件追加、{{skipped}} 件は購読済み）"
+  },
+  "platformAuth": {
+    "banner": {
+      "xhsCircuitOpen": "リスク制御により小红书のバックグラウンド取得を自動一時停止しました。",
+      "xhsAltAccountHint": "サブアカウントでの再認証を推奨します。"
+    },
+    "actions": {
+      "verifyNow": "今すぐ再認証",
+      "resetBreaker": "一時停止を解除",
+      "openSettings": "設定を開く"
+    }
   }
 }

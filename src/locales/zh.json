@@ -582,7 +582,9 @@
     "ytPlayerFailed": "无法启动视频播放器",
     "ytSignIn": "登录 YouTube",
     "ytSignedIn": "YouTube 账号",
+    "ytReSignIn": "重新登录",
     "ytSignInHint": "若播放器提示“登录以确认你不是机器人”，请在此登录 YouTube",
+    "ytReSignInHint": "你的 YouTube 登录会话已失效或被风控拦截，请重新登录以恢复字幕提取",
     "ytAccountHint": "管理或切换 YouTube 账号",
     "ytReloadPlayer": "重新加载视频播放器",
     "ytSignedInToast": "已登录 YouTube，视频已重新加载",
@@ -1371,7 +1373,18 @@
       },
       "xiaohongshu": {
         "name": "小红书",
-        "desc": "直接订阅小红书博主主页，抓取其最新笔记（匿名即可用，粘贴 Cookie 可读全文）。"
+        "desc": "直接订阅小红书博主主页，抓取其最新笔记（匿名即可用，粘贴 Cookie 可读全文）。",
+        "authSectionTitle": "应用内登录与防风控",
+        "signedInBadge": "已登录",
+        "notSignedInBadge": "未登录",
+        "circuitOpenBadge": "风控熔断暂停",
+        "circuitOpenDesc": "因触发小红书风控拦截或会话失效，后台抓取已自动暂停。",
+        "altAccountNotice": "强烈建议使用小红书小号登录，以隔离风控对主号的影响。",
+        "inAppSignIn": "应用内登录 / 过人机验证",
+        "syncCookies": "同步 Cookie",
+        "fetchDetailsLabel": "抓取笔记详情",
+        "maxDetailsLabel": "每次刷新最多抓取详情数（1–10）",
+        "lowFreqHint": "低频防风控说明：关闭详情抓取时仅拉取主页卡片（风控风险最低）；开启后每次刷新最多抓取设定数量的笔记详情（默认 3 篇，上限 10 篇）并附带随机间隔。"
       },
       "kuaishou": {
         "name": "快手",
@@ -1401,6 +1414,22 @@
       "testing": "测试中…",
       "testOk": "连接成功：抓到 {{count}} {{item}}",
       "clear": "清除凭据"
+    },
+    "platformAuth": {
+      "title": "平台认证",
+      "desc": "管理应用内持久化登录会话，用于视频播放与字幕/全文提取。",
+      "clearAuth": "清除登录态",
+      "youtube": {
+        "title": "YouTube",
+        "desc": "与应用内 YouTube 播放器及字幕提取共用登录态，减少人机验证拦截。",
+        "signedIn": "已登录",
+        "notSignedIn": "未登录",
+        "needsReauth": "需重新登录",
+        "signIn": "登录 YouTube",
+        "reSignIn": "重新登录",
+        "switchAccount": "切换账号",
+        "reauthAlert": "后台抓取或字幕提取时 YouTube 会话被拒绝，请重新登录以恢复。"
+      }
     },
     "rsshub": {
       "tabMarket": "市场",
@@ -2649,5 +2678,16 @@
     "subscribing": "订阅中…",
     "subscribedToast": "已订阅「{{title}}」（新增 {{added}} 个订阅源）",
     "subscribedWithSkippedToast": "已订阅「{{title}}」（新增 {{added}} 个，跳过 {{skipped}} 个已订阅）"
+  },
+  "platformAuth": {
+    "banner": {
+      "xhsCircuitOpen": "小红书后台抓取已因风控自动暂停。",
+      "xhsAltAccountHint": "建议使用小红书小号重新验证。"
+    },
+    "actions": {
+      "verifyNow": "立即重新验证",
+      "resetBreaker": "解除熔断",
+      "openSettings": "前往设置"
+    }
   }
 }

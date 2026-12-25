@@ -1165,4 +1165,96 @@ describe("Reader YouTube jump-to-time transcript", () => {
       });
     });
   });
+
+  it("prompts re-sign-in on youtubeAuthInvalid and clears the error on platform-auth-changed recovery", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const authArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 509,
+      extractedHtml: null,
+    };
+    h.getArticle.mockResolvedValue(authArticle);
+    h.getYoutubeAuthStatus.mockResolvedValue(true);
+    h.extractFulltext
+      .mockRejectedValueOnce({
+        code: "youtubeAuthInvalid",
+        detail: "LOGIN_REQUIRED",
+      })
+      .mockResolvedValueOnce(
+        '<div class="youtube-transcript"><p><a class="yt-ts" href="#t=0">0:00</a> Hello</p></div>',
+      );
+    useUi.setState({ selectedArticleId: 509 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn);
+
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("error");
+      expect(
+        bar?.querySelector(".reader-yt-bar-status")?.getAttribute("role"),
+      ).toBe("alert");
+      const reSignInBtn = bar?.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar-util",
+      );
+      expect(reSignInBtn?.textContent).toBe("Re-sign in");
+      expect(reSignInBtn?.classList.contains("is-reauth")).toBe(true);
+    });
+
+    // Clicking Re-sign in opens the in-app YouTube sign-in window.
+    const reSignInBtn = container.querySelector<HTMLButtonElement>(
+      ".reader-yt-bar .reader-yt-bar-util",
+    )!;
+    fireEvent.click(reSignInBtn);
+    await waitFor(() => {
+      expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
+    });
+
+    // Backend emits platform-auth-changed after re-sign-in succeeds -> clears error.
+    await waitFor(() => {
+      expect(h.listenHandlers.has("platform-auth-changed")).toBe(true);
+    });
+    act(() => {
+      h.listenHandlers.get("platform-auth-changed")?.({
+        payload: {
+          platform: "youtube",
+          signedIn: true,
+          circuitOpen: false,
+          needsReauth: false,
+          errorCode: null,
+          reason: null,
+          trippedAt: null,
+          cookieUpdatedAt: "2026-12-25T10:05:00Z",
+          recommendAltAccount: false,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("idle");
+      expect(
+        bar?.querySelector<HTMLButtonElement>(".reader-yt-bar-util")
+          ?.textContent,
+      ).toBe("YouTube account");
+    });
+
+    // One-click retry now succeeds.
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      )!,
+    );
+    await waitFor(() => {
+      expect(h.extractFulltext).toHaveBeenCalledTimes(2);
+    });
+  });
 });

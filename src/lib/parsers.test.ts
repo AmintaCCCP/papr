@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  clampXhsMaxDetails,
   defaultParsers,
   isParserSourceType,
   PARSER_KEYS,
   PARSER_SOURCE_TYPES,
   parseParsers,
   parserReady,
+  XHS_DEFAULT_MAX_DETAILS_PER_REFRESH,
 } from "./parsers";
 
 describe("parseParsers", () => {
@@ -69,6 +71,30 @@ describe("parseParsers", () => {
     expect(
       parseParsers('{"kuaishou":{"cookie":""}}').kuaishou.cookie,
     ).toBeUndefined();
+  });
+
+  it("clamps Xiaohongshu maxDetailsPerRefresh to 1–10 and drops invalid types", () => {
+    expect(clampXhsMaxDetails(0)).toBe(1);
+    expect(clampXhsMaxDetails(-5)).toBe(1);
+    expect(clampXhsMaxDetails(25)).toBe(10);
+    expect(clampXhsMaxDetails(4.8)).toBe(4);
+    expect(clampXhsMaxDetails(Number.NaN)).toBe(
+      XHS_DEFAULT_MAX_DETAILS_PER_REFRESH,
+    );
+
+    const parsed = parseParsers(
+      JSON.stringify({
+        xiaohongshu: {
+          enabled: true,
+          fetchDetails: "yes",
+          maxDetailsPerRefresh: 99,
+          extraField: 42,
+        },
+      }),
+    );
+    expect(parsed.xiaohongshu.fetchDetails).toBeUndefined();
+    expect(parsed.xiaohongshu.maxDetailsPerRefresh).toBe(10);
+    expect(parsed.xiaohongshu.extraField).toBe(42);
   });
 
   it("covers every registered parser key", () => {

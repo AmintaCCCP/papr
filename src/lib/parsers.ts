@@ -33,6 +33,24 @@ export function isParserSourceType(sourceType: string): boolean {
   return PARSER_SOURCE_TYPES.includes(sourceType);
 }
 
+/** Default per-refresh cap on Xiaohongshu note-detail fetches when enabled. */
+export const XHS_DEFAULT_MAX_DETAILS_PER_REFRESH = 3;
+/** Minimum allowed per-refresh cap on Xiaohongshu note-detail fetches in UI. */
+export const XHS_MIN_DETAILS_PER_REFRESH = 1;
+/** Maximum allowed per-refresh cap on Xiaohongshu note-detail fetches. */
+export const XHS_MAX_DETAILS_PER_REFRESH = 10;
+
+/** Clamp a Xiaohongshu `maxDetailsPerRefresh` input to an integer in 1–10. */
+export function clampXhsMaxDetails(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return XHS_DEFAULT_MAX_DETAILS_PER_REFRESH;
+  }
+  const rounded = Math.trunc(value);
+  if (rounded < XHS_MIN_DETAILS_PER_REFRESH) return XHS_MIN_DETAILS_PER_REFRESH;
+  if (rounded > XHS_MAX_DETAILS_PER_REFRESH) return XHS_MAX_DETAILS_PER_REFRESH;
+  return rounded;
+}
+
 /** One parser's configuration. Only the fields its kind needs are ever
  *  written; the rest stay undefined. */
 export interface ParserConfig {
@@ -44,9 +62,14 @@ export interface ParserConfig {
   /** Xiaohongshu / Kuaishou: the pasted `Cookie` header from a logged-in
    *  browser session. Optional — see the per-parser credential notes. */
   cookie?: string;
-  /** Any other field stored for this parser in the blob — e.g. Xiaohongshu's
-   *  `fetchDetails` / `maxDetailsPerRefresh`, which the Rust side reads but
-   *  this UI does not edit — is preserved across a load → save round trip. */
+  /** Xiaohongshu: whether to fetch full note detail pages in addition to
+   *  profile cards. Defaults safely off in the UI unless explicitly enabled. */
+  fetchDetails?: boolean;
+  /** Xiaohongshu: maximum number of note detail pages fetched per refresh
+   *  cycle (1–10, default 3). */
+  maxDetailsPerRefresh?: number;
+  /** Any other field stored for this parser in the blob is preserved across
+   *  a load → save round trip. */
   [field: string]: unknown;
 }
 
@@ -147,13 +170,31 @@ export function parseParsers(raw: unknown): ParsersSettings {
     const cfg = rawCfg as Record<string, unknown>;
     // Spread first so fields this model does not own survive; the fields it
     // does own are then normalised on top.
-    out[key] = {
+    const normalized: ParserConfig = {
       ...cfg,
       enabled: cfg.enabled === true,
       authToken: cleanStr(cfg.authToken),
       ct0: cleanStr(cfg.ct0),
       cookie: cleanStr(cfg.cookie),
     };
+    if (key === "xiaohongshu") {
+      if (typeof cfg.fetchDetails === "boolean") {
+        normalized.fetchDetails = cfg.fetchDetails;
+      } else {
+        delete normalized.fetchDetails;
+      }
+      if (
+        typeof cfg.maxDetailsPerRefresh === "number" &&
+        Number.isFinite(cfg.maxDetailsPerRefresh)
+      ) {
+        normalized.maxDetailsPerRefresh = clampXhsMaxDetails(
+          cfg.maxDetailsPerRefresh,
+        );
+      } else {
+        delete normalized.maxDetailsPerRefresh;
+      }
+    }
+    out[key] = normalized;
   }
   return out;
 }

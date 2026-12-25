@@ -582,7 +582,9 @@
     "ytPlayerFailed": "Could not start the video player",
     "ytSignIn": "Sign in",
     "ytSignedIn": "YouTube account",
+    "ytReSignIn": "Re-sign in",
     "ytSignInHint": "Sign in to YouTube if playback asks to confirm you’re not a bot",
+    "ytReSignInHint": "Your YouTube session expired or was flagged — sign in again to resume transcript extraction",
     "ytAccountHint": "Manage or switch YouTube account",
     "ytReloadPlayer": "Reload video player",
     "ytSignedInToast": "Signed in to YouTube — video reloaded",
@@ -1371,7 +1373,18 @@
       },
       "xiaohongshu": {
         "name": "Xiaohongshu (RED)",
-        "desc": "Subscribe to a xiaohongshu.com blogger profile and fetch their latest notes (works anonymously; a cookie unlocks full text)."
+        "desc": "Subscribe to a xiaohongshu.com blogger profile and fetch their latest notes (works anonymously; a cookie unlocks full text).",
+        "authSectionTitle": "In-app session & anti-ban",
+        "signedInBadge": "Signed in",
+        "notSignedInBadge": "Not signed in",
+        "circuitOpenBadge": "Paused (risk control)",
+        "circuitOpenDesc": "Background fetching is paused because Xiaohongshu triggered risk control or rejected the session.",
+        "altAccountNotice": "Strongly recommended: sign in with a secondary / alt Xiaohongshu account to isolate risk-control impact on your main account.",
+        "inAppSignIn": "In-app sign in / Verify",
+        "syncCookies": "Sync cookies",
+        "fetchDetailsLabel": "Fetch full note details",
+        "maxDetailsLabel": "Max note details per refresh (1–10)",
+        "lowFreqHint": "Low-frequency anti-ban mode: leaving detail fetching off fetches only profile cards (lowest risk). When enabled, Papr caps detail fetches per refresh cycle (default 3, max 10) with randomized delays."
       },
       "kuaishou": {
         "name": "Kuaishou",
@@ -1401,6 +1414,22 @@
       "testing": "Testing…",
       "testOk": "Connection works: fetched {{count}} {{item}}",
       "clear": "Clear credentials"
+    },
+    "platformAuth": {
+      "title": "Platform authentication",
+      "desc": "Manage persistent in-app sign-in sessions used for authenticated playback and transcript extraction.",
+      "clearAuth": "Clear session",
+      "youtube": {
+        "title": "YouTube",
+        "desc": "Shared with the in-app YouTube player and transcript extractor to avoid bot checks.",
+        "signedIn": "Signed in",
+        "notSignedIn": "Not signed in",
+        "needsReauth": "Re-sign-in required",
+        "signIn": "Sign in",
+        "reSignIn": "Re-sign in",
+        "switchAccount": "Switch account",
+        "reauthAlert": "YouTube rejected the current session during background fetch or transcript extraction. Sign in again to restore access."
+      }
     },
     "rsshub": {
       "tabMarket": "Market",
@@ -2649,5 +2678,16 @@
     "subscribing": "Subscribing…",
     "subscribedToast": "Subscribed to {{title}} ({{added}} feeds added)",
     "subscribedWithSkippedToast": "Subscribed to {{title}} ({{added}} added, {{skipped}} already subscribed)"
+  },
+  "platformAuth": {
+    "banner": {
+      "xhsCircuitOpen": "Xiaohongshu background fetching was automatically paused due to risk control.",
+      "xhsAltAccountHint": "Using a secondary / alt account is recommended."
+    },
+    "actions": {
+      "verifyNow": "Verify now",
+      "resetBreaker": "Reset pause",
+      "openSettings": "Settings"
+    }
   }
 }

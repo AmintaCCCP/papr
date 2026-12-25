@@ -1473,3 +1473,30 @@ export interface PodcastAsrProgressEvent {
   elapsedSecs: number;
   message?: string | null;
 }
+
+/** Supported platforms managed by the unified in-app auth architecture
+ *  (mirrors `platform_auth::PlatformId`). */
+export type PlatformId = "xiaohongshu" | "youtube";
+
+/** Public, secret-safe auth and risk-control status snapshot for a platform
+ *  (mirrors `platform_auth::PlatformAuthStatus`). */
+export interface PlatformAuthStatus {
+  platform: PlatformId;
+  signedIn: boolean;
+  circuitOpen: boolean;
+  needsReauth: boolean;
+  errorCode: string | null;
+  reason: string | null;
+  trippedAt: string | null;
+  cookieUpdatedAt: string | null;
+  recommendAltAccount: boolean;
+}
+
+/** Payload emitted on `"platform-auth-changed"` (flattened `PlatformAuthStatus`). */
+export type PlatformAuthChangedPayload = PlatformAuthStatus;
+
+/** Payload emitted on `"xiaohongshu-auth-changed"`. */
+export interface XiaohongshuAuthChangedPayload {
+  signedIn: boolean;
+  circuitOpen: boolean;
+}

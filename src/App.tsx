@@ -21,6 +21,7 @@ import type { CommandAction } from "./components/CommandPalette";
 import EinkOverlay from "./components/EinkOverlay";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import Icon from "./components/Icon";
+import PlatformAuthBanner from "./components/PlatformAuthBanner";
 import Reader from "./components/Reader";
 import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
@@ -1058,6 +1059,7 @@ export default function App() {
           {t("common.skipToContent")}
         </a>
         <BudgetGuardBanner />
+        <PlatformAuthBanner />
         <div
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${isZeroFeed ? "welcome-mode" : briefingOpen ? "briefing-mode" : ""}`}
         >
