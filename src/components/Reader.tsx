@@ -64,6 +64,7 @@ import {
 import { isSafeExternalUrl, isSafeWebUrl } from "../lib/safeUrl";
 import { exportArticleMarkdown } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
+import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
 import { tagColor } from "../lib/tagColors";
 import {
   applyTtsHighlight,
@@ -949,20 +950,22 @@ function Reader({ onToast }: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isComposingKey(e)) return;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "m")
-        return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.isContentEditable ||
-          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-      ) {
-        return;
-      }
+      const st = useUi.getState();
+      if (st.recordingShortcut) return;
+      if (isEditableTarget(e.target)) return;
+      if (hasActiveOverlay()) return;
       // A topic editor / health dialog owns the keyboard while it is up: its
       // M would otherwise mount this bar's autofocus input behind the dialog
       // and pull focus out of it.
-      if (useUi.getState().topicModalCount > 0) return;
+      if (st.topicModalCount > 0) return;
+      if (
+        !matchesShortcut(e, "topic-pin-milestone", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
+        return;
+      }
       const topics = articleTopics.data;
       if (!topics || topics.length === 0) return;
       e.preventDefault();

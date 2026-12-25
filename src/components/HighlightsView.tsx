@@ -107,6 +107,7 @@ export default function HighlightsView({ onToast }: Props) {
   const selectedArticleId = useUi((s) => s.selectedArticleId);
   const pendingDeletedIds = useUi((s) => s.pendingDeletedHighlightIds);
   const setHighlightPendingDelete = useUi((s) => s.setHighlightPendingDelete);
+  const characterShortcutsMode = useUi((s) => s.prefs.characterShortcutsMode);
 
   const [groupMode, setGroupMode] = useState<GroupMode>("recent");
   const [query, setQuery] = useState("");
@@ -733,6 +734,7 @@ export default function HighlightsView({ onToast }: Props) {
       return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (
+        e.defaultPrevented ||
         e.metaKey ||
         e.ctrlKey ||
         e.altKey ||
@@ -744,10 +746,8 @@ export default function HighlightsView({ onToast }: Props) {
       }
       const activeEl = document.activeElement;
       if (
-        activeEl &&
-        activeEl !== document.body &&
-        activeEl !== document.documentElement &&
-        paneRef.current &&
+        !paneRef.current ||
+        !activeEl ||
         !paneRef.current.contains(activeEl)
       ) {
         return;
@@ -767,7 +767,7 @@ export default function HighlightsView({ onToast }: Props) {
         setRevealed(true);
         return;
       }
-      if (revealed && !reviewBusy) {
+      if (revealed && !reviewBusy && characterShortcutsMode === "single") {
         const match = REVIEW_RATINGS.find((r) => r.key === e.key);
         if (match) {
           e.preventDefault();
@@ -785,6 +785,7 @@ export default function HighlightsView({ onToast }: Props) {
     editingId,
     exportOpen,
     posterInput,
+    characterShortcutsMode,
   ]);
   const renderItem = (hl: HighlightWithArticle, hideArticleMeta: boolean) => {
     const isActive =
@@ -1005,6 +1006,7 @@ export default function HighlightsView({ onToast }: Props) {
       ref={paneRef}
       className="list-pane highlights-pane"
       aria-label={t("smart.highlights")}
+      tabIndex={-1}
     >
       <div className={`list-head highlights-head${isMac ? " is-mac" : ""}`}>
         <div className="list-head-row">
@@ -1187,6 +1189,7 @@ export default function HighlightsView({ onToast }: Props) {
                 setExportOpen(false);
                 setReviewClockMs(Date.now());
                 setGroupMode("review");
+                paneRef.current?.focus();
               }}
             >
               <span>{t("highlights.groupReview")}</span>
@@ -1324,9 +1327,10 @@ export default function HighlightsView({ onToast }: Props) {
                 <button
                   type="button"
                   className="hl-review-suspend-btn"
-                  onClick={() =>
-                    void handleToggleSuspend(currentReviewCard, true)
-                  }
+                  onClick={() => {
+                    void handleToggleSuspend(currentReviewCard, true);
+                    paneRef.current?.focus();
+                  }}
                 >
                   <Icon name="pause" size={12} />
                   <span>{t("highlights.suspendReview")}</span>
@@ -1388,7 +1392,10 @@ export default function HighlightsView({ onToast }: Props) {
                     <button
                       type="button"
                       className="hl-review-reveal-btn"
-                      onClick={() => setRevealed(true)}
+                      onClick={() => {
+                        setRevealed(true);
+                        paneRef.current?.focus();
+                      }}
                     >
                       <span>{t("highlights.reviewReveal")}</span>
                       <kbd className="hl-review-kbd">Space</kbd>
@@ -1482,11 +1489,17 @@ export default function HighlightsView({ onToast }: Props) {
                             type="button"
                             className={`hl-review-rate-btn rate-${r.rating}`}
                             disabled={reviewBusy}
-                            onClick={() =>
-                              void handleRateReview(currentReviewCard, r.rating)
-                            }
+                            onClick={() => {
+                              void handleRateReview(
+                                currentReviewCard,
+                                r.rating,
+                              );
+                              paneRef.current?.focus();
+                            }}
                           >
-                            <kbd className="hl-review-kbd">{r.key}</kbd>
+                            {characterShortcutsMode === "single" && (
+                              <kbd className="hl-review-kbd">{r.key}</kbd>
+                            )}
                             <span>{t(r.labelKey)}</span>
                             {intervalMin !== null && (
                               <span className="hl-review-interval">

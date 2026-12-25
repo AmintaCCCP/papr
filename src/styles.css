@@ -5598,6 +5598,181 @@ button.art:focus-visible {
   min-width: 18px;
   text-align: center;
 }
+.s-shortcuts-editable {
+  grid-template-columns: 1fr;
+  gap: 0;
+}
+.s-shortcut-row {
+  border-bottom: 1px solid var(--hair);
+}
+.s-shortcut-row .s-shortcut {
+  border-bottom: 0;
+  gap: 12px;
+}
+.s-shortcut-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.s-shortcut-recorder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  min-width: 56px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink);
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+.s-shortcut-recorder:hover {
+  background: var(--hover);
+  border-color: var(--accent);
+}
+.s-shortcut-recorder.recording {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.s-shortcut-recorder.conflict {
+  border-color: var(--danger);
+}
+.s-shortcut-recording-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.s-shortcut-off {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  white-space: nowrap;
+}
+.s-shortcut-action {
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--control-border);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.s-shortcut-action:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.s-shortcut-conflict {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+/* Custom CSS editor */
+.s-css-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.s-css-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.s-css-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.s-css-bytes {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.s-css-textarea {
+  width: 100%;
+  min-height: 150px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.s-css-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.s-css-textarea-invalid {
+  border-color: var(--danger);
+}
+.s-css-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+.s-css-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.s-css-ref {
+  margin-top: 2px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.s-css-ref > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--ink);
+}
+.s-css-ref-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.s-css-ref-body p {
+  margin: 0;
+}
+.s-css-ref-code {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink);
+  word-break: break-word;
+}
+.s-css-ref-note {
+  color: var(--muted);
+  font-size: 11.5px;
+}
 
 /* About */
 .s-about {
@@ -12142,12 +12317,29 @@ svg.spinning {
   border-bottom: 0;
 }
 .shortcuts-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   padding: 10px 24px 12px;
   border-top: 1px solid var(--hair);
   background: var(--panel);
   font-size: 12px;
   color: var(--muted);
-  text-align: right;
+}
+.shortcuts-footer-hint {
+  flex: 1 1 auto;
+}
+.shortcuts-footer-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.shortcuts-footer-label {
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
 }
 @media (max-width: 640px) {
   .shortcuts-grid {

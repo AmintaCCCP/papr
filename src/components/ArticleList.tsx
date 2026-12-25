@@ -22,10 +22,7 @@ import * as api from "../api";
 import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useReleaseRevealOnInteract } from "../hooks/useRevealSelected";
-import {
-  pushTriageDrawerEmptyToast,
-  useTriageDrawerShortcut,
-} from "../hooks/useTriageDrawerShortcut";
+import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import {
@@ -44,6 +41,7 @@ import { isMac, modCombo } from "../lib/platform";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { isSafeWebUrl } from "../lib/safeUrl";
 import { dispatchOpenSettings } from "../lib/settingsNav";
+import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
 import { clampToViewport } from "../lib/viewport";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
@@ -419,15 +417,14 @@ function ArticleList({ onToast }: Props) {
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isComposingKey(e)) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.isContentEditable ||
-          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-      ) {
-        return;
-      }
+      const st = useUi.getState();
+      if (st.recordingShortcut) return;
+      if (isEditableTarget(e.target)) return;
       if (hasActiveOverlay()) return;
+      const shortcutOpts = {
+        overrides: st.shortcutOverrides,
+        characterShortcutsMode: st.prefs.characterShortcutsMode,
+      };
       const map: Record<string, TriageFilter> = {
         Digit1: "all",
         Digit2: "pick",
@@ -441,27 +438,17 @@ function ArticleList({ onToast }: Props) {
         return;
       }
       if (
-        !e.altKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.shiftKey &&
-        e.code === "KeyT" &&
         query.kind === "topic" &&
         // A topic modal is a surface of its own: a T meant for it (or a stray
         // one on its buttons) must not flip the view behind it.
-        useUi.getState().topicModalCount === 0
+        st.topicModalCount === 0 &&
+        matchesShortcut(e, "topic-view-mode", shortcutOpts)
       ) {
         e.preventDefault();
         setTopicViewMode(topicViewMode === "list" ? "timeline" : "list");
         return;
       }
-      if (
-        !e.altKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        e.shiftKey &&
-        e.code === "KeyR"
-      ) {
+      if (matchesShortcut(e, "triage-rescue", shortcutOpts)) {
         if (items.find((a) => a.id === selectedId)?.triage?.status !== "low")
           return;
         e.preventDefault();
@@ -508,14 +495,39 @@ function ArticleList({ onToast }: Props) {
       window.removeEventListener("papr:triage-toggle-drawer", onToggle);
   }, [triageProtected, triageFilter, t]);
 
-  useTriageDrawerShortcut({
-    enabled:
-      !triageProtected &&
-      triageFilter === "all" &&
-      !timelineMode &&
-      lowCount <= 0,
-    onToggle: () => pushTriageDrawerEmptyToast(t("triage.drawerEmpty")),
-  });
+  const emptyDrawerEnabled =
+    !triageProtected &&
+    triageFilter === "all" &&
+    !timelineMode &&
+    lowCount <= 0;
+
+  useEffect(() => {
+    if (!emptyDrawerEnabled) return;
+    const handleToggle = () => {
+      pushTriageDrawerEmptyToast(t("triage.drawerEmpty"));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingKey(e)) return;
+      const st = useUi.getState();
+      if (st.recordingShortcut) return;
+      if (isEditableTarget(e.target) || hasActiveOverlay()) return;
+      if (
+        matchesShortcut(e, "triage-drawer", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
+        e.preventDefault();
+        handleToggle();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("papr:triage-toggle-drawer", handleToggle);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("papr:triage-toggle-drawer", handleToggle);
+    };
+  }, [emptyDrawerEnabled, t]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowEstimate =
