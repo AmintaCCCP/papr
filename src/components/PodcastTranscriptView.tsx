@@ -17,6 +17,7 @@ import {
   safeFileStem,
 } from "../lib/exportDocument";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { normalizeBcp47Lang } from "../lib/lang";
 import {
   extractTranslatedCueText,
   findActiveCueIndex,
@@ -47,6 +48,8 @@ interface Props {
   audioTrack: AudioTrack | null;
   translationMode: ReaderTranslationMode;
   translatedBlocks: Record<string, string>;
+  /** Target language code for translated/bilingual cues (normalized to BCP 47). */
+  translatedLang?: string | null;
   translating?: boolean;
   translationProgress?: { done: number; total: number } | null;
   onSelectTranslationMode?: (mode: ReaderTranslationMode) => void;
@@ -119,6 +122,7 @@ interface PodcastCueRowProps {
   showSpeaker: boolean;
   text: string;
   translatedText: string;
+  translatedLang?: string;
   translationMode: ReaderTranslationMode;
   isActive: boolean;
   isCurrentMatch: boolean;
@@ -136,6 +140,7 @@ export const PodcastCueRow = memo(function PodcastCueRow({
   showSpeaker,
   text,
   translatedText,
+  translatedLang,
   translationMode,
   isActive,
   isCurrentMatch,
@@ -171,7 +176,7 @@ export const PodcastCueRow = memo(function PodcastCueRow({
           </span>
         )}
         {translationMode === "translation" && translatedText ? (
-          <p className="podcast-cue-text">
+          <p className="podcast-cue-text" lang={translatedLang}>
             {renderHighlightedText(
               translatedText,
               highlightQuery,
@@ -184,7 +189,7 @@ export const PodcastCueRow = memo(function PodcastCueRow({
               {renderHighlightedText(text, highlightQuery, isCurrentMatch)}
             </p>
             {translationMode === "bilingual" && translatedText && (
-              <p className="podcast-cue-tr">
+              <p className="podcast-cue-tr" lang={translatedLang}>
                 {renderHighlightedText(
                   translatedText,
                   highlightQuery,
@@ -216,6 +221,7 @@ export default function PodcastTranscriptView({
   audioTrack,
   translationMode,
   translatedBlocks,
+  translatedLang,
   translating = false,
   translationProgress = null,
   onSelectTranslationMode,
@@ -256,6 +262,21 @@ export default function PodcastTranscriptView({
   const listRef = useRef<HTMLDivElement>(null);
   const lastAutoScrollRef = useRef(0);
   const [scrollMargin, setScrollMargin] = useState(0);
+
+  const normalizedTranslatedLang = useMemo(
+    () => normalizeBcp47Lang(translatedLang),
+    [translatedLang],
+  );
+  const showFollowPill = !followPlaying && isThisEpisode && activeIndex >= 0;
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.classList.toggle("has-podcast-follow", showFollowPill);
+    return () => {
+      el.classList.remove("has-podcast-follow");
+    };
+  }, [scrollContainerRef, showFollowPill]);
 
   useEffect(() => {
     setFollowPlaying(autoFollowDefault);
@@ -885,6 +906,7 @@ export default function PodcastTranscriptView({
                   showSpeaker={prepared.showSpeaker}
                   text={cue.text}
                   translatedText={prepared.translatedText}
+                  translatedLang={normalizedTranslatedLang}
                   translationMode={translationMode}
                   isActive={isActive}
                   isCurrentMatch={isCurrentMatch}

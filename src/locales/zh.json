@@ -370,7 +370,8 @@
     "actionToggleOutline": "切换文章目录",
     "actionToggleTypography": "阅读排版设置",
     "actionToggleTranslate": "切换翻译 / 双语对照",
-    "actionKeyboardShortcuts": "键盘快捷键"
+    "actionKeyboardShortcuts": "键盘快捷键",
+    "dialogLabel": "命令面板"
   },
   "ai": {
     "title": "AI 助手",
@@ -699,7 +700,17 @@
     "aiRegenerate": "重新生成摘要",
     "relatedTitle": "库内相关文章",
     "relatedRefresh": "展开/收起",
-    "relatedSimilarity": "相似度 {{pct}}%"
+    "relatedSimilarity": "相似度 {{pct}}%",
+    "openImage": "查看大图",
+    "openImageWithAlt": "查看大图：{{alt}}",
+    "lightboxLabel": "图片查看器",
+    "lightboxZoomIn": "放大",
+    "lightboxZoomOut": "缩小",
+    "lightboxZoomReset": "重置缩放",
+    "lightboxPanUp": "向上平移",
+    "lightboxPanDown": "向下平移",
+    "lightboxPanLeft": "向左平移",
+    "lightboxPanRight": "向右平移"
   },
   "settings": {
     "title": "设置",
@@ -1073,7 +1084,9 @@
         "eq": "等于",
         "not_eq": "不等于",
         "regex": "正则匹配"
-      }
+      },
+      "conditionFieldLabel": "条件字段",
+      "conditionOperatorLabel": "条件运算符"
     },
     "sync": {
       "mobileWebTitle": "手机端 Web 服务",
@@ -1345,7 +1358,8 @@
         "date": "日期",
         "select": "单选",
         "multi_select": "多选"
-      }
+      },
+      "bodyLabel": "请求体模板"
     },
     "parsers": {
       "title": "内置解析器",
@@ -2191,7 +2205,8 @@
     "intervalDays": "{{count}}天",
     "intervalMonths": "{{count}}个月",
     "intervalYears": "{{count}}年",
-    "exportAnkiDoneWithDuplicatesPlural": "已导出 {{added}} 张卡片到 Anki（跳过 {{duplicates}} 条重复）"
+    "exportAnkiDoneWithDuplicatesPlural": "已导出 {{added}} 张卡片到 Anki（跳过 {{duplicates}} 条重复）",
+    "markAriaLabel": "高亮：{{quote}}"
   },
   "update": {
     "available": "有新版本 — v{{version}}",

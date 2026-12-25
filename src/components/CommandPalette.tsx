@@ -627,7 +627,14 @@ export default function CommandPalette({
     >
       {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
-      <div className="cp" ref={cpRef} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="cp"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("commandPalette.dialogLabel")}
+        ref={cpRef}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="cp-input">
           <Icon name="search" size={16} />
           <input

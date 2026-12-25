@@ -1406,6 +1406,18 @@ export function ToastHost() {
   const pauseToast = useToasts((s) => s.pause);
   const resumeToast = useToasts((s) => s.resume);
 
+  useEffect(() => {
+    const root = document.documentElement;
+    if (toasts.length > 0) {
+      root.style.setProperty("--toast-bottom-inset", "56px");
+    } else {
+      root.style.removeProperty("--toast-bottom-inset");
+    }
+    return () => {
+      root.style.removeProperty("--toast-bottom-inset");
+    };
+  }, [toasts.length]);
+
   // Partition into polite (`role="status"`) and assertive (`role="alert"`)
   // live regions. Within the polite region, place ephemeral `info` on top of
   // protected items (and newer protected items above older ones) so appearing

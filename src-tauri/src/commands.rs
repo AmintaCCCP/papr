@@ -3423,14 +3423,7 @@ pub(crate) async fn fetch_image_bytes_cached(
     page_url: Option<&str>,
 ) -> AppResult<Vec<u8>> {
     let url = url.trim();
-    papr_core::net_guard::validate_public_url(url).map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("Unsupported URL scheme") || msg.contains("Invalid URL") {
-            AppError::code("badImageUrl")
-        } else {
-            e
-        }
-    })?;
+    papr_core::ingestion::image::validate_image_hop(url)?;
 
     let cache = state.media_cache.clone();
     let url_for_get = url.to_string();
