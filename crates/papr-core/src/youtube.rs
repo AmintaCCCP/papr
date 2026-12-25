@@ -14,16 +14,19 @@ use crate::error::{AppError, AppResult};
 use crate::extraction;
 use crate::ingestion::fetch;
 use crate::sanitize;
-use reqwest::header::{CONTENT_TYPE, ORIGIN, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use scraper::{Html, Selector};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const INNERTUBE_PLAYER_ENDPOINT: &str =
     "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
 const MAX_TRACK_FETCH_RETRIES: usize = 2;
 const RETRY_BASE_DELAY_MS: u64 = 300;
 /// Global cap on HLS playlist/segment fetch attempts across all nested
@@ -32,6 +35,325 @@ const MAX_HLS_SEGMENTS: usize = 128;
 const MAX_HLS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HLS_CUES: usize = 10_000;
 const MAX_HLS_DURATION_MS: u64 = 6 * 60 * 60 * 1_000;
+
+/// Structured error code when YouTube requires sign-in / bot verification and
+/// no authenticated session is available.
+pub const CODE_SIGN_IN_REQUIRED: &str = "youtubeSignInRequired";
+/// Structured error code when an authenticated YouTube session was used but
+/// still rejected by bot verification / `LOGIN_REQUIRED` (session expired or
+/// revoked). The one code that marks the persisted re-auth flag; see
+/// [`youtube_reauth_action`].
+pub const CODE_AUTH_INVALID: &str = "youtubeAuthInvalid";
+
+/// Return `true` when `code` is a YouTube authentication/bot-verification
+/// error code, i.e. one an authenticated retry may get past. This decides
+/// whether to retry with a session — not whether to prompt for one.
+pub fn is_youtube_auth_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        CODE_SIGN_IN_REQUIRED | "youtubeAuthRequired" | CODE_AUTH_INVALID
+    )
+}
+
+/// Return `true` when a YouTube playability reason indicates sign-in or
+/// anti-bot verification (e.g. `"Sign in to confirm you're not a bot"`).
+pub fn is_bot_or_login_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("not a bot")
+        || lower.contains("sign in to confirm")
+        || lower.contains("login_required")
+        || lower.contains("requires sign-in")
+        || lower.contains("confirm your age")
+}
+
+/// Check whether a cookie domain belongs to YouTube or Google (suffix match,
+/// avoiding `wry`'s exact-domain bug on leading-dot cookies).
+pub fn is_youtube_or_google_cookie_domain(domain: Option<&str>) -> bool {
+    let Some(raw) = domain else {
+        return false;
+    };
+    let normalized = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    normalized == "youtube.com"
+        || normalized.ends_with(".youtube.com")
+        || normalized == "google.com"
+        || normalized.ends_with(".google.com")
+}
+
+/// Return `true` when `name` is a core Google/YouTube authenticated session
+/// cookie.
+pub fn is_youtube_auth_cookie_name(name: &str) -> bool {
+    matches!(
+        name,
+        "SID"
+            | "__Secure-1PSID"
+            | "__Secure-3PSID"
+            | "SAPISID"
+            | "__Secure-1PAPISID"
+            | "__Secure-3PAPISID"
+            | "LOGIN_INFO"
+    )
+}
+
+fn is_youtube_allowed_cookie_name(name: &str) -> bool {
+    is_youtube_auth_cookie_name(name)
+        || matches!(
+            name,
+            "HSID"
+                | "SSID"
+                | "APISID"
+                | "SIDCC"
+                | "__Secure-1PSIDCC"
+                | "__Secure-3PSIDCC"
+                | "__Secure-1PSIDTS"
+                | "__Secure-3PSIDTS"
+                | "PREF"
+                | "SOCS"
+                | "CONSENT"
+                | "YSC"
+                | "VISITOR_INFO1_LIVE"
+                | "VISITOR_PRIVACY_METADATA"
+                | "GPS"
+        )
+}
+
+/// Whether `token` is safe inside a `Cookie` request header: ASCII only, no
+/// cookie delimiter and no line break (mirrors the Xiaohongshu header builder).
+fn is_safe_cookie_token(token: &str) -> bool {
+    token.is_ascii() && !token.contains([';', '\r', '\n'])
+}
+
+fn is_youtube_specific_domain(domain: Option<&str>) -> bool {
+    let Some(raw) = domain else {
+        return false;
+    };
+    let normalized = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    normalized == "youtube.com" || normalized.ends_with(".youtube.com")
+}
+
+/// Pure-Rust RFC 3174 SHA-1 hex digest (lowercase, 40 chars). Used solely for
+/// YouTube `SAPISIDHASH` header generation without pulling in an extra crate.
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Compute YouTube's `SAPISIDHASH` authorization header value for the `WEB`
+/// InnerTube client: `SAPISIDHASH <timestamp>_<sha1(timestamp + " " + sapisid + " " + origin)>`.
+pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> String {
+    let payload = format!("{timestamp_secs} {sapisid} {origin}");
+    let digest = sha1_hex(payload.as_bytes());
+    format!("SAPISIDHASH {timestamp_secs}_{digest}")
+}
+
+/// Secret-safe YouTube authentication context extracted from Papr's shared
+/// persistent WebView cookie store. Never logs or formats raw cookie values.
+#[derive(Clone)]
+pub struct YoutubeAuthContext {
+    cookie_header: String,
+    sapisid: Option<String>,
+    user_agent: Option<String>,
+    has_auth_session: bool,
+    cookie_count: usize,
+}
+
+impl fmt::Debug for YoutubeAuthContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoutubeAuthContext")
+            .field("has_auth_session", &self.has_auth_session)
+            .field("cookie_count", &self.cookie_count)
+            .field("has_sapisid", &self.sapisid.is_some())
+            .field("has_user_agent", &self.user_agent.is_some())
+            .finish()
+    }
+}
+
+impl YoutubeAuthContext {
+    /// Build a [`YoutubeAuthContext`] from `(domain, name, value)` cookie
+    /// entries (e.g. from `webview.cookies()`). Only allowlisted cookies from
+    /// `.youtube.com` / `.google.com` are retained; `.youtube.com` wins over
+    /// `.google.com` on name collision.
+    pub fn from_cookie_entries<'a>(
+        entries: impl IntoIterator<Item = (Option<&'a str>, &'a str, &'a str)>,
+        user_agent: Option<String>,
+    ) -> Option<Self> {
+        // Track `(is_yt_domain, value)` so `.youtube.com` overrides `.google.com`.
+        let mut selected: BTreeMap<String, (bool, String)> = BTreeMap::new();
+        for (domain, name, value) in entries {
+            if !is_youtube_or_google_cookie_domain(domain) {
+                continue;
+            }
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty()
+                || value.is_empty()
+                || !is_youtube_allowed_cookie_name(name)
+                // A cookie is a single header token: a delimiter, control
+                // character or non-ASCII byte could smuggle in a second
+                // cookie or header.
+                || !is_safe_cookie_token(name)
+                || !is_safe_cookie_token(value)
+            {
+                continue;
+            }
+            let yt_specific = is_youtube_specific_domain(domain);
+            match selected.get(name) {
+                Some((existing_yt, _)) if *existing_yt && !yt_specific => {}
+                _ => {
+                    selected.insert(name.to_string(), (yt_specific, value.to_string()));
+                }
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+
+        let has_auth_session = selected.keys().any(|k| is_youtube_auth_cookie_name(k));
+        let sapisid = selected
+            .get("__Secure-3PAPISID")
+            .or_else(|| selected.get("SAPISID"))
+            .or_else(|| selected.get("__Secure-1PAPISID"))
+            .map(|(_, v)| v.clone());
+
+        let cookie_header = selected
+            .iter()
+            .map(|(k, (_, v))| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        Some(Self {
+            cookie_header,
+            sapisid,
+            user_agent: user_agent.filter(|ua| !ua.trim().is_empty()),
+            has_auth_session,
+            cookie_count: selected.len(),
+        })
+    }
+
+    pub fn has_auth_session(&self) -> bool {
+        self.has_auth_session
+    }
+
+    /// The raw session cookies, for building the `Cookie` header of an
+    /// authenticated request inside this crate — never for display.
+    pub(crate) fn cookie_header(&self) -> &str {
+        &self.cookie_header
+    }
+
+    /// The raw SAPISID, for computing `SAPISIDHASH` inside this crate.
+    pub(crate) fn sapisid(&self) -> Option<&str> {
+        self.sapisid.as_deref()
+    }
+
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
+    }
+
+    pub fn sapisidhash_header(&self, origin: &str) -> Option<String> {
+        let sapisid = self.sapisid()?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Some(compute_sapisidhash(sapisid, origin, ts))
+    }
+}
+
+/// Hosts that may receive the authenticated `Cookie` header on a GET:
+/// YouTube itself, as an exact match. Never a suffix match — neither
+/// lookalike registrable domains nor other Google properties that happen to
+/// sit under `google.com` (Apps Script, Docs, Mail, …) qualify.
+const YOUTUBE_AUTH_GET_HOSTS: &[&str] = &["youtube.com", "www.youtube.com", "m.youtube.com"];
+
+/// Loopback is admitted only in unit tests, where the authenticated flows run
+/// against a mock server; never in a real build.
+fn is_test_loopback_host(host: &str) -> bool {
+    #[cfg(test)]
+    {
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
+    }
+    #[cfg(not(test))]
+    {
+        let _ = host;
+        false
+    }
+}
+
+/// Whether the authenticated `Cookie` header may be attached to a GET for
+/// `raw_url`: `https` on an exact YouTube host (plus loopback in unit tests).
+fn can_send_youtube_auth_to_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    (parsed.scheme() == "https" && YOUTUBE_AUTH_GET_HOSTS.contains(&host.as_str()))
+        || is_test_loopback_host(&host)
+}
+
+/// The only endpoint that may receive `Authorization: SAPISIDHASH` (with the
+/// session `Cookie` on its POST): YouTube's constant InnerTube player URL.
+/// Loopback is admitted in unit tests so the authenticated flow can be driven
+/// against a mock server.
+fn innertube_endpoint_accepts_auth(endpoint: &str) -> bool {
+    endpoint == INNERTUBE_PLAYER_ENDPOINT
+        || Url::parse(endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(is_test_loopback_host))
+            .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct InnerTubeClient {
@@ -81,6 +403,18 @@ const INNERTUBE_CLIENTS: &[InnerTubeClient] = &[
         android_sdk_version: Some(32),
     },
 ];
+
+const WEB_INNERTUBE_CLIENT: InnerTubeClient = InnerTubeClient {
+    name: "WEB",
+    version: "2.20250312.04.00",
+    user_agent: fetch::USER_AGENT,
+    client_name_header: "1",
+    device_make: None,
+    device_model: None,
+    os_name: None,
+    os_version: None,
+    android_sdk_version: None,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlayabilityStatus {
@@ -316,13 +650,64 @@ fn extract_playability_reason(ps: &Value) -> Option<String> {
     )
 }
 
+fn is_auth_playability_failure(status: &PlayabilityStatus) -> bool {
+    match status {
+        // `LOGIN_REQUIRED` is only a session/bot problem when YouTube asks the
+        // viewer to prove they are not a bot. A private, members-only or
+        // removed video reports `LOGIN_REQUIRED` as well — with a perfectly
+        // valid session.
+        PlayabilityStatus::LoginRequired(reason) => {
+            reason.as_deref().is_some_and(is_bot_or_login_reason)
+        }
+        PlayabilityStatus::Unplayable(Some(reason))
+        | PlayabilityStatus::Error(Some(reason))
+        | PlayabilityStatus::Other {
+            reason: Some(reason),
+            ..
+        } => is_bot_or_login_reason(reason),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn playability_error(status: &PlayabilityStatus) -> AppError {
+    playability_error_with_auth(status, false)
+}
+
+fn playability_error_with_auth(status: &PlayabilityStatus, used_auth: bool) -> AppError {
+    if is_auth_playability_failure(status) {
+        let code = if used_auth {
+            CODE_AUTH_INVALID
+        } else {
+            CODE_SIGN_IN_REQUIRED
+        };
+        let reason = match status {
+            PlayabilityStatus::LoginRequired(r)
+            | PlayabilityStatus::Unplayable(r)
+            | PlayabilityStatus::Error(r)
+            | PlayabilityStatus::Other { reason: r, .. } => r.as_deref(),
+            _ => None,
+        };
+        return match reason {
+            Some(r) if !r.trim().is_empty() => AppError::coded_detail(code, r.to_string()),
+            _ => AppError::code(code),
+        };
+    }
     match status {
         PlayabilityStatus::Ok => AppError::code("youtubeNoCaptions"),
+        // Signed in, a `LOGIN_REQUIRED` that is not a bot check means the
+        // video is simply not available to this viewer. Report it as
+        // unplayable: asking for yet another sign-in would not help.
+        PlayabilityStatus::LoginRequired(reason) if used_auth => match reason {
+            Some(r) if !r.trim().is_empty() => {
+                AppError::coded_detail("youtubeUnplayable", r.clone())
+            }
+            _ => AppError::code("youtubeUnplayable"),
+        },
         PlayabilityStatus::LoginRequired(Some(reason)) => {
-            AppError::coded_detail("youtubeSignInRequired", reason.clone())
+            AppError::coded_detail(CODE_SIGN_IN_REQUIRED, reason.clone())
         }
-        PlayabilityStatus::LoginRequired(None) => AppError::code("youtubeSignInRequired"),
+        PlayabilityStatus::LoginRequired(None) => AppError::code(CODE_SIGN_IN_REQUIRED),
         PlayabilityStatus::Unplayable(Some(reason)) => {
             AppError::coded_detail("youtubeUnplayable", reason.clone())
         }
@@ -1324,27 +1709,146 @@ fn is_retryable_error(err: &AppError) -> bool {
     }
 }
 
+fn is_http_auth_status(err: &AppError) -> bool {
+    match err {
+        AppError::Http(e) => matches!(
+            e.status(),
+            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        ),
+        _ => false,
+    }
+}
+
 async fn fetch_innertube_player(
     http: &Client,
     endpoint: &str,
     client: &InnerTubeClient,
     video_id: &str,
+    auth: Option<&YoutubeAuthContext>,
 ) -> AppResult<Value> {
     let body = build_innertube_player_request(video_id, client);
-    let resp = http
+    let ua = if client.name == "WEB" {
+        auth.and_then(YoutubeAuthContext::user_agent)
+            .unwrap_or(client.user_agent)
+    } else {
+        client.user_agent
+    };
+    let mut req = http
         .post(endpoint)
-        .header(USER_AGENT, client.user_agent)
+        .header(USER_AGENT, ua)
         .header(CONTENT_TYPE, "application/json")
         .header("X-YouTube-Client-Name", client.client_name_header)
         .header("X-YouTube-Client-Version", client.version)
-        .header(ORIGIN, "https://www.youtube.com")
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?;
+        .header(ORIGIN, YOUTUBE_ORIGIN);
+
+    if let Some(ctx) = auth {
+        if innertube_endpoint_accepts_auth(endpoint) {
+            req = req
+                .header(COOKIE, ctx.cookie_header())
+                .header("X-Origin", YOUTUBE_ORIGIN)
+                .header("X-Goog-AuthUser", "0");
+            if let Some(auth_hdr) = ctx.sapisidhash_header(YOUTUBE_ORIGIN) {
+                req = req.header(AUTHORIZATION, auth_hdr);
+            }
+        }
+    }
+
+    let resp = req.json(&body).send().await?.error_for_status()?;
     let bytes = fetch::read_capped(resp).await?;
     serde_json::from_slice(&bytes)
         .map_err(|e| AppError::other(format!("youtube innertube json parse: {e}")))
+}
+
+/// Perform a GET request for a YouTube URL, attaching the authenticated
+/// `Cookie` header only when `auth` is provided and every request goes to an
+/// exact YouTube host ([`can_send_youtube_auth_to_url`]). Falls back to
+/// [`fetch::get`] when unauthenticated or the URL is not admitted.
+///
+/// Callers passing `auth` should supply a jar-less client
+/// ([`fetch::build_client_no_cookies`] / [`fetch::build_client_no_cookies_from_settings`])
+/// so response `Set-Cookie` headers are not stored and replayed anonymously.
+async fn get_youtube_url(
+    http: &Client,
+    url: &str,
+    auth: Option<&YoutubeAuthContext>,
+) -> AppResult<(Vec<u8>, Option<String>, String)> {
+    let Some(ctx) = auth.filter(|_| can_send_youtube_auth_to_url(url)) else {
+        return fetch::get(http, url).await;
+    };
+
+    let mut current = Url::parse(url)?;
+    for _ in 0..5 {
+        // Every hop gets the same untrusted-fetch validation as `fetch::get`:
+        // a redirect must not lead this walker to a non-public host.
+        current = fetch::validate_fetch_url(current.as_str())?;
+        let mut req = http.get(current.as_str());
+        if let Some(ua) = ctx.user_agent() {
+            req = req.header(USER_AGENT, ua);
+        }
+        if can_send_youtube_auth_to_url(current.as_str()) {
+            req = req.header(COOKIE, ctx.cookie_header());
+        }
+        let resp = req.send().await?;
+        if resp.status().is_redirection() {
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(AppError::other("youtube redirect missing Location header"));
+            };
+            let next = current.join(loc)?;
+            current = next;
+            continue;
+        }
+        let resp = resp.error_for_status()?;
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let final_url = resp.url().to_string();
+        let bytes = fetch::read_capped(resp).await?;
+        return Ok((bytes, ct, final_url));
+    }
+    Err(AppError::other("too many redirects fetching YouTube URL"))
+}
+
+/// Fetch a YouTube page (e.g. `@handle` / `/c/` / `/user/` channel page for
+/// channel ID resolution), retrying with `auth` if the anonymous fetch fails
+/// with an auth/bot wall or yields no recognizable channel markup.
+///
+/// Callers passing `auth` should supply a jar-less client
+/// ([`fetch::build_client_no_cookies_from_settings`]) so rotated session
+/// cookies never enter the shared cookie jar.
+pub async fn fetch_youtube_page_with_auth(
+    http: &Client,
+    page_url: &str,
+    auth: Option<&YoutubeAuthContext>,
+) -> AppResult<String> {
+    let anon = fetch::get(http, page_url).await;
+    let should_retry_with_auth = match &anon {
+        Ok((bytes, ct, _)) => {
+            let html = fetch::decode_html(bytes, ct.as_deref());
+            if crate::ingestion::sources::extract_channel_id(&html).is_some() {
+                return Ok(html);
+            }
+            auth.is_some_and(YoutubeAuthContext::has_auth_session)
+        }
+        Err(err) => {
+            (is_http_auth_status(err) || is_bot_or_login_reason(&err.to_string()))
+                && auth.is_some_and(YoutubeAuthContext::has_auth_session)
+        }
+    };
+
+    if should_retry_with_auth {
+        if let Ok((bytes, ct, _)) = get_youtube_url(http, page_url, auth).await {
+            return Ok(fetch::decode_html(&bytes, ct.as_deref()));
+        }
+    }
+
+    let (bytes, ct, _) = anon?;
+    Ok(fetch::decode_html(&bytes, ct.as_deref()))
 }
 
 async fn fetch_text_with_retry(
@@ -1352,8 +1856,9 @@ async fn fetch_text_with_retry(
     url: &str,
     max_retries: usize,
     base_delay_ms: u64,
+    auth: Option<&YoutubeAuthContext>,
 ) -> AppResult<String> {
-    fetch_text_with_retry_budget(http, url, max_retries, base_delay_ms, None).await
+    fetch_text_with_retry_budget(http, url, max_retries, base_delay_ms, None, auth).await
 }
 
 async fn fetch_text_with_retry_budget(
@@ -1362,6 +1867,7 @@ async fn fetch_text_with_retry_budget(
     max_retries: usize,
     base_delay_ms: u64,
     mut budget: Option<&mut HlsBudget>,
+    auth: Option<&YoutubeAuthContext>,
 ) -> AppResult<String> {
     let mut last_err: Option<AppError> = None;
 
@@ -1371,7 +1877,7 @@ async fn fetch_text_with_retry_budget(
                 return Err(AppError::other("youtube HLS segment budget exhausted"));
             }
         }
-        match fetch::get(http, url).await {
+        match get_youtube_url(http, url, auth).await {
             Ok((bytes, ct, _)) => {
                 if let Some(b) = budget.as_mut() {
                     if !b.charge_bytes(bytes.len()) {
@@ -1425,22 +1931,92 @@ async fn fetch_text_with_retry_budget(
 /// usable captions, or a coded `youtubeSignInRequired` / `youtubeUnplayable` /
 /// `youtubeLiveOffline` / `youtubeUnavailable` error with the playability reason
 /// when the video is explicitly unplayable.
+/// A successful transcript extraction. `auth_used` is `true` only when the
+/// signed-in session is what produced it — the anonymous pass failed and the
+/// authenticated retry succeeded — so callers can tell a proven-working
+/// session from the anonymous fast path, which succeeds even when the stored
+/// session is stale.
+#[derive(Debug, Clone)]
+pub struct ExtractedTranscript {
+    pub html: String,
+    pub image_url: Option<String>,
+    pub auth_used: bool,
+}
+
+/// What a transcript extraction outcome means for the persisted
+/// `needs_reauth` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReauthAction {
+    /// Nothing proven either way: leave the flag as it is.
+    None,
+    /// YouTube rejected the signed-in session itself.
+    MarkRequired,
+    /// An extraction that really used the signed-in session succeeded.
+    Clear,
+}
+
+/// Decide what a transcript extraction outcome means for the persisted
+/// `needs_reauth` flag. Only a session YouTube actually rejected
+/// ([`CODE_AUTH_INVALID`]) marks it: the anonymous [`CODE_SIGN_IN_REQUIRED`]
+/// (never signed in, or a private video) says nothing about a stored session.
+/// It is cleared only by an extraction that really used the session
+/// ([`ExtractedTranscript::auth_used`]) — the anonymous fast path succeeds
+/// even when the stored session is stale.
+pub fn youtube_reauth_action(ok: bool, err_code: Option<&str>, auth_used: bool) -> ReauthAction {
+    if ok {
+        return if auth_used {
+            ReauthAction::Clear
+        } else {
+            ReauthAction::None
+        };
+    }
+    match err_code {
+        Some(CODE_AUTH_INVALID) => ReauthAction::MarkRequired,
+        _ => ReauthAction::None,
+    }
+}
+
 pub async fn fetch_and_extract_transcript(
     http: &Client,
     url: &str,
     preferred_lang: Option<&str>,
 ) -> AppResult<(String, Option<String>)> {
-    fetch_and_extract_transcript_with_endpoints(
+    let extracted = fetch_and_extract_transcript_with_auth(http, url, preferred_lang, None).await?;
+    Ok((extracted.html, extracted.image_url))
+}
+
+/// Auth-aware variant of [`fetch_and_extract_transcript`].
+///
+/// Tries the unauthenticated fast path first; if YouTube returns
+/// `LOGIN_REQUIRED`, bot verification, or HTTP 401/403 and `auth` carries an
+/// authenticated session, automatically retries once using the `WEB` InnerTube
+/// client (`Cookie` + `SAPISIDHASH`) and authenticated `watch?v=` fallback.
+/// If the authenticated retry is still rejected with a login/bot error, returns
+/// `youtubeAuthInvalid` instead of looping. [`ExtractedTranscript::auth_used`]
+/// reports whether the session is what produced a successful result.
+///
+/// Callers passing `auth` should supply a jar-less client
+/// ([`fetch::build_client_no_cookies_from_settings`]) so rotated session
+/// cookies never enter the shared cookie jar.
+pub async fn fetch_and_extract_transcript_with_auth(
+    http: &Client,
+    url: &str,
+    preferred_lang: Option<&str>,
+    auth: Option<&YoutubeAuthContext>,
+) -> AppResult<ExtractedTranscript> {
+    fetch_and_extract_transcript_with_endpoints_and_auth(
         http,
         url,
         preferred_lang,
         INNERTUBE_PLAYER_ENDPOINT,
         None,
         RETRY_BASE_DELAY_MS,
+        auth,
     )
     .await
 }
 
+#[cfg(test)]
 async fn fetch_and_extract_transcript_with_endpoints(
     http: &Client,
     url: &str,
@@ -1449,18 +2025,116 @@ async fn fetch_and_extract_transcript_with_endpoints(
     watch_fallback_override: Option<&str>,
     retry_base_delay_ms: u64,
 ) -> AppResult<(String, Option<String>)> {
+    let extracted = fetch_and_extract_transcript_with_endpoints_and_auth(
+        http,
+        url,
+        preferred_lang,
+        innertube_endpoint,
+        watch_fallback_override,
+        retry_base_delay_ms,
+        None,
+    )
+    .await?;
+    Ok((extracted.html, extracted.image_url))
+}
+
+async fn fetch_and_extract_transcript_with_endpoints_and_auth(
+    http: &Client,
+    url: &str,
+    preferred_lang: Option<&str>,
+    innertube_endpoint: &str,
+    watch_fallback_override: Option<&str>,
+    retry_base_delay_ms: u64,
+    auth: Option<&YoutubeAuthContext>,
+) -> AppResult<ExtractedTranscript> {
+    // The session is only ever spent on a real video: every authenticated
+    // request then targets YouTube's constant InnerTube endpoint, the canonical
+    // watch page built from the video id, or caption URLs YouTube itself
+    // returned. Without a parseable video id the watch-page fallback GETs the
+    // raw article URL, so `auth` must not be in play at all.
+    let auth = auth.filter(|ctx| ctx.has_auth_session() && extract_video_id(url).is_some());
+
+    let anon_res = run_transcript_extraction_pass(
+        http,
+        url,
+        preferred_lang,
+        innertube_endpoint,
+        watch_fallback_override,
+        retry_base_delay_ms,
+        None,
+    )
+    .await;
+
+    match anon_res {
+        // The anonymous fast path succeeded: whatever `auth` was offered, the
+        // session played no part, so it is not proven to work.
+        Ok((html, image_url)) => Ok(ExtractedTranscript {
+            html,
+            image_url,
+            auth_used: false,
+        }),
+        Err(err) => {
+            let needs_auth_retry = is_youtube_auth_error_code(err.code_str())
+                || is_http_auth_status(&err)
+                || is_bot_or_login_reason(&err.to_string());
+            if needs_auth_retry && auth.is_some() {
+                log::info!(
+                    "youtube transcript hit auth/bot gate ({}); retrying with signed-in session",
+                    err.code_str()
+                );
+                let (html, image_url) = run_transcript_extraction_pass(
+                    http,
+                    url,
+                    preferred_lang,
+                    innertube_endpoint,
+                    watch_fallback_override,
+                    retry_base_delay_ms,
+                    auth,
+                )
+                .await?;
+                return Ok(ExtractedTranscript {
+                    html,
+                    image_url,
+                    auth_used: true,
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn run_transcript_extraction_pass(
+    http: &Client,
+    url: &str,
+    preferred_lang: Option<&str>,
+    innertube_endpoint: &str,
+    watch_fallback_override: Option<&str>,
+    retry_base_delay_ms: u64,
+    auth: Option<&YoutubeAuthContext>,
+) -> AppResult<(String, Option<String>)> {
+    let used_auth = auth.is_some_and(YoutubeAuthContext::has_auth_session);
     let video_id = extract_video_id(url);
     let mut lead_image: Option<String> = None;
     let mut original_audio_lang: Option<(u8, String)> = None;
     let mut saw_playable = false;
     let mut playability_failure: Option<PlayabilityStatus> = None;
+    let mut http_auth_failure = false;
+
+    let clients: &[InnerTubeClient] = if used_auth {
+        std::slice::from_ref(&WEB_INNERTUBE_CLIENT)
+    } else {
+        INNERTUBE_CLIENTS
+    };
 
     if let Some(ref vid) = video_id {
-        for client in INNERTUBE_CLIENTS {
+        for client in clients {
             let player_response =
-                match fetch_innertube_player(http, innertube_endpoint, client, vid).await {
+                match fetch_innertube_player(http, innertube_endpoint, client, vid, auth).await {
                     Ok(v) => v,
                     Err(e) => {
+                        if is_http_auth_status(&e) {
+                            http_auth_failure = true;
+                        }
                         log::debug!(
                             "youtube innertube {} failed for {}: {}",
                             client.name,
@@ -1499,7 +2173,14 @@ async fn fetch_and_extract_transcript_with_endpoints(
                 continue;
             };
 
-            match fetch_track_cues_with_backoff(http, &track.base_url, retry_base_delay_ms).await {
+            match fetch_track_cues_with_backoff_auth(
+                http,
+                &track.base_url,
+                retry_base_delay_ms,
+                auth,
+            )
+            .await
+            {
                 Ok(cues) => {
                     let paragraphs = group_cues_into_paragraphs(&cues);
                     if !paragraphs.is_empty() {
@@ -1529,7 +2210,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
         watch_url(url)
     };
 
-    let watch_result = fetch::get(http, &target).await;
+    let watch_result = get_youtube_url(http, &target, auth).await;
     match watch_result {
         Ok((bytes, ct, final_url)) => {
             let watch_html = fetch::decode_html(&bytes, ct.as_deref());
@@ -1567,9 +2248,13 @@ async fn fetch_and_extract_transcript_with_endpoints(
                 preferred_lang,
                 original_audio_lang.as_ref().map(|(_, lang)| lang.as_str()),
             ) {
-                let cues =
-                    fetch_track_cues_with_backoff(http, &track.base_url, retry_base_delay_ms)
-                        .await?;
+                let cues = fetch_track_cues_with_backoff_auth(
+                    http,
+                    &track.base_url,
+                    retry_base_delay_ms,
+                    auth,
+                )
+                .await?;
                 let paragraphs = group_cues_into_paragraphs(&cues);
                 if !paragraphs.is_empty() {
                     let html = render_transcript_html(&paragraphs);
@@ -1580,7 +2265,14 @@ async fn fetch_and_extract_transcript_with_endpoints(
         Err(watch_err) => {
             if !saw_playable {
                 if let Some(ref status) = playability_failure {
-                    return Err(playability_error(status));
+                    return Err(playability_error_with_auth(status, used_auth));
+                }
+                if is_http_auth_status(&watch_err) || http_auth_failure {
+                    return Err(AppError::code(if used_auth {
+                        CODE_AUTH_INVALID
+                    } else {
+                        CODE_SIGN_IN_REQUIRED
+                    }));
                 }
             }
             return Err(watch_err);
@@ -1589,17 +2281,34 @@ async fn fetch_and_extract_transcript_with_endpoints(
 
     if !saw_playable {
         if let Some(ref status) = playability_failure {
-            return Err(playability_error(status));
+            return Err(playability_error_with_auth(status, used_auth));
+        }
+        if http_auth_failure {
+            return Err(AppError::code(if used_auth {
+                CODE_AUTH_INVALID
+            } else {
+                CODE_SIGN_IN_REQUIRED
+            }));
         }
     }
 
     Err(AppError::code("youtubeNoCaptions"))
 }
 
+#[cfg(test)]
 async fn fetch_track_cues_with_backoff(
     http: &Client,
     base_url: &str,
     retry_base_delay_ms: u64,
+) -> AppResult<Vec<CaptionCue>> {
+    fetch_track_cues_with_backoff_auth(http, base_url, retry_base_delay_ms, None).await
+}
+
+async fn fetch_track_cues_with_backoff_auth(
+    http: &Client,
+    base_url: &str,
+    retry_base_delay_ms: u64,
+    auth: Option<&YoutubeAuthContext>,
 ) -> AppResult<Vec<CaptionCue>> {
     if let Some(json3_url) = with_json3_format(base_url) {
         if let Ok(body) = fetch_text_with_retry(
@@ -1607,11 +2316,12 @@ async fn fetch_track_cues_with_backoff(
             &json3_url,
             MAX_TRACK_FETCH_RETRIES,
             retry_base_delay_ms,
+            auth,
         )
         .await
         {
             if let Ok(cues) =
-                parse_caption_body(http, &json3_url, &body, retry_base_delay_ms, 0).await
+                parse_caption_body(http, &json3_url, &body, retry_base_delay_ms, 0, auth).await
             {
                 if !cues.is_empty() {
                     return Ok(cues);
@@ -1620,9 +2330,15 @@ async fn fetch_track_cues_with_backoff(
         }
     }
 
-    let body =
-        fetch_text_with_retry(http, base_url, MAX_TRACK_FETCH_RETRIES, retry_base_delay_ms).await?;
-    parse_caption_body(http, base_url, &body, retry_base_delay_ms, 0).await
+    let body = fetch_text_with_retry(
+        http,
+        base_url,
+        MAX_TRACK_FETCH_RETRIES,
+        retry_base_delay_ms,
+        auth,
+    )
+    .await?;
+    parse_caption_body(http, base_url, &body, retry_base_delay_ms, 0, auth).await
 }
 
 async fn parse_caption_body(
@@ -1631,6 +2347,7 @@ async fn parse_caption_body(
     body: &str,
     retry_base_delay_ms: u64,
     hls_depth: u8,
+    auth: Option<&YoutubeAuthContext>,
 ) -> AppResult<Vec<CaptionCue>> {
     let trimmed = body.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -1645,6 +2362,7 @@ async fn parse_caption_body(
             retry_base_delay_ms,
             hls_depth,
             &mut budget,
+            auth,
         )
         .await;
     }
@@ -1664,6 +2382,7 @@ async fn fetch_hls_vtt_cues(
     retry_base_delay_ms: u64,
     hls_depth: u8,
     budget: &mut HlsBudget,
+    auth: Option<&YoutubeAuthContext>,
 ) -> AppResult<Vec<CaptionCue>> {
     let segment_urls =
         parse_hls_playlist_urls_limited(playlist_body, playlist_url, budget.remaining_segments());
@@ -1682,6 +2401,7 @@ async fn fetch_hls_vtt_cues(
             MAX_TRACK_FETCH_RETRIES,
             retry_base_delay_ms,
             Some(budget),
+            auth,
         )
         .await
         {
@@ -1708,6 +2428,7 @@ async fn fetch_hls_vtt_cues(
                     retry_base_delay_ms,
                     hls_depth + 1,
                     budget,
+                    auth,
                 ))
                 .await
                 {
@@ -3191,6 +3912,7 @@ mod tests {
             1,
             0,
             &mut budget,
+            None,
         )
         .await
         .unwrap();
@@ -3300,5 +4022,791 @@ mod tests {
         assert_eq!(cues[0].text, "First HLS cue.");
         assert_eq!(cues[1].start_ms, 6000);
         assert_eq!(cues[1].text, "Second HLS cue.");
+    }
+
+    #[test]
+    fn sha1_matches_fips_180_4_test_vectors() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn compute_sapisidhash_formats_expected_header() {
+        let header =
+            compute_sapisidhash("my_sapisid_value", "https://www.youtube.com", 1_700_000_000);
+        let expected_digest = sha1_hex(b"1700000000 my_sapisid_value https://www.youtube.com");
+        assert_eq!(header, format!("SAPISIDHASH 1700000000_{expected_digest}"));
+    }
+
+    #[test]
+    fn youtube_auth_context_filters_domains_allowlist_and_redacts_debug() {
+        let ctx = YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".google.com"), "SAPISID", "google_sapisid"),
+                (Some(".youtube.com"), "SAPISID", "yt_sapisid"),
+                (Some(".youtube.com"), "__Secure-3PAPISID", "sec3_sapisid"),
+                (Some(".youtube.com"), "SID", "sid_secret_val"),
+                (Some(".youtube.com"), "UNRELATED_TRACKER", "drop_me"),
+                (Some("evil.example.com"), "SID", "evil_sid"),
+                (Some(".youtube.com"), "LOGIN_INFO", "   "),
+            ],
+            Some("Mozilla/5.0 Test".into()),
+        )
+        .unwrap();
+
+        assert!(ctx.has_auth_session());
+        // __Secure-3PAPISID takes precedence over SAPISID.
+        assert_eq!(ctx.sapisid(), Some("sec3_sapisid"));
+        // .youtube.com overrides .google.com on SAPISID; unrelated & foreign cookies dropped.
+        assert!(ctx.cookie_header().contains("SAPISID=yt_sapisid"));
+        assert!(!ctx.cookie_header().contains("google_sapisid"));
+        assert!(ctx.cookie_header().contains("SID=sid_secret_val"));
+        assert!(!ctx.cookie_header().contains("UNRELATED_TRACKER"));
+        assert!(!ctx.cookie_header().contains("evil_sid"));
+        assert!(!ctx.cookie_header().contains("LOGIN_INFO"));
+
+        // Debug output must never leak secrets.
+        let dbg = format!("{ctx:?}");
+        assert!(!dbg.contains("sid_secret_val"));
+        assert!(!dbg.contains("sec3_sapisid"));
+        assert!(dbg.contains("has_auth_session: true"));
+    }
+
+    #[test]
+    fn bot_and_login_reason_detection_matches_variants() {
+        assert!(is_bot_or_login_reason(
+            "Sign in to confirm you're not a bot"
+        ));
+        assert!(is_bot_or_login_reason(
+            "Sign in to confirm you’re not a bot"
+        ));
+        assert!(is_bot_or_login_reason("Sign in to confirm your age"));
+        assert!(!is_bot_or_login_reason("Video unavailable"));
+        assert!(is_youtube_auth_error_code(CODE_SIGN_IN_REQUIRED));
+        assert!(is_youtube_auth_error_code(CODE_AUTH_INVALID));
+        assert!(is_youtube_auth_error_code("youtubeAuthRequired"));
+        assert!(!is_youtube_auth_error_code("youtubeNoCaptions"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_retry_succeeds_after_anonymous_bot_gate_with_sapisidhash() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The authenticated walker validates every hop like an untrusted
+        // fetch; admit this mock's loopback address.
+        let _loopback = fetch::allow_test_loopback_addr(listener.local_addr().unwrap());
+        let base = format!("http://127.0.0.1:{port}");
+        let base_srv = base.clone();
+
+        let authed_hits = Arc::new(AtomicUsize::new(0));
+        let authed_hits_srv = Arc::clone(&authed_hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_conn = base_srv.clone();
+                let authed_hits_conn = Arc::clone(&authed_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let lower = raw.to_ascii_lowercase();
+                    let has_cookie = lower.contains("cookie:") && lower.contains("sid=secret_sid");
+                    let has_sapisidhash = lower.contains("authorization: sapisidhash ");
+
+                    let (status, ct, body) = if path.starts_with("/youtubei/v1/player") {
+                        if has_cookie && has_sapisidhash {
+                            authed_hits_conn.fetch_add(1, Ordering::SeqCst);
+                            let json = format!(
+                                r#"{{"playabilityStatus":{{"status":"OK"}},"captions":{{"playerCaptionsTracklistRenderer":{{"captionTracks":[{{"baseUrl":"{base_conn}/timedtext?v=abc","languageCode":"en"}}]}}}}}}"#
+                            );
+                            ("200 OK", "application/json", json)
+                        } else {
+                            (
+                                "200 OK",
+                                "application/json",
+                                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#.to_string(),
+                            )
+                        }
+                    } else if path.starts_with("/timedtext") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Authenticated transcript works."}]}]}"#.to_string(),
+                        )
+                    } else {
+                        ("200 OK", "text/html", "<html></html>".to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = fetch::build_client(10, "none");
+        let auth = YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".youtube.com"), "SID", "secret_sid"),
+                (Some(".youtube.com"), "SAPISID", "secret_sapisid"),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let extracted = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&auth),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(authed_hits.load(Ordering::SeqCst), 1);
+        assert!(extracted.auth_used);
+        assert!(extracted.html.contains("Authenticated transcript works."));
+    }
+
+    #[test]
+    fn reauth_flag_follows_the_session_not_the_anonymous_path() {
+        use ReauthAction::{Clear, MarkRequired, None as Leave};
+
+        // YouTube rejected the signed-in session itself: ask for a re-auth.
+        assert_eq!(
+            youtube_reauth_action(false, Some(CODE_AUTH_INVALID), false),
+            MarkRequired
+        );
+        // An anonymous failure (never signed in, private video, …) says
+        // nothing about a stored session and must not prompt for one.
+        assert_eq!(
+            youtube_reauth_action(false, Some(CODE_SIGN_IN_REQUIRED), false),
+            Leave
+        );
+        assert_eq!(
+            youtube_reauth_action(false, Some("youtubeUnplayable"), false),
+            Leave
+        );
+        assert_eq!(youtube_reauth_action(false, None, false), Leave);
+        // Cleared only by an extraction that really used the session.
+        assert_eq!(youtube_reauth_action(true, None, true), Clear);
+        assert_eq!(youtube_reauth_action(true, None, false), Leave);
+    }
+
+    #[tokio::test]
+    async fn expired_session_returns_youtube_auth_invalid_without_looping() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let authed_hits = Arc::new(AtomicUsize::new(0));
+        let authed_hits_srv = Arc::clone(&authed_hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let authed_hits_conn = Arc::clone(&authed_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    if path.starts_with("/youtubei/v1/player")
+                        && raw
+                            .to_ascii_lowercase()
+                            .contains("authorization: sapisidhash ")
+                    {
+                        authed_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = fetch::build_client(10, "none");
+        let auth = YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".youtube.com"), "SID", "expired_sid"),
+                (Some(".youtube.com"), "SAPISID", "expired_sapisid"),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&auth),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(authed_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(err.code_str(), CODE_AUTH_INVALID);
+    }
+
+    /// Loopback HTTP mock for the authenticated-flow tests. `respond` gets
+    /// `(base, raw_request)` and returns `(status, content_type, body, extra
+    /// raw header lines)`; every captured request is returned for assertions.
+    /// The address is registered with `fetch` so the anonymous `fetch::get`
+    /// path can reach it too.
+    async fn auth_mock_server<F>(
+        respond: F,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (&'static str, &'static str, String, Option<String>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let loopback = fetch::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (captured_srv, respond, base_srv) = (
+            std::sync::Arc::clone(&captured),
+            std::sync::Arc::new(respond),
+            base.clone(),
+        );
+        tokio::spawn(async move {
+            // Keep the loopback allowance alive for as long as the server runs.
+            let _loopback = loopback;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (captured_conn, respond, base) = (
+                    std::sync::Arc::clone(&captured_srv),
+                    std::sync::Arc::clone(&respond),
+                    base_srv.clone(),
+                );
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut stream).await;
+                    captured_conn.lock().unwrap().push(req.clone());
+                    let (status, content_type, body, extra) = respond(&base, &req);
+                    // `extra` carries raw header lines, each ending in CRLF.
+                    let mut resp = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n");
+                    if let Some(extra) = extra {
+                        resp.push_str(&extra);
+                    }
+                    resp.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ));
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, captured)
+    }
+
+    /// Value of header `name` in a captured raw request, if present.
+    fn request_header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+        req.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    /// A context with a usable signed-in session (SID + SAPISID).
+    fn test_auth_session() -> YoutubeAuthContext {
+        YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".youtube.com"), "SID", "secret_sid"),
+                (Some(".youtube.com"), "SAPISID", "secret_sapisid"),
+            ],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn auth_egress_gate_is_an_exact_host_allowlist() {
+        // Session cookies are spent on YouTube itself only — an exact host
+        // match, so neither other Google properties (Apps Script, Docs, Mail),
+        // unrelated subdomains, lookalike registrable domains, nor plaintext
+        // http qualify.
+        for url in [
+            "https://script.google.com/macros/s/DEPLOYMENT_ID/exec",
+            "https://docs.google.com/document/d/x",
+            "https://mail.google.com/",
+            "https://www.google.com/",
+            "https://some-unrelated-subdomain.youtube.com/",
+            "https://youtube.com.evil.tld/watch?v=x",
+            "https://notyoutube.com/watch?v=x",
+            "https://www.youtube.com.evil.tld/watch?v=x",
+            "http://www.youtube.com/watch?v=x",
+        ] {
+            assert!(!can_send_youtube_auth_to_url(url), "{url}");
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=x",
+            "https://youtube.com/@handle",
+            "https://m.youtube.com/@handle",
+        ] {
+            assert!(can_send_youtube_auth_to_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn sapisidhash_only_goes_to_the_innertube_player_endpoint() {
+        // `Authorization: SAPISIDHASH` (with the session `Cookie` on a POST)
+        // belongs to YouTube's constant InnerTube player endpoint and nowhere
+        // else.
+        assert!(innertube_endpoint_accepts_auth(INNERTUBE_PLAYER_ENDPOINT));
+        for endpoint in [
+            "https://www.youtube.com/watch?v=x",
+            "https://www.youtube.com/youtubei/v1/next",
+            "https://script.google.com/macros/s/exec",
+            "https://www.youtube.com.evil.tld/youtubei/v1/player",
+        ] {
+            assert!(!innertube_endpoint_accepts_auth(endpoint), "{endpoint}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_cookies_never_follow_a_non_video_article_url() {
+        // Without a parseable video id the watch-page fallback GETs the raw
+        // article URL. An auth/bot status there used to trigger the
+        // authenticated retry, which sent the user's session cookies to a URL
+        // taken from article content.
+        let (base, requests) =
+            auth_mock_server(|_, _| ("403 Forbidden", "text/plain", "nope".to_string(), None))
+                .await;
+        let http = fetch::build_client(10, "none");
+        let _ = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            &format!("{base}/attacker/chosen/path"),
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            None,
+            1,
+            Some(&test_auth_session()),
+        )
+        .await;
+
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty(), "the anonymous pass must still run");
+        for req in requests.iter() {
+            assert!(request_header(req, "cookie").is_none(), "{req}");
+            assert!(request_header(req, "authorization").is_none(), "{req}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_fast_path_does_not_claim_the_session_was_used() {
+        // A session context is supplied, but the anonymous pass succeeds on
+        // its own. The result is no proof that the stored session still works,
+        // so it must not be reported as having used it.
+        let (base, requests) = auth_mock_server(|base, req| {
+            if req.starts_with("POST /youtubei/v1/player") {
+                let json = format!(
+                    r#"{{"playabilityStatus":{{"status":"OK"}},"captions":{{"playerCaptionsTracklistRenderer":{{"captionTracks":[{{"baseUrl":"{base}/timedtext?v=abc","languageCode":"en"}}]}}}}}}"#
+                );
+                ("200 OK", "application/json", json, None)
+            } else if req.starts_with("GET /timedtext") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Anonymous transcript."}]}]}"#
+                        .to_string(),
+                    None,
+                )
+            } else {
+                ("200 OK", "text/html", "<html></html>".to_string(), None)
+            }
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let extracted = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&test_auth_session()),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "anonymous extraction failed: {err}; requests={:?}",
+                requests.lock().unwrap()
+            )
+        });
+
+        assert!(extracted.html.contains("Anonymous transcript."));
+        assert!(!extracted.auth_used);
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| request_header(r, "cookie").is_none()),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_video_with_valid_session_is_not_reported_as_auth_invalid() {
+        // `LOGIN_REQUIRED` is also what a private / members-only / removed
+        // video returns. With a working session that is not a rejected
+        // session, so it must neither be coded `youtubeAuthInvalid` nor
+        // prompt for a re-authentication.
+        let (base, requests) = auth_mock_server(|_, req| {
+            let body = if request_header(req, "authorization")
+                .is_some_and(|v| v.starts_with("SAPISIDHASH "))
+            {
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"This video is private"}}"#
+            } else {
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#
+            };
+            ("200 OK", "application/json", body.to_string(), None)
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&test_auth_session()),
+        )
+        .await
+        .unwrap_err();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|r| request_header(r, "authorization")
+                .is_some_and(|v| v.starts_with("SAPISIDHASH "))),
+            "the authenticated retry must have run; err={err}; requests={requests:?}"
+        );
+        assert_eq!(err.code_str(), "youtubeUnplayable");
+        assert_eq!(
+            youtube_reauth_action(false, Some(err.code_str()), false),
+            ReauthAction::None
+        );
+    }
+
+    #[test]
+    fn cookie_entries_with_delimiters_or_non_ascii_are_dropped() {
+        let ctx = YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".youtube.com"), "PREF", "hl=en; SID=smuggled"),
+                (Some(".youtube.com"), "GPS", "a\r\nX-Injected: 1"),
+                (Some(".youtube.com"), "YSC", "café"),
+                (Some(".youtube.com"), "SID", "real_sid"),
+            ],
+            None,
+        )
+        .unwrap();
+        let header = ctx.cookie_header();
+        assert!(header.contains("SID=real_sid"));
+        for smuggled in ["SID=smuggled", "\r", "X-Injected", "PREF", "GPS", "YSC"] {
+            assert!(
+                !header.contains(smuggled),
+                "{header:?} contains {smuggled:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authed_redirect_walker_refuses_a_non_public_hop() {
+        // A 302 to a non-public host: the cookie is withheld, and the walker
+        // must refuse the hop altogether rather than follow it anonymously.
+        let (base, requests) = auth_mock_server(|base, req| {
+            if req.starts_with("GET /start") {
+                let target = base.replacen("127.0.0.1", "0.0.0.0", 1);
+                (
+                    "302 Found",
+                    "text/plain",
+                    String::new(),
+                    Some(format!("Location: {target}/hop-evil\r\n")),
+                )
+            } else {
+                ("200 OK", "text/html", "<html>evil</html>".to_string(), None)
+            }
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let result =
+            get_youtube_url(&http, &format!("{base}/start"), Some(&test_auth_session())).await;
+
+        assert!(
+            result.is_err(),
+            "a hop to a non-public host must be refused: {result:?}"
+        );
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().any(|r| r.starts_with("GET /start")));
+        assert!(
+            requests.iter().all(|r| !r.starts_with("GET /hop-evil")),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn sha1_reference_vectors() {
+        // Digests computed independently with `printf 'a'*n | shasum -a 1`;
+        // the lengths straddle SHA-1's 64-byte block padding boundaries.
+        for (len, digest) in [
+            (0_usize, "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            (3, "7e240de74fb1ed08fa08d38063f6a6a91462a815"),
+            (55, "c1c8bbdc22796e28c0e15163d20899b65621d65a"),
+            (56, "c2db330f6083854c99d4b5bfb6e8f29f201be699"),
+            (63, "03f09f5b158a7a8cdad920bddc29b81c18a551f5"),
+            (64, "0098ba824b5c16427bd7a1122a5a442a25ec644d"),
+            (65, "11655326c708d70319be2610e8a57d9a5b959d3b"),
+            (119, "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56"),
+            (120, "f34c1488385346a55709ba056ddd08280dd4c6d6"),
+            (121, "fa6b5a6f8ac27182f838fe7841ec6d2aef3ade29"),
+            (128, "ad5b3fdbcb526778c2839d2f151ea753995e26a0"),
+            (1_000_000, "34aa973cd4c4daa4f61eeb2bdbad27316534016f"),
+        ] {
+            assert_eq!(sha1_hex(&vec![b'a'; len]), digest, "length {len}");
+        }
+        // SAPISIDHASH hashes the payload `<timestamp> <sapisid> <origin>`.
+        assert_eq!(
+            compute_sapisidhash("my_sapisid_value", "https://www.youtube.com", 1_700_000_000),
+            "SAPISIDHASH 1700000000_ed3d9f788365ee6e9b6c51d61e352e24301ed6c4"
+        );
+        assert_eq!(
+            compute_sapisidhash(
+                "1769000000AbC_123-x/9~",
+                "https://www.youtube.com",
+                1_769_000_000
+            ),
+            "SAPISIDHASH 1769000000_bd8ee5b0eb915560535469bdf7fc120f51d94d8a"
+        );
+    }
+
+    #[tokio::test]
+    async fn authed_response_cookies_do_not_reach_later_anonymous_requests() {
+        let (base, reqs) = auth_mock_server(|_, req| {
+            if req.starts_with("GET /authed") {
+                (
+                    "200 OK",
+                    "text/html",
+                    "<html>a</html>".into(),
+                    Some("Set-Cookie: SIDCC=rotated; Path=/\r\n".into()),
+                )
+            } else {
+                ("200 OK", "text/html", "<html>b</html>".into(), None)
+            }
+        })
+        .await;
+        let anon_http = fetch::build_client(10, "none");
+        let authed_http = fetch::build_client_no_cookies(10, "none");
+        get_youtube_url(
+            &authed_http,
+            &format!("{base}/authed"),
+            Some(&test_auth_session()),
+        )
+        .await
+        .unwrap();
+        get_youtube_url(&authed_http, &format!("{base}/anon-same"), None)
+            .await
+            .unwrap();
+        get_youtube_url(&anon_http, &format!("{base}/anon"), None)
+            .await
+            .unwrap();
+        for path in ["GET /anon-same", "GET /anon"] {
+            let anon = reqs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.starts_with(path))
+                .cloned()
+                .unwrap();
+            assert!(
+                request_header(&anon, "cookie").is_none(),
+                "anonymous request ({path}) leaked cookie from authenticated response: {anon}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_session_context_is_byte_identical_to_anonymous() {
+        let (base, reqs) = auth_mock_server(|_, _| {
+            (
+                "200 OK",
+                "application/json",
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#.to_string(),
+                None,
+            )
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let non_session = YoutubeAuthContext::from_cookie_entries(
+            [(Some(".youtube.com"), "PREF", "hl=en")],
+            None,
+        )
+        .unwrap();
+        assert!(!non_session.has_auth_session());
+
+        let anon_err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let anon_reqs = std::mem::take(&mut *reqs.lock().unwrap());
+
+        let non_session_err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&non_session),
+        )
+        .await
+        .unwrap_err();
+        let non_session_reqs = std::mem::take(&mut *reqs.lock().unwrap());
+
+        assert_eq!(anon_err.code_str(), CODE_SIGN_IN_REQUIRED);
+        assert_eq!(non_session_err.code_str(), CODE_SIGN_IN_REQUIRED);
+        assert_eq!(anon_reqs.len(), non_session_reqs.len());
+        assert!(!anon_reqs.is_empty());
+        for req in anon_reqs.iter().chain(non_session_reqs.iter()) {
+            assert!(request_header(req, "cookie").is_none(), "{req}");
+            assert!(request_header(req, "authorization").is_none(), "{req}");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_innertube_request_is_consistent() {
+        let (base, reqs) = auth_mock_server(|_, req| {
+            let body = if request_header(req, "authorization")
+                .is_some_and(|v| v.starts_with("SAPISIDHASH "))
+            {
+                r#"{"playabilityStatus":{"status":"OK"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[]}}}"#
+            } else {
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#
+            };
+            ("200 OK", "application/json", body.to_string(), None)
+        })
+        .await;
+        let http = fetch::build_client_no_cookies(10, "none");
+        let _ = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&test_auth_session()),
+        )
+        .await;
+
+        let reqs = reqs.lock().unwrap();
+        let authed = reqs
+            .iter()
+            .find(|r| {
+                r.starts_with("POST /youtubei/v1/player")
+                    && request_header(r, "authorization")
+                        .is_some_and(|v| v.starts_with("SAPISIDHASH "))
+            })
+            .unwrap_or_else(|| panic!("no authenticated WEB innertube request: {reqs:?}"));
+        let (_, body) = authed.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        let client_version = json["context"]["client"]["clientVersion"].as_str().unwrap();
+
+        assert_eq!(request_header(authed, "x-youtube-client-name"), Some("1"));
+        assert_eq!(
+            request_header(authed, "x-youtube-client-version"),
+            Some("2.20250312.04.00")
+        );
+        assert_eq!(client_version, "2.20250312.04.00");
+        assert_eq!(json["context"]["client"]["clientName"], "WEB");
+        assert_eq!(
+            request_header(authed, "origin"),
+            Some("https://www.youtube.com")
+        );
+        assert_eq!(
+            request_header(authed, "x-origin"),
+            Some("https://www.youtube.com")
+        );
+        assert_eq!(request_header(authed, "x-goog-authuser"), Some("0"));
+    }
+
+    #[test]
+    fn youtube_or_google_cookie_domain_rejects_lookalikes() {
+        for allowed in [
+            ".youtube.com",
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            ".google.com",
+            "google.com",
+            "accounts.google.com",
+        ] {
+            assert!(
+                is_youtube_or_google_cookie_domain(Some(allowed)),
+                "{allowed} should be allowed"
+            );
+        }
+        for rejected in [
+            "youtube.com.evil.tld",
+            "xyoutube.com",
+            "notyoutube.com",
+            "google.company",
+            "youtube.com.",
+            ".youtube.com.",
+            "google.com.",
+            "",
+        ] {
+            assert!(
+                !is_youtube_or_google_cookie_domain(Some(rejected)),
+                "{rejected} should be rejected"
+            );
+        }
+        assert!(!is_youtube_or_google_cookie_domain(None));
     }
 }

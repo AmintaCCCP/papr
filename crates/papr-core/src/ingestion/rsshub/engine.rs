@@ -185,6 +185,17 @@ pub struct EngineUpdateInfo {
     pub update_available: bool,
 }
 
+/// Paths to the installed Bun + Patchright headless Chromium runtime managed
+/// by [`EngineManager`]. Shared with browser-backed parsers (such as
+/// Xiaohongshu) so they reuse the exact same browser runtime without bundling
+/// a second Chromium.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserRuntimePaths {
+    pub bun_bin: PathBuf,
+    pub app_dir: PathBuf,
+    pub browser_dir: PathBuf,
+}
+
 /// Manages the installed engine under one root directory and its process.
 pub struct EngineManager {
     root: PathBuf,
@@ -209,6 +220,29 @@ impl EngineManager {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Return the Bun + Patchright Chromium runtime paths when the browser
+    /// flavor is installed and its `browser/` directory is non-empty.
+    pub fn browser_runtime_paths(&self) -> Option<BrowserRuntimePaths> {
+        let info = self.info()?;
+        if !info.is_browser_flavor() {
+            return None;
+        }
+        let bun_bin = bun_runtime::bun_bin(&self.root);
+        let app_dir = Self::app_dir(&self.root);
+        let browser_dir = Self::browser_dir(&self.root);
+        if !bun_runtime::is_regular_file(&bun_bin)
+            || !app_dir.is_dir()
+            || !bun_runtime::dir_is_non_empty(&browser_dir)
+        {
+            return None;
+        }
+        Some(BrowserRuntimePaths {
+            bun_bin,
+            app_dir,
+            browser_dir,
+        })
     }
 
     fn app_dir(root: &Path) -> PathBuf {
