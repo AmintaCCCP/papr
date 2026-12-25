@@ -166,6 +166,13 @@ const EMPTY_BODY_META: ParsedBodyMeta = {
   hasReadableText: false,
 };
 
+const YOUTUBE_PLAYABILITY_ERROR_CODES = new Set([
+  "youtubeSignInRequired",
+  "youtubeUnplayable",
+  "youtubeLiveOffline",
+  "youtubeUnavailable",
+]);
+
 /** Parse an HTML body once into an inert document to extract both:
  *  - Plain, entity-decoded text (`plainText`) for reading-time estimates and
  *    the auto-extraction stub threshold. A bare `replace(/<[^>]+>/g, " ")`
@@ -606,6 +613,7 @@ function Reader({ onToast }: Props) {
   const [ytExtractIssue, setYtExtractIssue] = useState<{
     articleId: number;
     kind: "no_captions" | "error";
+    message: string | null;
   } | null>(null);
   // Preserves the active text selection (or right-clicked link visual state)
   // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
@@ -1434,7 +1442,7 @@ function Reader({ onToast }: Props) {
       // and surface the toast.
       if (useUi.getState().selectedArticleId === articleId) {
         if (typeof data === "string" && data.trim().length === 0) {
-          setYtExtractIssue({ articleId, kind: "no_captions" });
+          setYtExtractIssue({ articleId, kind: "no_captions", message: null });
           return;
         }
         setYtExtractIssue(null);
@@ -1443,10 +1451,15 @@ function Reader({ onToast }: Props) {
       }
     },
     onError: (e, articleId) => {
+      const code = errorCode(e);
       if (useUi.getState().selectedArticleId === articleId) {
         setYtExtractIssue({
           articleId,
-          kind: errorCode(e) === "youtubeNoCaptions" ? "no_captions" : "error",
+          kind: code === "youtubeNoCaptions" ? "no_captions" : "error",
+          message:
+            code && YOUTUBE_PLAYABILITY_ERROR_CODES.has(code)
+              ? errorText(e)
+              : null,
         });
       }
       reportError(e);
@@ -5015,6 +5028,10 @@ function Reader({ onToast }: Props) {
                     ytExtractIssue?.articleId === a.id
                       ? ytExtractIssue.kind
                       : null;
+                  const issueMessageForArticle =
+                    ytExtractIssue?.articleId === a.id
+                      ? ytExtractIssue.message
+                      : null;
                   const barState = isLoadingTranscript
                     ? "loading"
                     : hasExtracted
@@ -5048,7 +5065,8 @@ function Reader({ onToast }: Props) {
                               : barState === "empty"
                                 ? t("reader.ytNoCaptions")
                                 : barState === "error"
-                                  ? t("reader.ytTranscriptFailed")
+                                  ? (issueMessageForArticle ??
+                                    t("reader.ytTranscriptFailed"))
                                   : t("reader.ytTranscriptLabel")}
                         </span>
                       </span>

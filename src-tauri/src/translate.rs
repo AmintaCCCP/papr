@@ -14,7 +14,8 @@ use scraper::node::Node;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Generic wrapper tags that carry no readable text of their own. A body that is
 /// a single such container (the common "everything inside one `<div>`" feed
@@ -801,22 +802,379 @@ async fn translate_fragment(
     Ok(rewrite_fragment(html, &translated))
 }
 
-/// Dispatch a list of plain-text segments to the selected engine. The returned
-/// vector is positionally aligned with `cores`: all three machine-translation
-/// engines send the segments as an ordered array and error when the response
-/// count does not match the request, so a success always carries every segment.
+/// Default cooldown applied to a keyless endpoint after a failure when the
+/// upstream does not supply a valid `Retry-After` header.
+const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Upper bound on `Retry-After` cooldowns so a misbehaving upstream cannot lock
+/// an endpoint out indefinitely.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+const GOOGLE_PRIMARY_URL: &str = "https://clients5.google.com/translate_a/t";
+const GOOGLE_MIRROR_URL: &str = "https://translate.googleapis.com/translate_a/t";
+
+/// Individual keyless machine-translation endpoints participating in automatic
+/// failover and per-endpoint cooldown tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FreeEndpoint {
+    GooglePrimary,
+    GoogleMirror,
+    Bing,
+    Deepl,
+}
+
+impl FreeEndpoint {
+    fn label(self) -> &'static str {
+        match self {
+            FreeEndpoint::GooglePrimary => "Google (clients5)",
+            FreeEndpoint::GoogleMirror => "Google (googleapis)",
+            FreeEndpoint::Bing => "Bing",
+            FreeEndpoint::Deepl => "DeepL",
+        }
+    }
+}
+
+/// Ordered failover chain for a free machine-translation [`Backend`]. The
+/// user-selected engine always goes first, followed by any remaining keyless
+/// endpoints in Google dual-mirror → Bing → DeepL order.
+fn fallback_order(backend: &Backend) -> [FreeEndpoint; 4] {
+    match backend {
+        Backend::Google => [
+            FreeEndpoint::GooglePrimary,
+            FreeEndpoint::GoogleMirror,
+            FreeEndpoint::Bing,
+            FreeEndpoint::Deepl,
+        ],
+        Backend::Bing => [
+            FreeEndpoint::Bing,
+            FreeEndpoint::GooglePrimary,
+            FreeEndpoint::GoogleMirror,
+            FreeEndpoint::Deepl,
+        ],
+        Backend::Deepl => [
+            FreeEndpoint::Deepl,
+            FreeEndpoint::GooglePrimary,
+            FreeEndpoint::GoogleMirror,
+            FreeEndpoint::Bing,
+        ],
+        Backend::Llm(_) => unreachable!("LLM batches are translated as whole HTML, not segments"),
+    }
+}
+
+/// Per-endpoint failure tracking and cooldown state held inside the in-process
+/// circuit breaker.
+#[derive(Debug, Clone, Default)]
+struct EndpointState {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+/// Thread-safe (when wrapped in a `Mutex`) in-memory circuit breaker tracking
+/// per-endpoint cooldown windows and consecutive failure counts.
+#[derive(Debug, Default)]
+struct EndpointCircuitBreaker {
+    states: HashMap<FreeEndpoint, EndpointState>,
+}
+
+impl EndpointCircuitBreaker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn remaining_cooldown(&self, ep: FreeEndpoint, now: Instant) -> Option<Duration> {
+        self.states
+            .get(&ep)
+            .and_then(|s| s.cooldown_until)
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    #[cfg(test)]
+    fn is_cooling(&self, ep: FreeEndpoint, now: Instant) -> bool {
+        self.remaining_cooldown(ep, now).is_some()
+    }
+
+    #[cfg(test)]
+    fn consecutive_failures(&self, ep: FreeEndpoint) -> u32 {
+        self.states
+            .get(&ep)
+            .map(|s| s.consecutive_failures)
+            .unwrap_or(0)
+    }
+
+    /// Record a failure on `ep`, incrementing its consecutive failure count and
+    /// placing it into cooldown for `retry_after` (clamped to [`MAX_RETRY_AFTER`])
+    /// or [`DEFAULT_COOLDOWN`]. Returns `(applied_cooldown, consecutive_failures)`.
+    fn record_failure(
+        &mut self,
+        ep: FreeEndpoint,
+        now: Instant,
+        retry_after: Option<Duration>,
+    ) -> (Duration, u32) {
+        let applied = retry_after
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_COOLDOWN)
+            .min(MAX_RETRY_AFTER);
+        let state = self.states.entry(ep).or_default();
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        state.cooldown_until = Some(now + applied);
+        (applied, state.consecutive_failures)
+    }
+
+    /// Mark `ep` as healthy again, clearing its cooldown and consecutive
+    /// failure count.
+    fn record_success(&mut self, ep: FreeEndpoint) {
+        if let Some(state) = self.states.get_mut(&ep) {
+            state.consecutive_failures = 0;
+            state.cooldown_until = None;
+        }
+    }
+
+    /// Select candidate endpoints to attempt for the current request, preserving
+    /// `order` while skipping endpoints still inside their cooldown window.
+    ///
+    /// If every endpoint in `order` is currently cooling, picks the single
+    /// endpoint with the shortest remaining cooldown for one fallback probe so
+    /// translation is never completely deadlocked.
+    ///
+    /// Returns `(candidates_to_try, skipped_cooling_with_remaining)`.
+    fn select_candidates(
+        &mut self,
+        order: &[FreeEndpoint],
+        now: Instant,
+    ) -> (Vec<FreeEndpoint>, Vec<(FreeEndpoint, Duration)>) {
+        // Expire any elapsed cooldown windows so recovered endpoints are ready.
+        for state in self.states.values_mut() {
+            if let Some(until) = state.cooldown_until {
+                if now >= until {
+                    state.cooldown_until = None;
+                }
+            }
+        }
+
+        let mut healthy = Vec::with_capacity(order.len());
+        let mut cooling: Vec<(FreeEndpoint, Duration)> = Vec::new();
+        for &ep in order {
+            if let Some(rem) = self.remaining_cooldown(ep, now) {
+                cooling.push((ep, rem));
+            } else {
+                healthy.push(ep);
+            }
+        }
+
+        if !healthy.is_empty() {
+            return (healthy, cooling);
+        }
+
+        // All endpoints are cooling: probe only the one closest to recovery.
+        if let Some((best_idx, &(best_ep, _))) =
+            cooling.iter().enumerate().min_by_key(|(_, (_, rem))| *rem)
+        {
+            cooling.remove(best_idx);
+            (vec![best_ep], cooling)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
+fn global_circuit_breaker() -> &'static Mutex<EndpointCircuitBreaker> {
+    static BREAKER: OnceLock<Mutex<EndpointCircuitBreaker>> = OnceLock::new();
+    BREAKER.get_or_init(|| Mutex::new(EndpointCircuitBreaker::new()))
+}
+
+/// Internal error returned by a single free translation endpoint, optionally
+/// carrying a parsed `Retry-After` delay from the upstream response.
+#[derive(Debug)]
+struct EndpointError {
+    error: AppError,
+    retry_after: Option<Duration>,
+}
+
+impl EndpointError {
+    fn other(msg: impl Into<String>) -> Self {
+        Self {
+            error: AppError::other(msg),
+            retry_after: None,
+        }
+    }
+
+    fn log_summary(&self) -> String {
+        let summary = match &self.error {
+            AppError::Http(err) if err.is_timeout() => "network timeout".to_string(),
+            AppError::Http(err) if err.is_connect() => "network connection failed".to_string(),
+            AppError::Http(_) => "network request failed".to_string(),
+            AppError::Other(msg) => msg
+                .split_once(": ")
+                .map_or(msg.as_str(), |(prefix, _)| prefix)
+                .to_string(),
+            other => other.code_str().to_string(),
+        };
+        summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(160)
+            .collect()
+    }
+}
+
+impl From<reqwest::Error> for EndpointError {
+    fn from(err: reqwest::Error) -> Self {
+        Self {
+            error: AppError::Http(err),
+            retry_after: None,
+        }
+    }
+}
+
+impl From<AppError> for EndpointError {
+    fn from(error: AppError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+/// Parse an HTTP `Retry-After` header value (either non-negative integer
+/// seconds or an HTTP-date in RFC 2822 / RFC 850 / asctime format) relative to
+/// `now`, clamping the result to [`MAX_RETRY_AFTER`]. Returns `None` if the
+/// value is missing, malformed, zero, or in the past.
+fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        if secs == 0 {
+            return None;
+        }
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+
+    let parsed_utc = chrono::DateTime::parse_from_rfc2822(trimmed)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%A, %d-%b-%y %H:%M:%S GMT")
+                .map(|ndt| ndt.and_utc())
+        })
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%a %b %e %H:%M:%S %Y")
+                .map(|ndt| ndt.and_utc())
+        })
+        .ok()?;
+
+    let now_utc: chrono::DateTime<chrono::Utc> = now.into();
+    let delta = parsed_utc.signed_duration_since(now_utc);
+    let dur = delta.to_std().ok()?;
+    if dur.is_zero() {
+        return None;
+    }
+    Some(dur.min(MAX_RETRY_AFTER))
+}
+
+/// Extract and parse the `Retry-After` header from a response header map.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after_value(raw, now)
+}
+
+/// Dispatch a list of plain-text segments across the free translation fallback
+/// chain with per-endpoint cooldown circuit breaking. The returned vector is
+/// positionally aligned with `cores`: all machine-translation engines send the
+/// segments as an ordered array and error when the response count does not
+/// match the request, so a success always carries every segment.
 async fn translate_segments(
     client: &Client,
     backend: &Backend,
     cores: &[String],
     target: &str,
 ) -> AppResult<Vec<String>> {
-    match backend {
-        Backend::Google => google_segments(client, cores, target).await,
-        Backend::Deepl => deepl_segments(client, cores, target).await,
-        Backend::Bing => bing_segments(client, cores, target).await,
-        Backend::Llm(_) => unreachable!("LLM batches are translated as whole HTML, not segments"),
+    if cores.is_empty() {
+        return Ok(Vec::new());
     }
+    let order = fallback_order(backend);
+    translate_segments_with(global_circuit_breaker(), &order, Instant::now, |endpoint| {
+        call_free_endpoint(client, endpoint, cores, target)
+    })
+    .await
+}
+
+/// Execute one segment batch on a specific [`FreeEndpoint`].
+async fn call_free_endpoint(
+    client: &Client,
+    endpoint: FreeEndpoint,
+    cores: &[String],
+    target: &str,
+) -> Result<Vec<String>, EndpointError> {
+    match endpoint {
+        FreeEndpoint::GooglePrimary => {
+            google_segments(client, GOOGLE_PRIMARY_URL, endpoint.label(), cores, target).await
+        }
+        FreeEndpoint::GoogleMirror => {
+            google_segments(client, GOOGLE_MIRROR_URL, endpoint.label(), cores, target).await
+        }
+        FreeEndpoint::Bing => bing_segments(client, cores, target).await,
+        FreeEndpoint::Deepl => deepl_segments(client, cores, target).await,
+    }
+}
+
+/// Core failover and circuit-breaker dispatch loop, parameterized over the
+/// circuit breaker, clock, and endpoint invoker for deterministic unit testing.
+async fn translate_segments_with<F, Fut>(
+    breaker: &Mutex<EndpointCircuitBreaker>,
+    order: &[FreeEndpoint],
+    now_fn: impl Fn() -> Instant,
+    mut call_endpoint: F,
+) -> AppResult<Vec<String>>
+where
+    F: FnMut(FreeEndpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, EndpointError>>,
+{
+    let (candidates, skipped_cooling) = {
+        let mut guard = breaker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.select_candidates(order, now_fn())
+    };
+
+    let mut failures: Vec<String> = Vec::with_capacity(candidates.len());
+    for endpoint in candidates {
+        match call_endpoint(endpoint).await {
+            Ok(translated) => {
+                let mut guard = breaker.lock().unwrap_or_else(|e| e.into_inner());
+                guard.record_success(endpoint);
+                return Ok(translated);
+            }
+            Err(ep_err) => {
+                let (applied, consecutive) = {
+                    let mut guard = breaker.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.record_failure(endpoint, now_fn(), ep_err.retry_after)
+                };
+                log::warn!(
+                    "translate endpoint {} failed (consecutive={}, cooldown={}s): {}",
+                    endpoint.label(),
+                    consecutive,
+                    applied.as_secs(),
+                    ep_err.log_summary()
+                );
+                failures.push(format!("{}: {}", endpoint.label(), ep_err.log_summary()));
+            }
+        }
+    }
+
+    let mut parts = failures;
+    if !skipped_cooling.is_empty() {
+        let skipped_desc: Vec<String> = skipped_cooling
+            .into_iter()
+            .map(|(ep, rem)| format!("{} (cooling {}s)", ep.label(), rem.as_secs().max(1)))
+            .collect();
+        parts.push(format!("skipped: {}", skipped_desc.join(", ")));
+    }
+    Err(AppError::coded_detail(
+        "freeTranslationAllFailed",
+        parts.join("; "),
+    ))
 }
 
 // ── per-engine target language codes ─────────────────────────────────────────
@@ -846,12 +1204,16 @@ fn bing_code(target: &str) -> &'static str {
     }
 }
 
-/// Map a non-success HTTP response to an `AppError` naming the engine and
-/// carrying the response body.
-async fn http_error(resp: reqwest::Response, engine: &str) -> AppError {
+/// Map a non-success HTTP response to an [`EndpointError`] naming the engine,
+/// capturing any `Retry-After` backoff hint. The response body is deliberately
+/// dropped so upstream content cannot leak into errors or logs.
+async fn http_error(resp: reqwest::Response, engine: &str) -> EndpointError {
     let status = resp.status();
-    let detail = resp.text().await.unwrap_or_default();
-    AppError::other(format!("{engine} translate error {status}: {detail}"))
+    let retry_after = parse_retry_after(resp.headers(), SystemTime::now());
+    EndpointError {
+        error: AppError::other(format!("{engine} translate error {status}")),
+        retry_after,
+    }
 }
 
 // ── Google (free, keyless) ───────────────────────────────────────────────────
@@ -865,17 +1227,17 @@ const GOOGLE_MAX_SEGMENTS: usize = 20;
 /// conservative per-request ceiling so an oversized body is never rejected.
 const GOOGLE_MAX_REQUEST_BYTES: usize = 1800;
 
-/// Translate segments with Google's `clients5` dict endpoint (`client=
-/// dict-chrome-ex`, the same one Chrome's built-in translate uses). Each
-/// segment is sent as a repeated `q=` form field and answered positionally, so
-/// no newline-join reconstruction — and none of its per-segment request
-/// fallback, which multiplied request volume exactly when the engine was
-/// rate-limiting — is needed.
+/// Translate segments with one of Google's keyless `translate_a/t` mirrors
+/// (`client=dict-chrome-ex`, the same one Chrome's built-in translate uses).
+/// Each segment is sent as a repeated `q=` form field and answered positionally,
+/// so no newline-join reconstruction is needed.
 async fn google_segments(
     client: &Client,
+    endpoint_url: &str,
+    engine_label: &str,
     cores: &[String],
     target: &str,
-) -> AppResult<Vec<String>> {
+) -> Result<Vec<String>, EndpointError> {
     let mut out = Vec::with_capacity(cores.len());
     let mut batch: Vec<&str> = Vec::with_capacity(GOOGLE_MAX_SEGMENTS);
     let mut batch_bytes = 0usize;
@@ -887,7 +1249,7 @@ async fn google_segments(
             && (batch.len() >= GOOGLE_MAX_SEGMENTS
                 || batch_bytes + core.len() > GOOGLE_MAX_REQUEST_BYTES)
         {
-            out.extend(google_request(client, &batch, target).await?);
+            out.extend(google_request(client, endpoint_url, engine_label, &batch, target).await?);
             batch.clear();
             batch_bytes = 0;
         }
@@ -895,17 +1257,23 @@ async fn google_segments(
         batch.push(core);
     }
     if !batch.is_empty() {
-        out.extend(google_request(client, &batch, target).await?);
+        out.extend(google_request(client, endpoint_url, engine_label, &batch, target).await?);
     }
     Ok(out)
 }
 
 /// One `translate_a/t` request for `batch`, returning its positionally aligned
 /// translations.
-async fn google_request(client: &Client, batch: &[&str], target: &str) -> AppResult<Vec<String>> {
+async fn google_request(
+    client: &Client,
+    endpoint_url: &str,
+    engine_label: &str,
+    batch: &[&str],
+    target: &str,
+) -> Result<Vec<String>, EndpointError> {
     let form: Vec<(&str, &str)> = batch.iter().map(|c| ("q", *c)).collect();
     let resp = client
-        .post("https://clients5.google.com/translate_a/t")
+        .post(endpoint_url)
         .query(&[
             ("client", "dict-chrome-ex"),
             ("sl", "auto"),
@@ -916,22 +1284,40 @@ async fn google_request(client: &Client, batch: &[&str], target: &str) -> AppRes
         .send()
         .await?;
     if !resp.status().is_success() {
-        return Err(http_error(resp, "Google").await);
+        return Err(http_error(resp, engine_label).await);
     }
     let v: Value = resp.json().await.map_err(|e| {
-        AppError::other(format!(
-            "Google translate error: decoding response failed ({e})"
+        EndpointError::other(format!(
+            "{engine_label} translate error: decoding response failed ({e})"
         ))
     })?;
     let parsed = parse_google_segments(&v)?;
-    // The endpoint answers one entry per `q`; a shorter or longer response
-    // would silently misalign every following text node.
-    if parsed.len() != batch.len() {
-        return Err(AppError::other(
-            "Google translate error: segment count mismatch",
-        ));
-    }
+    validate_translated_segments(batch, &parsed, engine_label)?;
     Ok(parsed)
+}
+
+/// Reject misaligned responses and any empty translation for non-empty source
+/// text so the caller can fail over instead of blanking an article node.
+fn validate_translated_segments<S: AsRef<str>>(
+    sources: &[S],
+    translated: &[String],
+    engine: &str,
+) -> AppResult<()> {
+    if sources.len() != translated.len() {
+        return Err(AppError::other(format!(
+            "{engine} translate error: segment count mismatch"
+        )));
+    }
+    if sources
+        .iter()
+        .zip(translated)
+        .any(|(source, text)| !source.as_ref().trim().is_empty() && text.trim().is_empty())
+    {
+        return Err(AppError::other(format!(
+            "{engine} translate error: empty translation"
+        )));
+    }
+    Ok(())
 }
 
 /// Parse one `translate_a/t` response body into positionally aligned
@@ -985,7 +1371,11 @@ fn deepl_timestamp(i_count: u64) -> u64 {
     ts - (ts % n) + n
 }
 
-async fn deepl_segments(client: &Client, cores: &[String], target: &str) -> AppResult<Vec<String>> {
+async fn deepl_segments(
+    client: &Client,
+    cores: &[String],
+    target: &str,
+) -> Result<Vec<String>, EndpointError> {
     let mut out = Vec::with_capacity(cores.len());
     for chunk in cores.chunks(50) {
         out.extend(deepl_free_call(client, chunk, target).await?);
@@ -993,12 +1383,37 @@ async fn deepl_segments(client: &Client, cores: &[String], target: &str) -> AppR
     Ok(out)
 }
 
+/// Parse one DeepL JSON-RPC `LMT_handle_texts` response body into positionally
+/// aligned translations, verifying segment count alignment and non-missing text
+/// entries. The caller checks each translated entry against its source.
+fn parse_deepl_segments(v: &Value, expected: usize) -> AppResult<Vec<String>> {
+    let arr = v
+        .pointer("/result/texts")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| AppError::other("DeepL translate error: malformed response"))?;
+    if arr.len() != expected {
+        return Err(AppError::other(
+            "DeepL translate error: segment count mismatch",
+        ));
+    }
+    let parsed: Vec<String> = arr
+        .iter()
+        .map(|t| {
+            t.get("text")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| AppError::other("DeepL translate error: malformed response"))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    Ok(parsed)
+}
+
 /// One JSON-RPC `LMT_handle_texts` call against DeepL's free web endpoint.
 async fn deepl_free_call(
     client: &Client,
     cores: &[String],
     target: &str,
-) -> AppResult<Vec<String>> {
+) -> Result<Vec<String>, EndpointError> {
     // A pseudo-random request id in the same range the web client uses; the
     // sub-millisecond clock is enough entropy here (no `rand` dependency).
     let id = (now_millis() % 99_999 + 100_000) * 1000;
@@ -1021,7 +1436,7 @@ async fn deepl_free_call(
     // The web client varies the spacing around the `method` value based on the
     // id; the endpoint expects that exact shape.
     let mut body_str = serde_json::to_string(&body)
-        .map_err(|e| AppError::other(format!("DeepL request encode error: {e}")))?;
+        .map_err(|e| EndpointError::other(format!("DeepL request encode error: {e}")))?;
     if (id + 5).is_multiple_of(29) || (id + 3).is_multiple_of(13) {
         body_str = body_str.replace("\"method\":\"", "\"method\" : \"");
     } else {
@@ -1038,23 +1453,13 @@ async fn deepl_free_call(
         return Err(http_error(resp, "DeepL").await);
     }
     let v: Value = resp.json().await.map_err(|e| {
-        AppError::other(format!(
+        EndpointError::other(format!(
             "DeepL translate error: decoding response failed ({e})"
         ))
     })?;
-    let arr = v
-        .pointer("/result/texts")
-        .and_then(|x| x.as_array())
-        .ok_or_else(|| AppError::other("DeepL translate error: malformed response"))?;
-    Ok(arr
-        .iter()
-        .map(|t| {
-            t.get("text")
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string()
-        })
-        .collect())
+    let parsed = parse_deepl_segments(&v, cores.len())?;
+    validate_translated_segments(cores, &parsed, "DeepL")?;
+    Ok(parsed)
 }
 
 // ── Bing / Edge translator (keyless) ─────────────────────────────────────────
@@ -1068,7 +1473,11 @@ const BING_MAX_SEGMENTS: usize = 100;
 /// The body is an array of plain strings translated positionally. The endpoint
 /// rejects UA-less clients with 400 ("Client Browser Version not supported"),
 /// so it depends on the shared client's desktop `User-Agent` — don't strip it.
-async fn bing_segments(client: &Client, cores: &[String], target: &str) -> AppResult<Vec<String>> {
+async fn bing_segments(
+    client: &Client,
+    cores: &[String],
+    target: &str,
+) -> Result<Vec<String>, EndpointError> {
     let mut out = Vec::with_capacity(cores.len());
     for chunk in cores.chunks(BING_MAX_SEGMENTS) {
         let resp = client
@@ -1086,11 +1495,13 @@ async fn bing_segments(client: &Client, cores: &[String], target: &str) -> AppRe
             return Err(http_error(resp, "Bing").await);
         }
         let v: Value = resp.json().await.map_err(|e| {
-            AppError::other(format!(
+            EndpointError::other(format!(
                 "Bing translate error: decoding response failed ({e})"
             ))
         })?;
-        out.extend(parse_bing_segments(&v, chunk.len())?);
+        let parsed = parse_bing_segments(&v, chunk.len())?;
+        validate_translated_segments(chunk, &parsed, "Bing")?;
+        out.extend(parsed);
     }
     Ok(out)
 }
@@ -1522,5 +1933,406 @@ mod tests {
         assert!(out.contains("<pre><code>x = 1</code></pre>"), "{out}");
         assert!(out.contains(r#"<img src="https://e.com/i.png">"#), "{out}");
         assert!(out.contains("<figcaption>图注</figcaption>"), "{out}");
+    }
+
+    // ── fallback chain, Retry-After & cooldown circuit breaker ──────────
+
+    #[test]
+    fn fallback_order_prioritizes_selected_backend_then_google_bing_deepl() {
+        assert_eq!(
+            fallback_order(&Backend::Google),
+            [
+                FreeEndpoint::GooglePrimary,
+                FreeEndpoint::GoogleMirror,
+                FreeEndpoint::Bing,
+                FreeEndpoint::Deepl,
+            ]
+        );
+        assert_eq!(
+            fallback_order(&Backend::Bing),
+            [
+                FreeEndpoint::Bing,
+                FreeEndpoint::GooglePrimary,
+                FreeEndpoint::GoogleMirror,
+                FreeEndpoint::Deepl,
+            ]
+        );
+        assert_eq!(
+            fallback_order(&Backend::Deepl),
+            [
+                FreeEndpoint::Deepl,
+                FreeEndpoint::GooglePrimary,
+                FreeEndpoint::GoogleMirror,
+                FreeEndpoint::Bing,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_handles_seconds_cap_and_invalid_values() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(
+            parse_retry_after_value("120", now),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after_value("  45  ", now),
+            Some(Duration::from_secs(45))
+        );
+        // Capped at 24 hours.
+        assert_eq!(
+            parse_retry_after_value("200000", now),
+            Some(MAX_RETRY_AFTER)
+        );
+        // Zero, empty, negative, or garbage fall back to None (default 300s).
+        assert_eq!(parse_retry_after_value("0", now), None);
+        assert_eq!(parse_retry_after_value("", now), None);
+        assert_eq!(parse_retry_after_value("-10", now), None);
+        assert_eq!(parse_retry_after_value("not-a-date", now), None);
+    }
+
+    #[test]
+    fn parse_retry_after_handles_http_date_formats_and_cap() {
+        // 2026-10-21 07:28:00 GMT
+        let base_dt = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2026 07:28:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let now = SystemTime::from(base_dt);
+
+        // 90 seconds in the future (IMF-fixdate / RFC 2822).
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 2026 07:29:30 GMT", now),
+            Some(Duration::from_secs(90))
+        );
+        // 48 hours in the future → clamped to 24h.
+        assert_eq!(
+            parse_retry_after_value("Fri, 23 Oct 2026 07:28:00 GMT", now),
+            Some(MAX_RETRY_AFTER)
+        );
+        // Past date → None.
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 2026 07:27:00 GMT", now),
+            None
+        );
+        // RFC 850 format (300 seconds later).
+        assert_eq!(
+            parse_retry_after_value("Wednesday, 21-Oct-26 07:33:00 GMT", now),
+            Some(Duration::from_secs(300))
+        );
+        // ANSI C asctime() format (60 seconds later).
+        assert_eq!(
+            parse_retry_after_value("Wed Oct 21 07:29:00 2026", now),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_reads_from_header_map() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers, now), None);
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("180"),
+        );
+        assert_eq!(
+            parse_retry_after(&headers, now),
+            Some(Duration::from_secs(180))
+        );
+    }
+
+    #[test]
+    fn deepl_parser_validates_alignment_and_malformed_bodies() {
+        let ok = json!({
+            "result": {
+                "texts": [
+                    {"text": "你好"},
+                    {"text": "世界"}
+                ]
+            }
+        });
+        let sources = ["one".to_string(), "two".to_string()];
+        assert_eq!(
+            parse_deepl_segments(&ok, sources.len()).unwrap(),
+            vec!["你好", "世界"]
+        );
+        assert!(parse_deepl_segments(&json!({"result": {"texts": []}}), 0)
+            .unwrap()
+            .is_empty());
+
+        // Count mismatch (empty or short response for non-empty request).
+        assert!(parse_deepl_segments(&json!({"result": {"texts": []}}), 1).is_err());
+        assert!(parse_deepl_segments(&ok, 3).is_err());
+        // Missing "text" field must error rather than blanking content.
+        assert!(parse_deepl_segments(&json!({"result": {"texts": [{}]}}), 1).is_err());
+        // Empty output is rejected by the shared non-empty-source check.
+        let empty =
+            parse_deepl_segments(&json!({"result": {"texts": [{"text": "   "}]}}), 1).unwrap();
+        assert!(validate_translated_segments(&sources[..1], &empty, "DeepL").is_err());
+    }
+
+    #[test]
+    fn translated_segment_validation_rejects_empty_output_for_non_empty_source() {
+        let sources = ["one", "two"];
+        assert!(validate_translated_segments(
+            &sources,
+            &["你好".to_string(), "   ".to_string()],
+            "Google"
+        )
+        .is_err());
+        assert!(validate_translated_segments(&sources, &["你好".to_string()], "Google").is_err());
+        assert!(validate_translated_segments(
+            &["one", "   "],
+            &["你好".to_string(), String::new()],
+            "Google"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn endpoint_error_log_summary_redacts_detail_and_truncates() {
+        let redacted = EndpointError {
+            error: AppError::other(format!(
+                "Google translate error 429: {}",
+                "private article text ".repeat(20)
+            )),
+            retry_after: None,
+        };
+        assert_eq!(redacted.log_summary(), "Google translate error 429");
+        assert!(!redacted.log_summary().contains("private article text"));
+
+        let long = EndpointError::other("x".repeat(400));
+        assert_eq!(long.log_summary().chars().count(), 160);
+    }
+
+    #[test]
+    fn circuit_breaker_tracks_cooldown_skip_expiry_and_recovery() {
+        let mut breaker = EndpointCircuitBreaker::new();
+        let t0 = Instant::now();
+        let order = fallback_order(&Backend::Google);
+
+        // Default cooldown is 300s when Retry-After is absent.
+        let (applied, failures) = breaker.record_failure(FreeEndpoint::GooglePrimary, t0, None);
+        assert_eq!(applied, DEFAULT_COOLDOWN);
+        assert_eq!(failures, 1);
+        assert_eq!(breaker.consecutive_failures(FreeEndpoint::GooglePrimary), 1);
+        assert!(breaker.is_cooling(FreeEndpoint::GooglePrimary, t0));
+        assert!(breaker.is_cooling(FreeEndpoint::GooglePrimary, t0 + Duration::from_secs(299)));
+
+        // While cooling, GooglePrimary is skipped.
+        let (candidates, skipped) = breaker.select_candidates(&order, t0 + Duration::from_secs(10));
+        assert_eq!(
+            candidates,
+            vec![
+                FreeEndpoint::GoogleMirror,
+                FreeEndpoint::Bing,
+                FreeEndpoint::Deepl
+            ]
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, FreeEndpoint::GooglePrimary);
+
+        // After 300s, cooldown expires and GooglePrimary is restored to candidates.
+        let t_expired = t0 + Duration::from_secs(300);
+        assert!(!breaker.is_cooling(FreeEndpoint::GooglePrimary, t_expired));
+        let (candidates, skipped) = breaker.select_candidates(&order, t_expired);
+        assert_eq!(candidates, order.to_vec());
+        assert!(skipped.is_empty());
+
+        // Recording success resets consecutive failures and clears any cooldown.
+        breaker.record_failure(
+            FreeEndpoint::GooglePrimary,
+            t_expired,
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(breaker.consecutive_failures(FreeEndpoint::GooglePrimary), 2);
+        breaker.record_success(FreeEndpoint::GooglePrimary);
+        assert_eq!(breaker.consecutive_failures(FreeEndpoint::GooglePrimary), 0);
+        assert!(!breaker.is_cooling(FreeEndpoint::GooglePrimary, t_expired));
+    }
+
+    #[test]
+    fn circuit_breaker_probes_shortest_remaining_when_all_cooling() {
+        let mut breaker = EndpointCircuitBreaker::new();
+        let t0 = Instant::now();
+        let order = fallback_order(&Backend::Google);
+
+        breaker.record_failure(
+            FreeEndpoint::GooglePrimary,
+            t0,
+            Some(Duration::from_secs(300)),
+        );
+        breaker.record_failure(
+            FreeEndpoint::GoogleMirror,
+            t0,
+            Some(Duration::from_secs(120)),
+        );
+        breaker.record_failure(FreeEndpoint::Bing, t0, Some(Duration::from_secs(45)));
+        breaker.record_failure(FreeEndpoint::Deepl, t0, Some(Duration::from_secs(600)));
+
+        let (candidates, skipped) = breaker.select_candidates(&order, t0 + Duration::from_secs(10));
+        assert_eq!(candidates, vec![FreeEndpoint::Bing]);
+        assert_eq!(skipped.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn failover_switches_to_mirror_and_skips_cooled_primary_on_next_batch() {
+        let breaker = Mutex::new(EndpointCircuitBreaker::new());
+        let order = fallback_order(&Backend::Google);
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+
+        // Batch 1: GooglePrimary returns 429 with Retry-After: 60 → falls back to GoogleMirror.
+        let mut called_batch1 = Vec::new();
+        let res1 = translate_segments_with(
+            &breaker,
+            &order,
+            || *clock.lock().unwrap(),
+            |ep| {
+                called_batch1.push(ep);
+                async move {
+                    if ep == FreeEndpoint::GooglePrimary {
+                        Err(EndpointError {
+                            error: AppError::other("Google (clients5) translate error 429: limit"),
+                            retry_after: Some(Duration::from_secs(60)),
+                        })
+                    } else {
+                        Ok(vec!["你好".to_string()])
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1, vec!["你好"]);
+        assert_eq!(
+            called_batch1,
+            vec![FreeEndpoint::GooglePrimary, FreeEndpoint::GoogleMirror]
+        );
+
+        // Batch 2 (30s later): GooglePrimary is still cooling, so GoogleMirror is called directly.
+        *clock.lock().unwrap() += Duration::from_secs(30);
+        let mut called_batch2 = Vec::new();
+        let res2 = translate_segments_with(
+            &breaker,
+            &order,
+            || *clock.lock().unwrap(),
+            |ep| {
+                called_batch2.push(ep);
+                async move { Ok(vec!["世界".to_string()]) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2, vec!["世界"]);
+        assert_eq!(called_batch2, vec![FreeEndpoint::GoogleMirror]);
+
+        // Batch 3 (after 60s cooldown expires): GooglePrimary is probed again and recovers.
+        *clock.lock().unwrap() += Duration::from_secs(31);
+        let mut called_batch3 = Vec::new();
+        let res3 = translate_segments_with(
+            &breaker,
+            &order,
+            || *clock.lock().unwrap(),
+            |ep| {
+                called_batch3.push(ep);
+                async move { Ok(vec!["恢复".to_string()]) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res3, vec!["恢复"]);
+        assert_eq!(called_batch3, vec![FreeEndpoint::GooglePrimary]);
+        assert_eq!(
+            breaker
+                .lock()
+                .unwrap()
+                .consecutive_failures(FreeEndpoint::GooglePrimary),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_cascades_across_all_free_engines_and_summarizes_when_all_fail() {
+        let breaker = Mutex::new(EndpointCircuitBreaker::new());
+        let order = fallback_order(&Backend::Bing);
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+
+        // Bing fails, GooglePrimary fails, GoogleMirror succeeds.
+        let mut called = Vec::new();
+        let ok = translate_segments_with(
+            &breaker,
+            &order,
+            || *clock.lock().unwrap(),
+            |ep| {
+                called.push(ep);
+                async move {
+                    match ep {
+                        FreeEndpoint::Bing => Err(EndpointError {
+                            error: AppError::other("Bing 503"),
+                            retry_after: Some(Duration::from_secs(90)),
+                        }),
+                        FreeEndpoint::GooglePrimary => Err(EndpointError {
+                            error: AppError::other("Google primary timeout"),
+                            retry_after: Some(Duration::from_secs(300)),
+                        }),
+                        FreeEndpoint::GoogleMirror => Ok(vec!["翻译成功".to_string()]),
+                        FreeEndpoint::Deepl => unreachable!(),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, vec!["翻译成功"]);
+        assert_eq!(
+            called,
+            vec![
+                FreeEndpoint::Bing,
+                FreeEndpoint::GooglePrimary,
+                FreeEndpoint::GoogleMirror
+            ]
+        );
+
+        // Now GoogleMirror and DeepL also fail → all 4 endpoints are cooling.
+        let err = translate_segments_with(
+            &breaker,
+            &order,
+            || *clock.lock().unwrap(),
+            |ep| async move {
+                Err(EndpointError {
+                    error: AppError::other(format!("{} down", ep.label())),
+                    retry_after: Some(Duration::from_secs(200)),
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code_str(), "freeTranslationAllFailed");
+        assert!(matches!(
+            &err,
+            AppError::CodedDetail("freeTranslationAllFailed", _)
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("freeTranslationAllFailed"), "{msg}");
+        assert!(msg.contains("Google (googleapis)"), "{msg}");
+        assert!(msg.contains("DeepL"), "{msg}");
+        assert!(msg.contains("skipped:"), "{msg}");
+
+        // Next call while all 4 are cooling probes only Bing (shortest remaining: 90s).
+        let mut probed = Vec::new();
+        let probe_err = translate_segments_with(
+            &breaker,
+            &order,
+            || *clock.lock().unwrap(),
+            |ep| {
+                probed.push(ep);
+                async move { Err(EndpointError::other("still down")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(probed, vec![FreeEndpoint::Bing]);
+        assert!(probe_err.to_string().contains("Bing"), "{probe_err}");
     }
 }

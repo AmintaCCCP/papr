@@ -80,6 +80,22 @@ describe("errorText", () => {
       expect(smtpTimeoutNoDetail.length).toBeGreaterThan(0);
     }
   });
+
+  it("localizes freeTranslationAllFailed with endpoint detail across en, zh, and ja", async () => {
+    for (const lang of ["en", "zh", "ja"] as const) {
+      await i18n.changeLanguage(lang);
+      const message = errorText({
+        code: "freeTranslationAllFailed",
+        detail: "Google: 429; Bing: 503",
+      });
+      expect(message).toBe(
+        i18n.t("error.freeTranslationAllFailed", {
+          detail: "Google: 429; Bing: 503",
+        }),
+      );
+      expect(message).toContain("Google: 429; Bing: 503");
+    }
+  });
 });
 
 describe("persistedErrorText", () => {
