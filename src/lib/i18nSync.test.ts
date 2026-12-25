@@ -153,4 +153,65 @@ describe("locale key parity", () => {
       `Missing translation keys in en.json: ${Array.from(missing).sort().join(", ")}`,
     ).toEqual([]);
   });
+
+  it("every production backend AppError::code / coded_detail exists in en / zh / ja error namespaces", () => {
+    // Internal sentinel codes caught and handled inside dedup_runner.rs without
+    // ever surfacing to the frontend UI.
+    const INTERNAL_ONLY_CODES = new Set([
+      "dedupRunNotRunning",
+      "dedupSourceNotUnread",
+    ]);
+
+    const collectRustProductionCodes = (dirUrl: URL): string[] => {
+      const codes: string[] = [];
+      const entries = readdirSync(dirUrl, {
+        withFileTypes: true,
+      }) as DirEntry[];
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (SKIP_DIRS.has(entry.name)) continue;
+          codes.push(
+            ...collectRustProductionCodes(new URL(`${entry.name}/`, dirUrl)),
+          );
+        } else if (entry.name.endsWith(".rs")) {
+          const raw = readFileSync(new URL(entry.name, dirUrl), "utf8");
+          const prodOnly =
+            raw.split(/\r?\n#\[cfg\(test\)\]\s*\r?\nmod tests\b/)[0] ?? raw;
+          for (const match of prodOnly.matchAll(
+            /AppError::(?:code|coded_detail)\(\s*"([a-zA-Z0-9_]+)"/g,
+          )) {
+            const code = match[1];
+            if (!INTERNAL_ONLY_CODES.has(code)) {
+              codes.push(code);
+            }
+          }
+        }
+      }
+      return codes;
+    };
+
+    const backendCodes = Array.from(
+      new Set([
+        ...collectRustProductionCodes(
+          new URL("crates/papr-core/src/", REPO_ROOT),
+        ),
+        ...collectRustProductionCodes(new URL("src-tauri/src/", REPO_ROOT)),
+      ]),
+    ).sort();
+
+    expect(backendCodes.length).toBeGreaterThan(100);
+
+    for (const [lang, bundle] of [
+      ["en", en.error],
+      ["zh", zh.error],
+      ["ja", ja.error],
+    ] as const) {
+      const known = new Set(Object.keys(bundle));
+      const missing = backendCodes.filter((code) => !known.has(code));
+      expect(
+        missing,
+        `Missing backend error codes in ${lang}.json: ${missing.join(", ")}`,
+      ).toEqual([]);
+    }
+  });
 });

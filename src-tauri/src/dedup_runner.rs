@@ -580,7 +580,7 @@ enum ClusterOutcome {
 enum Stage1BatchOutcome {
     Clusters(Vec<dedup::ValidatedCluster>),
     Cancelled,
-    BudgetExceeded,
+    BudgetExceeded(AppError),
     ParseOrIncomplete(AppError),
 }
 
@@ -606,7 +606,7 @@ async fn resolve_stage1_config(
     state: &AppState,
     bypass_budget_once: bool,
     first_resolved: &mut Option<crate::commands::ResolvedAiCall>,
-) -> AppResult<Result<crate::commands::ResolvedAiCall, ()>> {
+) -> AppResult<Result<crate::commands::ResolvedAiCall, AppError>> {
     if let Some(r) = first_resolved.take() {
         return Ok(Ok(r));
     }
@@ -619,7 +619,7 @@ async fn resolve_stage1_config(
         .await
     {
         Ok(r) => Ok(Ok(r)),
-        Err(e) if e.code_str() == "aiBudgetExceeded" => Ok(Err(())),
+        Err(e) if e.code_str() == "aiBudgetExceeded" => Ok(Err(e)),
         Err(e) => Err(e),
     }
 }
@@ -695,7 +695,7 @@ async fn verify_stage1_batch_with_recovery(
     let resolved =
         match resolve_stage1_config(app, state, bypass_budget_once, first_resolved).await? {
             Ok(r) => r,
-            Err(()) => return Ok(Stage1BatchOutcome::BudgetExceeded),
+            Err(e) => return Ok(Stage1BatchOutcome::BudgetExceeded(e)),
         };
 
     let valid_ids: HashSet<i64> = batch_sources.iter().map(|c| c.id).collect();
@@ -725,7 +725,7 @@ async fn verify_stage1_batch_with_recovery(
     let retry_resolved =
         match resolve_stage1_config(app, state, bypass_budget_once, &mut None).await? {
             Ok(r) => r,
-            Err(()) => return Ok(Stage1BatchOutcome::BudgetExceeded),
+            Err(e) => return Ok(Stage1BatchOutcome::BudgetExceeded(e)),
         };
     let retry_tokens = base_tokens
         .saturating_mul(2)
@@ -762,7 +762,7 @@ async fn verify_stage1_batch_with_recovery(
             let half_resolved =
                 match resolve_stage1_config(app, state, bypass_budget_once, &mut None).await? {
                     Ok(r) => r,
-                    Err(()) => break,
+                    Err(_) => break,
                 };
             let half_ids: HashSet<i64> = half.iter().map(|c| c.id).collect();
             let half_prompt = dedup::build_stage1_batch_prompt(half, lead_chars);
@@ -783,7 +783,7 @@ async fn verify_stage1_batch_with_recovery(
                     combined.extend(c);
                 }
                 Stage1BatchOutcome::Cancelled => return Ok(Stage1BatchOutcome::Cancelled),
-                Stage1BatchOutcome::BudgetExceeded => break,
+                Stage1BatchOutcome::BudgetExceeded(_) => break,
                 Stage1BatchOutcome::ParseOrIncomplete(_) => {}
             }
         }
@@ -1021,12 +1021,12 @@ pub(crate) async fn run_dedup_job(
                 cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
                 return Ok(());
             }
-            Ok(Some(Stage1BatchOutcome::BudgetExceeded)) => {
+            Ok(Some(Stage1BatchOutcome::BudgetExceeded(err))) => {
                 if batch_idx > 0 {
                     break;
                 }
                 finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
-                return Err(AppError::code("aiBudgetExceeded"));
+                return Err(err);
             }
             Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(e))) => {
                 last_parse_err = Some(e);
@@ -1064,7 +1064,7 @@ pub(crate) async fn run_dedup_job(
                     cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
                     return Ok(());
                 }
-                Ok(Some(Stage1BatchOutcome::BudgetExceeded)) => break,
+                Ok(Some(Stage1BatchOutcome::BudgetExceeded(_))) => break,
                 Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(_))) | Err(_) => {
                     // Best-effort reconciliation: keep all Stage 1 clusters intact.
                 }

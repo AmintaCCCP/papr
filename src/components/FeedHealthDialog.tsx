@@ -5,7 +5,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { fetchErrorText } from "../lib/errors";
+import { errorText, fetchErrorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
 import { registerOverlayEscape } from "../lib/overlay";
 import { useUi } from "../store";
@@ -19,6 +19,7 @@ import type {
 } from "../types";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
+import { ListSkeleton } from "./StateView";
 
 interface Props {
   onClose: () => void;
@@ -451,12 +452,17 @@ export default function FeedHealthDialog({
             )}
 
             {summaryQuery.isLoading && (
-              <div className="topic-preview-muted">{t("common.loading")}</div>
+              <ListSkeleton rows={5} variant="compact" />
             )}
 
             {!summaryQuery.isLoading && summaryQuery.isError && (
-              <div className="empty-state topic-health-empty">
-                <p>{t("articleList.loadError")}</p>
+              <div className="empty-state topic-health-empty" role="alert">
+                <p>{t("common.loadFailed")}</p>
+                {summaryQuery.error ? (
+                  <p className="topic-preview-muted">
+                    {errorText(summaryQuery.error)}
+                  </p>
+                ) : null}
                 <button
                   type="button"
                   className="empty-retry"
@@ -491,6 +497,7 @@ export default function FeedHealthDialog({
                       <button
                         type="button"
                         className="s-btn"
+                        aria-busy={busyAction === "retry" || undefined}
                         disabled={
                           busyAction != null || activeSelectedIds.length === 0
                         }
@@ -506,13 +513,16 @@ export default function FeedHealthDialog({
                         <button
                           type="button"
                           className="s-btn"
+                          aria-busy={busyAction === "resume" || undefined}
                           disabled={
                             busyAction != null || activeSelectedIds.length === 0
                           }
                           onClick={() => void handleBulkPause(false)}
                         >
                           <Icon name="play" size={12} />{" "}
-                          {t("feedHealth.resumeSelected")}
+                          {busyAction === "resume"
+                            ? t("common.loading")
+                            : t("feedHealth.resumeSelected")}
                         </button>
                       )}
 
@@ -521,20 +531,26 @@ export default function FeedHealthDialog({
                         <button
                           type="button"
                           className="s-btn"
+                          aria-busy={busyAction === "pause" || undefined}
                           disabled={
                             busyAction != null || activeSelectedIds.length === 0
                           }
                           onClick={() => void handleBulkPause(true)}
                         >
                           <Icon name="pause" size={12} />{" "}
-                          {t("feedHealth.pauseSelected")}
+                          {busyAction === "pause"
+                            ? t("common.loading")
+                            : t("feedHealth.pauseSelected")}
                         </button>
                       )}
 
                       <select
                         className="feed-health-move-select"
                         aria-label={t("feedHealth.moveToFolder")}
-                        value={moveTarget}
+                        aria-busy={busyAction === "move" || undefined}
+                        value={
+                          busyAction === "move" ? "__moving__" : moveTarget
+                        }
                         disabled={
                           busyAction != null || activeSelectedIds.length === 0
                         }
@@ -544,6 +560,11 @@ export default function FeedHealthDialog({
                           void handleBulkMove(v);
                         }}
                       >
+                        {busyAction === "move" && (
+                          <option value="__moving__">
+                            {t("common.loading")}
+                          </option>
+                        )}
                         <option value="">{t("feedHealth.moveToFolder")}</option>
                         <option value="__none__">
                           {t("feedHealth.uncategorized")}

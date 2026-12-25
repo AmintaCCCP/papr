@@ -337,7 +337,7 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
     let addr: SocketAddr = ([0, 0, 0, 0], port).into();
     let listener = TcpListener::bind(addr)
         .await
-        .map_err(|e| AppError::other(format!("Failed to bind port {port}: {e}")))?;
+        .map_err(|e| AppError::coded_detail("webServerBindFailed", format!("{port} ({e})")))?;
 
     let token = state.db.write(ensure_web_token).await?;
     let pair_code = random_code(12);
@@ -886,20 +886,22 @@ async fn read_json_body<T: for<'de> Deserialize<'de>>(
         .map(|ct| ct.to_ascii_lowercase().starts_with("application/json"))
         .unwrap_or(false);
     if !is_json {
-        return Err(AppError::other("Content-Type must be application/json"));
+        return Err(AppError::code("webServerInvalidContentType"));
     }
     let collected = tokio::time::timeout(
         BODY_READ_TIMEOUT,
         Limited::new(req.into_body(), MAX_JSON_BODY_BYTES).collect(),
     )
     .await
-    .map_err(|_| AppError::other("read body: timed out"))?
-    .map_err(|e| AppError::other(format!("read body: {e}")))?;
+    .map_err(|_| AppError::code("webServerBodyTimeout"))?
+    .map_err(|e| AppError::coded_detail("webServerBodyReadFailed", e.to_string()))?;
     let bytes = collected.to_bytes();
     if bytes.is_empty() {
-        serde_json::from_slice(b"{}").map_err(|e| AppError::other(format!("invalid json: {e}")))
+        serde_json::from_slice(b"{}")
+            .map_err(|e| AppError::coded_detail("webServerInvalidJson", e.to_string()))
     } else {
-        serde_json::from_slice(&bytes).map_err(|e| AppError::other(format!("invalid json: {e}")))
+        serde_json::from_slice(&bytes)
+            .map_err(|e| AppError::coded_detail("webServerInvalidJson", e.to_string()))
     }
 }
 
@@ -1940,10 +1942,10 @@ pub(crate) async fn ensure_local_media_server(app: &AppHandle) -> AppResult<(u16
     let addr: SocketAddr = ([127, 0, 0, 1], 0).into();
     let listener = TcpListener::bind(addr)
         .await
-        .map_err(|e| AppError::other(format!("Failed to bind local media server: {e}")))?;
+        .map_err(|e| AppError::coded_detail("localMediaServerBindFailed", e.to_string()))?;
     let port = listener
         .local_addr()
-        .map_err(|e| AppError::other(format!("Local media server addr: {e}")))?
+        .map_err(|e| AppError::coded_detail("localMediaServerAddrFailed", e.to_string()))?
         .port();
     let token = random_code(24);
     let (tx, rx) = watch::channel(false);

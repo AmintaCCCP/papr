@@ -24,13 +24,47 @@ export function errorCode(e: unknown): string | null {
   return isCoded(e) ? e.code : null;
 }
 
+type TranslateFn = (key: string, opts?: Record<string, unknown>) => string;
+
+const defaultTranslate: TranslateFn = (key, opts) => i18n.t(key, opts);
+
+/** Remove empty parentheses/brackets and dangling separators left behind when
+ *  a `{{detail}}` placeholder is interpolated with an empty string. */
+function cleanEmptyDetail(msg: string): string {
+  return msg
+    .replace(/\s*\(\s*\)\s*/g, " ")
+    .replace(/（\s*）/g, "")
+    .replace(/[:：—–-]\s*$/u, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function resolveCodedError(
+  code: string,
+  rawDetail: string | null | undefined,
+  translate: TranslateFn,
+): string | null {
+  const detail = (rawDetail ?? "").trim();
+  if (!detail) {
+    const noDetailKey = `error.${code}NoDetail`;
+    const noDetailMsg = translate(noDetailKey);
+    if (noDetailMsg && noDetailMsg !== noDetailKey) {
+      return noDetailMsg;
+    }
+  }
+
+  const key = `error.${code}`;
+  const msg = translate(key, { detail });
+  if (!msg || msg === key) return null;
+  return detail ? msg : cleanEmptyDetail(msg);
+}
+
 /** A user-facing, localised message for any caught error. */
 export function errorText(e: unknown): string {
   if (isCoded(e)) {
     const detail = e.detail ?? "";
-    const key = `error.${e.code}`;
-    const msg = i18n.t(key, { detail });
-    if (msg && msg !== key) return msg;
+    const resolved = resolveCodedError(e.code, detail, defaultTranslate);
+    if (resolved) return resolved;
     return detail || i18n.t("error.unknown");
   }
   if (typeof e === "string") return e;
@@ -62,10 +96,7 @@ const CODED_ERROR_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]*$/;
  *  strings fall back safely to the raw text. */
 export function persistedErrorText(
   raw: string,
-  translate: (key: string, opts?: Record<string, unknown>) => string = (
-    key,
-    opts,
-  ) => i18n.t(key, opts),
+  translate: TranslateFn = defaultTranslate,
 ): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
@@ -76,7 +107,6 @@ export function persistedErrorText(
 
   if (!CODED_ERROR_KEY_RE.test(code)) return raw;
 
-  const key = `error.${code}`;
-  const msg = translate(key, { detail });
-  return msg && msg !== key ? msg : raw;
+  const resolved = resolveCodedError(code, detail, translate);
+  return resolved ?? raw;
 }

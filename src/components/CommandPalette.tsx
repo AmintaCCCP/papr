@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useEinkMode } from "../einkMode";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { feedHost, relTime } from "../lib/feedMeta";
@@ -67,6 +68,15 @@ interface Item {
 
 /** Hybrid → exact → semantic, in the Tab / pill cycle order. */
 const SEARCH_MODES: SearchMode[] = ["hybrid", "exact", "semantic"];
+
+const EINK_COMMAND_KEYWORDS = [
+  "eink",
+  "e-ink",
+  "paper",
+  "carta",
+  "墨水屏",
+  "电子纸",
+] as const;
 
 export interface CommandActionDef {
   icon: IconName;
@@ -332,8 +342,18 @@ export default function CommandPalette({
     dispatchOpenSettings("semantic");
   };
 
+  const liveQuery = query.trim().toLowerCase();
+  const debouncedLower = debounced.toLowerCase();
+  const isArticleSearchPending =
+    liveQuery.length > 0 &&
+    (liveQuery !== debouncedLower || articleResults.isFetching);
+  const hasArticleSearchError =
+    liveQuery.length > 0 &&
+    liveQuery === debouncedLower &&
+    articleResults.isError;
+
   const items: Item[] = useMemo(() => {
-    const q = debounced.toLowerCase();
+    const q = liveQuery;
     const out: Item[] = [];
 
     for (const a of COMMAND_ACTIONS) {
@@ -365,6 +385,22 @@ export default function CommandPalette({
       });
     }
 
+    const einkLabel = t("eink.toolbarButton");
+    if (
+      !q ||
+      einkLabel.toLowerCase().includes(q) ||
+      EINK_COMMAND_KEYWORDS.some((kw) => kw.toLowerCase().includes(q))
+    ) {
+      out.push({
+        id: "act-toggle-eink",
+        group: "action",
+        icon: "book-open",
+        label: einkLabel,
+        hint: "",
+        run: () => useEinkMode.getState().toggleEnabled(),
+      });
+    }
+
     const matchedFeeds = (feeds.data ?? [])
       .filter(
         (f) =>
@@ -385,7 +421,7 @@ export default function CommandPalette({
       });
     }
 
-    if (q) {
+    if (q && q === debouncedLower) {
       for (const hit of articleResults.data ?? []) {
         const a = hit.article;
         out.push({
@@ -403,7 +439,8 @@ export default function CommandPalette({
 
     return out;
   }, [
-    debounced,
+    liveQuery,
+    debouncedLower,
     hasArticle,
     readerCaps,
     readerCapsMatch,
@@ -419,13 +456,14 @@ export default function CommandPalette({
     if (active >= items.length) setActive(0);
   }, [items.length, active]);
 
-  // A new query reselects the first row — scroll the list back to the top so
-  // that row is visible (the `keyboardNav`-gated effect below deliberately
-  // ignores this non-keyboard `active` reset).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // A new query reselects the first row — reset `active` and scroll the list
+  // back to the top so that row is visible (the `keyboardNav`-gated effect
+  // below deliberately ignores this non-keyboard `active` reset).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional liveQuery reset trigger
   useEffect(() => {
+    setActive(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [debounced]);
+  }, [liveQuery]);
 
   // Keep the keyboard-selected row visible when arrowing past the fold.
   // Skipped for mouse-driven selection changes — see `keyboardNav`.
@@ -606,33 +644,56 @@ export default function CommandPalette({
         <div className="cp-list" id="cp-listbox" role="listbox" ref={listRef}>
           {items.length === 0 ? (
             <div className="cp-empty">
-              {articleResults.isFetching
-                ? t("commandPalette.searching")
-                : articleResults.isError && debounced.length > 0
-                  ? t("commandPalette.searchError")
-                  : searchMode === "semantic" &&
-                      indexStatus.data &&
-                      !indexStatus.data.modelReady
-                    ? t("commandPalette.semanticNeedsModel")
-                    : searchMode === "semantic"
-                      ? t("commandPalette.semanticEmpty")
-                      : t("commandPalette.noResults")}
+              {isArticleSearchPending ? (
+                <span role="status">{t("commandPalette.searching")}</span>
+              ) : hasArticleSearchError ? (
+                <>
+                  <span>{t("commandPalette.searchError")}</span>{" "}
+                  <button
+                    type="button"
+                    className="s-btn"
+                    onClick={() => void articleResults.refetch()}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </>
+              ) : searchMode === "semantic" &&
+                indexStatus.data &&
+                !indexStatus.data.modelReady ? (
+                t("commandPalette.semanticNeedsModel")
+              ) : searchMode === "semantic" ? (
+                t("commandPalette.semanticEmpty")
+              ) : (
+                t("commandPalette.noResults")
+              )}
             </div>
           ) : (
             <>
               {renderGroup("action", t("commandPalette.groupActions"))}
               {renderGroup("feed", t("commandPalette.groupFeeds"))}
               {renderGroup("article", t("commandPalette.groupArticles"))}
+              {isArticleSearchPending && (
+                <div className="cp-notice" role="status">
+                  {t("commandPalette.searching")}
+                </div>
+              )}
               {/* The article search failing must not be masked just because an
                   action or feed still matched the query — `items.length` would
                   then be non-zero and the empty-state error branch above never
                   shows. Surface the failure as a trailing notice instead, so a
                   partial result list still tells the user article search broke
                   rather than silently omitting matches. */}
-              {articleResults.isError && debounced.length > 0 && (
+              {!isArticleSearchPending && hasArticleSearchError && (
                 <div className="cp-notice" role="status">
                   <Icon name="alert" size={13} />
-                  {t("commandPalette.searchError")}
+                  <span>{t("commandPalette.searchError")}</span>
+                  <button
+                    type="button"
+                    className="s-btn"
+                    onClick={() => void articleResults.refetch()}
+                  >
+                    {t("common.retry")}
+                  </button>
                 </div>
               )}
             </>

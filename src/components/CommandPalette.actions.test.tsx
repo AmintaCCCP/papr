@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
+import { useEinkMode } from "../einkMode";
 import { formatShortcutKeys } from "../lib/shortcuts";
 import { useUi } from "../store";
 import CommandPalette, {
@@ -198,5 +199,33 @@ describe("CommandPalette actions & cross-platform hints", () => {
     expect(formatShortcutKeys(triageDrawer?.keys ?? [], false)).toBe("Alt+D");
     expect(formatShortcutKeys(settings?.keys ?? [], true)).toBe("⌘,");
     expect(formatShortcutKeys(settings?.keys ?? [], false)).toBe("Ctrl+,");
+  });
+
+  it("filters local actions synchronously so pressing Enter within 180ms triggers the newly matched action", () => {
+    const onAction = vi.fn<(a: CommandAction) => void>();
+    const { onClose } = renderPalette(onAction);
+    const input = screen.getByRole("combobox");
+
+    // Type and immediately press Enter without waiting for the 180ms debounce.
+    fireEvent.change(input, { target: { value: "Keyboard shortcuts" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(onAction).toHaveBeenCalledWith("open-shortcuts");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes a global E-Ink reading mode toggle command even with no article selected", () => {
+    useEinkMode.getState().setEnabled(false);
+    const { onClose } = renderPalette();
+    const input = screen.getByRole("combobox");
+
+    fireEvent.change(input, { target: { value: "墨水屏" } });
+    const einkOption = screen.getByText("E-Ink reading mode");
+    expect(einkOption).toBeTruthy();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useEinkMode.getState().enabled).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    useEinkMode.getState().setEnabled(false);
   });
 });

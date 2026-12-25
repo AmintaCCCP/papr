@@ -5,6 +5,7 @@
 //! both surfaces share one source of truth for client paths, JSON snippet
 //! generation, and safe config file merges.
 
+use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsStr;
@@ -632,7 +633,8 @@ fn read_config_text(config_file: &Path, status: &mut McpClientStatus) -> Option<
     match std::fs::read_to_string(config_file) {
         Ok(text) => Some(text),
         Err(e) => {
-            status.config_error = Some(format!("read failed: {e}"));
+            status.config_error =
+                Some(AppError::coded_detail("mcpConfigReadFailed", e.to_string()).to_string());
             None
         }
     }
@@ -646,7 +648,8 @@ fn read_config_json(config_file: &Path, status: &mut McpClientStatus) -> Option<
     match serde_json::from_str(&text) {
         Ok(v) => Some(v),
         Err(e) => {
-            status.config_error = Some(format!("invalid JSON: {e}"));
+            status.config_error =
+                Some(AppError::coded_detail("mcpConfigInvalidJson", e.to_string()).to_string());
             None
         }
     }

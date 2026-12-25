@@ -479,11 +479,21 @@ function RouteDetail({
   const params = useMemo(() => extractParams(hit.routePath), [hit.routePath]);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [envValues, setEnvValues] = useState<Record<string, string>>({});
-  // Reset the forms when a different route is selected; the example URL
-  // prefills the parameters it can.
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testOk, setTestOk] = useState(false);
+  const routePathRef = useRef(hit.routePath);
+  routePathRef.current = hit.routePath;
+  const testSeqRef = useRef(0);
+  // Reset the forms and previous test output when a different route is
+  // selected; the example URL prefills the parameters it can.
   useEffect(() => {
+    testSeqRef.current += 1;
     setParamValues(paramsFromExample(hit.routePath, hit.route.example));
     setEnvValues({});
+    setTesting(false);
+    setTestResult(null);
+    setTestOk(false);
   }, [hit.routePath, hit.route.example]);
 
   const installed = useQuery({
@@ -508,12 +518,14 @@ function RouteDetail({
 
   const install = useMutation({
     mutationFn: async (alsoSubscribe: boolean) => {
-      if (!concrete) throw new Error("missing parameters");
+      if (alsoSubscribe && !concrete) {
+        throw new Error(t("settings.rsshub.missingParams"));
+      }
       await api.rsshubRouteInstall(hit.routePath);
       if (envItems.length > 0) {
         await api.rsshubRouteSetEnv(hit.routePath, cleanEnv(envValues));
       }
-      if (!alsoSubscribe) return null;
+      if (!alsoSubscribe || !concrete) return null;
       return api.addFeed(`rsshub://${concrete}`, folderId);
     },
     onSuccess: (feed, alsoSubscribe) => {
@@ -528,22 +540,39 @@ function RouteDetail({
     onError: (e) => reportError(e),
   });
 
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<string | null>(null);
-  const [testOk, setTestOk] = useState(false);
+  const installingOnly = install.isPending && install.variables === false;
+  const installingAndSubscribing =
+    install.isPending && install.variables === true;
+
   const runTest = async () => {
     if (!concrete || testing) return;
+    const seq = ++testSeqRef.current;
+    const startedRoutePath = hit.routePath;
     setTesting(true);
     setTestResult(null);
     try {
       const res = await api.rsshubTestRoute(concrete);
+      if (
+        testSeqRef.current !== seq ||
+        routePathRef.current !== startedRoutePath
+      ) {
+        return;
+      }
       setTestOk(true);
       setTestResult(t("settings.rsshub.testOk", { count: res.articleCount }));
     } catch (e) {
+      if (
+        testSeqRef.current !== seq ||
+        routePathRef.current !== startedRoutePath
+      ) {
+        return;
+      }
       setTestOk(false);
       setTestResult(errorText(e));
     } finally {
-      setTesting(false);
+      if (testSeqRef.current === seq) {
+        setTesting(false);
+      }
     }
   };
 
@@ -679,10 +708,13 @@ function RouteDetail({
         <button
           type="button"
           className="s-btn"
+          aria-busy={installingOnly || undefined}
           disabled={unsupported || install.isPending}
           onClick={() => install.mutate(false)}
         >
-          {isInstalled ? (
+          {installingOnly ? (
+            t("settings.rsshub.engineInstalling")
+          ) : isInstalled ? (
             <>
               <Icon name="check" size={12} /> {t("settings.rsshub.installed")}
             </>
@@ -695,12 +727,15 @@ function RouteDetail({
         <button
           type="button"
           className="s-btn primary"
+          aria-busy={installingAndSubscribing || undefined}
           disabled={
             unsupported || install.isPending || !concrete || alreadySubscribed
           }
           onClick={() => install.mutate(true)}
         >
-          {alreadySubscribed ? (
+          {installingAndSubscribing ? (
+            t("addFeed.adding")
+          ) : alreadySubscribed ? (
             <>
               <Icon name="check" size={12} /> {t("settings.rsshub.subscribed")}
             </>
