@@ -1934,6 +1934,8 @@
     "youtubeChannelNotFound": "未能在该页面找到 YouTube 频道 ID",
     "youtubeNoCaptions": "该 YouTube 视频没有可用字幕",
     "youtubeSignInRequired": "需要登录 YouTube 才能访问该视频：{{detail}}",
+    "youtubeAuthInvalid": "你的 YouTube 登录会话已被 YouTube 拒绝（已过期或被判定为机器人）：{{detail}}",
+    "youtubeAuthInvalidNoDetail": "你的 YouTube 登录会话已失效，请在应用内的 YouTube 播放器中重新登录。",
     "youtubeUnplayable": "YouTube 提示该视频无法播放：{{detail}}",
     "youtubeLiveOffline": "YouTube 直播已离线：{{detail}}",
     "youtubeUnavailable": "YouTube 视频不可用：{{detail}}",

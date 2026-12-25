@@ -1052,12 +1052,15 @@ fn reload_player_if_open(app: &AppHandle) {
     crate::page_view::reload_if_youtube(app);
 }
 
-fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
+/// Emit `youtube-auth-changed`. `session_verified` is `true` only for the
+/// completed-sign-in path (a sign-in page load that yielded a session); merely
+/// closing the window is not proof that the session works.
+fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool, session_verified: bool) {
     let _ = app.emit(
         YT_AUTH_CHANGED_EVENT,
         YoutubeAuthChangedPayload { signed_in },
     );
-    crate::platform_auth::on_youtube_auth_changed(app, signed_in);
+    crate::platform_auth::on_youtube_auth_changed(app, signed_in, session_verified);
 }
 
 /// Open (or focus and navigate) the dedicated in-app YouTube sign-in window
@@ -1123,7 +1126,7 @@ pub(crate) fn open_youtube_signin_window(
                     .unwrap_or(false);
                 if signed_in && !handled_task.swap(true, Ordering::SeqCst) {
                     reload_player_if_open(&app_task);
-                    emit_youtube_auth_changed(&app_task, true);
+                    emit_youtube_auth_changed(&app_task, true, true);
                     let _ = win_task.close();
                 }
             });
@@ -1139,7 +1142,9 @@ pub(crate) fn open_youtube_signin_window(
             tauri::async_runtime::spawn(async move {
                 let signed_in = check_youtube_signed_in(&app_task);
                 reload_player_if_open(&app_task);
-                emit_youtube_auth_changed(&app_task, signed_in);
+                // Cookie names merely being present is no proof of a working
+                // session, so a plain window close must not clear re-auth.
+                emit_youtube_auth_changed(&app_task, signed_in, false);
             });
         }
     });

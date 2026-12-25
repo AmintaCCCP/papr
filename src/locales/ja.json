@@ -1934,6 +1934,8 @@
     "youtubeChannelNotFound": "そのページで YouTube チャンネル ID が見つかりませんでした",
     "youtubeNoCaptions": "この YouTube 動画には利用可能な字幕がありません",
     "youtubeSignInRequired": "この YouTube 動画にアクセスするにはログインが必要です: {{detail}}",
+    "youtubeAuthInvalid": "YouTube のログインセッションが YouTube に拒否されました（期限切れまたは bot と判定）: {{detail}}",
+    "youtubeAuthInvalidNoDetail": "YouTube のログインセッションが無効になりました。アプリ内の YouTube プレーヤーから再度ログインしてください。",
     "youtubeUnplayable": "YouTube によりこの動画は再生不可と報告されています: {{detail}}",
     "youtubeLiveOffline": "YouTube ライブ配信はオフラインです: {{detail}}",
     "youtubeUnavailable": "YouTube 動画は利用できません: {{detail}}",

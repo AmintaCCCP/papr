@@ -2754,17 +2754,25 @@ async fn extract_fulltext_with_options(
         )
         .await
         {
-            Ok(result) => {
-                if auth.is_some() {
+            Ok(extracted) => {
+                // Clear the re-auth flag only when the signed-in session is
+                // what produced this transcript (`auth_used`), never on the
+                // anonymous fast path.
+                if extracted.auth_used {
                     if let Some(app_handle) = app {
                         crate::platform_auth::clear_youtube_reauth_required(app_handle, state)
                             .await;
                     }
                 }
-                result
+                (extracted.html, extracted.image_url)
             }
             Err(err) => {
-                if youtube::is_youtube_auth_error_code(err.code_str()) {
+                // Only a session YouTube actually rejected (`youtubeAuthInvalid`)
+                // asks for a re-auth; the anonymous `youtubeSignInRequired`
+                // (never signed in, or a private video) must not.
+                if youtube::youtube_reauth_action(false, Some(err.code_str()), false)
+                    == youtube::ReauthAction::MarkRequired
+                {
                     if let Some(app_handle) = app {
                         crate::platform_auth::mark_youtube_reauth_required(
                             app_handle,

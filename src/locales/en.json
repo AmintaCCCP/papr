@@ -1934,6 +1934,8 @@
     "youtubeChannelNotFound": "Couldn't find a YouTube channel id on that page",
     "youtubeNoCaptions": "No captions are available for this YouTube video",
     "youtubeSignInRequired": "YouTube requires sign-in to access this video: {{detail}}",
+    "youtubeAuthInvalid": "Your YouTube session was rejected by YouTube (expired or bot-flagged): {{detail}}",
+    "youtubeAuthInvalidNoDetail": "Your YouTube session was rejected by YouTube. Sign in again from the in-app YouTube player.",
     "youtubeUnplayable": "YouTube reports this video as unplayable: {{detail}}",
     "youtubeLiveOffline": "YouTube live stream is offline: {{detail}}",
     "youtubeUnavailable": "YouTube video is unavailable: {{detail}}",

@@ -549,7 +549,14 @@ pub fn detect_source_type(url: &str) -> SourceType {
         .as_ref()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
-    if host.contains("youtube.com") || host.contains("youtu.be") {
+    // Match on a DNS label boundary so a host that merely contains
+    // `youtube.com` / `youtu.be` (e.g. `youtube.com.evil.tld`) is not typed as
+    // YouTube and routed into the authenticated transcript flow.
+    if host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtu.be"
+        || host.ends_with(".youtu.be")
+    {
         SourceType::Youtube
     } else if host.contains("bsky.app") || host.contains("bsky.social") {
         SourceType::Bluesky
@@ -692,6 +699,38 @@ mod tests {
             detect_source_type("https://example.com/feed.xml"),
             SourceType::Rss
         );
+    }
+
+    #[test]
+    fn detect_source_type_youtube_host_matching_respects_label_boundaries() {
+        // YouTube is matched on a DNS label boundary. A host that merely
+        // contains `youtube.com` / `youtu.be` must not be typed as YouTube:
+        // the typed source is what routes an article into the authenticated
+        // transcript flow.
+        for url in [
+            "https://youtube.com.evil.tld/rss.xml",
+            "https://notyoutube.com/feed",
+            "https://evil-youtu.be.example.com/rss",
+        ] {
+            assert_ne!(
+                detect_source_type(url),
+                SourceType::Youtube,
+                "expected a non-YouTube type for {url}"
+            );
+        }
+        for url in [
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC1234567890",
+            "https://youtube.com/@handle",
+            "https://m.youtube.com/@handle",
+            "https://music.youtube.com/playlist?list=OLAK5uy",
+            "https://youtu.be/dQw4w9WgXcQ",
+        ] {
+            assert_eq!(
+                detect_source_type(url),
+                SourceType::Youtube,
+                "expected YouTube for {url}"
+            );
+        }
     }
 
     #[test]

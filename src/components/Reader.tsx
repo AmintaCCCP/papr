@@ -169,6 +169,7 @@ const EMPTY_BODY_META: ParsedBodyMeta = {
 
 const YOUTUBE_PLAYABILITY_ERROR_CODES = new Set([
   "youtubeSignInRequired",
+  "youtubeAuthInvalid",
   "youtubeUnplayable",
   "youtubeLiveOffline",
   "youtubeUnavailable",

@@ -40,12 +40,14 @@ const MAX_HLS_DURATION_MS: u64 = 6 * 60 * 60 * 1_000;
 /// no authenticated session is available.
 pub const CODE_SIGN_IN_REQUIRED: &str = "youtubeSignInRequired";
 /// Structured error code when an authenticated YouTube session was used but
-/// still rejected with `LOGIN_REQUIRED` / bot verification (session expired or
-/// revoked).
+/// still rejected by bot verification / `LOGIN_REQUIRED` (session expired or
+/// revoked). The one code that marks the persisted re-auth flag; see
+/// [`youtube_reauth_action`].
 pub const CODE_AUTH_INVALID: &str = "youtubeAuthInvalid";
 
 /// Return `true` when `code` is a YouTube authentication/bot-verification
-/// error code that should prompt re-authentication via `yt-signin`.
+/// error code, i.e. one an authenticated retry may get past. This decides
+/// whether to retry with a session — not whether to prompt for one.
 pub fn is_youtube_auth_error_code(code: &str) -> bool {
     matches!(
         code,
@@ -290,8 +292,19 @@ impl YoutubeAuthContext {
     }
 }
 
-/// Only transmit YouTube cookies / `SAPISIDHASH` to YouTube or Google hosts
-/// (plus loopback in unit tests).
+/// Hosts that may receive the authenticated `Cookie` header on a GET:
+/// YouTube itself, as an exact match. Never a suffix match — neither
+/// lookalike registrable domains nor other Google properties that happen to
+/// sit under `google.com` (Apps Script, Docs, Mail, …) qualify.
+const YOUTUBE_AUTH_GET_HOSTS: &[&str] = &["youtube.com", "www.youtube.com", "m.youtube.com"];
+
+#[cfg(test)]
+fn is_test_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Whether the authenticated `Cookie` header may be attached to a GET for
+/// `raw_url`: `https` on an exact YouTube host (plus loopback in unit tests).
 fn can_send_youtube_auth_to_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
@@ -299,11 +312,31 @@ fn can_send_youtube_auth_to_url(raw_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    if is_youtube_or_google_cookie_domain(Some(host)) {
-        return parsed.scheme() == "https";
+    let host = host.to_ascii_lowercase();
+    if parsed.scheme() == "https" && YOUTUBE_AUTH_GET_HOSTS.contains(&host.as_str()) {
+        return true;
     }
     #[cfg(test)]
-    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+    if is_test_loopback_host(&host) {
+        return true;
+    }
+    false
+}
+
+/// The only endpoint that may receive `Authorization: SAPISIDHASH` (with the
+/// session `Cookie` on its POST): YouTube's constant InnerTube player URL.
+/// Loopback is admitted in unit tests so the authenticated flow can be driven
+/// against a mock server.
+fn innertube_endpoint_accepts_auth(endpoint: &str) -> bool {
+    if endpoint == INNERTUBE_PLAYER_ENDPOINT {
+        return true;
+    }
+    #[cfg(test)]
+    if Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(is_test_loopback_host))
+        .unwrap_or(false)
+    {
         return true;
     }
     false
@@ -606,7 +639,13 @@ fn extract_playability_reason(ps: &Value) -> Option<String> {
 
 fn is_auth_playability_failure(status: &PlayabilityStatus) -> bool {
     match status {
-        PlayabilityStatus::LoginRequired(_) => true,
+        // `LOGIN_REQUIRED` is only a session/bot problem when YouTube asks the
+        // viewer to prove they are not a bot. A private, members-only or
+        // removed video reports `LOGIN_REQUIRED` as well — with a perfectly
+        // valid session.
+        PlayabilityStatus::LoginRequired(reason) => {
+            reason.as_deref().is_some_and(is_bot_or_login_reason)
+        }
         PlayabilityStatus::Unplayable(Some(reason))
         | PlayabilityStatus::Error(Some(reason))
         | PlayabilityStatus::Other {
@@ -643,6 +682,15 @@ fn playability_error_with_auth(status: &PlayabilityStatus, used_auth: bool) -> A
     }
     match status {
         PlayabilityStatus::Ok => AppError::code("youtubeNoCaptions"),
+        // Signed in, a `LOGIN_REQUIRED` that is not a bot check means the
+        // video is simply not available to this viewer. Report it as
+        // unplayable: asking for yet another sign-in would not help.
+        PlayabilityStatus::LoginRequired(reason) if used_auth => match reason {
+            Some(r) if !r.trim().is_empty() => {
+                AppError::coded_detail("youtubeUnplayable", r.clone())
+            }
+            _ => AppError::code("youtubeUnplayable"),
+        },
         PlayabilityStatus::LoginRequired(Some(reason)) => {
             AppError::coded_detail(CODE_SIGN_IN_REQUIRED, reason.clone())
         }
@@ -1681,7 +1729,7 @@ async fn fetch_innertube_player(
         .header(ORIGIN, YOUTUBE_ORIGIN);
 
     if let Some(ctx) = auth {
-        if can_send_youtube_auth_to_url(endpoint) {
+        if innertube_endpoint_accepts_auth(endpoint) {
             req = req
                 .header(COOKIE, ctx.cookie_header())
                 .header("X-Origin", YOUTUBE_ORIGIN)
@@ -1698,9 +1746,10 @@ async fn fetch_innertube_player(
         .map_err(|e| AppError::other(format!("youtube innertube json parse: {e}")))
 }
 
-/// Perform a GET request for a YouTube/Google URL, attaching the authenticated
-/// `Cookie` header only when `auth` is provided and the URL host is strictly
-/// YouTube or Google. Falls back to [`fetch::get`] when unauthenticated.
+/// Perform a GET request for a YouTube URL, attaching the authenticated
+/// `Cookie` header only when `auth` is provided and every request goes to an
+/// exact YouTube host ([`can_send_youtube_auth_to_url`]). Falls back to
+/// [`fetch::get`] when unauthenticated or the URL is not admitted.
 async fn get_youtube_url(
     http: &Client,
     url: &str,
@@ -1858,12 +1907,58 @@ async fn fetch_text_with_retry_budget(
 /// usable captions, or a coded `youtubeSignInRequired` / `youtubeUnplayable` /
 /// `youtubeLiveOffline` / `youtubeUnavailable` error with the playability reason
 /// when the video is explicitly unplayable.
+/// A successful transcript extraction. `auth_used` is `true` only when the
+/// signed-in session is what produced it — the anonymous pass failed and the
+/// authenticated retry succeeded — so callers can tell a proven-working
+/// session from the anonymous fast path, which succeeds even when the stored
+/// session is stale.
+#[derive(Debug, Clone)]
+pub struct ExtractedTranscript {
+    pub html: String,
+    pub image_url: Option<String>,
+    pub auth_used: bool,
+}
+
+/// What a transcript extraction outcome means for the persisted
+/// `needs_reauth` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReauthAction {
+    /// Nothing proven either way: leave the flag as it is.
+    None,
+    /// YouTube rejected the signed-in session itself.
+    MarkRequired,
+    /// An extraction that really used the signed-in session succeeded.
+    Clear,
+}
+
+/// Decide what a transcript extraction outcome means for the persisted
+/// `needs_reauth` flag. Only a session YouTube actually rejected
+/// ([`CODE_AUTH_INVALID`]) marks it: the anonymous [`CODE_SIGN_IN_REQUIRED`]
+/// (never signed in, or a private video) says nothing about a stored session.
+/// It is cleared only by an extraction that really used the session
+/// ([`ExtractedTranscript::auth_used`]) — the anonymous fast path succeeds
+/// even when the stored session is stale.
+pub fn youtube_reauth_action(ok: bool, err_code: Option<&str>, auth_used: bool) -> ReauthAction {
+    if ok {
+        return if auth_used {
+            ReauthAction::Clear
+        } else {
+            ReauthAction::None
+        };
+    }
+    match err_code {
+        Some(CODE_AUTH_INVALID) => ReauthAction::MarkRequired,
+        _ => ReauthAction::None,
+    }
+}
+
 pub async fn fetch_and_extract_transcript(
     http: &Client,
     url: &str,
     preferred_lang: Option<&str>,
 ) -> AppResult<(String, Option<String>)> {
-    fetch_and_extract_transcript_with_auth(http, url, preferred_lang, None).await
+    let extracted = fetch_and_extract_transcript_with_auth(http, url, preferred_lang, None).await?;
+    Ok((extracted.html, extracted.image_url))
 }
 
 /// Auth-aware variant of [`fetch_and_extract_transcript`].
@@ -1873,13 +1968,14 @@ pub async fn fetch_and_extract_transcript(
 /// authenticated session, automatically retries once using the `WEB` InnerTube
 /// client (`Cookie` + `SAPISIDHASH`) and authenticated `watch?v=` fallback.
 /// If the authenticated retry is still rejected with a login/bot error, returns
-/// `youtubeAuthInvalid` instead of looping.
+/// `youtubeAuthInvalid` instead of looping. [`ExtractedTranscript::auth_used`]
+/// reports whether the session is what produced a successful result.
 pub async fn fetch_and_extract_transcript_with_auth(
     http: &Client,
     url: &str,
     preferred_lang: Option<&str>,
     auth: Option<&YoutubeAuthContext>,
-) -> AppResult<(String, Option<String>)> {
+) -> AppResult<ExtractedTranscript> {
     fetch_and_extract_transcript_with_endpoints_and_auth(
         http,
         url,
@@ -1901,7 +1997,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
     watch_fallback_override: Option<&str>,
     retry_base_delay_ms: u64,
 ) -> AppResult<(String, Option<String>)> {
-    fetch_and_extract_transcript_with_endpoints_and_auth(
+    let extracted = fetch_and_extract_transcript_with_endpoints_and_auth(
         http,
         url,
         preferred_lang,
@@ -1910,7 +2006,8 @@ async fn fetch_and_extract_transcript_with_endpoints(
         retry_base_delay_ms,
         None,
     )
-    .await
+    .await?;
+    Ok((extracted.html, extracted.image_url))
 }
 
 async fn fetch_and_extract_transcript_with_endpoints_and_auth(
@@ -1921,7 +2018,14 @@ async fn fetch_and_extract_transcript_with_endpoints_and_auth(
     watch_fallback_override: Option<&str>,
     retry_base_delay_ms: u64,
     auth: Option<&YoutubeAuthContext>,
-) -> AppResult<(String, Option<String>)> {
+) -> AppResult<ExtractedTranscript> {
+    // The session is only ever spent on a real video: every authenticated
+    // request then targets YouTube's constant InnerTube endpoint, the canonical
+    // watch page built from the video id, or caption URLs YouTube itself
+    // returned. Without a parseable video id the watch-page fallback GETs the
+    // raw article URL, so `auth` must not be in play at all.
+    let auth = auth.filter(|ctx| ctx.has_auth_session() && extract_video_id(url).is_some());
+
     let anon_res = run_transcript_extraction_pass(
         http,
         url,
@@ -1934,17 +2038,23 @@ async fn fetch_and_extract_transcript_with_endpoints_and_auth(
     .await;
 
     match anon_res {
-        Ok(ok) => Ok(ok),
+        // The anonymous fast path succeeded: whatever `auth` was offered, the
+        // session played no part, so it is not proven to work.
+        Ok((html, image_url)) => Ok(ExtractedTranscript {
+            html,
+            image_url,
+            auth_used: false,
+        }),
         Err(err) => {
             let needs_auth_retry = is_youtube_auth_error_code(err.code_str())
                 || is_http_auth_status(&err)
                 || is_bot_or_login_reason(&err.to_string());
-            if needs_auth_retry && auth.is_some_and(YoutubeAuthContext::has_auth_session) {
+            if needs_auth_retry && auth.is_some() {
                 log::info!(
                     "youtube transcript hit auth/bot gate ({}); retrying with signed-in session",
                     err.code_str()
                 );
-                return run_transcript_extraction_pass(
+                let (html, image_url) = run_transcript_extraction_pass(
                     http,
                     url,
                     preferred_lang,
@@ -1953,7 +2063,12 @@ async fn fetch_and_extract_transcript_with_endpoints_and_auth(
                     retry_base_delay_ms,
                     auth,
                 )
-                .await;
+                .await?;
+                return Ok(ExtractedTranscript {
+                    html,
+                    image_url,
+                    auth_used: true,
+                });
             }
             Err(err)
         }
@@ -4024,7 +4139,7 @@ mod tests {
         )
         .unwrap();
 
-        let (html, _img) = fetch_and_extract_transcript_with_endpoints_and_auth(
+        let extracted = fetch_and_extract_transcript_with_endpoints_and_auth(
             &http,
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             Some("en"),
@@ -4037,7 +4152,33 @@ mod tests {
         .unwrap();
 
         assert_eq!(authed_hits.load(Ordering::SeqCst), 1);
-        assert!(html.contains("Authenticated transcript works."));
+        assert!(extracted.auth_used);
+        assert!(extracted.html.contains("Authenticated transcript works."));
+    }
+
+    #[test]
+    fn reauth_flag_follows_the_session_not_the_anonymous_path() {
+        use ReauthAction::{Clear, MarkRequired, None as Leave};
+
+        // YouTube rejected the signed-in session itself: ask for a re-auth.
+        assert_eq!(
+            youtube_reauth_action(false, Some(CODE_AUTH_INVALID), false),
+            MarkRequired
+        );
+        // An anonymous failure (never signed in, private video, …) says
+        // nothing about a stored session and must not prompt for one.
+        assert_eq!(
+            youtube_reauth_action(false, Some(CODE_SIGN_IN_REQUIRED), false),
+            Leave
+        );
+        assert_eq!(
+            youtube_reauth_action(false, Some("youtubeUnplayable"), false),
+            Leave
+        );
+        assert_eq!(youtube_reauth_action(false, None, false), Leave);
+        // Cleared only by an extraction that really used the session.
+        assert_eq!(youtube_reauth_action(true, None, true), Clear);
+        assert_eq!(youtube_reauth_action(true, None, false), Leave);
     }
 
     #[tokio::test]
@@ -4107,5 +4248,253 @@ mod tests {
 
         assert_eq!(authed_hits.load(Ordering::SeqCst), 1);
         assert_eq!(err.code_str(), CODE_AUTH_INVALID);
+    }
+
+    /// Loopback HTTP mock for the authenticated-flow tests. `respond` gets
+    /// `(base, raw_request)` and returns `(status, content_type, body, extra
+    /// raw header lines)`; every captured request is returned for assertions.
+    /// The address is registered with `fetch` so the anonymous `fetch::get`
+    /// path can reach it too.
+    async fn auth_mock_server<F>(
+        respond: F,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (&'static str, &'static str, String, Option<String>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let loopback = fetch::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (captured_srv, respond, base_srv) = (
+            std::sync::Arc::clone(&captured),
+            std::sync::Arc::new(respond),
+            base.clone(),
+        );
+        tokio::spawn(async move {
+            // Keep the loopback allowance alive for as long as the server runs.
+            let _loopback = loopback;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (captured_conn, respond, base) = (
+                    std::sync::Arc::clone(&captured_srv),
+                    std::sync::Arc::clone(&respond),
+                    base_srv.clone(),
+                );
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut stream).await;
+                    captured_conn.lock().unwrap().push(req.clone());
+                    let (status, content_type, body, extra) = respond(&base, &req);
+                    // `extra` carries raw header lines, each ending in CRLF.
+                    let mut resp = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n");
+                    if let Some(extra) = extra {
+                        resp.push_str(&extra);
+                    }
+                    resp.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ));
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, captured)
+    }
+
+    /// Value of header `name` in a captured raw request, if present.
+    fn request_header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+        req.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    /// A context with a usable signed-in session (SID + SAPISID).
+    fn test_auth_session() -> YoutubeAuthContext {
+        YoutubeAuthContext::from_cookie_entries(
+            [
+                (Some(".youtube.com"), "SID", "secret_sid"),
+                (Some(".youtube.com"), "SAPISID", "secret_sapisid"),
+            ],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn auth_egress_gate_is_an_exact_host_allowlist() {
+        // Session cookies are spent on YouTube itself only — an exact host
+        // match, so neither other Google properties (Apps Script, Docs, Mail),
+        // unrelated subdomains, lookalike registrable domains, nor plaintext
+        // http qualify.
+        for url in [
+            "https://script.google.com/macros/s/DEPLOYMENT_ID/exec",
+            "https://docs.google.com/document/d/x",
+            "https://mail.google.com/",
+            "https://www.google.com/",
+            "https://some-unrelated-subdomain.youtube.com/",
+            "https://youtube.com.evil.tld/watch?v=x",
+            "https://notyoutube.com/watch?v=x",
+            "https://www.youtube.com.evil.tld/watch?v=x",
+            "http://www.youtube.com/watch?v=x",
+        ] {
+            assert!(!can_send_youtube_auth_to_url(url), "{url}");
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=x",
+            "https://youtube.com/@handle",
+            "https://m.youtube.com/@handle",
+        ] {
+            assert!(can_send_youtube_auth_to_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn sapisidhash_only_goes_to_the_innertube_player_endpoint() {
+        // `Authorization: SAPISIDHASH` (with the session `Cookie` on a POST)
+        // belongs to YouTube's constant InnerTube player endpoint and nowhere
+        // else.
+        assert!(innertube_endpoint_accepts_auth(INNERTUBE_PLAYER_ENDPOINT));
+        for endpoint in [
+            "https://www.youtube.com/watch?v=x",
+            "https://www.youtube.com/youtubei/v1/next",
+            "https://script.google.com/macros/s/exec",
+            "https://www.youtube.com.evil.tld/youtubei/v1/player",
+        ] {
+            assert!(!innertube_endpoint_accepts_auth(endpoint), "{endpoint}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_cookies_never_follow_a_non_video_article_url() {
+        // Without a parseable video id the watch-page fallback GETs the raw
+        // article URL. An auth/bot status there used to trigger the
+        // authenticated retry, which sent the user's session cookies to a URL
+        // taken from article content.
+        let (base, requests) =
+            auth_mock_server(|_, _| ("403 Forbidden", "text/plain", "nope".to_string(), None))
+                .await;
+        let http = fetch::build_client(10, "none");
+        let _ = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            &format!("{base}/attacker/chosen/path"),
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            None,
+            1,
+            Some(&test_auth_session()),
+        )
+        .await;
+
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty(), "the anonymous pass must still run");
+        for req in requests.iter() {
+            assert!(request_header(req, "cookie").is_none(), "{req}");
+            assert!(request_header(req, "authorization").is_none(), "{req}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_fast_path_does_not_claim_the_session_was_used() {
+        // A session context is supplied, but the anonymous pass succeeds on
+        // its own. The result is no proof that the stored session still works,
+        // so it must not be reported as having used it.
+        let (base, requests) = auth_mock_server(|base, req| {
+            if req.starts_with("POST /youtubei/v1/player") {
+                let json = format!(
+                    r#"{{"playabilityStatus":{{"status":"OK"}},"captions":{{"playerCaptionsTracklistRenderer":{{"captionTracks":[{{"baseUrl":"{base}/timedtext?v=abc","languageCode":"en"}}]}}}}}}"#
+                );
+                ("200 OK", "application/json", json, None)
+            } else if req.starts_with("GET /timedtext") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Anonymous transcript."}]}]}"#
+                        .to_string(),
+                    None,
+                )
+            } else {
+                ("200 OK", "text/html", "<html></html>".to_string(), None)
+            }
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let extracted = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&test_auth_session()),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "anonymous extraction failed: {err}; requests={:?}",
+                requests.lock().unwrap()
+            )
+        });
+
+        assert!(extracted.html.contains("Anonymous transcript."));
+        assert!(!extracted.auth_used);
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| request_header(r, "cookie").is_none()),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_video_with_valid_session_is_not_reported_as_auth_invalid() {
+        // `LOGIN_REQUIRED` is also what a private / members-only / removed
+        // video returns. With a working session that is not a rejected
+        // session, so it must neither be coded `youtubeAuthInvalid` nor
+        // prompt for a re-authentication.
+        let (base, requests) = auth_mock_server(|_, req| {
+            let body = if request_header(req, "authorization")
+                .is_some_and(|v| v.starts_with("SAPISIDHASH "))
+            {
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"This video is private"}}"#
+            } else {
+                r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#
+            };
+            ("200 OK", "application/json", body.to_string(), None)
+        })
+        .await;
+        let http = fetch::build_client(10, "none");
+        let err = fetch_and_extract_transcript_with_endpoints_and_auth(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("en"),
+            &format!("{base}/youtubei/v1/player"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ")),
+            1,
+            Some(&test_auth_session()),
+        )
+        .await
+        .unwrap_err();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|r| request_header(r, "authorization")
+                .is_some_and(|v| v.starts_with("SAPISIDHASH "))),
+            "the authenticated retry must have run; err={err}; requests={requests:?}"
+        );
+        assert_eq!(err.code_str(), "youtubeUnplayable");
+        assert_eq!(
+            youtube_reauth_action(false, Some(err.code_str()), false),
+            ReauthAction::None
+        );
     }
 }

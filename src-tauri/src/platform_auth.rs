@@ -479,9 +479,18 @@ pub async fn clear_youtube_reauth_required(app: &AppHandle, state: &AppState) {
     }
 }
 
+/// Whether a `youtube-auth-changed` event may clear `needs_reauth`: only the
+/// completed-sign-in path proves the session, never a plain window close
+/// (which only sees that auth cookie *names* exist).
+fn youtube_auth_event_clears_reauth(signed_in: bool, session_verified: bool) -> bool {
+    signed_in && session_verified
+}
+
 /// Hook invoked by `yt_embed` whenever `youtube-auth-changed` is emitted so
-/// the unified platform auth state stays synchronized.
-pub fn on_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
+/// the unified platform auth state stays synchronized. `session_verified` is
+/// `true` only for the completed-sign-in path (see
+/// [`youtube_auth_event_clears_reauth`]).
+pub fn on_youtube_auth_changed(app: &AppHandle, signed_in: bool, session_verified: bool) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
@@ -489,7 +498,7 @@ pub fn on_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
             .db
             .write(move |conn| {
                 let mut yt_state = YoutubeAuthState::load(conn);
-                if signed_in {
+                if youtube_auth_event_clears_reauth(signed_in, session_verified) {
                     yt_state.clear_reauth();
                     yt_state.save(conn);
                 }
@@ -875,5 +884,14 @@ mod tests {
         let final_state = YoutubeAuthState::load(&conn);
         assert!(!final_state.needs_reauth);
         assert!(final_state.error_code.is_none());
+    }
+
+    #[test]
+    fn youtube_auth_event_clears_reauth_only_for_a_completed_sign_in() {
+        // Closing the sign-in window only proves auth cookie names exist.
+        assert!(!youtube_auth_event_clears_reauth(true, false));
+        assert!(!youtube_auth_event_clears_reauth(false, false));
+        assert!(!youtube_auth_event_clears_reauth(false, true));
+        assert!(youtube_auth_event_clears_reauth(true, true));
     }
 }
