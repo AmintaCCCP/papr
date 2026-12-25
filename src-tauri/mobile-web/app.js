@@ -12,6 +12,7 @@
       folders: "分类文件夹",
       feeds: "订阅源",
       searchPlaceholder: "搜索文章…",
+      searchLabel: "搜索文章",
       empty: "暂无文章",
       loadMore: "加载更多",
       noIntegrations: "未在电脑端配置任何启用的集成",
@@ -27,6 +28,7 @@
       highlightsEmpty: "还没有保存的高亮笔记",
       highlightsLoadError: "无法加载高亮笔记",
       highlightNoteTitle: "高亮笔记",
+      highlightNoteOpen: "查看高亮笔记",
       highlightNotFound: "在当前视图中未能定位到该高亮原文",
       highlightViewOriginal: "查看原文",
       backToTop: "回到顶部",
@@ -83,6 +85,7 @@
         "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
       briefingDays: "近 {{n}} 天",
       briefingDayOne: "近 1 天",
+      briefingDaysLabel: "时间范围",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
       pairTitle: "连接电脑端 Papr",
@@ -177,6 +180,7 @@
       folders: "Folders",
       feeds: "Feeds",
       searchPlaceholder: "Search articles…",
+      searchLabel: "Search articles",
       empty: "No articles",
       loadMore: "Load more",
       noIntegrations: "No enabled integrations configured on desktop",
@@ -192,6 +196,7 @@
       highlightsEmpty: "No highlights saved yet",
       highlightsLoadError: "Couldn't load highlights",
       highlightNoteTitle: "Highlight Note",
+      highlightNoteOpen: "View highlight note",
       highlightNotFound: "Couldn't locate this highlight in the current view",
       highlightViewOriginal: "View Original",
       backToTop: "Back to top",
@@ -248,6 +253,7 @@
         "This month's AI budget is used up. Change the budget on the desktop, or wait for it to reset",
       briefingDays: "Last {{n}} days",
       briefingDayOne: "Last 1 day",
+      briefingDaysLabel: "Time range",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
       pairTitle: "Pair with desktop Papr",
@@ -348,6 +354,7 @@
       folders: "フォルダ",
       feeds: "フィード",
       searchPlaceholder: "記事を検索…",
+      searchLabel: "記事を検索",
       empty: "記事がありません",
       loadMore: "もっと読み込む",
       noIntegrations: "PC側で有効な連携が設定されていません",
@@ -363,6 +370,7 @@
       highlightsEmpty: "保存されたハイライトはありません",
       highlightsLoadError: "ハイライトを読み込めませんでした",
       highlightNoteTitle: "ハイライトのメモ",
+      highlightNoteOpen: "ハイライトのメモを表示",
       highlightNotFound:
         "現在の表示ではこのハイライトの位置を見つけられませんでした",
       highlightViewOriginal: "原文を表示",
@@ -425,6 +433,7 @@
         "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください",
       briefingDays: "過去 {{n}} 日",
       briefingDayOne: "過去 1 日",
+      briefingDaysLabel: "期間",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
       pairTitle: "PC 版 Papr とペアリング",
@@ -603,9 +612,28 @@
       localStorage.setItem(LANG_KEY, lang);
     } catch {}
   }
+  function normalizeBcp47Lang(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim().replace(/_/g, "-");
+    if (!trimmed) return "";
+    const lower = trimmed.toLowerCase();
+    if (lower === "zh" || lower === "zh-cn" || lower === "zh-hans") {
+      return "zh-CN";
+    }
+    if (lower === "zh-tw" || lower === "zh-hant") {
+      return "zh-TW";
+    }
+    if (lower === "zh-hk") {
+      return "zh-HK";
+    }
+    return trimmed;
+  }
+
   function applyDocumentLang(lang) {
     document.documentElement.lang =
-      lang === "zh" ? "zh-CN" : lang === "ja" ? "ja" : "en";
+      normalizeBcp47Lang(
+        lang === "zh" ? "zh-CN" : lang === "ja" ? "ja" : "en",
+      ) || "en";
   }
 
   const state = {
@@ -670,6 +698,198 @@
 
   function $(id) {
     return document.getElementById(id);
+  }
+
+  // ── Shared Native JS Accessibility Primitives ──
+  const OVERLAY_BACKGROUND_IDS = [
+    "list-view",
+    "briefing-view",
+    "highlights-view",
+    "reader-view",
+    "podcast-mini-player",
+  ];
+  const FOCUSABLE_SELECTOR = [
+    "a[href]",
+    "button:not([disabled])",
+    "input:not([disabled])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(", ");
+  const overlayStack = [];
+
+  function setElementInert(el, isInert) {
+    if (!el) return;
+    const next = Boolean(isInert);
+    if ("inert" in el) {
+      el.inert = next;
+    }
+    if (next) {
+      el.setAttribute("inert", "");
+    } else {
+      el.removeAttribute("inert");
+    }
+  }
+
+  function isElementFocusable(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (el.hasAttribute("disabled") || el.hidden) return false;
+    if (el.classList.contains("hidden")) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (el.closest(".hidden, [hidden], [inert], [aria-hidden='true']")) {
+      return false;
+    }
+    return true;
+  }
+
+  function getFocusableElements(container) {
+    if (!container) return [];
+    return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+      isElementFocusable,
+    );
+  }
+
+  function syncBackgroundInert() {
+    const hasOverlay = overlayStack.length > 0;
+    for (const id of OVERLAY_BACKGROUND_IDS) {
+      setElementInert($(id), hasOverlay);
+    }
+    const topEl = hasOverlay ? overlayStack[overlayStack.length - 1].el : null;
+    for (const entry of overlayStack) {
+      setElementInert(entry.el, entry.el !== topEl);
+    }
+  }
+
+  function openOverlay(el, options = {}) {
+    if (!el) return;
+    const existingIdx = overlayStack.findIndex((entry) => entry.el === el);
+    const active =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (existingIdx !== -1) {
+      const [existing] = overlayStack.splice(existingIdx, 1);
+      overlayStack.push(existing);
+    } else {
+      const triggerEl =
+        options.triggerEl instanceof HTMLElement
+          ? options.triggerEl
+          : active && !el.contains(active)
+            ? active
+            : null;
+      overlayStack.push({ el, triggerEl });
+    }
+    syncBackgroundInert();
+    const initial =
+      options.initialFocus && isElementFocusable(options.initialFocus)
+        ? options.initialFocus
+        : getFocusableElements(el)[0] || el;
+    if (initial === el && !el.hasAttribute("tabindex")) {
+      el.setAttribute("tabindex", "-1");
+    }
+    try {
+      initial.focus();
+    } catch {}
+  }
+
+  function closeOverlay(el, options = {}) {
+    if (!el) return;
+    const idx = overlayStack.findIndex((entry) => entry.el === el);
+    let entry = null;
+    if (idx !== -1) {
+      [entry] = overlayStack.splice(idx, 1);
+    }
+    if (el === $("drawer")) {
+      setElementInert(el, true);
+    }
+    syncBackgroundInert();
+    if (options.restoreFocus === false) return;
+    const target = entry && entry.triggerEl;
+    if (
+      target &&
+      target.isConnected &&
+      isElementFocusable(target) &&
+      (overlayStack.length === 0 ||
+        overlayStack[overlayStack.length - 1].el.contains(target))
+    ) {
+      try {
+        target.focus();
+      } catch {}
+    }
+  }
+
+  function trapOverlayFocus(e) {
+    if (e.key !== "Tab" || overlayStack.length === 0) return;
+    const top = overlayStack[overlayStack.length - 1].el;
+    if (!top) return;
+    const focusables = getFocusableElements(top);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      try {
+        top.focus();
+      } catch {}
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || !top.contains(active)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !top.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function syncRovingTabindex(items, activeItem) {
+    if (!items || !items.length) return;
+    const chosen =
+      activeItem && items.includes(activeItem) ? activeItem : items[0];
+    for (const item of items) {
+      item.setAttribute("tabindex", item === chosen ? "0" : "-1");
+    }
+  }
+
+  function handleRovingKeydown(e, items, onActivate, options = {}) {
+    if (!items || items.length === 0) return false;
+    const current =
+      e.target instanceof Element
+        ? items.find((item) => item === e.target || item.contains(e.target))
+        : null;
+    if (!current) return false;
+    const idx = items.indexOf(current);
+    if (idx === -1) return false;
+
+    const allowVertical = options.vertical !== false;
+    const allowHomeEnd = options.homeEnd !== false;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight" || (allowVertical && e.key === "ArrowDown")) {
+      nextIdx = (idx + 1) % items.length;
+    } else if (
+      e.key === "ArrowLeft" ||
+      (allowVertical && e.key === "ArrowUp")
+    ) {
+      nextIdx = (idx - 1 + items.length) % items.length;
+    } else if (allowHomeEnd && e.key === "Home") {
+      nextIdx = 0;
+    } else if (allowHomeEnd && e.key === "End") {
+      nextIdx = items.length - 1;
+    }
+    if (nextIdx === -1) return false;
+
+    e.preventDefault();
+    const nextItem = items[nextIdx];
+    syncRovingTabindex(items, nextItem);
+    try {
+      nextItem.focus();
+    } catch {}
+    if (typeof onActivate === "function") {
+      onActivate(nextItem);
+    }
+    return true;
   }
 
   let toastTimer = null;
@@ -876,8 +1096,10 @@
   }
 
   function closePairSheet(paired) {
+    const sheet = $("pair-sheet");
     $("pair-backdrop").classList.add("hidden");
-    $("pair-sheet").classList.add("hidden");
+    sheet.classList.add("hidden");
+    closeOverlay(sheet);
     setPairError("");
     pairSubmitting = false;
     const resolve = activePairResolve;
@@ -900,11 +1122,13 @@
     setPairError("");
     const inputEl = $("pair-token-input");
     inputEl.value = "";
+    const sheet = $("pair-sheet");
     $("pair-backdrop").classList.remove("hidden");
-    $("pair-sheet").classList.remove("hidden");
+    sheet.classList.remove("hidden");
+    openOverlay(sheet, { initialFocus: inputEl });
     setTimeout(() => {
       try {
-        inputEl.focus();
+        if (!sheet.classList.contains("hidden")) inputEl.focus();
       } catch {}
     }, 50);
     activePairPromise = new Promise((resolve) => {
@@ -963,8 +1187,10 @@
   let activeConfirmResolve = null;
 
   function closeConfirmSheet(confirmed) {
+    const sheet = $("confirm-sheet");
     $("confirm-backdrop").classList.add("hidden");
-    $("confirm-sheet").classList.add("hidden");
+    sheet.classList.add("hidden");
+    closeOverlay(sheet);
     const resolve = activeConfirmResolve;
     activeConfirmResolve = null;
     if (resolve) resolve(Boolean(confirmed));
@@ -978,8 +1204,10 @@
     $("confirm-message").textContent = message || "";
     $("confirm-ok").textContent = confirmLabel || tr("markAllConfirmBtn");
     $("confirm-cancel").textContent = tr("cancel");
+    const sheet = $("confirm-sheet");
     $("confirm-backdrop").classList.remove("hidden");
-    $("confirm-sheet").classList.remove("hidden");
+    sheet.classList.remove("hidden");
+    openOverlay(sheet);
     return new Promise((resolve) => {
       activeConfirmResolve = resolve;
     });
@@ -1243,10 +1471,19 @@
     return translatedHtml;
   }
 
-  function bilingualBuildTranslatedNode(doc, key, sourceTag, translatedHtml) {
+  function bilingualBuildTranslatedNode(
+    doc,
+    key,
+    sourceTag,
+    translatedHtml,
+    targetLang,
+  ) {
     const wrap = doc.createElement("div");
     wrap.className = "papr-bilingual-tr";
     wrap.dataset.bilingualKey = key;
+    if (targetLang) {
+      wrap.setAttribute("lang", targetLang);
+    }
     if (/^h[1-6]$/.test(sourceTag)) {
       wrap.classList.add(
         "papr-bilingual-heading",
@@ -1268,9 +1505,10 @@
     return wrap;
   }
 
-  function interleaveBilingualHtml(sourceHtml, blocks) {
+  function interleaveBilingualHtml(sourceHtml, blocks, targetLang = "") {
     if (!sourceHtml || !blocks || Object.keys(blocks).length === 0)
       return sourceHtml;
+    const normalizedLang = normalizeBcp47Lang(targetLang);
     const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
     const tweetBodies = Array.from(doc.body.querySelectorAll(".x-tweet-body"));
     if (tweetBodies.length > 0) {
@@ -1282,6 +1520,9 @@
         const trNode = doc.createElement("div");
         trNode.className = "papr-bilingual-tr papr-bilingual-tweet-tr";
         trNode.dataset.bilingualKey = key;
+        if (normalizedLang) {
+          trNode.setAttribute("lang", normalizedLang);
+        }
         trNode.innerHTML = trHtml;
         bodyEl.appendChild(trNode);
         inserted = true;
@@ -1313,7 +1554,13 @@
     for (const { el, key, tag } of targets) {
       const trHtml = blocks[key];
       if (!trHtml || !trHtml.trim()) continue;
-      const trNode = bilingualBuildTranslatedNode(doc, key, tag, trHtml);
+      const trNode = bilingualBuildTranslatedNode(
+        doc,
+        key,
+        tag,
+        trHtml,
+        normalizedLang,
+      );
       if (tag === "li" || tag === "figcaption") {
         el.appendChild(trNode);
       } else {
@@ -1392,7 +1639,19 @@
   }
 
   function updateStaticLabels() {
-    $("search-input").placeholder = tr("searchPlaceholder");
+    const searchInput = $("search-input");
+    searchInput.placeholder = tr("searchPlaceholder");
+    searchInput.setAttribute("aria-label", tr("searchLabel"));
+    const drawerEl = $("drawer");
+    if (drawerEl) drawerEl.setAttribute("aria-label", tr("categories"));
+    const briefingDaysEl = $("briefing-days");
+    if (briefingDaysEl) {
+      briefingDaysEl.setAttribute("aria-label", tr("briefingDaysLabel"));
+    }
+    const briefingScopeEl = $("briefing-scope");
+    if (briefingScopeEl) {
+      briefingScopeEl.setAttribute("aria-label", tr("briefingScopeLabel"));
+    }
     $("briefing-head-title").textContent = tr("briefing");
     $("highlights-head-title").textContent = tr("highlights");
     $("more-sheet-title").textContent = tr("moreActions");
@@ -2717,6 +2976,7 @@
         syncEl.classList.remove("hidden");
         syncEl.innerHTML = `<span>${escapeHtml(tr("podcastSyncOffline"))}</span>`;
       } else {
+        syncEl.textContent = "";
         syncEl.classList.add("hidden");
       }
     }
@@ -2823,6 +3083,10 @@
       playBtn.setAttribute(
         "aria-label",
         podcastState.playing ? tr("podcastPause") : tr("podcastPlay"),
+      );
+      playBtn.setAttribute(
+        "aria-pressed",
+        podcastState.playing ? "true" : "false",
       );
     }
 
@@ -3050,6 +3314,8 @@
     const card = document.createElement("div");
     card.className = "article-card";
     card.setAttribute("data-id", String(a.id));
+    card.setAttribute("role", "button");
+    card.setAttribute("tabindex", "0");
 
     const body = document.createElement("div");
     body.className = "article-card-body";
@@ -3211,7 +3477,9 @@
 
   function renderArticleList() {
     $("current-category-title").textContent = currentCategoryLabel();
-    $("unread-filter-btn").classList.toggle("is-active", state.unreadOnly);
+    const unreadBtn = $("unread-filter-btn");
+    unreadBtn.classList.toggle("is-active", state.unreadOnly);
+    unreadBtn.setAttribute("aria-pressed", state.unreadOnly ? "true" : "false");
     $("mark-all-btn").disabled = Boolean(state.search.trim());
     $("mark-all-btn").style.opacity = state.search.trim() ? "0.35" : "";
     const dedupBtn = $("dedup-btn");
@@ -3485,7 +3753,12 @@
       mark.dataset.hlId = String(primary.id);
       if (ids.length > 1) mark.dataset.hlIds = ids.join(",");
       mark.dataset.hlColor = color;
-      if (hasNote) mark.dataset.note = "1";
+      if (hasNote) {
+        mark.dataset.note = "1";
+        mark.setAttribute("role", "button");
+        mark.setAttribute("tabindex", "0");
+        mark.setAttribute("aria-label", tr("highlightNoteOpen"));
+      }
       try {
         range.surroundContents(mark);
         marks.push(mark);
@@ -3663,9 +3936,7 @@
     if (!sheet || !body || !Array.isArray(highlights) || !highlights.length) {
       return;
     }
-    $("more-sheet").classList.add("hidden");
-    $("integration-sheet").classList.add("hidden");
-    $("typography-sheet").classList.add("hidden");
+    hideSheetGroupOverlays(sheet);
     const moreBtn = $("btn-more");
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
     const typoBtn = $("reader-typo-btn");
@@ -3684,12 +3955,15 @@
       .join("");
     $("sheet-backdrop").classList.remove("hidden");
     sheet.classList.remove("hidden");
+    openOverlay(sheet);
   }
 
   let readerBodyCache = {
     articleId: null,
     bodyHtml: "",
     audioEnc: false,
+    hasStudyTabs: false,
+    translationLang: "",
     panels: Object.create(null),
   };
 
@@ -3698,6 +3972,8 @@
       articleId: null,
       bodyHtml: "",
       audioEnc: false,
+      hasStudyTabs: false,
+      translationLang: "",
       panels: Object.create(null),
     };
   }
@@ -3709,6 +3985,7 @@
     const panel = document.createElement("div");
     const hasGuide = Boolean(a.podcastGuide && a.podcastGuide.trim());
     const hasDeepRead = Boolean(a.podcastDeepRead && a.podcastDeepRead.trim());
+    const hasStudyTabs = Boolean(readerBodyCache.hasStudyTabs);
     if (tabKey === "episode-guide" && hasGuide) {
       panel.className = "podcast-study-body";
       panel.setAttribute("data-study-panel", "episode-guide");
@@ -3721,6 +3998,9 @@
       );
     } else {
       panel.className = "reader-content";
+      if (readerBodyCache.translationLang) {
+        panel.setAttribute("lang", readerBodyCache.translationLang);
+      }
       const finalBodyHtml = readerBodyCache.audioEnc
         ? linkifyTimestampsInHtml(readerBodyCache.bodyHtml)
         : readerBodyCache.bodyHtml;
@@ -3728,6 +4008,11 @@
       if (state.articleHighlights.length > 0) {
         applyInlineHighlights(panel, state.articleHighlights);
       }
+    }
+    if (hasStudyTabs) {
+      panel.id = `podcast-study-panel-${tabKey}`;
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", `podcast-study-tab-${tabKey}`);
     }
     readerBodyCache.panels[tabKey] = panel;
     return panel;
@@ -3751,7 +4036,7 @@
     }
   }
 
-  function switchPodcastStudyTab(nextTab) {
+  function renderPodcastStudyPanel(nextTab) {
     const a = state.currentArticle;
     if (!a) return;
     const articleEl = $("reader-article");
@@ -3769,13 +4054,17 @@
     if (resolvedTab === "deep-read" && !hasDeepRead) resolvedTab = "show-notes";
     state.podcastTab = resolvedTab;
 
-    articleEl
-      .querySelectorAll(".podcast-study-tab[data-podcast-tab]")
-      .forEach((btn) => {
-        const isActive = btn.getAttribute("data-podcast-tab") === resolvedTab;
-        btn.classList.toggle("is-active", isActive);
-        btn.setAttribute("aria-selected", isActive ? "true" : "false");
-      });
+    const tabButtons = Array.from(
+      articleEl.querySelectorAll(".podcast-study-tab[data-podcast-tab]"),
+    );
+    let activeTabBtn = null;
+    for (const btn of tabButtons) {
+      const isActive = btn.getAttribute("data-podcast-tab") === resolvedTab;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      if (isActive) activeTabBtn = btn;
+    }
+    syncRovingTabindex(tabButtons, activeTabBtn);
 
     const panelEl = getOrBuildReaderBodyPanel(a, resolvedTab);
     slot.replaceChildren(panelEl);
@@ -3788,6 +4077,10 @@
     }
     syncHighlightFallbackForPanel(panelEl);
     updateReaderScrollUi();
+  }
+
+  function switchPodcastStudyTab(nextTab) {
+    renderPodcastStudyPanel(nextTab);
   }
 
   function renderReader() {
@@ -3808,13 +4101,16 @@
     }
     state.translationMode = mode;
 
+    const translatedBcp47 = normalizeBcp47Lang(
+      a.translatedLang || state.translateTargetLang,
+    );
     const sourceHtml =
       a.extractedHtml ||
       a.contentHtml ||
       `<p>${escapeHtml(a.summary || "")}</p>`;
     let rawBody = sourceHtml;
     if (mode === "bilingual") {
-      rawBody = interleaveBilingualHtml(sourceHtml, blocksMap);
+      rawBody = interleaveBilingualHtml(sourceHtml, blocksMap, translatedBcp47);
     } else if (mode === "translation" && a.translatedHtml) {
       rawBody = a.translatedHtml;
     }
@@ -3826,10 +4122,13 @@
       mode === "bilingual" && Boolean(trTitle) && trTitle !== origTitle;
     const primaryTitle =
       mode === "translation" && trTitle ? trTitle : origTitle;
+    const translatedLangAttr = translatedBcp47
+      ? ` lang="${escapeHtml(translatedBcp47)}"`
+      : "";
     const titleHtml = showStackedTitle
       ? `<h1 class="reader-title has-bilingual-sub">${escapeHtml(origTitle)}</h1>
-         <p class="reader-title-tr">${escapeHtml(trTitle)}</p>`
-      : `<h1 class="reader-title">${escapeHtml(primaryTitle)}</h1>`;
+         <p class="reader-title-tr"${translatedLangAttr}>${escapeHtml(trTitle)}</p>`
+      : `<h1 class="reader-title"${mode === "translation" && trTitle ? translatedLangAttr : ""}>${escapeHtml(primaryTitle)}</h1>`;
 
     let mergedBannerHtml = "";
     if (
@@ -3907,7 +4206,7 @@
           <input type="range" class="podcast-scrubber" min="0" max="100" value="0" step="1" aria-label="${escapeHtml(tr("podcastScrub"))}" />
           <div class="podcast-time-row">
             <span class="podcast-time-elapsed">0:00</span>
-            <span class="podcast-sync-status hidden"></span>
+            <span class="podcast-sync-status hidden" role="status" aria-live="polite"></span>
             <span class="podcast-time-remaining">--:--</span>
           </div>
         </div>
@@ -3931,7 +4230,7 @@
             </button>
           </div>
           <span class="podcast-indicator-icon" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
               <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
             </svg>
@@ -3962,10 +4261,10 @@
         tabs.push({ key: "deep-read", label: tr("podcastDeepRead") });
       }
       studyTabsHtml = `<nav class="podcast-study-tabs" role="tablist" aria-label="${escapeHtml(tr("podcast"))}">${tabs
-        .map(
-          (t) =>
-            `<button type="button" role="tab" class="podcast-study-tab${t.key === activeTab ? " is-active" : ""}" data-podcast-tab="${t.key}" aria-selected="${t.key === activeTab ? "true" : "false"}">${escapeHtml(t.label)}</button>`,
-        )
+        .map((t) => {
+          const isActive = t.key === activeTab;
+          return `<button type="button" id="podcast-study-tab-${t.key}" role="tab" class="podcast-study-tab${isActive ? " is-active" : ""}" data-podcast-tab="${t.key}" aria-selected="${isActive ? "true" : "false"}" aria-controls="podcast-study-panel-${t.key}" tabindex="${isActive ? "0" : "-1"}">${escapeHtml(t.label)}</button>`;
+        })
         .join("")}</nav>`;
     }
 
@@ -3973,6 +4272,8 @@
       articleId: a.id,
       bodyHtml,
       audioEnc: Boolean(audioEnc),
+      hasStudyTabs,
+      translationLang: mode === "translation" ? translatedBcp47 : "",
       panels: Object.create(null),
     };
 
@@ -4007,10 +4308,12 @@
     if (!a) return;
     const readBtn = $("reader-read-btn");
     if (readBtn) {
-      readBtn.classList.toggle("is-active", !a.isRead);
+      const isUnreadActive = !a.isRead;
+      readBtn.classList.toggle("is-active", isUnreadActive);
+      readBtn.setAttribute("aria-pressed", isUnreadActive ? "true" : "false");
       readBtn.innerHTML = a.isRead
-        ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" /></svg>`
-        : `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="6" /></svg>`;
+        ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="8" /></svg>`
+        : `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="6" /></svg>`;
     }
     const mode = state.translationMode;
     const trBtn = $("btn-translate");
@@ -4813,15 +5116,21 @@
     // Re-sync the active rows: the briefing view toggles outside the drawer,
     // so a cached render could still highlight the wrong entry.
     renderDrawer();
+    const drawer = $("drawer");
     $("drawer-backdrop").classList.remove("hidden");
-    $("drawer").classList.add("open");
-    $("drawer").setAttribute("aria-hidden", "false");
+    drawer.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+    setElementInert(drawer, false);
+    openOverlay(drawer);
   }
 
   function closeDrawer() {
+    const drawer = $("drawer");
     $("drawer-backdrop").classList.add("hidden");
-    $("drawer").classList.remove("open");
-    $("drawer").setAttribute("aria-hidden", "true");
+    drawer.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
+    setElementInert(drawer, true);
+    closeOverlay(drawer);
   }
 
   async function copyArticleLink() {
@@ -5112,16 +5421,29 @@
     $("typo-gap-val").textContent =
       `${(t.readerParagraphGap / 100).toFixed(2)}em`;
     const activeFont = t.activeFontPill || t.readerFont;
-    document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
+    const fontPills = Array.from(
+      document.querySelectorAll("#typo-font-pills .typo-pill"),
+    );
+    let activeFontEl = null;
+    fontPills.forEach((btn) => {
       const active = btn.dataset.font === activeFont;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", active ? "true" : "false");
+      if (active) activeFontEl = btn;
     });
-    document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
+    syncRovingTabindex(fontPills, activeFontEl);
+
+    const alignPills = Array.from(
+      document.querySelectorAll("#typo-align-pills .typo-pill"),
+    );
+    let activeAlignEl = null;
+    alignPills.forEach((btn) => {
       const active = btn.dataset.align === t.readerAlign;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", active ? "true" : "false");
+      if (active) activeAlignEl = btn;
     });
+    syncRovingTabindex(alignPills, activeAlignEl);
   }
 
   function setBootstrapTypography(raw) {
@@ -5139,27 +5461,50 @@
     applyTypography();
   }
 
+  const SHEET_GROUP_IDS = [
+    "more-sheet",
+    "integration-sheet",
+    "typography-sheet",
+    "highlight-note-sheet",
+  ];
+
+  function hideSheetGroupOverlays(exceptEl = null) {
+    for (const id of SHEET_GROUP_IDS) {
+      const sheet = $(id);
+      if (!sheet || sheet === exceptEl) continue;
+      if (!sheet.classList.contains("hidden")) {
+        sheet.classList.add("hidden");
+        closeOverlay(sheet, { restoreFocus: false });
+      }
+    }
+  }
+
   function openTypographySheet() {
-    $("more-sheet").classList.add("hidden");
-    $("integration-sheet").classList.add("hidden");
+    const sheet = $("typography-sheet");
+    hideSheetGroupOverlays(sheet);
     $("sheet-backdrop").classList.remove("hidden");
-    $("typography-sheet").classList.remove("hidden");
+    sheet.classList.remove("hidden");
     const btn = $("reader-typo-btn");
     if (btn) btn.setAttribute("aria-expanded", "true");
     syncTypographySheetControls(effectiveTypography());
+    openOverlay(sheet);
   }
 
   function closeAllSheets() {
     $("sheet-backdrop").classList.add("hidden");
-    $("more-sheet").classList.add("hidden");
-    $("integration-sheet").classList.add("hidden");
-    $("typography-sheet").classList.add("hidden");
-    const hlNoteSheet = $("highlight-note-sheet");
-    if (hlNoteSheet) hlNoteSheet.classList.add("hidden");
+    const openSheets = SHEET_GROUP_IDS.map((id) => $(id)).filter(
+      (sheet) => sheet && !sheet.classList.contains("hidden"),
+    );
+    for (const sheet of SHEET_GROUP_IDS.map((id) => $(id))) {
+      if (sheet) sheet.classList.add("hidden");
+    }
     const moreBtn = $("btn-more");
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
     const typoBtn = $("reader-typo-btn");
     if (typoBtn) typoBtn.setAttribute("aria-expanded", "false");
+    for (let i = openSheets.length - 1; i >= 0; i -= 1) {
+      closeOverlay(openSheets[i], { restoreFocus: i === 0 });
+    }
   }
 
   async function toggleReadLater() {
@@ -5263,10 +5608,12 @@
         }
       });
     });
-    $("integration-sheet").classList.add("hidden");
+    const sheet = $("more-sheet");
+    hideSheetGroupOverlays(sheet);
     $("sheet-backdrop").classList.remove("hidden");
-    $("more-sheet").classList.remove("hidden");
+    sheet.classList.remove("hidden");
     $("btn-more").setAttribute("aria-expanded", "true");
+    openOverlay(sheet);
   }
 
   function openShareSheet() {
@@ -5315,9 +5662,11 @@
         });
       });
     }
-    $("more-sheet").classList.add("hidden");
+    const sheet = $("integration-sheet");
+    hideSheetGroupOverlays(sheet);
     $("sheet-backdrop").classList.remove("hidden");
-    $("integration-sheet").classList.remove("hidden");
+    sheet.classList.remove("hidden");
+    openOverlay(sheet);
   }
 
   async function syncNow(silent = false, preserveScroll = false) {
@@ -6137,6 +6486,17 @@
       }
     });
 
+    $("article-list").addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const card = target.closest(".article-card");
+      if (!card) return;
+      e.preventDefault();
+      const id = Number(card.getAttribute("data-id"));
+      if (!Number.isNaN(id)) openArticle(id);
+    });
+
     $("unread-filter-btn").addEventListener("click", () => {
       state.unreadOnly = !state.unreadOnly;
       loadArticles(true);
@@ -6432,22 +6792,8 @@
 
       if (target instanceof Element) {
         const noteMark = target.closest("mark.papr-hl[data-note]");
-        if (noteMark) {
-          const ids = noteMark.dataset.hlIds
-            ? noteMark.dataset.hlIds
-                .split(",")
-                .map((s) => Number(s))
-                .filter((n) => !Number.isNaN(n))
-            : [Number(noteMark.dataset.hlId)].filter((n) => !Number.isNaN(n));
-          const matched = state.articleHighlights.filter(
-            (h) => ids.includes(h.id) && h.note && h.note.trim(),
-          );
-          if (matched.length > 0) {
-            e.preventDefault();
-            e.stopPropagation();
-            openHighlightNoteSheet(matched);
-            return;
-          }
+        if (noteMark && openHighlightNoteForMark(noteMark, e)) {
+          return;
         }
         const unavailableBtn = target.closest("[data-unavailable-source]");
         if (unavailableBtn) {
@@ -6468,6 +6814,64 @@
       if (!/^https?:\/\//i.test(href)) return;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
+    });
+
+    function openHighlightNoteForMark(noteMark, e) {
+      const ids = noteMark.dataset.hlIds
+        ? noteMark.dataset.hlIds
+            .split(",")
+            .map((s) => Number(s))
+            .filter((n) => !Number.isNaN(n))
+        : [Number(noteMark.dataset.hlId)].filter((n) => !Number.isNaN(n));
+      const matched = state.articleHighlights.filter(
+        (h) => ids.includes(h.id) && h.note && h.note.trim(),
+      );
+      if (matched.length > 0) {
+        if (e) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        openHighlightNoteSheet(matched);
+        return true;
+      }
+      return false;
+    }
+
+    $("reader-article").addEventListener("keydown", (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+
+      const tabBtn = target.closest(".podcast-study-tab[data-podcast-tab]");
+      if (tabBtn) {
+        const tabList = tabBtn.closest(".podcast-study-tabs");
+        if (tabList) {
+          const tabs = Array.from(
+            tabList.querySelectorAll(".podcast-study-tab[data-podcast-tab]"),
+          );
+          if (
+            handleRovingKeydown(
+              e,
+              tabs,
+              (nextBtn) => {
+                const nextTab = nextBtn.getAttribute("data-podcast-tab");
+                if (nextTab && nextTab !== state.podcastTab) {
+                  switchPodcastStudyTab(nextTab);
+                }
+              },
+              { vertical: false, homeEnd: true },
+            )
+          ) {
+            return;
+          }
+        }
+      }
+
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+        const noteMark = target.closest("mark.papr-hl[data-note]");
+        if (noteMark) {
+          openHighlightNoteForMark(noteMark, e);
+        }
+      }
     });
 
     function isPodcastScrubberTarget(target) {
@@ -6805,11 +7209,41 @@
           updateMobileTypography({ readerFont: btn.dataset.font });
       });
     });
+    $("typo-font-pills").addEventListener("keydown", (e) => {
+      const pills = Array.from(
+        document.querySelectorAll("#typo-font-pills .typo-pill"),
+      );
+      handleRovingKeydown(
+        e,
+        pills,
+        (nextBtn) => {
+          if (nextBtn.dataset.font) {
+            updateMobileTypography({ readerFont: nextBtn.dataset.font });
+          }
+        },
+        { vertical: true, homeEnd: true },
+      );
+    });
     document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (btn.dataset.align)
           updateMobileTypography({ readerAlign: btn.dataset.align });
       });
+    });
+    $("typo-align-pills").addEventListener("keydown", (e) => {
+      const pills = Array.from(
+        document.querySelectorAll("#typo-align-pills .typo-pill"),
+      );
+      handleRovingKeydown(
+        e,
+        pills,
+        (nextBtn) => {
+          if (nextBtn.dataset.align) {
+            updateMobileTypography({ readerAlign: nextBtn.dataset.align });
+          }
+        },
+        { vertical: true, homeEnd: true },
+      );
     });
     $("typo-size-range").addEventListener("input", (e) => {
       updateMobileTypography({ readerSize: Number(e.target.value) });
@@ -6852,10 +7286,16 @@
       });
     }
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        trapOverlayFocus(e);
+        return;
+      }
       if (e.key !== "Escape") return;
       if (!$("pair-sheet").classList.contains("hidden")) {
+        e.preventDefault();
         closePairSheet(false);
       } else if (!$("confirm-sheet").classList.contains("hidden")) {
+        e.preventDefault();
         closeConfirmSheet(false);
       } else if (
         !$("more-sheet").classList.contains("hidden") ||
@@ -6864,8 +7304,10 @@
         ($("highlight-note-sheet") &&
           !$("highlight-note-sheet").classList.contains("hidden"))
       ) {
+        e.preventDefault();
         closeAllSheets();
       } else if ($("drawer").classList.contains("open")) {
+        e.preventDefault();
         closeDrawer();
       }
     });
