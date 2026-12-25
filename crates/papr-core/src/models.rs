@@ -892,6 +892,168 @@ pub enum ArticleQuery {
     /// view). Read/unread state comes from the rows themselves, so the list's
     /// unread filter and the read dots work unchanged.
     AiDedup,
+    /// A user-defined composable query DSL smart view (`saved_views.id`).
+    SavedView(i64),
+}
+
+/// A persisted composable-query smart view in the sidebar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedView {
+    pub id: i64,
+    pub name: String,
+    pub icon: String,
+    pub query_text: String,
+    pub search_mode: String,
+    pub sort_order: i64,
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Payload for creating or updating a saved view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedViewInput {
+    pub name: String,
+    pub icon: Option<String>,
+    pub query_text: String,
+    pub search_mode: Option<String>,
+    pub pinned: Option<bool>,
+}
+
+/// Result of validating a saved view query DSL string.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedViewValidation {
+    pub valid: bool,
+    pub error: Option<String>,
+    pub suggestion: Option<String>,
+    pub invalid_token: Option<String>,
+    pub operator_count: usize,
+    pub free_text_terms: usize,
+}
+
+/// Live preview counts and validation for a draft DSL query.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedViewPreview {
+    pub validation: SavedViewValidation,
+    pub total_count: i64,
+    pub unread_count: i64,
+}
+
+/// Live match count for a single pinned saved view.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedViewCount {
+    pub id: i64,
+    pub total_count: i64,
+    pub unread_count: i64,
+}
+
+/// Lifecycle state for an emerging candidate topic.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateLifecycleState {
+    Emerging,
+    Continuing,
+    Cooling,
+}
+
+impl CandidateLifecycleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Emerging => "emerging",
+            Self::Continuing => "continuing",
+            Self::Cooling => "cooling",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "continuing" => Self::Continuing,
+            "cooling" => Self::Cooling,
+            _ => Self::Emerging,
+        }
+    }
+}
+
+/// Workflow status for a candidate topic.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateTopicStatus {
+    Observing,
+    Promotable,
+    Promoted,
+    Dismissed,
+}
+
+impl CandidateTopicStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observing => "observing",
+            Self::Promotable => "promotable",
+            Self::Promoted => "promoted",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "promotable" => Self::Promotable,
+            "promoted" => Self::Promoted,
+            "dismissed" => Self::Dismissed,
+            _ => Self::Observing,
+        }
+    }
+}
+
+/// Sample article headline attached to a candidate topic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateSampleArticle {
+    pub article_id: i64,
+    pub title: String,
+    pub feed_title: String,
+    pub published_at: Option<String>,
+}
+
+/// A locally discovered candidate topic ready for inspection or promotion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateTopic {
+    pub id: i64,
+    pub label: String,
+    pub normalized_label: String,
+    pub seed_tags: Vec<String>,
+    pub hit_count: i64,
+    pub consecutive_days: i64,
+    pub feed_count: i64,
+    pub state: CandidateLifecycleState,
+    pub status: CandidateTopicStatus,
+    pub first_seen_date: String,
+    pub last_seen_date: String,
+    pub sample_articles: Vec<CandidateSampleArticle>,
+}
+
+/// Response returned when listing candidate topics, including whether local
+/// embeddings are active so the UI can show a quiet fallback hint when off.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateTopicsResponse {
+    pub candidates: Vec<CandidateTopic>,
+    pub embeddings_enabled: bool,
+}
+
+/// Summary returned after running a local trend discovery scan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrendScanReport {
+    pub scanned_articles: usize,
+    pub clusters_found: usize,
+    pub promotable_count: usize,
+    pub embeddings_used: bool,
 }
 
 /// Direction relative to an anchor row in the current article list order.

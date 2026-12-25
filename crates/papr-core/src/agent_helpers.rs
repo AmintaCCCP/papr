@@ -142,6 +142,14 @@ pub fn count_articles(
             format!("SELECT count(*) FROM articles WHERE article_kind = 'ai_merged'{unread}"),
             None,
         ),
+        ArticleQuery::SavedView(id) => {
+            let Some(view) = db::get_saved_view(conn, *id)? else {
+                return Ok(0);
+            };
+            let compiled = crate::saved_views::compile_to_sql(conn, &view.query_text)?;
+            let (total, unread_cnt) = crate::saved_views::count_compiled(conn, &compiled)?;
+            return Ok(if unread_only { unread_cnt } else { total });
+        }
     };
     let count = match param {
         Some(p) => conn.query_row(&sql, [p], |r| r.get::<_, i64>(0))?,

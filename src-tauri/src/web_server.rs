@@ -24,7 +24,6 @@ use crate::commands::{
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
-use crate::models::{AiBriefing, ArticleQuery};
 use crate::server_lifecycle::{self, HasManagedServerHandle, ManagedServerHandle};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use crate::{ai, db};
@@ -34,6 +33,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use papr_core::http_server::{serve_http1, Http1ServerConfig};
 use papr_core::ingestion::image::fetch_public_image_bytes_with_client;
+use papr_core::models::{AiBriefing, ArticleQuery};
 #[cfg(test)]
 use papr_core::net_guard::{
     is_global_ip, validate_public_url, validate_resolved_addrs, PublicDnsResolver,
@@ -1106,11 +1106,13 @@ async fn dedup_run_web(
     query: ArticleQuery,
     cancel: Arc<papr_core::ai::CancelSignal>,
 ) -> AppResult<()> {
+    let dedup_query = crate::models::ArticleQuery::try_from(query)
+        .map_err(|_| AppError::code("dedupUnsupportedScope"))?;
     ai_pipelines::run_dedup(
         &app,
         DedupRequest {
             run_id,
-            query,
+            query: dedup_query,
             window_hours: None,
             cancel,
             policy: DedupAiPolicy::UiBudgeted {

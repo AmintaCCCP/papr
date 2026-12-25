@@ -21,13 +21,13 @@ use crate::ingestion::{custom_script, fetch, html_selector, parse};
 
 use crate::embeddings::EmbeddingSettings;
 use crate::folo;
-use crate::models::*;
 use crate::opml;
 use crate::sanitize;
 use crate::scheduler;
 use crate::search::{self, HybridSearchHit, RelatedArticle, SearchMode};
 use crate::state::AppState;
 use crate::translate;
+use papr_core::models::*;
 use papr_core::podcast;
 use papr_core::topics;
 use papr_core::triage;
@@ -6356,9 +6356,10 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     ArticleQuery::Unread => (None, None, None, true, false, false),
                     ArticleQuery::Starred => (None, None, None, false, true, false),
                     ArticleQuery::ReadLater => (None, None, None, false, false, true),
-                    ArticleQuery::All | ArticleQuery::AiDedup | ArticleQuery::Topic(_) => {
-                        (None, None, None, false, false, false)
-                    }
+                    ArticleQuery::All
+                    | ArticleQuery::AiDedup
+                    | ArticleQuery::Topic(_)
+                    | ArticleQuery::SavedView(_) => (None, None, None, false, false, false),
                 };
                 if let Ok(hits) = db::tool_list_recent_articles(
                     conn, fid, foid, tid, unread, starred, read_later, None, 10,
@@ -7362,10 +7363,14 @@ pub async fn ai_dedup_articles(
     bypass_budget_once: Option<bool>,
     on_event: Channel<DedupEvent>,
 ) -> AppResult<()> {
-    // Saved / read-later / AI-digest views are never dedup fodder.
+    // Saved / read-later / AI-digest / saved-view scopes are never dedup fodder.
+    let dedup_query = crate::models::ArticleQuery::try_from(query)
+        .map_err(|_| AppError::code("dedupUnsupportedScope"))?;
     if matches!(
-        query,
-        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+        dedup_query,
+        crate::models::ArticleQuery::Starred
+            | crate::models::ArticleQuery::ReadLater
+            | crate::models::ArticleQuery::AiDedup
     ) {
         return Err(AppError::code("dedupUnsupportedScope"));
     }
@@ -7387,7 +7392,7 @@ pub async fn ai_dedup_articles(
         &app,
         DedupRequest {
             run_id: run_id.clone(),
-            query,
+            query: dedup_query,
             window_hours,
             cancel: Arc::clone(&cancel),
             policy: DedupAiPolicy::UiBudgeted {
@@ -9729,6 +9734,164 @@ pub async fn mcp_get_config_snippet(allow_writes: bool) -> AppResult<String> {
     })
     .await
     .map_err(|e| AppError::other(format!("mcp_get_config_snippet task failed: {e}")))?
+}
+
+// ───────────────────────── Saved Views (Smart Views) ─────────────────────────
+
+#[tauri::command]
+pub async fn list_saved_views(state: State<'_, AppState>) -> AppResult<Vec<SavedView>> {
+    state.db.read(db::list_saved_views).await
+}
+
+#[tauri::command]
+pub async fn create_saved_view(
+    state: State<'_, AppState>,
+    input: SavedViewInput,
+) -> AppResult<SavedView> {
+    state
+        .db
+        .write(move |conn| db::create_saved_view(conn, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn update_saved_view(
+    state: State<'_, AppState>,
+    id: i64,
+    input: SavedViewInput,
+) -> AppResult<SavedView> {
+    state
+        .db
+        .write(move |conn| db::update_saved_view(conn, id, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn delete_saved_view(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::delete_saved_view(conn, id))
+        .await
+}
+
+#[tauri::command]
+pub async fn reorder_saved_views(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::reorder_saved_views(conn, &ids))
+        .await
+}
+
+#[tauri::command]
+pub async fn validate_saved_view_query(query_text: String) -> AppResult<SavedViewValidation> {
+    Ok(papr_core::saved_views::validate_query(&query_text))
+}
+
+#[tauri::command]
+pub async fn preview_saved_view(
+    state: State<'_, AppState>,
+    query_text: String,
+) -> AppResult<SavedViewPreview> {
+    state
+        .db
+        .read(move |conn| papr_core::saved_views::preview_query(conn, &query_text))
+        .await
+}
+
+#[tauri::command]
+pub async fn list_pinned_saved_view_counts(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<SavedViewCount>> {
+    state.db.read(db::list_pinned_saved_view_counts).await
+}
+
+#[tauri::command]
+pub async fn search_articles_dsl(
+    state: State<'_, AppState>,
+    query_text: String,
+    limit: Option<i64>,
+) -> AppResult<Vec<ArticleSummary>> {
+    let lim = limit.unwrap_or(10);
+    state
+        .db
+        .read(move |conn| db::search_articles_dsl(conn, &query_text, lim))
+        .await
+}
+
+// ───────────────────── Emerging Trends (Candidate Topics) ────────────────────
+
+#[tauri::command]
+pub async fn list_candidate_topics(
+    state: State<'_, AppState>,
+) -> AppResult<CandidateTopicsResponse> {
+    state
+        .db
+        .read(papr_core::trends::list_promotable_candidates)
+        .await
+}
+
+#[tauri::command]
+pub async fn scan_candidate_topics(state: State<'_, AppState>) -> AppResult<TrendScanReport> {
+    state
+        .db
+        .write(papr_core::trends::discover_candidate_topics)
+        .await
+}
+
+#[tauri::command]
+pub async fn promote_candidate_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    candidate_id: i64,
+) -> AppResult<Topic> {
+    let topic = state
+        .db
+        .write(move |conn| papr_core::trends::promote_candidate_topic(conn, candidate_id))
+        .await?;
+    emit_topics_changed(&app);
+    Ok(topic)
+}
+
+#[tauri::command]
+pub async fn dismiss_candidate_topic(
+    state: State<'_, AppState>,
+    candidate_id: i64,
+) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| papr_core::trends::dismiss_candidate_topic(conn, candidate_id))
+        .await
+}
+
+// ────────────────────────── Curated Starter Packs ────────────────────────────
+
+#[tauri::command]
+pub async fn list_starter_packs(lang: String) -> AppResult<Vec<discovery::ResolvedStarterPack>> {
+    Ok(discovery::starter_packs(&lang))
+}
+
+#[tauri::command]
+pub async fn subscribe_starter_pack(
+    app: AppHandle,
+    pack_id: String,
+    folder_id: Option<i64>,
+) -> AppResult<discovery::StarterPackSubscribeResult> {
+    let pack = discovery::find_starter_pack(&pack_id)
+        .ok_or_else(|| AppError::code("starterPackNotFound"))?;
+    let result = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| db::subscribe_starter_pack_tx(conn, &pack, folder_id))
+            .await?
+    };
+    if result.added > 0 {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = scheduler::refresh_all(&app2, None, true, scheduler::RefreshScope::All).await;
+        });
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

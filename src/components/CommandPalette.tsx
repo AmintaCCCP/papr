@@ -60,7 +60,7 @@ interface Props {
 
 interface Item {
   id: string;
-  group: "action" | "feed" | "article";
+  group: "action" | "savedView" | "feed" | "article";
   icon: IconName | null;
   feed?: Feed;
   label: string;
@@ -69,6 +69,12 @@ interface Item {
   matchSource?: "both" | "semantic" | "lexical";
   similarityPct?: number | null;
   run: () => void;
+}
+
+const DSL_OPERATOR_RE = /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):/i;
+
+export function hasDslSyntax(query: string): boolean {
+  return DSL_OPERATOR_RE.test(query);
 }
 
 /** Hybrid → exact → semantic, in the Tab / pill cycle order. */
@@ -333,10 +339,30 @@ export default function CommandPalette({
     enabled: open,
   });
 
+  const savedViews = useQuery({
+    queryKey: ["saved-views"],
+    queryFn: () =>
+      typeof api.listSavedViews === "function"
+        ? api.listSavedViews()
+        : Promise.resolve([]),
+    enabled: open,
+  });
+
+  const isDslQuery = hasDslSyntax(debounced);
+
   const articleResults = useQuery({
     queryKey: ["cp-search", debounced, searchMode],
     queryFn: () => api.searchArticlesHybrid(debounced, searchMode, 10),
-    enabled: open && debounced.length > 0,
+    enabled: open && debounced.length > 0 && !isDslQuery,
+  });
+
+  const dslResults = useQuery({
+    queryKey: ["cp-search-dsl", debounced],
+    queryFn: () =>
+      typeof api.searchArticlesDsl === "function"
+        ? api.searchArticlesDsl(debounced, 10)
+        : Promise.resolve([]),
+    enabled: open && debounced.length > 0 && isDslQuery,
   });
 
   // Lightweight index status for the footer strip; the model download itself
@@ -363,16 +389,21 @@ export default function CommandPalette({
 
   const liveQuery = query.trim().toLowerCase();
   const debouncedLower = debounced.toLowerCase();
+  const activeArticleFetching = isDslQuery
+    ? dslResults.isFetching
+    : articleResults.isFetching;
+  const activeArticleError = isDslQuery
+    ? dslResults.isError
+    : articleResults.isError;
   const isArticleSearchPending =
     liveQuery.length > 0 &&
-    (liveQuery !== debouncedLower || articleResults.isFetching);
+    (liveQuery !== debouncedLower || activeArticleFetching);
   const hasArticleSearchError =
-    liveQuery.length > 0 &&
-    liveQuery === debouncedLower &&
-    articleResults.isError;
+    liveQuery.length > 0 && liveQuery === debouncedLower && activeArticleError;
 
   const items: Item[] = useMemo(() => {
     const q = liveQuery;
+    const rawTrimmed = query.trim();
     const out: Item[] = [];
 
     for (const a of COMMAND_ACTIONS) {
@@ -426,6 +457,43 @@ export default function CommandPalette({
       });
     }
 
+    if (rawTrimmed.length > 0 && hasDslSyntax(rawTrimmed)) {
+      out.push({
+        id: "act-save-smart-view",
+        group: "action",
+        icon: "sparkle",
+        label: t("savedViews.saveCurrentQuery"),
+        hint: rawTrimmed,
+        run: () => {
+          window.dispatchEvent(
+            new CustomEvent("papr:open-saved-view-dialog", {
+              detail: { queryText: rawTrimmed },
+            }),
+          );
+        },
+      });
+    }
+
+    const matchedSavedViews = (savedViews.data ?? [])
+      .filter(
+        (sv) =>
+          !q ||
+          sv.name.toLowerCase().includes(q) ||
+          sv.queryText.toLowerCase().includes(q),
+      )
+      .slice(0, 6);
+    for (const sv of matchedSavedViews) {
+      out.push({
+        id: `saved-view-${sv.id}`,
+        group: "savedView",
+        icon: "sparkle",
+        label: sv.name,
+        hint: sv.queryText,
+        run: () =>
+          useUi.getState().select({ kind: "savedView", value: sv.id }, sv.name),
+      });
+    }
+
     const matchedFeeds = (feeds.data ?? [])
       .filter(
         (f) =>
@@ -447,32 +515,49 @@ export default function CommandPalette({
     }
 
     if (q && q === debouncedLower) {
-      for (const hit of articleResults.data ?? []) {
-        const a = hit.article;
-        out.push({
-          id: `article-${a.id}`,
-          group: "article",
-          icon: a.isStarred ? "star-fill" : "rss",
-          label: a.title,
-          hint: relTime(a.publishedAt),
-          matchSource: hit.matchSource,
-          similarityPct: hit.similarityPct,
-          run: () => onNavigateArticle(a),
-        });
+      if (isDslQuery) {
+        for (const a of dslResults.data ?? []) {
+          out.push({
+            id: `article-${a.id}`,
+            group: "article",
+            icon: a.isStarred ? "star-fill" : "rss",
+            label: a.title,
+            hint: relTime(a.publishedAt),
+            run: () => onNavigateArticle(a),
+          });
+        }
+      } else {
+        for (const hit of articleResults.data ?? []) {
+          const a = hit.article;
+          out.push({
+            id: `article-${a.id}`,
+            group: "article",
+            icon: a.isStarred ? "star-fill" : "rss",
+            label: a.title,
+            hint: relTime(a.publishedAt),
+            matchSource: hit.matchSource,
+            similarityPct: hit.similarityPct,
+            run: () => onNavigateArticle(a),
+          });
+        }
       }
     }
 
     return out;
   }, [
+    query,
     liveQuery,
     debouncedLower,
+    isDslQuery,
     hasArticle,
     readerCaps,
     readerCapsMatch,
     shortcutOverrides,
     characterShortcutsMode,
+    savedViews.data,
     feeds.data,
     articleResults.data,
+    dslResults.data,
     onAction,
     onNavigateFeed,
     onNavigateArticle,
@@ -704,6 +789,7 @@ export default function CommandPalette({
           ) : (
             <>
               {renderGroup("action", t("commandPalette.groupActions"))}
+              {renderGroup("savedView", t("savedViews.sectionTitle"))}
               {renderGroup("feed", t("commandPalette.groupFeeds"))}
               {renderGroup("article", t("commandPalette.groupArticles"))}
               {isArticleSearchPending && (

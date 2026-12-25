@@ -280,6 +280,116 @@ fn build_lexical_query_plan(
     Some(build_like_terms_plan(&terms, limit))
 }
 
+/// Build an anonymous-placeholder (`?`) `WHERE` clause fragment matching
+/// `articles a` against free-text terms using the same FTS5 / trigram / LIKE
+/// planner as [`lexical_search_ranked`], without `ORDER BY` or `LIMIT`.
+///
+/// Used by `saved_views` so free-text terms compose safely inside parameterized
+/// SQL `WHERE` clauses alongside structured DSL predicates.
+pub(crate) fn build_lexical_where_clause(
+    conn: &Connection,
+    query: &str,
+) -> Option<(String, Vec<rusqlite::types::Value>)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let terms: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+
+    let mut non_cjk_terms: Vec<&str> = Vec::new();
+    let mut long_cjk_terms: Vec<&str> = Vec::new();
+    let mut short_or_other_terms: Vec<&str> = Vec::new();
+
+    for &term in &terms {
+        if contains_cjk(term) {
+            if term.chars().count() >= 3 {
+                long_cjk_terms.push(term);
+            } else {
+                short_or_other_terms.push(term);
+            }
+        } else if is_porter_indexable(term) {
+            non_cjk_terms.push(term);
+        } else {
+            short_or_other_terms.push(term);
+        }
+    }
+
+    let build_subquery = |fts_table: &str,
+                          match_expr: String,
+                          like_terms: &[&str]|
+     -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql =
+            format!("a.id IN (SELECT fts.rowid FROM {fts_table} fts WHERE {fts_table} MATCH ?");
+        let mut params = vec![rusqlite::types::Value::Text(match_expr)];
+        for term in like_terms {
+            sql.push_str(" AND (fts.title LIKE ? ESCAPE '\\' OR fts.body LIKE ? ESCAPE '\\')");
+            let pat = format!("%{}%", escape_like(term));
+            params.push(rusqlite::types::Value::Text(pat.clone()));
+            params.push(rusqlite::types::Value::Text(pat));
+        }
+        sql.push(')');
+        (sql, params)
+    };
+
+    if long_cjk_terms.is_empty() && short_or_other_terms.is_empty() {
+        return Some(build_subquery(
+            "articles_fts",
+            porter_query_terms(&non_cjk_terms),
+            &[],
+        ));
+    }
+
+    let has_trigram = db::has_trigram_fts(conn);
+
+    if has_trigram
+        && !long_cjk_terms.is_empty()
+        && short_or_other_terms.is_empty()
+        && non_cjk_terms.iter().all(|t| t.chars().count() >= 3)
+    {
+        return Some(build_subquery(
+            "articles_fts_trigram",
+            trigram_query_terms(&terms),
+            &[],
+        ));
+    }
+
+    if !non_cjk_terms.is_empty() {
+        let mut remaining = Vec::with_capacity(long_cjk_terms.len() + short_or_other_terms.len());
+        remaining.extend_from_slice(&long_cjk_terms);
+        remaining.extend_from_slice(&short_or_other_terms);
+        return Some(build_subquery(
+            "articles_fts",
+            porter_query_terms(&non_cjk_terms),
+            &remaining,
+        ));
+    }
+
+    if has_trigram && !long_cjk_terms.is_empty() {
+        return Some(build_subquery(
+            "articles_fts_trigram",
+            trigram_query_terms(&long_cjk_terms),
+            &short_or_other_terms,
+        ));
+    }
+
+    let mut clauses = Vec::with_capacity(terms.len());
+    let mut params = Vec::with_capacity(terms.len() * 2);
+    for term in terms {
+        clauses
+            .push("(a.title LIKE ? ESCAPE '\\' OR COALESCE(a.body_text, '') LIKE ? ESCAPE '\\')");
+        let pat = format!("%{}%", escape_like(term));
+        params.push(rusqlite::types::Value::Text(pat.clone()));
+        params.push(rusqlite::types::Value::Text(pat));
+    }
+    Some((format!("({})", clauses.join(" AND ")), params))
+}
+
 /// Lexical search over both indexes, ranked 1-based.
 ///
 /// * Pure non-CJK queries always use Porter `articles_fts` (stemming + prefix),
