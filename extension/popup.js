@@ -45,8 +45,36 @@
     return fallback;
   }
 
+  /** Normalize a browser/MV3 locale string (e.g. `zh_CN`) to a BCP 47 tag (`zh-CN`). */
+  function normalizeBcp47Lang(raw) {
+    if (typeof raw !== "string") return "en";
+    const normalized = raw.trim().replace(/_/g, "-");
+    return normalized || "en";
+  }
+
+  /** Resolve the active UI language from MV3 i18n or browser defaults. */
+  function resolveUiLanguage() {
+    if (typeof chrome !== "undefined" && chrome.i18n) {
+      if (typeof chrome.i18n.getUILanguage === "function") {
+        const uiLang = chrome.i18n.getUILanguage();
+        if (uiLang) return normalizeBcp47Lang(uiLang);
+      }
+      if (typeof chrome.i18n.getMessage === "function") {
+        const uiLocale = chrome.i18n.getMessage("@@ui_locale");
+        if (uiLocale) return normalizeBcp47Lang(uiLocale);
+      }
+    }
+    if (typeof navigator !== "undefined" && navigator.language) {
+      return normalizeBcp47Lang(navigator.language);
+    }
+    return "en";
+  }
+
   /** Apply localized strings to static elements marked with `data-i18n`. */
   function localizeDocument() {
+    if (document.documentElement) {
+      document.documentElement.lang = resolveUiLanguage();
+    }
     const nodes = document.querySelectorAll("[data-i18n]");
     for (const el of nodes) {
       const key = el.getAttribute("data-i18n");

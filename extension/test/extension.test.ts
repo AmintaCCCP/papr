@@ -1051,6 +1051,53 @@ describe("popup.js", () => {
       g.PaprDetect = prevDetect;
     }
   });
+
+  it("marks #subtitle as a polite live region and propagates BCP 47 lang to documentElement", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      const detectCode = fs.readFileSync(
+        path.join(EXT_DIR, "src/detect.js"),
+        "utf8",
+      );
+      const popupCode = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
+
+      const subtitle = document.getElementById("subtitle");
+      expect(subtitle?.getAttribute("role")).toBe("status");
+      expect(subtitle?.getAttribute("aria-live")).toBe("polite");
+
+      g.chrome = {
+        i18n: {
+          ...makeI18nMock("zh_CN"),
+          getUILanguage: () => "zh_CN",
+        },
+        runtime: {},
+        tabs: {
+          query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+            cb([{ id: 1 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: { feeds: unknown[] }) => void,
+          ) => cb({ feeds: [] }),
+        },
+      };
+
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(popupCode);
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(subtitle?.textContent).toBe(
+        loadLocale("zh_CN").popupNoFeeds.message,
+      );
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
 });
 
 describe("detect.js YouTube synthetic title localization", () => {
