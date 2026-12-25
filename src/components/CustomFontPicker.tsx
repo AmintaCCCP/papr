@@ -174,6 +174,33 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
     [filteredFonts, activeOption, selectFont],
   );
 
+  const handleListboxKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      if (filteredFonts.length === 0) return;
+      const focusedIndex = optionRefs.current.findIndex(
+        (el, idx) =>
+          idx < filteredFonts.length && el === document.activeElement,
+      );
+      const current =
+        activeOption >= 0 ? activeOption : Math.max(0, focusedIndex);
+      let nextIndex: number | null = null;
+      if (e.key === "ArrowDown") {
+        nextIndex = (current + 1) % filteredFonts.length;
+      } else if (e.key === "ArrowUp") {
+        nextIndex = (current - 1 + filteredFonts.length) % filteredFonts.length;
+      } else if (e.key === "Home") {
+        nextIndex = 0;
+      } else if (e.key === "End") {
+        nextIndex = filteredFonts.length - 1;
+      }
+      if (nextIndex === null) return;
+      e.preventDefault();
+      setActiveIndex(nextIndex);
+      optionRefs.current[nextIndex]?.focus();
+    },
+    [filteredFonts.length, activeOption],
+  );
+
   const inputClassName =
     variant === "popover"
       ? "reader-typo-custom-input custom-font-combobox-input"
@@ -315,11 +342,19 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
                 <div className="custom-font-search-row">
                   <input
                     type="search"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded={filteredFonts.length > 0}
+                    aria-controls={hasDropdownListbox ? listboxId : undefined}
+                    aria-activedescendant={
+                      hasDropdownListbox && activeOption >= 0
+                        ? `${listboxId}-option-${activeOption}`
+                        : undefined
+                    }
                     className="custom-font-search"
                     aria-label={t(
                       "settings.reading.customFontSearchPlaceholder",
                     )}
-                    aria-controls={hasDropdownListbox ? listboxId : undefined}
                     placeholder={t(
                       "settings.reading.customFontSearchPlaceholder",
                     )}
@@ -331,11 +366,6 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
                     onKeyDown={(e) => {
                       handleListKeyDown(e);
                     }}
-                    aria-activedescendant={
-                      activeOption >= 0
-                        ? `${listboxId}-option-${activeOption}`
-                        : undefined
-                    }
                   />
                   <span className="custom-font-count">
                     {t("settings.reading.customFontCount", {
@@ -353,6 +383,7 @@ export default function CustomFontPicker({ value, onChange, variant }: Props) {
                     className="custom-font-list"
                     role="listbox"
                     aria-label={t("settings.reading.customFontLabel")}
+                    onKeyDown={handleListboxKeyDown}
                   >
                     {filteredFonts.map((font, index) => {
                       const selected = font.toLowerCase() === normalizedValue;
