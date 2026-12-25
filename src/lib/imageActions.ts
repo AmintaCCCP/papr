@@ -263,9 +263,17 @@ async function rasterizeImageUrlToPngDataUrl(
   }
 }
 
+const NON_FALLBACK_COPY_ERROR_CODES = new Set([
+  "badImageUrl",
+  "imageTooLarge",
+  "imageCopyFailed",
+]);
+
 /** Copy an article image bitmap to the clipboard.
  *  - Desktop (Tauri): delegates to Rust `copy_image` (disk cache + Referer walk + native clipboard).
- *    When Rust cannot decode AVIF/SVG (`imageDecodeFailed`), falls back to WebView `<canvas>` PNG rasterization.
+ *    When Rust cannot decode AVIF/SVG (`imageDecodeFailed`) or fails to fetch an image that is
+ *    already rendered in the WebView (e.g. `network` / `other` proxy or transient errors), falls
+ *    back to WebView `<canvas>` PNG rasterization while preserving the original error if fallback fails.
  *  - Web fallback: uses `navigator.clipboard.write` with `ClipboardItem` (converting to PNG if needed). */
 export async function copyArticleImage(
   target: ArticleImageActionTarget,
@@ -282,13 +290,21 @@ export async function copyArticleImage(
       await api.copyImage(effectiveUrl, referer);
       return;
     } catch (e) {
-      if (errorCode(e) !== "imageDecodeFailed") {
+      const code = errorCode(e);
+      if (code !== null && NON_FALLBACK_COPY_ERROR_CODES.has(code)) {
         throw e;
       }
-      const pngDataUrl = await rasterizeImageUrlToPngDataUrl(
-        effectiveUrl,
-        target.displaySrc,
-      );
+      let pngDataUrl: string;
+      try {
+        pngDataUrl = await rasterizeImageUrlToPngDataUrl(
+          effectiveUrl,
+          target.displaySrc,
+        );
+      } catch {
+        // Preserve the original Rust error (e.g. detailed network failure) instead
+        // of masking it with a secondary CORS/canvas fallback failure.
+        throw e;
+      }
       await api.copyImage(pngDataUrl, referer);
       return;
     }
