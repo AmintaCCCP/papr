@@ -26,7 +26,12 @@ const INNERTUBE_PLAYER_ENDPOINT: &str =
     "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const MAX_TRACK_FETCH_RETRIES: usize = 2;
 const RETRY_BASE_DELAY_MS: u64 = 300;
+/// Global cap on HLS playlist/segment fetch attempts across all nested
+/// playlists, plus the byte, cue and duration budgets they share.
 const MAX_HLS_SEGMENTS: usize = 128;
+const MAX_HLS_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HLS_CUES: usize = 10_000;
+const MAX_HLS_DURATION_MS: u64 = 6 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy)]
 struct InnerTubeClient {
@@ -311,33 +316,33 @@ fn extract_playability_reason(ps: &Value) -> Option<String> {
     )
 }
 
-fn format_playability_error(status: &PlayabilityStatus) -> String {
+fn playability_error(status: &PlayabilityStatus) -> AppError {
     match status {
-        PlayabilityStatus::Ok => "youtubeNoCaptions".to_string(),
+        PlayabilityStatus::Ok => AppError::code("youtubeNoCaptions"),
         PlayabilityStatus::LoginRequired(Some(reason)) => {
-            format!("YouTube video requires sign-in: {reason}")
+            AppError::coded_detail("youtubeSignInRequired", reason.clone())
         }
-        PlayabilityStatus::LoginRequired(None) => {
-            "YouTube video requires sign-in to access".to_string()
-        }
+        PlayabilityStatus::LoginRequired(None) => AppError::code("youtubeSignInRequired"),
         PlayabilityStatus::Unplayable(Some(reason)) => {
-            format!("YouTube video is unplayable: {reason}")
+            AppError::coded_detail("youtubeUnplayable", reason.clone())
         }
-        PlayabilityStatus::Unplayable(None) => "YouTube video is unplayable".to_string(),
+        PlayabilityStatus::Unplayable(None) => AppError::code("youtubeUnplayable"),
         PlayabilityStatus::LiveStreamOffline(Some(reason)) => {
-            format!("YouTube live stream is offline: {reason}")
+            AppError::coded_detail("youtubeLiveOffline", reason.clone())
         }
-        PlayabilityStatus::LiveStreamOffline(None) => "YouTube live stream is offline".to_string(),
-        PlayabilityStatus::Error(Some(reason)) => format!("YouTube video unavailable: {reason}"),
-        PlayabilityStatus::Error(None) => "YouTube video unavailable".to_string(),
+        PlayabilityStatus::LiveStreamOffline(None) => AppError::code("youtubeLiveOffline"),
+        PlayabilityStatus::Error(Some(reason)) => {
+            AppError::coded_detail("youtubeUnavailable", reason.clone())
+        }
+        PlayabilityStatus::Error(None) => AppError::code("youtubeUnavailable"),
         PlayabilityStatus::Other {
             status,
             reason: Some(reason),
-        } => format!("YouTube video unavailable ({status}): {reason}"),
+        } => AppError::coded_detail("youtubeUnavailable", format!("{status}: {reason}")),
         PlayabilityStatus::Other {
             status,
             reason: None,
-        } => format!("YouTube video unavailable ({status})"),
+        } => AppError::coded_detail("youtubeUnavailable", status.clone()),
     }
 }
 
@@ -369,7 +374,12 @@ fn fallback_thumbnail_url(video_id: &str) -> String {
 
 /// Detect the creator's original audio language from `streamingData` formats
 /// on multi-audio or AI auto-dubbed videos.
+#[cfg(test)]
 fn extract_original_audio_language(player_response: &Value) -> Option<String> {
+    extract_original_audio_language_ranked(player_response).map(|(_, lang)| lang)
+}
+
+fn extract_original_audio_language_ranked(player_response: &Value) -> Option<(u8, String)> {
     let mut best: Option<(u8, String)> = None;
 
     for pointer in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
@@ -422,7 +432,16 @@ fn extract_original_audio_language(player_response: &Value) -> Option<String> {
         }
     }
 
-    best.map(|(_, lang)| lang)
+    best
+}
+
+fn merge_original_audio_language(best: &mut Option<(u8, String)>, candidate: Option<(u8, String)>) {
+    let Some((rank, lang)) = candidate else {
+        return;
+    };
+    if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+        *best = Some((rank, lang));
+    }
 }
 
 fn extract_lang_from_audio_track_id(id: &str) -> Option<String> {
@@ -447,12 +466,14 @@ fn extract_lang_from_audio_track_id(id: &str) -> Option<String> {
 fn is_po_token_restricted_url(raw_url: &str) -> bool {
     if let Ok(parsed) = Url::parse(raw_url) {
         return parsed.query_pairs().any(|(k, v)| {
-            k.eq_ignore_ascii_case("exp")
+            (k.eq_ignore_ascii_case("exp")
                 && v.split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("xpe"))
+                    .any(|part| part.trim().eq_ignore_ascii_case("xpe")))
+                || k.eq_ignore_ascii_case("exp=xpe")
         });
     }
-    raw_url.to_ascii_lowercase().contains("exp=xpe")
+    let lower = raw_url.to_ascii_lowercase();
+    lower.contains("exp=xpe") || lower.contains("exp%3dxpe")
 }
 
 fn extract_tracks_from_inline_array(html: &str) -> Option<Vec<CaptionTrack>> {
@@ -575,11 +596,10 @@ fn extract_track_name(name_val: Option<&Value>) -> Option<String> {
 ///
 /// Priority:
 /// 1. Manual captions are always preferred over auto-generated (`asr`) captions.
-/// 2. Within the same tier (manual or auto), match `preferred_lang`:
-///    - Exact normalized language match (e.g. `en` == `en`, `zh-cn` == `zh-cn`)
-///    - Primary subtag match (e.g. `zh` matches `zh-Hans` / `zh-CN`, `en` matches `en-US`)
-///    - English (`en` / `en-*`) fallback when `preferred_lang` is absent or unmatched
-///    - First available track in that tier
+/// 2. Within the same tier (manual or auto), match `preferred_lang` by exact
+///    normalized language (`en` == `en`) or primary subtag (`zh` matches `zh-Hans`).
+/// 3. Within the same tier, prefer the detected original audio language.
+/// 4. Fall back to English (`en` / `en-*`), then the first available track.
 pub fn select_best_track<'a>(
     tracks: &'a [CaptionTrack],
     preferred_lang: Option<&str>,
@@ -630,27 +650,23 @@ fn track_priority(track: &CaptionTrack, pref: Option<&str>, orig: Option<&str>) 
     let auto_rank = if track.is_auto { 1 } else { 0 };
     let lang = normalize_lang_tag(&track.language_code);
 
-    if let Some(p) = pref {
-        if let Some(sub_rank) = lang_match_rank(&lang, p) {
-            return (0, auto_rank, sub_rank);
-        }
-    }
-
-    if let Some(o) = orig {
-        if let Some(sub_rank) = lang_match_rank(&lang, o) {
-            return (1, auto_rank, sub_rank);
-        }
-    }
-
-    let fallback_lang_rank = if lang == "en" {
-        0
-    } else if primary_lang_subtag(&lang) == "en" {
-        1
+    let (lang_tier, sub_rank) = if let Some(sub_rank) = pref.and_then(|p| lang_match_rank(&lang, p))
+    {
+        (0, sub_rank)
+    } else if let Some(sub_rank) = orig.and_then(|o| lang_match_rank(&lang, o)) {
+        (1, sub_rank)
     } else {
-        2
+        let fallback_lang_rank = if lang == "en" {
+            0
+        } else if primary_lang_subtag(&lang) == "en" {
+            1
+        } else {
+            2
+        };
+        (2, fallback_lang_rank)
     };
-    let tier = if track.is_auto { 3 } else { 2 };
-    (tier, auto_rank, fallback_lang_rank)
+
+    (auto_rank, lang_tier, sub_rank)
 }
 
 fn normalize_lang_tag(tag: &str) -> String {
@@ -1131,19 +1147,23 @@ fn parse_vtt_timestamp(token: &str) -> Option<u64> {
     };
     let parts: Vec<&str> = hms.split(':').collect();
     let (hours, minutes, seconds) = match parts.as_slice() {
-        [m, s] => (0u64, m.parse::<u64>().ok()?, s.parse::<u64>().ok()?),
+        [m, s] => (0u64, parse_vtt_digits(m)?, parse_vtt_digits(s)?),
         [h, m, s] => (
-            h.parse::<u64>().ok()?,
-            m.parse::<u64>().ok()?,
-            s.parse::<u64>().ok()?,
+            parse_vtt_digits(h)?,
+            parse_vtt_digits(m)?,
+            parse_vtt_digits(s)?,
         ),
         _ => return None,
     };
-    let ms = match frac.len() {
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits: String = frac.chars().take(3).collect();
+    let ms = match digits.len() {
         0 => 0,
-        1 => frac.parse::<u64>().ok()? * 100,
-        2 => frac.parse::<u64>().ok()? * 10,
-        _ => frac[..3].parse::<u64>().ok()?,
+        1 => parse_vtt_digits(&digits)? * 100,
+        2 => parse_vtt_digits(&digits)? * 10,
+        _ => parse_vtt_digits(&digits)?,
     };
     Some(
         hours
@@ -1152,6 +1172,13 @@ fn parse_vtt_timestamp(token: &str) -> Option<u64> {
             .saturating_add(seconds.saturating_mul(1_000))
             .saturating_add(ms),
     )
+}
+
+fn parse_vtt_digits(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
 }
 
 fn strip_vtt_tags(input: &str) -> String {
@@ -1173,7 +1200,15 @@ fn strip_vtt_tags(input: &str) -> String {
 
 /// Parse an `#EXTM3U` HLS playlist and resolve up to `MAX_HLS_SEGMENTS` media
 /// segment URLs against `base_url`.
+#[cfg(test)]
 fn parse_hls_playlist_urls(playlist: &str, base_url: &str) -> Vec<String> {
+    parse_hls_playlist_urls_limited(playlist, base_url, MAX_HLS_SEGMENTS)
+}
+
+fn parse_hls_playlist_urls_limited(playlist: &str, base_url: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let base = Url::parse(base_url).ok();
     let mut urls = Vec::new();
     for line in playlist.lines() {
@@ -1189,11 +1224,87 @@ fn parse_hls_playlist_urls(playlist: &str, base_url: &str) -> Vec<String> {
             trimmed.to_string()
         };
         urls.push(resolved);
-        if urls.len() >= MAX_HLS_SEGMENTS {
+        if urls.len() >= limit {
             break;
         }
     }
     urls
+}
+
+#[derive(Debug, Default)]
+struct HlsBudget {
+    segments_fetched: usize,
+    bytes_fetched: usize,
+    cues_added: usize,
+    duration_ms: u64,
+    hard_stop: bool,
+}
+
+impl HlsBudget {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn exhausted(&self) -> bool {
+        self.hard_stop
+            || self.segments_fetched >= MAX_HLS_SEGMENTS
+            || self.bytes_fetched >= MAX_HLS_BYTES
+            || self.cues_added >= MAX_HLS_CUES
+            || self.duration_ms >= MAX_HLS_DURATION_MS
+    }
+
+    fn remaining_segments(&self) -> usize {
+        MAX_HLS_SEGMENTS.saturating_sub(self.segments_fetched)
+    }
+
+    fn try_charge_segment(&mut self) -> bool {
+        if self.segments_fetched >= MAX_HLS_SEGMENTS {
+            return false;
+        }
+        self.segments_fetched += 1;
+        true
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        let next = self.bytes_fetched.saturating_add(bytes);
+        if next > MAX_HLS_BYTES {
+            self.bytes_fetched = MAX_HLS_BYTES;
+            self.hard_stop = true;
+            return false;
+        }
+        self.bytes_fetched = next;
+        true
+    }
+
+    fn try_add_cue(&mut self, cue: &CaptionCue) -> bool {
+        if self.cues_added >= MAX_HLS_CUES {
+            self.hard_stop = true;
+            return false;
+        }
+        let next_duration = self.duration_ms.saturating_add(cue.dur_ms);
+        if next_duration > MAX_HLS_DURATION_MS {
+            self.hard_stop = true;
+            return false;
+        }
+        self.cues_added += 1;
+        self.duration_ms = next_duration;
+        true
+    }
+}
+
+fn redact_url_for_log(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -1242,11 +1353,31 @@ async fn fetch_text_with_retry(
     max_retries: usize,
     base_delay_ms: u64,
 ) -> AppResult<String> {
+    fetch_text_with_retry_budget(http, url, max_retries, base_delay_ms, None).await
+}
+
+async fn fetch_text_with_retry_budget(
+    http: &Client,
+    url: &str,
+    max_retries: usize,
+    base_delay_ms: u64,
+    mut budget: Option<&mut HlsBudget>,
+) -> AppResult<String> {
     let mut last_err: Option<AppError> = None;
 
     for attempt in 0..=max_retries {
+        if let Some(b) = budget.as_mut() {
+            if !b.try_charge_segment() {
+                return Err(AppError::other("youtube HLS segment budget exhausted"));
+            }
+        }
         match fetch::get(http, url).await {
             Ok((bytes, ct, _)) => {
+                if let Some(b) = budget.as_mut() {
+                    if !b.charge_bytes(bytes.len()) {
+                        return Err(AppError::other("youtube HLS byte budget exhausted"));
+                    }
+                }
                 let text = fetch::decode_html(&bytes, ct.as_deref());
                 if !text.trim().is_empty() {
                     return Ok(text);
@@ -1258,7 +1389,7 @@ async fn fetch_text_with_retry(
                     "youtube track fetch returned empty body (attempt {}/{}) for {}",
                     attempt + 1,
                     max_retries + 1,
-                    url
+                    redact_url_for_log(url)
                 );
             }
             Err(err) => {
@@ -1291,9 +1422,9 @@ async fn fetch_text_with_retry(
 /// Tries YouTube's InnerTube multi-client chain (`ANDROID`, `IOS`, `ANDROID_VR`)
 /// first, then falls back to scraping the `watch?v=` HTML page. Returns
 /// `AppError::code("youtubeNoCaptions")` when the video is playable but has no
-/// usable captions, or `AppError::other(...)` with the playability reason when
-/// the video is explicitly unplayable (e.g. login required, offline live stream,
-/// or unavailable).
+/// usable captions, or a coded `youtubeSignInRequired` / `youtubeUnplayable` /
+/// `youtubeLiveOffline` / `youtubeUnavailable` error with the playability reason
+/// when the video is explicitly unplayable.
 pub async fn fetch_and_extract_transcript(
     http: &Client,
     url: &str,
@@ -1320,7 +1451,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
 ) -> AppResult<(String, Option<String>)> {
     let video_id = extract_video_id(url);
     let mut lead_image: Option<String> = None;
-    let mut original_audio_lang: Option<String> = None;
+    let mut original_audio_lang: Option<(u8, String)> = None;
     let mut saw_playable = false;
     let mut playability_failure: Option<PlayabilityStatus> = None;
 
@@ -1343,9 +1474,10 @@ async fn fetch_and_extract_transcript_with_endpoints(
             if lead_image.is_none() {
                 lead_image = extract_best_thumbnail(&player_response);
             }
-            if original_audio_lang.is_none() {
-                original_audio_lang = extract_original_audio_language(&player_response);
-            }
+            merge_original_audio_language(
+                &mut original_audio_lang,
+                extract_original_audio_language_ranked(&player_response),
+            );
 
             if let Some(status) = parse_playability_status(&player_response) {
                 match status {
@@ -1362,7 +1494,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
             let Some(track) = select_best_track_with_original(
                 &tracks,
                 preferred_lang,
-                original_audio_lang.as_deref(),
+                original_audio_lang.as_ref().map(|(_, lang)| lang.as_str()),
             ) else {
                 continue;
             };
@@ -1405,9 +1537,10 @@ async fn fetch_and_extract_transcript_with_endpoints(
                 if lead_image.is_none() {
                     lead_image = extract_best_thumbnail(&player_response);
                 }
-                if original_audio_lang.is_none() {
-                    original_audio_lang = extract_original_audio_language(&player_response);
-                }
+                merge_original_audio_language(
+                    &mut original_audio_lang,
+                    extract_original_audio_language_ranked(&player_response),
+                );
                 if let Some(status) = parse_playability_status(&player_response) {
                     match status {
                         PlayabilityStatus::Ok => saw_playable = true,
@@ -1432,7 +1565,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
             if let Some(track) = select_best_track_with_original(
                 &tracks,
                 preferred_lang,
-                original_audio_lang.as_deref(),
+                original_audio_lang.as_ref().map(|(_, lang)| lang.as_str()),
             ) {
                 let cues =
                     fetch_track_cues_with_backoff(http, &track.base_url, retry_base_delay_ms)
@@ -1447,7 +1580,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
         Err(watch_err) => {
             if !saw_playable {
                 if let Some(ref status) = playability_failure {
-                    return Err(AppError::other(format_playability_error(status)));
+                    return Err(playability_error(status));
                 }
             }
             return Err(watch_err);
@@ -1456,7 +1589,7 @@ async fn fetch_and_extract_transcript_with_endpoints(
 
     if !saw_playable {
         if let Some(ref status) = playability_failure {
-            return Err(AppError::other(format_playability_error(status)));
+            return Err(playability_error(status));
         }
     }
 
@@ -1504,7 +1637,16 @@ async fn parse_caption_body(
         return Ok(Vec::new());
     }
     if trimmed.starts_with("#EXTM3U") {
-        return fetch_hls_vtt_cues(http, source_url, trimmed, retry_base_delay_ms, hls_depth).await;
+        let mut budget = HlsBudget::new();
+        return fetch_hls_vtt_cues(
+            http,
+            source_url,
+            trimmed,
+            retry_base_delay_ms,
+            hls_depth,
+            &mut budget,
+        )
+        .await;
     }
     if trimmed.starts_with('{') {
         return parse_json3_captions(trimmed);
@@ -1521,37 +1663,51 @@ async fn fetch_hls_vtt_cues(
     playlist_body: &str,
     retry_base_delay_ms: u64,
     hls_depth: u8,
+    budget: &mut HlsBudget,
 ) -> AppResult<Vec<CaptionCue>> {
-    let segment_urls = parse_hls_playlist_urls(playlist_body, playlist_url);
+    let segment_urls =
+        parse_hls_playlist_urls_limited(playlist_body, playlist_url, budget.remaining_segments());
     if segment_urls.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut all_cues: Vec<CaptionCue> = Vec::new();
     for seg_url in segment_urls {
-        let seg_body = match fetch_text_with_retry(
+        if budget.exhausted() {
+            break;
+        }
+        let seg_body = match fetch_text_with_retry_budget(
             http,
             &seg_url,
             MAX_TRACK_FETCH_RETRIES,
             retry_base_delay_ms,
+            Some(budget),
         )
         .await
         {
             Ok(b) => b,
             Err(e) => {
-                log::debug!("youtube HLS segment fetch failed for {}: {}", seg_url, e);
+                log::debug!(
+                    "youtube HLS segment fetch failed for {}: {}",
+                    redact_url_for_log(&seg_url),
+                    e
+                );
+                if budget.exhausted() {
+                    break;
+                }
                 continue;
             }
         };
         let seg_trimmed = seg_body.trim_start_matches('\u{feff}').trim();
         if seg_trimmed.starts_with("#EXTM3U") {
-            if hls_depth < 1 {
+            if hls_depth < 1 && !budget.exhausted() {
                 if let Ok(nested) = Box::pin(fetch_hls_vtt_cues(
                     http,
                     &seg_url,
                     seg_trimmed,
                     retry_base_delay_ms,
                     hls_depth + 1,
+                    budget,
                 ))
                 .await
                 {
@@ -1559,6 +1715,9 @@ async fn fetch_hls_vtt_cues(
                         return Ok(nested);
                     }
                 }
+            }
+            if budget.exhausted() {
+                break;
             }
             continue;
         }
@@ -1572,12 +1731,21 @@ async fn fetch_hls_vtt_cues(
         };
 
         for cue in seg_cues {
+            if !budget.try_add_cue(&cue) {
+                break;
+            }
             let is_dup = all_cues
                 .last()
                 .is_some_and(|prev| prev.start_ms == cue.start_ms && prev.text == cue.text);
             if !is_dup {
                 all_cues.push(cue);
             }
+            if budget.exhausted() {
+                break;
+            }
+        }
+        if budget.exhausted() {
+            break;
         }
     }
 
@@ -1871,8 +2039,43 @@ mod tests {
         assert_eq!(results[0].id, article_id);
     }
 
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if buf.len() > 64 * 1024 {
+                    break;
+                }
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.trim().eq_ignore_ascii_case("content-length") {
+                        return None;
+                    }
+                    value.trim().parse::<usize>().ok()
+                })
+                .unwrap_or(0);
+            if buf.len() >= header_end + 4 + content_len || buf.len() > 1024 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
     async fn spawn_mock_http(routes: Vec<(String, String, String)>) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1886,9 +2089,7 @@ mod tests {
                 };
                 let routes = routes.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_http_request(&mut stream).await;
                     let path = req
                         .lines()
                         .next()
@@ -1953,7 +2154,7 @@ mod tests {
         let watch_html = watch_with_captions.replace(base_placeholder, &cap_base);
         let json3_owned = json3_body.to_string();
         tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::io::AsyncWriteExt;
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
@@ -1961,9 +2162,7 @@ mod tests {
                 let watch_html = watch_html.clone();
                 let json3_owned = json3_owned.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_http_request(&mut stream).await;
                     let path = req
                         .lines()
                         .next()
@@ -2141,7 +2340,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_playability_status_variants_and_formats_errors() {
+    fn parses_playability_status_variants_and_maps_error_codes() {
         let ok = json!({"playabilityStatus": {"status": "OK"}});
         assert_eq!(parse_playability_status(&ok), Some(PlayabilityStatus::Ok));
 
@@ -2156,7 +2355,11 @@ mod tests {
             login_status,
             PlayabilityStatus::LoginRequired(Some("Sign in to confirm your age".into()))
         );
-        assert!(format_playability_error(&login_status).contains("Sign in to confirm your age"));
+        let login_err = playability_error(&login_status);
+        assert_eq!(login_err.code_str(), "youtubeSignInRequired");
+        assert!(login_err
+            .to_string()
+            .contains("Sign in to confirm your age"));
 
         let unplayable = json!({
             "playabilityStatus": {
@@ -2171,7 +2374,9 @@ mod tests {
                 "Join this channel to get access to members-only content.".into()
             ))
         );
-        assert!(format_playability_error(&unplayable_status).contains("members-only"));
+        let unplayable_err = playability_error(&unplayable_status);
+        assert_eq!(unplayable_err.code_str(), "youtubeUnplayable");
+        assert!(unplayable_err.to_string().contains("members-only"));
 
         let offline = json!({
             "playabilityStatus": {
@@ -2188,7 +2393,9 @@ mod tests {
             offline_status,
             PlayabilityStatus::LiveStreamOffline(Some("Premieres in 2 hours".into()))
         );
-        assert!(format_playability_error(&offline_status).contains("Premieres in 2 hours"));
+        let offline_err = playability_error(&offline_status);
+        assert_eq!(offline_err.code_str(), "youtubeLiveOffline");
+        assert!(offline_err.to_string().contains("Premieres in 2 hours"));
 
         let error = json!({
             "playabilityStatus": {
@@ -2201,7 +2408,14 @@ mod tests {
             err_status,
             PlayabilityStatus::Error(Some("Video unavailable".into()))
         );
-        assert!(format_playability_error(&err_status).contains("Video unavailable"));
+        let unavailable_err = playability_error(&err_status);
+        assert_eq!(unavailable_err.code_str(), "youtubeUnavailable");
+        assert!(unavailable_err.to_string().contains("Video unavailable"));
+
+        let no_reason = PlayabilityStatus::LoginRequired(None);
+        let no_reason_err = playability_error(&no_reason);
+        assert_eq!(no_reason_err.code_str(), "youtubeSignInRequired");
+        assert_eq!(no_reason_err.to_string(), "youtubeSignInRequired");
     }
 
     #[test]
@@ -2315,8 +2529,8 @@ mod tests {
             Some("https://yt/manual-ja")
         );
 
-        // When only auto original track exists alongside dubbed English manual,
-        // still chooses original audio track (`auto-ja`) when preferred_lang is absent.
+        // Manual captions always beat auto-generated captions, even when the
+        // auto track matches the original audio language.
         let tracks_auto_orig = vec![
             CaptionTrack {
                 base_url: "https://yt/manual-en".into(),
@@ -2334,15 +2548,62 @@ mod tests {
         assert_eq!(
             select_best_track_with_original(&tracks_auto_orig, None, Some("ja"))
                 .map(|t| t.base_url.as_str()),
-            Some("https://yt/auto-ja")
+            Some("https://yt/manual-en")
         );
 
-        // Explicit preferred_lang still overrides original audio language.
+        // A preferred auto track still loses to a manual track in another language.
+        let tracks_auto_pref = vec![
+            CaptionTrack {
+                base_url: "https://yt/auto-en".into(),
+                language_code: "en".into(),
+                is_auto: true,
+                name: Some("English (auto)".into()),
+            },
+            CaptionTrack {
+                base_url: "https://yt/manual-ja".into(),
+                language_code: "ja".into(),
+                is_auto: false,
+                name: Some("Japanese".into()),
+            },
+        ];
+        assert_eq!(
+            select_best_track_with_original(&tracks_auto_pref, Some("en"), Some("ja"))
+                .map(|t| t.base_url.as_str()),
+            Some("https://yt/manual-ja")
+        );
+
+        // Within the manual tier, explicit preferred_lang overrides original audio.
         assert_eq!(
             select_best_track_with_original(&tracks, Some("en"), Some("ja"))
                 .map(|t| t.base_url.as_str()),
             Some("https://yt/manual-en")
         );
+
+        // Across client responses, a better original-audio rank replaces a
+        // weaker default-language guess, but a worse rank never regresses it.
+        let default_en = json!({
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "audioTrack": {
+                        "id": "en-US.1",
+                        "displayName": "English",
+                        "audioIsDefault": true
+                    }
+                }]
+            }
+        });
+        let mut best = extract_original_audio_language_ranked(&default_en);
+        assert_eq!(best.as_ref().map(|(_, lang)| lang.as_str()), Some("en-US"));
+        merge_original_audio_language(
+            &mut best,
+            extract_original_audio_language_ranked(&player_resp),
+        );
+        assert_eq!(best.as_ref().map(|(_, lang)| lang.as_str()), Some("ja"));
+        merge_original_audio_language(
+            &mut best,
+            extract_original_audio_language_ranked(&default_en),
+        );
+        assert_eq!(best.as_ref().map(|(_, lang)| lang.as_str()), Some("ja"));
     }
 
     #[test]
@@ -2374,6 +2635,97 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_webvtt_timestamps_without_panicking() {
+        let vtt = "WEBVTT\n\n\
+            00:00:01.abé --> 00:00:03.000\n\
+            Broken multi-byte fraction\n\n\
+            00:00:01.1２3 --> 00:00:03.000\n\
+            Broken non-ASCII digit\n\n\
+            00:00:05.1234 --> 00:00:07.999\n\
+            Valid cue\n";
+        let cues = parse_vtt_captions(vtt).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_ms, 5_123);
+        assert_eq!(cues[0].dur_ms, 2_876);
+        assert_eq!(cues[0].text, "Valid cue");
+        assert_eq!(parse_vtt_timestamp("00:00:01.abé"), None);
+        assert_eq!(parse_vtt_timestamp("00:00:01.+12"), None);
+    }
+
+    #[test]
+    fn detects_po_token_restricted_urls_including_encoded_forms() {
+        assert!(is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=1&exp=xpe"
+        ));
+        assert!(is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=1&exp=xpe%2Cfoo"
+        ));
+        assert!(is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=1&exp%3Dxpe"
+        ));
+        assert!(is_po_token_restricted_url("not a valid url?exp=xpe"));
+        assert!(is_po_token_restricted_url("not a valid url?exp%3Dxpe"));
+        assert!(!is_po_token_restricted_url(
+            "https://www.youtube.com/api/timedtext?v=1&exp=other"
+        ));
+    }
+
+    #[test]
+    fn redacts_signed_urls_in_logs() {
+        assert_eq!(
+            redact_url_for_log("https://cdn.example.com/hls/seg.vtt?sig=secret&expire=123#frag"),
+            "https://cdn.example.com/hls/seg.vtt"
+        );
+        assert_eq!(
+            redact_url_for_log("not a valid url?exp=xpe"),
+            "not a valid url"
+        );
+    }
+
+    #[test]
+    fn hls_budget_enforces_segment_byte_cue_and_duration_limits() {
+        let mut budget = HlsBudget::new();
+        for _ in 0..MAX_HLS_SEGMENTS {
+            assert!(budget.try_charge_segment());
+        }
+        assert!(budget.exhausted());
+        assert!(!budget.try_charge_segment());
+
+        let mut budget = HlsBudget::new();
+        assert!(budget.charge_bytes(MAX_HLS_BYTES));
+        assert!(budget.exhausted());
+        assert!(!budget.charge_bytes(1));
+
+        let mut budget = HlsBudget::new();
+        for idx in 0..MAX_HLS_CUES {
+            assert!(budget.try_add_cue(&CaptionCue {
+                start_ms: idx as u64,
+                dur_ms: 0,
+                text: "cue".into(),
+            }));
+        }
+        assert!(budget.exhausted());
+        assert!(!budget.try_add_cue(&CaptionCue {
+            start_ms: 0,
+            dur_ms: 0,
+            text: "overflow".into(),
+        }));
+
+        let mut budget = HlsBudget::new();
+        assert!(budget.try_add_cue(&CaptionCue {
+            start_ms: 0,
+            dur_ms: MAX_HLS_DURATION_MS / 2 + 1,
+            text: "first".into(),
+        }));
+        assert!(!budget.try_add_cue(&CaptionCue {
+            start_ms: 0,
+            dur_ms: MAX_HLS_DURATION_MS / 2 + 1,
+            text: "second".into(),
+        }));
+        assert!(budget.exhausted());
+    }
+
+    #[test]
     fn classifies_retryable_http_statuses() {
         assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
         assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
@@ -2389,7 +2741,7 @@ mod tests {
     #[tokio::test]
     async fn innertube_multi_client_fallback_watch_fallback_and_playability_errors() {
         use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         // Scenario 1: ANDROID fails with 500, IOS returns only exp=xpe track,
@@ -2410,9 +2762,7 @@ mod tests {
                 let seen_clients_srv = Arc::clone(&seen_clients_srv);
                 let base_srv = base_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_http_request(&mut stream).await;
                     let first_line = req.lines().next().unwrap_or("");
                     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
@@ -2570,7 +2920,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.code_str(), "other");
+        assert_eq!(err.code_str(), "youtubeSignInRequired");
         assert!(
             err.to_string()
                 .contains("Sign in to confirm you're not a bot"),
@@ -2591,9 +2941,7 @@ mod tests {
                 };
                 let fb_base_srv = fb_base_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_http_request(&mut stream).await;
                     let path = req
                         .lines()
                         .next()
@@ -2645,10 +2993,220 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn innertube_later_client_can_override_default_audio_language_with_original() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _guard = fetch::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+        let seen_clients: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clients_srv = Arc::clone(&seen_clients);
+        let base_srv = base.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_clients_srv = Arc::clone(&seen_clients_srv);
+                let base_srv = base_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut stream).await;
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let (status, ct, body) = if path.starts_with("/youtubei/v1/player") {
+                        let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let parsed: Value = serde_json::from_str(req_body).unwrap_or_default();
+                        let client_name = parsed
+                            .pointer("/context/client/clientName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        seen_clients_srv.lock().unwrap().push(client_name.clone());
+
+                        match client_name.as_str() {
+                            "ANDROID" => (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "playabilityStatus": {"status": "OK"},
+                                    "streamingData": {
+                                        "adaptiveFormats": [{
+                                            "audioTrack": {
+                                                "id": "en-US.1",
+                                                "displayName": "English",
+                                                "audioIsDefault": true
+                                            }
+                                        }]
+                                    },
+                                    "captions": {
+                                        "playerCaptionsTracklistRenderer": {"captionTracks": []}
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            "IOS" => (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "playabilityStatus": {"status": "OK"},
+                                    "streamingData": {
+                                        "adaptiveFormats": [{
+                                            "audioTrack": {
+                                                "id": "ja.4",
+                                                "displayName": "Japanese original",
+                                                "isAutoDubbed": false
+                                            }
+                                        }]
+                                    },
+                                    "captions": {
+                                        "playerCaptionsTracklistRenderer": {
+                                            "captionTracks": [
+                                                {
+                                                    "baseUrl": format!("{base_srv}/timedtext?lang=en"),
+                                                    "languageCode": "en",
+                                                    "vssId": ".en"
+                                                },
+                                                {
+                                                    "baseUrl": format!("{base_srv}/timedtext?lang=ja"),
+                                                    "languageCode": "ja",
+                                                    "vssId": ".ja"
+                                                }
+                                            ]
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            _ => ("500 Internal Server Error", "text/plain", "unexpected".to_string()),
+                        }
+                    } else if path.contains("lang=ja") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"原声日文字幕"}]}]}"#
+                                .to_string(),
+                        )
+                    } else if path.contains("lang=en") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Dubbed English"}]}]}"#
+                                .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", "not found".to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = fetch::build_client(10, "none");
+        let (html, _) = fetch_and_extract_transcript_with_endpoints(
+            &http,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            None,
+            &format!("{base}/youtubei/v1/player?prettyPrint=false"),
+            Some(&format!("{base}/watch?v=dQw4w9WgXcQ&hl=en")),
+            1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*seen_clients.lock().unwrap(), vec!["ANDROID", "IOS"]);
+        assert!(html.contains("原声日文字幕"), "{html}");
+        assert!(!html.contains("Dubbed English"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn nested_hls_playlists_share_global_fetch_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _guard = fetch::allow_test_loopback_addr(addr);
+        let base = format!("http://{addr}");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_srv = Arc::clone(&requests);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests_srv = Arc::clone(&requests_srv);
+                tokio::spawn(async move {
+                    requests_srv.fetch_add(1, Ordering::SeqCst);
+                    let req = read_http_request(&mut stream).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, ct, body) = if let Some(rest) = path.strip_prefix("/hls/nested_") {
+                        let idx = rest.trim_end_matches(".m3u8");
+                        let mut playlist = String::from("#EXTM3U\n");
+                        for seg in 0..20 {
+                            playlist.push_str(&format!("#EXTINF:5.0,\nseg_{idx}_{seg}.vtt\n"));
+                        }
+                        ("200 OK", "application/vnd.apple.mpegurl", playlist)
+                    } else if path.starts_with("/hls/seg_") {
+                        ("200 OK", "text/vtt", "WEBVTT\n\n".to_string())
+                    } else {
+                        ("404 Not Found", "text/plain", "not found".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut root = String::from("#EXTM3U\n");
+        for idx in 0..10 {
+            root.push_str(&format!("#EXTINF:5.0,\nnested_{idx}.m3u8\n"));
+        }
+
+        let http = fetch::build_client(10, "none");
+        let mut budget = HlsBudget::new();
+        let cues = fetch_hls_vtt_cues(
+            &http,
+            &format!("{base}/hls/root.m3u8"),
+            &root,
+            1,
+            0,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+
+        assert!(cues.is_empty());
+        assert!(budget.exhausted());
+        assert_eq!(budget.segments_fetched, MAX_HLS_SEGMENTS);
+        assert_eq!(requests.load(Ordering::SeqCst), MAX_HLS_SEGMENTS);
+        assert!(requests.load(Ordering::SeqCst) < 10 * 20);
+    }
+
+    #[tokio::test]
     async fn fetch_track_cues_retries_on_429_5xx_empty_and_parses_hls_vtt() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2673,9 +3231,7 @@ mod tests {
                 let raw_hits_srv = Arc::clone(&raw_hits_srv);
                 let seg1_hits_srv = Arc::clone(&seg1_hits_srv);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_http_request(&mut stream).await;
                     let path = req
                         .lines()
                         .next()
