@@ -238,10 +238,11 @@ async function bootApp(options?: {
 
   let failStarred = false;
   let deferStarred: (() => void) | null = null;
-  let deferLoadMore: (() => void) | null = null;
+  const deferLoadMore: Array<() => void> = [];
   let failLoadMore = false;
   let holdStarred = false;
   let holdLoadMore = false;
+  let bootstrapRequests = 0;
   const starredArticles = options?.starredArticles ?? [
     {
       ...baseArticles[2],
@@ -263,6 +264,7 @@ async function bootApp(options?: {
         });
       }
       if (url.includes("/api/bootstrap")) {
+        bootstrapRequests += 1;
         return new Response(
           JSON.stringify({
             revision: 1,
@@ -312,7 +314,7 @@ async function bootApp(options?: {
         if (offset > 0) {
           if (holdLoadMore) {
             await new Promise<void>((res) => {
-              deferLoadMore = res;
+              deferLoadMore.push(res);
             });
           }
           if (failLoadMore) {
@@ -450,6 +452,8 @@ async function bootApp(options?: {
   return {
     history,
     audio,
+    bootstrapRequests: () => bootstrapRequests,
+    pendingLoadMore: () => deferLoadMore.length,
     setAudioReadyState(v: number) {
       audioReadyState = v;
     },
@@ -471,8 +475,7 @@ async function bootApp(options?: {
       failLoadMore = v;
     },
     releaseLoadMore() {
-      const fn = deferLoadMore;
-      deferLoadMore = null;
+      const fn = deferLoadMore.shift();
       fn?.();
     },
   };
@@ -651,6 +654,114 @@ describe("mobile-web overlay navigation, list switching, and mini-player feedbac
     await flushMicrotasks();
     expect(listEl.dataset.mode).toBe("list");
     expect(listEl.textContent).toContain("Starred Gem");
+  });
+
+  it("clears stale cards when a bootstrap invalidation precedes a category switch", async () => {
+    const app = await bootApp();
+    const listEl = document.getElementById("article-list")!;
+    expect(listEl.querySelectorAll(".article-card").length).toBe(3);
+
+    // Reading an article refreshes bootstrap, invalidating the loaded list.
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks();
+    const bootstrapBefore = app.bootstrapRequests();
+    document.getElementById("reader-read-btn")!.click();
+    await flushMicrotasks();
+    expect(app.bootstrapRequests()).toBeGreaterThan(bootstrapBefore);
+    document.getElementById("back-btn")!.click();
+    await flushMicrotasks();
+
+    app.setHoldStarred(true);
+    (document.querySelector('[data-kind="starred"]') as HTMLElement).click();
+    await flushMicrotasks(5);
+
+    // The query change must clear the old cards even though bootstrap just
+    // refreshed and invalidated the list cache.
+    expect(listEl.dataset.mode).toBe("skeleton");
+    expect(listEl.querySelectorAll(".article-card").length).toBe(0);
+
+    app.releaseStarred();
+    await flushMicrotasks();
+    expect(listEl.dataset.mode).toBe("list");
+    expect(listEl.textContent).toContain("Starred Gem");
+  });
+
+  it("clears stale cards and shows retry when an invalidated category switch fails", async () => {
+    const app = await bootApp();
+    const listEl = document.getElementById("article-list")!;
+    expect(listEl.querySelectorAll(".article-card").length).toBe(3);
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks();
+    document.getElementById("reader-read-btn")!.click();
+    await flushMicrotasks();
+    document.getElementById("back-btn")!.click();
+    await flushMicrotasks();
+
+    app.setHoldStarred(true);
+    app.setFailStarred(true);
+    (document.querySelector('[data-kind="starred"]') as HTMLElement).click();
+    await flushMicrotasks(5);
+    expect(listEl.dataset.mode).toBe("skeleton");
+    expect(listEl.querySelectorAll(".article-card").length).toBe(0);
+
+    app.releaseStarred();
+    await flushMicrotasks();
+    expect(listEl.dataset.mode).toBe("error");
+    expect(listEl.querySelectorAll(".article-card").length).toBe(0);
+    expect(document.getElementById("list-retry-btn")).not.toBeNull();
+  });
+
+  it("keeps the new load-more busy when a stale load-more resolves late", async () => {
+    const app = await bootApp({ pageSizeArticles: 80 });
+    const listEl = document.getElementById("article-list")!;
+    const firstMore = document.getElementById(
+      "load-more-btn",
+    ) as HTMLButtonElement;
+    expect(firstMore.disabled).toBe(false);
+
+    app.setHoldLoadMore(true);
+    firstMore.click();
+    await flushMicrotasks(5);
+    expect(app.pendingLoadMore()).toBe(1);
+    expect(firstMore.disabled).toBe(true);
+    expect(firstMore.getAttribute("aria-busy")).toBe("true");
+
+    // Switch categories while the old load-more is pending, then start a new
+    // load-more for the new list.
+    (document.querySelector('[data-kind="readLater"]') as HTMLElement).click();
+    await flushMicrotasks();
+    const secondMore = document.getElementById(
+      "load-more-btn",
+    ) as HTMLButtonElement;
+    expect(secondMore.disabled).toBe(false);
+    secondMore.click();
+    await flushMicrotasks(5);
+    expect(app.pendingLoadMore()).toBe(2);
+    expect(secondMore.disabled).toBe(true);
+    expect(secondMore.getAttribute("aria-busy")).toBe("true");
+
+    // The old request resolves first; it must not clear the new request's
+    // busy state or allow a duplicate load-more.
+    app.releaseLoadMore();
+    await flushMicrotasks();
+    expect(app.pendingLoadMore()).toBe(1);
+    expect(secondMore.disabled).toBe(true);
+    expect(secondMore.getAttribute("aria-busy")).toBe("true");
+    expect(listEl.querySelectorAll(".article-card").length).toBe(40);
+
+    app.releaseLoadMore();
+    await flushMicrotasks();
+    const settledMore = document.getElementById(
+      "load-more-btn",
+    ) as HTMLButtonElement;
+    expect(settledMore.disabled).toBe(false);
+    expect(settledMore.getAttribute("aria-busy")).toBeNull();
+    expect(listEl.querySelectorAll(".article-card").length).toBe(80);
   });
 
   it("marks #load-more-btn disabled and aria-busy while loading more and resets after completion", async () => {

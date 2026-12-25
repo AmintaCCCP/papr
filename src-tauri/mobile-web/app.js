@@ -704,6 +704,7 @@
   }
   let bootstrapEtag = null;
   let lastLoadedQueryKey = null;
+  let bootstrapInvalidated = false;
   let syncInFlight = null;
   let lastSyncAt = 0;
   const VISIBILITY_SYNC_COOLDOWN_MS = 5000;
@@ -4058,7 +4059,7 @@
       // was last loaded. A matching query key alone no longer proves the
       // loaded rows are current (e.g. a local read mutation refreshes
       // bootstrap directly, then the next poll is a 304): force a list reload.
-      lastLoadedQueryKey = null;
+      bootstrapInvalidated = true;
       const data = res.data || {};
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];
@@ -4142,8 +4143,7 @@
     if (!reset && loadingMore) return false;
     const seq = reset ? ++listSeq : listSeq;
     const queryKey = currentQueryKey();
-    const isQuerySwitch =
-      reset && lastLoadedQueryKey !== null && queryKey !== lastLoadedQueryKey;
+    const isQuerySwitch = reset && queryKey !== lastLoadedQueryKey;
     if (reset) {
       loadingMore = false;
       state.loadingList = true;
@@ -4174,6 +4174,7 @@
         const prevScroll = $("article-list").scrollTop;
         state.articles = rows;
         lastLoadedQueryKey = queryKey;
+        bootstrapInvalidated = false;
         $("article-list").scrollTop = preserveScroll ? prevScroll : 0;
       } else {
         const seen = new Set(state.articles.map((a) => a.id));
@@ -4206,10 +4207,12 @@
       }
       return false;
     } finally {
-      if (seq === listSeq) state.loadingList = false;
-      if (!reset) {
+      if (seq === listSeq) {
+        state.loadingList = false;
+      }
+      if (seq === listSeq && !reset) {
         loadingMore = false;
-        if (seq === listSeq) renderArticleList();
+        renderArticleList();
       }
     }
   }
@@ -5332,7 +5335,8 @@
         const queryUnchanged =
           lastLoadedQueryKey !== null &&
           lastLoadedQueryKey === currentQueryKey() &&
-          !state.listError;
+          !state.listError &&
+          !bootstrapInvalidated;
         if (boot.ok && boot.notModified && queryUnchanged) {
           lastSyncAt = Date.now();
           if (!silent) showToast(tr("synced"));
@@ -5367,7 +5371,8 @@
       const queryUnchanged =
         lastLoadedQueryKey !== null &&
         lastLoadedQueryKey === currentQueryKey() &&
-        !state.listError;
+        !state.listError &&
+        !bootstrapInvalidated;
       if (!boot.notModified || !queryUnchanged) {
         await loadArticles(true, state.articles.length > 0, true);
       }
