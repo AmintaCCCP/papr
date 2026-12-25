@@ -507,7 +507,7 @@ describe("SettingsDialog hardening", () => {
     const editBtn = await view.findByRole("button", { name: "Edit" });
     expect(editBtn.getAttribute("title")).toBe("Edit");
 
-    // CustomEditor shows inline validation reasons when required fields are missing
+    // CustomEditor defers validation alert on initial open and shows reasons on submit attempt
     fireEvent.click(
       view.getByRole("button", {
         name: i18n.t("settings.integrations.addCustom"),
@@ -515,6 +515,8 @@ describe("SettingsDialog hardening", () => {
     );
     const editor = view.container.querySelector(".integ-editor") as HTMLElement;
     expect(editor).toBeTruthy();
+    expect(within(editor).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(editor).getByRole("button", { name: "Save" }));
     const alert = await within(editor).findByRole("alert");
     expect(alert.textContent).toContain("Name is required");
     expect(alert.textContent).toContain("Webhook URL is required");

@@ -72,6 +72,10 @@
   --card-py: 10px;
   --card-gap: 10px;
   --target-min: 24px;
+  --focus-ring: var(--accent);
+  --focus-ring-width: 2px;
+  --overlay-bottom-inset: 0px;
+  --toast-bottom-inset: 0px;
 
   /* shared control radii & segmented-track tokens */
   --radius-xs: 4px;
@@ -627,7 +631,8 @@ button {
   background: var(--accent);
 }
 .resize-handle:focus-visible {
-  outline: none;
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 [data-reduce-motion="true"] .resize-handle,
 [data-reduce-motion="true"] .resize-handle::after {
@@ -1139,6 +1144,14 @@ button {
   overflow-y: auto;
   scrollbar-gutter: stable both-edges;
   padding: 4px 2px;
+  scroll-padding-bottom: calc(
+    var(--overlay-bottom-inset) +
+    var(--toast-bottom-inset) +
+    12px
+  );
+}
+.list-scroll.has-bulk-bar {
+  --overlay-bottom-inset: 116px;
 }
 
 .art {
@@ -1508,9 +1521,22 @@ button.art:focus-visible {
   position: relative;
   flex: 1;
   overflow-y: auto;
+  scroll-padding-bottom: calc(
+    var(--overlay-bottom-inset) +
+    var(--toast-bottom-inset) +
+    16px
+  );
+}
+.reader-scroll.has-back-to-top,
+.reader-scroll.has-podcast-follow {
+  --overlay-bottom-inset: 64px;
+}
+.reader-scroll.has-back-to-top.has-podcast-follow {
+  --overlay-bottom-inset: 112px;
 }
 .reader-scroll.has-yt-docked {
   contain: none;
+  --overlay-bottom-inset: 220px;
 }
 
 .reader-outline {
@@ -2282,8 +2308,9 @@ button.art:focus-visible {
   font-size: 12.5px;
   font-family: var(--ui);
 }
-.reader-typo-custom-input:focus {
-  outline: none;
+.reader-typo-custom-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .custom-font-picker {
   display: flex;
@@ -2336,8 +2363,9 @@ button.art:focus-visible {
   font-size: 12.5px;
   font-family: var(--ui);
 }
-.custom-font-manual-input:focus {
-  outline: none;
+.custom-font-manual-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .custom-font-clear,
 .custom-font-toggle {
@@ -2636,7 +2664,10 @@ button.art:focus-visible {
 .reader-yt-mini-btn:focus-visible {
   background: var(--hover);
   color: var(--ink);
-  outline: none;
+}
+.reader-yt-mini-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 .reader-yt-frame {
   display: block;
@@ -2777,7 +2808,10 @@ button.art:focus-visible {
 .reader-yt-bar-action:focus-visible:not(:disabled) {
   color: var(--ink);
   background: var(--hover);
-  outline: none;
+}
+.reader-yt-bar-action:focus-visible:not(:disabled) {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 .reader-yt-bar--idle .reader-yt-bar-action:hover:not(:disabled),
 .reader-yt-bar--idle .reader-yt-bar-action:focus-visible:not(:disabled),
@@ -2858,7 +2892,10 @@ button.art:focus-visible {
 .article-body .yt-ts:focus-visible {
   color: var(--accent);
   background: var(--accent-soft);
-  outline: none;
+}
+.article-body .yt-ts:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .article-body .yt-cue.is-active .yt-ts,
 .article-body .yt-ts.is-active {
@@ -3437,7 +3474,10 @@ button.art:focus-visible {
   padding: 7px 10px;
   font-size: 12px;
   color: var(--ink);
-  outline: none;
+}
+.ai-ctx-picker-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 .ai-ctx-picker-list {
   max-height: 150px;
@@ -4229,8 +4269,11 @@ button.art:focus-visible {
   overflow-y: auto;
 }
 .ai-chat-composer textarea:focus {
-  outline: none;
   border-color: var(--accent);
+}
+.ai-chat-composer textarea:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .ai-chat-composer textarea::placeholder {
   color: var(--muted-2);
@@ -4411,6 +4454,9 @@ button.art:focus-visible {
   color: var(--muted);
   flex-shrink: 0;
 }
+.cp-input:focus-within {
+  box-shadow: inset 0 -2px 0 0 var(--focus-ring);
+}
 .cp-input input {
   flex: 1;
   background: transparent;
@@ -4558,7 +4604,10 @@ button.art:focus-visible {
 .ctx-item:focus-visible {
   background: var(--selected);
   color: var(--ink);
-  outline: none;
+}
+.ctx-item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 .ctx-item .ctx-ico {
   color: var(--muted);
@@ -4586,20 +4635,22 @@ button.art:focus-visible {
   padding: 7px 10px;
 }
 .ctx-swatch {
-  width: 18px;
-  height: 18px;
+  position: relative;
+  width: var(--target-min);
+  height: var(--target-min);
+  padding: 3px;
+  background-clip: content-box;
   border-radius: 50%;
   border: 0;
-  padding: 0;
   cursor: pointer;
-  outline: 1.5px solid transparent;
-  outline-offset: 2px;
+  outline: 2px solid transparent;
+  outline-offset: 1px;
 }
 .ctx-swatch.on {
   outline-color: var(--ink-2);
 }
 .ctx-swatch:focus-visible {
-  outline-color: var(--accent);
+  outline-color: var(--focus-ring);
 }
 
 /* ====== Hover preview ====== */
@@ -4612,7 +4663,6 @@ button.art:focus-visible {
   border-radius: 12px;
   box-shadow: var(--shadow-pop);
   padding: 16px 18px;
-  pointer-events: none;
   animation: cp-pop 0.15s ease;
 }
 .hover-preview .hp-feed {
@@ -4925,15 +4975,18 @@ button.art:focus-visible {
 .settings-filter-input {
   width: 100%;
   height: 30px;
-  padding: 0 26px 0 10px;
+  padding: 0 30px 0 10px;
   border-radius: 7px;
   border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   font-family: inherit;
   font-size: 12.5px;
-  outline: none;
   transition: border-color 0.12s;
+}
+.settings-filter-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .settings-filter-input::placeholder {
   color: var(--muted);
@@ -5185,6 +5238,12 @@ button.art:focus-visible {
   border: 0;
   cursor: pointer;
   transition: background 0.15s;
+}
+.s-toggle::after {
+  content: "";
+  position: absolute;
+  inset: -2px 0;
+  min-height: var(--target-min);
 }
 .s-toggle::before {
   content: "";
@@ -5718,8 +5777,11 @@ button.art:focus-visible {
   box-sizing: border-box;
 }
 .s-css-textarea:focus {
-  outline: none;
   border-color: var(--accent);
+}
+.s-css-textarea:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .s-css-textarea-invalid {
   border-color: var(--danger);
@@ -6103,28 +6165,91 @@ svg.spinning {
 .lightbox-next {
   right: 18px;
 }
-.lightbox-counter {
+.lightbox-controls {
   position: absolute;
-  bottom: 20px;
+  bottom: 18px;
   left: 50%;
   transform: translateX(-50%);
-  color: rgba(255, 255, 255, 0.85);
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(8px);
+}
+.lightbox-ctrl-btn {
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  background: rgba(0, 0, 0, 0.4);
-  padding: 4px 12px;
-  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.lightbox-ctrl-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+.lightbox-ctrl-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--on-solid);
+  outline-offset: 1px;
+}
+.lightbox-ctrl-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.lightbox-ctrl-pct {
+  min-width: 46px;
+}
+.lightbox-ctrl-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.24);
+  margin: 0 2px;
+}
+.lightbox-counter {
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 6px;
+  white-space: nowrap;
 }
 .lightbox-hint {
   position: absolute;
-  bottom: 54px;
+  bottom: 60px;
   left: 50%;
   transform: translateX(-50%);
-  color: rgba(255, 255, 255, 0.5);
+  color: rgba(255, 255, 255, 0.55);
   font-size: 12px;
   white-space: nowrap;
   pointer-events: none;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+.reader-img-trigger {
+  display: inline-block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+  max-width: 100%;
+  border-radius: var(--radius-md);
+}
+.reader-img-trigger:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+mark[data-hl]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+  border-radius: 2px;
 }
 :root[data-reduce-motion="true"] .lightbox {
   animation: none;
@@ -6270,7 +6395,6 @@ svg.spinning {
   padding: 0 11px;
   font-family: var(--ui);
   font-size: 13.5px;
-  outline: 0;
   margin-bottom: 10px;
 }
 .modal-input:focus {
@@ -6278,6 +6402,7 @@ svg.spinning {
 }
 .modal-input:focus-visible {
   outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .modal-error {
   font-size: 12px;
@@ -6533,6 +6658,10 @@ svg.spinning {
 }
 .explore-search:focus-within {
   border-color: var(--accent);
+}
+.explore-search:focus-within {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .explore-search input {
   flex: 1;
@@ -7654,8 +7783,11 @@ svg.spinning {
   font-family: inherit;
   font-size: 12.5px;
   color: var(--ink);
-  outline: 0;
   box-sizing: border-box;
+}
+.rsshub-field input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .rsshub-field input:focus {
   border-color: var(--accent);
@@ -7696,7 +7828,10 @@ svg.spinning {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--ink);
-  outline: 0;
+}
+.rsshub-env-row input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .rsshub-env-row input:focus {
   border-color: var(--accent);
@@ -7737,8 +7872,11 @@ svg.spinning {
   border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 5px 10px;
-  outline: 0;
   width: 220px;
+}
+.s-text-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .s-text-input:focus {
   border-color: var(--accent);
@@ -8099,7 +8237,10 @@ svg.spinning {
 .tag-picker-row:hover,
 .tag-picker-row:focus-visible {
   background: var(--hover);
-  outline: none;
+}
+.tag-picker-row:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 .tag-picker-row.on {
   color: var(--ink);
@@ -8135,7 +8276,10 @@ svg.spinning {
   padding: 5px 8px;
   background: var(--panel);
   color: var(--ink);
-  outline: none;
+}
+.tag-picker-create input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .tag-picker-create input:focus {
   border-color: var(--accent);
@@ -8452,6 +8596,10 @@ svg.spinning {
   font-family: var(--ui);
   font-size: 12.5px;
   outline: none;
+}
+.podcast-transcript-search:focus-within {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .podcast-transcript-search-count {
   font-family: var(--mono);
@@ -8949,7 +9097,10 @@ svg.spinning {
   padding: 8px 10px;
   background: var(--paper);
   color: var(--ink);
-  outline: none;
+}
+.rule-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .rule-input:focus {
   border-color: var(--accent);
@@ -9345,14 +9496,16 @@ svg.spinning {
 }
 
 .hl-swatch {
-  width: 19px;
-  height: 19px;
+  position: relative;
+  width: var(--target-min);
+  height: var(--target-min);
+  padding: 2.5px;
+  background-clip: content-box;
   border-radius: 50%;
   border: 0;
-  padding: 0;
   cursor: pointer;
-  outline: 1.5px solid transparent;
-  outline-offset: 2px;
+  outline: 2px solid transparent;
+  outline-offset: 1px;
   transition: transform 0.1s ease;
 }
 .hl-swatch:hover {
@@ -9599,7 +9752,8 @@ svg.spinning {
   color: var(--ink);
 }
 .hl-note-input:focus-visible {
-  outline: none;
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 .hl-popover-actions {
@@ -11843,8 +11997,9 @@ svg.spinning {
 .welcome-input::placeholder {
   color: var(--muted-2);
 }
-.welcome-input:focus {
-  outline: none;
+.welcome-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
   border-color: var(--ink-2);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -12418,6 +12573,10 @@ svg.spinning {
 .hl-lib-search:focus-within {
   border-color: var(--accent);
   color: var(--ink);
+}
+.hl-lib-search:focus-within {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 .hl-lib-search input {
   flex: 1 1 auto;
@@ -14984,5 +15143,25 @@ mark.hl-mark-pulse {
     letter-spacing: 0.04em;
     break-after: avoid;
     page-break-after: avoid;
+  }
+}
+
+/* ====== Global keyboard focus baseline (WCAG 2.4.7 / 1.4.11) ====== */
+:where(
+  button,
+  [href],
+  input,
+  select,
+  textarea,
+  summary,
+  [tabindex]:not([tabindex="-1"])
+):focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  :root {
+    --focus-ring: Highlight;
   }
 }

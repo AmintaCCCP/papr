@@ -370,7 +370,8 @@
     "actionToggleOutline": "Toggle article outline",
     "actionToggleTypography": "Reader typography",
     "actionToggleTranslate": "Toggle translation / bilingual",
-    "actionKeyboardShortcuts": "Keyboard shortcuts"
+    "actionKeyboardShortcuts": "Keyboard shortcuts",
+    "dialogLabel": "Command palette"
   },
   "ai": {
     "title": "AI Assistant",
@@ -699,7 +700,17 @@
     "aiRegenerate": "Regenerate summary",
     "relatedTitle": "Related in Your Library",
     "relatedRefresh": "Toggle",
-    "relatedSimilarity": "Similarity {{pct}}%"
+    "relatedSimilarity": "Similarity {{pct}}%",
+    "openImage": "View image",
+    "openImageWithAlt": "View image: {{alt}}",
+    "lightboxLabel": "Image viewer",
+    "lightboxZoomIn": "Zoom in",
+    "lightboxZoomOut": "Zoom out",
+    "lightboxZoomReset": "Reset zoom",
+    "lightboxPanUp": "Pan up",
+    "lightboxPanDown": "Pan down",
+    "lightboxPanLeft": "Pan left",
+    "lightboxPanRight": "Pan right"
   },
   "settings": {
     "title": "Settings",
@@ -1073,7 +1084,9 @@
         "eq": "equals",
         "not_eq": "does not equal",
         "regex": "matches regex"
-      }
+      },
+      "conditionFieldLabel": "Condition field",
+      "conditionOperatorLabel": "Condition operator"
     },
     "sync": {
       "mobileWebTitle": "Mobile Web Service",
@@ -1345,7 +1358,8 @@
         "date": "Date",
         "select": "Select",
         "multi_select": "Multi-select"
-      }
+      },
+      "bodyLabel": "Request body template"
     },
     "parsers": {
       "title": "Built-in parsers",
@@ -2191,7 +2205,8 @@
     "intervalDays": "{{count}}d",
     "intervalMonths": "{{count}}mo",
     "intervalYears": "{{count}}y",
-    "exportAnkiDoneWithDuplicatesPlural": "Exported {{added}} cards to Anki ({{duplicates}} duplicates skipped)"
+    "exportAnkiDoneWithDuplicatesPlural": "Exported {{added}} cards to Anki ({{duplicates}} duplicates skipped)",
+    "markAriaLabel": "Highlight: {{quote}}"
   },
   "update": {
     "available": "Update available — v{{version}}",

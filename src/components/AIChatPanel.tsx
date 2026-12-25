@@ -977,6 +977,7 @@ function AIChatPanel({
           <input
             type="text"
             className="ai-ctx-picker-input"
+            aria-label={t("ai.searchContextPlaceholder")}
             value={pickerFilter}
             onChange={(e) => setPickerFilter(e.target.value)}
             placeholder={t("ai.searchContextPlaceholder")}

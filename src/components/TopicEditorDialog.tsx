@@ -478,6 +478,7 @@ export default function TopicEditorDialog({
                 <div className="topic-tag-search">
                   <input
                     className="s-text-input"
+                    aria-label={t("topics.seedTagsSearchPlaceholder")}
                     value={tagSearch}
                     placeholder={t("topics.seedTagsSearchPlaceholder")}
                     role="combobox"
