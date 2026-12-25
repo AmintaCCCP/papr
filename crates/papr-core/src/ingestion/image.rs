@@ -190,13 +190,8 @@ pub async fn fetch_public_image_bytes_with_client(
             }
             let mut resp = req.send().await.map_err(map_image_send_err)?;
 
-            if resp.status().is_redirection() {
-                let loc = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            if super::fetch::is_redirect_status(resp.status()) {
+                let loc = super::fetch::extract_redirect_location(resp.headers())
                     .ok_or_else(|| AppError::other("Redirect missing Location"))?;
                 let next_raw = current
                     .join(loc)
@@ -662,6 +657,142 @@ mod tests {
         .expect_err("redirect to loopback via proxy must be blocked");
         assert_eq!(err.code_str(), "badImageUrl", "got: {err:?}");
         assert!(err.to_string().contains("Private IP"), "got: {err}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_public_image_bytes_handles_non_redirect_3xx_and_location_edge_cases() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        match req.uri().path() {
+                            "/r304" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r300" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::MULTIPLE_CHOICES)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r305" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::USE_PROXY)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302-missing" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302-tab" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(
+                                        header::LOCATION,
+                                        header::HeaderValue::from_bytes(b"/img/\tbad.png").unwrap(),
+                                    )
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/r302-trimmed-utf8" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(
+                                        header::HeaderName::from_static("location"),
+                                        header::HeaderValue::from_bytes(
+                                            "  /img/图片.png  ".as_bytes(),
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                            "/img/%E5%9B%BE%E7%89%87.png" => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "image/png")
+                                    .body(Full::new(Bytes::from_static(b"TRIM_UTF8_OK")))
+                                    .unwrap(),
+                            ),
+                            _ => Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            ),
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .cookie_store(false)
+            .dns_resolver(Arc::new(LoopbackTestResolver { addr }))
+            .build()
+            .unwrap();
+        let base = format!("http://img.example.test:{}", addr.port());
+
+        // Non-redirect 3xx / 304 report HTTP status instead of "Redirect missing Location".
+        for (path, expected_substr) in [
+            ("/r304", "HTTP 304"),
+            ("/r300", "HTTP 300"),
+            ("/r305", "HTTP 305"),
+        ] {
+            let err = fetch_public_image_bytes_with_client(&client, &format!("{base}{path}"), None)
+                .await
+                .expect_err(&format!("{path} must fail as non-2xx"))
+                .to_string();
+            assert!(
+                err.contains(expected_substr),
+                "expected {expected_substr} for {path}, got: {err}"
+            );
+            assert!(
+                !err.contains("missing Location"),
+                "{path} must not fail as missing Location: {err}"
+            );
+        }
+
+        // 302 missing Location or containing control char rejects cleanly.
+        for path in ["/r302-missing", "/r302-tab"] {
+            let err = fetch_public_image_bytes_with_client(&client, &format!("{base}{path}"), None)
+                .await
+                .expect_err(&format!("{path} must fail"))
+                .to_string();
+            assert!(
+                err.contains("Redirect missing Location"),
+                "unexpected error for {path}: {err}"
+            );
+        }
+
+        // Lowercase, padded UTF-8 Location header succeeds.
+        let bytes = fetch_public_image_bytes_with_client(
+            &client,
+            &format!("{base}/r302-trimmed-utf8"),
+            None,
+        )
+        .await
+        .expect("trimmed lowercase UTF-8 Location should succeed");
+        assert_eq!(bytes, b"TRIM_UTF8_OK");
 
         server.abort();
     }

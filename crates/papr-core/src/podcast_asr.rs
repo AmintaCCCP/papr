@@ -812,11 +812,8 @@ async fn send_asr_validated_request(
             (parsed, resp)
         };
 
-        if resp.status().is_redirection() {
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+        if crate::ingestion::fetch::is_redirect_status(resp.status()) {
+            let loc = crate::ingestion::fetch::extract_redirect_location(resp.headers())
                 .ok_or_else(|| "redirect missing Location header".to_string())?;
             let next = parsed
                 .join(loc)
@@ -4230,6 +4227,114 @@ mod tests {
             0,
             "loopback listener must receive 0 hits"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_asr_validated_request_handles_non_redirect_3xx_and_location_edge_cases() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let path = req.split_whitespace().nth(1).unwrap_or_default();
+                    let resp = match path {
+                        "/r304" => {
+                            "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "/r300" => {
+                            "HTTP/1.1 300 Multiple Choices\r\nContent-Length: 7\r\nConnection: close\r\n\r\nchoices"
+                                .to_string()
+                        }
+                        "/r302-missing" => {
+                            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "/r302-tab" => {
+                            "HTTP/1.1 302 Found\r\nLocation: /models/\tbad.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "/r302-trimmed-utf8" => {
+                            "HTTP/1.1 302 Found\r\nlocation:   /models/模型.bin  \r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "/models/%E6%A8%A1%E5%9E%8B.bin" => {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nutf8-ok"
+                                .to_string()
+                        }
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = build_asr_download_client("none");
+        let base = format!("http://{addr}");
+
+        // 304 and 300 without Location return Ok(resp) cleanly instead of missing-Location error.
+        let r304 = send_asr_validated_request(
+            &client,
+            reqwest::Method::GET,
+            &format!("{base}/r304"),
+            None,
+            true,
+        )
+        .await
+        .expect("304 without Location must not fail as redirect");
+        assert_eq!(r304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        let r300 = send_asr_validated_request(
+            &client,
+            reqwest::Method::GET,
+            &format!("{base}/r300"),
+            None,
+            true,
+        )
+        .await
+        .expect("300 without Location must not fail as redirect");
+        assert_eq!(r300.status(), reqwest::StatusCode::MULTIPLE_CHOICES);
+
+        // 302 missing Location or containing control char fails cleanly.
+        for path in ["/r302-missing", "/r302-tab"] {
+            let err = send_asr_validated_request(
+                &client,
+                reqwest::Method::GET,
+                &format!("{base}{path}"),
+                None,
+                true,
+            )
+            .await
+            .expect_err(&format!("{path} must fail"));
+            assert!(
+                err.contains("redirect missing Location header"),
+                "unexpected error for {path}: {err}"
+            );
+        }
+
+        // Trimmed lowercase UTF-8 Location header succeeds.
+        let r_utf8 = send_asr_validated_request(
+            &client,
+            reqwest::Method::GET,
+            &format!("{base}/r302-trimmed-utf8"),
+            None,
+            true,
+        )
+        .await
+        .expect("trimmed lowercase UTF-8 Location should succeed");
+        assert_eq!(r_utf8.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_utf8.text().await.unwrap(), "utf8-ok");
+
         server.abort();
     }
 }

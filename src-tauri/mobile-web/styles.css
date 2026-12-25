@@ -1206,6 +1206,19 @@ html.is-standalone .app-shell {
   margin: 12px 0;
 }
 
+/* Feed-embedded <svg> diagrams and math formulas: clamp wide graphics to the
+   mobile viewport and clip overflowing primitives without stretching icons or
+   height-only inline math SVGs. */
+.reader-content svg {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.reader-content svg:not([height]),
+.reader-content svg[width][viewBox] {
+  height: auto;
+}
+
 .reader-content a {
   color: var(--accent);
   text-decoration: underline;

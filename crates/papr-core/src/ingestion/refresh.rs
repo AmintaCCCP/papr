@@ -761,6 +761,16 @@ pub async fn refresh_core(
         })
         .await?;
 
+    // Due work outside the Xiaohongshu leg. An open Xiaohongshu circuit
+    // breaker skips its whole leg; when that leg was the only thing due the
+    // cycle did nothing, and the scheduler must still see an idle tick.
+    let non_xhs_work_due = !feeds.is_empty()
+        || !newsletters.is_empty()
+        || !rsshub_feeds.is_empty()
+        || !html_selector_feeds.is_empty()
+        || !custom_script_feeds.is_empty()
+        || parser_feeds.iter().any(|f| f.1 != parsers::XIAOHONGSHU);
+
     // Nothing due this cycle: emit a no-op Started/Finished and bow out before
     // the heavier tail. The manual refresh (scope All) always runs the pipeline.
     if scope == RefreshScope::Due
@@ -933,17 +943,22 @@ pub async fn refresh_core(
     // messages as articles, alongside the RSS refresh above.
     total_new += poll_newsletters(db, newsletters, dedup, &rules, &mut post_commit_effects).await;
 
-    // Parser feeds: fetch each X timeline through the built-in X parser, same
-    // cadence as the RSS refresh above.
-    total_new += poll_parsers(
+    // Parser feeds: fetch each X / Xiaohongshu / Kuaishou timeline through the
+    // built-in parser, same cadence as the RSS refresh above.
+    let parser_poll = poll_parsers(
         db,
         client,
+        engine,
         parser_feeds,
         dedup,
         &rules,
         &mut post_commit_effects,
     )
     .await;
+    total_new += parser_poll.new_articles;
+    // Only the Xiaohongshu leg was due and an open circuit breaker skipped it.
+    let idle_by_breaker =
+        scope == RefreshScope::Due && parser_poll.xhs_skipped_by_breaker && !non_xhs_work_due;
 
     // rsshub feeds: run each route through the bundled local engine, same
     // cadence as the RSS refresh above.
@@ -1021,7 +1036,7 @@ pub async fn refresh_core(
     });
     Ok(RefreshSummary {
         new_articles: total_new,
-        ran: true,
+        ran: !idle_by_breaker,
         post_commit_effects,
         retention_ran,
     })
@@ -1426,16 +1441,26 @@ async fn poll_newsletters(
 /// trade a little speed for captchas and bans. One feed's failure (expired
 /// cookie, one account gone) is recorded as that feed's `fetch_error` and
 /// does not abort the others.
+/// Outcome of one pass over every parser's feeds.
+#[derive(Debug, Clone, Copy, Default)]
+struct ParserPollOutcome {
+    new_articles: usize,
+    /// The Xiaohongshu circuit breaker skipped its whole leg without polling
+    /// anything (see [`XhsPollOutcome::skipped_by_breaker`]).
+    xhs_skipped_by_breaker: bool,
+}
+
 async fn poll_parsers(
     db: &DbPool,
     client: &reqwest::Client,
+    engine: Option<&EngineManager>,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
     post_effects: &mut Vec<db::PostCommitRuleEffect>,
-) -> usize {
+) -> ParserPollOutcome {
     if feeds.is_empty() {
-        return 0;
+        return ParserPollOutcome::default();
     }
 
     // Group by owning parser. The feeds table is the single source of truth:
@@ -1455,34 +1480,25 @@ async fn poll_parsers(
         }
     }
 
-    let mut total_new = 0usize;
+    let mut outcome = ParserPollOutcome::default();
     if !by_x.is_empty() {
-        total_new += poll_x_feeds(db, client, by_x, dedup, rules, post_effects).await;
+        outcome.new_articles += poll_x_feeds(db, client, by_x, dedup, rules, post_effects).await;
     }
-    // The xiaohongshu / kuaishou legs need the dedicated parser client: the
-    // shared feed client runs a cookie jar that would overwrite their
-    // explicitly-built Cookie headers, and follows redirects their flows must
-    // inspect instead.
-    if !by_xiaohongshu.is_empty() || !by_kuaishou.is_empty() {
+    if !by_xiaohongshu.is_empty() {
+        let xhs =
+            poll_xiaohongshu_feeds(db, engine, by_xiaohongshu, dedup, rules, post_effects).await;
+        outcome.new_articles += xhs.new_articles;
+        outcome.xhs_skipped_by_breaker = xhs.skipped_by_breaker;
+    }
+    // The kuaishou leg needs the dedicated parser client: the shared feed
+    // client runs a cookie jar that would overwrite its explicitly-built
+    // Cookie headers, and follows redirects its flows must inspect instead.
+    if !by_kuaishou.is_empty() {
         let parser_client = db.read(fetch::build_parser_client).await;
-        if !by_xiaohongshu.is_empty() {
-            total_new += poll_xiaohongshu_feeds(
-                db,
-                &parser_client,
-                by_xiaohongshu,
-                dedup,
-                rules,
-                post_effects,
-            )
-            .await;
-        }
-        if !by_kuaishou.is_empty() {
-            total_new +=
-                poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules, post_effects)
-                    .await;
-        }
+        outcome.new_articles +=
+            poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules, post_effects).await;
     }
-    total_new
+    outcome
 }
 
 fn should_migrate_x_feed_title(stored_title: &str, handle: &str) -> bool {
@@ -1817,6 +1833,42 @@ async fn poll_x_feeds(
     total_new
 }
 
+/// Outcome of one Xiaohongshu poll cycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XhsPollOutcome {
+    /// Number of newly inserted articles.
+    pub new_articles: usize,
+    /// The platform circuit breaker skipped the whole cycle without polling
+    /// anything: a refresh that had nothing else due was effectively idle.
+    pub skipped_by_breaker: bool,
+}
+
+/// What a poll cycle may do with respect to the platform circuit breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XhsCyclePlan {
+    /// Breaker closed: poll every feed.
+    Poll,
+    /// Breaker open and its cooldown elapsed: poll exactly one feed as a
+    /// half-open probe. A clean probe closes the breaker; a failed one backs
+    /// off exponentially.
+    Probe,
+    /// Breaker open and still cooling down: poll nothing.
+    Skip,
+}
+
+fn plan_xhs_cycle(
+    state: &xiaohongshu::XhsState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> XhsCyclePlan {
+    if !state.is_circuit_open() {
+        XhsCyclePlan::Poll
+    } else if state.circuit_probe_due(now) {
+        XhsCyclePlan::Probe
+    } else {
+        XhsCyclePlan::Skip
+    }
+}
+
 /// The Xiaohongshu leg: fetch each feed's SSR profile page and ingest the
 /// note cards. Works anonymously; a configured cookie additionally unlocks
 /// note-detail fetches for new notes (full text, media), throttled and
@@ -1828,34 +1880,99 @@ async fn poll_x_feeds(
 /// retry phase of the same cycle.
 async fn poll_xiaohongshu_feeds(
     db: &DbPool,
-    client: &reqwest::Client,
+    engine: Option<&EngineManager>,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
     post_effects: &mut Vec<db::PostCommitRuleEffect>,
-) -> usize {
-    let Some((cookie, mut state)) = db
+) -> XhsPollOutcome {
+    let Some((cookie, fetch_details, max_details, proxy_mode, mut state)) = db
         .read(|conn| {
             let tx = conn.unchecked_transaction().ok();
             let conn = tx.as_deref().unwrap_or(conn);
-            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
+            let settings = parsers::load_settings(conn);
+            if !settings.xiaohongshu.enabled {
                 return None;
             }
+            let cookie = settings
+                .xiaohongshu
+                .cookie
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(String::from);
+            let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
             Some((
-                parsers::cookie_credentials(conn, parsers::XIAOHONGSHU),
+                cookie,
+                settings.xiaohongshu.effective_fetch_details(),
+                settings.xiaohongshu.effective_max_details_per_refresh(),
+                crate::bun_runtime::EngineProxyMode::from_setting(proxy_setting.as_deref()),
                 xiaohongshu::XhsState::load(conn),
             ))
         })
         .await
     else {
-        return 0;
+        return XhsPollOutcome::default();
     };
 
+    // Platform-level circuit breaker: when tripped by risk control or invalid
+    // auth, polling pauses. After a cooldown exactly one feed is polled as a
+    // half-open probe — a clean probe closes the breaker, a failed one backs
+    // off — so nothing shipped has to remember to reset it.
+    let mut plan = plan_xhs_cycle(&state, chrono::Utc::now());
+    if plan == XhsCyclePlan::Skip {
+        log::info!(
+            "xiaohongshu parser: circuit breaker is open; skipping background poll for {} feed(s)",
+            feeds.len()
+        );
+        return XhsPollOutcome {
+            new_articles: 0,
+            skipped_by_breaker: true,
+        };
+    }
+    // A probe polls one feed; `limit` grows to every feed again the moment
+    // the probe closes the breaker.
+    let started_as_probe = plan == XhsCyclePlan::Probe;
+    let mut limit = feeds.len();
+    if started_as_probe {
+        state.begin_circuit_probe(chrono::Utc::now());
+        limit = 1;
+        log::info!("xiaohongshu parser: circuit breaker half-open; probing one feed");
+    }
+
+    let browser_runtime = engine.and_then(EngineManager::browser_runtime_paths);
+    if browser_runtime.is_none() {
+        // Without the browser runtime no request can be made. Say so on every
+        // feed right away: no throttle sleep under the refresh lock, and no
+        // per-feed backoff toward auto-pause for something waiting cannot fix.
+        let feed_ids: Vec<i64> = feeds
+            .iter()
+            .filter(|(_, _, feed_url)| xiaohongshu::profile_id_from_feed_url(feed_url).is_some())
+            .map(|(feed_id, _, _)| *feed_id)
+            .collect();
+        db.write(move |conn| {
+            for feed_id in feed_ids {
+                let _ = db::set_feed_error_without_backoff(
+                    conn,
+                    feed_id,
+                    xiaohongshu::CODE_BROWSER_RUNTIME_MISSING,
+                    crate::models::FeedErrorClass::ParseError,
+                );
+            }
+        })
+        .await;
+        return XhsPollOutcome::default();
+    }
+    let mut tripped_this_run: Option<xiaohongshu::XhsCircuitBreaker> = None;
     let mut total_new = 0usize;
+
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
+        if index >= limit {
+            break;
+        }
         let feed_id = *feed_id;
         if index > 0 {
-            tokio::time::sleep(Duration::from_millis(jittered_delay_ms(
+            tokio::time::sleep(Duration::from_millis(xiaohongshu::xhs_jittered_delay_ms(
                 xiaohongshu::FEED_THROTTLE_MS,
             )))
             .await;
@@ -1869,32 +1986,23 @@ async fn poll_xiaohongshu_feeds(
             continue;
         };
 
-        // ── pending retry phase (earlier cycles' backlog, cookie mode) ──
-        // The backlog belongs to cookie mode only: without a cookie the
-        // entries stay queued untouched (no detail traffic — the anonymous
-        // contract reads profile cards alone), and the queue keeps its
-        // entries for when a cookie arrives.
-        //
-        // The guid is the one the original card row stored: the detail page's
-        // title/time may differ from the card's, so the retry article pins it
-        // instead of recomputing.
+        // ── pending retry phase (earlier cycles' backlog, cookie + detail mode) ──
         let mut retried: Vec<db::NewArticle> = Vec::new();
         let mut detail_attempts = 0usize;
-        if cookie.is_some() {
-            for pending in state.take(feed_id, xiaohongshu::MAX_DETAILS_PER_REFRESH) {
+        if fetch_details && max_details > 0 && cookie.is_some() {
+            let taken = state.take(feed_id, max_details);
+            for (pos, pending) in taken.iter().enumerate() {
                 let Some(token) = pending.xsec_token.as_deref() else {
                     continue;
                 };
-                // The budget counts *attempts*, not successes: ten upstream
-                // failures must leave nothing left for this cycle, not open
-                // a second window.
                 detail_attempts += 1;
                 xiaohongshu::pace_details().await;
-                match xiaohongshu::fetch_note_detail(
-                    client,
+                match xiaohongshu::fetch_note_detail_with_browser(
+                    browser_runtime.as_ref(),
                     &pending.note_id,
                     token,
                     cookie.as_deref().unwrap_or_default(),
+                    &proxy_mode,
                 )
                 .await
                 {
@@ -1922,15 +2030,38 @@ async fn poll_xiaohongshu_feeds(
                             "xiaohongshu parser: pending detail retry failed ({}): {e}",
                             pending.note_id
                         );
-                        // Re-queue for the next cycle.
-                        state.enqueue(
-                            feed_id,
-                            xiaohongshu::XhsPendingNote {
-                                note_id: pending.note_id.clone(),
-                                xsec_token: pending.xsec_token.clone(),
-                                guid: pending.guid.clone(),
-                            },
-                        );
+                        let risk = e.is_risk_control();
+                        if risk {
+                            let code = e.code().unwrap_or(xiaohongshu::CODE_BLOCKED);
+                            state.trip_circuit_breaker(code, e.to_string());
+                            tripped_this_run = state.circuit_breaker.clone();
+                            let message = code.to_string();
+                            db.write(move |conn| {
+                                // A trip is the platform breaker's business:
+                                // shown on the feed, never counted as
+                                // per-feed backoff or toward auto-pause.
+                                let _ = db::set_feed_error_without_backoff(
+                                    conn,
+                                    feed_id,
+                                    &message,
+                                    crate::models::FeedErrorClass::RateLimited,
+                                );
+                            })
+                            .await;
+                        }
+                        // The failed entry stays pending — and on a trip so
+                        // does every entry taken together with it.
+                        let undone: &[xiaohongshu::XhsPendingNote] = if risk {
+                            &taken[pos..]
+                        } else {
+                            std::slice::from_ref(pending)
+                        };
+                        for note in undone {
+                            state.enqueue(feed_id, note.clone());
+                        }
+                        if risk {
+                            break;
+                        }
                     }
                 }
             }
@@ -1946,8 +2077,6 @@ async fn poll_xiaohongshu_feeds(
                 post_effects,
             )
             .await;
-            // Upgraded rows carry the full text the card row lacked — push
-            // the refreshed markup (and enclosures) into them.
             let rules_for_tx = Arc::clone(rules);
             db.write(move |conn| {
                 if let Err(e) =
@@ -1960,37 +2089,41 @@ async fn poll_xiaohongshu_feeds(
             })
             .await;
         }
+        if tripped_this_run.is_some() {
+            break;
+        }
 
         // ── fresh profile page phase ─────────────────────────────────────
-        match xiaohongshu::fetch_user_notes(client, &profile_id, cookie.as_deref()).await {
+        match xiaohongshu::fetch_user_notes_with_browser(
+            browser_runtime.as_ref(),
+            &profile_id,
+            cookie.as_deref(),
+            &proxy_mode,
+        )
+        .await
+        {
             Ok(page) => {
                 let profile_url = feed_url.clone();
                 let known = existing_guids(db, feed_id, &profile_id, &page.notes).await;
                 let mut articles: Vec<db::NewArticle> = Vec::with_capacity(page.notes.len());
-                // Rows ingested as genuinely new this cycle — the only ones
-                // whose markup `refresh_parser_article` may rewrite. Re-running
-                // it over existing rows would replace a stored full-text body
-                // with the card the profile page ships.
                 let mut fresh: Vec<db::NewArticle> = Vec::new();
-                // The per-cycle budget counts *detail attempts*, not cards,
-                // and is shared with the retry phase above: a page of existing
-                // cards must not eat it before the first genuinely new note
-                // gets its full text.
                 let mut details_used = detail_attempts;
                 for note in &page.notes {
                     let guid = xiaohongshu::note_guid(&profile_id, note);
                     let is_new = !known.contains(&guid);
-                    let detail = if xiaohongshu::detail_fetchable(note, cookie.as_deref())
+                    let detail = if tripped_this_run.is_none()
+                        && xiaohongshu::detail_fetch_allowed(note, cookie.as_deref(), fetch_details)
                         && is_new
-                        && details_used < xiaohongshu::MAX_DETAILS_PER_REFRESH
+                        && details_used < max_details
                     {
                         details_used += 1;
                         xiaohongshu::pace_details().await;
-                        match xiaohongshu::fetch_note_detail(
-                            client,
+                        match xiaohongshu::fetch_note_detail_with_browser(
+                            browser_runtime.as_ref(),
                             note.note_id.as_deref().unwrap_or_default(),
                             note.xsec_token.as_deref().unwrap_or_default(),
                             cookie.as_deref().unwrap_or_default(),
+                            &proxy_mode,
                         )
                         .await
                         {
@@ -2000,17 +2133,19 @@ async fn poll_xiaohongshu_feeds(
                                     "xiaohongshu parser: note detail failed ({}): {e}",
                                     note.note_id.as_deref().unwrap_or("?")
                                 );
+                                if e.is_risk_control() {
+                                    let code = e.code().unwrap_or(xiaohongshu::CODE_BLOCKED);
+                                    state.trip_circuit_breaker(code, e.to_string());
+                                    tripped_this_run = state.circuit_breaker.clone();
+                                }
                                 None
                             }
                         }
                     } else {
                         None
                     };
-                    // A new note whose detail was capped or failed joins the
-                    // pending queue so a later refresh retries the full text.
-                    // Re-enqueues are deduped by note id in `enqueue`.
                     if detail.is_none()
-                        && xiaohongshu::detail_fetchable(note, cookie.as_deref())
+                        && xiaohongshu::detail_fetch_allowed(note, cookie.as_deref(), fetch_details)
                         && is_new
                     {
                         state.enqueue(
@@ -2046,13 +2181,16 @@ async fn poll_xiaohongshu_feeds(
                 .await;
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
+                // A cycle aborted by a trip must not leave the feed looking
+                // freshly fetched.
+                let touch_feed = tripped_this_run.is_none();
                 db.write(move |conn| {
                     if let Err(e) = db::refresh_parser_articles_batch(
                         conn,
                         feed_id,
                         &fresh,
                         &rules_for_tx,
-                        true,
+                        touch_feed,
                     ) {
                         log::warn!(
                             "xiaohongshu parser: fresh batch refresh failed (feed {feed_id}): {e}"
@@ -2060,30 +2198,78 @@ async fn poll_xiaohongshu_feeds(
                     }
                 })
                 .await;
+                if tripped_this_run.is_some() {
+                    break;
+                }
+                if plan == XhsCyclePlan::Probe {
+                    // The probe reached the profile cleanly: the risk-control
+                    // wall is gone. Close the breaker, put every Xiaohongshu
+                    // feed back into rotation, and poll on.
+                    plan = XhsCyclePlan::Poll;
+                    limit = feeds.len();
+                    state.clear_circuit_breaker();
+                    let _ = db.write(db::recover_xiaohongshu_feeds).await;
+                }
             }
             Err(e) => {
                 log::warn!("xiaohongshu parser: profile fetch failed for {profile_id}: {e}");
                 let message = e.code().map(String::from).unwrap_or_else(|| e.to_string());
+                let is_risk = e.is_risk_control();
+                if is_risk {
+                    let code = e.code().unwrap_or(xiaohongshu::CODE_BLOCKED);
+                    state.trip_circuit_breaker(code, e.to_string());
+                    tripped_this_run = state.circuit_breaker.clone();
+                }
+                let risk = is_risk;
                 db.write(move |conn| {
-                    let _ = db::set_feed_error(conn, feed_id, &message);
+                    if risk {
+                        // A trip is the platform breaker's business: shown on
+                        // the feed, never counted as per-feed backoff or
+                        // toward auto-pause.
+                        let _ = db::set_feed_error_without_backoff(
+                            conn,
+                            feed_id,
+                            &message,
+                            crate::models::FeedErrorClass::RateLimited,
+                        );
+                    } else {
+                        let _ = db::set_feed_error(conn, feed_id, &message);
+                    }
                 })
                 .await;
+                if is_risk {
+                    break;
+                }
+                if plan == XhsCyclePlan::Probe {
+                    // Not a trip, but the probe did not get through either
+                    // (e.g. a transport error): stay open and back off.
+                    state.fail_circuit_probe(chrono::Utc::now());
+                    break;
+                }
             }
         }
     }
-    // Merge-save: this leg held the state across many network waits, during
-    // which `add_xiaohongshu_feed` may have persisted entries for other
-    // feeds. Overwrite only the queues this leg actually processed and keep
-    // the rest of the latest blob.
+    // Merge-save: preserve queues for other feeds, and apply the circuit
+    // breaker outcome of this poll cycle.
     db.write(move |conn| {
         let mut latest = xiaohongshu::XhsState::load(conn);
         for (feed_id, queue) in &state.pending {
             latest.pending.insert(*feed_id, queue.clone());
         }
+        if let Some(cb) = tripped_this_run {
+            latest.circuit_breaker = Some(cb);
+        } else if started_as_probe {
+            // Half-open outcome: closed by a clean probe, or still open with
+            // a longer backoff.
+            latest.circuit_breaker = state.circuit_breaker.clone();
+        }
         latest.save(conn);
     })
     .await;
-    total_new
+    XhsPollOutcome {
+        new_articles: total_new,
+        skipped_by_breaker: false,
+    }
 }
 
 /// The Kuaishou leg: run each feed's GraphQL operations through the parser
@@ -4554,5 +4740,236 @@ EOF
         assert_eq!(existing_title, "Enriched Full Article");
         assert!(!tomb_exists, "tombstoned tweet must not be resurrected");
         assert!(new_exists, "unseen tweet must be inserted");
+    }
+
+    #[tokio::test]
+    async fn poll_xiaohongshu_feeds_skips_when_circuit_breaker_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::DbPool::open(&dir.path().join("xhs-cb.db")).unwrap();
+
+        let feed_url =
+            "https://www.xiaohongshu.com/user/profile/5a0000000000000000000001".to_string();
+        let feed_url_db = feed_url.clone();
+        let feed_id = db
+            .write(move |conn| {
+                db::set_setting(
+                    conn,
+                    "parsers",
+                    r#"{"xiaohongshu":{"enabled":true,"cookie":"a1=abc; web_session=xyz"}}"#,
+                )
+                .unwrap();
+                let mut xhs_state = parsers::xiaohongshu::XhsState::load(conn);
+                xhs_state.trip_circuit_breaker(
+                    parsers::xiaohongshu::CODE_BLOCKED,
+                    "slider captcha",
+                );
+                xhs_state.save(conn);
+
+                conn.execute(
+                    "INSERT INTO feeds (feed_url, title, source_type) VALUES (?1, 'XHS User', 'xiaohongshu')",
+                    rusqlite::params![feed_url_db],
+                )
+                .unwrap();
+                conn.last_insert_rowid()
+            })
+            .await;
+
+        let rules: Arc<[crate::models::Rule]> = Arc::from(Vec::new());
+        let mut post_effects = Vec::new();
+        let outcome = poll_xiaohongshu_feeds(
+            &db,
+            None,
+            // `ParserFeed` is `(feed_id, source_type, feed_url)`.
+            vec![(feed_id, parsers::XIAOHONGSHU.to_string(), feed_url)],
+            false,
+            &rules,
+            &mut post_effects,
+        )
+        .await;
+
+        assert_eq!(outcome.new_articles, 0);
+        assert!(outcome.skipped_by_breaker);
+        assert!(post_effects.is_empty());
+        let fetch_error: Option<String> = db
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT fetch_error FROM feeds WHERE id = ?1",
+                    rusqlite::params![feed_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .await;
+        assert!(
+            fetch_error.is_none(),
+            "open circuit breaker must skip polling without recording a fetch error"
+        );
+    }
+
+    /// Temp DB with `n` enabled Xiaohongshu feeds: `(dir, pool, feeds)`.
+    async fn setup_xhs(n: usize) -> (tempfile::TempDir, DbPool, Vec<db::ParserFeed>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("xhs-tests.db")).unwrap();
+        let feeds = db
+            .write(move |conn| {
+                db::set_setting(conn, "parsers", r#"{"xiaohongshu":{"enabled":true}}"#).unwrap();
+                (1..=n)
+                    .map(|i| {
+                        let url =
+                            format!("https://www.xiaohongshu.com/user/profile/{i:024x}");
+                        conn.execute(
+                            "INSERT INTO feeds (feed_url, title, source_type) VALUES (?1, 'XHS User', 'xiaohongshu')",
+                            rusqlite::params![url],
+                        )
+                        .unwrap();
+                        (
+                            conn.last_insert_rowid(),
+                            parsers::XIAOHONGSHU.to_string(),
+                            url.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .await;
+        (dir, db, feeds)
+    }
+
+    #[tokio::test]
+    async fn xhs_runtime_missing_records_fast_without_throttle_or_backoff() {
+        let (_dir, db, feeds) = setup_xhs(2).await;
+        let rules: Arc<[crate::models::Rule]> = Arc::from(Vec::new());
+        let started = std::time::Instant::now();
+        let outcome =
+            poll_xiaohongshu_feeds(&db, None, feeds.clone(), false, &rules, &mut Vec::new()).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(outcome.new_articles, 0);
+        assert!(!outcome.skipped_by_breaker);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "wasted {elapsed:?} of throttle sleep although no request could be made"
+        );
+        for (feed_id, _, _) in &feeds {
+            let feed_id = *feed_id;
+            db.write(move |conn| {
+                let (fetch_error, failures, next_retry, paused): (
+                    Option<String>,
+                    i64,
+                    Option<String>,
+                    Option<String>,
+                ) = conn
+                    .query_row(
+                        "SELECT fetch_error, consecutive_failures, next_retry_at, auto_paused_at FROM feeds WHERE id = ?1",
+                        rusqlite::params![feed_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fetch_error.as_deref(),
+                    Some(parsers::xiaohongshu::CODE_BROWSER_RUNTIME_MISSING)
+                );
+                // Nothing waiting can fix: no backoff, never auto-pause.
+                assert_eq!(failures, 0);
+                assert!(next_retry.is_none() && paused.is_none());
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn xhs_cycle_plan_skips_then_probes_once_per_cooldown_then_polls() {
+        let now = chrono::Utc::now();
+        let mut st = parsers::xiaohongshu::XhsState::default();
+        assert_eq!(plan_xhs_cycle(&st, now), XhsCyclePlan::Poll);
+
+        st.trip_circuit_breaker(parsers::xiaohongshu::CODE_BLOCKED, "captcha");
+        assert_eq!(plan_xhs_cycle(&st, now), XhsCyclePlan::Skip);
+        let probe_at = now + chrono::TimeDelta::minutes(16);
+        assert_eq!(plan_xhs_cycle(&st, probe_at), XhsCyclePlan::Probe);
+
+        // Once started, the window is reserved: never a second probe early.
+        st.begin_circuit_probe(probe_at);
+        assert_eq!(
+            plan_xhs_cycle(&st, probe_at + chrono::TimeDelta::minutes(1)),
+            XhsCyclePlan::Skip
+        );
+        assert_eq!(
+            plan_xhs_cycle(&st, probe_at + chrono::TimeDelta::minutes(16)),
+            XhsCyclePlan::Probe
+        );
+
+        st.clear_circuit_breaker();
+        assert_eq!(plan_xhs_cycle(&st, now), XhsCyclePlan::Poll);
+    }
+
+    #[tokio::test]
+    async fn open_circuit_keeps_an_xhs_only_due_refresh_idle() {
+        let (_dir, db, _feeds) = setup_xhs(1).await;
+        db.write(move |conn| {
+            let mut st = parsers::xiaohongshu::XhsState::load(conn);
+            st.trip_circuit_breaker(parsers::xiaohongshu::CODE_BLOCKED, "slider captcha");
+            st.save(conn);
+        })
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for _ in 0..2 {
+            let summary = refresh_core(&db, &client, None, None, RefreshScope::Due, |_| {})
+                .await
+                .unwrap();
+            assert!(
+                !summary.ran,
+                "a cycle whose only due work was skipped by the breaker did nothing and must read as idle"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn breaker_recovery_puts_backoff_and_paused_xhs_feeds_back_in_rotation() {
+        let (_dir, db, feeds) = setup_xhs(1).await;
+        let feed_id = feeds[0].0;
+        db.write(move |conn| {
+            // Repeated failures left the feed in backoff and auto-paused.
+            for _ in 0..db::AUTO_PAUSE_FAILURE_THRESHOLD {
+                db::set_feed_error(conn, feed_id, parsers::xiaohongshu::CODE_BLOCKED).unwrap();
+            }
+            let due = |conn: &Connection| {
+                db::parser_feeds_due_for_refresh(conn, 30)
+                    .unwrap()
+                    .iter()
+                    .any(|(id, _, _)| *id == feed_id)
+            };
+            assert!(!due(conn));
+
+            // Closing the breaker (reset, cookie sync or a clean probe) must
+            // make the feed pollable again right away.
+            assert_eq!(db::recover_xiaohongshu_feeds(conn).unwrap(), 1);
+            assert!(due(conn));
+            let paused: Option<String> = conn
+                .query_row(
+                    "SELECT auto_paused_at FROM feeds WHERE id = ?1",
+                    rusqlite::params![feed_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(paused.is_none());
+            // Other source types are not touched.
+            conn.execute(
+                "INSERT INTO feeds (feed_url, title, source_type) VALUES ('https://example.com/rss', 'RSS', 'rss')",
+                [],
+            )
+            .unwrap();
+            let rss = conn.last_insert_rowid();
+            db::set_feed_error(conn, rss, "boom").unwrap();
+            db::recover_xiaohongshu_feeds(conn).unwrap();
+            let rss_error: Option<String> = conn
+                .query_row(
+                    "SELECT fetch_error FROM feeds WHERE id = ?1",
+                    rusqlite::params![rss],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rss_error.as_deref(), Some("boom"));
+        })
+        .await;
     }
 }

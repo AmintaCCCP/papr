@@ -2231,6 +2231,42 @@ pub fn set_feed_error(conn: &Connection, id: i64, error: &str) -> AppResult<()> 
     record_feed_failure(conn, id, error, FeedErrorClass::NetworkError)
 }
 
+/// Record a feed error that must not back the feed off or count toward
+/// auto-pause — for conditions whose retry cadence is governed elsewhere: the
+/// Xiaohongshu platform circuit breaker, or a missing browser runtime that no
+/// amount of waiting fixes. Only the error shown for the feed changes.
+pub fn set_feed_error_without_backoff(
+    conn: &Connection,
+    id: i64,
+    error: &str,
+    error_class: FeedErrorClass,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE feeds SET fetch_error = ?2, last_error_class = ?3 WHERE id = ?1",
+        params![id, error, error_class.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Put every Xiaohongshu feed back into rotation once its platform-level
+/// circuit breaker closed (reset, cookie sync or a clean half-open probe):
+/// drop the trip's error along with any backoff or auto-pause it caused, and
+/// make the feed due on the very next scheduler tick — the failed attempts
+/// must not keep it waiting out a refresh interval it never actually got.
+/// Returns the number of feeds recovered.
+pub fn recover_xiaohongshu_feeds(conn: &Connection) -> AppResult<usize> {
+    Ok(conn.execute(
+        "UPDATE feeds SET fetch_error = NULL,
+                          last_error_class = NULL,
+                          consecutive_failures = 0,
+                          next_retry_at = NULL,
+                          auto_paused_at = NULL,
+                          last_fetched_at = NULL
+         WHERE source_type = 'xiaohongshu'",
+        [],
+    )?)
+}
+
 /// Persist a permanent (`301`/`308`) redirect target for `feed_id` while
 /// guarding against concurrent user edits (`feed_url = expected_old_url`) and
 /// `feeds.feed_url` uniqueness collisions with another subscription.
@@ -17539,7 +17575,7 @@ mod tests {
             },
             RuleRewrite {
                 from: "MARKER_FROM".into(),
-                to: r#"<svg data-inert-marker="1"></svg>"#.into(),
+                to: r#"<iframe data-inert-marker="1"></iframe>"#.into(),
             },
         ];
         let effects = RuleEffects {
@@ -17579,7 +17615,7 @@ mod tests {
             .unwrap();
         assert!(!rss_html.contains("data:text/plain"));
         assert!(!rss_html.contains("javascript:"));
-        assert!(!rss_html.contains("<svg"));
+        assert!(!rss_html.contains("<iframe"));
         assert!(!rss_html.contains("data-inert-marker"));
 
         let parser_article = NewArticle {
@@ -17615,7 +17651,7 @@ mod tests {
         assert!(parser_html.contains(r#"class="x-tweet""#));
         assert!(parser_html.contains(r#"data-orig-text="t.co/abc""#));
         assert!(!parser_html.contains("javascript:"));
-        assert!(!parser_html.contains("<svg"));
+        assert!(!parser_html.contains("<iframe"));
         assert!(!parser_html.contains("data-inert-marker"));
     }
 
@@ -17752,7 +17788,7 @@ mod tests {
             },
             RuleRewrite {
                 from: "MARKER_FROM".into(),
-                to: r#"<svg data-inert-marker="1"></svg>"#.into(),
+                to: r#"<iframe data-inert-marker="1"></iframe>"#.into(),
             },
             RuleRewrite {
                 from: "TargetAlpha".into(),
@@ -17782,21 +17818,21 @@ mod tests {
         let rss_html = fetch_html(rss_id);
         assert!(!rss_html.contains("data:text/plain"));
         assert!(!rss_html.contains("javascript:"));
-        assert!(!rss_html.contains("<svg"));
+        assert!(!rss_html.contains("<iframe"));
         assert!(!rss_html.contains("data-inert-marker"));
 
         let x_html = fetch_html(x_id);
         assert!(x_html.contains(r#"class="x-tweet""#));
         assert!(x_html.contains(r#"data-orig-text="t.co/xyz""#));
         assert!(!x_html.contains("javascript:"));
-        assert!(!x_html.contains("<svg"));
+        assert!(!x_html.contains("<iframe"));
 
         let ai_html = fetch_html(ai_id);
         assert!(ai_html.contains(r#"<section class="ai-refs">"#));
         assert!(ai_html.contains(r#"href="papr://article/42""#));
         assert!(ai_html.contains(r#"data-ai-position="1""#));
         assert!(!ai_html.contains("data:text/plain"));
-        assert!(!ai_html.contains("<svg"));
+        assert!(!ai_html.contains("<iframe"));
 
         let fts_beta: i64 = conn
             .query_row(

@@ -83,18 +83,7 @@ pub struct YoutubeAuthChangedPayload {
 /// `Version/... Safari/605.1.15`) are rejected by Google Sign-In with
 /// `403: disallowed_useragent` and trigger stricter YouTube bot checks.
 pub fn youtube_browser_user_agent() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
-    }
+    crate::platform_auth::desktop_browser_user_agent()
 }
 
 /// Action taken when `yt-player` requests opening a new window (`target="_blank"` / `window.open`).
@@ -283,15 +272,10 @@ pub fn classify_player_navigation(url: &url::Url) -> PlayerNavigationAction {
 /// domain cookies like `.youtube.com` when queried with `www.youtube.com`.
 /// Reading `webview.cookies()` and matching by domain suffix works reliably
 /// across macOS, Windows, and Linux.
+/// One implementation lives in `papr_core::youtube` (the authenticated
+/// transcript flow uses the same domain rule).
 pub fn is_youtube_or_google_cookie_domain(domain: Option<&str>) -> bool {
-    let Some(raw) = domain else {
-        return false;
-    };
-    let normalized = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    normalized == "youtube.com"
-        || normalized.ends_with(".youtube.com")
-        || normalized == "google.com"
-        || normalized.ends_with(".google.com")
+    papr_core::youtube::is_youtube_or_google_cookie_domain(domain)
 }
 
 /// Check whether a list of `(cookie_name, cookie_value)` pairs contains an
@@ -1017,7 +1001,7 @@ pub async fn reload_youtube_view(app: AppHandle) -> AppResult<()> {
     Ok(())
 }
 
-fn check_youtube_signed_in(app: &AppHandle) -> bool {
+pub(crate) fn check_youtube_signed_in(app: &AppHandle) -> bool {
     let webview = app
         .get_webview(YT_WEBVIEW_LABEL)
         .or_else(|| app.get_webview("main"));
@@ -1063,11 +1047,15 @@ fn reload_player_if_open(app: &AppHandle) {
     crate::page_view::reload_if_youtube(app);
 }
 
-fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
+/// Emit `youtube-auth-changed`. `session_verified` is `true` only for the
+/// completed-sign-in path (a sign-in page load that yielded a session); merely
+/// closing the window is not proof that the session works.
+fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool, session_verified: bool) {
     let _ = app.emit(
         YT_AUTH_CHANGED_EVENT,
         YoutubeAuthChangedPayload { signed_in },
     );
+    crate::platform_auth::on_youtube_auth_changed(app, signed_in, session_verified);
 }
 
 /// Open (or focus and navigate) the dedicated in-app YouTube sign-in window
@@ -1133,7 +1121,7 @@ pub(crate) fn open_youtube_signin_window(
                     .unwrap_or(false);
                 if signed_in && !handled_task.swap(true, Ordering::SeqCst) {
                     reload_player_if_open(&app_task);
-                    emit_youtube_auth_changed(&app_task, true);
+                    emit_youtube_auth_changed(&app_task, true, true);
                     let _ = win_task.close();
                 }
             });
@@ -1149,7 +1137,9 @@ pub(crate) fn open_youtube_signin_window(
             tauri::async_runtime::spawn(async move {
                 let signed_in = check_youtube_signed_in(&app_task);
                 reload_player_if_open(&app_task);
-                emit_youtube_auth_changed(&app_task, signed_in);
+                // Cookie names merely being present is no proof of a working
+                // session, so a plain window close must not clear re-auth.
+                emit_youtube_auth_changed(&app_task, signed_in, false);
             });
         }
     });
