@@ -245,12 +245,19 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     cleanup();
   });
 
-  it("slugifies titles safely without path traversal", () => {
+  it("slugifies titles safely without path traversal, matching Rust sanitize_segment", () => {
     expect(slugifyWikiTitle("Raft Consensus & Log Replication")).toBe(
       "raft-consensus-log-replication",
     );
     expect(slugifyWikiTitle("../../etc/passwd")).toBe("etc-passwd");
     expect(slugifyWikiTitle("   ")).toBe("untitled");
+    // Interpunct `·` is stripped like Rust `sanitize_segment` (not turned into `-`).
+    expect(slugifyWikiTitle("foo·bar")).toBe("foobar");
+    // Windows reserved device names are suffixed with `-page`.
+    expect(slugifyWikiTitle("CON")).toBe("con-page");
+    expect(slugifyWikiTitle("prn")).toBe("prn-page");
+    expect(slugifyWikiTitle("COM1")).toBe("com1-page");
+    expect(slugifyWikiTitle("lpt9")).toBe("lpt9-page");
   });
 
   it("adds Compile to Wiki button in HighlightsView topbar without hiding export menu", async () => {
@@ -379,5 +386,212 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     });
 
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("compiles highlights and displays errors when compilation fails", async () => {
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "wiki_scan_vault") return EXISTING_PAGES;
+      if (cmd === "wiki_list_drafts") return [];
+      if (cmd === "wiki_compile_highlights") {
+        throw new Error("AI 接口超时");
+      }
+      return null;
+    });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    const startBtn = screen.getByRole("button", {
+      name: /开始编译 \(2 条高亮\)/,
+    });
+    fireEvent.click(startBtn);
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("AI 接口超时")).toBeTruthy();
+
+    // Retry with succeeding mock
+    setupDefaultInvokeMocks();
+    fireEvent.click(startBtn);
+    expect(await screen.findByText("已通过 1/2 条原话逐字核验")).toBeTruthy();
+  });
+
+  it("resets batch, tab, tagDraft, and error state when switching Vault directory", async () => {
+    setupDefaultInvokeMocks({ savedBatches: [SAMPLE_BATCH] });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+    expect(await screen.findByRole("tabpanel")).toBeTruthy();
+
+    // Type an uncommitted tag
+    const tagInput = screen.getByLabelText("添加标签") as HTMLInputElement;
+    fireEvent.change(tagInput, { target: { value: "unsaved-tag" } });
+    expect(tagInput.value).toBe("unsaved-tag");
+
+    // Pick a different vault directory -> resets batch back to empty stage
+    fireEvent.click(screen.getByRole("button", { name: "更换目录" }));
+    await waitFor(() => {
+      expect(screen.getByText(/\/tmp\/picked-vault/)).toBeTruthy();
+      expect(screen.queryByRole("tabpanel")).toBeNull();
+      expect(
+        screen.getByRole("button", { name: /开始编译 \(2 条高亮\)/ }),
+      ).toBeTruthy();
+    });
+  });
+
+  it("falls back mode to create on unmatched domain or title change and clears tagDraft on tab switch", async () => {
+    setupDefaultInvokeMocks({ savedBatches: [SAMPLE_BATCH] });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+
+    // Draft 0 starts in merge mode on domain `systems`
+    const mergeBtn = screen.getByRole("button", { name: "并入已有页面" });
+    const createBtn = screen.getByRole("button", { name: "新建页面" });
+    expect(mergeBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Change domain to `design` where no existing page matches -> mode falls back to create
+    const domainSelect = screen.getByLabelText("领域") as HTMLSelectElement;
+    fireEvent.change(domainSelect, { target: { value: "design" } });
+    expect(createBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(mergeBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Type pending tag, then switch tabs via ArrowRight -> tagDraft is cleared and tabpanel updates
+    const tagInput = screen.getByLabelText("添加标签") as HTMLInputElement;
+    fireEvent.change(tagInput, { target: { value: "temp-draft-tag" } });
+    expect(tagInput.value).toBe("temp-draft-tag");
+
+    const firstTab = screen.getByRole("tab", {
+      name: /分布式共识与 Raft 演进/,
+    });
+    expect(firstTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-0");
+    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
+
+    const secondTab = screen.getByRole("tab", {
+      name: /本地优先软件的数据主权/,
+    });
+    expect(secondTab.getAttribute("aria-selected")).toBe("true");
+    expect(secondTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-1");
+    expect((screen.getByLabelText("添加标签") as HTMLInputElement).value).toBe(
+      "",
+    );
+  });
+
+  it("clears stale existingMatch and resets merge mode when renaming a draft with no vault match", async () => {
+    // Vault has no existing pages, but restored draft still carries stale merge state
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "wiki_scan_vault") return [];
+      if (cmd === "wiki_list_drafts") return [SAMPLE_BATCH];
+      if (cmd === "wiki_preview_merge") return null;
+      return null;
+    });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+    const titleInput = screen.getByLabelText("标题") as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "Brand New Concept" } });
+
+    const createBtn = screen.getByRole("button", { name: "新建页面" });
+    expect(createBtn.getAttribute("aria-pressed")).toBe("true");
+    const pathInput = screen.getByLabelText("路径") as HTMLInputElement;
+    expect(pathInput.value).toBe("wiki/systems/brand-new-concept.md");
+  });
+
+  it("flushes pending tag input synchronously when saving or approving without prior Enter", async () => {
+    setupDefaultInvokeMocks({ savedBatches: [SAMPLE_BATCH] });
+    const onClose = vi.fn();
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={onClose}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+
+    const tagInput = screen.getByLabelText("添加标签") as HTMLInputElement;
+    fireEvent.change(tagInput, { target: { value: "PendingTag" } });
+
+    // Click save directly without pressing Enter or firing blur first
+    fireEvent.click(screen.getByRole("button", { name: "暂存至 .drafts" }));
+    await waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+        "wiki_save_draft",
+        expect.objectContaining({
+          batch: expect.objectContaining({
+            drafts: expect.arrayContaining([
+              expect.objectContaining({
+                id: "d1-raft-consensus",
+                tags: expect.arrayContaining(["pendingtag"]),
+              }),
+            ]),
+          }),
+        }),
+      );
+    });
+
+    // Type another pending tag and click Approve directly
+    fireEvent.change(screen.getByLabelText("添加标签"), {
+      target: { value: "FinalTag" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /审批并写入 Vault \(2 篇\)/ }),
+    );
+    await waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+        "wiki_approve_batch",
+        expect.objectContaining({
+          batch: expect.objectContaining({
+            drafts: expect.arrayContaining([
+              expect.objectContaining({
+                id: "d1-raft-consensus",
+                tags: expect.arrayContaining(["pendingtag", "finaltag"]),
+              }),
+            ]),
+          }),
+        }),
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
   });
 });

@@ -25,6 +25,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum number of alphanumeric characters required for a partial verbatim
+/// substring match (full-source matches are still accepted for short highlights).
+const MIN_VERBATIM_SUBSTANCE_CHARS: usize = 4;
 
 /// Max tokens requested when compiling highlights into structured Wiki drafts.
 pub const WIKI_COMPILE_MAX_TOKENS: u32 = 4096;
@@ -234,25 +242,69 @@ pub fn resolve_safe_vault_path(vault_root: &Path, rel: &Path) -> AppResult<PathB
 
     let candidate = canon_root.join(&clean_rel);
 
-    // Walk up to the nearest existing ancestor and verify canonical prefix so a
-    // symlink planted inside the Vault cannot redirect writes outside it.
-    let mut probe = candidate.as_path();
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        probe = parent;
-    }
-    let canon_probe = fs::canonicalize(probe)
-        .map_err(|e| AppError::other(format!("无法校验目标路径安全性：{e}")))?;
-    if !canon_probe.starts_with(&canon_root) {
-        return Err(AppError::other(format!(
-            "拒绝越界路径（符号链接指向 Vault 外部）：{}",
-            rel.display()
-        )));
+    // Check every path component from `canon_root` down to `candidate` using
+    // `symlink_metadata` (which does NOT follow symlinks, so both live and
+    // dangling symlinks are detected and rejected).
+    let mut current = canon_root.clone();
+    for comp in clean_rel.components() {
+        current.push(comp);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::other(format!(
+                        "拒绝越界路径（路径中包含符号链接）：{}",
+                        rel.display()
+                    )));
+                }
+                let canon_current = fs::canonicalize(&current)
+                    .map_err(|e| AppError::other(format!("无法校验目标路径安全性：{e}")))?;
+                if !canon_current.starts_with(&canon_root) {
+                    return Err(AppError::other(format!(
+                        "拒绝越界路径（符号链接指向 Vault 外部）：{}",
+                        rel.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Component does not exist yet (and is not a dangling symlink).
+                // Deeper components cannot exist either.
+                break;
+            }
+            Err(e) => {
+                return Err(AppError::other(format!("无法校验目标路径安全性：{e}")));
+            }
+        }
     }
 
     Ok(candidate)
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 /// Sanitize a single path segment (domain or slug) into a safe filename token.
@@ -283,6 +335,8 @@ pub fn sanitize_segment(raw: &str, fallback: &str) -> String {
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         fallback.to_string()
+    } else if is_windows_reserved_name(&trimmed) {
+        format!("{trimmed}-page")
     } else {
         trimmed
     }
@@ -346,6 +400,28 @@ fn contains_verbatim(haystack_norm: &str, needle_norm: &str) -> bool {
     let hay_q = normalize_typographic_quotes(haystack_norm);
     let needle_q = normalize_typographic_quotes(needle_norm);
     hay_q.contains(&needle_q)
+}
+
+fn has_sufficient_verbatim_substance(haystack_norm: &str, needle_norm: &str) -> bool {
+    if needle_norm.is_empty() || haystack_norm.is_empty() {
+        return false;
+    }
+    // Always accept an exact full-highlight match even when the user's own
+    // highlight is very short.
+    if needle_norm == haystack_norm
+        || normalize_typographic_quotes(needle_norm) == normalize_typographic_quotes(haystack_norm)
+    {
+        return true;
+    }
+    // Otherwise require enough alphanumeric substance so trivial substrings
+    // like "a", "的", or "." cannot pass as verified quotes.
+    let alnum_count = needle_norm.chars().filter(|c| c.is_alphanumeric()).count();
+    alnum_count >= MIN_VERBATIM_SUBSTANCE_CHARS
+}
+
+fn matches_verbatim_source(haystack_norm: &str, needle_norm: &str) -> bool {
+    has_sufficient_verbatim_substance(haystack_norm, needle_norm)
+        && contains_verbatim(haystack_norm, needle_norm)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -460,14 +536,14 @@ pub fn verify_verbatim_quotes(
             .and_then(|hid| {
                 article_sources.iter().find(|ns| {
                     ns.src.highlight_id == hid
-                        && (contains_verbatim(&ns.norm_quote, &norm_cand)
-                            || contains_verbatim(&ns.norm_note, &norm_cand))
+                        && (matches_verbatim_source(&ns.norm_quote, &norm_cand)
+                            || matches_verbatim_source(&ns.norm_note, &norm_cand))
                 })
             })
             .or_else(|| {
                 article_sources.iter().find(|ns| {
-                    contains_verbatim(&ns.norm_quote, &norm_cand)
-                        || contains_verbatim(&ns.norm_note, &norm_cand)
+                    matches_verbatim_source(&ns.norm_quote, &norm_cand)
+                        || matches_verbatim_source(&ns.norm_note, &norm_cand)
                 })
             });
 
@@ -476,11 +552,9 @@ pub fn verify_verbatim_quotes(
             if !seen_keys.insert(dedup_key) {
                 continue;
             }
-            let note = if !cand.note.trim().is_empty() {
-                cand.note.trim().to_string()
-            } else {
-                ns.src.note.trim().to_string()
-            };
+            // Always source `note` strictly from the user's original highlight
+            // record, never from LLM-authored `cand.note`.
+            let note = ns.src.note.trim().to_string();
             verified.push(WikiQuoteCitation {
                 highlight_id: Some(ns.src.highlight_id),
                 article_id: ns.src.article_id,
@@ -514,6 +588,7 @@ struct ParsedFrontmatter {
     tags: Vec<String>,
     sources: Vec<String>,
     updated: Option<String>,
+    extra_lines: Vec<String>,
     body: String,
 }
 
@@ -537,11 +612,57 @@ fn parse_yaml_inline_list(raw: &str) -> Vec<String> {
         return Vec::new();
     }
     let inner = &s[1..s.len() - 1];
-    inner
-        .split(',')
-        .map(unquote_yaml_scalar)
-        .filter(|v| !v.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut in_double = false;
+    let mut in_single = false;
+
+    while let Some(ch) = chars.next() {
+        if in_double {
+            cur.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_double = true;
+                    cur.push(ch);
+                }
+                '\'' => {
+                    in_single = true;
+                    cur.push(ch);
+                }
+                ',' => {
+                    let val = unquote_yaml_scalar(&cur);
+                    if !val.is_empty() {
+                        items.push(val);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+    }
+    let val = unquote_yaml_scalar(&cur);
+    if !val.is_empty() {
+        items.push(val);
+    }
+    items
 }
 
 fn parse_frontmatter(markdown: &str) -> ParsedFrontmatter {
@@ -567,48 +688,79 @@ fn parse_frontmatter(markdown: &str) -> ParsedFrontmatter {
     fm.body = rest[body_start..].trim_start_matches('\n').to_string();
 
     let mut active_list: Option<&str> = None;
+    let mut current_key_managed = false;
     for line in header.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+        let is_top_level_key = !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('-');
+
+        if is_top_level_key {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                active_list = None;
+                match key {
+                    "title" => {
+                        current_key_managed = true;
+                        fm.title = Some(unquote_yaml_scalar(val));
+                    }
+                    "domain" => {
+                        current_key_managed = true;
+                        fm.domain = Some(unquote_yaml_scalar(val));
+                    }
+                    "updated" => {
+                        current_key_managed = true;
+                        fm.updated = Some(unquote_yaml_scalar(val));
+                    }
+                    "tags" => {
+                        current_key_managed = true;
+                        if val.is_empty() {
+                            active_list = Some("tags");
+                        } else {
+                            fm.tags = parse_yaml_inline_list(val);
+                        }
+                    }
+                    "sources" => {
+                        current_key_managed = true;
+                        if val.is_empty() {
+                            active_list = Some("sources");
+                        } else {
+                            fm.sources = parse_yaml_inline_list(val);
+                        }
+                    }
+                    _ => {
+                        current_key_managed = false;
+                        fm.extra_lines.push(line.to_string());
+                    }
+                }
+                continue;
+            }
         }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            let val = unquote_yaml_scalar(item);
-            if !val.is_empty() {
-                match active_list {
-                    Some("tags") => fm.tags.push(val),
-                    Some("sources") => fm.sources.push(val),
-                    _ => {}
+
+        if current_key_managed {
+            if let Some(item) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("-\t"))
+            {
+                let val = unquote_yaml_scalar(item);
+                if !val.is_empty() {
+                    match active_list {
+                        Some("tags") => fm.tags.push(val),
+                        Some("sources") => fm.sources.push(val),
+                        _ => {}
+                    }
                 }
             }
-            continue;
+        } else if !trimmed.is_empty() || !fm.extra_lines.is_empty() {
+            fm.extra_lines.push(line.to_string());
         }
-        active_list = None;
-        let Some((k, v)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        match key {
-            "title" => fm.title = Some(unquote_yaml_scalar(val)),
-            "domain" => fm.domain = Some(unquote_yaml_scalar(val)),
-            "updated" => fm.updated = Some(unquote_yaml_scalar(val)),
-            "tags" => {
-                if val.is_empty() {
-                    active_list = Some("tags");
-                } else {
-                    fm.tags = parse_yaml_inline_list(val);
-                }
-            }
-            "sources" => {
-                if val.is_empty() {
-                    active_list = Some("sources");
-                } else {
-                    fm.sources = parse_yaml_inline_list(val);
-                }
-            }
-            _ => {}
-        }
+    }
+
+    while fm.extra_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        fm.extra_lines.pop();
     }
 
     fm
@@ -648,8 +800,8 @@ fn walk_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<()> {
 pub fn scan_vault_pages(vault_root: &Path) -> AppResult<Vec<WikiExistingPage>> {
     let canon_root = fs::canonicalize(vault_root)
         .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
-    let wiki_dir = canon_root.join("wiki");
-    if !wiki_dir.exists() {
+    let wiki_dir = resolve_safe_vault_path(&canon_root, Path::new("wiki"))?;
+    if !wiki_dir.exists() || !wiki_dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
@@ -806,6 +958,21 @@ pub fn build_compile_prompt(
 /// Extract a JSON payload from raw model output (tolerates markdown code fences).
 fn extract_json_block(raw: &str) -> &str {
     let trimmed = raw.trim();
+    // Prefer raw JSON object directly before scanning for code fences so
+    // literal triple-backticks inside quote/summary strings are not truncated.
+    if trimmed.starts_with('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            return &trimmed[..=end];
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(nl) = rest.find('\n') {
+            let body = &rest[nl + 1..];
+            if let Some(stripped) = body.trim_end().strip_suffix("```") {
+                return stripped.trim();
+            }
+        }
+    }
     if let Some(start) = trimmed.find("```json") {
         let after = &trimmed[start + 7..];
         if let Some(end) = after.find("```") {
@@ -946,16 +1113,23 @@ pub async fn compile_highlights_to_drafts(
     if highlights.is_empty() {
         return Err(AppError::other("请至少选择一条高亮后再编译到 Wiki"));
     }
-    let canon_root = fs::canonicalize(vault_root)
-        .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
-    let existing_pages = scan_vault_pages(&canon_root)?;
+    let root_owned = vault_root.to_path_buf();
+    let (canon_root, existing_pages) = tokio::task::spawn_blocking(move || {
+        let canon_root = fs::canonicalize(&root_owned)
+            .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
+        let existing_pages = scan_vault_pages(&canon_root)?;
+        Ok::<_, AppError>((canon_root, existing_pages))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("扫描 Vault 目录失败：{e}")))??;
+
     let (system, user) = build_compile_prompt(highlights, &existing_pages);
 
     let outcome =
         ai::complete_chat_cancellable(client, cfg, &system, &user, WIKI_COMPILE_MAX_TOKENS, cancel)
             .await?;
 
-    if !outcome.completed && outcome.text.trim().is_empty() {
+    if !outcome.completed {
         return Err(AppError::other("Wiki 编译已取消"));
     }
 
@@ -965,7 +1139,13 @@ pub async fn compile_highlights_to_drafts(
         &existing_pages,
         &canon_root.to_string_lossy(),
     )?;
-    save_draft_batch(&canon_root, &batch)?;
+
+    let save_root = canon_root.clone();
+    let save_batch = batch.clone();
+    tokio::task::spawn_blocking(move || save_draft_batch(&save_root, &save_batch))
+        .await
+        .map_err(|e| AppError::other(format!("保存草稿批次失败：{e}")))??;
+
     Ok((batch, outcome.usage))
 }
 
@@ -994,8 +1174,8 @@ pub fn save_draft_batch(vault_root: &Path, batch: &WikiDraftBatch) -> AppResult<
 pub fn list_draft_batches(vault_root: &Path) -> AppResult<Vec<WikiDraftBatch>> {
     let canon_root = fs::canonicalize(vault_root)
         .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
-    let drafts_dir = canon_root.join(".drafts");
-    if !drafts_dir.exists() {
+    let drafts_dir = resolve_safe_vault_path(&canon_root, Path::new(".drafts"))?;
+    if !drafts_dir.exists() || !drafts_dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut batches = Vec::new();
@@ -1052,6 +1232,7 @@ fn format_frontmatter(
     tags: &[String],
     sources: &[String],
     updated: &str,
+    extra_lines: &[String],
 ) -> String {
     let mut out = String::new();
     out.push_str("---\n");
@@ -1074,8 +1255,58 @@ fn format_frontmatter(
         }
     }
     out.push_str(&format!("updated: {}\n", yaml_quote(updated)));
+    for extra in extra_lines {
+        out.push_str(extra);
+        out.push('\n');
+    }
     out.push_str("---\n\n");
     out
+}
+
+fn escape_md_link_label(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .trim()
+        .to_string()
+}
+
+fn sanitize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
+fn format_md_link_dest(dest: &str) -> String {
+    if dest
+        .chars()
+        .any(|c| c.is_whitespace() || c == '(' || c == ')' || c == '<' || c == '>')
+    {
+        format!("<{}>", dest.replace('<', "%3C").replace('>', "%3E"))
+    } else {
+        dest.to_string()
+    }
+}
+
+fn strip_blockquote_prefixes(markdown_body: &str) -> String {
+    markdown_body
+        .lines()
+        .map(|line| {
+            let mut s = line.trim_start();
+            while let Some(rest) = s.strip_prefix('>') {
+                s = rest.trim_start();
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn render_quote_block(q: &WikiQuoteCitation) -> String {
@@ -1085,14 +1316,12 @@ fn render_quote_block(q: &WikiQuoteCitation) -> String {
         block.push_str(line.trim());
         block.push('\n');
     }
-    let source_label = if let Some(ref url) = q.article_url {
-        if !url.trim().is_empty() {
-            format!("[{}]({})", q.article_title, url.trim())
-        } else {
-            q.article_title.clone()
-        }
+    let escaped_title = escape_md_link_label(&q.article_title);
+    let source_label = if let Some(valid_url) = q.article_url.as_deref().and_then(sanitize_http_url)
+    {
+        format!("[{escaped_title}]({})", format_md_link_dest(&valid_url))
     } else {
-        q.article_title.clone()
+        escaped_title
     };
     block.push_str(&format!(
         "\n— 来源：{source_label} (article #{})\n",
@@ -1144,7 +1373,7 @@ pub fn render_wiki_page_markdown(
             }
         }
 
-        let norm_existing = normalize_whitespace(&parsed.body);
+        let norm_existing = normalize_whitespace(&strip_blockquote_prefixes(&parsed.body));
         let new_quotes: Vec<&WikiQuoteCitation> = verified_quotes
             .into_iter()
             .filter(|q| !contains_verbatim(&norm_existing, &normalize_whitespace(&q.quote)))
@@ -1157,7 +1386,14 @@ pub fn render_wiki_page_markdown(
             draft.title.trim().to_string()
         };
 
-        let mut out = format_frontmatter(&title, &domain, &tags, &sources, updated_date);
+        let mut out = format_frontmatter(
+            &title,
+            &domain,
+            &tags,
+            &sources,
+            updated_date,
+            &parsed.extra_lines,
+        );
         out.push_str(parsed.body.trim_end());
         out.push_str(&format!("\n\n## 增量更新 ({updated_date})\n\n"));
         for para in &draft.summary_paragraphs {
@@ -1189,7 +1425,14 @@ pub fn render_wiki_page_markdown(
         }
     }
 
-    let mut out = format_frontmatter(draft.title.trim(), &domain, &tags, &sources, updated_date);
+    let mut out = format_frontmatter(
+        draft.title.trim(),
+        &domain,
+        &tags,
+        &sources,
+        updated_date,
+        &[],
+    );
     out.push_str(&format!("# {}\n\n", draft.title.trim()));
     for para in &draft.summary_paragraphs {
         let trimmed = para.trim();
@@ -1276,8 +1519,10 @@ fn write_file_atomic(target: &Path, content: &str) -> AppResult<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let tmp = parent.join(format!(
-        ".{file_name}.{}.tmp",
+        ".{file_name}.{pid}.{}.{seq}.tmp",
         Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
     fs::write(&tmp, content.as_bytes())
@@ -1315,9 +1560,10 @@ fn rebuild_index_md(vault_root: &Path, updated_date: &str) -> AppResult<()> {
                     .as_deref()
                     .map(|d| format!(" ({d})"))
                     .unwrap_or_default();
+                let escaped_title = escape_md_link_label(&p.title);
+                let safe_dest = format_md_link_dest(&p.relative_path);
                 out.push_str(&format!(
-                    "- [{}]({}){tags_str}{date_str}\n",
-                    p.title, p.relative_path
+                    "- [{escaped_title}]({safe_dest}){tags_str}{date_str}\n"
                 ));
             }
             out.push('\n');
@@ -1335,10 +1581,22 @@ fn update_sources_json(
 ) -> AppResult<()> {
     let target = resolve_safe_vault_path(vault_root, Path::new("meta/sources.json"))?;
     let mut index: SourcesIndexFile = if target.exists() {
-        fs::read_to_string(&target)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let raw = fs::read_to_string(&target)
+            .map_err(|e| AppError::other(format!("读取已有 meta/sources.json 失败：{e}")))?;
+        match serde_json::from_str::<SourcesIndexFile>(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                // Back up the corrupted file before recreating so existing
+                // mappings are never silently wiped.
+                let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let stamp = Utc::now().format("%Y%m%dT%H%M%S%3fZ");
+                let backup_rel =
+                    format!(".drafts/.backups/meta__sources__corrupt__{stamp}__{seq}.json");
+                let backup_target = resolve_safe_vault_path(vault_root, Path::new(&backup_rel))?;
+                write_file_atomic(&backup_target, &raw)?;
+                SourcesIndexFile::default()
+            }
+        }
     } else {
         SourcesIndexFile::default()
     };
@@ -1398,22 +1656,46 @@ pub fn approve_and_write_batch(
     let backup_stamp = now.format("%Y%m%dT%H%M%S%3fZ").to_string();
     let now_iso = now.to_rfc3339();
 
-    let mut written_paths = Vec::new();
-    let mut backup_paths = Vec::new();
-    let mut kept_with_paths: Vec<(String, &WikiDraftPage)> = Vec::new();
-
+    // Validate all target paths and reject duplicate (domain, slug) targets
+    // before touching disk so we never clobber a prior draft or its backup.
+    let mut seen_targets: HashMap<(String, String), String> = HashMap::new();
+    let mut prepared: Vec<(String, String, String, PathBuf, &WikiDraftPage)> =
+        Vec::with_capacity(kept.len());
     for draft in kept {
         let safe_domain = sanitize_segment(&draft.domain, "general");
         let safe_slug = sanitize_segment(&draft.slug, "untitled");
         let rel_str = format!("wiki/{safe_domain}/{safe_slug}.md");
+        let label = if draft.title.trim().is_empty() {
+            draft.id.clone()
+        } else {
+            draft.title.trim().to_string()
+        };
+        if let Some(prev_label) =
+            seen_targets.insert((safe_domain.clone(), safe_slug.clone()), label.clone())
+        {
+            return Err(AppError::other(format!(
+                "检测到重复的目标路径 {rel_str}（草稿「{prev_label}」与「{label}」冲突），请修改标题或领域后再审批写入"
+            )));
+        }
         let target = resolve_safe_vault_path(&canon_root, Path::new(&rel_str))?;
+        prepared.push((safe_domain, safe_slug, rel_str, target, draft));
+    }
 
+    let mut written_paths = Vec::new();
+    let mut backup_paths = Vec::new();
+    let mut kept_with_paths: Vec<(String, &WikiDraftPage)> = Vec::new();
+
+    for (idx, (safe_domain, safe_slug, rel_str, target, draft)) in prepared.into_iter().enumerate()
+    {
         let existing_content = if target.exists() {
             let content = fs::read_to_string(&target)
                 .map_err(|e| AppError::other(format!("读取已有页面失败：{e}")))?;
-            // Mandatory pre-overwrite backup to `.drafts/.backups/`.
-            let backup_rel =
-                format!(".drafts/.backups/{safe_domain}__{safe_slug}__{backup_stamp}.md");
+            // Mandatory pre-overwrite backup to `.drafts/.backups/` with unique
+            // index + counter so backups can never collide.
+            let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let backup_rel = format!(
+                ".drafts/.backups/{safe_domain}__{safe_slug}__{backup_stamp}__{idx}-{seq}.md"
+            );
             let backup_target = resolve_safe_vault_path(&canon_root, Path::new(&backup_rel))?;
             write_file_atomic(&backup_target, &content)?;
             backup_paths.push(backup_rel);
@@ -1675,5 +1957,341 @@ mod tests {
 
         // Draft batch should be cleaned up after approval.
         assert!(list_draft_batches(dir.path()).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_security_rejects_directory_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let vault = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.md"), "# outside").unwrap();
+
+        // 1. Directory symlink for `wiki/` pointing outside Vault
+        symlink(outside.path(), vault.path().join("wiki")).unwrap();
+        assert!(resolve_safe_vault_path(vault.path(), Path::new("wiki/systems/a.md")).is_err());
+        assert!(scan_vault_pages(vault.path()).is_err());
+        fs::remove_file(vault.path().join("wiki")).unwrap();
+
+        // 2. Directory symlink for `.drafts/` pointing outside Vault
+        symlink(outside.path(), vault.path().join(".drafts")).unwrap();
+        assert!(list_draft_batches(vault.path()).is_err());
+        fs::remove_file(vault.path().join(".drafts")).unwrap();
+
+        // 3. Dangling symlink at intermediate directory and at leaf target
+        let dangling_outside = outside.path().join("does-not-exist-dir");
+        fs::create_dir_all(vault.path().join("wiki/systems")).unwrap();
+        symlink(
+            &dangling_outside,
+            vault.path().join("wiki/systems/dangling"),
+        )
+        .unwrap();
+        assert!(
+            resolve_safe_vault_path(vault.path(), Path::new("wiki/systems/dangling/p.md")).is_err()
+        );
+        symlink(
+            outside.path().join("nonexistent.md"),
+            vault.path().join("wiki/systems/dangling-leaf.md"),
+        )
+        .unwrap();
+        assert!(
+            resolve_safe_vault_path(vault.path(), Path::new("wiki/systems/dangling-leaf.md"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verbatim_guard_ignores_llm_note_and_enforces_minimum_substance() {
+        let mut sources = sample_sources();
+        sources.push(WikiSourceHighlight {
+            highlight_id: 3,
+            article_id: 103,
+            article_title: "Short Note Article".to_string(),
+            article_url: None,
+            feed_title: "Feed".to_string(),
+            quote: "共识".to_string(),
+            note: String::new(),
+            created_at: "2026-12-22T00:00:00Z".to_string(),
+        });
+
+        let candidates = vec![
+            // Valid quote, but LLM injected a fabricated note
+            WikiQuoteCitation {
+                highlight_id: Some(1),
+                article_id: 101,
+                article_title: String::new(),
+                article_url: None,
+                quote: "Raft decomposes consensus into three relatively independent subproblems"
+                    .to_string(),
+                note: "LLM injected malicious note!".to_string(),
+                verified: false,
+                rejection_reason: None,
+            },
+            // Trivial 1-char substring should be rejected
+            WikiQuoteCitation {
+                highlight_id: Some(1),
+                article_id: 101,
+                article_title: String::new(),
+                article_url: None,
+                quote: "a".to_string(),
+                note: String::new(),
+                verified: false,
+                rejection_reason: None,
+            },
+            // Punctuation-only substring should be rejected
+            WikiQuoteCitation {
+                highlight_id: Some(1),
+                article_id: 101,
+                article_title: String::new(),
+                article_url: None,
+                quote: ".".to_string(),
+                note: String::new(),
+                verified: false,
+                rejection_reason: None,
+            },
+            // Exact match of a short 2-char highlight should pass, and empty source note stays empty
+            WikiQuoteCitation {
+                highlight_id: Some(3),
+                article_id: 103,
+                article_title: String::new(),
+                article_url: None,
+                quote: "共识".to_string(),
+                note: "Hallucinated note for empty source note".to_string(),
+                verified: false,
+                rejection_reason: None,
+            },
+        ];
+
+        let (verified, rejected) = verify_verbatim_quotes(&candidates, &sources);
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0].note, "与 Paxos 相比，模块边界更利于工程落地");
+        assert_eq!(verified[1].quote, "共识");
+        assert_eq!(verified[1].note, "");
+        assert_eq!(rejected.len(), 2);
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_sanitized() {
+        for reserved in [
+            "con", "CON", "prn", "Aux", "nul", "COM1", "com9", "LPT1", "lpt9",
+        ] {
+            let slug = sanitize_segment(reserved, "untitled");
+            assert_eq!(slug, format!("{}-page", reserved.to_lowercase()));
+        }
+        assert_eq!(sanitize_segment("consensus", "untitled"), "consensus");
+        // Interpunct `·` is stripped consistently with frontend `slugifyWikiTitle`.
+        assert_eq!(sanitize_segment("foo·bar", "untitled"), "foobar");
+    }
+
+    #[test]
+    fn duplicate_target_paths_in_one_batch_are_rejected_before_writing() {
+        let dir = TempDir::new().unwrap();
+        let existing_dir = dir.path().join("wiki/systems");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let existing_path = existing_dir.join("raft.md");
+        fs::write(&existing_path, "# Original Content\n").unwrap();
+
+        let make_draft = |id: &str, title: &str| WikiDraftPage {
+            id: id.to_string(),
+            title: title.to_string(),
+            slug: "raft".to_string(),
+            domain: "systems".to_string(),
+            tags: vec![],
+            summary_paragraphs: vec!["Summary".to_string()],
+            quotes: vec![],
+            rejected_quotes: vec![],
+            verified_count: 0,
+            total_candidate_quotes: 0,
+            mode: WikiMergeMode::Create,
+            existing_match: None,
+            keep: true,
+        };
+
+        let batch = WikiDraftBatch {
+            batch_id: "draft-dup-test".to_string(),
+            vault_path: dir.path().to_string_lossy().to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            updated_at: "2026-12-26T00:00:00Z".to_string(),
+            source_highlight_count: 1,
+            source_article_count: 1,
+            drafts: vec![make_draft("d1", "Draft One"), make_draft("d2", "Draft Two")],
+        };
+
+        let err = approve_and_write_batch(dir.path(), &batch).unwrap_err();
+        assert!(err.to_string().contains("wiki/systems/raft.md"));
+        // Original file must remain untouched and no backup written.
+        assert_eq!(
+            fs::read_to_string(&existing_path).unwrap(),
+            "# Original Content\n"
+        );
+        assert!(!dir.path().join(".drafts/.backups").exists());
+    }
+
+    #[test]
+    fn merge_preserves_custom_frontmatter_and_deduplicates_multiline_quotes() {
+        let existing_md = "\
+---
+id: note-007
+title: \"Old Title\"
+aliases:
+  - \"Raft\"
+  - \"Consensus Algorithm\"
+domain: \"systems\"
+tags: [\"consensus\", \"a, b\"]
+cssclasses: [wide-page]
+custom_meta:
+  rating: 5
+sources:
+  - \"Old Source\"
+updated: \"2026-12-01\"
+author: \"Tamina\"
+---
+
+# Old Title
+
+> First line of multiline quote
+> Second line of multiline quote
+
+— 来源：[In Search](https://raft.github.io/raft.pdf) (article #101)
+";
+
+        let draft = WikiDraftPage {
+            id: "d1".to_string(),
+            title: "Updated Title".to_string(),
+            slug: "raft".to_string(),
+            domain: "systems".to_string(),
+            tags: vec!["distributed".to_string()],
+            summary_paragraphs: vec!["Incremental summary.".to_string()],
+            quotes: vec![
+                // Multiline quote already present in existing body -> must deduplicate
+                WikiQuoteCitation {
+                    highlight_id: Some(1),
+                    article_id: 101,
+                    article_title: "In Search [Raft]\nPaper".to_string(),
+                    article_url: Some("https://raft.github.io/raft.pdf".to_string()),
+                    quote: "First line of multiline quote\nSecond line of multiline quote"
+                        .to_string(),
+                    note: String::new(),
+                    verified: true,
+                    rejection_reason: None,
+                },
+                // Brand new quote with unsafe URL scheme -> must render title without link
+                WikiQuoteCitation {
+                    highlight_id: Some(2),
+                    article_id: 102,
+                    article_title: "Unsafe [Link]".to_string(),
+                    article_url: Some("javascript:alert(1)".to_string()),
+                    quote: "Brand new verified quote for incremental merge.".to_string(),
+                    note: String::new(),
+                    verified: true,
+                    rejection_reason: None,
+                },
+            ],
+            rejected_quotes: vec![],
+            verified_count: 2,
+            total_candidate_quotes: 2,
+            mode: WikiMergeMode::Merge,
+            existing_match: None,
+            keep: true,
+        };
+
+        let (merged, added_count) =
+            render_wiki_page_markdown(&draft, Some(existing_md), "2026-12-26");
+        assert_eq!(added_count, 1);
+
+        // Managed keys updated and inline quoted comma tag preserved intact
+        assert!(merged.contains("title: \"Updated Title\""));
+        assert!(merged.contains("updated: \"2026-12-26\""));
+        assert!(merged.contains("  - \"a, b\""));
+        assert!(merged.contains("  - \"distributed\""));
+
+        // Custom YAML frontmatter keys preserved verbatim
+        assert!(merged.contains("id: note-007"));
+        assert!(merged.contains("aliases:\n  - \"Raft\"\n  - \"Consensus Algorithm\""));
+        assert!(merged.contains("cssclasses: [wide-page]"));
+        assert!(merged.contains("custom_meta:\n  rating: 5"));
+        assert!(merged.contains("author: \"Tamina\""));
+
+        // Unsafe URL scheme stripped and brackets escaped
+        assert!(!merged.contains("javascript:alert(1)"));
+        assert!(merged.contains("Unsafe \\[Link\\]"));
+    }
+
+    #[test]
+    fn extract_json_block_handles_embedded_code_fences() {
+        let raw_with_fence = serde_json::json!({
+            "drafts": [{
+                "title": "Code Fence Test",
+                "domain": "engineering",
+                "summaryParagraphs": ["Example:\n```rust\nfn main() {}\n```"],
+                "quotes": []
+            }]
+        })
+        .to_string();
+        let extracted = extract_json_block(&raw_with_fence);
+        let parsed: RawCompilePayload = serde_json::from_str(extracted).unwrap();
+        assert_eq!(parsed.drafts.len(), 1);
+        assert!(parsed.drafts[0].summary_paragraphs[0].contains("```rust"));
+
+        let fenced_with_inner_fence = format!("```json\n{raw_with_fence}\n```");
+        let extracted2 = extract_json_block(&fenced_with_inner_fence);
+        let parsed2: RawCompilePayload = serde_json::from_str(extracted2).unwrap();
+        assert_eq!(parsed2.drafts.len(), 1);
+    }
+
+    #[test]
+    fn update_sources_json_backs_up_corrupted_file_before_recreating() {
+        let dir = TempDir::new().unwrap();
+        let meta_dir = dir.path().join("meta");
+        fs::create_dir_all(&meta_dir).unwrap();
+        let corrupted = "{ invalid json !!!";
+        fs::write(meta_dir.join("sources.json"), corrupted).unwrap();
+
+        let draft = WikiDraftPage {
+            id: "d1".to_string(),
+            title: "Test".to_string(),
+            slug: "test".to_string(),
+            domain: "systems".to_string(),
+            tags: vec![],
+            summary_paragraphs: vec![],
+            quotes: vec![WikiQuoteCitation {
+                highlight_id: Some(1),
+                article_id: 101,
+                article_title: "Test Article".to_string(),
+                article_url: Some("https://example.com".to_string()),
+                quote: "Verified quote text".to_string(),
+                note: String::new(),
+                verified: true,
+                rejection_reason: None,
+            }],
+            rejected_quotes: vec![],
+            verified_count: 1,
+            total_candidate_quotes: 1,
+            mode: WikiMergeMode::Create,
+            existing_match: None,
+            keep: true,
+        };
+
+        update_sources_json(
+            dir.path(),
+            &[("wiki/systems/test.md".to_string(), &draft)],
+            "2026-12-26T00:00:00Z",
+        )
+        .unwrap();
+
+        // Corrupted file must have been backed up inside `.drafts/.backups/`
+        let backups: Vec<_> = fs::read_dir(dir.path().join(".drafts/.backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), corrupted);
+
+        // New meta/sources.json must be valid JSON containing the new entry
+        let updated: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(meta_dir.join("sources.json")).unwrap())
+                .unwrap();
+        assert_eq!(updated["sources"]["101"]["title"], "Test Article");
     }
 }

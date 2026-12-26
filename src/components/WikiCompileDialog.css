@@ -44,11 +44,11 @@
   color: var(--accent-ink);
 }
 
-/* Modal scrim backdrop */
+/* Modal scrim backdrop (matches .modal-backdrop / .settings-backdrop at 150 so .toast-stack at 300 stays visible) */
 .wiki-compile-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: 150;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -204,6 +204,11 @@
   color: var(--ink);
 }
 
+.wiki-compile-tab:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .wiki-compile-tab.active {
   color: var(--ink);
   border-bottom-color: var(--accent);
@@ -227,11 +232,22 @@
 }
 
 /* 3. Main scrollable content area */
+.wiki-compile-error-slot {
+  flex: 0 0 auto;
+  padding: 12px 24px 0;
+}
+
 .wiki-compile-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding: 18px 24px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.wiki-compile-tabpanel {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -411,9 +427,14 @@
 
 .wiki-compile-input:focus,
 .wiki-compile-select:focus {
-  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+}
+
+.wiki-compile-input:focus-visible,
+.wiki-compile-select:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .wiki-compile-meta-row {
@@ -436,8 +457,9 @@
 .wiki-compile-tag-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
+  gap: 2px;
+  min-height: var(--target-min);
+  padding: 0 2px 0 8px;
   border-radius: var(--radius-pill);
   background: var(--panel-2);
   border: 1px solid var(--hair-strong);
@@ -450,8 +472,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  width: var(--target-min);
+  height: var(--target-min);
   padding: 0;
   border: 0;
   border-radius: var(--radius-pill);
@@ -465,9 +489,14 @@
   color: var(--ink);
 }
 
+.wiki-compile-tag-remove:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .wiki-compile-tag-input {
   width: 112px;
-  min-height: 24px;
+  min-height: var(--target-min);
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   border: 1px dashed var(--hair-strong);
@@ -478,9 +507,13 @@
 }
 
 .wiki-compile-tag-input:focus {
-  outline: none;
   border-style: solid;
   border-color: var(--accent);
+}
+
+.wiki-compile-tag-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .wiki-compile-mode-row {
@@ -499,6 +532,18 @@
   border: 1px solid var(--hair);
 }
 
+.wiki-compile-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .wiki-compile-seg-btn {
   min-height: var(--target-min);
   padding: 3px 10px;
@@ -510,6 +555,11 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+}
+
+.wiki-compile-seg-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .wiki-compile-seg-btn.active {

@@ -109,30 +109,47 @@ const DEFAULT_DOMAINS = [
   "general",
 ];
 
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 /** Mirrors `papr_core::wiki_compile::sanitize_segment` for instant slug updates. */
 export function slugifyWikiTitle(raw: string, fallback = "untitled"): string {
   let out = "";
+  let charCount = 0;
   let prevDash = false;
   for (const ch of raw.trim()) {
     if (/[a-zA-Z0-9]/.test(ch)) {
       out += ch.toLowerCase();
+      charCount += 1;
       prevDash = false;
     } else if (/[\p{L}\p{N}]/u.test(ch)) {
-      out += ch.toLowerCase();
+      const lower = ch.toLowerCase();
+      out += lower;
+      charCount += [...lower].length;
       prevDash = false;
-    } else if (
-      (/[\s\-_/.]/.test(ch) || ch === "·") &&
-      !prevDash &&
-      out.length > 0
-    ) {
+    } else if (/[\s\-_/.]/.test(ch) && !prevDash && charCount > 0) {
       out += "-";
+      charCount += 1;
       prevDash = true;
     }
-    if (out.length >= 64) break;
+    if (charCount >= 64) break;
   }
   const trimmed = out.replace(/^-+|-+$/g, "");
   if (!trimmed || trimmed === "." || trimmed === "..") return fallback;
+  if (WINDOWS_RESERVED_NAMES.test(trimmed)) return `${trimmed}-page`;
   return trimmed;
+}
+
+function withUniqueKeys<T>(
+  items: T[],
+  baseKey: (item: T) => string,
+): Array<{ key: string; item: T }> {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseKey(item);
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    return { key: seen === 0 ? base : `${base}#${seen}`, item };
+  });
 }
 
 function toSourceHighlights(
@@ -157,8 +174,17 @@ export default function WikiCompileDialog({
   onToast,
 }: WikiCompileDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   useFocusTrap(dialogRef);
   const backdropProps = useBackdropClose(onClose);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [vaultPath, setVaultPath] = useState(initialVaultPath.trim());
   const [existingPages, setExistingPages] = useState<WikiExistingPage[]>([]);
@@ -266,15 +292,50 @@ export default function WikiCompileDialog({
     [activeIndex],
   );
 
+  const selectTab = useCallback((idx: number) => {
+    setActiveIndex(idx);
+    setTagDraft("");
+  }, []);
+
+  const handleTabKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) => {
+    if (!batch || batch.drafts.length <= 1) return;
+    const total = batch.drafts.length;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % total;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + total) % total;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = total - 1;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      selectTab(nextIdx);
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
+
   const handlePickVaultFolder = async () => {
     setErrorMsg(null);
     try {
       const picked = await invoke<string | null>("wiki_pick_vault_folder");
-      if (picked?.trim()) {
-        setVaultPath(picked.trim());
+      if (!mountedRef.current) return;
+      const nextPath = picked?.trim();
+      if (nextPath && nextPath !== vaultPath) {
+        setVaultPath(nextPath);
+        setBatch(null);
+        setActiveIndex(0);
+        setMergePreview(null);
+        setTagDraft("");
+        setErrorMsg(null);
       }
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current) reportError(err);
     }
   };
 
@@ -294,13 +355,16 @@ export default function WikiCompileDialog({
         vaultPath,
         highlights: toSourceHighlights(highlights),
       });
+      if (!mountedRef.current) return;
       setBatch(compiled);
       setActiveIndex(0);
+      setTagDraft("");
       setSavedBatches((prev) => [
         compiled,
         ...prev.filter((b) => b.batchId !== compiled.batchId),
       ]);
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg =
         err instanceof Error
           ? err.message
@@ -310,34 +374,42 @@ export default function WikiCompileDialog({
       setErrorMsg(msg);
       reportError(err);
     } finally {
-      setCompiling(false);
+      if (mountedRef.current) setCompiling(false);
     }
   };
 
   const handleRestoreBatch = (saved: WikiDraftBatch) => {
     setBatch(saved);
     setActiveIndex(0);
+    setTagDraft("");
     setErrorMsg(null);
     onToast(`已恢复草稿批次（共 ${saved.drafts.length} 篇）`);
   };
 
   const handleTitleChange = (newTitle: string) => {
     updateActiveDraft((draft) => {
-      const nextSlug =
+      const candidateSlug =
         draft.mode === "merge" && draft.existingMatch
           ? draft.slug
           : slugifyWikiTitle(newTitle, draft.slug || "untitled");
       const matched =
         existingPages.find(
-          (p) => p.domain === draft.domain && p.slug === nextSlug,
+          (p) => p.domain === draft.domain && p.slug === candidateSlug,
         ) ??
-        existingPages.find((p) => p.slug === nextSlug) ??
+        existingPages.find((p) => p.slug === candidateSlug) ??
         null;
+      const nextMode: WikiMergeMode =
+        draft.mode === "merge" && !matched ? "create" : draft.mode;
+      const finalSlug =
+        nextMode === "create" && draft.mode === "merge"
+          ? slugifyWikiTitle(newTitle, "untitled")
+          : candidateSlug;
       return {
         ...draft,
         title: newTitle,
-        slug: nextSlug,
-        existingMatch: matched ?? draft.existingMatch,
+        slug: finalSlug,
+        mode: nextMode,
+        existingMatch: matched,
       };
     });
   };
@@ -352,7 +424,7 @@ export default function WikiCompileDialog({
         ...draft,
         domain: newDomain,
         existingMatch: matched,
-        mode: matched ? "merge" : draft.mode,
+        mode: matched ? "merge" : "create",
       };
     });
   };
@@ -412,15 +484,33 @@ export default function WikiCompileDialog({
     }));
   };
 
+  const buildBatchWithPendingTag = (
+    currentBatch: WikiDraftBatch,
+  ): WikiDraftBatch => {
+    const clean = tagDraft.trim().toLowerCase();
+    if (!clean) return { ...currentBatch, vaultPath };
+    const nextDrafts = currentBatch.drafts.map((d, i) => {
+      if (i !== activeIndex || d.tags.includes(clean)) return d;
+      return { ...d, tags: [...d.tags, clean] };
+    });
+    return { ...currentBatch, vaultPath, drafts: nextDrafts };
+  };
+
   const handleSaveDraft = async () => {
     if (!vaultPath || !batch || savingDraft) return;
+    const payloadBatch = buildBatchWithPendingTag(batch);
+    if (tagDraft.trim()) {
+      setBatch(payloadBatch);
+      setTagDraft("");
+    }
     setSavingDraft(true);
     setErrorMsg(null);
     try {
       const saved = await invoke<WikiDraftBatch>("wiki_save_draft", {
         vaultPath,
-        batch: { ...batch, vaultPath },
+        batch: payloadBatch,
       });
+      if (!mountedRef.current) return;
       setBatch(saved);
       setSavedBatches((prev) => [
         saved,
@@ -428,21 +518,27 @@ export default function WikiCompileDialog({
       ]);
       onToast("草稿已暂存至 .drafts，下次打开可继续审批");
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current) reportError(err);
     } finally {
-      setSavingDraft(false);
+      if (mountedRef.current) setSavingDraft(false);
     }
   };
 
   const handleApproveAndWrite = async () => {
     if (!vaultPath || !batch || approving || keptCount === 0) return;
+    const payloadBatch = buildBatchWithPendingTag(batch);
+    if (tagDraft.trim()) {
+      setBatch(payloadBatch);
+      setTagDraft("");
+    }
     setApproving(true);
     setErrorMsg(null);
     try {
       const res = await invoke<WikiWriteResult>("wiki_approve_batch", {
         vaultPath,
-        batch: { ...batch, vaultPath },
+        batch: payloadBatch,
       });
+      if (!mountedRef.current) return;
       const backupNote =
         res.backupPaths.length > 0
           ? `（已备份 ${res.backupPaths.length} 份原文）`
@@ -452,6 +548,7 @@ export default function WikiCompileDialog({
       );
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg =
         err instanceof Error
           ? err.message
@@ -461,12 +558,12 @@ export default function WikiCompileDialog({
       setErrorMsg(msg);
       reportError(err);
     } finally {
-      setApproving(false);
+      if (mountedRef.current) setApproving(false);
     }
   };
 
   const currentRelPath = activeDraft
-    ? `wiki/${activeDraft.domain}/${activeDraft.slug}.md`
+    ? `wiki/${slugifyWikiTitle(activeDraft.domain, "general")}/${slugifyWikiTitle(activeDraft.slug, "untitled")}.md`
     : "";
 
   const latestRecoverable =
@@ -536,11 +633,18 @@ export default function WikiCompileDialog({
               return (
                 <button
                   key={draft.id}
+                  id={`wiki-draft-tab-${idx}`}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
                   type="button"
                   role="tab"
                   aria-selected={isActive}
+                  aria-controls={`wiki-draft-panel-${idx}`}
+                  tabIndex={isActive ? 0 : -1}
                   className={`wiki-compile-tab${isActive ? " active" : ""}${draft.keep ? "" : " discarded"}`}
-                  onClick={() => setActiveIndex(idx)}
+                  onClick={() => selectTab(idx)}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 >
                   <span
                     className={`wiki-compile-tab-dot${draft.mode === "create" ? " create" : ""}`}
@@ -555,14 +659,16 @@ export default function WikiCompileDialog({
           </div>
         )}
 
-        {/* 3. Main Scrollable Content Area */}
-        <div className="wiki-compile-body">
-          {errorMsg && (
+        {errorMsg && (
+          <div className="wiki-compile-error-slot">
             <div className="wiki-compile-banner error" role="alert">
               <span>{errorMsg}</span>
             </div>
-          )}
+          </div>
+        )}
 
+        {/* 3. Main Scrollable Content Area */}
+        <div className="wiki-compile-body">
           {latestRecoverable && (
             <div className="wiki-compile-banner recovery">
               <div className="wiki-compile-banner-text">
@@ -635,7 +741,12 @@ export default function WikiCompileDialog({
             </div>
           ) : (
             activeDraft && (
-              <>
+              <div
+                id={`wiki-draft-panel-${activeIndex}`}
+                role="tabpanel"
+                aria-labelledby={`wiki-draft-tab-${activeIndex}`}
+                className="wiki-compile-tabpanel"
+              >
                 {/* Tidy Metadata Editor Row */}
                 <div className="wiki-compile-meta-card">
                   <div className="wiki-compile-meta-grid">
@@ -725,10 +836,10 @@ export default function WikiCompileDialog({
                     </div>
 
                     <div className="wiki-compile-mode-row">
-                      <fieldset
-                        className="wiki-compile-seg"
-                        aria-label="页面写入方式"
-                      >
+                      <fieldset className="wiki-compile-seg">
+                        <legend className="wiki-compile-sr-only">
+                          页面写入方式
+                        </legend>
                         <button
                           type="button"
                           className={`wiki-compile-seg-btn${activeDraft.mode === "create" ? " active" : ""}`}
@@ -829,11 +940,12 @@ export default function WikiCompileDialog({
                       已自动拦截 {activeDraft.rejectedQuotes.length}{" "}
                       条未通过逐字核验的候选引文（不会写入正式稿件）
                     </div>
-                    {activeDraft.rejectedQuotes.map((rq) => (
-                      <p
-                        key={`${rq.articleId}-${rq.quote}-${rq.rejectionReason ?? ""}`}
-                        className="wiki-compile-rejected-item"
-                      >
+                    {withUniqueKeys(
+                      activeDraft.rejectedQuotes,
+                      (rq) =>
+                        `${rq.articleId}-${rq.quote}-${rq.rejectionReason ?? ""}`,
+                    ).map(({ key, item: rq }) => (
+                      <p key={key} className="wiki-compile-rejected-item">
                         • 「{rq.quote || "(空引文)"}」 —{" "}
                         {rq.rejectionReason || "未通过原话匹配"}
                       </p>
@@ -844,19 +956,23 @@ export default function WikiCompileDialog({
                 {/* Editorial Serif Preview */}
                 {activeDraft.summaryParagraphs.length > 0 && (
                   <div className="wiki-compile-prose">
-                    {activeDraft.summaryParagraphs.map((para) => (
-                      <p key={para}>{para}</p>
+                    {withUniqueKeys(
+                      activeDraft.summaryParagraphs,
+                      (para) => para,
+                    ).map(({ key, item: para }) => (
+                      <p key={key}>{para}</p>
                     ))}
                   </div>
                 )}
 
                 {/* Left-Bordered Verbatim Quote Blocks */}
                 <div className="wiki-compile-quotes">
-                  {activeDraft.quotes.map((q, idx) => (
-                    <blockquote
-                      key={`${q.articleId}-${q.highlightId ?? idx}`}
-                      className="wiki-compile-quote-block"
-                    >
+                  {withUniqueKeys(
+                    activeDraft.quotes,
+                    (q) =>
+                      `${q.articleId}-${q.highlightId ?? "none"}-${q.quote}`,
+                  ).map(({ key, item: q }) => (
+                    <blockquote key={key} className="wiki-compile-quote-block">
                       <p className="wiki-compile-quote-text">
                         {`\u201c${q.quote}\u201d`}
                       </p>
@@ -871,7 +987,7 @@ export default function WikiCompileDialog({
                     </blockquote>
                   ))}
                 </div>
-              </>
+              </div>
             )
           )}
         </div>

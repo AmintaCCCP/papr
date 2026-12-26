@@ -17,7 +17,10 @@ use tauri_plugin_dialog::DialogExt;
 /// override) the target local Vault directory.
 #[tauri::command]
 pub async fn wiki_pick_vault_folder(app: AppHandle) -> AppResult<Option<String>> {
-    let Some(path) = app.dialog().file().blocking_pick_folder() else {
+    let picked = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(|e| AppError::other(format!("选择目录失败：{e}")))?;
+    let Some(path) = picked else {
         return Ok(None);
     };
     let path = path
@@ -90,7 +93,9 @@ pub async fn wiki_compile_highlights(
     if highlights.is_empty() {
         return Err(AppError::other("请至少选择一条高亮后再编译到 Wiki"));
     }
-    let root = wiki_compile::resolve_vault_root(&vault_path)?;
+    let root = tokio::task::spawn_blocking(move || wiki_compile::resolve_vault_root(&vault_path))
+        .await
+        .map_err(|e| AppError::other(format!("解析 Vault 目录失败：{e}")))??;
     let app_db = app.clone();
     let bypass = bypass_budget_once.unwrap_or(false);
     let resolved = state
