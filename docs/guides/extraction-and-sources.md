@@ -32,7 +32,7 @@ flowchart TB
         S1 --> S2["2. metadata::extract_metadata<br/>提取标题、作者、发布时间与主图"]
         S2 --> S3["3. discussions::try_extract_discussion<br/>识别社区/论坛讨论串结构"]
         S3 --> S4["4. academic + dom_smoothie::Readability<br/>提取脚注 → 规范化公式 → Readability 正文抽取 → 回挂缺失脚注"]
-        S4 --> S5["5. sanitize::sanitize<br/>白名单 HTML 净化与安全链接处理"]
+        S4 --> S5["5. sanitize::sanitize<br/>白名单 HTML 净化 · HTTP(S) 链接白名单<br/>安全内嵌 SVG 与 MathJax/KaTeX 公式（ID 命名空间隔离）"]
         S5 --> GATE{"桌面端自动质量门控<br/>text < 120 字 且 raw_html ≥ 1024 B？"}
         GATE -->|"否（正文完整）"| DONE["返回干净 HTML 正文"]
         GATE -->|"是（疑似 CSR/壳页面）"| WX["自动回退 webxtract<br/>（由 WebxtractEngineManager 托管）"]
@@ -52,7 +52,7 @@ flowchart TB
 | **Stage 2** | `metadata::extract_metadata` | 从 OpenGraph、Twitter Card、JSON-LD 及语义标签中抽取结构化标题、作者、发布时间与封面图 |
 | **Stage 3** | `discussions::try_extract_discussion` | 专门识别论坛与技术讨论串（如楼层/评论树结构）；若命中则直接输出保真讨论排版，避免被传统文章算法误删回复 |
 | **Stage 4** | `academic` + `dom_smoothie::Readability` | 先执行 `academic::extract_footnotes` 与 `academic::normalize_math_html`（保护 KaTeX/MathML/LaTeX 公式），再经 `dom_smoothie::Readability` 提取主正文，最后通过 `academic::reattach_missing_footnotes` 回挂可能被裁掉的学术脚注 |
-| **Stage 5** | `sanitize::sanitize` | 执行严格 HTML 白名单净化，剥离脚本、危险事件属性与跟踪像素，修复相对路径图片与链接 |
+| **Stage 5** | `sanitize::sanitize` | 执行严格 HTML 白名单净化，剥离脚本、危险事件属性与跟踪像素，强制 HTTP(S) 链接白名单（PR #228）并对改写后的 HTML 执行二次净化（PR #226）；支持**安全内嵌 SVG 矢量图与 MathJax/KaTeX SVG 公式渲染**（PR #248），对 `<svg>` 内 `id`/`url(#...)`/`href` 实施命名空间隔离与桌面/移动端响应式尺寸约束 |
 
 ### 3.1 桌面端自动回退与手动深度提取
 
@@ -75,10 +75,30 @@ flowchart TB
 | **ArXiv** | `https://arxiv.org/list/<category>`（可选 `/recent` 或 `/new` 后缀） | `https://rss.arxiv.org/rss/<category>` | 直接对接 ArXiv 官方分类 RSS |
 | **Bilibili UP 主** | `space.bilibili.com/<uid>`（可选 `/video` 或 `/dynamic`）、`m.bilibili.com/space/<uid>`（可选 `/video` 或 `/dynamic`） | `rsshub:///bilibili/user/{video\|dynamic}/{uid}` | 桌面端与移动端空间链接统一映射至本地/配置的 RSSHub 协议 |
 | **YouTube / Reddit / Mastodon** | YouTube 频道/播放列表/视频页；Reddit `/r/<sub>`（含 `hot`/`new`/`top`/`rising`）；Mastodon `/@handle` | 对应官方 XML/Atom、`.rss` 或经 ActivityPub 信号校验后的 RSS | 与浏览器扩展 `extension/src/detect.js` 保持一致的防误判规则 |
+| **小宇宙播客（PR #225）** | 小宇宙单集 / 节目主页链接或 Apple Podcasts 搜索结果 | 自动解析并规范化为可订阅的标准播客 RSS Feed | 修复搜索添加小宇宙托管播客时报「未找到可订阅源」的问题 |
 
 ---
 
-## 5. 常见故障排查
+## 5. YouTube 字幕提取、小红书浏览器运行时与抓取护栏
+
+### 5.1 YouTube 多客户端字幕提取与登录态联动（PR #239 / PR #242）
+
+- **InnerTube 多客户端与 PO-Token 过滤（`crates/papr-core/src/youtube.rs`）**：按顺序调度多套 InnerTube 客户端提取视频字幕，自动过滤需要 PO-Token 的受限轨道，优先选择视频原声音轨（避免误抓自动配音轨道），并在遇到 HLS-VTT 分片字幕时受 **`HlsBudget`** 预算护栏控制执行有界重试。
+- **登录态 `SAPISIDHASH` 与 `yt-signin` 窗口（`src-tauri/src/platform_auth.rs`）**：用户可通过独立零 IPC 权限的 `yt-signin` 持久化窗口登录 YouTube；认证抓取时仅向固定 InnerTube 端点发送 `Authorization: SAPISIDHASH` 与严格限定域名（`youtube.com` / `www.youtube.com` / `m.youtube.com`）的会话 Cookie，并使用独立无共享 Cookie Jar 的 HTTP 客户端（`build_client_no_cookies`），准确区分登录失效（`youtubeAuthInvalid`）与私密/会员视频不可播放（`youtubeUnplayable`）。
+
+### 5.2 小红书 Bun + Patchright 运行时与自主熔断器（PR #242）
+
+- **浏览器运行时与节流**：小红书解析器（`crates/papr-core/src/ingestion/parsers/xiaohongshu.rs`）基于受管 Bun + **Patchright**（Chromium）运行，统一使用一致的桌面浏览器 UA，应用代理配置并内置严格节流（列表抓取间隔 **`FEED_THROTTLE_MS = 4500ms`**、详情抓取间隔 **`DETAIL_THROTTLE_MS = 3500ms`**、单次超时 **`BROWSER_FETCH_TIMEOUT = 45s`**，单轮详情上限 `maxDetailsPerRefresh` 钳制在 `0..=10`）。
+- **持久化登录窗与 `XhsCircuitBreaker` 熔断器**：支持通过零 IPC 权限的 **`xhs-signin`** 持久化 Cookie 窗口完成登录；当检测到风控验证页或封禁信号时，`XhsCircuitBreaker` 自动熔断，执行 **15 分钟至 6 小时指数退避冷却** 与单次半开探测（half-open probe），熔断期间自动跳过调度周期并在恢复后重置失败计数与退避状态。
+
+### 5.3 抓取协议与子进程安全边界（PR #226 / PR #228 / PR #249）
+
+- **HTTP 重定向状态码边界（PR #249）**：`fetch.rs` 仅对标准重定向状态码 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 跳转，避免将 `304 Not Modified` 或其他非重定向 `3xx` 响应误报为 `Redirect missing Location header`。
+- **HTTP(S) 链接白名单与 RSSHub 环境变量过滤（PR #226 / PR #228）**：全摄取与打开链路仅允许 `http://` / `https://` 协议；本地 RSSHub 子进程严格按白名单透传环境变量，禁止把宿主无关敏感变量暴露给子进程。
+
+---
+
+## 6. 常见故障排查
 
 | 症状 | 常见原因 | 排查与解决方法 |
 | --- | --- | --- |

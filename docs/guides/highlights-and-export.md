@@ -78,6 +78,7 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
   - **`restore_highlight_review(id, snapshot)`**：当用户误点评分时，基于提交前的 FSRS 状态快照在写事务内原子回滚 `stability`、`difficulty`、`reps`、`lapses`、`state`、`last_reviewed_at` 与 `due_at`，确保复习历史无损可撤销。
 - **暂停复习**：通过 `set_highlight_review_suspended(id, true)` 可将单条划线移出每日到期复习队列（`list_due_highlights`，默认拉取 `100` 条、支持 `1..=500`）与重温列表。
 - **随机漫步（Random Walk）**：在 `HighlightsView` 未激活筛选条件时，顶部自动展示随机漫步卡片，支持一键换一批（`shuffleWalk`）或点击直达原文章定位。
+- **批注保存竞态保护与快捷键联动（PR #232 / PR #236）**：在 `HighlightsView` 编辑划线批注并提交保存期间，界面会锁定当前条目防止保存尚未完成时重新打开触发写覆盖竞态（PR #232）；同时高亮库与阅读器操作全面接入桌面端自定义快捷键体系与 WCAG 2.1.4 模式（PR #236）。
 
 ---
 
@@ -145,14 +146,14 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 - `transcript`：播客带时间戳文稿转写
 - `ai-chat`：AI 对话记录
 
-后端对应注册 `export_article_markdown`、`export_a4_pdf`、`save_text_file`、`save_binary_file` 等 Tauri 命令。导出的 A4 打印 HTML 与 Markdown 头部元数据（作者、来源、发布时间、分节标签与文档类型标题）均随当前界面语言自动本地化，并内联安全打印样式（固定页边距、代码块与引用块防跨页撕裂、字体回退链加固），保证中英文与日文长文档在导出 PDF 时排版稳定。
+后端对应注册 `export_article_markdown`、`export_a4_pdf`、`save_text_file`、`save_binary_file` 等 Tauri 命令。导出的 A4 打印 HTML 与 Markdown 头部元数据（作者、来源、发布时间、分节标签与文档类型标题）均随当前界面语言自动本地化，所有导出文档中的外部超链接均经 **HTTP(S) 协议白名单** 校验（PR #228），并内联安全打印样式（固定页边距、代码块与引用块防跨页撕裂、字体回退链加固），保证中英文与日文长文档在导出 PDF 时排版稳定。
 
-### 6.2 文章图片复制与本地保存（`src/lib/imageActions.ts`）
+### 6.2 文章图片复制与本地保存（`src/lib/imageActions.ts`、`crates/papr-core/src/ingestion/image.rs`）
 
-- **支持来源**：自动基于文章 URL 解析相对路径，支持 `http://`、`https://`、`data:image/*` 与 `blob:` 图片地址（Eagle 存图仅限 `http(s)` 地址）。
-- **双运行时回退**：
-  - **Tauri 桌面端**（`isTauriRuntime()`）：调用原生 `copy_image` / `save_image` 命令，支持无 CORS 限制地抓取带 Referer 的远端图片、转换为 PNG 写入系统剪贴板或弹出原生保存对话框。
-  - **Web / 移动端回退**：自动降级使用浏览器剪贴板 API 与基于 MIME / URL 推导安全文件名的 `<a download>` 下载流程。
+- **支持来源与安全边界（PR #240 / PR #246）**：自动基于文章 URL 解析相对路径，支持 `http://`、`https://`、`data:image/*` 与 `blob:` 图片地址（Eagle 存图仅限 `http(s)` 地址）。远端与回退下载均严格校验 **`image/*` MIME 类型** 与 **`25 MiB` 体积上限**（`MAX_WEB_IMAGE_BYTES = 25 * 1024 * 1024`，与 Rust 侧 `MAX_IMAGE_BYTES` 对齐），Web 端 `fetch` 统一附带 **`credentials: "omit"`** 防止跨站携带凭证。
+- **双运行时与 SOCKS5 / WebView 回退**：
+  - **Tauri 桌面端**（`isTauriRuntime()`）：优先调用原生 `copy_image` / `save_image` 命令，支持无 CORS 限制地抓取带 Referer 的远端图片、支持 **SOCKS5 代理** 并完整透出底层 HTTP 错误原因链（PR #246）；当原生抓取因网络策略受阻且图片已在阅读器渲染时，桌面端支持安全回退至当前 WebView Canvas 转换 PNG 写入剪贴板（保留原始错误链用于诊断）。
+  - **Web / 移动端回退**：自动降级使用浏览器剪贴板 API（非 PNG 自动转码为 PNG）与基于 MIME / URL 推导安全文件名的 `<a download>` 下载流程。
 
 ---
 

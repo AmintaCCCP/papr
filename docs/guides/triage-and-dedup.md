@@ -34,10 +34,12 @@ flowchart TB
         S1 --> S2["Stage 2：并发摘要生成<br/>STAGE2_CONCURRENCY = 2<br/>单簇输入 ≤ 28,000 字 · 图片 ≤ 16"]
         S2 --> ERR{"输出状态检查"}
         ERR -->|"completed == false<br/>(aiDedupIncomplete)"| COMPACT["紧凑提示词重试 1 次<br/>STAGE2_COMPACT_RETRY_SUFFIX"]
-        ERR -->|"瞬时网络/限流/5xx"| TRANS["退避 1200ms 重试 1 次<br/>STAGE2_TRANSIENT_RETRY_DELAY"]
+        ERR -->|"非 429 瞬时网络/5xx"| TRANS["退避 1200ms 重试 1 次<br/>STAGE2_TRANSIENT_RETRY_DELAY"]
+        ERR -->|"HTTP 429 / 529 限流"| RL["DedupRateLimitCoordinator<br/>Retry-After 钳制 500ms-120s<br/>或 2s-30s 指数退避+500ms抖动<br/>降级串行 1500ms · 单条 ≤2 次 · 连续 4 次熔断"]
         ERR -->|"成功"| STORE["落盘合并摘要 + 关联簇成员"]
         COMPACT --> STORE
         TRANS --> STORE
+        RL -->|"恢复重试成功"| STORE
         STORE -.->|"可选保留策略"| CLEAN["dedup_cleanup_digests<br/>默认关闭；开启后按 1..3650 天清理<br/>自动保护收藏/稍后读/有划线摘要"]
     end
 ```
@@ -97,13 +99,17 @@ flowchart TB
 - **Stage 1（高密度聚类）**：每批最多 **`STAGE1_MAX_BATCH_SIZE = 24`** 篇；常规文章提取 **`STAGE1_LEAD_CHARS = 240`** 字符导语，标题/摘要歧义文章放宽至 **`STAGE1_AMBIGUOUS_LEAD_CHARS = 480`** 字符；单个去重簇最多容纳 **`MAX_CLUSTER_SIZE = 8`** 篇文章。
 - **Stage 2（并行摘要生成）**：通过有界并发 **`STAGE2_CONCURRENCY = 2`** 为每个事件簇合成结构化中文/英文摘要，单簇合并正文上限 **`STAGE2_CLUSTER_TOTAL_CHARS = 28000`** 字符，最多保留 **`MAX_IMAGES_PER_CLUSTER = 16`** 张代表配图。
 
-### 4.2 Stage 2 恢复重试与错误脱敏（`dedup_runner.rs`）
+### 4.2 Stage 1 / Stage 2 限流协调器、恢复重试与错误脱敏（`dedup_runner.rs`、`ai.rs`）
 
-当面对长新闻簇或不稳定上游 API 时，Stage 2 执行两类定向恢复策略，而不是直接丢弃整簇：
+当面对长新闻簇或不稳定上游 API 时，去重流水线对「输出截断」「一般瞬时网络/5xx 故障」与「HTTP 429 / 529 限流」采用精细化分类恢复，而不是盲目重试或直接丢弃整批任务：
 
-1. **输出截断紧凑重试**：若模型返回 `completed == false`（对应标准错误码 `aiDedupIncomplete`），自动在 Prompt 末尾追加 **`STAGE2_COMPACT_RETRY_SUFFIX`**（要求精简篇幅并完整闭合结构）并重试 **1 次**。
-2. **瞬时故障退避重试**：经 `is_transient_stage2_error` 判定为网络抖动、超时、429 限流或 5xx 服务端错误时，等待 **`STAGE2_TRANSIENT_RETRY_DELAY = 1200ms`** 后自动重试 **1 次**。
-3. **错误脱敏截断**：最终失败的诊断信息经 **`STAGE2_ERROR_MAX_CHARS = 240`** 截断并剥离敏感凭据后再返回 UI，避免超长 HTML 错误页污染前端提示。
+1. **输出截断紧凑重试（Stage 2）**：若模型返回 `completed == false`（对应标准错误码 `aiDedupIncomplete`），自动在 Prompt 末尾追加 **`STAGE2_COMPACT_RETRY_SUFFIX`**（要求精简篇幅并完整闭合结构）并重试 **1 次**。
+2. **一般瞬时网络/5xx 故障重试（Stage 2）**：经 `is_transient_stage2_error` 判定为非 429 的网络超时、连接重置或 500/502/503/504 服务端错误时，等待 **`STAGE2_TRANSIENT_RETRY_DELAY = 1200ms`**（可取消）后自动重试 **1 次**。
+3. **HTTP 429 / 529 限流分类与 `DedupRateLimitCoordinator`（覆盖 Stage 1 与 Stage 2）**：
+   - **限流分类（`AiRateLimitKind`）**：区分临时 RPM/TPM 限流（`Transient`）与账号/免费层额度耗尽（`QuotaExhausted`）。解析上游 `Retry-After`、`retry-after-ms` 或 `x-ratelimit-reset-*` 响应头，并将等待时间安全钳制在 **`RATE_LIMIT_RETRY_AFTER_MIN = 500ms`** 至 **`RATE_LIMIT_RETRY_AFTER_MAX = 120s`** 之间。
+   - **自适应并发降级与指数退避**：首次遭遇 429 时，协调器立即将有效并发从 `STAGE2_CONCURRENCY = 2` 降级为**串行（并发 1）**并在恢复后保持 **`degraded_pacing = 1500ms`** 的请求间隔；若服务端未提供 `Retry-After`，则按 **`base_backoff = 2s`** 至 **`max_backoff = 30s`** 执行指数退避并叠加 **`max_jitter = 500ms`** 随机抖动。
+   - **单条重试与运行级熔断**：单个 Stage 1 批次或 Stage 2 簇最多重试 **`max_retries_per_item = 2`** 次；若整次运行累计出现 **`max_consecutive_rate_limits = 4`** 次连续瞬时 429（或任意一次明确命中 `QuotaExhausted`），立即触发运行级熔断器，快速跳过剩余簇并向 UI 返回脱敏后的可操作提示。
+4. **错误脱敏截断**：最终失败的诊断信息经 **`STAGE2_ERROR_MAX_CHARS = 240`** 截断并剥离敏感凭据（如 Bearer Token、`sk-*` 密钥）后再返回 UI，避免超长 HTML 错误页或密钥泄露污染前端提示。
 
 ### 4.3 去重摘要保留策略与清理命令
 
@@ -129,4 +135,5 @@ flowchart TB
 | 优质文章偶尔被误打低分 | 单次模型采样波动 | 在「低分自适应复投（`revote`）」标签页确认复投已启用，适当调大边界容差（默认 `1.0`，最大 `3.0`）或追加复投次数（`1..=2`），并对误判文章点「挽救」 |
 | 过滤中途停止，提示预算已暂停 | 触发每日或月度 AI 预算上限 | 查看 AI 设置中的预算额度，或在 CLI 执行 `papr ai usage --json` 检查当日消耗；待次日重置或调高预算后重新运行 |
 | 去重 Stage 2 报 `aiDedupIncomplete` | 单簇内容过多或模型 `max_tokens` 偏小，紧凑重试 1 次后仍被截断 | 在 AI 路由中为去重摘要任务分配上下文/输出上限更宽裕的模型，或适当缩小去重时间窗口与单批候选数 |
+| 去重提示 `HTTP 429` 限流熔断并跳过剩余簇 | 免费层/账号额度耗尽（`QuotaExhausted`）或连续 4 次触发瞬时 RPM 限流触发 `DedupRateLimitCoordinator` 熔断 | 稍后重试、调小单批候选数，或在 AI 设置中切换至限流更宽松的模型/供应商或本地 Ollama |
 | 去重摘要清理后部分旧摘要依然存在 | 这些摘要已被收藏、加入稍后读或包含划线批注 | 属于预期保护行为；如需强制移除，请在界面对该条目执行单条删除（`dedup_delete_digest`） |

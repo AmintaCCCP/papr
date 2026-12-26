@@ -25,7 +25,7 @@ flowchart TB
         TICK["后台刷新完成后异步触发"] --> LOCK["单飞锁 briefing_scheduler_lock<br/>交互式 AI 对话进行中则主动让行"]
         LOCK --> CALC["compute_due_and_missed_slots<br/>支持 daily / weekly<br/>过去漏跑最多回补 7 天（MAX_BACKFILL_DAYS = 7）"]
         CALC --> CLAIM["按 (schedule_id, scheduled_date) 幂等抢占<br/>连续补跑间隔 3s（BACKFILL_PACE_DELAY）"]
-        CLAIM --> GEN["ai_pipelines::run_briefing<br/>复用 AI 路由、预算护栏与旧知重现<br/>（briefing_resurface_highlights）"]
+        CLAIM --> GEN["ai_pipelines::run_briefing<br/>briefing_engine_config：均衡配额(3/8/24+零丢弃溢出)<br/>4 种领域配置 · BM25 历史检索(K1=1.5/B=0.75)<br/>45%/30%/25% 头中尾采样 · 旧知重现"]
         GEN -->|"成功"| SAVE["落盘简报 + 通知 + briefings-updated"]
         GEN -->|"无文章"| SKIP["标记 skipped_empty（不打扰通知）"]
         GEN -->|"失败"| FAIL["标记 failed + 本地化错误通知<br/>aiIncompleteResponse / aiEmptyResponse"]
@@ -67,8 +67,24 @@ flowchart TB
   - 漏跑日期按**时间正序（从旧到新）**依次执行，相邻补跑之间固定插入 **`BACKFILL_PACE_DELAY = 3s`** 节流延迟，避免触发上游 LLM 速率限制。
 - **单飞锁与交互优先**：调度器持有 `AppState::briefing_scheduler_lock` 防止重入；若检测到用户正在进行交互式 AI 对话或手动简报流式输出，后台调度会主动让行，避免抢占模型额度或卡顿体验。
 - **幂等防重与重试**：每次运行前在 SQLite 中以 `(schedule_id, scheduled_date)` 唯一键执行 `claim_briefing_run`。已记录为 `succeeded`、`running`、`failed` 或 `skipped_empty` 的日期不会被自动心跳重复执行或死循环重试；对于失败任务，用户可在界面查看漏跑缺口（`briefing_list_gaps`）、批量补跑（`briefing_backfill_gaps`）或单条手动重试（`briefing_retry_run`）。
+- **调度面板护栏（PR #232）**：桌面端 `BriefingSchedulesPanel` 与 `BriefingScheduleModal` 增加了表单校验、状态锁与防重复提交护栏，避免快速连点导致重复创建或并发触发同一补跑任务。
 - **旧知重现开关（`briefing_resurface_highlights`）**：`ai_pipelines.rs` 读取设置键 `briefing_resurface_highlights`（默认在前端「旧知重现 / Resurface」按钮可控），在生成定时或手动简报时自动穿插近期高价值划线与批注，帮助旧知在日常简报中自然复现。
 - **桌面通知标准化 AI 错误码本地化**：当后台定时简报出现流式中断（`BriefingOutcome::Incomplete`）或模型返回空结果/取消（`BriefingOutcome::Empty` / `Cancelled`）时，`briefing_scheduler.rs` 统一产出标准化错误码 `aiIncompleteResponse` 与 `aiEmptyResponse`，由 `src-tauri/src/notify.rs` 按当前语言（`zh` / `ja` / `en`）本地化为自然可读的桌面通知文案，避免将原始技术代号直接暴露给用户。
+
+### 3.2 AI 简报引擎四大升级（`briefing_engine_config`，PR #247）
+
+在 `crates/papr-core/src/ai.rs` 与 `src-tauri/src/ai_pipelines.rs` 中，简报生成引擎通过 **`briefing_engine_config`** 统一编排以下四项核心能力（均仅影响临时 LLM Prompt 上下文，绝不修改本地存储的文章原文）：
+
+1. **无损均衡配额（`BriefingQuotaConfig`）**：
+   - 默认配额：**单订阅源精选上限 `max_featured_per_feed = 3`**、**单文件夹精选上限 `max_featured_per_folder = 8`**、**总精选上限 `max_total_featured = 24`**；
+   - **零丢弃溢出层（Zero-Drop Overflow）**：超出精选配额的文章**绝不会被静默丢弃**，而是全部进入紧凑溢出层（coarse snippet），确保 100% 输入文章均被简报覆盖，避免单个高频源垄断整份简报。
+2. **4 种领域处理配置（`ProcessingProfile`）**：
+   - 支持 `Auto`（自动依据关键词与领域特征选择）、`NewsDigest`（新闻脉络与时间线）、`TechDeepDive`（技术架构、机制、基准与工程权衡）及 `FinanceBrief`（宏观/市场信号、关键数据、催化剂与受影响标的/风险）。
+3. **轻量本地 BM25 历史简报检索（`HistorySearchConfig`）**：
+   - 使用标准 BM25 公式（**`K1 = 1.5`**、**`B = 0.75`**）纯本地扫描近期历史简报，自动注入高度相关的往期脉络以追踪事件连续性；
+   - 默认参数：**扫描最近 `max_history_docs = 12` 份历史简报**、**最多注入 `max_hits = 3` 条命中**、**最低相关性得分 `min_score = 1.2`**、**单条摘录上限 `max_excerpt_chars = 360`**、**总注入预算 `max_total_chars = 1200`**。
+4. **头中尾三段长文采样（`SamplingConfig`）**：
+   - 对超长精选文章按 **45% 开头（Head） / 30% 中段（Middle） / 25% 结尾（Tail）** 比例分配上下文预算，段间以 `\n[...]\n` 标记衔接，避免传统头部截断丢失文章结论与关键数据。
 
 ---
 
@@ -144,7 +160,7 @@ flowchart TB
 ## 6. 播客离线缓存与 LRU 配额管理
 
 - **缓存目录与命名**：单集音频下载到 `app_cache_dir/podcast-cache/`，文件名为确定性格式 `episode-<article_id>.<ext>`。
-- **扩展名白名单**：仅允许 `mp3`、`m4a`、`ogg`、`opus`、`wav`、`aac`、`flac`、`mp4`（优先依据 MIME 类型推断，其次 URL 后缀，默认回退 `mp3`）。
+- **扩展名白名单与重定向状态码边界**：仅允许 `mp3`、`m4a`、`ogg`、`opus`、`wav`、`aac`、`flac`、`mp4`（优先依据 MIME 类型推断，其次 URL 后缀，默认回退 `mp3`）。下载与外发链路遵循严格的 HTTP 重定向边界（PR #249）：仅对 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 重定向，不再将 `304 Not Modified` 或其他非重定向 `3xx` 状态码误判为缺失 `Location` 头的重定向错误。
 - **路径安全校验**：`resolve_safe_cache_path` 与 `validate_path_in_cache_dir` 强制校验规范化后的物理路径严格位于缓存目录内部，拦截 `..` 路径穿越与越界符号链接。
 - **配额与自动 LRU 淘汰**：
   - 配置键：**`podcast_cache_quota_mb`**，默认 **`2048 MiB`**（`DEFAULT_PODCAST_CACHE_QUOTA_MB = 2048`，即 `2 GiB`），最小生效值 `64 MiB`（低于 `64` 时回退默认）。

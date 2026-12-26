@@ -8,14 +8,17 @@ with one click.
 
 - **Declared feed discovery** — scans every page for `<link rel="alternate">`
   tags with MIME type `application/rss+xml`, `application/atom+xml`,
-  `application/feed+json`, or `application/json`, resolving relative URLs and
-  deduplicating results.
+  `application/feed+json`, or `application/json` (stripping semicolon MIME
+  parameters such as `; charset=utf-8` before matching), resolving relative URLs
+  and deduplicating results.
 - **Well-known source discovery** — derives feed URLs the same way the Papr
   desktop app does when a site does not declare a `<link>` tag:
   - **YouTube**: `/channel/UC...`, `/playlist?list=...`, and vanity/video pages
-    (`/@handle`, `/c/...`, `/user/...`, `/watch`) resolved by extracting the
-    `UC...` channel ID from page HTML, with localized fallback titles
-    (`youtubeChannelTitle` / `youtubePlaylistTitle`).
+    (`/@handle`, `/c/...`, `/user/...`, `/watch`) resolved by prioritizing live
+    DOM metadata and visible channel links to extract the `UC...` channel ID,
+    falling back to page HTML parsing only on cold loads when live DOM yields no
+    result, with localized fallback titles (`youtubeChannelTitle` /
+    `youtubePlaylistTitle`).
   - **Reddit**: `/r/<subreddit>` and its `hot`, `new`, `top`, and `rising`
     listings (`/.rss`).
   - **Mastodon**: single-segment `/@handle` profiles, gated on verified
@@ -33,11 +36,18 @@ with one click.
   distinguishes four graded empty states when no feeds are listed:
   - `empty`: page scanned cleanly with no feeds found.
   - `reload`: content script not yet attached (e.g. tab opened before install)
-    — shows a one-click **Reload page** action.
-  - `unknown`: transient messaging/runtime failure — also offers a one-click
-    **Reload page** recovery button.
+    — shows a one-click **Reload page** action that calls `chrome.tabs.reload`,
+    listens on `chrome.tabs.onUpdated` for `status === "complete"` (`8000ms`
+    timeout), and automatically invokes `scanTab` with up to `4` rescan retries
+    spaced `250ms` apart (restoring the button or switching to `restricted` on
+    timeout/failure, and cleaning up listeners and timers on popup `unload`).
+  - `unknown`: transient messaging/runtime failure — also offers the same
+    one-click **Reload page** auto-rescan recovery flow.
   - `restricted`: browser-internal or restricted pages (`chrome://`,
     `about:`, extension stores) where content scripts cannot run.
+- **Popup accessibility** — `#subtitle` and `#handoff-hint` expose
+  `role="status"` and `aria-live="polite"` so screen readers announce scan
+  results, reload progress, and handoff guidance cleanly.
 
 ## How "Subscribe in Papr" & "Copy URL" work
 
@@ -76,8 +86,11 @@ Each detected feed in the popup offers two actions:
   for English, Simplified Chinese, and Japanese (covering toolbar tooltips,
   popup actions, `#handoff-hint`, `copyUrlFailed`, all four graded empty
   states, and YouTube `youtubeChannelTitle` / `youtubePlaylistTitle` labels).
-- `popup.js` localizes static `[data-i18n]` elements and dynamic strings via
-  `chrome.i18n.getMessage` with English fallbacks.
+- `popup.js` runs `localizeDocument()` to localize static `[data-i18n]` elements
+  and dynamic strings via `chrome.i18n.getMessage` with English fallbacks, and
+  synchronizes `document.documentElement.lang` via `resolveUiLanguage()` and
+  `normalizeBcp47Lang()` (normalizing MV3 tags such as `zh_CN` to BCP 47
+  `zh-CN`).
 - `src/background.js` formats localized toolbar tooltips using `badgeTitleOne`,
   `badgeTitleMany`, and `badgeTitleNone`.
 
@@ -92,13 +105,19 @@ the Firefox add-on ID (`papr-feed-finder@papr.app`) with
 `tab.title` (only `tab.id`), browsers show no install-time permission warning.
 
 - **Memoized detection & SPA invalidation (`src/content.js`)**: results are
-  cached per `location.href` (reading `document.documentElement.outerHTML` only
-  on YouTube hosts). The cache is invalidated and re-reported (`300ms` debounce)
-  on `document.head` mutations (`MutationObserver`), `popstate`, `hashchange`,
-  `yt-navigate-finish`, and Navigation API `navigatesuccess` /
-  `currententrychange` events. In browsers without the Navigation API (such as
-  Firefox `< 147`), a `1000ms` URL poll runs while the tab is visible. On
-  non-bfcache `pagehide`, all observers, listeners, and timers are cleaned up.
+  cached per `location.href`. On YouTube hosts, `detect()` calls
+  `readLiveYoutubeChannelId()` first — inspecting `meta[itemprop="channelId"]`,
+  `link[rel="canonical"]`, `link[itemprop="url"]`, and visible (non-`[hidden]`)
+  channel links — and tracks `hasSpaNavigated` so it falls back to
+  `document.documentElement.outerHTML` **only** on cold loads
+  (`!hasSpaNavigated`) when live DOM yields no channel ID (preventing stale SSR
+  scripts from a landing page from leaking after SPA navigation). The cache is
+  invalidated and re-reported (`300ms` debounce) on `document.head` mutations
+  (`MutationObserver`), `popstate`, `hashchange`, `yt-navigate-finish`, and
+  Navigation API `navigatesuccess` / `currententrychange` events. In browsers
+  without the Navigation API (such as Firefox `< 147`), a `1000ms` URL poll runs
+  while the tab is visible. On non-bfcache `pagehide`, all observers, listeners,
+  and timers are cleaned up.
 - **Zero-permission badge reset (`src/background.js`)**: because zero-permission
   MV3 extensions do not receive `changeInfo.url` in `chrome.tabs.onUpdated`, the
   service worker unconditionally clears the badge (`setBadge(tabId, 0)`) on
@@ -143,18 +162,18 @@ sequenceDiagram
 extension/
   manifest.json            MV3 manifest (Chrome + Firefox, zero permissions, default_locale: en)
   package.json             Marks plain .js scripts as CommonJS for Node/Vitest (ignored by browsers)
-  popup.html / popup.js    Toolbar popup UI (light/dark theme, hidden-iframe handoff, Copy URL, i18n)
+  popup.html / popup.js    Toolbar popup UI (light/dark theme, reload auto-rescan, hidden-iframe handoff, Copy URL, a11y & BCP 47 i18n)
   _locales/
     en/messages.json       English UI strings (27 keys)
     zh_CN/messages.json    Simplified Chinese UI strings (27 keys)
     ja/messages.json       Japanese UI strings (27 keys)
   src/
-    detect.js              Pure feed-detection logic (classic script + CommonJS dual-mode)
-    content.js             DOM scanning, per-URL cache, SPA invalidation & pagehide cleanup
+    detect.js              Pure feed-detection logic (MIME parameter stripping, live YouTube ID priority, classic + CommonJS dual-mode)
+    content.js             DOM scanning, live YouTube channel lookup, cold-load-only outerHTML fallback, per-URL cache & SPA invalidation
     background.js          Service worker — badge rendering, unconditional loading reset & i18n tooltips
   test/
-    detect.test.ts         Node unit tests for src/detect.js
-    extension.test.ts      jsdom integration tests for manifest, locales, background, content & popup
+    detect.test.ts         Node unit tests for src/detect.js (incl. MIME parameter stripping & live YouTube ID precedence)
+    extension.test.ts      jsdom integration tests for manifest, locales, background, content SPA & popup reload/a11y
   icons/                   Toolbar icons (16 / 48 / 128 px)
 ```
 
@@ -169,16 +188,21 @@ Extension tests live under `extension/test/` and are included in the root
 Vitest configuration (`vitest.config.ts`, pattern `extension/test/**/*.test.{js,ts}`):
 
 - `extension/test/detect.test.ts` — Node unit tests loading `src/detect.js` via
-  `createRequire`, covering declared feed parsing and YouTube/Reddit/Mastodon
-  discovery rules.
+  `createRequire`, covering declared feed parsing (including MIME parameter
+  stripping such as `application/rss+xml; charset=utf-8`), live
+  `signals.youtubeChannelId` precedence over `pageHtml`, and
+  YouTube/Reddit/Mastodon discovery rules.
 - `extension/test/extension.test.ts` — `@vitest-environment jsdom` integration
   tests covering the `manifest.json` zero-permission and `default_locale`
   guardrails, `_locales/{en,zh_CN,ja}` 27-key parity, `background.js` badge
-  reset and localized tooltips, `content.js` SPA invalidation and Mastodon
-  signal forwarding, and `popup.js` hidden-iframe handoff, `#handoff-hint`
-  guidance, `2500ms` button reset, `Copy URL` fallback & `.is-error` /
-  `copyUrlFailed` feedback, all four graded empty states (`empty`, `reload`,
-  `unknown`, `restricted`), and i18n rendering.
+  reset and localized tooltips, `content.js` live YouTube DOM channel ID
+  extraction, SPA no-`outerHTML` fallback, SPA invalidation, and Mastodon signal
+  forwarding, and `popup.js` hidden-iframe handoff, `#handoff-hint` guidance,
+  `2500ms` button reset, `Copy URL` fallback & `.is-error` / `copyUrlFailed`
+  feedback, all four graded empty states (`empty`, `reload`, `unknown`,
+  `restricted`), reload-and-rescan recovery (`8000ms` timeout, `4` retries at
+  `250ms`, `unload` cleanup), `#subtitle` `role="status" aria-live="polite"`
+  accessibility attributes, and BCP 47 `<html lang>` synchronization.
 
 ```sh
 pnpm test                             # run the full repository test suite
