@@ -36,15 +36,11 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Serialize;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::webview::{
-    Color, NewWindowResponse, PageLoadEvent, WebviewBuilder, WebviewWindowBuilder,
-};
-use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent,
-};
+use tauri::webview::{Color, NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl};
 use tauri_plugin_opener::OpenerExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
@@ -82,9 +78,7 @@ pub struct YoutubeAuthChangedPayload {
 /// Default embedded WebView User-Agents (notably macOS `WKWebView`, which omits
 /// `Version/... Safari/605.1.15`) are rejected by Google Sign-In with
 /// `403: disallowed_useragent` and trigger stricter YouTube bot checks.
-pub fn youtube_browser_user_agent() -> &'static str {
-    crate::platform_auth::desktop_browser_user_agent()
-}
+pub use crate::platform_auth::desktop_browser_user_agent as youtube_browser_user_agent;
 
 /// Action taken when `yt-player` requests opening a new window (`target="_blank"` / `window.open`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -860,7 +854,7 @@ pub async fn open_youtube_view(
         let app_page = app.clone();
         let builder = WebviewBuilder::new(YT_WEBVIEW_LABEL, WebviewUrl::External(parsed))
             .background_color(Color(0, 0, 0, 255))
-            .user_agent(youtube_browser_user_agent())
+            .user_agent(crate::platform_auth::desktop_browser_user_agent())
             .on_navigation(move |url| match classify_player_navigation(url) {
                 PlayerNavigationAction::RedirectToSignin(signin_url) => {
                     let app_task = app_nav.clone();
@@ -1064,54 +1058,31 @@ pub(crate) fn open_youtube_signin_window(
     app: &AppHandle,
     target_url: Option<url::Url>,
 ) -> AppResult<()> {
-    let _open_guard = YT_SIGNIN_OPEN_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let already_signed_in = check_youtube_signed_in(app);
-    let url = resolve_signin_url(target_url.clone(), already_signed_in);
-
-    if let Some(existing) = app.get_webview_window(YT_SIGNIN_WINDOW_LABEL) {
-        if target_url.is_some() {
-            let _ = existing.navigate(url);
-        }
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let handled = Arc::new(AtomicBool::new(false));
-    let handled_page = Arc::clone(&handled);
+    let navigate_existing = target_url.is_some();
+    let url = resolve_signin_url(target_url, already_signed_in);
     let app_page = app.clone();
-    let app_popup = app.clone();
+    let app_close = app.clone();
 
-    let win = WebviewWindowBuilder::new(app, YT_SIGNIN_WINDOW_LABEL, WebviewUrl::External(url))
-        .title("Sign in to YouTube")
-        .inner_size(520.0, 680.0)
-        .min_inner_size(400.0, 520.0)
-        .center()
-        .user_agent(youtube_browser_user_agent())
-        .on_navigation(|nav_url| nav_url.scheme() == "https" || nav_url.as_str() == "about:blank")
-        .on_new_window(move |popup_url, _features| {
-            if matches!(popup_url.scheme(), "http" | "https") {
-                let _ = app_popup
-                    .opener()
-                    .open_url(popup_url.as_str(), None::<&str>);
-            }
-            NewWindowResponse::Deny
-        })
-        .on_page_load(move |window, payload| {
-            if payload.event() != PageLoadEvent::Finished {
-                return;
-            }
-            if !is_youtube_post_signin_url(payload.url()) {
+    crate::platform_auth::open_or_focus_signin_webview(
+        app,
+        crate::platform_auth::SigninWebviewConfig {
+            open_lock: &YT_SIGNIN_OPEN_LOCK,
+            label: YT_SIGNIN_WINDOW_LABEL,
+            title: "Sign in to YouTube",
+            inner_size: (520.0, 680.0),
+            min_inner_size: (400.0, 520.0),
+            url,
+            navigate_existing,
+            error_context: "Failed to open YouTube sign-in window",
+        },
+        move |window, loaded_url, handled| {
+            if !is_youtube_post_signin_url(loaded_url) {
                 return;
             }
             let app_task = app_page.clone();
-            let handled_task = Arc::clone(&handled_page);
-            let win_task = window.clone();
             tauri::async_runtime::spawn(async move {
-                let signed_in = win_task
+                let signed_in = window
                     .cookies()
                     .map(|cookies| {
                         has_youtube_auth_cookie_entries(
@@ -1119,20 +1090,14 @@ pub(crate) fn open_youtube_signin_window(
                         )
                     })
                     .unwrap_or(false);
-                if signed_in && !handled_task.swap(true, Ordering::SeqCst) {
+                if signed_in && !handled.swap(true, Ordering::SeqCst) {
                     reload_player_if_open(&app_task);
                     emit_youtube_auth_changed(&app_task, true, true);
-                    let _ = win_task.close();
+                    let _ = window.close();
                 }
             });
-        })
-        .build()
-        .map_err(|e| AppError::other(format!("Failed to open YouTube sign-in window: {e}")))?;
-
-    let app_close = app.clone();
-    let handled_close = Arc::clone(&handled);
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) && !handled_close.swap(true, Ordering::SeqCst) {
+        },
+        move || {
             let app_task = app_close.clone();
             tauri::async_runtime::spawn(async move {
                 let signed_in = check_youtube_signed_in(&app_task);
@@ -1141,10 +1106,8 @@ pub(crate) fn open_youtube_signin_window(
                 // session, so a plain window close must not clear re-auth.
                 emit_youtube_auth_changed(&app_task, signed_in, false);
             });
-        }
-    });
-
-    Ok(())
+        },
+    )
 }
 
 /// Open (or focus) the in-app YouTube sign-in window so the user can

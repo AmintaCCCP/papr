@@ -525,6 +525,84 @@ pub fn on_youtube_auth_changed(app: &AppHandle, signed_in: bool, session_verifie
     });
 }
 
+/* ── Shared in-app sign-in / verification WebView orchestration ────────── */
+
+/// Configuration for an in-app sign-in or verification WebView window that
+/// shares Papr's persistent WebView cookie store with zero Tauri IPC access.
+pub(crate) struct SigninWebviewConfig<'a> {
+    pub open_lock: &'a Mutex<()>,
+    pub label: &'static str,
+    pub title: &'static str,
+    pub inner_size: (f64, f64),
+    pub min_inner_size: (f64, f64),
+    pub url: url::Url,
+    pub navigate_existing: bool,
+    pub error_context: &'static str,
+}
+
+/// Open (or focus and optionally navigate) a singleton in-app sign-in WebView
+/// window with unified desktop User-Agent, HTTPS-only navigation guard,
+/// external popup forwarding, and `Arc<AtomicBool>` close-race protection.
+pub(crate) fn open_or_focus_signin_webview<FPage, FClose>(
+    app: &AppHandle,
+    config: SigninWebviewConfig<'_>,
+    on_page_finished: FPage,
+    on_destroyed: FClose,
+) -> AppResult<()>
+where
+    FPage: Fn(tauri::WebviewWindow, &url::Url, Arc<AtomicBool>) + Send + Sync + 'static,
+    FClose: Fn() + Send + 'static,
+{
+    let _open_guard = config.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(existing) = app.get_webview_window(config.label) {
+        if config.navigate_existing {
+            let _ = existing.navigate(config.url);
+        }
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let handled = Arc::new(AtomicBool::new(false));
+    let handled_page = Arc::clone(&handled);
+    let app_popup = app.clone();
+
+    let win = WebviewWindowBuilder::new(app, config.label, WebviewUrl::External(config.url))
+        .title(config.title)
+        .inner_size(config.inner_size.0, config.inner_size.1)
+        .min_inner_size(config.min_inner_size.0, config.min_inner_size.1)
+        .center()
+        .user_agent(desktop_browser_user_agent())
+        .on_navigation(|nav_url| nav_url.scheme() == "https" || nav_url.as_str() == "about:blank")
+        .on_new_window(move |popup_url, _features| {
+            if matches!(popup_url.scheme(), "http" | "https") {
+                let _ = app_popup
+                    .opener()
+                    .open_url(popup_url.as_str(), None::<&str>);
+            }
+            NewWindowResponse::Deny
+        })
+        .on_page_load(move |window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
+            on_page_finished(window, payload.url(), Arc::clone(&handled_page));
+        })
+        .build()
+        .map_err(|e| AppError::other(format!("{}: {e}", config.error_context)))?;
+
+    let handled_close = Arc::clone(&handled);
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) && !handled_close.swap(true, Ordering::SeqCst) {
+            on_destroyed();
+        }
+    });
+
+    Ok(())
+}
+
 /* ── Xiaohongshu in-app sign-in / verification window ────────────────── */
 
 /// Decide which Xiaohongshu cookie header a sign-in-window close persists.
@@ -557,55 +635,29 @@ pub async fn open_xiaohongshu_signin(
         .read(|conn| XhsState::load(conn).is_circuit_open())
         .await;
 
-    let _open_guard = XHS_SIGNIN_OPEN_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
     let url = resolve_xhs_signin_url(target_url.as_deref());
     let had_target_url = target_url.as_deref().is_some_and(|s| !s.trim().is_empty());
-
-    if let Some(existing) = app.get_webview_window(XHS_SIGNIN_WINDOW_LABEL) {
-        if had_target_url {
-            let _ = existing.navigate(url);
-        }
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
     let (_, already_signed_in) = read_xhs_cookies_from_webview(&app);
-
-    let handled = Arc::new(AtomicBool::new(false));
     let saw_challenge = Arc::new(AtomicBool::new(is_xhs_challenge_or_login_url(&url)));
 
-    let handled_page = Arc::clone(&handled);
-    let saw_challenge_page = Arc::clone(&saw_challenge);
     let app_page = app.clone();
-    let app_popup = app.clone();
+    let app_close = app.clone();
 
-    let win = WebviewWindowBuilder::new(&app, XHS_SIGNIN_WINDOW_LABEL, WebviewUrl::External(url))
-        .title("Xiaohongshu Verification")
-        .inner_size(540.0, 720.0)
-        .min_inner_size(420.0, 540.0)
-        .center()
-        .user_agent(desktop_browser_user_agent())
-        .on_navigation(|nav_url| nav_url.scheme() == "https" || nav_url.as_str() == "about:blank")
-        .on_new_window(move |popup_url, _features| {
-            if matches!(popup_url.scheme(), "http" | "https") {
-                let _ = app_popup
-                    .opener()
-                    .open_url(popup_url.as_str(), None::<&str>);
-            }
-            NewWindowResponse::Deny
-        })
-        .on_page_load(move |window, payload| {
-            if payload.event() != PageLoadEvent::Finished {
-                return;
-            }
-            let loaded_url = payload.url();
+    open_or_focus_signin_webview(
+        &app,
+        SigninWebviewConfig {
+            open_lock: &XHS_SIGNIN_OPEN_LOCK,
+            label: XHS_SIGNIN_WINDOW_LABEL,
+            title: "Xiaohongshu Verification",
+            inner_size: (540.0, 720.0),
+            min_inner_size: (420.0, 540.0),
+            url,
+            navigate_existing: had_target_url,
+            error_context: "Failed to open Xiaohongshu window",
+        },
+        move |window, loaded_url, handled| {
             if is_xhs_challenge_or_login_url(loaded_url) {
-                saw_challenge_page.store(true, Ordering::SeqCst);
+                saw_challenge.store(true, Ordering::SeqCst);
                 return;
             }
             if !is_xhs_post_verify_url(loaded_url) {
@@ -617,16 +669,14 @@ pub async fn open_xiaohongshu_signin(
             // a session cookie and opened `/explore` directly to re-verify,
             // leave the window open until they finish and close it (which
             // triggers `WindowEvent::Destroyed` cookie sync + breaker reset).
-            let should_auto_close = !already_signed_in || saw_challenge_page.load(Ordering::SeqCst);
+            let should_auto_close = !already_signed_in || saw_challenge.load(Ordering::SeqCst);
             if !should_auto_close {
                 return;
             }
 
             let app_task = app_page.clone();
-            let handled_task = Arc::clone(&handled_page);
-            let win_task = window.clone();
             tauri::async_runtime::spawn(async move {
-                let (cookie_header, signed_in) = match win_task.cookies() {
+                let (cookie_header, signed_in) = match window.cookies() {
                     Ok(cookies) => {
                         let entries: Vec<(Option<&str>, &str, &str)> = cookies
                             .iter()
@@ -639,21 +689,15 @@ pub async fn open_xiaohongshu_signin(
                     Err(_) => (None, false),
                 };
 
-                if signed_in && !handled_task.swap(true, Ordering::SeqCst) {
+                if signed_in && !handled.swap(true, Ordering::SeqCst) {
                     let state = app_task.state::<AppState>();
                     let _ =
                         persist_xhs_cookie_sync(&app_task, &state, cookie_header, true, true).await;
-                    let _ = win_task.close();
+                    let _ = window.close();
                 }
             });
-        })
-        .build()
-        .map_err(|e| AppError::other(format!("Failed to open Xiaohongshu window: {e}")))?;
-
-    let app_close = app.clone();
-    let handled_close = Arc::clone(&handled);
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) && !handled_close.swap(true, Ordering::SeqCst) {
+        },
+        move || {
             let app_task = app_close.clone();
             tauri::async_runtime::spawn(async move {
                 let (webview_cookie, signed_in) = read_xhs_cookies_from_webview(&app_task);
@@ -679,10 +723,8 @@ pub async fn open_xiaohongshu_signin(
                 )
                 .await;
             });
-        }
-    });
-
-    Ok(())
+        },
+    )
 }
 
 /* ── Unified platform auth Tauri commands ────────────────────────────── */

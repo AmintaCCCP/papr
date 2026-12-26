@@ -4527,8 +4527,42 @@
   }
 
   let openSeq = 0;
-  const readMutSeq = new Map();
-  const starMutSeq = new Map();
+  const articleMutSeq = {
+    read: new Map(),
+    starred: new Map(),
+    readLater: new Map(),
+  };
+
+  async function runOptimisticArticleMutation({
+    articleId,
+    seqKey,
+    endpoint,
+    body,
+    onOptimistic,
+    onRollback,
+    toastOnlyWhenLatest = false,
+  }) {
+    const seqMap = articleMutSeq[seqKey];
+    const mutSeq = (seqMap.get(articleId) || 0) + 1;
+    seqMap.set(articleId, mutSeq);
+    if (onOptimistic) onOptimistic();
+    try {
+      await apiFetch(endpoint, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      loadBootstrap(true);
+    } catch (e) {
+      const isLatest = seqMap.get(articleId) === mutSeq;
+      if (isLatest && onRollback) {
+        onRollback();
+      }
+      if ((!toastOnlyWhenLatest || isLatest) && !e.authCancelled) {
+        showToast(formatApiError(e));
+      }
+    }
+  }
+
   let fulltextSeq = 0;
   let fulltextInFlightId = null;
 
@@ -4540,7 +4574,6 @@
     );
     btn.classList.toggle("spinning", active);
   }
-  const readLaterMutSeq = new Map();
 
   const READER_NAV_STACK_MAX = 10;
 
@@ -4986,22 +5019,18 @@
       }
 
       if (shouldMarkRead) {
-        const mutSeq = (readMutSeq.get(id) || 0) + 1;
-        readMutSeq.set(id, mutSeq);
-
-        apiFetch(`/api/articles/${id}/read`, {
-          method: "POST",
-          body: JSON.stringify({ read: true }),
-        })
-          .then(() => loadBootstrap(true))
-          .catch((e) => {
-            if (readMutSeq.get(id) === mutSeq) {
-              patchLocalArticle(id, { isRead: false });
-              if (state.currentArticle && state.currentArticle.id === id)
-                updateReaderBarLabels();
-              if (!e.authCancelled) showToast(formatApiError(e));
-            }
-          });
+        void runOptimisticArticleMutation({
+          articleId: id,
+          seqKey: "read",
+          endpoint: `/api/articles/${id}/read`,
+          body: { read: true },
+          toastOnlyWhenLatest: true,
+          onRollback: () => {
+            patchLocalArticle(id, { isRead: false });
+            if (state.currentArticle && state.currentArticle.id === id)
+              updateReaderBarLabels();
+          },
+        });
       }
     } catch (e) {
       if (seq === openSeq) {
@@ -5520,28 +5549,23 @@
     const prev = Boolean(a.readLater);
     const next = !prev;
     const prevCount = state.counts.readLater || 0;
-    const mutSeq = (readLaterMutSeq.get(targetId) || 0) + 1;
-    readLaterMutSeq.set(targetId, mutSeq);
-
-    patchLocalArticle(targetId, { readLater: next });
-    state.counts.readLater = Math.max(0, prevCount + (next ? 1 : -1));
-    renderDrawer();
-    showToast(tr(next ? "addedReadLater" : "removedReadLater"));
-
-    try {
-      await apiFetch(`/api/articles/${targetId}/read-later`, {
-        method: "POST",
-        body: JSON.stringify({ value: next }),
-      });
-      loadBootstrap(true);
-    } catch (e) {
-      if (readLaterMutSeq.get(targetId) === mutSeq) {
+    await runOptimisticArticleMutation({
+      articleId: targetId,
+      seqKey: "readLater",
+      endpoint: `/api/articles/${targetId}/read-later`,
+      body: { value: next },
+      onOptimistic: () => {
+        patchLocalArticle(targetId, { readLater: next });
+        state.counts.readLater = Math.max(0, prevCount + (next ? 1 : -1));
+        renderDrawer();
+        showToast(tr(next ? "addedReadLater" : "removedReadLater"));
+      },
+      onRollback: () => {
         patchLocalArticle(targetId, { readLater: prev });
         state.counts.readLater = prevCount;
         renderDrawer();
-      }
-      if (!e.authCancelled) showToast(formatApiError(e));
-    }
+      },
+    });
   }
 
   function openInBrowser() {
@@ -7012,24 +7036,21 @@
       const targetId = a.id;
       const prev = Boolean(a.isRead);
       const next = !prev;
-      const mutSeq = (readMutSeq.get(targetId) || 0) + 1;
-      readMutSeq.set(targetId, mutSeq);
-      patchLocalArticle(targetId, { isRead: next });
-      updateReaderBarLabels();
-      try {
-        await apiFetch(`/api/articles/${targetId}/read`, {
-          method: "POST",
-          body: JSON.stringify({ read: next }),
-        });
-        loadBootstrap(true);
-      } catch (e) {
-        if (readMutSeq.get(targetId) === mutSeq) {
+      await runOptimisticArticleMutation({
+        articleId: targetId,
+        seqKey: "read",
+        endpoint: `/api/articles/${targetId}/read`,
+        body: { read: next },
+        onOptimistic: () => {
+          patchLocalArticle(targetId, { isRead: next });
+          updateReaderBarLabels();
+        },
+        onRollback: () => {
           patchLocalArticle(targetId, { isRead: prev });
           if (state.currentArticle && state.currentArticle.id === targetId)
             updateReaderBarLabels();
-        }
-        if (!e.authCancelled) showToast(formatApiError(e));
-      }
+        },
+      });
     });
 
     $("reader-fulltext-btn").addEventListener("click", async () => {
@@ -7185,24 +7206,21 @@
       const targetId = a.id;
       const prev = Boolean(a.isStarred);
       const next = !prev;
-      const mutSeq = (starMutSeq.get(targetId) || 0) + 1;
-      starMutSeq.set(targetId, mutSeq);
-      patchLocalArticle(targetId, { isStarred: next });
-      updateReaderBarLabels();
-      try {
-        await apiFetch(`/api/articles/${targetId}/starred`, {
-          method: "POST",
-          body: JSON.stringify({ starred: next }),
-        });
-        loadBootstrap(true);
-      } catch (e) {
-        if (starMutSeq.get(targetId) === mutSeq) {
+      await runOptimisticArticleMutation({
+        articleId: targetId,
+        seqKey: "starred",
+        endpoint: `/api/articles/${targetId}/starred`,
+        body: { starred: next },
+        onOptimistic: () => {
+          patchLocalArticle(targetId, { isStarred: next });
+          updateReaderBarLabels();
+        },
+        onRollback: () => {
           patchLocalArticle(targetId, { isStarred: prev });
           if (state.currentArticle && state.currentArticle.id === targetId)
             updateReaderBarLabels();
-        }
-        if (!e.authCancelled) showToast(formatApiError(e));
-      }
+        },
+      });
     });
 
     $("btn-more").addEventListener("click", openMoreSheet);

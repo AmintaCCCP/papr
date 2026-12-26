@@ -1,9 +1,11 @@
-//! Shared AI orchestration pipelines for desktop Tauri commands (`commands.rs`)
-//! and the LAN mobile web server (`web_server.rs`).
+//! Shared AI orchestration pipelines for desktop Tauri commands (`commands.rs`),
+//! third-party integrations (`integrations.rs`), and the LAN mobile web server
+//! (`web_server.rs`).
 //!
 //! Keeps one source of truth for briefing generation, two-stage AI
-//! deduplication/merging, and article translation while letting each surface
-//! supply its own progress sink and budget policy.
+//! deduplication/merging, article translation, and non-streaming article
+//! summarization while letting each surface supply its own progress sink and
+//! budget policy.
 
 use crate::ai::{self, CancelSignal};
 use crate::commands::{
@@ -99,6 +101,60 @@ pub(crate) fn dedup_patch_job(state: &AppState, run_id: &str, f: impl FnOnce(&mu
 /// Truncate to at most `max` characters without splitting a UTF-8 boundary.
 fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+// ─────────────────────── non-streaming AI summary ───────────────────────
+
+/// Run the shared non-streaming article AI summary pipeline used by both
+/// third-party integrations (`integrations.rs`) and the LAN mobile web server
+/// (`web_server.rs`).
+///
+/// When `check_cache` is `true`, returns any existing non-empty cached
+/// `ai_summary` without invoking the LLM. Releases the database read lock
+/// before calling the model, enforces `noArticleBody` and `aiEmptyResponse`,
+/// and persists the trimmed summary via `db::set_ai_summary`.
+pub(crate) async fn run_article_summary(
+    state: &AppState,
+    article_id: i64,
+    check_cache: bool,
+) -> AppResult<String> {
+    let prep = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            if check_cache {
+                let detail = db::get_article(conn, article_id)?;
+                if let Some(s) = detail.ai_summary.filter(|s| !s.trim().is_empty()) {
+                    return Ok(Err(s));
+                }
+            }
+            let (title, body) = db::article_text(conn, article_id)?;
+            let cfg = crate::commands::load_ai_config(conn)?;
+            if body.trim().is_empty() {
+                return Err(AppError::code("noArticleBody"));
+            }
+            Ok(Ok((
+                cfg,
+                crate::commands::summary_system_prompt(conn),
+                crate::commands::summary_user_turn(&title, &body),
+            )))
+        })
+        .await?;
+    let (cfg, system, user) = match prep {
+        Err(cached) => return Ok(cached),
+        Ok(data) => data,
+    };
+    let http = state.http();
+    let text = ai::complete_chat(&http, &cfg, &system, &user, ai::MAX_TOKENS).await?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(AppError::code("aiEmptyResponse"));
+    }
+    let text_for_db = text.clone();
+    state
+        .db
+        .write(move |conn| db::set_ai_summary(conn, article_id, &text_for_db))
+        .await?;
+    Ok(text)
 }
 
 // ─────────────────────────── AI briefing ───────────────────────────
