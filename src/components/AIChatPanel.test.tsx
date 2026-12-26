@@ -984,4 +984,262 @@ describe("AIChatPanel (Global)", () => {
     expect(emptyNotice).not.toBeNull();
     expect(emptyNotice?.textContent).toBe(i18n.t("commandPalette.noResults"));
   });
+
+  describe("Custom quick prompts & leading / slash command menu", () => {
+    const STORAGE_KEY = "papr-ai-quick-prompts-v1";
+
+    beforeEach(async () => {
+      await i18n.changeLanguage("en");
+      localStorage.removeItem(STORAGE_KEY);
+    });
+
+    afterEach(() => {
+      localStorage.removeItem(STORAGE_KEY);
+      vi.restoreAllMocks();
+    });
+
+    it("adds, deduplicates, validates 500-char and 20-item limits, persists, and deletes custom prompts", () => {
+      const { container, unmount } = renderPanel(true);
+
+      // Mutual exclusion with @ context picker
+      const addCtxBtn = container.querySelector(
+        ".ai-ctx-add:not(.ai-prompts-btn)",
+      ) as HTMLButtonElement;
+      const promptsBtn = container.querySelector(
+        ".ai-prompts-btn",
+      ) as HTMLButtonElement;
+      fireEvent.click(addCtxBtn);
+      expect(container.querySelector(".ai-ctx-picker")).not.toBeNull();
+
+      fireEvent.click(promptsBtn);
+      expect(container.querySelector(".ai-ctx-picker")).toBeNull();
+      expect(container.querySelector(".ai-prompts-drawer")).not.toBeNull();
+
+      const labelInput = container.querySelector(
+        ".ai-prompts-input",
+      ) as HTMLInputElement;
+      const promptInput = container.querySelector(
+        ".ai-prompts-textarea",
+      ) as HTMLTextAreaElement;
+      const addBtn = container.querySelector(
+        ".ai-prompts-add-btn",
+      ) as HTMLButtonElement;
+
+      // Reject > 500 chars
+      fireEvent.change(promptInput, { target: { value: "a".repeat(501) } });
+      fireEvent.click(addBtn);
+      expect(container.querySelector(".ai-prompts-error")?.textContent).toMatch(
+        /500/,
+      );
+
+      // Add a valid custom prompt
+      fireEvent.change(labelInput, { target: { value: "Counterarguments" } });
+      fireEvent.change(promptInput, {
+        target: {
+          value: "List 3 counterarguments to the author's main claim.",
+        },
+      });
+      fireEvent.click(addBtn);
+
+      expect(container.querySelector(".ai-prompts-error")).toBeNull();
+      const persisted = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0].label).toBe("Counterarguments");
+
+      // Duplicate prompt (case-insensitive) is rejected
+      fireEvent.change(promptInput, {
+        target: {
+          value: "list 3 counterarguments to the author's main claim.",
+        },
+      });
+      fireEvent.click(addBtn);
+      expect(container.querySelector(".ai-prompts-error")?.textContent).toMatch(
+        /exists/i,
+      );
+
+      // Empty state renders custom prompt before built-in starters
+      const starterChips = Array.from(
+        container.querySelectorAll<HTMLButtonElement>(
+          ".ai-starters .ai-starter-chip",
+        ),
+      );
+      expect(starterChips[0].textContent).toBe("Counterarguments");
+      expect(
+        starterChips[0].classList.contains("ai-starter-chip--custom"),
+      ).toBe(true);
+
+      // Unmount and remount to verify localStorage persistence recovery
+      unmount();
+      const remounted = renderPanel(true);
+      const remountedChips = Array.from(
+        remounted.container.querySelectorAll<HTMLButtonElement>(
+          ".ai-starters .ai-starter-chip",
+        ),
+      );
+      expect(remountedChips[0].textContent).toBe("Counterarguments");
+
+      // Delete the custom prompt
+      fireEvent.click(
+        remounted.container.querySelector(
+          ".ai-prompts-btn",
+        ) as HTMLButtonElement,
+      );
+      fireEvent.click(
+        remounted.container.querySelector(
+          ".ai-prompts-del",
+        ) as HTMLButtonElement,
+      );
+      expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]")).toEqual([]);
+      remounted.unmount();
+
+      // Verify 20-item limit
+      const twenty = Array.from({ length: 20 }, (_, idx) => ({
+        id: `p-${idx}`,
+        label: `Prompt ${idx + 1}`,
+        prompt: `Custom prompt number ${idx + 1}`,
+      }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(twenty));
+      const capped = renderPanel(true);
+      fireEvent.click(
+        capped.container.querySelector(".ai-prompts-btn") as HTMLButtonElement,
+      );
+      fireEvent.change(
+        capped.container.querySelector(
+          ".ai-prompts-textarea",
+        ) as HTMLTextAreaElement,
+        {
+          target: { value: "21st prompt should be rejected" },
+        },
+      );
+      fireEvent.click(
+        capped.container.querySelector(
+          ".ai-prompts-add-btn",
+        ) as HTMLButtonElement,
+      );
+      expect(
+        capped.container.querySelector(".ai-prompts-error")?.textContent,
+      ).toMatch(/20/);
+    });
+
+    it("opens leading / slash menu, filters candidates, supports Arrow/Enter/Tab/Escape, and ignores IME and mid-text /", () => {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify([
+          {
+            id: "c1",
+            label: "Glossary",
+            prompt: "Extract a glossary of key technical terms.",
+          },
+          {
+            id: "c2",
+            label: "Critique",
+            prompt: "Critique the methodology of this article.",
+          },
+        ]),
+      );
+
+      const { container } = renderPanel(true);
+      const composer = container.querySelector(
+        ".ai-chat-composer textarea",
+      ) as HTMLTextAreaElement;
+
+      // Mid-text `/` and multiline `/` do not open the slash menu
+      fireEvent.change(composer, {
+        target: { value: "Check https://example.com/a" },
+      });
+      expect(container.querySelector(".ai-slash-menu")).toBeNull();
+
+      fireEvent.change(composer, { target: { value: "/gloss\nsecond line" } });
+      expect(container.querySelector(".ai-slash-menu")).toBeNull();
+
+      // Leading `/` opens menu with custom prompts first
+      fireEvent.change(composer, { target: { value: "/" } });
+      const options = container.querySelectorAll<HTMLButtonElement>(
+        ".ai-slash-menu .ai-slash-item",
+      );
+      expect(options.length).toBeGreaterThanOrEqual(2);
+      expect(options[0].textContent).toContain("Glossary");
+      expect(options[0].getAttribute("aria-selected")).toBe("true");
+
+      // IME composition events must not navigate or select or send
+      fireEvent.keyDown(composer, {
+        key: "ArrowDown",
+        isComposing: true,
+      });
+      fireEvent.keyDown(composer, {
+        key: "Enter",
+        isComposing: true,
+      });
+      expect(options[0].getAttribute("aria-selected")).toBe("true");
+      expect(h.aiGlobalChat).not.toHaveBeenCalled();
+
+      // ArrowDown moves highlight to Critique, ArrowUp moves back, ArrowDown again + Tab inserts prompt
+      fireEvent.keyDown(composer, { key: "ArrowDown" });
+      expect(options[1].getAttribute("aria-selected")).toBe("true");
+      fireEvent.keyDown(composer, { key: "ArrowUp" });
+      expect(options[0].getAttribute("aria-selected")).toBe("true");
+      fireEvent.keyDown(composer, { key: "ArrowDown" });
+      fireEvent.keyDown(composer, { key: "Tab" });
+
+      expect(composer.value).toBe("Critique the methodology of this article.");
+      expect(container.querySelector(".ai-slash-menu")).toBeNull();
+      expect(h.aiGlobalChat).not.toHaveBeenCalled();
+
+      // Keyword filter + Enter selects filtered item without sending
+      fireEvent.change(composer, { target: { value: "/gloss" } });
+      const filtered = container.querySelectorAll<HTMLButtonElement>(
+        ".ai-slash-menu .ai-slash-item",
+      );
+      expect(filtered).toHaveLength(1);
+      expect(filtered[0].textContent).toContain("Glossary");
+
+      fireEvent.keyDown(composer, { key: "Enter" });
+      expect(composer.value).toBe("Extract a glossary of key technical terms.");
+      expect(h.aiGlobalChat).not.toHaveBeenCalled();
+
+      // Escape dismisses the slash menu while keeping draft intact
+      fireEvent.change(composer, { target: { value: "/crit" } });
+      expect(container.querySelector(".ai-slash-menu")).not.toBeNull();
+      fireEvent.keyDown(composer, { key: "Escape" });
+      expect(container.querySelector(".ai-slash-menu")).toBeNull();
+      expect(composer.value).toBe("/crit");
+    });
+
+    it("degrades safely when localStorage contains invalid JSON or throws", () => {
+      localStorage.setItem(STORAGE_KEY, "{not valid json");
+      const first = renderPanel(true);
+      expect(
+        first.container.querySelectorAll(".ai-starter-chip--custom"),
+      ).toHaveLength(0);
+      first.unmount();
+
+      vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+        throw new Error("SecurityError");
+      });
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new Error("QuotaExceededError");
+      });
+
+      const second = renderPanel(true);
+      expect(
+        second.container.querySelectorAll(".ai-starter-chip--custom"),
+      ).toHaveLength(0);
+      fireEvent.click(
+        second.container.querySelector(".ai-prompts-btn") as HTMLButtonElement,
+      );
+      fireEvent.change(
+        second.container.querySelector(
+          ".ai-prompts-textarea",
+        ) as HTMLTextAreaElement,
+        { target: { value: "Works even if storage throws" } },
+      );
+      expect(() =>
+        fireEvent.click(
+          second.container.querySelector(
+            ".ai-prompts-add-btn",
+          ) as HTMLButtonElement,
+        ),
+      ).not.toThrow();
+    });
+  });
 });

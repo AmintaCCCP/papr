@@ -1,0 +1,103 @@
+/* Collapsible thumbnail filmstrip & fullscreen controls for Lightbox.
+ * Uses only design tokens declared in src/styles.css (zero hardcoded hex). */
+
+.lightbox--with-filmstrip .lightbox-img {
+  max-height: calc(100% - 116px);
+  margin-bottom: 84px;
+}
+
+.lightbox--with-filmstrip .lightbox-controls {
+  bottom: 96px;
+}
+
+.lightbox--with-filmstrip .lightbox-hint {
+  bottom: 138px;
+}
+
+.lightbox-ctrl-btn.is-active {
+  background: color-mix(in srgb, var(--on-solid) 22%, transparent);
+  color: var(--on-solid);
+}
+
+.lightbox-toolbar .lightbox-fullscreen.is-active {
+  background: color-mix(in srgb, var(--on-solid) 26%, transparent);
+}
+
+.lightbox-filmstrip {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(calc(100vw - 48px), 780px);
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(8px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--on-solid) 32%, transparent)
+    transparent;
+}
+
+.lightbox-thumb {
+  position: relative;
+  flex: 0 0 auto;
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  cursor: pointer;
+  opacity: 0.68;
+  transition:
+    opacity 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.14s ease;
+}
+
+.lightbox-thumb:hover {
+  opacity: 0.94;
+}
+
+.lightbox-thumb[aria-current="true"] {
+  opacity: 1;
+  border-color: var(--accent);
+}
+
+.lightbox-thumb[aria-current="true"]::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 3px;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.lightbox-thumb:focus-visible {
+  outline: var(--focus-ring-width) solid var(--on-solid);
+  outline-offset: 2px;
+  opacity: 1;
+}
+
+.lightbox-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  user-select: none;
+  pointer-events: none;
+}
+
+:root[data-reduce-motion="true"] .lightbox-thumb {
+  transition: none;
+}
