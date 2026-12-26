@@ -5,7 +5,7 @@
 //   - Non-destructive active sentence highlighting via CSS Custom Highlight API
 //   - SpeechSynthesis voice discovery and lifecycle helpers
 
-export const TTS_HIGHLIGHT_NAME = "papr-tts-sentence";
+const TTS_HIGHLIGHT_NAME = "papr-tts-sentence";
 
 export type BilingualTtsFilter = "translated" | "source" | "all";
 

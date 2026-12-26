@@ -19,7 +19,7 @@ import { reportError, useToasts } from "../toast";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
 
-export const MAX_READER_PROFILE_CHARS = 2000;
+const MAX_READER_PROFILE_CHARS = 2000;
 export const MAX_SCOPE_OVERRIDE_CHARS = 800;
 
 export interface TriageRevoteConfig {

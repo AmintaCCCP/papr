@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { drawQrToCanvas, generateQrMatrix, renderQrSvg } from "./offlineQrCode";
+import {
+  drawQrToCanvas,
+  generateQrMatrix,
+  renderQrSvg,
+  renderQrSvgDataUrl,
+} from "./offlineQrCode";
 
 function assertFinderPatternAt(
   modules: boolean[][],
@@ -466,5 +471,49 @@ describe("offlineQrCode", () => {
       expect(rw).toBeGreaterThanOrEqual(1);
       expect(rh).toBeGreaterThanOrEqual(1);
     }
+  });
+
+  it("renders a valid UTF-8 SVG data URL with custom options", () => {
+    const url = "http://192.168.1.42:8765/#token=test-token";
+    const options = { size: 156, fg: "#111111", bg: "#ffffff" };
+    const dataUrl = renderQrSvgDataUrl(url, options);
+    const prefix = "data:image/svg+xml;charset=utf-8,";
+
+    expect(dataUrl.startsWith(prefix)).toBe(true);
+    const decodedSvg = decodeURIComponent(dataUrl.slice(prefix.length));
+    expect(decodedSvg).toBe(renderQrSvg(url, options));
+    expect(decodedSvg).toContain('width="156"');
+    expect(decodedSvg).toContain('height="156"');
+    expect(decodedSvg).toContain('fill="#ffffff"');
+    expect(decodedSvg).toContain('fill="#111111"');
+  });
+
+  it("renders a valid UTF-8 SVG data URL with default options", () => {
+    const url = "https://papr.app";
+    const dataUrl = renderQrSvgDataUrl(url);
+    const prefix = "data:image/svg+xml;charset=utf-8,";
+
+    expect(dataUrl.startsWith(prefix)).toBe(true);
+    const decodedSvg = decodeURIComponent(dataUrl.slice(prefix.length));
+    expect(decodedSvg).toBe(renderQrSvg(url));
+    expect(decodedSvg).toContain('width="128"');
+    expect(decodedSvg).toContain('height="128"');
+    expect(decodedSvg).toContain('fill="#ffffff"');
+    expect(decodedSvg).toContain('fill="#111111"');
+  });
+
+  it("throws instead of truncating when strict mode receives a payload over 213 UTF-8 bytes", () => {
+    expect(() =>
+      renderQrSvgDataUrl("a".repeat(213), { strict: true }),
+    ).not.toThrow();
+    expect(() => renderQrSvgDataUrl("a".repeat(214), { strict: true })).toThrow(
+      "QR payload too long",
+    );
+    // 107 x 2-byte UTF-8 chars = 214 bytes (JS string length 107 <= 213).
+    expect(() => renderQrSvgDataUrl("é".repeat(107), { strict: true })).toThrow(
+      "QR payload too long",
+    );
+    // Default non-strict mode still truncates instead of throwing.
+    expect(() => renderQrSvgDataUrl("a".repeat(214))).not.toThrow();
   });
 });

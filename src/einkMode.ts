@@ -25,12 +25,6 @@ export interface EinkOpticalVars {
 
 export const EINK_STORAGE_KEY = "papr-eink-mode-v1";
 
-export const EINK_AMBIENT_PRESETS: readonly EinkAmbientPreset[] = [
-  "window",
-  "sunlight",
-  "lamp",
-];
-
 export const EINK_BOUNDS = {
   brightness: { min: 0, max: 100 },
   warmth: { min: 0, max: 100 },
@@ -50,9 +44,7 @@ export function clampEinkPercent(value: unknown, fallback: number): number {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-export function isEinkAmbientPreset(
-  value: unknown,
-): value is EinkAmbientPreset {
+function isEinkAmbientPreset(value: unknown): value is EinkAmbientPreset {
   return value === "window" || value === "sunlight" || value === "lamp";
 }
 

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
+import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
 import {
@@ -32,16 +33,6 @@ const SAVE_THROTTLE_MS = 5000;
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
-function decodeBase64ToBlobUrl(audioBase64: string, mimeType: string): string {
-  const binary = atob(audioBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
-  return URL.createObjectURL(blob);
 }
 
 /**

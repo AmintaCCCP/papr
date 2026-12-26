@@ -460,7 +460,7 @@ export function getEffectiveShortcutKeys(
 }
 
 /** Map a normalized shortcut token to its physical `KeyboardEvent.code`. */
-export function tokenToEventCode(token: ShortcutKeyToken): string | null {
+function tokenToEventCode(token: ShortcutKeyToken): string | null {
   if (/^[A-Z]$/.test(token)) return `Key${token}`;
   if (/^[0-9]$/.test(token)) return `Digit${token}`;
   if (/^F(?:[1-9]|1[0-2])$/.test(token)) return token;
@@ -619,7 +619,7 @@ function normalizeMainKeyFromKey(key: string): ShortcutKeyToken | null {
 }
 
 /** Check whether a `KeyboardEvent` matches a resolved sequence of shortcut tokens. */
-export function matchesShortcutKeys(
+function matchesShortcutKeys(
   e: KeyboardEvent,
   keys: readonly ShortcutKeyToken[] | null,
 ): boolean {
@@ -675,18 +675,6 @@ export function matchesShortcut(
   return matchesShortcutKeys(e, effective);
 }
 
-/** Guarded matcher for character shortcuts: rejects defaultPrevented, IME
- *  composition, and editable targets before checking the effective binding. */
-export function matchCharacterShortcut(
-  e: KeyboardEvent,
-  id: ShortcutId,
-  options: ShortcutMatchOptions = {},
-): boolean {
-  if (e.defaultPrevented || isComposingKey(e)) return false;
-  if (isEditableTarget(e.target)) return false;
-  return matchesShortcut(e, id, options);
-}
-
 /** Capture a normalized shortcut token sequence from a `KeyboardEvent` during
  *  keybinding recording. Returns `null` for standalone modifiers, `Escape`, or
  *  unrecognized keys. */
@@ -725,9 +713,7 @@ export function recordShortcutFromEvent(
 }
 
 /** Canonical signature string for comparing two shortcut bindings for equality. */
-export function normalizeShortcutSignature(
-  keys: readonly ShortcutKeyToken[],
-): string {
+function normalizeShortcutSignature(keys: readonly ShortcutKeyToken[]): string {
   if (keys.length === 0) return "";
   const hasMod = keys.includes("Mod");
   const hasAlt = keys.includes("Alt");

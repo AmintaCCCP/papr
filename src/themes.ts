@@ -439,10 +439,6 @@ export function isPalette(value: unknown): value is Palette {
   );
 }
 
-export function normalizePalette(value: unknown): Palette {
-  return isPalette(value) ? value : "paper";
-}
-
 export function getThemePreset(palette: Palette): ThemePresetDefinition {
   return THEME_MAP[palette] ?? THEME_MAP.paper;
 }

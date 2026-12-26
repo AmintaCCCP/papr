@@ -18,7 +18,7 @@ export interface SettingsRowContextValue {
 
 const SettingsRowContext = createContext<SettingsRowContextValue | null>(null);
 
-export function useSettingsRow(): SettingsRowContextValue | null {
+function useSettingsRow(): SettingsRowContextValue | null {
   return useContext(SettingsRowContext);
 }
 

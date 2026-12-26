@@ -75,11 +75,11 @@ const DSL_OPERATOR_RE = /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):/i;
 const INCOMPLETE_DSL_OPERATOR_RE =
   /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):$/i;
 
-export function hasDslSyntax(query: string): boolean {
+function hasDslSyntax(query: string): boolean {
   return DSL_OPERATOR_RE.test(query);
 }
 
-export function hasIncompleteDslOperator(query: string): boolean {
+function hasIncompleteDslOperator(query: string): boolean {
   return INCOMPLETE_DSL_OPERATOR_RE.test(query.trim());
 }
 

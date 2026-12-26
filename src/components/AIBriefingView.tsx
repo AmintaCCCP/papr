@@ -56,7 +56,7 @@ const UI_LANG_TO_BCP47: Record<string, string> = {
 
 /** Infer a BCP-47 language hint for Web Speech from the spoken briefing text,
  *  falling back to the active UI locale when the script is ambiguous. */
-export function detectBriefingLang(text: string, uiLang: string): string {
+function detectBriefingLang(text: string, uiLang: string): string {
   const sample = text.slice(0, 1200);
   if (/[\u3040-\u30ff]/.test(sample)) return "ja-JP";
   const cjkCount = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length;

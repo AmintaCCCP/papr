@@ -58,7 +58,7 @@ export const TOPIC_SENSITIVITY_MAX = 0.88;
 export const TOPIC_SENSITIVITY_STEP = 0.02;
 export const TOPIC_SENSITIVITY_DEFAULT = 0.86;
 
-export const SENSITIVITY: {
+const SENSITIVITY: {
   key: "loose" | "balanced" | "strict";
   value: number;
 }[] = [

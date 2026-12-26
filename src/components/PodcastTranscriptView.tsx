@@ -132,7 +132,7 @@ interface PodcastCueRowProps {
   onSeekCue: (startSec: number) => void;
 }
 
-export const PodcastCueRow = memo(function PodcastCueRow({
+const PodcastCueRow = memo(function PodcastCueRow({
   index,
   startSec,
   formattedTime,

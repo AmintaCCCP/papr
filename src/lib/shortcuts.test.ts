@@ -8,7 +8,6 @@ import {
   getEffectiveShortcutKeys,
   isCharacterKeyBinding,
   isEditableTarget,
-  matchCharacterShortcut,
   matchesShortcut,
   recordShortcutFromEvent,
   SHORTCUT_BY_ID,
@@ -240,22 +239,6 @@ describe("shortcut registry", () => {
         isContentEditable: true,
       } as unknown as EventTarget),
     ).toBe(true);
-    expect(
-      matchCharacterShortcut(
-        makeKeyEvent({
-          key: "j",
-          code: "KeyJ",
-          target: { tagName: "TEXTAREA" } as unknown as EventTarget,
-        }),
-        "next-article",
-      ),
-    ).toBe(false);
-    expect(
-      matchCharacterShortcut(
-        makeKeyEvent({ key: "j", code: "KeyJ", isComposing: true }),
-        "next-article",
-      ),
-    ).toBe(false);
   });
 
   it("records key combinations while ignoring standalone modifiers and Escape", () => {

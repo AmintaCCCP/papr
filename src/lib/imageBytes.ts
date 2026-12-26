@@ -1,3 +1,5 @@
+import { bytesToBase64 } from "./base64";
+
 export type ImageBytesResponse = ArrayBuffer | Uint8Array | number[];
 
 export function imageBytes(data: ImageBytesResponse): Uint8Array {
@@ -70,16 +72,4 @@ function sniffImageMime(b: Uint8Array): string | null {
  *  needs no revoke bookkeeping. */
 export function imageDataUrl(src: string, bytes: Uint8Array): string {
   return `data:${imageMime(src, bytes)};base64,${bytesToBase64(bytes)}`;
-}
-
-/** Base64-encode bytes in chunks. A one-shot `String.fromCharCode(...bytes)`
- *  spreads the whole array as arguments and overflows the call stack on large
- *  images; chunking keeps each spread small. */
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
 }
