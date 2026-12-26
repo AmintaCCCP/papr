@@ -150,16 +150,81 @@ describe("CommandPalette hybrid search", () => {
     ).toBeTruthy();
   });
 
-  it("does not fire Enter or Tab while an IME candidate is composing", async () => {
+  it("does not fire Enter or Alt+M while an IME candidate is composing and does not trap Tab", async () => {
     const { onNavigateArticle } = renderPalette();
     const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "端侧" } });
     await screen.findByText("端侧推理实战");
 
     fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-    fireEvent.keyDown(input, { key: "Tab", isComposing: true });
+    fireEvent.keyDown(input, { key: "m", altKey: true, isComposing: true });
     expect(onNavigateArticle).not.toHaveBeenCalled();
     expect(useUi.getState().prefs.searchMode).toBe("hybrid");
+
+    // Plain Tab must not be prevented or switch search mode
+    const tabEvent = new KeyboardEvent("keydown", {
+      key: "Tab",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(tabEvent);
+    expect(tabEvent.defaultPrevented).toBe(false);
+    expect(useUi.getState().prefs.searchMode).toBe("hybrid");
+  });
+
+  it("cycles search mode with Alt+M and supports arrow navigation with an accurate group label", () => {
+    renderPalette();
+    const input = screen.getByRole("combobox");
+    const modeGroup = screen.getByRole("group", { name: "Search mode" });
+    expect(modeGroup.getAttribute("aria-label")).not.toBe("Hybrid");
+
+    // Alt+M cycles hybrid -> exact -> semantic -> hybrid
+    fireEvent.keyDown(input, { key: "m", altKey: true });
+    expect(useUi.getState().prefs.searchMode).toBe("exact");
+    fireEvent.keyDown(input, { key: "M", altKey: true });
+    expect(useUi.getState().prefs.searchMode).toBe("semantic");
+    fireEvent.keyDown(input, { key: "m", altKey: true });
+    expect(useUi.getState().prefs.searchMode).toBe("hybrid");
+
+    // ArrowRight / ArrowLeft inside .cp-mode-tabs moves focus and switches mode
+    const modeButtons =
+      modeGroup.querySelectorAll<HTMLButtonElement>("button.cp-mode-tab");
+    modeButtons[0].focus();
+    fireEvent.keyDown(modeButtons[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(modeButtons[1]);
+    expect(useUi.getState().prefs.searchMode).toBe("exact");
+
+    fireEvent.keyDown(modeButtons[1], { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(modeButtons[0]);
+    expect(useUi.getState().prefs.searchMode).toBe("hybrid");
+  });
+
+  it("keeps empty states, status notices, and retry buttons outside role=listbox with aria-live=polite", async () => {
+    h.searchArticlesHybrid.mockRejectedValueOnce(new Error("boom"));
+    renderPalette();
+    const input = screen.getByRole("combobox");
+    const listbox = screen.getByRole("listbox");
+    expect(input.getAttribute("aria-controls")).toBe(listbox.id);
+
+    // Partial match error: notice & retry button must be outside role="listbox"
+    fireEvent.change(input, { target: { value: "Settings" } });
+    const partialRetry = await screen.findByRole("button", { name: "Retry" });
+    expect(listbox.contains(partialRetry)).toBe(false);
+    expect(listbox.querySelector(".cp-notice")).toBeNull();
+    const partialStatus = screen.getByRole("status");
+    expect(listbox.contains(partialStatus)).toBe(false);
+    expect(partialStatus.getAttribute("aria-live")).toBe("polite");
+
+    // Empty match error: .cp-empty & retry button must be outside role="listbox"
+    h.searchArticlesHybrid.mockRejectedValueOnce(new Error("timeout"));
+    fireEvent.change(input, { target: { value: "zzzzz" } });
+    const emptyRetry = await screen.findByRole("button", { name: "Retry" });
+    expect(listbox.contains(emptyRetry)).toBe(false);
+    expect(listbox.querySelector(".cp-empty")).toBeNull();
+    expect(listbox.children.length).toBe(0);
+    const emptyStatus = screen.getByRole("status");
+    expect(listbox.contains(emptyStatus)).toBe(false);
+    expect(emptyStatus.getAttribute("aria-live")).toBe("polite");
   });
 
   it("shows Searching status beneath partial local matches and retries on error in both partial and empty states", async () => {
