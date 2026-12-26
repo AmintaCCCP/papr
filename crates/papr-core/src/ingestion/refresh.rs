@@ -16,7 +16,7 @@ use crate::ingestion::newsletter;
 use crate::ingestion::parsers::transport::jittered_delay_ms;
 use crate::ingestion::parsers::{self, kuaishou, x, xiaohongshu};
 use crate::ingestion::rsshub::{self, engine::EngineManager};
-use crate::ingestion::{custom_script, fetch, html_selector, parse};
+use crate::ingestion::{adaptive_refresh, custom_script, fetch, html_selector, parse};
 use crate::models::{
     CustomScriptConfig, FeedErrorClass, HtmlSelectorRecipe, RefreshProgress, SourceType,
 };
@@ -704,7 +704,15 @@ pub async fn refresh_core(
                     db::custom_script_feeds_to_refresh(conn).unwrap_or_default(),
                 ),
                 RefreshScope::Due => (
-                    db::feeds_due_for_refresh(conn, global_min)?,
+                    if global_min < db::REFRESH_OFF_MINUTES {
+                        let candidates = db::feeds_due_for_refresh(
+                            conn,
+                            adaptive_refresh::MIN_ADAPTIVE_INTERVAL_MIN,
+                        )?;
+                        adaptive_refresh::filter_due_feeds(conn, candidates, global_min)?
+                    } else {
+                        db::feeds_due_for_refresh(conn, global_min)?
+                    },
                     db::newsletter_sources_due_to_poll(conn, global_min).unwrap_or_default(),
                     db::parser_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
                     db::rsshub_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
