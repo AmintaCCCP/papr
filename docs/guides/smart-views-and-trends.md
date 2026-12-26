@@ -1,6 +1,6 @@
 # 智能视图查询 DSL、零 LLM 本地新兴趋势与精选订阅包指南（Smart Views & Trends）
 
-本指南覆盖 Papr 的三大内容发现与组织子系统（合入于 PR #250，基准提交 `61f1d24`）：
+本指南覆盖 Papr 的三大内容发现与组织子系统（合入于 PR #250，同步基准提交 `70c7ada`）：
 1. **智能视图查询 DSL 与参数化 SQL 编译**（`crates/papr-core/src/saved_views.rs`）
 2. **零 LLM 本地新兴趋势发现与生命周期演进**（`crates/papr-core/src/trends.rs`）
 3. **多语言精选订阅包一键幂等订阅**（`crates/papr-core/resources/starter-packs.json`）
@@ -28,7 +28,7 @@ flowchart LR
     CLASS -->|"state: / tag: / feed:<br/>folder: / has: / saved:"| STRUCT["解析为 StructuredTerm<br/>校验枚举值与相对日期区间顺序"]
     CLASS -->|"普通词项 / 引号短语"| FREE["归入 free_text 列表"]
     STRUCT -->|"语法或值非法"| ERR
-    STRUCT --> COMP["参数化 SQL 编译器<br/>所有值绑定为 rusqlite::types::Value"]
+    STRUCT --> COMP["参数化 SQL 编译器<br/>所有值绑定为 rusqlite::types::Value<br/>folder: 展开为 WITH RECURSIVE matched(id) 递归 CTE"]
     FREE --> FTS["search::build_lexical_where_clause<br/>FTS5 / trigram / LIKE 词法条件"]
     FTS --> COMP
     COMP --> EXEC{"调用入口"}
@@ -77,7 +77,7 @@ flowchart TB
 | **`state:`** | 枚举值：`unread`、`read`、`starred`、`read_later` | `state:unread -state:starred` |
 | **`tag:`** | 大小写不敏感匹配用户标签（`tags`）与 AI 自动标签（`article_ai_tags`） | `tag:rust -tag:newsletter` |
 | **`feed:`** | 大小写不敏感子串匹配订阅源标题（`feeds.title`），或直接传入纯数字 `feed_id` | `feed:"Cloudflare" feed:42` |
-| **`folder:`** | 大小写不敏感子串匹配文件夹名称（`folders.name`） | `folder:"AI & Engineering"` |
+| **`folder:`** | 大小写不敏感子串匹配文件夹名称（`folders.name`），并通过 `WITH RECURSIVE matched(id)` CTE **自动递归匹配命中的所有后代子文件夹**（依据 `folders.parent_id`） | `folder:"AI & Engineering"` |
 | **`has:`** | 枚举值：`highlights`（存在划线）、`notes`（存在非空批注） | `has:highlights has:notes` |
 | **`saved:`** | 基于 `datetime(COALESCE(a.published_at, a.fetched_at))` 的相对时间区间，支持单位 `m`（分钟）、`h`（小时）、`d`（天） | `saved:7d..`（近 7 天内）、`saved:..24h`（早于 24 小时前）、`saved:30d..7d`（30 天前至 7 天前） |
 
