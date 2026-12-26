@@ -51,6 +51,16 @@ pub enum SourceType {
     /// `db::NON_HTTP_SOURCE_TYPES` and `db::list_feeds`).
     #[serde(rename = "ai_dedup")]
     AiDedup,
+    /// Local user-imported documents (Markdown, plain text, EPUB, PDF) stored
+    /// under the `Local Library` virtual source (`papr-internal://local-library`).
+    /// Visible in the sidebar, never HTTP-refreshed, excluded from OPML export.
+    #[serde(rename = "local_document")]
+    LocalDocument,
+    /// Hidden virtual source holding standalone clipped web pages saved to
+    /// Read Later (`papr-internal://web-clip/saved-pages`). Never listed in
+    /// the sidebar, never HTTP-refreshed, never exported.
+    #[serde(rename = "web_clip")]
+    WebClip,
 }
 
 impl SourceType {
@@ -70,6 +80,8 @@ impl SourceType {
             SourceType::HtmlSelector => "html_selector",
             SourceType::CustomScript => "custom_script",
             SourceType::AiDedup => "ai_dedup",
+            SourceType::LocalDocument => "local_document",
+            SourceType::WebClip => "web_clip",
         }
     }
 }
@@ -248,6 +260,11 @@ pub struct Feed {
     /// (embedded web view of the original page). `None` follows the default
     /// behaviour (reader view, honouring the global auto-extract preference).
     pub open_mode: Option<String>,
+    /// Per-feed article list layout override: `"list"`, `"card"`, or `"gallery"`.
+    /// `None` follows the default behaviour (visual sources default to `"gallery"`,
+    /// other sources follow the global `viewMode` preference).
+    #[serde(default)]
+    pub view_mode: Option<String>,
     /// Number of consecutive failed fetch/parse attempts since the last success.
     #[serde(default)]
     pub consecutive_failures: i64,
@@ -1874,4 +1891,94 @@ pub struct TopicMatch {
     pub color: String,
     pub match_score: f64,
     pub match_source: String,
+}
+
+// ── Local Reading Analytics ──────────────────────────────────────────────
+
+/// Input payload for recording one foreground reading or audio/TTS listening session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingSessionInput {
+    pub article_id: i64,
+    /// `"reading"`, `"audio"`, or `"tts"`.
+    pub media_mode: String,
+    pub duration_secs: i64,
+    /// Optional ISO-8601 / SQLite UTC timestamp (`YYYY-MM-DD HH:MM:SS`).
+    /// Defaults to SQLite `datetime('now')` when omitted.
+    #[serde(default)]
+    pub started_at: Option<String>,
+    /// Local hour of day (`0..=23`) recorded by the client.
+    pub local_hour: i32,
+}
+
+/// Duration breakdown grouped by `SourceType`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingMediaBreakdown {
+    pub source_type: String,
+    pub duration_secs: i64,
+    pub session_count: i64,
+}
+
+/// Top feed / source ranked by total immersion duration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingSourceStat {
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub source_type: String,
+    pub favicon_url: Option<String>,
+    pub duration_secs: i64,
+    pub session_count: i64,
+}
+
+/// One hour bucket (`0..=23`) of the 24-hour local reading rhythm clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingHourlyBucket {
+    pub hour: i32,
+    pub duration_secs: i64,
+}
+
+/// Aggregated local reading & listening analytics for a time window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingAnalytics {
+    /// Window in days (`7`, `30`, `90`), or `None` for all time.
+    pub window_days: Option<i64>,
+    pub total_duration_secs: i64,
+    pub reading_duration_secs: i64,
+    pub audio_duration_secs: i64,
+    pub tts_duration_secs: i64,
+    pub completed_count: i64,
+    pub session_count: i64,
+    pub media_breakdown: Vec<ReadingMediaBreakdown>,
+    pub top_sources: Vec<ReadingSourceStat>,
+    pub hourly_buckets: Vec<ReadingHourlyBucket>,
+}
+
+// ── Local Document Import & Web Clipping ─────────────────────────────────
+
+/// Per-file outcome returned by `import_local_documents` and `reimport_local_document`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDocImportItem {
+    pub path: String,
+    pub title: Option<String>,
+    pub article_id: Option<i64>,
+    /// `"imported"`, `"updated"`, `"skipped"`, or `"error"`.
+    pub status: String,
+    pub error: Option<String>,
+    pub is_scanned_pdf: bool,
+}
+
+/// Outcome returned by `clip_url`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipUrlResult {
+    pub article_id: i64,
+    pub title: String,
+    pub url: String,
+    pub already_existed: bool,
+    pub is_fallback_bookmark: bool,
 }

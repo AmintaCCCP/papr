@@ -22,6 +22,7 @@ const row = (id: number) => ({ id, title: `row ${id}` });
 interface Props {
   ids: number[];
   tracking: boolean;
+  columnsPerRow?: number;
 }
 interface Exposed {
   scrollRef: { current: HTMLDivElement | null };
@@ -31,11 +32,12 @@ interface Exposed {
 }
 const exposed: { current: Exposed | null } = { current: null };
 
-function Harness({ ids, tracking }: Props) {
+function Harness({ ids, tracking, columnsPerRow = 1 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const items = useMemo(() => ids.map(row), [ids]);
+  const cols = Math.max(1, columnsPerRow);
   const virt = useVirtualizer({
-    count: items.length,
+    count: Math.ceil(items.length / cols),
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW,
     overscan: 5,
@@ -44,6 +46,7 @@ function Harness({ ids, tracking }: Props) {
     scrollRef,
     virtualizer: virt,
     items,
+    columnsPerRow: cols,
     tracking,
   });
   exposed.current = { scrollRef, anchorRef, captureAnchor, beginTracking };
@@ -332,6 +335,42 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
       id: 103,
       index: 2,
       offsetInViewport: 0,
+    });
+  });
+
+  it("maps virtual row indices to article indices in multi-column gallery mode", () => {
+    // 9 articles laid out across 3 columns = 3 virtual rows of 100px each:
+    // row 0 -> [101, 102, 103], row 1 -> [104, 105, 106], row 2 -> [107, 108, 109].
+    mount({
+      ids: [101, 102, 103, 104, 105, 106, 107, 108, 109],
+      tracking: false,
+      columnsPerRow: 3,
+    });
+    const h = exposed.current!;
+    const el = h.scrollRef.current!;
+
+    el.scrollTop = 0;
+    expect(h.captureAnchor()).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
+
+    // Scrolling partway into row 1 (scrollTop = 125) anchors on article index 3 (id 104),
+    // NOT article index 1 (id 102).
+    el.scrollTop = 125;
+    expect(h.captureAnchor()).toEqual({
+      id: 104,
+      index: 3,
+      offsetInViewport: -25,
+    });
+
+    // Row 2 (scrollTop = 210) anchors on article index 6 (id 107).
+    el.scrollTop = 210;
+    expect(h.captureAnchor()).toEqual({
+      id: 107,
+      index: 6,
+      offsetInViewport: -10,
     });
   });
 });

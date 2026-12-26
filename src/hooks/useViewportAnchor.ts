@@ -22,6 +22,8 @@ interface Options {
   virtualizer: Virtualizer<HTMLDivElement, Element>;
   /** The display-order items the virtualizer indexes into. */
   items: readonly { id: number }[];
+  /** Number of items rendered per virtual row (1 for list/card, >1 for multi-column gallery). */
+  columnsPerRow?: number;
   /** True while a previous-page fetch is in flight. The scroll listener is
    *  installed synchronously by `beginTracking()` in the fetch-trigger tick;
    *  this flag settles it — when it flips back to false (or the component
@@ -64,6 +66,7 @@ export function useViewportAnchor({
   scrollRef,
   virtualizer,
   items,
+  columnsPerRow = 1,
   tracking,
 }: Options) {
   const anchorRef = useRef<ViewportAnchor | null>(null);
@@ -72,16 +75,18 @@ export function useViewportAnchor({
     const el = scrollRef.current;
     if (!el) return null;
     const top = virtualizer.getVirtualItemForOffset(el.scrollTop);
-    const item = top ? items[top.index] : undefined;
+    const cols = Math.max(1, columnsPerRow);
+    const articleIndex = top ? top.index * cols : -1;
+    const item = articleIndex >= 0 ? items[articleIndex] : undefined;
     if (!item || !top) return null;
     const anchor: ViewportAnchor = {
       id: item.id,
-      index: top.index,
+      index: articleIndex,
       offsetInViewport: top.start - el.scrollTop,
     };
     anchorRef.current = anchor;
     return anchor;
-  }, [scrollRef, virtualizer, items]);
+  }, [scrollRef, virtualizer, items, columnsPerRow]);
 
   // The installed listener resolves rows through this ref, so a next-page
   // fetch landing mid-flight (swapping `items`, a next fetch of the same

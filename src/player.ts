@@ -7,6 +7,12 @@
 
 import { create } from "zustand";
 import * as api from "./api";
+import {
+  flushReadingSession,
+  isReadingAnalyticsTrackingPaused,
+  setActiveAudioPlayback,
+  subscribeTrackingPaused,
+} from "./lib/readingSessionTracker";
 import type { PodcastChapter } from "./types";
 
 export interface AudioTrack {
@@ -602,3 +608,121 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       ttsRevision: s.ttsRevision + 1,
     })),
 }));
+
+// ── Reading session instrumentation for Audio / TTS playback ──
+// Tracks foreground/background playback duration for podcast audio and TTS
+// sessions linked to an articleId, and publishes active playback state so
+// Reader's foreground text tracker avoids double-counting during Listen-and-Read.
+interface ActiveAudioSession {
+  articleId: number;
+  mediaKind: "audio" | "tts";
+  startedAtMs: number;
+}
+
+const AUDIO_FLUSH_INTERVAL_MS = 30_000;
+/** Cap per-tick wall-clock delta so system sleep/wake cannot inflate hours. */
+export const MAX_AUDIO_TICK_MS = 2 * AUDIO_FLUSH_INTERVAL_MS;
+let activeAudioSession: ActiveAudioSession | null = null;
+let audioFlushTimer: ReturnType<typeof setInterval> | null = null;
+
+function flushActiveAudioSession(nowMs = Date.now()): void {
+  if (!activeAudioSession) return;
+  const { articleId, mediaKind, startedAtMs } = activeAudioSession;
+  const rawElapsedMs = Math.max(0, nowMs - startedAtMs);
+  const cappedElapsedMs = Math.min(rawElapsedMs, MAX_AUDIO_TICK_MS);
+  const elapsedSecs = Math.floor(cappedElapsedMs / 1000);
+  if (elapsedSecs > 0) {
+    flushReadingSession(
+      articleId,
+      mediaKind,
+      elapsedSecs,
+      new Date(startedAtMs),
+    );
+    activeAudioSession = {
+      articleId,
+      mediaKind,
+      startedAtMs: nowMs,
+    };
+  }
+}
+
+function stopAudioFlushTimer(): void {
+  if (audioFlushTimer !== null) {
+    clearInterval(audioFlushTimer);
+    audioFlushTimer = null;
+  }
+}
+
+function startAudioFlushTimer(): void {
+  if (audioFlushTimer !== null || typeof setInterval !== "function") return;
+  audioFlushTimer = setInterval(() => {
+    flushActiveAudioSession();
+  }, AUDIO_FLUSH_INTERVAL_MS);
+}
+
+function syncAudioSessionFromPlayerState(state: PlayerState): void {
+  const articleId =
+    state.track?.kind === "audio"
+      ? state.track.articleId
+      : state.track?.kind === "tts"
+        ? (state.track.articleId ?? null)
+        : null;
+  const mediaKind: "audio" | "tts" | null =
+    state.track?.kind === "audio"
+      ? "audio"
+      : state.track?.kind === "tts"
+        ? "tts"
+        : null;
+  const isPlayingArticle =
+    state.playing && articleId != null && mediaKind != null;
+
+  setActiveAudioPlayback(isPlayingArticle ? articleId : null, isPlayingArticle);
+
+  if (isReadingAnalyticsTrackingPaused()) {
+    if (activeAudioSession) {
+      activeAudioSession = null;
+      stopAudioFlushTimer();
+    }
+    return;
+  }
+
+  const sameSession =
+    isPlayingArticle &&
+    activeAudioSession !== null &&
+    activeAudioSession.articleId === articleId &&
+    activeAudioSession.mediaKind === mediaKind;
+
+  if (sameSession) return;
+
+  // Flush any prior active session before transitioning.
+  if (activeAudioSession) {
+    flushActiveAudioSession();
+    activeAudioSession = null;
+    stopAudioFlushTimer();
+  }
+
+  if (isPlayingArticle && articleId != null && mediaKind != null) {
+    activeAudioSession = {
+      articleId,
+      mediaKind,
+      startedAtMs: Date.now(),
+    };
+    startAudioFlushTimer();
+  }
+}
+
+usePlayer.subscribe((state) => {
+  syncAudioSessionFromPlayerState(state);
+});
+
+subscribeTrackingPaused((paused) => {
+  if (paused) {
+    if (activeAudioSession) {
+      flushActiveAudioSession();
+      activeAudioSession = null;
+      stopAudioFlushTimer();
+    }
+  } else {
+    syncAudioSessionFromPlayerState(usePlayer.getState());
+  }
+});

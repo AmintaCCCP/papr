@@ -1,0 +1,423 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import * as api from "../api";
+import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
+import { registerOverlayEscape } from "../lib/overlay";
+import { useUi } from "../store";
+import { reportError, toast } from "../toast";
+import Icon from "./Icon";
+import { ListSkeleton } from "./StateView";
+import "./ReadingAnalyticsDialog.css";
+
+interface Props {
+  onClose: () => void;
+}
+
+type WindowChoice = 7 | 30 | 90 | null;
+
+const WINDOW_CHOICES: readonly WindowChoice[] = [7, 30, 90, null];
+
+export function formatDurationCompact(totalSecs: number): string {
+  const secs = Math.max(0, Math.round(totalSecs));
+  if (secs < 60) return `${secs}s`;
+  const totalMins = Math.floor(secs / 60);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours === 0) return `${mins}m`;
+  if (mins === 0) return `${hours}h`;
+  return `${hours}h ${mins}m`;
+}
+
+function sourceTypeLabel(
+  sourceType: string,
+  t: (key: string) => string,
+): string {
+  switch (sourceType) {
+    case "rss":
+      return t("analytics.sourceRss");
+    case "youtube":
+      return t("analytics.sourceYoutube");
+    case "podcast":
+      return t("analytics.sourcePodcast");
+    case "mastodon":
+      return t("analytics.sourceMastodon");
+    case "bluesky":
+      return t("analytics.sourceBluesky");
+    case "reddit":
+      return t("analytics.sourceReddit");
+    case "newsletter":
+      return t("analytics.sourceNewsletter");
+    case "x":
+      return t("analytics.sourceX");
+    case "xiaohongshu":
+      return t("analytics.sourceXiaohongshu");
+    case "kuaishou":
+      return t("analytics.sourceKuaishou");
+    case "rsshub":
+      return t("analytics.sourceRsshub");
+    case "html_selector":
+      return t("analytics.sourceHtmlSelector");
+    case "custom_script":
+      return t("analytics.sourceCustomScript");
+    case "local_document":
+      return t("analytics.sourceLocalDocument");
+    case "web_clip":
+      return t("analytics.sourceWebClip");
+    default:
+      return sourceType;
+  }
+}
+
+export default function ReadingAnalyticsDialog({ onClose }: Props) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef);
+  const backdropProps = useBackdropClose(onClose);
+  const pauseId = useId();
+
+  const [windowDays, setWindowDays] = useState<WindowChoice>(30);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
+  const paused = useUi((s) => s.readingAnalyticsPaused);
+  const setPaused = useUi((s) => s.setReadingAnalyticsPaused);
+
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
+
+  const analyticsQuery = useQuery({
+    queryKey: ["reading-analytics", windowDays],
+    queryFn: () => api.getReadingAnalytics(windowDays),
+  });
+
+  const data = analyticsQuery.data;
+
+  const handleClear = async () => {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setClearing(true);
+    try {
+      await api.clearReadingSessions();
+      setConfirmClear(false);
+      await qc.invalidateQueries({ queryKey: ["reading-analytics"] });
+      toast.show(t("analytics.clearedToast"));
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const maxMedia = Math.max(
+    1,
+    ...(data?.mediaBreakdown.map((m) => m.durationSecs) ?? [1]),
+  );
+  const maxSource = Math.max(
+    1,
+    ...(data?.topSources.map((s) => s.durationSecs) ?? [1]),
+  );
+  const maxHour = Math.max(
+    1,
+    ...(data?.hourlyBuckets.map((b) => b.durationSecs) ?? [1]),
+  );
+
+  const windowLabel = (w: WindowChoice) => {
+    if (w === 7) return t("analytics.window7d");
+    if (w === 30) return t("analytics.window30d");
+    if (w === 90) return t("analytics.window90d");
+    return t("analytics.windowAll");
+  };
+
+  return (
+    <div className="modal-backdrop" {...backdropProps}>
+      <div
+        ref={dialogRef}
+        className="settings-window reading-analytics-window"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="reading-analytics-title"
+      >
+        <div className="settings-header">
+          <h2 id="reading-analytics-title">{t("analytics.title")}</h2>
+          <button
+            type="button"
+            className="modal-close"
+            onClick={onClose}
+            aria-label={t("common.close")}
+          >
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        <div className="settings-content">
+          <div className="reading-analytics-body">
+            <div className="reading-analytics-toolbar">
+              <div
+                className="reading-analytics-windows"
+                role="toolbar"
+                aria-label={t("analytics.timeRange")}
+              >
+                {WINDOW_CHOICES.map((w) => (
+                  <button
+                    key={w ?? "all"}
+                    type="button"
+                    className={`reading-analytics-window-btn${windowDays === w ? " is-active" : ""}`}
+                    aria-pressed={windowDays === w}
+                    onClick={() => {
+                      setWindowDays(w);
+                      setConfirmClear(false);
+                    }}
+                  >
+                    {windowLabel(w)}
+                  </button>
+                ))}
+              </div>
+
+              <div className="reading-analytics-controls">
+                <label
+                  htmlFor={pauseId}
+                  className="reading-analytics-pause-label"
+                >
+                  <input
+                    id={pauseId}
+                    type="checkbox"
+                    checked={paused}
+                    onChange={(e) => setPaused(e.target.checked)}
+                  />
+                  <span>{t("analytics.pauseTracking")}</span>
+                </label>
+
+                {confirmClear ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      disabled={clearing}
+                      onClick={() => void handleClear()}
+                    >
+                      {t("analytics.confirmClear")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={clearing}
+                      onClick={() => setConfirmClear(false)}
+                    >
+                      {t("common.cancel")}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={clearing || (data?.sessionCount ?? 0) === 0}
+                    onClick={() => setConfirmClear(true)}
+                  >
+                    {t("analytics.clearHistory")}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {analyticsQuery.isLoading ? (
+              <ListSkeleton rows={4} />
+            ) : analyticsQuery.isError ? (
+              <div className="reading-analytics-empty" role="alert">
+                <p className="reading-analytics-empty-title">
+                  {t("analytics.loadErrorTitle")}
+                </p>
+                <p className="reading-analytics-empty-desc">
+                  {t("analytics.loadErrorDesc")}
+                </p>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => void analyticsQuery.refetch()}
+                >
+                  {t("analytics.retry")}
+                </button>
+              </div>
+            ) : !data || data.totalDurationSecs === 0 ? (
+              <div className="reading-analytics-empty">
+                <p className="reading-analytics-empty-title">
+                  {t("analytics.emptyTitle")}
+                </p>
+                <p className="reading-analytics-empty-desc">
+                  {paused
+                    ? t("analytics.emptyPausedDesc")
+                    : t("analytics.emptyDesc")}
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="reading-analytics-summary">
+                  <div className="reading-analytics-metric">
+                    <span className="reading-analytics-metric-label">
+                      {t("analytics.totalTime")}
+                    </span>
+                    <span className="reading-analytics-metric-value">
+                      {formatDurationCompact(data.totalDurationSecs)}
+                    </span>
+                    <span className="reading-analytics-metric-sub">
+                      {t("analytics.sessionsCount", {
+                        count: data.sessionCount,
+                      })}
+                    </span>
+                  </div>
+
+                  <div className="reading-analytics-metric">
+                    <span className="reading-analytics-metric-label">
+                      {t("analytics.completed")}
+                    </span>
+                    <span className="reading-analytics-metric-value">
+                      {data.completedCount}
+                    </span>
+                    <span className="reading-analytics-metric-sub">
+                      {t("analytics.completedHint")}
+                    </span>
+                  </div>
+
+                  <div className="reading-analytics-metric">
+                    <span className="reading-analytics-metric-label">
+                      {t("analytics.readingTime")}
+                    </span>
+                    <span className="reading-analytics-metric-value">
+                      {formatDurationCompact(data.readingDurationSecs)}
+                    </span>
+                    <span className="reading-analytics-metric-sub">
+                      {t("analytics.audioTtsSummary", {
+                        audio: formatDurationCompact(data.audioDurationSecs),
+                        tts: formatDurationCompact(data.ttsDurationSecs),
+                      })}
+                    </span>
+                  </div>
+                </div>
+
+                {data.mediaBreakdown.length > 0 && (
+                  <section className="reading-analytics-section">
+                    <h3 className="reading-analytics-section-title">
+                      {t("analytics.mediaBreakdown")}
+                    </h3>
+                    <div className="reading-analytics-bars">
+                      {data.mediaBreakdown.map((item) => (
+                        <div
+                          key={item.sourceType}
+                          className="reading-analytics-bar-row"
+                        >
+                          <span className="reading-analytics-bar-name">
+                            {sourceTypeLabel(item.sourceType, t)}
+                          </span>
+                          <div className="reading-analytics-bar-track">
+                            <div
+                              className="reading-analytics-bar-fill"
+                              style={{
+                                width: `${Math.max(4, Math.round((item.durationSecs / maxMedia) * 100))}%`,
+                              }}
+                            />
+                          </div>
+                          <span className="reading-analytics-bar-value">
+                            {formatDurationCompact(item.durationSecs)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {data.topSources.length > 0 && (
+                  <section className="reading-analytics-section">
+                    <h3 className="reading-analytics-section-title">
+                      {t("analytics.topSources")}
+                    </h3>
+                    <div className="reading-analytics-bars">
+                      {data.topSources.map((src) => {
+                        const displaySourceTitle =
+                          src.sourceType === "local_document" &&
+                          src.feedTitle === "Local Library"
+                            ? t("analytics.sourceLocalDocument")
+                            : src.sourceType === "web_clip" &&
+                                src.feedTitle === "Saved Web Pages"
+                              ? t("analytics.sourceWebClip")
+                              : src.feedTitle;
+                        return (
+                          <div
+                            key={src.feedId}
+                            className="reading-analytics-bar-row"
+                          >
+                            <span
+                              className="reading-analytics-bar-name"
+                              title={displaySourceTitle}
+                            >
+                              {displaySourceTitle}
+                            </span>
+                            <div className="reading-analytics-bar-track">
+                              <div
+                                className="reading-analytics-bar-fill"
+                                style={{
+                                  width: `${Math.max(4, Math.round((src.durationSecs / maxSource) * 100))}%`,
+                                }}
+                              />
+                            </div>
+                            <span className="reading-analytics-bar-value">
+                              {formatDurationCompact(src.durationSecs)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                <section className="reading-analytics-section">
+                  <h3 className="reading-analytics-section-title">
+                    {t("analytics.hourlyClock")}
+                  </h3>
+                  <div
+                    className="reading-analytics-clock"
+                    role="img"
+                    aria-label={t("analytics.hourlyClock")}
+                  >
+                    {data.hourlyBuckets.map((bucket) => {
+                      const pct =
+                        bucket.durationSecs > 0
+                          ? Math.max(
+                              8,
+                              Math.round((bucket.durationSecs / maxHour) * 100),
+                            )
+                          : 3;
+                      return (
+                        <div
+                          key={bucket.hour}
+                          className="reading-analytics-clock-col"
+                          title={`${String(bucket.hour).padStart(2, "0")}:00 — ${formatDurationCompact(bucket.durationSecs)}`}
+                        >
+                          <div
+                            className={`reading-analytics-clock-bar${bucket.durationSecs === 0 ? " is-empty" : ""}`}
+                            style={{ height: `${pct}%` }}
+                          />
+                          <span className="reading-analytics-clock-hour">
+                            {bucket.hour % 6 === 0
+                              ? String(bucket.hour).padStart(2, "0")
+                              : ""}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              </>
+            )}
+
+            <p className="reading-analytics-privacy-note">
+              {t("analytics.localOnlyNote")}
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

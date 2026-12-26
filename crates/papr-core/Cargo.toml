@@ -64,6 +64,8 @@ pulldown-cmark = { version = "0.12", default-features = false, features = ["html
 # no browser automation or heavy runtimes are pulled in.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+# Local document importer: pure-Rust PDF text extraction (no native C deps).
+lopdf = { version = "0.48", default-features = false }
 # Podcast ASR: archive extraction for CrispASR releases, base64 WAV encoding for
 # Doubao Cloud ASR, and pure-Rust audio decoding to 16 kHz mono PCM.
 flate2 = "1"

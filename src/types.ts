@@ -23,7 +23,13 @@ export type SourceType =
   | "custom_script"
   /** The hidden per-folder / global virtual source that holds AI-deduplicated
    *  merged articles (never listed in the sidebar or refreshed). */
-  | "ai_dedup";
+  | "ai_dedup"
+  /** Local user-imported Markdown, text, EPUB, and PDF documents. */
+  | "local_document"
+  /** Hidden virtual source holding standalone clipped web pages. */
+  | "web_clip";
+
+export type FeedViewMode = "list" | "card" | "gallery";
 
 /** Persisted configuration for a `custom_script` feed. */
 export interface CustomScriptConfig {
@@ -379,6 +385,9 @@ export interface Feed {
    *  or the embedded web view of the original page. `null` follows the default
    *  behaviour (reader view, honouring the global auto-extract preference). */
   openMode: "reader" | "extracted" | "web" | null;
+  /** Per-feed list layout override: `"list"`, `"card"`, or `"gallery"`.
+   *  `null`/`undefined` follows visual-source defaults / global `viewMode`. */
+  viewMode?: FeedViewMode | null;
   /** Consecutive failed fetch/parse attempts since the last success. */
   consecutiveFailures?: number;
   /** Timestamp of the last successful fetch (200 or 304). */
@@ -1544,6 +1553,70 @@ export interface DiagnosticExportResult {
   content: string;
   byteLen: number;
   writtenPath?: string | null;
+}
+
+// ── Local Reading Analytics ──────────────────────────────────────────────
+
+export type ReadingMediaMode = "reading" | "audio" | "tts";
+
+export interface ReadingSessionInput {
+  articleId: number;
+  mediaMode: ReadingMediaMode;
+  durationSecs: number;
+  startedAt?: string | null;
+  localHour: number;
+}
+
+export interface ReadingMediaBreakdown {
+  sourceType: SourceType | string;
+  durationSecs: number;
+  sessionCount: number;
+}
+
+export interface ReadingSourceStat {
+  feedId: number;
+  feedTitle: string;
+  sourceType: SourceType | string;
+  faviconUrl: string | null;
+  durationSecs: number;
+  sessionCount: number;
+}
+
+export interface ReadingHourlyBucket {
+  hour: number;
+  durationSecs: number;
+}
+
+export interface ReadingAnalytics {
+  windowDays: number | null;
+  totalDurationSecs: number;
+  readingDurationSecs: number;
+  audioDurationSecs: number;
+  ttsDurationSecs: number;
+  completedCount: number;
+  sessionCount: number;
+  mediaBreakdown: ReadingMediaBreakdown[];
+  topSources: ReadingSourceStat[];
+  hourlyBuckets: ReadingHourlyBucket[];
+}
+
+// ── Local Document Importer & Web Clipping ───────────────────────────────
+
+export interface LocalDocImportItem {
+  path: string;
+  title: string | null;
+  articleId: number | null;
+  status: "imported" | "updated" | "skipped" | "error";
+  error: string | null;
+  isScannedPdf: boolean;
+}
+
+export interface ClipUrlResult {
+  articleId: number;
+  title: string;
+  url: string;
+  alreadyExisted: boolean;
+  isFallbackBookmark: boolean;
 }
 
 export type {

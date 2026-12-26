@@ -6,6 +6,10 @@ import { create } from "zustand";
 import * as api from "./api";
 import i18n from "./i18n";
 import {
+  isReadingAnalyticsTrackingPaused,
+  setReadingAnalyticsTrackingPaused,
+} from "./lib/readingSessionTracker";
+import {
   CHARACTER_SHORTCUTS_MODES,
   type CharacterShortcutsMode,
   SHORTCUT_BY_ID,
@@ -58,7 +62,7 @@ export function resolveMode(mode: Mode): ResolvedMode {
   return mode;
 }
 export type Density = "compact" | "cozy" | "spacious";
-export type ViewMode = "list" | "card";
+export type ViewMode = "list" | "card" | "gallery";
 export type StartupView = "all" | "unread" | "starred" | "last";
 export type ReaderFont =
   | "serif"
@@ -471,6 +475,7 @@ interface UiState {
   mode: Mode;
   density: Density;
   viewMode: ViewMode;
+  readingAnalyticsPaused: boolean;
   readerFont: ReaderFont;
   readerFontCustomized: boolean;
   readerCustomFont: string;
@@ -637,6 +642,7 @@ interface UiState {
   setMode: (m: Mode) => void;
   setDensity: (d: Density) => void;
   setViewMode: (v: ViewMode) => void;
+  setReadingAnalyticsPaused: (paused: boolean) => void;
   setReaderFont: (v: ReaderFont) => void;
   setReaderCustomFont: (v: string) => void;
   setReaderAlign: (v: ReaderAlign) => void;
@@ -958,7 +964,8 @@ export const useUi = create<UiState>((set, get) => ({
     ["compact", "cozy", "spacious"],
     "cozy",
   ),
-  viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card"], "list"),
+  viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card", "gallery"], "list"),
+  readingAnalyticsPaused: isReadingAnalyticsTrackingPaused(),
   readerFont: loadReaderFont(),
   readerFontCustomized: loadReaderFontCustomized(),
   readerCustomFont: sanitizeCustomFont(
@@ -1276,6 +1283,10 @@ export const useUi = create<UiState>((set, get) => ({
   setViewMode: (viewMode) => {
     ls.set("viewMode", viewMode);
     set({ viewMode });
+  },
+  setReadingAnalyticsPaused: (readingAnalyticsPaused) => {
+    setReadingAnalyticsTrackingPaused(readingAnalyticsPaused);
+    set({ readingAnalyticsPaused });
   },
   setReaderFont: (readerFont) => {
     const valid = (READER_FONT_OPTIONS as readonly string[]).includes(

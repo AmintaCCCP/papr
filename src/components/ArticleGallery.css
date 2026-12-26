@@ -1,0 +1,150 @@
+/* ── Gallery View Mode (Editorial Quiet) ── */
+
+.art-gallery-row {
+  display: grid;
+  gap: 10px;
+  padding: 5px 12px;
+  box-sizing: border-box;
+}
+
+.art-gallery-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+  text-align: left;
+  min-width: 0;
+}
+
+.art-gallery-card:hover {
+  border-color: var(--hair-strong);
+  background: var(--panel);
+}
+
+.art-gallery-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.art-gallery-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.art-gallery-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: var(--panel);
+  overflow: hidden;
+  border-bottom: 1px solid var(--hair);
+}
+
+.art-gallery-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Editorial Quiet typographic fallback when an article has no image or fails to load */
+.art-gallery-typo {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  background: var(--panel-2);
+}
+
+.art-gallery-typo-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding-right: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.art-gallery-typo-excerpt {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.art-gallery-unread-dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+
+.art-gallery-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px 11px;
+  min-width: 0;
+  flex: 1;
+}
+
+.art-gallery-title {
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.art-gallery-card.read .art-gallery-title {
+  color: var(--ink-2);
+  font-weight: 450;
+}
+
+.art-gallery-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.art-gallery-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.art-gallery-time {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}

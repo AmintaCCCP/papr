@@ -58,6 +58,7 @@ pub struct DomainDigest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SubscriptionRecord {
     Folder(FolderSyncRecord),
     Feed(FeedSyncRecord),
@@ -120,6 +121,8 @@ pub struct FeedSyncRecord {
     pub auto_translate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_mode: Option<String>,
     #[serde(default)]
     pub position: i64,
     pub updated_at: String,

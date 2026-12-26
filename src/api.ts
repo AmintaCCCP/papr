@@ -23,6 +23,7 @@ import type {
   BriefingSmtpConfig,
   BulkRetryResult,
   CandidateTopicsResponse,
+  ClipUrlResult,
   CustomScriptConfig,
   CustomScriptListResponse,
   CustomScriptPreviewResponse,
@@ -37,6 +38,7 @@ import type {
   EmbeddingIndexStatus,
   Feed,
   FeedHealthSummary,
+  FeedViewMode,
   Folder,
   FoloImportReport,
   FoloListPreview,
@@ -46,6 +48,7 @@ import type {
   HtmlSelectorRecipe,
   HybridSearchHit,
   InterestSignal,
+  LocalDocImportItem,
   MarkDirection,
   McpClientId,
   McpConnectResult,
@@ -65,6 +68,8 @@ import type {
   PodcastDownload,
   PodcastSearchResult,
   PodcastTranscriptResult,
+  ReadingAnalytics,
+  ReadingSessionInput,
   RefreshProgress,
   RelatedArticle,
   ResolvedStarterPack,
@@ -456,6 +461,40 @@ export const setFeedOpenMode = (
   id: number,
   mode: "reader" | "extracted" | "web" | null,
 ) => invoke<void>("set_feed_open_mode", { id, mode });
+
+/** Set a feed's per-feed list layout override (`"list"`, `"card"`, `"gallery"`).
+ *  `null` reverts to visual-source default / global viewMode. */
+export const setFeedViewMode = (id: number, mode: FeedViewMode | null) =>
+  invoke<void>("set_feed_view_mode", { id, mode });
+
+// ── local reading analytics ──
+export const recordReadingSession = (input: ReadingSessionInput) =>
+  invoke<boolean>("record_reading_session", { input });
+
+export const getReadingAnalytics = (windowDays: number | null) =>
+  invoke<ReadingAnalytics>("get_reading_analytics", { windowDays });
+
+export const clearReadingSessions = () =>
+  invoke<number>("clear_reading_sessions");
+
+// ── local documents & web clipping ──
+export const pickLocalDocuments = () =>
+  invoke<string[]>("pick_local_documents");
+
+export const importLocalDocuments = (
+  paths: string[],
+  folderId: number | null = null,
+) =>
+  invoke<LocalDocImportItem[]>("import_local_documents", { paths, folderId });
+
+export const reimportLocalDocument = (articleId: number) =>
+  invoke<LocalDocImportItem>("reimport_local_document", { articleId });
+
+export const openLocalDocumentFile = (articleId: number) =>
+  invoke<void>("open_local_document_file", { articleId });
+
+export const clipUrl = (url: string) =>
+  invoke<ClipUrlResult>("clip_url", { url });
 
 /** Refresh feeds, reporting progress through the supplied callback. With no
  *  `scope` this refreshes every feed; pass `{ feedId }` for a single feed or
@@ -1191,6 +1230,10 @@ export const refreshTray = () => invoke<void>("refresh_tray");
  *  the `deep-link-subscribe` event (a cold-start launch). */
 export const takePendingDeepLink = () =>
   invoke<string | null>("take_pending_deep_link");
+
+/** Drain a `papr://clip?url=…` URL delivered before the webview mounted. */
+export const takePendingClipLink = () =>
+  invoke<string | null>("take_pending_clip_link");
 
 // ── tags ──
 export const listTags = () => invoke<Tag[]>("list_tags");

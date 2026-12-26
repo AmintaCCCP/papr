@@ -50,6 +50,33 @@ const KEY_LAST_MANIFEST_ETAG: &str = "cloud_sync_last_manifest_etag";
 const KEY_DOMAIN_HASHES: &str = "cloud_sync_domain_hashes";
 const KEY_DOMAIN_ETAGS: &str = "cloud_sync_domain_etags";
 
+/// Source types that are strictly local or virtual and must never cross the
+/// cloud sync boundary in any domain (subscriptions, article_state, highlights,
+/// tags, rules, or tombstones).
+fn is_excluded_cloud_sync_source_type(source_type: &str) -> bool {
+    matches!(
+        source_type,
+        "newsletter" | "ai_dedup" | "web_clip" | "local_document"
+    )
+}
+
+/// Feed URLs belonging to local-only or internal virtual sources that must
+/// never be exported, tombstoned, or applied via cloud sync.
+fn is_excluded_cloud_sync_feed_url(feed_url: &str) -> bool {
+    let trimmed = feed_url.trim();
+    trimmed == db::LOCAL_LIBRARY_FEED_URL
+        || trimmed == db::WEB_CLIP_FEED_URL
+        || trimmed.starts_with("papr-internal://")
+        || trimmed.starts_with("file://")
+}
+
+/// Article keys belonging to local-only documents (`file://` URLs or
+/// `local-doc:` GUIDs) that must never leak into cloud sync payloads.
+fn is_excluded_cloud_sync_article_key(article_key: &str) -> bool {
+    let trimmed = article_key.trim();
+    trimmed.starts_with("file://") || trimmed.starts_with("local-doc:")
+}
+
 // ─────────────────────────── Public Types ───────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,13 +615,13 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
         let mut stmt = conn.prepare(
             "SELECT f.feed_url, f.site_url, f.title, f.custom_title, f.description,
                     f.favicon_url, f.folder_id, fl.name, f.source_type, f.refresh_interval_min,
-                    f.auto_translate, f.open_mode, f.position,
+                    f.auto_translate, f.open_mode, f.view_mode, f.position,
                     COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', f.created_at), '')
              FROM feeds f
              LEFT JOIN folders fl ON fl.id = f.folder_id
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'feeds' AND m.local_id = f.id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup')
+             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
              ORDER BY f.feed_url ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -617,8 +644,9 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
                 refresh_interval_min: r.get(9)?,
                 auto_translate: r.get::<_, i64>(10)? != 0,
                 open_mode: r.get(11)?,
-                position: r.get(12)?,
-                updated_at: r.get(13)?,
+                view_mode: r.get(12)?,
+                position: r.get(13)?,
+                updated_at: r.get(14)?,
                 deleted: false,
             })
         })?;
@@ -649,13 +677,18 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
                 refresh_interval_min: None,
                 auto_translate: false,
                 open_mode: None,
+                view_mode: None,
                 position: 0,
                 updated_at: r.get(1)?,
                 deleted: true,
             })
         })?;
         for row in rows {
-            records.push(SubscriptionRecord::Feed(row?));
+            let rec = row?;
+            if is_excluded_cloud_sync_feed_url(&rec.feed_url) {
+                continue;
+            }
+            records.push(SubscriptionRecord::Feed(rec));
         }
     }
 
@@ -669,7 +702,7 @@ fn export_article_state(conn: &Connection) -> AppResult<Vec<ArticleStateRecord>>
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN cloud_sync_article_timestamps t ON t.article_id = a.id
-         WHERE f.source_type NOT IN ('newsletter', 'ai_dedup')
+         WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
            AND a.article_kind = 'standard'
            AND (
                a.is_read != 0
@@ -718,7 +751,7 @@ fn export_highlights(conn: &Connection) -> AppResult<Vec<HighlightSyncRecord>> {
              JOIN feeds f ON f.id = a.feed_id
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'highlights' AND m.local_id = h.id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup')
+             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
              ORDER BY h.id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -788,7 +821,13 @@ fn export_highlights(conn: &Connection) -> AppResult<Vec<HighlightSyncRecord>> {
             })
         })?;
         for row in rows {
-            records.push(row?);
+            let rec = row?;
+            if is_excluded_cloud_sync_feed_url(&rec.feed_url)
+                || is_excluded_cloud_sync_article_key(&rec.article_key)
+            {
+                continue;
+            }
+            records.push(rec);
         }
     }
 
@@ -851,7 +890,7 @@ fn export_tags(conn: &Connection) -> AppResult<Vec<TagDomainRecord>> {
              JOIN articles a ON a.id = at.article_id
              JOIN feeds f ON f.id = a.feed_id
              JOIN tags t ON t.id = at.tag_id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup')
+             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
              ORDER BY f.feed_url ASC, COALESCE(NULLIF(trim(a.url), ''), a.guid) ASC, t.name ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -904,7 +943,13 @@ fn export_tags(conn: &Connection) -> AppResult<Vec<TagDomainRecord>> {
             })
         })?;
         for row in rows {
-            records.push(TagDomainRecord::ArticleTag(row?));
+            let rec = row?;
+            if is_excluded_cloud_sync_feed_url(&rec.feed_url)
+                || is_excluded_cloud_sync_article_key(&rec.article_key)
+            {
+                continue;
+            }
+            records.push(TagDomainRecord::ArticleTag(rec));
         }
     }
 
@@ -925,6 +970,8 @@ fn export_rules(conn: &Connection) -> AppResult<Vec<RuleSyncRecord>> {
              LEFT JOIN feeds f ON f.id = r.feed_id
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'rules' AND m.local_id = r.id
+             WHERE r.feed_id IS NULL
+                OR f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
              ORDER BY r.id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1046,6 +1093,7 @@ fn find_article_id(
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          WHERE f.feed_url = ?1
+           AND f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
            AND (
                trim(COALESCE(a.url, '')) = ?2
                OR (?3 IS NOT NULL AND trim(COALESCE(a.url, '')) = ?3)
@@ -1250,8 +1298,10 @@ fn apply_subscriptions(
         let SubscriptionRecord::Feed(f) = rec else {
             continue;
         };
-        // Never allow synced payloads to touch newsletter or ai_dedup feeds.
-        if f.source_type == "newsletter" || f.source_type == "ai_dedup" {
+        // Never allow synced payloads to touch newsletter, ai_dedup, web_clip, or local_document feeds.
+        if is_excluded_cloud_sync_source_type(&f.source_type)
+            || is_excluded_cloud_sync_feed_url(&f.feed_url)
+        {
             continue;
         }
         let existing: Option<i64> = tx
@@ -1283,8 +1333,8 @@ fn apply_subscriptions(
                      SET site_url = ?1, title = ?2, custom_title = ?3, description = ?4,
                          favicon_url = ?5, folder_id = ?6, source_type = ?7,
                          refresh_interval_min = ?8, auto_translate = ?9, open_mode = ?10,
-                         position = ?11
-                     WHERE id = ?12",
+                         view_mode = ?11, position = ?12
+                     WHERE id = ?13",
                     params![
                         f.site_url,
                         f.title,
@@ -1296,6 +1346,7 @@ fn apply_subscriptions(
                         f.refresh_interval_min,
                         i64::from(f.auto_translate),
                         f.open_mode,
+                        f.view_mode,
                         f.position,
                         id,
                     ],
@@ -1307,8 +1358,8 @@ fn apply_subscriptions(
                     "INSERT INTO feeds(
                         feed_url, site_url, title, custom_title, description, favicon_url,
                         folder_id, source_type, refresh_interval_min, auto_translate,
-                        open_mode, position
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        open_mode, view_mode, position
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         f.feed_url,
                         f.site_url,
@@ -1321,6 +1372,7 @@ fn apply_subscriptions(
                         f.refresh_interval_min,
                         i64::from(f.auto_translate),
                         f.open_mode,
+                        f.view_mode,
                         f.position,
                     ],
                 )?;
@@ -1357,6 +1409,11 @@ fn apply_article_state(
 
     let mut changes = 0usize;
     for rec in merged {
+        if is_excluded_cloud_sync_feed_url(&rec.feed_url)
+            || is_excluded_cloud_sync_article_key(&rec.article_key)
+        {
+            continue;
+        }
         if local_map
             .get(&rec.composite_key())
             .is_some_and(|l| *l == rec)
@@ -1418,6 +1475,11 @@ fn apply_highlights(
     let mut changes = 0usize;
 
     for rec in merged {
+        if is_excluded_cloud_sync_feed_url(&rec.feed_url)
+            || is_excluded_cloud_sync_article_key(&rec.article_key)
+        {
+            continue;
+        }
         if local_map
             .get(rec.sync_key.as_str())
             .is_some_and(|l| *l == rec)
@@ -1609,6 +1671,11 @@ fn apply_tags(
         let TagDomainRecord::ArticleTag(at) = rec else {
             continue;
         };
+        if is_excluded_cloud_sync_feed_url(&at.feed_url)
+            || is_excluded_cloud_sync_article_key(&at.article_key)
+        {
+            continue;
+        }
         if at.deleted {
             if let (Some(tag_id), Some(article_id)) = (
                 tag_ids.get(&at.tag_name).copied(),
@@ -1674,6 +1741,13 @@ fn apply_rules(
     let mut changes = 0usize;
 
     for rec in merged {
+        if rec
+            .feed_url
+            .as_deref()
+            .is_some_and(is_excluded_cloud_sync_feed_url)
+        {
+            continue;
+        }
         if local_map
             .get(rec.sync_key.as_str())
             .is_some_and(|l| *l == rec)
@@ -3312,5 +3386,233 @@ mod tests {
         };
         assert!(feed.folder_path.is_none());
         assert_eq!(feed.effective_folder_path(), Some(vec!["Tech".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn local_document_and_web_clip_data_never_cross_cloud_sync_boundary() {
+        let dir = TempDir::new().unwrap();
+        let sync_dir = dir.path().join("sync");
+        let db = open_test_pool(&dir, "local_boundary.db");
+
+        // Seed a normal RSS feed + article alongside local_document and web_clip
+        // virtual feeds, with read/starred/read_later states, highlights/notes,
+        // tags, and deletions (tombstones).
+        let (_, rss_art) = seed_basic_article(
+            &db,
+            "https://public.example/rss",
+            "rss-1",
+            "https://public.example/posts/1",
+        )
+        .await;
+        db.write_mut(move |conn| -> AppResult<()> {
+            conn.execute(
+                "UPDATE articles SET is_read = 1, is_starred = 1 WHERE id = ?1",
+                params![rss_art],
+            )?;
+
+            let local_feed = db::ensure_local_library_feed(conn, None, "Local Library")?;
+            let (local_art, _) = db::upsert_local_document_article(
+                conn,
+                local_feed,
+                &crate::ingestion::local_doc::ParsedLocalDoc {
+                    guid: "local-doc:/Users/alice/Private/secret.pdf".into(),
+                    file_url: "file:///Users/alice/Private/secret.pdf".into(),
+                    canonical_path: "/Users/alice/Private/secret.pdf".into(),
+                    content_hash: "deadbeef".into(),
+                    title: "Private Secret PDF".into(),
+                    author: None,
+                    content_html: "<p>Top secret local content</p>".into(),
+                    body_text: "Top secret local content".into(),
+                    is_scanned_pdf: false,
+                },
+            )?;
+            conn.execute(
+                "UPDATE articles SET is_read = 1, is_starred = 1, read_later = 1 WHERE id = ?1",
+                params![local_art],
+            )?;
+
+            let clip_feed = db::ensure_web_clip_feed(conn, "Saved Web Pages")?;
+            let (clip_art, _) = db::upsert_web_clip_article(
+                conn,
+                clip_feed,
+                "https://clipped.example/private-note",
+                &crate::extraction::ClippedPage {
+                    title: "Clipped Page".into(),
+                    byline: None,
+                    content_html: "<p>Clipped body</p>".into(),
+                    body_text: "Clipped body".into(),
+                    lead_image: None,
+                    is_fallback_bookmark: false,
+                },
+            )?;
+            conn.execute(
+                "UPDATE articles SET is_read = 1, is_starred = 1, read_later = 1 WHERE id = ?1",
+                params![clip_art],
+            )?;
+
+            // Add highlights/notes to RSS, local_document, and web_clip articles.
+            conn.execute(
+                "INSERT INTO highlights(article_id, quote, prefix, suffix, text_offset, color, note)
+                 VALUES (?1, 'public quote', '', '', 0, 'yellow', 'public note'),
+                        (?2, 'secret local quote', '', '', 5, 'blue', 'private local note'),
+                        (?3, 'secret clip quote', '', '', 2, 'green', 'private clip note')",
+                params![rss_art, local_art, clip_art],
+            )?;
+            // Insert and delete a local highlight to trigger a tombstone row too.
+            conn.execute(
+                "INSERT INTO highlights(article_id, quote, prefix, suffix, text_offset, color, note)
+                 VALUES (?1, 'deleted secret quote', '', '', 9, 'yellow', '')",
+                params![local_art],
+            )?;
+            let deleted_hl_id = conn.last_insert_rowid();
+            conn.execute("DELETE FROM highlights WHERE id = ?1", params![deleted_hl_id])?;
+
+            // Add tag associations to all 3 articles + delete one on local_art to trigger tombstone.
+            conn.execute(
+                "INSERT INTO tags(name, color, position) VALUES ('Research', 'clay', 0), ('Temp', 'clay', 1)",
+                [],
+            )?;
+            let research_tag: i64 = conn.query_row(
+                "SELECT id FROM tags WHERE name = 'Research'",
+                [],
+                |r| r.get(0),
+            )?;
+            let temp_tag: i64 =
+                conn.query_row("SELECT id FROM tags WHERE name = 'Temp'", [], |r| r.get(0))?;
+            conn.execute(
+                "INSERT INTO article_tags(article_id, tag_id) VALUES (?1, ?4), (?2, ?4), (?3, ?4), (?2, ?5)",
+                params![rss_art, local_art, clip_art, research_tag, temp_tag],
+            )?;
+            conn.execute(
+                "DELETE FROM article_tags WHERE article_id = ?1 AND tag_id = ?2",
+                params![local_art, temp_tag],
+            )?;
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let transport = LocalFolderTransport::new(sync_dir.clone()).unwrap();
+        sync_with_transport(&db, &transport).await.unwrap();
+
+        // Inspect exported snapshot directly and every synced JSONL file on disk.
+        let snap = db.read(export_local_snapshot).await.unwrap();
+
+        // Subscriptions: only Public RSS feed, never local_document or web_clip.
+        let feed_urls: Vec<&str> = snap
+            .subscriptions
+            .iter()
+            .filter_map(|r| match r {
+                SubscriptionRecord::Feed(f) => Some(f.feed_url.as_str()),
+                SubscriptionRecord::Folder(_) => None,
+            })
+            .collect();
+        assert_eq!(feed_urls, vec!["https://public.example/rss"]);
+
+        // Article state: only Public RSS article.
+        assert_eq!(snap.article_state.len(), 1);
+        assert_eq!(snap.article_state[0].feed_url, "https://public.example/rss");
+
+        // Highlights: only Public RSS highlight (no live local/clip highlights or tombstones).
+        assert_eq!(snap.highlights.len(), 1);
+        assert_eq!(snap.highlights[0].quote, "public quote");
+
+        // Article tags: only Public RSS article tag (no local/clip tags or tombstones).
+        let article_tags: Vec<&ArticleTagSyncRecord> = snap
+            .tags
+            .iter()
+            .filter_map(|r| match r {
+                TagDomainRecord::ArticleTag(at) => Some(at),
+                TagDomainRecord::Tag(_) => None,
+            })
+            .collect();
+        assert_eq!(article_tags.len(), 1);
+        assert_eq!(article_tags[0].feed_url, "https://public.example/rss");
+
+        // Verify the v54 triggers never recorded cloud_sync_entity_meta or
+        // cloud_sync_tombstones for local_document or web_clip entities.
+        let leaked_meta_or_tombstones: i64 = db
+            .read(|conn| -> AppResult<i64> {
+                let meta: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cloud_sync_entity_meta
+                      WHERE sync_key LIKE 'papr-internal://%' OR sync_key LIKE '%file://%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let tombs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cloud_sync_tombstones
+                      WHERE record_key LIKE 'papr-internal://%' OR record_key LIKE '%file://%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(meta + tombs)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            leaked_meta_or_tombstones, 0,
+            "v54 triggers must not write entity_meta or tombstones for local_document/web_clip"
+        );
+
+        // Verify none of the written sync files contain file:// paths, internal feed URLs, or secret quotes.
+        for domain in ALL_DOMAINS {
+            let path = sync_dir.join(domain_rel_path(domain));
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                assert!(
+                    !raw.contains("file://"),
+                    "domain {domain} leaked file:// path: {raw}"
+                );
+                assert!(
+                    !raw.contains(db::LOCAL_LIBRARY_FEED_URL),
+                    "domain {domain} leaked local library feed URL: {raw}"
+                );
+                assert!(
+                    !raw.contains(db::WEB_CLIP_FEED_URL),
+                    "domain {domain} leaked web clip feed URL: {raw}"
+                );
+                assert!(
+                    !raw.contains("secret local quote")
+                        && !raw.contains("deleted secret quote")
+                        && !raw.contains("secret clip quote"),
+                    "domain {domain} leaked local/clip highlight content: {raw}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_roundtrips_feed_view_mode() {
+        let dir = TempDir::new().unwrap();
+        let sync_dir = dir.path().join("sync");
+        let db_a = open_test_pool(&dir, "view-mode-a.db");
+        let db_b = open_test_pool(&dir, "view-mode-b.db");
+
+        let (feed_a, _) = seed_basic_article(
+            &db_a,
+            "https://visual.example/rss",
+            "g1",
+            "https://visual.example/1",
+        )
+        .await;
+        db_a.write(move |conn| db::set_feed_view_mode(conn, feed_a, Some("gallery")))
+            .await
+            .unwrap();
+
+        let transport = LocalFolderTransport::new(sync_dir).unwrap();
+        sync_with_transport(&db_a, &transport).await.unwrap();
+        sync_with_transport(&db_b, &transport).await.unwrap();
+
+        let synced_mode: Option<String> = db_b
+            .read(|conn| -> AppResult<Option<String>> {
+                Ok(conn.query_row(
+                    "SELECT view_mode FROM feeds WHERE feed_url = 'https://visual.example/rss'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(synced_mode.as_deref(), Some("gallery"));
     }
 }

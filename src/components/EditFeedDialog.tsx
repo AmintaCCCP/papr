@@ -39,6 +39,14 @@ const OPEN_MODE_OPTIONS = [
 ] as const;
 type OpenModeChoice = (typeof OPEN_MODE_OPTIONS)[number]["value"];
 
+const VIEW_MODE_OPTIONS = [
+  { value: "default", key: "settings.subscriptions.viewDefault" },
+  { value: "list", key: "settings.appearance.listStyleList" },
+  { value: "card", key: "settings.appearance.listStyleCard" },
+  { value: "gallery", key: "settings.appearance.listStyleGallery" },
+] as const;
+type ViewModeChoice = (typeof VIEW_MODE_OPTIONS)[number]["value"];
+
 function recipesEqual(a: HtmlSelectorRecipe, b: HtmlSelectorRecipe): boolean {
   return (
     a.targetUrl === b.targetUrl &&
@@ -88,6 +96,9 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   const [autoTranslate, setAutoTranslate] = useState(feed.autoTranslate);
   const [openMode, setOpenMode] = useState<OpenModeChoice>(
     (feed.openMode as OpenModeChoice | null) ?? "default",
+  );
+  const [viewMode, setViewMode] = useState<ViewModeChoice>(
+    (feed.viewMode as ViewModeChoice | null) ?? "default",
   );
   const foldersQuery = useQuery({
     queryKey: ["folders"],
@@ -282,6 +293,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     !scriptConfigsEqual(currentScriptConfig, scriptConfigQuery.data);
   const autoTranslateChanged = autoTranslate !== feed.autoTranslate;
   const openModeChanged = (feed.openMode ?? "default") !== openMode;
+  const viewModeChanged = (feed.viewMode ?? "default") !== viewMode;
   const canSave = isHtmlSelector
     ? recipeHydrated &&
       url.trim() !== "" &&
@@ -383,6 +395,13 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
         await api.setFeedOpenMode(
           feed.id,
           openMode === "default" ? null : openMode,
+        );
+        applied = "some";
+      }
+      if (viewModeChanged) {
+        await api.setFeedViewMode(
+          feed.id,
+          viewMode === "default" ? null : viewMode,
         );
         applied = "some";
       }
@@ -771,6 +790,32 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
             onChange={(e) => setOpenMode(e.target.value as OpenModeChoice)}
           >
             {OPEN_MODE_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {t(o.key)}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Per-feed list layout override: Default, List, Card, or Gallery. */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            marginTop: 10,
+          }}
+        >
+          <label htmlFor="editfeed-viewmode">{t("editFeed.viewMode")}</label>
+          <select
+            id="editfeed-viewmode"
+            className="s-select"
+            value={viewMode}
+            disabled={saving}
+            onChange={(e) => setViewMode(e.target.value as ViewModeChoice)}
+          >
+            {VIEW_MODE_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>
                 {t(o.key)}
               </option>

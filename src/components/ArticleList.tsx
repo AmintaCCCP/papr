@@ -43,6 +43,11 @@ import { resolveRowTranslation } from "../lib/rowTranslation";
 import { isSafeWebUrl } from "../lib/safeUrl";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
+import {
+  computeGalleryColumns,
+  resolveEffectiveViewMode,
+} from "../lib/viewMode";
+import "./ArticleGallery.css";
 import { clampToViewport } from "../lib/viewport";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
@@ -95,6 +100,7 @@ function ArticleList({ onToast }: Props) {
   const toggleSort = useUi((s) => s.toggleSort);
   const listAnchor = useUi((s) => s.listAnchor);
   const viewMode = useUi((s) => s.viewMode);
+  const setViewMode = useUi((s) => s.setViewMode);
   const density = useUi((s) => s.density);
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
   const hideListSummary = useUi((s) => s.prefs.hideListSummary);
@@ -547,28 +553,61 @@ function ArticleList({ onToast }: Props) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const listboxRef = useRef<HTMLDivElement>(null);
+  const [listWidthPx, setListWidthPx] = useState(380);
+
+  const activeFeed = query.kind === "feed" ? feedById[query.value] : undefined;
+  const effectiveViewMode = resolveEffectiveViewMode(
+    query,
+    activeFeed,
+    viewMode,
+  );
+  const isGallery = effectiveViewMode === "gallery";
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = el.clientWidth;
+      if (w > 0) setListWidthPx(w);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const galleryColumns = isGallery ? computeGalleryColumns(listWidthPx) : 1;
+  const galleryColumnsRef = useRef(galleryColumns);
+  galleryColumnsRef.current = galleryColumns;
+  const virtualRowCount = isGallery
+    ? Math.ceil(items.length / galleryColumns)
+    : items.length;
+
   const bulkBarVisible =
     !timelineMode &&
     !topicDetailMode &&
     (multiSelectMode || selectedArticleIds.size > 0);
   const rowEstimate =
-    viewMode === "card"
-      ? hideListSummary
-        ? 276
-        : 320
-      : hideListSummary
-        ? density === "compact"
-          ? 54
-          : density === "spacious"
-            ? 80
-            : 66
-        : density === "compact"
-          ? 78
-          : density === "spacious"
-            ? 122
-            : 98;
+    effectiveViewMode === "gallery"
+      ? 236
+      : effectiveViewMode === "card"
+        ? hideListSummary
+          ? 276
+          : 320
+        : hideListSummary
+          ? density === "compact"
+            ? 54
+            : density === "spacious"
+              ? 80
+              : 66
+          : density === "compact"
+            ? 78
+            : density === "spacious"
+              ? 122
+              : 98;
   const virt = useVirtualizer({
-    count: items.length,
+    count: virtualRowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowEstimate,
     overscan: 8,
@@ -584,7 +623,7 @@ function ArticleList({ onToast }: Props) {
   useEffect(() => {
     if (
       lastVirtualIndex >= 0 &&
-      lastVirtualIndex >= items.length - 6 &&
+      lastVirtualIndex >= virtualRowCount - 6 &&
       browse.hasNextPage &&
       !browse.isFetchingNextPage &&
       !browse.isFetchNextPageError
@@ -594,7 +633,7 @@ function ArticleList({ onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     lastVirtualIndex,
-    items.length,
+    virtualRowCount,
     browse.hasNextPage,
     browse.isFetchingNextPage,
     browse.isFetchNextPageError,
@@ -621,6 +660,7 @@ function ArticleList({ onToast }: Props) {
     scrollRef,
     virtualizer: virt,
     items,
+    columnsPerRow: galleryColumns,
     tracking: browse.isFetchingPreviousPage,
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -723,13 +763,16 @@ function ArticleList({ onToast }: Props) {
 
         const anchorAfter =
           anchor != null ? items.findIndex((row) => row.id === anchor.id) : -1;
+        const cols = Math.max(1, galleryColumns);
         if (anchor != null && anchorAfter >= 0) {
+          // Map article index to virtual row index (1:1 in list/card, row-grouped in gallery).
+          const anchorRowAfter = Math.floor(anchorAfter / cols);
           // Ensure measurementsCache covers the newly prepended range before
           // reading the anchor row's start offset.
           virt.getTotalSize();
           const measuredStart =
-            virt.measurementsCache[anchorAfter]?.start ??
-            virt.getOffsetForIndex(anchorAfter, "start")?.[0];
+            virt.measurementsCache[anchorRowAfter]?.start ??
+            virt.getOffsetForIndex(anchorRowAfter, "start")?.[0];
           if (measuredStart != null) {
             const targetScrollTop = Math.max(
               0,
@@ -746,23 +789,22 @@ function ArticleList({ onToast }: Props) {
             lastScrollTopRef.current = el.scrollTop;
             schedulePrependSettle();
           } else {
-            const added = scrollCompensation(
-              anchor.index,
-              anchor.id,
-              items,
-              fallback,
+            const addedRows = Math.max(
+              0,
+              anchorRowAfter - Math.floor(anchor.index / cols),
             );
-            el.scrollTop += added * rowEstimate;
+            el.scrollTop += addedRows * rowEstimate;
             lastScrollTopRef.current = el.scrollTop;
           }
         } else {
-          const added = scrollCompensation(
+          const addedArticles = scrollCompensation(
             anchor ? anchor.index : null,
             anchor ? anchor.id : null,
             items,
             fallback,
           );
-          el.scrollTop += added * rowEstimate;
+          const addedRows = Math.ceil(addedArticles / cols);
+          el.scrollTop += addedRows * rowEstimate;
           lastScrollTopRef.current = el.scrollTop;
         }
       }
@@ -777,6 +819,7 @@ function ArticleList({ onToast }: Props) {
     sortOldest,
     listAnchor,
     rowEstimate,
+    galleryColumns,
   ]);
 
   // The article we're keeping in view. A one-shot scroll lands on *estimated*
@@ -811,9 +854,10 @@ function ArticleList({ onToast }: Props) {
       clearPendingPrependAnchor();
       return;
     }
+    const rowIdx = Math.floor(idx / Math.max(1, galleryColumns));
     const measuredStart =
-      virt.measurementsCache[idx]?.start ??
-      virt.getOffsetForIndex(idx, "start")?.[0];
+      virt.measurementsCache[rowIdx]?.start ??
+      virt.getOffsetForIndex(rowIdx, "start")?.[0];
     if (measuredStart == null) return;
     const targetScrollTop = Math.max(
       0,
@@ -825,7 +869,13 @@ function ArticleList({ onToast }: Props) {
       pending.lastAppliedScrollTop = el.scrollTop;
       schedulePrependSettle();
     }
-  }, [totalSize, items, clearPendingPrependAnchor, schedulePrependSettle]);
+  }, [
+    totalSize,
+    items,
+    galleryColumns,
+    clearPendingPrependAnchor,
+    schedulePrependSettle,
+  ]);
 
   // Cancel any pending prepend reconciliation on user interaction or unmount.
   useEffect(() => {
@@ -853,9 +903,10 @@ function ArticleList({ onToast }: Props) {
     if (useUi.getState().readerBackStack.length > 0) return;
     const i = items.findIndex((a) => a.id === reveal);
     if (i < 0) return; // not loaded into the window yet — wait
-    virt.scrollToIndex(i, { align: "auto" });
+    const targetVirtualIndex = isGallery ? Math.floor(i / galleryColumns) : i;
+    virt.scrollToIndex(targetVirtualIndex, { align: "auto" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reveal, items, totalSize]);
+  }, [reveal, items, totalSize, isGallery, galleryColumns]);
 
   // Entering citation navigation retires any pending reveal outright, so a
   // later items/totalSize change can't resurrect the stale scroll either.
@@ -1099,19 +1150,24 @@ function ArticleList({ onToast }: Props) {
 
       const currentItems = itemsRef.current;
       const virtualItems = virtRef.current.getVirtualItems();
+      const cols = Math.max(1, galleryColumnsRef.current);
       let added = false;
       for (const vi of virtualItems) {
         // Only mark rows that completely crossed above the top edge during this
         // downward scroll step (`end <= currentTop` and `end > prevTop`).
         if (vi.end <= currentTop && vi.end > prevTop) {
-          const article = currentItems[vi.index];
-          if (
-            article &&
-            !article.isRead &&
-            !autoReadInFlightRef.current.has(article.id)
-          ) {
-            scrollMarkQueueRef.current.add(article.id);
-            added = true;
+          const startIdx = vi.index * cols;
+          const endIdx = Math.min(startIdx + cols, currentItems.length);
+          for (let idx = startIdx; idx < endIdx; idx++) {
+            const article = currentItems[idx];
+            if (
+              article &&
+              !article.isRead &&
+              !autoReadInFlightRef.current.has(article.id)
+            ) {
+              scrollMarkQueueRef.current.add(article.id);
+              added = true;
+            }
           }
         }
       }
@@ -1557,18 +1613,26 @@ function ArticleList({ onToast }: Props) {
       toggleArticleSelection(targetId);
       return;
     }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const navKeys = isGallery
+      ? ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"]
+      : ["ArrowDown", "ArrowUp", "Home", "End"];
+    if (!navKeys.includes(e.key)) return;
     if (items.length === 0) return;
     e.preventDefault();
     const cur = items.findIndex((x) => x.id === selectedId);
+    const step = isGallery ? galleryColumns : 1;
     const next =
       e.key === "Home"
         ? 0
         : e.key === "End"
           ? items.length - 1
-          : e.key === "ArrowDown"
+          : e.key === "ArrowRight"
             ? Math.min(items.length - 1, cur < 0 ? 0 : cur + 1)
-            : Math.max(0, cur < 0 ? 0 : cur - 1);
+            : e.key === "ArrowLeft"
+              ? Math.max(0, cur < 0 ? 0 : cur - 1)
+              : e.key === "ArrowDown"
+                ? Math.min(items.length - 1, cur < 0 ? 0 : cur + step)
+                : Math.max(0, cur < 0 ? 0 : cur - step);
     if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       selectArticleRange(
         items[next].id,
@@ -1864,6 +1928,54 @@ function ArticleList({ onToast }: Props) {
                   </button>
                   <button
                     type="button"
+                    className={`list-meta-btn ${effectiveViewMode !== "list" ? "on" : ""}`}
+                    aria-pressed={effectiveViewMode !== "list"}
+                    onClick={() => {
+                      const nextMode =
+                        effectiveViewMode === "list"
+                          ? "card"
+                          : effectiveViewMode === "card"
+                            ? "gallery"
+                            : "list";
+                      if (activeFeed) {
+                        api
+                          .setFeedViewMode(activeFeed.id, nextMode)
+                          .then(() =>
+                            qc.invalidateQueries({ queryKey: ["feeds"] }),
+                          )
+                          .catch(reportError);
+                      } else {
+                        setViewMode(nextMode);
+                      }
+                    }}
+                    title={`${t("settings.appearance.listStyle")} · ${
+                      effectiveViewMode === "gallery"
+                        ? t("settings.appearance.listStyleGallery")
+                        : effectiveViewMode === "card"
+                          ? t("settings.appearance.listStyleCard")
+                          : t("settings.appearance.listStyleList")
+                    }`}
+                    aria-label={`${t("settings.appearance.listStyle")} (${
+                      effectiveViewMode === "gallery"
+                        ? t("settings.appearance.listStyleGallery")
+                        : effectiveViewMode === "card"
+                          ? t("settings.appearance.listStyleCard")
+                          : t("settings.appearance.listStyleList")
+                    })`}
+                  >
+                    <Icon
+                      name={
+                        effectiveViewMode === "gallery"
+                          ? "grid"
+                          : effectiveViewMode === "card"
+                            ? "image"
+                            : "list"
+                      }
+                      size={12}
+                    />
+                  </button>
+                  <button
+                    type="button"
                     className={`list-meta-btn ${multiSelectMode ? "on" : ""}`}
                     onClick={toggleMultiSelectMode}
                     aria-pressed={multiSelectMode}
@@ -2122,7 +2234,47 @@ function ArticleList({ onToast }: Props) {
               }}
             >
               {vItems.map((vi) => {
+                if (isGallery) {
+                  const startIdx = vi.index * galleryColumns;
+                  const rowSlice = items.slice(
+                    startIdx,
+                    startIdx + galleryColumns,
+                  );
+                  return (
+                    <div
+                      key={vi.key}
+                      data-index={vi.index}
+                      ref={virt.measureElement}
+                      className="art-gallery-row"
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vi.start}px)`,
+                        gridTemplateColumns: `repeat(${galleryColumns}, minmax(0, 1fr))`,
+                      }}
+                    >
+                      {rowSlice.map((a) => (
+                        <ArticleGalleryCard
+                          key={a.id}
+                          article={a}
+                          feed={feedById[a.feedId]}
+                          selected={selectedId === a.id}
+                          bulkSelected={selectedArticleIds.has(a.id)}
+                          multiSelectMode={multiSelectMode}
+                          onRowClick={onRowClick}
+                          onContextMenu={onRowContextMenu}
+                          onHover={onHover}
+                          onLeaveHover={leaveHover}
+                        />
+                      ))}
+                    </div>
+                  );
+                }
+
                 const a = items[vi.index];
+                if (!a) return null;
                 const feed = feedById[a.feedId];
                 return (
                   // Key by the virtual slot, not the article id. The window of
@@ -2154,7 +2306,7 @@ function ArticleList({ onToast }: Props) {
                       hoverPreviewOpen={hover?.article.id === a.id}
                       multiSelectMode={multiSelectMode}
                       bulkSelected={selectedArticleIds.has(a.id)}
-                      viewMode={viewMode}
+                      viewMode={effectiveViewMode}
                       showCardThumbs={showCardThumbs}
                       hideSummary={hideListSummary}
                       targetLang={targetLang}
@@ -2472,12 +2624,12 @@ export function resetRecoveredThumbCache() {
   recoveredThumbCache.clear();
 }
 
-/** Card-view thumbnail: the article image, or nothing. When a card has no
- *  usable image — none supplied and none extractable from the body, or both
- *  the direct load and the backend disk-cache/Referer fallback fail — the card
- *  renders without a thumbnail rather than showing a generic placeholder. */
-export function CardThumb({ article }: { article: ArticleSummary }) {
-  const imageUrl = article.imageUrl;
+/** Shared thumbnail loader with `recoveredThumbCache` + `api.fetchImage`
+ *  hotlink/disk-cache fallback used by both `CardThumb` and `ArticleGalleryCard`. */
+function useRecoveredThumb(
+  imageUrl: string | null,
+  articleUrl: string | null,
+): { src: string | null; onError: () => void } {
   const [recovered, setRecovered] = useState<{
     url: string;
     src: string;
@@ -2499,13 +2651,15 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
     setRecovered(imageUrl && cached ? { url: imageUrl, src: cached } : null);
   }, [imageUrl]);
 
-  if (!imageUrl || broken) return null;
+  if (!imageUrl || broken) {
+    return { src: null, onError: () => {} };
+  }
 
   // Ignore a recovered image belonging to the previous recycled row.
   const recoveredSrc = recovered?.url === imageUrl ? recovered.src : null;
   const src = recoveredSrc ?? imageUrl;
 
-  const handleError = () => {
+  const onError = () => {
     // If a recovered data: URL itself failed to decode, or we already tried
     // backend recovery for this URL, give up cleanly.
     if (
@@ -2519,7 +2673,7 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
     retriedUrlRef.current = imageUrl;
     const targetUrl = imageUrl;
     api
-      .fetchImage(targetUrl, article.url)
+      .fetchImage(targetUrl, articleUrl)
       .then((buf) => {
         const dataUrl = imageDataUrl(targetUrl, buf);
         rememberRecoveredThumb(targetUrl, dataUrl);
@@ -2534,13 +2688,24 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
       });
   };
 
+  return { src, onError };
+}
+
+/** Card-view thumbnail: the article image, or nothing. When a card has no
+ *  usable image — none supplied and none extractable from the body, or both
+ *  the direct load and the backend disk-cache/Referer fallback fail — the card
+ *  renders without a thumbnail rather than showing a generic placeholder. */
+export function CardThumb({ article }: { article: ArticleSummary }) {
+  const { src, onError } = useRecoveredThumb(article.imageUrl, article.url);
+  if (!src) return null;
+
   return (
     <div className="art-thumb">
       <img
         src={src}
         alt=""
         loading="lazy"
-        onError={handleError}
+        onError={onError}
         style={{
           position: "absolute",
           inset: 0,
@@ -2969,6 +3134,85 @@ const ArticleListRow = memo(function ArticleListRow({
           {rt.snippet}
         </p>
       )}
+    </div>
+  );
+});
+
+export const ArticleGalleryCard = memo(function ArticleGalleryCard({
+  article: a,
+  feed,
+  selected,
+  bulkSelected,
+  multiSelectMode,
+  onRowClick,
+  onContextMenu,
+  onHover,
+  onLeaveHover,
+}: {
+  article: ArticleSummary;
+  feed: Feed | undefined;
+  selected: boolean;
+  bulkSelected: boolean;
+  multiSelectMode: boolean;
+  onRowClick: (a: ArticleSummary, e: React.MouseEvent) => void;
+  onContextMenu: (a: ArticleSummary, e: React.MouseEvent) => void;
+  onHover: (a: ArticleSummary, e: React.MouseEvent) => void;
+  onLeaveHover: () => void;
+}) {
+  const { t } = useTranslation();
+  const { src, onError } = useRecoveredThumb(a.imageUrl, a.url);
+  const sourceLabel =
+    feed?.sourceType === "local_document" &&
+    (feed.title === "Local Library" ||
+      feed.title === "本地文档库" ||
+      feed.title === "ローカルライブラリ")
+      ? t("analytics.sourceLocalDocument")
+      : feed?.sourceType === "web_clip" &&
+          (feed.title === "Saved Web Pages" ||
+            feed.title === "网页剪藏" ||
+            feed.title === "ウェブクリッパー")
+        ? t("analytics.sourceWebClip")
+        : feed?.title || a.feedTitle || "";
+
+  return (
+    // biome-ignore lint/a11y/useFocusableInteractive: listbox manages focus via aria-activedescendant
+    // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard navigation is handled on the parent listbox
+    <div
+      id={`option-article-${a.id}`}
+      role="option"
+      aria-selected={multiSelectMode ? bulkSelected : selected}
+      className={`art-gallery-card ${selected ? "selected" : ""} ${
+        a.isRead ? "read" : ""
+      }`}
+      onClick={(e) => onRowClick(a, e)}
+      onContextMenu={(e) => onContextMenu(a, e)}
+      onMouseEnter={(e) => onHover(a, e)}
+      onMouseLeave={onLeaveHover}
+    >
+      <div className="art-gallery-media">
+        {src ? (
+          <img
+            className="art-gallery-img"
+            src={src}
+            alt=""
+            loading="lazy"
+            onError={onError}
+          />
+        ) : (
+          <div className="art-gallery-typo">
+            <span className="art-gallery-typo-kicker">{sourceLabel}</span>
+            <p className="art-gallery-typo-excerpt">{a.snippet || a.title}</p>
+          </div>
+        )}
+        {!a.isRead && <span className="art-gallery-unread-dot" />}
+      </div>
+      <div className="art-gallery-body">
+        <h3 className="art-gallery-title">{a.title}</h3>
+        <div className="art-gallery-meta">
+          <span className="art-gallery-source">{sourceLabel}</span>
+          <span className="art-gallery-time">{relTime(a.publishedAt)}</span>
+        </div>
+      </div>
     </div>
   );
 });

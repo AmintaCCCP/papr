@@ -326,6 +326,11 @@
     return "papr://subscribe?url=" + encodeURIComponent(feedUrl);
   }
 
+  /** Build a `papr://clip?url=…` deep link to save a web page to Read Later. */
+  function buildClipLink(pageUrl) {
+    return "papr://clip?url=" + encodeURIComponent(pageUrl);
+  }
+
   return {
     FEED_TYPES: FEED_TYPES,
     detectDeclaredFeeds: detectDeclaredFeeds,
@@ -334,6 +339,7 @@
     hasMastodonSignal: hasMastodonSignal,
     detectFeeds: detectFeeds,
     buildSubscribeLink: buildSubscribeLink,
+    buildClipLink: buildClipLink,
     isYoutubeChannelId: isYoutubeChannelId,
     isYoutubeHost: isYoutubeHost,
   };

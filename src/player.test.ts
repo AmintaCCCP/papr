@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
-import { usePlayer } from "./player";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
+import { MAX_AUDIO_TICK_MS, usePlayer } from "./player";
 
 describe("usePlayer store (audio + tts)", () => {
   beforeEach(() => {
@@ -132,5 +133,36 @@ describe("usePlayer store (audio + tts)", () => {
     if (after?.kind === "audio") {
       expect(after.chapters).toEqual(chapters);
     }
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("caps audio reading session tick duration across system sleep/wake jumps", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-26T10:00:00Z"));
+    const recordSpy = vi
+      .spyOn(api, "recordReadingSession")
+      .mockResolvedValue(true);
+
+    usePlayer.getState().play({
+      kind: "audio",
+      articleId: 88,
+      title: "Sleep Test Episode",
+      feedTitle: "Podcast",
+      src: "https://example.com/ep88.mp3",
+    });
+
+    // Simulate a 3-hour system sleep/wake jump before pausing playback.
+    vi.setSystemTime(new Date("2026-12-26T13:00:00Z"));
+    usePlayer.getState().setPlaying(false);
+
+    expect(recordSpy).toHaveBeenCalledTimes(1);
+    const recorded = recordSpy.mock.calls[0][0];
+    expect(recorded.articleId).toBe(88);
+    expect(recorded.mediaMode).toBe("audio");
+    expect(recorded.durationSecs).toBe(Math.floor(MAX_AUDIO_TICK_MS / 1000));
   });
 });

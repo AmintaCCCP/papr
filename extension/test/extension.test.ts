@@ -1229,6 +1229,68 @@ describe("popup.js", () => {
       g.PaprDetect = prevDetect;
     }
   });
+
+  it("renders clip-bar inside <main>, clips http(s) pages via papr://clip, and retains focus with aria-disabled cooldown", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      const main = document.querySelector("main");
+      const clipBar = document.getElementById("clip-bar") as HTMLElement;
+      const clipBtn = document.getElementById("clip-btn") as HTMLButtonElement;
+      expect(main?.contains(clipBar)).toBe(true);
+
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: {},
+        tabs: {
+          query: (
+            _q: unknown,
+            cb: (tabs: Array<{ id: number; url: string }>) => void,
+          ) => cb([{ id: 12, url: "https://example.com/article?id=7" }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: { feeds: unknown[] }) => void,
+          ) => cb({ feeds: [] }),
+        },
+      };
+
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+      );
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+      );
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      expect(clipBar.hidden).toBe(false);
+      clipBtn.focus();
+      clipBtn.click();
+      expect(document.activeElement).toBe(clipBtn);
+      expect(clipBtn.disabled).toBe(false);
+      expect(clipBtn.getAttribute("aria-disabled")).toBe("true");
+      expect(clipBtn.classList.contains("is-sent")).toBe(true);
+      const iframes = document.querySelectorAll("iframe");
+      expect(iframes).toHaveLength(1);
+      expect(iframes[0].getAttribute("src")).toBe(
+        `papr://clip?url=${encodeURIComponent("https://example.com/article?id=7")}`,
+      );
+
+      // Second click during cooldown is ignored.
+      clipBtn.click();
+      expect(document.querySelectorAll("iframe")).toHaveLength(1);
+
+      // Resets after 2.5s.
+      vi.advanceTimersByTime(2500);
+      expect(clipBtn.hasAttribute("aria-disabled")).toBe(false);
+      expect(clipBtn.classList.contains("is-sent")).toBe(false);
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
 });
 
 describe("detect.js YouTube synthetic title localization", () => {

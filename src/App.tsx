@@ -72,6 +72,9 @@ const FeedHealthDialog = lazy(() => import("./components/FeedHealthDialog"));
 const HighlightsView = lazy(() => import("./components/HighlightsView"));
 const PlayerBar = lazy(() => import("./components/PlayerBar"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
+const ReadingAnalyticsDialog = lazy(
+  () => import("./components/ReadingAnalyticsDialog"),
+);
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
 const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
 const TriageCriteriaDialog = lazy(
@@ -157,6 +160,7 @@ export default function App() {
   // reader's floating webview hides while it is up.
   const [editFeed, setEditFeed] = useState<Feed | null>(null);
   const [feedHealthOpen, setFeedHealthOpen] = useState(false);
+  const [analyticsOpen, setAnalyticsOpen] = useState(false);
   const [triageCriteriaOpen, setTriageCriteriaOpen] = useState(false);
   const triageCriteriaRafRef = useRef<number | null>(null);
 
@@ -184,6 +188,7 @@ export default function App() {
         newFolder ||
         !!editFeed ||
         feedHealthOpen ||
+        analyticsOpen ||
         triageCriteriaOpen ||
         topicModalCount > 0,
     );
@@ -195,6 +200,7 @@ export default function App() {
     newFolder,
     editFeed,
     feedHealthOpen,
+    analyticsOpen,
     triageCriteriaOpen,
     topicModalCount,
     setModalOpen,
@@ -525,6 +531,90 @@ export default function App() {
     };
   }, []);
 
+  // ── papr://clip deep links from the browser extension or OS ──
+  useEffect(() => {
+    const runClip = (rawUrl: string) => {
+      const url = rawUrl.trim();
+      if (!url) return;
+      toastApi.show(t("clip.clippingToast"));
+      api
+        .clipUrl(url)
+        .then((res) => {
+          qc.invalidateQueries({ queryKey: ["articles"] });
+          qc.invalidateQueries({ queryKey: ["counts"] });
+          qc.invalidateQueries({ queryKey: ["feeds"] });
+          if (res.isFallbackBookmark) {
+            toastApi.show(t("clip.savedBookmarkToast", { title: res.title }));
+          } else if (res.alreadyExisted) {
+            toastApi.show(t("clip.updatedToast", { title: res.title }));
+          } else {
+            toastApi.show(t("clip.savedToast", { title: res.title }));
+          }
+        })
+        .catch(reportError);
+    };
+
+    const un = listen<string>("deep-link-clip", (e) => {
+      runClip(e.payload);
+    });
+    if (typeof api.takePendingClipLink === "function") {
+      api
+        .takePendingClipLink()
+        .then((url) => {
+          if (url) runClip(url);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      un.then((f) => f());
+    };
+  }, [qc, t]);
+
+  // ── Window drag-and-drop for local documents (.md/.txt/.epub/.pdf) ──
+  useEffect(() => {
+    const webview = getCurrentWebview();
+    if (typeof webview?.onDragDropEvent !== "function") return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    const SUPPORTED_EXTS = /\.(md|markdown|txt|epub|pdf)$/i;
+    webview
+      .onDragDropEvent((event) => {
+        if (event.payload.type !== "drop") return;
+        const paths = event.payload.paths.filter((p) => SUPPORTED_EXTS.test(p));
+        if (paths.length === 0) return;
+        api
+          .importLocalDocuments(paths)
+          .then((results) => {
+            qc.invalidateQueries({ queryKey: ["feeds"] });
+            qc.invalidateQueries({ queryKey: ["articles"] });
+            qc.invalidateQueries({ queryKey: ["counts"] });
+            const ok = results.filter((r) => !r.error).length;
+            const failed = results.length - ok;
+            if (ok > 0 && failed === 0) {
+              toastApi.show(t("localDocs.importedToast", { count: ok }));
+            } else if (ok > 0) {
+              toastApi.show(
+                t("localDocs.importedPartialToast", { ok, failed }),
+              );
+            } else if (failed > 0) {
+              toastApi.error(
+                results[0]?.error || t("localDocs.importFailedToast"),
+              );
+            }
+          })
+          .catch(reportError);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [qc, t]);
+
   // ── Auto-update: one quiet check shortly after launch ──
   // Delayed so it doesn't compete with the first feed refresh for bandwidth;
   // `silent` keeps a missing release feed (or a dev build) from raising noise.
@@ -620,6 +710,7 @@ export default function App() {
   const handleSearchClick = useCallback(() => setCpOpen(true), []);
   const handleEditFeed = useCallback((feed: Feed) => setEditFeed(feed), []);
   const handleOpenFeedHealth = useCallback(() => setFeedHealthOpen(true), []);
+  const handleOpenAnalytics = useCallback(() => setAnalyticsOpen(true), []);
   const handleCloseAiChat = useCallback(
     () => setAiChatOpen(false),
     [setAiChatOpen],
@@ -1070,6 +1161,7 @@ export default function App() {
               onSearchClick={handleSearchClick}
               onEditFeed={handleEditFeed}
               onOpenFeedHealth={handleOpenFeedHealth}
+              onOpenAnalytics={handleOpenAnalytics}
               onRefresh={doRefresh}
               refreshing={refreshing}
               onToast={showToast}
@@ -1173,6 +1265,7 @@ export default function App() {
           addSource.tab ?? null,
           editFeed?.id ?? null,
           feedHealthOpen,
+          analyticsOpen,
           newFolder,
           triageCriteriaOpen,
         ]}
@@ -1184,6 +1277,7 @@ export default function App() {
           setAddFeedUrl(undefined);
           setEditFeed(null);
           setFeedHealthOpen(false);
+          setAnalyticsOpen(false);
           setNewFolder(false);
           setTriageCriteriaOpen(false);
         }}
@@ -1264,6 +1358,10 @@ export default function App() {
                 if (target) navigateFeed(target);
               }}
             />
+          )}
+
+          {analyticsOpen && (
+            <ReadingAnalyticsDialog onClose={() => setAnalyticsOpen(false)} />
           )}
 
           {newFolder && (

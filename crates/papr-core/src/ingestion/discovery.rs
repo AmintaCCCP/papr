@@ -267,6 +267,8 @@ pub fn normalize_query_url(query: &str) -> String {
 pub enum DeepLink {
     /// `papr://subscribe?url=<encoded feed url>` — subscribe to a feed.
     Subscribe { url: String },
+    /// `papr://clip?url=<encoded page url>` — clip a web page to Read Later.
+    Clip { url: String },
     /// `papr://briefing` or `papr://briefing?id=<id>` — focus the AI Briefing view.
     Briefing { briefing_id: Option<i64> },
 }
@@ -275,7 +277,7 @@ pub enum DeepLink {
 ///
 /// Pure and total: returns `None` for anything that is not a well-formed
 /// supported link — wrong scheme, wrong host/action, a missing or empty `url`
-/// parameter for `subscribe`, or input that does not parse as a URL at all.
+/// parameter for `subscribe`/`clip`, or input that does not parse as a URL at all.
 /// URL-encoding in query values is decoded (`url` crate's `query_pairs`).
 pub fn parse_deep_link(input: &str) -> Option<DeepLink> {
     let trimmed = input.trim();
@@ -312,6 +314,23 @@ pub fn parse_deep_link(input: &str) -> Option<DeepLink> {
                 _ => return None,
             }
             Some(DeepLink::Subscribe {
+                url: target.to_string(),
+            })
+        }
+        "clip" => {
+            let target = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "url")
+                .map(|(_, v)| v.into_owned())?;
+            let target = target.trim();
+            if target.is_empty() {
+                return None;
+            }
+            let target_parsed = url::Url::parse(target).ok()?;
+            if !matches!(target_parsed.scheme(), "http" | "https") {
+                return None;
+            }
+            Some(DeepLink::Clip {
                 url: target.to_string(),
             })
         }
@@ -671,5 +690,29 @@ mod tests {
         assert_eq!(starter_packs("fr-FR"), starter_packs("en"));
         assert!(find_starter_pack("en-ai-engineering").is_some());
         assert!(find_starter_pack("non-existent-pack").is_none());
+    }
+
+    #[test]
+    fn parse_deep_link_supports_clip_and_rejects_non_http_schemes() {
+        assert_eq!(
+            parse_deep_link("papr://clip?url=https%3A%2F%2Fexample.com%2Fpost%3Fa%3D1"),
+            Some(DeepLink::Clip {
+                url: "https://example.com/post?a=1".into()
+            })
+        );
+        assert_eq!(
+            parse_deep_link("papr:///clip?url=http://example.org/article"),
+            Some(DeepLink::Clip {
+                url: "http://example.org/article".into()
+            })
+        );
+        assert_eq!(parse_deep_link("papr://clip"), None);
+        assert_eq!(parse_deep_link("papr://clip?url="), None);
+        assert_eq!(parse_deep_link("papr://clip?url=file:///etc/passwd"), None);
+        assert_eq!(parse_deep_link("papr://clip?url=javascript:alert(1)"), None);
+        assert_eq!(
+            parse_deep_link("papr://clip?url=papr-internal://web-clip/saved-pages"),
+            None
+        );
     }
 }

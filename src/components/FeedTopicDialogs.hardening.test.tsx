@@ -128,8 +128,8 @@ describe("AddFeedDialog, EditFeedDialog & Topic dialogs hardening", () => {
         </QueryClientProvider>,
       );
 
-    // 8 tabs with horizontal scroll styles
-    expect(getAllByRole("tab").length).toBe(8);
+    // 10 tabs with horizontal scroll styles
+    expect(getAllByRole("tab").length).toBe(10);
     const tabsWrap = container.querySelector<HTMLElement>(".add-source-tabs");
     const segBar = container.querySelector<HTMLElement>(".add-source-seg");
     expect(tabsWrap?.style.overflowX).toBe("auto");

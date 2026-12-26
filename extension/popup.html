@@ -299,6 +299,43 @@
         line-height: 17px;
       }
 
+      .clip-bar {
+        padding: 10px 16px;
+        border-bottom: 1px solid var(--divider);
+        background: var(--paper);
+      }
+
+      .clip-btn {
+        width: 100%;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 7px 12px;
+        border-radius: 7px;
+        border: 1px solid var(--accent-border);
+        background: var(--accent-soft);
+        color: var(--accent-ink);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 140ms ease, border-color 140ms ease;
+      }
+
+      .clip-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+        border-color: var(--accent);
+      }
+
+      .clip-btn.is-sent,
+      .clip-btn.is-sent:disabled,
+      .clip-btn.is-sent[aria-disabled="true"] {
+        background: var(--accent);
+        color: var(--on-accent);
+        border-color: var(--accent);
+        opacity: 1;
+      }
+
       .sr-only {
         position: absolute;
         width: 1px;
@@ -343,6 +380,11 @@
       <p id="subtitle" role="status" aria-live="polite" data-i18n="popupLooking">Looking for feeds…</p>
     </header>
     <main>
+      <div id="clip-bar" class="clip-bar" hidden>
+        <button type="button" id="clip-btn" class="clip-btn" data-i18n="clipPageButton">
+          Save page to Read Later
+        </button>
+      </div>
       <ul id="feeds"></ul>
       <p
         id="handoff-hint"

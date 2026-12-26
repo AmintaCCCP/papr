@@ -196,6 +196,107 @@ pub async fn extract_article_with_fallback(
     native_result
 }
 
+/// Structured output of [`extract_for_clip`] for saving standalone web pages
+/// into the hidden `web_clip` virtual source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClippedPage {
+    pub title: String,
+    pub byline: Option<String>,
+    pub content_html: String,
+    pub body_text: String,
+    pub lead_image: Option<String>,
+    pub is_fallback_bookmark: bool,
+}
+
+fn escape_html_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Extract structured article fields (`title`, `byline`, sanitized `content_html`,
+/// `body_text`, `lead_image`) for web clipping via `dom_smoothie::Readability`.
+///
+/// When `extract_article_native` yields `noExtractableContent` (or fails to
+/// parse a minimal/JS-only page), this degrades gracefully into a metadata-only
+/// bookmark preserving the page title, description, lead image, and original link.
+///
+/// Must be called inside `tokio::task::spawn_blocking` because `dom_smoothie`
+/// is not `Send`.
+pub fn extract_for_clip(html: &str, url: &str) -> ClippedPage {
+    match extract_article_native(html, url) {
+        Ok(extracted) => {
+            let title = extracted
+                .metadata
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| url.to_string());
+            let byline = extracted
+                .metadata
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let body_text = sanitize::html_to_text(&extracted.html);
+            let lead_image = extracted.metadata.lead_image;
+            ClippedPage {
+                title,
+                byline,
+                content_html: extracted.html,
+                body_text,
+                lead_image,
+                is_fallback_bookmark: false,
+            }
+        }
+        Err(_) => {
+            let meta = metadata::extract_metadata(html, url);
+            let title = meta
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| url.to_string());
+            let byline = meta
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mut parts = Vec::new();
+            if let Some(desc) = meta
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("<p>{}</p>", escape_html_text(desc)));
+            }
+            parts.push(format!(
+                "<p><a href=\"{}\">{}</a></p>",
+                escape_html_text(url),
+                escape_html_text(url)
+            ));
+            let content_html = sanitize::sanitize(&parts.join("\n"), Some(url));
+            let body_text = sanitize::html_to_text(&content_html);
+            ClippedPage {
+                title,
+                byline,
+                content_html,
+                body_text,
+                lead_image: meta.lead_image,
+                is_fallback_bookmark: true,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +406,52 @@ mod tests {
         });
         assert!(!should_fallback_to_webxtract(&big_html, &long_ok, false));
         assert!(should_fallback_to_webxtract(&big_html, &long_ok, true));
+    }
+
+    #[test]
+    fn extract_for_clip_returns_structured_article_and_falls_back_to_bookmark() {
+        let article_html = r#"<!doctype html>
+<html><head>
+  <title>Deep Dive Essay | Blog</title>
+  <meta property="og:site_name" content="Blog">
+  <meta name="author" content="Grace Hopper">
+  <meta property="og:image" content="https://example.com/cover.png">
+</head>
+<body><article>
+  <h1>Deep Dive Essay</h1>
+  <p>This essay explores local-first software architecture with enough prose for readability to extract cleanly into a structured clipped article for offline reading.</p>
+  <p>Second paragraph providing additional context and signal for readability scoring.</p>
+</article></body></html>"#;
+
+        let clipped = extract_for_clip(article_html, "https://example.com/essay");
+        assert!(!clipped.is_fallback_bookmark);
+        assert_eq!(clipped.title, "Deep Dive Essay");
+        assert_eq!(clipped.byline.as_deref(), Some("Grace Hopper"));
+        assert_eq!(
+            clipped.lead_image.as_deref(),
+            Some("https://example.com/cover.png")
+        );
+        assert!(clipped
+            .body_text
+            .contains("local-first software architecture"));
+
+        let empty_spa = r#"<!doctype html>
+<html><head>
+  <title>SPA App</title>
+  <meta name="description" content="Client-rendered bookmark summary">
+  <meta property="og:image" content="https://example.com/og.png">
+</head><body><div id="root"></div></body></html>"#;
+
+        let fallback = extract_for_clip(empty_spa, "https://example.com/spa");
+        assert!(fallback.is_fallback_bookmark);
+        assert_eq!(fallback.title, "SPA App");
+        assert_eq!(
+            fallback.lead_image.as_deref(),
+            Some("https://example.com/og.png")
+        );
+        assert!(fallback
+            .body_text
+            .contains("Client-rendered bookmark summary"));
+        assert!(fallback.content_html.contains("https://example.com/spa"));
     }
 }

@@ -58,6 +58,13 @@ import {
 } from "../lib/podcast";
 import { formatAsrEngineSummary, getCloudAsrPreset } from "../lib/podcastAsr";
 import {
+  flushReadingSession,
+  isArticlePlayingAudio,
+  isReadingAnalyticsTrackingPaused,
+  subscribeAudioPlayback,
+  subscribeTrackingPaused,
+} from "../lib/readingSessionTracker";
+import {
   enhanceArticleHtml,
   hasCodeBlocks,
   hasMathDelimiters,
@@ -448,6 +455,104 @@ function Reader({ onToast }: Props) {
   const scrolledRef = useRef(false);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const progressFillRef = useRef<HTMLDivElement>(null);
+
+  // ── Local Reading Session Tracker (foreground active time) ──
+  // Tracks active reading duration without cluttering the reader toolbar.
+  // Pauses when the window is hidden/blurred, after 90s of inactivity, or
+  // while audio/TTS is actively playing the same article (Listen-and-Read dedup).
+  useEffect(() => {
+    if (id == null) return;
+    const IDLE_MS = 90_000;
+    const FLUSH_INTERVAL_MS = 60_000;
+
+    let segmentStartMs: number | null = null;
+    let lastActivityMs = Date.now();
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let flushTimer: ReturnType<typeof setInterval> | null = null;
+
+    const canTrackNow = (): boolean => {
+      if (isReadingAnalyticsTrackingPaused()) return false;
+      if (typeof document !== "undefined" && document.hidden) return false;
+      if (typeof document !== "undefined" && !document.hasFocus()) return false;
+      if (Date.now() - lastActivityMs >= IDLE_MS) return false;
+      if (isArticlePlayingAudio(id)) return false;
+      return true;
+    };
+
+    const flushSegment = () => {
+      if (segmentStartMs == null) return;
+      const now = Date.now();
+      const elapsedSecs = Math.floor((now - segmentStartMs) / 1000);
+      const startedAtMs = segmentStartMs;
+      segmentStartMs = null;
+      if (elapsedSecs > 0) {
+        flushReadingSession(id, "reading", elapsedSecs, new Date(startedAtMs));
+      }
+    };
+
+    const syncRunning = () => {
+      if (canTrackNow()) {
+        if (segmentStartMs == null) {
+          segmentStartMs = Date.now();
+        }
+      } else {
+        flushSegment();
+      }
+    };
+
+    const resetIdleTimer = () => {
+      lastActivityMs = Date.now();
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        flushSegment();
+      }, IDLE_MS);
+      syncRunning();
+    };
+
+    const onVisibility = () => syncRunning();
+    const onFocus = () => resetIdleTimer();
+    const onBlur = () => flushSegment();
+
+    resetIdleTimer();
+    flushTimer = setInterval(() => {
+      if (segmentStartMs != null && canTrackNow()) {
+        flushSegment();
+        segmentStartMs = Date.now();
+      }
+    }, FLUSH_INTERVAL_MS);
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerdown", resetIdleTimer, { passive: true });
+    window.addEventListener("keydown", resetIdleTimer, { passive: true });
+    window.addEventListener("wheel", resetIdleTimer, { passive: true });
+    const unsubAudio = subscribeAudioPlayback(() => syncRunning());
+    const unsubPaused = subscribeTrackingPaused((paused) => {
+      if (paused) {
+        flushSegment();
+      } else {
+        lastActivityMs = Date.now();
+        syncRunning();
+      }
+    });
+
+    return () => {
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      if (flushTimer !== null) clearInterval(flushTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerdown", resetIdleTimer);
+      window.removeEventListener("keydown", resetIdleTimer);
+      window.removeEventListener("wheel", resetIdleTimer);
+      unsubAudio();
+      unsubPaused();
+      flushSegment();
+    };
+  }, [id]);
+
+  const [reimportingDoc, setReimportingDoc] = useState(false);
   const lastProgressPctRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const cancelScrollRaf = useCallback(() => {
@@ -4943,6 +5048,51 @@ function Reader({ onToast }: Props) {
                     <span>{t("reader.extractingFullText")}</span>
                   </>
                 )}
+              </div>
+            )}
+
+            {a.sourceType === "local_document" && a.url && (
+              <div className="article-meta" style={{ gap: 8, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    void api.openLocalDocumentFile(a.id).catch(reportError);
+                  }}
+                >
+                  <Icon name="open" size={13} />
+                  <span>{t("localDocs.openOriginalFile")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={reimportingDoc}
+                  onClick={() => {
+                    setReimportingDoc(true);
+                    api
+                      .reimportLocalDocument(a.id)
+                      .then((res) => {
+                        if (res.error) {
+                          toast.error(res.error);
+                        } else {
+                          void qc.invalidateQueries({
+                            queryKey: ["article", a.id],
+                          });
+                          void qc.invalidateQueries({ queryKey: ["articles"] });
+                          onToast(t("localDocs.reimportedToast"));
+                        }
+                      })
+                      .catch(reportError)
+                      .finally(() => setReimportingDoc(false));
+                  }}
+                >
+                  <Icon name="refresh" size={13} />
+                  <span>
+                    {reimportingDoc
+                      ? t("localDocs.reimporting")
+                      : t("localDocs.reimport")}
+                  </span>
+                </button>
               </div>
             )}
 

@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod fetch;
 pub mod html_selector;
 pub mod image;
+pub mod local_doc;
 pub mod newsletter;
 pub mod parse;
 pub mod parsers;

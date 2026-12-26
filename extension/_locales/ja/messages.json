@@ -118,5 +118,13 @@
   "youtubePlaylistTitle": {
     "message": "YouTube 再生リスト",
     "description": "Fallback localized title for a detected YouTube playlist feed."
+  },
+  "clipPageButton": {
+    "message": "あとで読むに保存",
+    "description": "Button label to clip the active page into Papr Read Later."
+  },
+  "clipPageSent": {
+    "message": "Papr に送信しました",
+    "description": "Transient confirmation label after clipping the active page."
   }
 }
