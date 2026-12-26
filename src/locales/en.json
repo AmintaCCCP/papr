@@ -242,7 +242,8 @@
     "scriptHint": "Update the script file, CLI arguments, or timeout. Saving clears previous fetch errors so the next refresh uses the updated settings.",
     "scriptLoading": "Loading script configuration…",
     "scriptDisabledBanner": "Custom scripts are currently disabled. Re-enable them in Settings → Advanced to test or update script settings.",
-    "scriptMissingOption": "{{name}} (missing)"
+    "scriptMissingOption": "{{name}} (missing)",
+    "viewMode": "List layout"
   },
   "explore": {
     "searchPlaceholder": "Search the directory…",
@@ -858,7 +859,8 @@
       "customCssRefTitle": "Theme tokens & selectors reference",
       "customCssRefTokens": "Key theme CSS variables:",
       "customCssRefSelectors": "Useful selectors:",
-      "customCssRefNote": "Note: root inline variables (--accent*, --reader-*) require !important or a more specific child selector to override. Use ?safeCss=1 to bypass custom CSS if needed."
+      "customCssRefNote": "Note: root inline variables (--accent*, --reader-*) require !important or a more specific child selector to override. Use ?safeCss=1 to bypass custom CSS if needed.",
+      "listStyleGallery": "Gallery"
     },
     "podcast": {
       "subtitlesGroup": "Subtitles & Transcript",
@@ -1018,7 +1020,9 @@
       "foloTokenSaved": "Folo token saved",
       "foloTokenCleared": "Folo token cleared",
       "importingOpml": "Importing…",
-      "exportingOpml": "Exporting…"
+      "exportingOpml": "Exporting…",
+      "viewMode": "List layout",
+      "viewDefault": "Default layout"
     },
     "filters": {
       "title": "Filter rules",
@@ -2802,5 +2806,74 @@
     "exportSuccess": "Diagnostic report saved: {{target}} ({{size}})",
     "exportSavedSuggested": "Diagnostic report saved (suggested name: {{target}}, {{size}})",
     "exportFailed": "Failed to export diagnostic report: {{error}}"
+  },
+  "analytics": {
+    "title": "Reading Analytics",
+    "timeRange": "Time range",
+    "window7d": "7 days",
+    "window30d": "30 days",
+    "window90d": "90 days",
+    "windowAll": "All time",
+    "totalTime": "Total immersion",
+    "readingTime": "Reading time",
+    "audioTtsSummary": "Audio {{audio}} · TTS {{tts}}",
+    "completed": "Completed",
+    "completedHint": "Finished articles & episodes",
+    "sessionsCount": "{{count}} sessions",
+    "mediaBreakdown": "Media breakdown",
+    "topSources": "Top sources",
+    "hourlyClock": "24-hour reading rhythm",
+    "emptyTitle": "No reading sessions yet",
+    "emptyDesc": "Open articles or play podcasts to build your local reading ledger.",
+    "emptyPausedDesc": "Tracking is currently paused. Turn tracking back on below to record new sessions.",
+    "pauseTracking": "Pause tracking",
+    "clearHistory": "Clear history",
+    "confirmClear": "Confirm clear",
+    "clearedToast": "Reading history cleared",
+    "localOnlyNote": "Stored locally in SQLite. Never uploaded or synced.",
+    "sourceRss": "RSS & Atom",
+    "sourceNewsletter": "Newsletter",
+    "sourcePodcast": "Podcast",
+    "sourceYoutube": "YouTube",
+    "sourceReddit": "Reddit",
+    "sourceMastodon": "Mastodon",
+    "sourceBluesky": "Bluesky",
+    "sourceX": "X / Twitter",
+    "sourceRsshub": "RSSHub",
+    "sourceXiaohongshu": "Xiaohongshu",
+    "sourceKuaishou": "Kuaishou",
+    "sourceHtmlSelector": "Web Page",
+    "sourceCustomScript": "Custom Script",
+    "sourceLocalDocument": "Local Library",
+    "sourceWebClip": "Web Clipper"
+  },
+  "localDocs": {
+    "tabTitle": "Local Files",
+    "hint": "Import Markdown (.md), plain text (.txt), EPUB (.epub), or PDF (.pdf) documents up to 50 MB into your Local Library.",
+    "chooseFiles": "Choose files…",
+    "importing": "Importing…",
+    "dropHint": "You can also drag and drop supported files anywhere onto the Papr window.",
+    "statusImported": "Imported",
+    "statusUpdated": "Updated",
+    "statusScannedPdf": "Imported (scanned PDF — no extractable text)",
+    "importedToast": "Imported {{count}} local document(s)",
+    "importedPartialToast": "Imported {{ok}} document(s), {{failed}} failed",
+    "importFailedToast": "Failed to import local documents",
+    "openOriginalFile": "Open original file",
+    "reimport": "Re-import",
+    "reimporting": "Re-importing…",
+    "reimportedToast": "Document re-imported"
+  },
+  "clip": {
+    "tabTitle": "Web Clip",
+    "hint": "Save any web page directly to Read Later without subscribing to a feed.",
+    "urlLabel": "Web page URL",
+    "urlPlaceholder": "https://example.com/article",
+    "saveButton": "Save to Read Later",
+    "clipping": "Saving…",
+    "clippingToast": "Saving page to Read Later…",
+    "savedToast": "Saved \"{{title}}\" to Read Later",
+    "updatedToast": "Updated \"{{title}}\" in Read Later",
+    "savedBookmarkToast": "Saved \"{{title}}\" as a bookmark"
   }
 }

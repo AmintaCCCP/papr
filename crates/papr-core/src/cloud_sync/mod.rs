@@ -594,7 +594,7 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
              LEFT JOIN folders fl ON fl.id = f.folder_id
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'feeds' AND m.local_id = f.id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup')
+             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
              ORDER BY f.feed_url ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1250,8 +1250,11 @@ fn apply_subscriptions(
         let SubscriptionRecord::Feed(f) = rec else {
             continue;
         };
-        // Never allow synced payloads to touch newsletter or ai_dedup feeds.
-        if f.source_type == "newsletter" || f.source_type == "ai_dedup" {
+        // Never allow synced payloads to touch newsletter, ai_dedup, web_clip, or local_document feeds.
+        if matches!(
+            f.source_type.as_str(),
+            "newsletter" | "ai_dedup" | "web_clip" | "local_document"
+        ) {
             continue;
         }
         let existing: Option<i64> = tx

@@ -201,6 +201,7 @@ fn build_feed_response(
         refresh_interval_min: None,
         auto_translate: false,
         open_mode: None,
+        view_mode: None,
         consecutive_failures: 0,
         last_success_at: last_fetched_at,
         last_error_class: None,
@@ -2195,6 +2196,304 @@ pub async fn set_feed_open_mode(
         .db
         .write(move |conn| db::set_feed_open_mode(conn, id, mode.as_deref()))
         .await
+}
+
+/// Set (or clear) a feed's per-feed article list layout override: `"list"`,
+/// `"card"`, or `"gallery"`. `None` reverts to visual-source default / global.
+#[tauri::command]
+pub async fn set_feed_view_mode(
+    state: State<'_, AppState>,
+    id: i64,
+    mode: Option<String>,
+) -> AppResult<()> {
+    if let Some(m) = mode.as_deref() {
+        if !matches!(m, "list" | "card" | "gallery") {
+            return Err(AppError::other(format!("unknown view mode: {m}")));
+        }
+    }
+    state
+        .db
+        .write(move |conn| db::set_feed_view_mode(conn, id, mode.as_deref()))
+        .await
+}
+
+// ── Local Reading Analytics commands ─────────────────────────────────────
+
+#[tauri::command]
+pub async fn record_reading_session(
+    state: State<'_, AppState>,
+    input: ReadingSessionInput,
+) -> AppResult<bool> {
+    state
+        .db
+        .write(move |conn| db::record_reading_session(conn, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_reading_analytics(
+    state: State<'_, AppState>,
+    window_days: Option<i64>,
+) -> AppResult<ReadingAnalytics> {
+    state
+        .db
+        .read(move |conn| db::get_reading_analytics(conn, window_days))
+        .await
+}
+
+#[tauri::command]
+pub async fn clear_reading_sessions(state: State<'_, AppState>) -> AppResult<usize> {
+    state.db.write(db::clear_reading_sessions).await
+}
+
+// ── Local Document Importer commands ─────────────────────────────────────
+
+/// Open a native multi-file picker filtered to supported local document formats.
+#[tauri::command]
+pub async fn pick_local_documents(app: AppHandle) -> AppResult<Vec<String>> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .add_filter("Documents", &["md", "markdown", "txt", "epub", "pdf"])
+            .blocking_pick_files()
+    })
+    .await
+    .map_err(|e| AppError::other(format!("file picker task failed: {e}")))?;
+
+    let Some(files) = picked else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(files.len());
+    for fp in files {
+        if let Ok(path) = fp.into_path() {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Import one or more local `.md`/`.markdown`/`.txt`/`.epub`/`.pdf` files into
+/// the `Local Library` virtual feed. Parsing runs on the blocking pool.
+#[tauri::command]
+pub async fn import_local_documents(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    folder_id: Option<i64>,
+) -> AppResult<Vec<LocalDocImportItem>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut results = Vec::with_capacity(paths.len());
+    let mut any_changed = false;
+    let mut feed_id_cache: Option<i64> = None;
+
+    for raw_path in paths {
+        let path_clone = raw_path.clone();
+        let parsed_res = tokio::task::spawn_blocking(move || {
+            crate::ingestion::local_doc::parse_local_document(std::path::Path::new(&path_clone))
+        })
+        .await
+        .map_err(|e| AppError::other(format!("local doc parse task failed: {e}")));
+
+        let parsed = match parsed_res {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(e)) | Err(e) => {
+                results.push(LocalDocImportItem {
+                    path: raw_path,
+                    title: None,
+                    article_id: None,
+                    status: "error".into(),
+                    error: Some(e.to_string()),
+                    is_scanned_pdf: false,
+                });
+                continue;
+            }
+        };
+
+        let feed_id = match feed_id_cache {
+            Some(id) => id,
+            None => {
+                let id = state
+                    .db
+                    .write(move |conn| {
+                        db::ensure_local_library_feed(conn, folder_id, "Local Library")
+                    })
+                    .await?;
+                feed_id_cache = Some(id);
+                id
+            }
+        };
+
+        let title = parsed.title.clone();
+        let is_scanned_pdf = parsed.is_scanned_pdf;
+        match state
+            .db
+            .write(move |conn| db::upsert_local_document_article(conn, feed_id, &parsed))
+            .await
+        {
+            Ok((article_id, status)) => {
+                let status_str = match status {
+                    db::LocalDocUpsertStatus::Imported => {
+                        any_changed = true;
+                        "imported"
+                    }
+                    db::LocalDocUpsertStatus::Updated => {
+                        any_changed = true;
+                        "updated"
+                    }
+                    db::LocalDocUpsertStatus::Skipped => "skipped",
+                };
+                results.push(LocalDocImportItem {
+                    path: raw_path,
+                    title: Some(title),
+                    article_id: Some(article_id),
+                    status: status_str.into(),
+                    error: None,
+                    is_scanned_pdf,
+                });
+            }
+            Err(e) => {
+                results.push(LocalDocImportItem {
+                    path: raw_path,
+                    title: Some(title),
+                    article_id: None,
+                    status: "error".into(),
+                    error: Some(e.to_string()),
+                    is_scanned_pdf,
+                });
+            }
+        }
+    }
+
+    if any_changed {
+        let _ = app.emit("feeds-updated", ());
+        state.flush_unread_surfaces(&app).await;
+    }
+
+    Ok(results)
+}
+
+/// Re-import an existing local document article from its stored `file://` URL.
+#[tauri::command]
+pub async fn reimport_local_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<LocalDocImportItem> {
+    let (feed_id, file_url) = state
+        .db
+        .read(move |conn| {
+            let detail = db::get_article(conn, article_id)?;
+            if detail.source_type != SourceType::LocalDocument.as_str() {
+                return Err(AppError::other("Article is not a local document"));
+            }
+            let url = detail
+                .url
+                .ok_or_else(|| AppError::other("Local document has no source file path"))?;
+            Ok::<_, AppError>((detail.feed_id, url))
+        })
+        .await?;
+
+    let path = crate::ingestion::local_doc::file_url_to_path(&file_url)
+        .ok_or_else(|| AppError::other("Invalid local file URL"))?;
+    let path_str = path.to_string_lossy().into_owned();
+
+    let parsed = tokio::task::spawn_blocking(move || {
+        crate::ingestion::local_doc::parse_local_document(&path)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("local doc parse task failed: {e}")))??;
+
+    let title = parsed.title.clone();
+    let is_scanned_pdf = parsed.is_scanned_pdf;
+    let (updated_id, status) = state
+        .db
+        .write(move |conn| db::upsert_local_document_article(conn, feed_id, &parsed))
+        .await?;
+
+    let status_str = match status {
+        db::LocalDocUpsertStatus::Imported => "imported",
+        db::LocalDocUpsertStatus::Updated => {
+            let _ = app.emit("feeds-updated", ());
+            "updated"
+        }
+        db::LocalDocUpsertStatus::Skipped => "skipped",
+    };
+
+    Ok(LocalDocImportItem {
+        path: path_str,
+        title: Some(title),
+        article_id: Some(updated_id),
+        status: status_str.into(),
+        error: None,
+        is_scanned_pdf,
+    })
+}
+
+// ── Web Clipping command ─────────────────────────────────────────────────
+
+fn normalize_clip_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::other("URL is required"));
+    }
+    let mut parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::other("Invalid URL — expected an http:// or https:// address"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::other(
+            "Only http:// and https:// URLs can be clipped",
+        ));
+    }
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
+}
+
+/// Fetch a standalone HTTP/HTTPS web page, extract structured content via
+/// `dom_smoothie::Readability` (falling back to a metadata bookmark when no
+/// main content is extractable), and upsert it with `read_later = 1` into the
+/// hidden `web_clip` virtual source.
+#[tauri::command]
+pub async fn clip_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> AppResult<ClipUrlResult> {
+    let normalized = normalize_clip_url(&url)?;
+    let http = state.http();
+    let (bytes, ct, final_url) = fetch::get(&http, &normalized).await?;
+    let html = fetch::decode_html(&bytes, ct.as_deref());
+    let canonical_url = normalize_clip_url(&final_url).unwrap_or(normalized);
+    let url_for_extract = canonical_url.clone();
+
+    let clipped =
+        tokio::task::spawn_blocking(move || extraction::extract_for_clip(&html, &url_for_extract))
+            .await
+            .map_err(|e| AppError::other(format!("web clip extraction failed: {e}")))?;
+
+    let title = clipped.title.clone();
+    let is_fallback_bookmark = clipped.is_fallback_bookmark;
+    let url_for_db = canonical_url.clone();
+
+    let (article_id, already_existed) = state
+        .db
+        .write(move |conn| {
+            let feed_id = db::ensure_web_clip_feed(conn, "Saved Web Pages")?;
+            db::upsert_web_clip_article(conn, feed_id, &url_for_db, &clipped)
+        })
+        .await?;
+
+    let _ = app.emit("feeds-updated", ());
+    state.flush_unread_surfaces(&app).await;
+
+    Ok(ClipUrlResult {
+        article_id,
+        title,
+        url: canonical_url,
+        already_existed,
+        is_fallback_bookmark,
+    })
 }
 
 #[tauri::command]
@@ -7991,6 +8290,12 @@ pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn take_pending_deep_link(state: State<'_, AppState>) -> AppResult<Option<String>> {
     Ok(state.take_pending_deep_link())
+}
+
+/// Drain a `papr://clip?url=…` URL that arrived before the webview mounted.
+#[tauri::command]
+pub async fn take_pending_clip_link(state: State<'_, AppState>) -> AppResult<Option<String>> {
+    Ok(state.take_pending_clip_link())
 }
 
 // ─────────────────────────── topic swimlanes (PR-04) ───────────────────────────

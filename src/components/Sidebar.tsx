@@ -58,6 +58,8 @@ interface Props {
   onEditFeed: (feed: Feed) => void;
   /** Opens the Feed Health Auditor modal. */
   onOpenFeedHealth?: () => void;
+  /** Opens the Reading Analytics dialog. */
+  onOpenAnalytics?: () => void;
   /** Refresh feeds. With no scope refreshes everything (the toolbar button);
    *  pass `{ feedId }` or `{ folderId }` for the per-source context menus. */
   onRefresh: (scope?: { feedId?: number; folderId?: number }) => void;
@@ -133,6 +135,7 @@ function Sidebar({
   onSearchClick,
   onEditFeed,
   onOpenFeedHealth,
+  onOpenAnalytics,
   onRefresh,
   refreshing,
   onToast,
@@ -1253,6 +1256,14 @@ function Sidebar({
               active={briefingOpen}
               onClick={() => setBriefingOpen(true)}
             />
+            {onOpenAnalytics && (
+              <SbItem
+                icon="clock"
+                label={t("analytics.title")}
+                active={false}
+                onClick={onOpenAnalytics}
+              />
+            )}
 
             <div className="sb-section-title">
               <span>{t("savedViews.sectionTitle")}</span>

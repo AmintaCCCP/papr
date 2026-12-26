@@ -242,7 +242,8 @@
     "scriptHint": "更新脚本文件、命令行参数或超时时间。保存后会清除此前的抓取错误，下次刷新将使用新配置。",
     "scriptLoading": "正在加载脚本配置…",
     "scriptDisabledBanner": "自定义脚本当前已禁用。请在「设置 → 高级」中重新启用后再测试或修改脚本配置。",
-    "scriptMissingOption": "{{name}}（缺失）"
+    "scriptMissingOption": "{{name}}（缺失）",
+    "viewMode": "列表布局"
   },
   "explore": {
     "searchPlaceholder": "搜索目录…",
@@ -858,7 +859,8 @@
       "customCssRefTitle": "主题令牌与选择器参考",
       "customCssRefTokens": "常用主题 CSS 变量：",
       "customCssRefSelectors": "常用选择器：",
-      "customCssRefNote": "提示：根元素上的内联变量（--accent*、--reader-*）需使用 !important 或更具体的子选择器覆盖。如遇界面异常可使用 ?safeCss=1 安全绕过。"
+      "customCssRefNote": "提示：根元素上的内联变量（--accent*、--reader-*）需使用 !important 或更具体的子选择器覆盖。如遇界面异常可使用 ?safeCss=1 安全绕过。",
+      "listStyleGallery": "画廊"
     },
     "podcast": {
       "subtitlesGroup": "双语字幕与文稿",
@@ -1018,7 +1020,9 @@
       "foloTokenSaved": "Folo token 已保存",
       "foloTokenCleared": "Folo token 已清除",
       "importingOpml": "正在导入…",
-      "exportingOpml": "正在导出…"
+      "exportingOpml": "正在导出…",
+      "viewMode": "列表布局",
+      "viewDefault": "默认布局"
     },
     "filters": {
       "title": "过滤规则",
@@ -2802,5 +2806,74 @@
     "exportSuccess": "诊断日志已保存：{{target}}（{{size}}）",
     "exportSavedSuggested": "诊断日志已保存（建议文件名：{{target}}，{{size}}）",
     "exportFailed": "导出诊断日志失败：{{error}}"
+  },
+  "analytics": {
+    "title": "阅读统计",
+    "timeRange": "时间范围",
+    "window7d": "7 天",
+    "window30d": "30 天",
+    "window90d": "90 天",
+    "windowAll": "全部",
+    "totalTime": "总沉浸时长",
+    "readingTime": "阅读时长",
+    "audioTtsSummary": "播客 {{audio}} · 朗读 {{tts}}",
+    "completed": "已完成",
+    "completedHint": "读完的文章与单集",
+    "sessionsCount": "{{count}} 次阅读",
+    "mediaBreakdown": "内容类型分布",
+    "topSources": "常看来源",
+    "hourlyClock": "24 小时阅读节律",
+    "emptyTitle": "暂无阅读记录",
+    "emptyDesc": "打开文章或收听播客后，这里会汇总你的本地阅读统计。",
+    "emptyPausedDesc": "当前已暂停记录。在下方恢复记录后即可统计新的阅读会话。",
+    "pauseTracking": "暂停记录",
+    "clearHistory": "清除记录",
+    "confirmClear": "确认清除",
+    "clearedToast": "已清除阅读记录",
+    "localOnlyNote": "仅保存在本地 SQLite 数据库中，不会上传或同步。",
+    "sourceRss": "RSS 订阅",
+    "sourceNewsletter": "Newsletter",
+    "sourcePodcast": "播客",
+    "sourceYoutube": "YouTube",
+    "sourceReddit": "Reddit",
+    "sourceMastodon": "Mastodon",
+    "sourceBluesky": "Bluesky",
+    "sourceX": "X / Twitter",
+    "sourceRsshub": "RSSHub",
+    "sourceXiaohongshu": "小红书",
+    "sourceKuaishou": "快手",
+    "sourceHtmlSelector": "网页监控",
+    "sourceCustomScript": "自定义脚本",
+    "sourceLocalDocument": "本地文档库",
+    "sourceWebClip": "网页剪藏"
+  },
+  "localDocs": {
+    "tabTitle": "本地文档",
+    "hint": "将 Markdown (.md)、纯文本 (.txt)、EPUB (.epub) 或 PDF (.pdf) 文件（最大 50 MB）导入本地文档库。",
+    "chooseFiles": "选择文件…",
+    "importing": "正在导入…",
+    "dropHint": "也可以直接将支持的文件拖放到 Papr 窗口中导入。",
+    "statusImported": "已导入",
+    "statusUpdated": "已更新",
+    "statusScannedPdf": "已导入（扫描版 PDF，无文本层）",
+    "importedToast": "已导入 {{count}} 份本地文档",
+    "importedPartialToast": "已导入 {{ok}} 份文档，{{failed}} 份失败",
+    "importFailedToast": "导入本地文档失败",
+    "openOriginalFile": "打开原文件",
+    "reimport": "重新导入",
+    "reimporting": "正在重新导入…",
+    "reimportedToast": "文档已重新导入"
+  },
+  "clip": {
+    "tabTitle": "网页剪藏",
+    "hint": "将任意网页直接保存到「稍后阅读」，无需订阅 RSS。",
+    "urlLabel": "网页链接",
+    "urlPlaceholder": "https://example.com/article",
+    "saveButton": "保存到稍后阅读",
+    "clipping": "正在保存…",
+    "clippingToast": "正在保存网页到稍后阅读…",
+    "savedToast": "已将「{{title}}」保存到稍后阅读",
+    "updatedToast": "已更新稍后阅读中的「{{title}}」",
+    "savedBookmarkToast": "已将「{{title}}」保存为书签"
   }
 }

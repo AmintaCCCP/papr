@@ -1364,6 +1364,27 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                             published_at,
                             fetched_at);",
         ),
+        // v52: local reading & audio/TTS listening session ledger for the
+        // Reading Analytics dialog. Local-only; never touches articles_fts.
+        M::up(
+            "CREATE TABLE IF NOT EXISTS reading_sessions (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                article_id    INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                feed_id       INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+                source_type   TEXT    NOT NULL,
+                media_mode    TEXT    NOT NULL,
+                started_at    TEXT    NOT NULL DEFAULT (datetime('now')),
+                duration_secs INTEGER NOT NULL,
+                local_hour    INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reading_sessions_started
+                ON reading_sessions(started_at);
+            CREATE INDEX IF NOT EXISTS idx_reading_sessions_feed
+                ON reading_sessions(feed_id, started_at);",
+        ),
+        // v53: per-feed article list layout override (`list`, `card`, `gallery`,
+        // or NULL to follow visual-source defaults / global viewMode).
+        M::up("ALTER TABLE feeds ADD COLUMN view_mode TEXT;"),
     ])
 });
 
@@ -2422,16 +2443,16 @@ const FEED_COLUMNS: &str = "\
            (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0), \
            f.refresh_interval_min, f.auto_translate, f.open_mode, \
            f.consecutive_failures, f.last_success_at, f.last_error_class, \
-           f.next_retry_at, f.auto_paused_at \
+           f.next_retry_at, f.auto_paused_at, f.view_mode \
     FROM feeds f";
 
 pub fn list_feeds(conn: &Connection) -> AppResult<Vec<Feed>> {
-    // The hidden `ai_dedup` virtual sources never appear in the sidebar /
-    // feed management / OPML export surfaces: their articles surface through
-    // the normal article list instead (see `NON_HTTP_SOURCE_TYPES` for the
-    // refresh-side twin of this filter).
+    // The hidden `ai_dedup` and `web_clip` virtual sources never appear in the
+    // sidebar / feed management / OPML export surfaces: their articles surface
+    // through smart views and search instead (see `NON_HTTP_SOURCE_TYPES` for
+    // the refresh-side twin of this filter).
     let mut stmt = conn.prepare(&format!(
-        "{FEED_COLUMNS} WHERE f.source_type != 'ai_dedup' ORDER BY f.title COLLATE NOCASE"
+        "{FEED_COLUMNS} WHERE f.source_type NOT IN ('ai_dedup', 'web_clip') ORDER BY f.title COLLATE NOCASE"
     ))?;
     let rows = stmt
         .query_map([], map_feed_row)?
@@ -2476,6 +2497,7 @@ fn map_feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Feed> {
         refresh_interval_min: r.get(11)?,
         auto_translate: r.get::<_, i64>(12)? != 0,
         open_mode: r.get(13)?,
+        view_mode: r.get(19)?,
         consecutive_failures: r.get(14)?,
         last_success_at: r.get(15)?,
         last_error_class: r.get(16)?,
@@ -2501,7 +2523,7 @@ pub const PARSER_SOURCE_TYPES_IN: &str = "('x', 'xiaohongshu', 'kuaishou')";
 /// the hidden AI-dedup virtual sources (whose `papr-internal://` URLs are not
 /// fetchable documents at all).
 pub const NON_HTTP_SOURCE_TYPES: &str =
-    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'html_selector', 'custom_script', 'ai_dedup')";
+    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'html_selector', 'custom_script', 'ai_dedup', 'local_document', 'web_clip')";
 
 #[derive(Clone, Copy)]
 enum RefreshQueryScope {
@@ -2650,6 +2672,16 @@ pub fn set_feed_auto_translate(conn: &Connection, id: i64, enabled: bool) -> App
 pub fn set_feed_open_mode(conn: &Connection, id: i64, mode: Option<&str>) -> AppResult<()> {
     conn.execute(
         "UPDATE feeds SET open_mode = ?2 WHERE id = ?1",
+        params![id, mode],
+    )?;
+    Ok(())
+}
+
+/// Set (or clear) a feed's per-feed list layout override: `"list"`, `"card"`,
+/// or `"gallery"`. `None` reverts the feed to the default behaviour.
+pub fn set_feed_view_mode(conn: &Connection, id: i64, mode: Option<&str>) -> AppResult<()> {
+    conn.execute(
+        "UPDATE feeds SET view_mode = ?2 WHERE id = ?1",
         params![id, mode],
     )?;
     Ok(())
@@ -2915,7 +2947,7 @@ pub fn bulk_set_feeds_paused(
         let changed = if paused {
             tx.execute(
                 "UPDATE feeds SET refresh_interval_min = ?2
-                 WHERE id = ?1 AND source_type != 'ai_dedup'",
+                 WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip')",
                 params![id, REFRESH_OFF_MINUTES],
             )?
         } else {
@@ -2929,7 +2961,7 @@ pub fn bulk_set_feeds_paused(
                                       WHEN refresh_interval_min >= ?2 THEN NULL
                                       ELSE refresh_interval_min
                                   END
-                 WHERE id = ?1 AND source_type != 'ai_dedup'",
+                 WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip')",
                 params![id, REFRESH_OFF_MINUTES],
             )?
         };
@@ -2953,7 +2985,7 @@ pub fn bulk_move_feeds(
     for &id in feed_ids {
         updated += tx.execute(
             "UPDATE feeds SET folder_id = ?2
-             WHERE id = ?1 AND source_type != 'ai_dedup'",
+             WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip')",
             params![id, folder_id],
         )?;
     }
@@ -3034,7 +3066,7 @@ pub fn get_feed_health_summary(
                 ))) AS REAL) AS days_since_activity
          FROM feeds f
          LEFT JOIN folders fo ON fo.id = f.folder_id
-         WHERE f.source_type != 'ai_dedup'
+         WHERE f.source_type NOT IN ('ai_dedup', 'web_clip')
          ORDER BY f.consecutive_failures DESC, f.title COLLATE NOCASE ASC",
     )?;
 
@@ -9240,7 +9272,7 @@ pub fn storage_stats(conn: &Connection) -> AppResult<(i64, i64, i64)> {
     let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let articles: i64 = conn.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
     let feeds: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM feeds WHERE source_type != 'ai_dedup'",
+        "SELECT COUNT(*) FROM feeds WHERE source_type NOT IN ('ai_dedup', 'web_clip')",
         [],
         |r| r.get(0),
     )?;
@@ -9335,7 +9367,7 @@ pub fn list_prefetch_candidates(
            JOIN feeds f ON f.id = a.feed_id
           WHERE (a.is_starred = 1 OR a.read_later = 1 OR f.open_mode = 'extracted')
             AND a.article_kind != 'ai_merged'
-            AND f.source_type != 'ai_dedup'
+            AND f.source_type NOT IN ('ai_dedup', 'local_document', 'web_clip')
           ORDER BY
             CASE WHEN a.extracted_html IS NULL THEN 0 ELSE 1 END,
             CASE WHEN a.is_starred = 1 OR a.read_later = 1 THEN 0 ELSE 1 END,
@@ -9417,6 +9449,7 @@ pub fn cleanup_old_articles(conn: &Connection, days: i64) -> AppResult<usize> {
     // The purge condition — shared verbatim by the tombstone INSERT and the
     // DELETE so the two select exactly the same rows.
     const PURGE_WHERE: &str = "is_starred = 0 AND read_later = 0 AND is_read = 1
+           AND NOT EXISTS (SELECT 1 FROM feeds f WHERE f.id = articles.feed_id AND f.source_type = 'local_document')
            AND NOT EXISTS (SELECT 1 FROM highlights WHERE article_id = articles.id)
            AND NOT EXISTS (SELECT 1 FROM topic_milestones WHERE article_id = articles.id)
            AND NOT EXISTS (
@@ -10916,6 +10949,408 @@ pub fn ensure_dedup_virtual_feed(
         params![feed_url, title, folder_id],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+// ── Local Reading Analytics ──────────────────────────────────────────────
+
+/// Record one foreground reading or audio/TTS listening session.
+///
+/// Validates `media_mode` (`"reading"`, `"audio"`, or `"tts"`), `duration_secs > 0`,
+/// and `local_hour` in `0..=23`. Silently ignores non-positive durations or
+/// deleted articles so background flushes never surface spurious errors.
+pub fn record_reading_session(conn: &Connection, input: &ReadingSessionInput) -> AppResult<bool> {
+    if input.duration_secs <= 0 {
+        return Ok(false);
+    }
+    if !matches!(input.media_mode.as_str(), "reading" | "audio" | "tts") {
+        return Err(AppError::other(format!(
+            "invalid media_mode: {}",
+            input.media_mode
+        )));
+    }
+    if !(0..=23).contains(&input.local_hour) {
+        return Err(AppError::other(format!(
+            "invalid local_hour: {}",
+            input.local_hour
+        )));
+    }
+    let meta: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT a.feed_id, f.source_type
+               FROM articles a
+               JOIN feeds f ON f.id = a.feed_id
+              WHERE a.id = ?1",
+            params![input.article_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((feed_id, source_type)) = meta else {
+        return Ok(false);
+    };
+    let clamped_duration = input.duration_secs.min(12 * 3600);
+    if let Some(started_at) = input
+        .started_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.execute(
+            "INSERT INTO reading_sessions
+                (article_id, feed_id, source_type, media_mode, started_at, duration_secs, local_hour)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                input.article_id,
+                feed_id,
+                source_type,
+                input.media_mode,
+                started_at,
+                clamped_duration,
+                input.local_hour,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO reading_sessions
+                (article_id, feed_id, source_type, media_mode, started_at, duration_secs, local_hour)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'), ?5, ?6)",
+            params![
+                input.article_id,
+                feed_id,
+                source_type,
+                input.media_mode,
+                clamped_duration,
+                input.local_hour,
+            ],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Aggregate local reading & listening analytics over `window_days` (`Some(7)`,
+/// `Some(30)`, `Some(90)`, or `None` for all time). Excludes hidden `ai_dedup`
+/// virtual sources from media breakdown and top sources.
+pub fn get_reading_analytics(
+    conn: &Connection,
+    window_days: Option<i64>,
+) -> AppResult<ReadingAnalytics> {
+    let valid_window = window_days.filter(|&d| d > 0);
+    let modifier = valid_window.map(|d| format!("-{d} days"));
+
+    let (
+        total_duration_secs,
+        reading_duration_secs,
+        audio_duration_secs,
+        tts_duration_secs,
+        session_count,
+        completed_count,
+    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(rs.duration_secs), 0),
+                COALESCE(SUM(CASE WHEN rs.media_mode = 'reading' THEN rs.duration_secs ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN rs.media_mode = 'audio' THEN rs.duration_secs ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN rs.media_mode = 'tts' THEN rs.duration_secs ELSE 0 END), 0),
+                COUNT(*),
+                COUNT(DISTINCT CASE WHEN a.is_read = 1 THEN rs.article_id END)
+           FROM reading_sessions rs
+           LEFT JOIN articles a ON a.id = rs.article_id
+          WHERE rs.source_type != 'ai_dedup'
+            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))",
+        params![modifier],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+
+    let mut media_stmt = conn.prepare(
+        "SELECT rs.source_type, COALESCE(SUM(rs.duration_secs), 0) AS dur, COUNT(*) AS cnt
+           FROM reading_sessions rs
+          WHERE rs.source_type != 'ai_dedup'
+            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+          GROUP BY rs.source_type
+          ORDER BY dur DESC, rs.source_type ASC",
+    )?;
+    let media_breakdown = media_stmt
+        .query_map(params![modifier], |r| {
+            Ok(ReadingMediaBreakdown {
+                source_type: r.get(0)?,
+                duration_secs: r.get(1)?,
+                session_count: r.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut source_stmt = conn.prepare(
+        "SELECT rs.feed_id,
+                COALESCE(f.title, 'Unknown'),
+                rs.source_type,
+                f.favicon_url,
+                COALESCE(SUM(rs.duration_secs), 0) AS dur,
+                COUNT(*) AS cnt
+           FROM reading_sessions rs
+           LEFT JOIN feeds f ON f.id = rs.feed_id
+          WHERE rs.source_type != 'ai_dedup'
+            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+          GROUP BY rs.feed_id
+          ORDER BY dur DESC, f.title COLLATE NOCASE ASC
+          LIMIT 10",
+    )?;
+    let top_sources = source_stmt
+        .query_map(params![modifier], |r| {
+            Ok(ReadingSourceStat {
+                feed_id: r.get(0)?,
+                feed_title: r.get(1)?,
+                source_type: r.get(2)?,
+                favicon_url: r.get(3)?,
+                duration_secs: r.get(4)?,
+                session_count: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut hour_map = [0i64; 24];
+    let mut hour_stmt = conn.prepare(
+        "SELECT rs.local_hour, COALESCE(SUM(rs.duration_secs), 0)
+           FROM reading_sessions rs
+          WHERE rs.source_type != 'ai_dedup'
+            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+          GROUP BY rs.local_hour",
+    )?;
+    let hour_rows = hour_stmt.query_map(params![modifier], |r| {
+        Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    for row in hour_rows {
+        let (h, dur) = row?;
+        if (0..24).contains(&h) {
+            hour_map[h as usize] = dur;
+        }
+    }
+    let hourly_buckets = (0..24)
+        .map(|h| ReadingHourlyBucket {
+            hour: h,
+            duration_secs: hour_map[h as usize],
+        })
+        .collect();
+
+    Ok(ReadingAnalytics {
+        window_days: valid_window,
+        total_duration_secs,
+        reading_duration_secs,
+        audio_duration_secs,
+        tts_duration_secs,
+        completed_count,
+        session_count,
+        media_breakdown,
+        top_sources,
+        hourly_buckets,
+    })
+}
+
+/// Remove all local reading session records without modifying `articles.is_read`.
+pub fn clear_reading_sessions(conn: &Connection) -> AppResult<usize> {
+    let removed = conn.execute("DELETE FROM reading_sessions", [])?;
+    Ok(removed)
+}
+
+// ── Local Document Importer virtual feed & upsert ────────────────────────
+
+pub const LOCAL_LIBRARY_FEED_URL: &str = "papr-internal://local-library";
+
+/// Ensure the `Local Library` virtual feed exists (creating it on first import)
+/// and return its `feeds.id`. Visible in the sidebar, never HTTP-refreshed.
+pub fn ensure_local_library_feed(
+    conn: &Connection,
+    folder_id: Option<i64>,
+    title: &str,
+) -> AppResult<i64> {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM feeds WHERE feed_url = ?1",
+            params![LOCAL_LIBRARY_FEED_URL],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        if let Some(fid) = folder_id {
+            conn.execute(
+                "UPDATE feeds SET folder_id = ?2 WHERE id = ?1",
+                params![id, fid],
+            )?;
+        }
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO feeds(feed_url, title, folder_id, source_type, refresh_interval_min)
+         VALUES (?1, ?2, ?3, 'local_document', 525600)",
+        params![LOCAL_LIBRARY_FEED_URL, title, folder_id],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Outcome of upserting one local document into `articles` + `articles_fts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDocUpsertStatus {
+    Imported,
+    Updated,
+    Skipped,
+}
+
+/// Insert or update a parsed local document in the `Local Library` feed.
+/// Deduplicates by `(feed_id, guid)` (derived from canonical path) and skips
+/// rewrites when the SHA-256 content hash stored in `summary` is unchanged.
+pub fn upsert_local_document_article(
+    conn: &Connection,
+    feed_id: i64,
+    doc: &crate::ingestion::local_doc::ParsedLocalDoc,
+) -> AppResult<(i64, LocalDocUpsertStatus)> {
+    let hash_marker = format!("sha256:{}", doc.content_hash);
+    let existing: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, summary FROM articles WHERE feed_id = ?1 AND guid = ?2",
+            params![feed_id, doc.guid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((article_id, prev_summary)) = existing {
+        if prev_summary.as_deref() == Some(hash_marker.as_str()) {
+            return Ok((article_id, LocalDocUpsertStatus::Skipped));
+        }
+        conn.execute(
+            "UPDATE articles
+                SET url = ?2,
+                    title = ?3,
+                    author = ?4,
+                    summary = ?5,
+                    content_html = ?6,
+                    body_text = ?7,
+                    fetched_at = datetime('now')
+              WHERE id = ?1",
+            params![
+                article_id,
+                doc.file_url,
+                doc.title,
+                doc.author,
+                hash_marker,
+                doc.content_html,
+                doc.body_text,
+            ],
+        )?;
+        sync_article_fts(conn, article_id, &doc.title, &doc.body_text)?;
+        return Ok((article_id, LocalDocUpsertStatus::Updated));
+    }
+
+    conn.execute(
+        "INSERT INTO articles
+            (feed_id, guid, url, title, author, summary, content_html, body_text, published_at, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))",
+        params![
+            feed_id,
+            doc.guid,
+            doc.file_url,
+            doc.title,
+            doc.author,
+            hash_marker,
+            doc.content_html,
+            doc.body_text,
+        ],
+    )?;
+    let article_id = conn.last_insert_rowid();
+    sync_article_fts(conn, article_id, &doc.title, &doc.body_text)?;
+    Ok((article_id, LocalDocUpsertStatus::Imported))
+}
+
+// ── Web Clipping hidden virtual feed & upsert ────────────────────────────
+
+pub const WEB_CLIP_FEED_URL: &str = "papr-internal://web-clip/saved-pages";
+
+/// Ensure the hidden `web_clip` virtual feed exists and return its `feeds.id`.
+/// Never shown in the sidebar, never HTTP-refreshed, never OPML-exported.
+pub fn ensure_web_clip_feed(conn: &Connection, title: &str) -> AppResult<i64> {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM feeds WHERE feed_url = ?1",
+            params![WEB_CLIP_FEED_URL],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO feeds(feed_url, title, source_type, refresh_interval_min)
+         VALUES (?1, ?2, 'web_clip', 525600)",
+        params![WEB_CLIP_FEED_URL, title],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Insert or update a clipped web page in the hidden `web_clip` feed with
+/// `read_later = 1`, deduplicating on `guid = normalized_url` and indexing FTS5.
+/// Returns `(article_id, already_existed)`.
+pub fn upsert_web_clip_article(
+    conn: &Connection,
+    feed_id: i64,
+    normalized_url: &str,
+    clipped: &crate::extraction::ClippedPage,
+) -> AppResult<(i64, bool)> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+            params![feed_id, normalized_url],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if let Some(article_id) = existing {
+        conn.execute(
+            "UPDATE articles
+                SET url = ?2,
+                    title = ?3,
+                    author = ?4,
+                    content_html = ?5,
+                    body_text = ?6,
+                    image_url = COALESCE(?7, image_url),
+                    read_later = 1,
+                    fetched_at = datetime('now')
+              WHERE id = ?1",
+            params![
+                article_id,
+                normalized_url,
+                clipped.title,
+                clipped.byline,
+                clipped.content_html,
+                clipped.body_text,
+                clipped.lead_image,
+            ],
+        )?;
+        sync_article_fts(conn, article_id, &clipped.title, &clipped.body_text)?;
+        return Ok((article_id, true));
+    }
+
+    conn.execute(
+        "INSERT INTO articles
+            (feed_id, guid, url, title, author, content_html, body_text, image_url, read_later, published_at, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, datetime('now'), datetime('now'))",
+        params![
+            feed_id,
+            normalized_url,
+            normalized_url,
+            clipped.title,
+            clipped.byline,
+            clipped.content_html,
+            clipped.body_text,
+            clipped.lead_image,
+        ],
+    )?;
+    let article_id = conn.last_insert_rowid();
+    sync_article_fts(conn, article_id, &clipped.title, &clipped.body_text)?;
+    Ok((article_id, false))
 }
 
 /// Record the start of a dedup run (status `running`) for provenance and undo.
@@ -14916,7 +15351,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -14928,7 +15363,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(51)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(53)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -14940,27 +15375,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 52 {
+            if version == 54 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 52).unwrap();
+                conn.pragma_update(None, "user_version", 54).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 52 {
+            if version == 54 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    52
+                    54
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    51
+                    53
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -25530,5 +25965,269 @@ mod tests {
         assert!(list_ai_briefings_before(&conn, "not-a-timestamp", 12)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn view_mode_round_trips_and_clears() {
+        let (conn, _article_id) = test_db();
+        let feeds = list_feeds(&conn).unwrap();
+        let fid = feeds[0].id;
+        assert_eq!(feeds[0].view_mode, None);
+
+        set_feed_view_mode(&conn, fid, Some("gallery")).unwrap();
+        assert_eq!(
+            feed_by_id(&conn, fid)
+                .unwrap()
+                .unwrap()
+                .view_mode
+                .as_deref(),
+            Some("gallery")
+        );
+
+        set_feed_view_mode(&conn, fid, Some("card")).unwrap();
+        assert_eq!(
+            feed_by_id(&conn, fid)
+                .unwrap()
+                .unwrap()
+                .view_mode
+                .as_deref(),
+            Some("card")
+        );
+
+        set_feed_view_mode(&conn, fid, None).unwrap();
+        assert_eq!(feed_by_id(&conn, fid).unwrap().unwrap().view_mode, None);
+    }
+
+    #[test]
+    fn reading_sessions_aggregate_filter_and_clear_preserving_is_read() {
+        let (conn, article_id) = test_db();
+        let pod_feed = insert_feed(
+            &conn,
+            "https://example.com/pod.xml",
+            None,
+            "Tech Podcast",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+        let pod_article = NewArticle {
+            guid: "ep1".into(),
+            url: Some("https://example.com/ep1".into()),
+            title: "Episode 1".into(),
+            content_html: Some("<p>ep</p>".into()),
+            body_text: "ep".into(),
+            ..Default::default()
+        };
+        upsert_article(&conn, pod_feed, &pod_article, false, &[]).unwrap();
+        let pod_article_id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'ep1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // Mark RSS article as read so completed_count reflects it.
+        set_read(&conn, article_id, true).unwrap();
+
+        // Record reading, audio, and tts sessions (plus an old session outside 7d window).
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id,
+                media_mode: "reading".into(),
+                duration_secs: 180,
+                started_at: None,
+                local_hour: 9,
+            }
+        )
+        .unwrap());
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id: pod_article_id,
+                media_mode: "audio".into(),
+                duration_secs: 600,
+                started_at: None,
+                local_hour: 21,
+            }
+        )
+        .unwrap());
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id,
+                media_mode: "tts".into(),
+                duration_secs: 120,
+                started_at: Some("2020-01-01 08:00:00".into()),
+                local_hour: 8,
+            }
+        )
+        .unwrap());
+
+        // Hidden ai_dedup session must be excluded from analytics.
+        let dedup_feed = ensure_dedup_virtual_feed(&conn, None, "AI Dedup").unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text) VALUES (?1, 'd1', 'Merged', 'body')",
+            params![dedup_feed],
+        )
+        .unwrap();
+        let dedup_art = conn.last_insert_rowid();
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id: dedup_art,
+                media_mode: "reading".into(),
+                duration_secs: 999,
+                started_at: None,
+                local_hour: 10,
+            }
+        )
+        .unwrap());
+
+        // 7-day window excludes the 2020 session and ai_dedup.
+        let week = get_reading_analytics(&conn, Some(7)).unwrap();
+        assert_eq!(week.total_duration_secs, 780);
+        assert_eq!(week.reading_duration_secs, 180);
+        assert_eq!(week.audio_duration_secs, 600);
+        assert_eq!(week.tts_duration_secs, 0);
+        assert_eq!(week.completed_count, 1);
+        assert_eq!(week.session_count, 2);
+        assert_eq!(week.media_breakdown.len(), 2);
+        assert_eq!(week.media_breakdown[0].source_type, "podcast");
+        assert_eq!(week.top_sources[0].feed_title, "Tech Podcast");
+        assert_eq!(week.hourly_buckets.len(), 24);
+        assert_eq!(week.hourly_buckets[9].duration_secs, 180);
+        assert_eq!(week.hourly_buckets[21].duration_secs, 600);
+
+        // All-time window includes the 2020 TTS session.
+        let all = get_reading_analytics(&conn, None).unwrap();
+        assert_eq!(all.total_duration_secs, 900);
+        assert_eq!(all.tts_duration_secs, 120);
+
+        // Clearing sessions removes all rows without touching articles.is_read.
+        let removed = clear_reading_sessions(&conn).unwrap();
+        assert_eq!(removed, 4);
+        let after = get_reading_analytics(&conn, None).unwrap();
+        assert_eq!(after.total_duration_secs, 0);
+        let is_read: i64 = conn
+            .query_row(
+                "SELECT is_read FROM articles WHERE id = ?1",
+                params![article_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_read, 1);
+    }
+
+    #[test]
+    fn local_document_upsert_dedup_updates_and_exempts_from_refresh_and_export() {
+        let (conn, _) = test_db();
+        let local_feed_id = ensure_local_library_feed(&conn, None, "Local Library").unwrap();
+        assert_eq!(
+            ensure_local_library_feed(&conn, None, "Local Library").unwrap(),
+            local_feed_id
+        );
+
+        // Visible in list_feeds, excluded from HTTP refresh and OPML export.
+        assert!(list_feeds(&conn)
+            .unwrap()
+            .iter()
+            .any(|f| f.id == local_feed_id));
+        assert!(!feeds_to_refresh(&conn)
+            .unwrap()
+            .iter()
+            .any(|(id, _, _, _)| *id == local_feed_id));
+        assert!(!feeds_for_export(&conn)
+            .unwrap()
+            .iter()
+            .any(|(url, _, _)| url == LOCAL_LIBRARY_FEED_URL));
+
+        let mut doc = crate::ingestion::local_doc::ParsedLocalDoc {
+            guid: "local-doc:/tmp/note.md".into(),
+            file_url: "file:///tmp/note.md".into(),
+            canonical_path: "/tmp/note.md".into(),
+            content_hash: "aaaa".into(),
+            title: "Note v1".into(),
+            author: Some("Author".into()),
+            content_html: "<p>Original body</p>".into(),
+            body_text: "Original body".into(),
+            is_scanned_pdf: false,
+        };
+        let (id1, st1) = upsert_local_document_article(&conn, local_feed_id, &doc).unwrap();
+        assert_eq!(st1, LocalDocUpsertStatus::Imported);
+
+        // Same hash skips update.
+        let (id2, st2) = upsert_local_document_article(&conn, local_feed_id, &doc).unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(st2, LocalDocUpsertStatus::Skipped);
+
+        // Changed hash updates body and FTS5.
+        doc.content_hash = "bbbb".into();
+        doc.title = "Note v2".into();
+        doc.body_text = "Updated unique_local_token".into();
+        let (id3, st3) = upsert_local_document_article(&conn, local_feed_id, &doc).unwrap();
+        assert_eq!(id1, id3);
+        assert_eq!(st3, LocalDocUpsertStatus::Updated);
+
+        let fts_hits = search_articles_for_rag(&conn, "unique_local_token", 5).unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].0, id1);
+    }
+
+    #[test]
+    fn web_clip_virtual_feed_hidden_and_deduplicates_articles() {
+        let (conn, _) = test_db();
+        let clip_feed_id = ensure_web_clip_feed(&conn, "Saved Web Pages").unwrap();
+        assert_eq!(
+            ensure_web_clip_feed(&conn, "Saved Web Pages").unwrap(),
+            clip_feed_id
+        );
+
+        // Excluded from list_feeds, feeds_to_refresh, feeds_for_export, and storage_stats feed count.
+        assert!(!list_feeds(&conn)
+            .unwrap()
+            .iter()
+            .any(|f| f.id == clip_feed_id));
+        assert!(!feeds_to_refresh(&conn)
+            .unwrap()
+            .iter()
+            .any(|(id, _, _, _)| *id == clip_feed_id));
+        assert!(!feeds_for_export(&conn)
+            .unwrap()
+            .iter()
+            .any(|(url, _, _)| url == WEB_CLIP_FEED_URL));
+        let (_, _, visible_feed_count) = storage_stats(&conn).unwrap();
+        assert_eq!(visible_feed_count, 1);
+
+        let page1 = crate::extraction::ClippedPage {
+            title: "Clipped Essay".into(),
+            byline: Some("Writer".into()),
+            content_html: "<p>Clipped body</p>".into(),
+            body_text: "Clipped body unique_clip_token".into(),
+            lead_image: Some("https://example.com/hero.jpg".into()),
+            is_fallback_bookmark: false,
+        };
+        let (art_id, existed1) =
+            upsert_web_clip_article(&conn, clip_feed_id, "https://example.com/essay", &page1)
+                .unwrap();
+        assert!(!existed1);
+
+        // Re-clipping the same URL updates in place without duplicating.
+        let page2 = crate::extraction::ClippedPage {
+            title: "Clipped Essay Revised".into(),
+            ..page1
+        };
+        let (art_id2, existed2) =
+            upsert_web_clip_article(&conn, clip_feed_id, "https://example.com/essay", &page2)
+                .unwrap();
+        assert!(existed2);
+        assert_eq!(art_id, art_id2);
+
+        // Visible in Read Later smart count and FTS5 search.
+        let (_, _, read_later_count, _, _) = smart_counts(&conn).unwrap();
+        assert_eq!(read_later_count, 1);
+        let fts_hits = search_articles_for_rag(&conn, "unique_clip_token", 5).unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].0, art_id);
     }
 }

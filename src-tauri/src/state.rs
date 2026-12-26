@@ -308,6 +308,10 @@ pub struct AppState {
     /// (`take_pending_deep_link`); a live link, arriving after the listener
     /// exists, is emitted directly and never lands here.
     pending_deep_link: std::sync::Mutex<Option<String>>,
+    /// A `papr://clip?url=…` URL delivered before the webview registered its
+    /// `deep-link-clip` listener (cold-start launch). Drained once on mount via
+    /// `take_pending_clip_link`.
+    pending_clip_link: std::sync::Mutex<Option<String>>,
     /// Active AI streaming runs, keyed by frontend run_id, storing the
     /// wakeable cancel signal and optional session_id so deleting a session
     /// cancels any in-flight run for it and duplicate run_ids never clobber
@@ -390,6 +394,7 @@ impl AppState {
             engine,
             webxtract,
             pending_deep_link: std::sync::Mutex::new(None),
+            pending_clip_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
             asr_cancels: std::sync::Mutex::new(HashMap::new()),
             podcast_download_cancels: std::sync::Mutex::new(HashMap::new()),
@@ -596,6 +601,22 @@ impl AppState {
     /// exactly once.
     pub fn take_pending_deep_link(&self) -> Option<String> {
         self.pending_deep_link
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Stash a `papr://clip` URL that arrived before the webview mounted.
+    pub fn set_pending_clip_link(&self, url: String) {
+        *self
+            .pending_clip_link
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(url);
+    }
+
+    /// Take the buffered `papr://clip` URL, clearing it so it runs once.
+    pub fn take_pending_clip_link(&self) -> Option<String> {
+        self.pending_clip_link
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()

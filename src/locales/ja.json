@@ -242,7 +242,8 @@
     "scriptHint": "スクリプトファイル、CLI 引数、またはタイムアウトを更新します。保存すると過去の取得エラーがクリアされ、次回の更新から新しい設定が使われます。",
     "scriptLoading": "スクリプト設定を読み込み中…",
     "scriptDisabledBanner": "カスタムスクリプトは現在無効になっています。スクリプト設定をテスト・更新するには「設定 → 詳細」で再度有効にしてください。",
-    "scriptMissingOption": "{{name}}（見つかりません）"
+    "scriptMissingOption": "{{name}}（見つかりません）",
+    "viewMode": "リストレイアウト"
   },
   "explore": {
     "searchPlaceholder": "ディレクトリを検索…",
@@ -858,7 +859,8 @@
       "customCssRefTitle": "テーマトークンとセレクタのリファレンス",
       "customCssRefTokens": "主なテーマ CSS 変数:",
       "customCssRefSelectors": "よく使うセレクタ:",
-      "customCssRefNote": "注: ルートのインライン変数（--accent*、--reader-*）を上書きするには !important またはより具体的な子セレクタが必要です。問題が発生した場合は ?safeCss=1 で回避できます。"
+      "customCssRefNote": "注: ルートのインライン変数（--accent*、--reader-*）を上書きするには !important またはより具体的な子セレクタが必要です。問題が発生した場合は ?safeCss=1 で回避できます。",
+      "listStyleGallery": "ギャラリー"
     },
     "podcast": {
       "subtitlesGroup": "二言語字幕と文字起こし",
@@ -1018,7 +1020,9 @@
       "foloTokenSaved": "Folo トークンを保存しました",
       "foloTokenCleared": "Folo トークンを消去しました",
       "importingOpml": "インポート中…",
-      "exportingOpml": "エクスポート中…"
+      "exportingOpml": "エクスポート中…",
+      "viewMode": "リストレイアウト",
+      "viewDefault": "デフォルトレイアウト"
     },
     "filters": {
       "title": "フィルタールール",
@@ -2802,5 +2806,74 @@
     "exportSuccess": "診断レポートを保存しました：{{target}}（{{size}}）",
     "exportSavedSuggested": "診断レポートを保存しました（推奨名：{{target}}、{{size}}）",
     "exportFailed": "診断レポートのエクスポートに失敗しました：{{error}}"
+  },
+  "analytics": {
+    "title": "読書アナリティクス",
+    "timeRange": "期間",
+    "window7d": "7日間",
+    "window30d": "30日間",
+    "window90d": "90日間",
+    "windowAll": "全期間",
+    "totalTime": "総読書・視聴時間",
+    "readingTime": "読書時間",
+    "audioTtsSummary": "音声 {{audio}} · 読み上げ {{tts}}",
+    "completed": "完了",
+    "completedHint": "読み終えた記事・エピソード",
+    "sessionsCount": "{{count}} セッション",
+    "mediaBreakdown": "メディア内訳",
+    "topSources": "よく読むソース",
+    "hourlyClock": "24時間の読書リズム",
+    "emptyTitle": "まだ読書記録がありません",
+    "emptyDesc": "記事を読んだりポッドキャストを再生すると、ローカルの読書ログが記録されます。",
+    "emptyPausedDesc": "記録は一時停止中です。下から再開すると新しいセッションが記録されます。",
+    "pauseTracking": "記録を一時停止",
+    "clearHistory": "履歴を消去",
+    "confirmClear": "消去を確定",
+    "clearedToast": "読書履歴を消去しました",
+    "localOnlyNote": "ローカルの SQLite にのみ保存され、同期や送信は行われません。",
+    "sourceRss": "RSS / Atom",
+    "sourceNewsletter": "ニュースレター",
+    "sourcePodcast": "ポッドキャスト",
+    "sourceYoutube": "YouTube",
+    "sourceReddit": "Reddit",
+    "sourceMastodon": "Mastodon",
+    "sourceBluesky": "Bluesky",
+    "sourceX": "X / Twitter",
+    "sourceRsshub": "RSSHub",
+    "sourceXiaohongshu": "小紅書",
+    "sourceKuaishou": "快手",
+    "sourceHtmlSelector": "ウェブページ",
+    "sourceCustomScript": "カスタムスクリプト",
+    "sourceLocalDocument": "ローカルライブラリ",
+    "sourceWebClip": "ウェブクリッパー"
+  },
+  "localDocs": {
+    "tabTitle": "ローカルファイル",
+    "hint": "Markdown (.md)、テキスト (.txt)、EPUB (.epub)、PDF (.pdf)（最大 50 MB）をローカルライブラリに取り込みます。",
+    "chooseFiles": "ファイルを選択…",
+    "importing": "取り込み中…",
+    "dropHint": "対応ファイルを Papr ウィンドウへドラッグ＆ドロップしても取り込めます。",
+    "statusImported": "取り込み完了",
+    "statusUpdated": "更新完了",
+    "statusScannedPdf": "取り込み完了（スキャン PDF・テキストなし）",
+    "importedToast": "{{count}} 件のローカルドキュメントを取り込みました",
+    "importedPartialToast": "{{ok}} 件取り込み完了、{{failed}} 件失敗",
+    "importFailedToast": "ローカルドキュメントの取り込みに失敗しました",
+    "openOriginalFile": "元のファイルを開く",
+    "reimport": "再取り込み",
+    "reimporting": "再取り込み中…",
+    "reimportedToast": "ドキュメントを再取り込みしました"
+  },
+  "clip": {
+    "tabTitle": "ウェブクリップ",
+    "hint": "フィードを購読せずに、任意のウェブページを「あとで読む」に直接保存します。",
+    "urlLabel": "ウェブページ URL",
+    "urlPlaceholder": "https://example.com/article",
+    "saveButton": "あとで読むに保存",
+    "clipping": "保存中…",
+    "clippingToast": "ページをあとで読むに保存しています…",
+    "savedToast": "「{{title}}」をあとで読むに保存しました",
+    "updatedToast": "あとで読むの「{{title}}」を更新しました",
+    "savedBookmarkToast": "「{{title}}」をブックマークとして保存しました"
   }
 }

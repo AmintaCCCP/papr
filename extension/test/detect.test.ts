@@ -463,3 +463,13 @@ describe("buildSubscribeLink", () => {
     );
   });
 });
+
+describe("buildClipLink", () => {
+  it("builds an encoded papr://clip deep link", () => {
+    expect(
+      PaprDetect.buildClipLink("https://example.com/post?id=42&lang=en"),
+    ).toBe(
+      "papr://clip?url=https%3A%2F%2Fexample.com%2Fpost%3Fid%3D42%26lang%3Den",
+    );
+  });
+});

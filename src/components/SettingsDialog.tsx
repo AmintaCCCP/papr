@@ -1153,6 +1153,10 @@ function AppearanceSection() {
             options={[
               { value: "list", label: t("settings.appearance.listStyleList") },
               { value: "card", label: t("settings.appearance.listStyleCard") },
+              {
+                value: "gallery",
+                label: t("settings.appearance.listStyleGallery"),
+              },
             ]}
             onChange={setViewMode}
           />
@@ -2715,6 +2719,19 @@ function SubscriptionsSection({
       .then(() => qc.invalidateQueries({ queryKey: ["feeds"] }))
       .catch((e) => reportError(e));
   };
+  const viewModeOptions = [
+    { value: "default", label: t("settings.subscriptions.viewDefault") },
+    { value: "list", label: t("settings.appearance.listStyleList") },
+    { value: "card", label: t("settings.appearance.listStyleCard") },
+    { value: "gallery", label: t("settings.appearance.listStyleGallery") },
+  ];
+  const updateViewMode = (f: Feed, v: string) => {
+    const mode = v === "default" ? null : (v as "list" | "card" | "gallery");
+    api
+      .setFeedViewMode(f.id, mode)
+      .then(() => qc.invalidateQueries({ queryKey: ["feeds"] }))
+      .catch((e) => reportError(e));
+  };
 
   const [importingOpml, setImportingOpml] = useState(false);
   const [exportingOpml, setExportingOpml] = useState(false);
@@ -2875,6 +2892,12 @@ function SubscriptionsSection({
                   options={openModeOptions}
                   onChange={(v) => updateOpenMode(f, v)}
                   aria-label={t("settings.subscriptions.openMode")}
+                />
+                <Select
+                  value={f.viewMode ?? "default"}
+                  options={viewModeOptions}
+                  onChange={(v) => updateViewMode(f, v)}
+                  aria-label={t("settings.subscriptions.viewMode")}
                 />
                 <Select
                   value={intervalValue(f.refreshIntervalMin)}

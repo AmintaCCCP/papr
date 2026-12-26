@@ -520,6 +520,66 @@
     });
   }
 
+  /** True when `rawUrl` is a clippable HTTP/HTTPS page URL. */
+  function isClippableUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      const parsed = new URL(rawUrl);
+      const protocol = parsed.protocol.toLowerCase();
+      return protocol === "http:" || protocol === "https:";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** Show and wire the "Save page to Read Later" button for any HTTP/HTTPS tab. */
+  function setupClipButton(pageUrl) {
+    const clipBar = document.getElementById("clip-bar");
+    const clipBtn = document.getElementById("clip-btn");
+    if (!clipBar || !clipBtn) return;
+    if (!isClippableUrl(pageUrl)) {
+      clipBar.hidden = true;
+      return;
+    }
+    clipBar.hidden = false;
+    const defaultLabel = t(
+      "clipPageButton",
+      undefined,
+      "Save page to Read Later",
+    );
+    const sentLabel = t("clipPageSent", undefined, "Saved to Papr");
+    clipBtn.textContent = defaultLabel;
+    let resetTimer = 0;
+    clipBtn.onclick = () => {
+      const link =
+        globalThis.PaprDetect &&
+        typeof globalThis.PaprDetect.buildClipLink === "function"
+          ? globalThis.PaprDetect.buildClipLink(pageUrl)
+          : "papr://clip?url=" + encodeURIComponent(pageUrl);
+      launchProtocolUrl(link);
+      clearTimeout(resetTimer);
+      clipBtn.disabled = true;
+      clipBtn.classList.add("is-sent");
+      clipBtn.textContent = "";
+      clipBtn.appendChild(createCheckIcon());
+      clipBtn.appendChild(document.createTextNode(sentLabel));
+      const handoffHint = document.getElementById("handoff-hint");
+      if (handoffHint) {
+        handoffHint.textContent = t(
+          "subscribeHandoffHint",
+          undefined,
+          "Sent to Papr. If the desktop app didn't open, make sure Papr is installed and running, or use Copy URL.",
+        );
+        handoffHint.hidden = false;
+      }
+      resetTimer = setTimeout(() => {
+        clipBtn.classList.remove("is-sent");
+        clipBtn.textContent = defaultLabel;
+        clipBtn.disabled = false;
+      }, SENT_RESET_MS);
+    };
+  }
+
   /** Query the active tab's content script and render the result. */
   function init() {
     localizeDocument();
@@ -533,9 +593,11 @@
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const tab = tabs && tabs[0];
       if (!tab || !tab.id) {
+        setupClipButton(null);
         renderEmptyState("restricted");
         return;
       }
+      setupClipButton(tab.url);
       scanTab(tab, 0);
     });
   }

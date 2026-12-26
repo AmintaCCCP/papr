@@ -124,6 +124,15 @@ fn handle_deep_links(app: &tauri::AppHandle, urls: &[String]) {
                 app.state::<AppState>().set_pending_deep_link(url.clone());
                 let _ = app.emit("deep-link-subscribe", url);
             }
+            Some(DeepLink::Clip { url }) => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                app.state::<AppState>().set_pending_clip_link(url.clone());
+                let _ = app.emit("deep-link-clip", url);
+            }
             Some(DeepLink::Briefing { briefing_id }) => {
                 notify::focus_briefing_view(app, briefing_id);
             }
@@ -491,6 +500,14 @@ pub fn run() {
             commands::set_feed_refresh_interval,
             commands::set_feed_auto_translate,
             commands::set_feed_open_mode,
+            commands::set_feed_view_mode,
+            commands::record_reading_session,
+            commands::get_reading_analytics,
+            commands::clear_reading_sessions,
+            commands::pick_local_documents,
+            commands::import_local_documents,
+            commands::reimport_local_document,
+            commands::clip_url,
             commands::rename_feed,
             commands::edit_feed_url,
             commands::refresh_feeds,
@@ -625,6 +642,7 @@ pub fn run() {
             commands::refresh_tray,
             commands::set_native_backing,
             commands::take_pending_deep_link,
+            commands::take_pending_clip_link,
             commands::list_topics,
             commands::create_topic,
             commands::update_topic,

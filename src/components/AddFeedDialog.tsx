@@ -10,6 +10,7 @@ import { flattenFoldersWithPath } from "../lib/folderTree";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import type {
+  ClipUrlResult,
   CustomScriptConfig,
   CustomScriptPreviewResponse,
   DiscoveryResult,
@@ -17,6 +18,7 @@ import type {
   HtmlPreviewResponse,
   HtmlSelectorRecipe,
   HtmlSelectorSuggestion,
+  LocalDocImportItem,
   PodcastSearchResult,
 } from "../types";
 import CustomScriptGuide from "./CustomScriptGuide";
@@ -36,6 +38,8 @@ export type AddSourceTab =
   | "rsshub"
   | "newsletter"
   | "import"
+  | "local"
+  | "clip"
   | "webpage"
   | "script";
 
@@ -168,6 +172,53 @@ export default function AddFeedDialog({
   const [nlUser, setNlUser] = useState("");
   const [nlPass, setNlPass] = useState("");
   const [nlFolder, setNlFolder] = useState("INBOX");
+
+  // ── local files tab state ──
+  const [localResults, setLocalResults] = useState<LocalDocImportItem[]>([]);
+  const importLocalDocs = useMutation({
+    mutationFn: async () => {
+      const paths = await api.pickLocalDocuments();
+      if (!paths || paths.length === 0) return null;
+      return api.importLocalDocuments(paths, folderId);
+    },
+    onSuccess: (results) => {
+      if (!results) return;
+      setLocalResults(results);
+      actions.refreshAfterBulk();
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["counts"] });
+      const ok = results.filter((r) => !r.error).length;
+      const failed = results.length - ok;
+      if (ok > 0 && failed === 0) {
+        onToast(t("localDocs.importedToast", { count: ok }));
+      } else if (ok > 0) {
+        onToast(t("localDocs.importedPartialToast", { ok, failed }));
+      }
+    },
+  });
+
+  // ── web clip tab state ──
+  const [clipUrlInput, setClipUrlInput] = useState("");
+  const [clipResult, setClipResult] = useState<ClipUrlResult | null>(null);
+  const clipPage = useMutation({
+    mutationFn: (targetUrl: string) => api.clipUrl(targetUrl),
+    onSuccess: (res) => {
+      setClipResult(res);
+      setClipUrlInput("");
+      actions.refreshAfterBulk();
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["counts"] });
+      if (res.isFallbackBookmark) {
+        onToast(t("clip.savedBookmarkToast", { title: res.title }));
+      } else if (res.alreadyExisted) {
+        onToast(t("clip.updatedToast", { title: res.title }));
+      } else {
+        onToast(t("clip.savedToast", { title: res.title }));
+      }
+    },
+  });
 
   // ── web page (HTML selector) tab state ──
   const [htmlUrl, setHtmlUrl] = useState("");
@@ -602,6 +653,10 @@ export default function AddFeedDialog({
       if (scriptCanSubscribe) {
         addScriptFeed.mutate();
       }
+    } else if (tab === "clip") {
+      if (clipUrlInput.trim() && !clipPage.isPending) {
+        clipPage.mutate(clipUrlInput.trim());
+      }
     }
   };
 
@@ -661,7 +716,7 @@ export default function AddFeedDialog({
   const showDiscovery = tab === "feed" && debounced.length >= 2;
   const hasResults = grouped.scraped.length > 0 || grouped.byCategory.size > 0;
   const showFolderSelect =
-    tab !== "newsletter" && (folders.data?.length ?? 0) > 0;
+    tab !== "newsletter" && tab !== "clip" && (folders.data?.length ?? 0) > 0;
 
   return (
     <div
@@ -773,6 +828,24 @@ export default function AddFeedDialog({
               onClick={() => selectTab("podcasts")}
             >
               {t("addFeed.tabPodcasts")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "local"}
+              className={`seg-btn${tab === "local" ? " active" : ""}`}
+              onClick={() => selectTab("local")}
+            >
+              {t("localDocs.tabTitle")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "clip"}
+              className={`seg-btn${tab === "clip" ? " active" : ""}`}
+              onClick={() => selectTab("clip")}
+            >
+              {t("clip.tabTitle")}
             </button>
           </div>
         </div>
@@ -1521,7 +1594,7 @@ export default function AddFeedDialog({
               <CustomScriptGuide />
             </div>
           </div>
-        ) : (
+        ) : tab === "newsletter" ? (
           <div className="add-source-form-body">
             <div className="add-source-form-inner">
               <p className="modal-hint">{t("addFeed.newsletterHint")}</p>
@@ -1632,6 +1705,87 @@ export default function AddFeedDialog({
               )}
             </div>
           </div>
+        ) : tab === "local" ? (
+          <div className="add-source-form-body">
+            <div className="add-source-form-inner">
+              <p className="modal-hint">{t("localDocs.hint")}</p>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <button
+                  type="button"
+                  className="s-btn primary"
+                  disabled={importLocalDocs.isPending}
+                  onClick={() => importLocalDocs.mutate()}
+                >
+                  <Icon name="doc" size={13} />
+                  {importLocalDocs.isPending
+                    ? t("localDocs.importing")
+                    : t("localDocs.chooseFiles")}
+                </button>
+              </div>
+              <p className="modal-hint" style={{ marginTop: 8 }}>
+                {t("localDocs.dropHint")}
+              </p>
+              {importLocalDocs.isError && (
+                <div className="modal-error">
+                  {errorText(importLocalDocs.error)}
+                </div>
+              )}
+              {localResults.length > 0 && (
+                <div className="discover-list" style={{ marginTop: 12 }}>
+                  {localResults.map((item) => (
+                    <div key={item.path} className="discover-row">
+                      <div className="discover-text">
+                        <span className="discover-title">
+                          {item.title || item.path}
+                        </span>
+                        <span className="discover-desc">
+                          {item.error
+                            ? item.error
+                            : item.isScannedPdf
+                              ? t("localDocs.statusScannedPdf")
+                              : item.status === "updated"
+                                ? t("localDocs.statusUpdated")
+                                : t("localDocs.statusImported")}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="add-source-form-body">
+            <div className="add-source-form-inner">
+              <p className="modal-hint">{t("clip.hint")}</p>
+              <input
+                className="modal-input"
+                type="url"
+                placeholder={t("clip.urlPlaceholder")}
+                aria-label={t("clip.urlLabel")}
+                {...NO_AUTOCORRECT}
+                value={clipUrlInput}
+                onChange={(e) => setClipUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    submit();
+                  }
+                }}
+              />
+              {clipPage.isError && (
+                <div className="modal-error">{errorText(clipPage.error)}</div>
+              )}
+              {clipResult && !clipPage.isPending && (
+                <div className="modal-hint" style={{ marginTop: 10 }}>
+                  {clipResult.isFallbackBookmark
+                    ? t("clip.savedBookmarkToast", { title: clipResult.title })
+                    : clipResult.alreadyExisted
+                      ? t("clip.updatedToast", { title: clipResult.title })
+                      : t("clip.savedToast", { title: clipResult.title })}
+                </div>
+              )}
+            </div>
+          </div>
         )}
 
         <div className="explore-footer">
@@ -1658,7 +1812,10 @@ export default function AddFeedDialog({
           )}
 
           <div className="add-source-footer-actions">
-            {tab === "explore" || tab === "rsshub" || tab === "podcasts" ? (
+            {tab === "explore" ||
+            tab === "rsshub" ||
+            tab === "podcasts" ||
+            tab === "local" ? (
               <button type="button" className="s-btn" onClick={onClose}>
                 {t("common.done")}
               </button>
@@ -1726,6 +1883,18 @@ export default function AddFeedDialog({
                     {addScriptFeed.isPending
                       ? t("addFeed.adding")
                       : t("addFeed.subscribe")}
+                  </button>
+                ) : tab === "clip" ? (
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    onClick={submit}
+                    disabled={!clipUrlInput.trim() || clipPage.isPending}
+                  >
+                    <Icon name="bookmark" size={12} />
+                    {clipPage.isPending
+                      ? t("clip.clipping")
+                      : t("clip.saveButton")}
                   </button>
                 ) : (
                   <button
