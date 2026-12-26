@@ -256,6 +256,48 @@ pub fn cookie_credentials(conn: &Connection, id: &str) -> Option<String> {
     (!cookie.is_empty()).then(|| cookie.to_string())
 }
 
+/// Load a JSON-encoded parser state blob from the SQLite settings table,
+/// silently degrading to `T::default()` when missing or malformed.
+pub(crate) fn load_json_state<T: Default + serde::de::DeserializeOwned>(
+    conn: &Connection,
+    key: &str,
+) -> T {
+    db::get_setting(conn, key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist a JSON-encoded parser state blob into the SQLite settings table,
+/// silently ignoring serialization or write errors.
+pub(crate) fn save_json_state<T: serde::Serialize>(conn: &Connection, key: &str, state: &T) {
+    if let Ok(json) = serde_json::to_string(state) {
+        let _ = db::set_setting(conn, key, &json);
+    }
+}
+
+/// Normalize free-form profile input (bare id or profile URL) using
+/// platform-specific validation, URL normalization, and id extraction hooks.
+pub(crate) fn sanitize_profile_input_with(
+    input: &str,
+    is_valid_id: impl Fn(&str) -> bool,
+    normalize_url: impl Fn(&url::Url) -> Option<String>,
+    extract_id: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let trimmed = input.trim().to_lowercase();
+    if is_valid_id(&trimmed) {
+        return Some(trimmed);
+    }
+    if trimmed.contains('.') || trimmed.contains('/') {
+        let with_scheme = crate::ingestion::discovery::normalize_query_url(&trimmed);
+        if let Ok(url) = url::Url::parse(&with_scheme) {
+            return normalize_url(&url).as_deref().and_then(extract_id);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

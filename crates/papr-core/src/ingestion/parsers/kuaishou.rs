@@ -30,6 +30,7 @@
 //! kuaishou.com.
 
 use crate::error::AppError;
+use crate::sanitize::escape_html;
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use url::Url;
@@ -175,19 +176,12 @@ pub fn profile_id_from_feed_url(feed_url: &str) -> Option<String> {
 /// Short links are rejected — they need a redirect the pure function cannot
 /// do.
 pub fn sanitize_profile_input(input: &str) -> Option<String> {
-    let trimmed = input.trim().to_lowercase();
-    if is_valid_profile_id(&trimmed) {
-        return Some(trimmed);
-    }
-    if trimmed.contains('.') || trimmed.contains('/') {
-        let with_scheme = crate::ingestion::discovery::normalize_query_url(&trimmed);
-        if let Ok(url) = Url::parse(&with_scheme) {
-            return normalize_kuaishou_url(&url)
-                .as_deref()
-                .and_then(profile_id_from_feed_url);
-        }
-    }
-    None
+    super::sanitize_profile_input_with(
+        input,
+        is_valid_profile_id,
+        normalize_kuaishou_url,
+        profile_id_from_feed_url,
+    )
 }
 
 /* ── parsed shapes ───────────────────────────────────────────────────── */
@@ -379,13 +373,6 @@ pub fn parse_public_profile_response(response: &str, cookie_sent: bool) -> KsRes
 
 /* ── article builders (pure) ─────────────────────────────────────────── */
 
-fn escape_html_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// The fallback title for a caption-less work. The payload carries no
 /// captions, so the work type is what the card can say.
 fn work_title(photo: &KsPhoto) -> &'static str {
@@ -407,14 +394,14 @@ pub fn photo_to_article(photo: &KsPhoto, _profile_url: &str) -> crate::db::NewAr
         (Some(video), Some(poster)) => {
             html.push_str(&format!(
                 "<p><video controls preload=\"metadata\" poster=\"{}\"><source src=\"{}\" type=\"video/mp4\"></video></p>",
-                escape_html_text(poster),
-                escape_html_text(video)
+                escape_html(poster),
+                escape_html(video)
             ));
         }
         (Some(video), None) => {
             html.push_str(&format!(
                 "<p><video controls preload=\"metadata\"><source src=\"{}\" type=\"video/mp4\"></video></p>",
-                escape_html_text(video)
+                escape_html(video)
             ));
         }
         _ => {}
@@ -426,7 +413,7 @@ pub fn photo_to_article(photo: &KsPhoto, _profile_url: &str) -> crate::db::NewAr
     };
     if photo.video.is_none() {
         for image in gallery {
-            html.push_str(&format!("<p><img src=\"{}\"></p>", escape_html_text(image)));
+            html.push_str(&format!("<p><img src=\"{}\"></p>", escape_html(image)));
         }
     }
     let mut meta = Vec::new();
@@ -434,7 +421,7 @@ pub fn photo_to_article(photo: &KsPhoto, _profile_url: &str) -> crate::db::NewAr
         meta.push(format!("♥ {likes}"));
     }
     if !meta.is_empty() {
-        html.push_str(&format!("<p>{}</p>", escape_html_text(&meta.join(" · "))));
+        html.push_str(&format!("<p>{}</p>", escape_html(&meta.join(" · "))));
     }
     crate::db::NewArticle {
         guid: photo.id.clone(),

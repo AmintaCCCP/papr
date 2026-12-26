@@ -317,7 +317,10 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
                     "(f.id = ? OR unicode_lower(f.title) LIKE ? ESCAPE '\\')".into(),
                     vec![
                         Value::Integer(id),
-                        Value::Text(format!("%{}%", escape_like(&trimmed.to_lowercase()))),
+                        Value::Text(format!(
+                            "%{}%",
+                            search::escape_like(&trimmed.to_lowercase())
+                        )),
                     ],
                 )
             } else {
@@ -325,7 +328,7 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
                     "unicode_lower(f.title) LIKE ? ESCAPE '\\'".into(),
                     vec![Value::Text(format!(
                         "%{}%",
-                        escape_like(&trimmed.to_lowercase())
+                        search::escape_like(&trimmed.to_lowercase())
                     ))],
                 )
             }
@@ -342,7 +345,7 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
             .into(),
             vec![Value::Text(format!(
                 "%{}%",
-                escape_like(&folder.trim().to_lowercase())
+                search::escape_like(&folder.trim().to_lowercase())
             ))],
         ),
         FilterPredicate::Has(HasFilter::Highlights) => (
@@ -367,20 +370,6 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
             (format!("({})", parts.join(" AND ")), binds)
         }
     }
-}
-
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 /// Split input into whitespace-separated tokens, respecting `"..."` and `'...'`

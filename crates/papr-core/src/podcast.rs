@@ -11,7 +11,8 @@ use crate::ingestion::parse::ParsedFeed;
 use crate::models::{Enclosure, PodcastChapter, PodcastSearchResult, PodcastTranscriptCue};
 use crate::sanitize;
 use crate::youtube::{
-    clean_cue_text, decode_entities, format_timestamp, group_cues, CueGroupingConfig, GroupableCue,
+    clean_cue_text, decode_entities, format_timestamp, group_cues, parse_raw_subtitle_blocks,
+    parse_vtt_timestamp, strip_vtt_tags, CueGroupingConfig, GroupableCue,
 };
 use reqwest::Client;
 use scraper::{Html, Selector};
@@ -1188,38 +1189,11 @@ fn parse_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
 /// Parse a WebVTT (`text/vtt`) transcript into cues, preserving `<v Speaker>`
 /// voice tags and stripping inline timestamps (`<00:01:23.456>`) and styling tags.
 pub fn parse_vtt(input: &str) -> Vec<PodcastTranscriptCue> {
-    let normalized = input
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-
     let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        let first_upper = lines[0].to_ascii_uppercase();
-        if first_upper.starts_with("WEBVTT")
-            || first_upper.starts_with("NOTE")
-            || first_upper.starts_with("STYLE")
-            || first_upper.starts_with("REGION")
-        {
-            continue;
-        }
-
-        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
-            continue;
-        };
-        let Some((start_sec, end_sec)) = parse_cue_timing(lines[ts_idx]) else {
-            continue;
-        };
-        let payload = lines[ts_idx + 1..].join(" ");
-        let (speaker, text) = extract_vtt_speaker_and_text(&payload);
+    for raw in parse_raw_subtitle_blocks(input, true) {
+        let start_sec = raw.start_ms as f64 / 1000.0;
+        let end_sec = (raw.end_ms as f64 / 1000.0).max(start_sec);
+        let (speaker, text) = extract_vtt_speaker_and_text(&raw.raw_text);
         if text.is_empty() {
             continue;
         }
@@ -1235,29 +1209,11 @@ pub fn parse_vtt(input: &str) -> Vec<PodcastTranscriptCue> {
 
 /// Parse an SRT / SubRip transcript into cues.
 pub fn parse_srt(input: &str) -> Vec<PodcastTranscriptCue> {
-    let normalized = input
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-
     let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
-            continue;
-        };
-        let Some((start_sec, end_sec)) = parse_cue_timing(lines[ts_idx]) else {
-            continue;
-        };
-        let payload = lines[ts_idx + 1..].join(" ");
-        let cleaned = clean_cue_text(&strip_inline_tags(&decode_entities(&payload)));
+    for raw in parse_raw_subtitle_blocks(input, false) {
+        let start_sec = raw.start_ms as f64 / 1000.0;
+        let end_sec = (raw.end_ms as f64 / 1000.0).max(start_sec);
+        let cleaned = clean_cue_text(&strip_vtt_tags(&decode_entities(&raw.raw_text)));
         if cleaned.is_empty() {
             continue;
         }
@@ -1294,7 +1250,7 @@ pub fn parse_podcast_json(input: &str) -> AppResult<Vec<PodcastTranscriptCue>> {
             .or_else(|| seg.get("text"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let text = clean_cue_text(&strip_inline_tags(&decode_entities(raw_text)));
+        let text = clean_cue_text(&strip_vtt_tags(&decode_entities(raw_text)));
         if text.is_empty() {
             continue;
         }
@@ -1325,7 +1281,7 @@ fn json_time_secs(val: Option<&Value>) -> Option<f64> {
             .parse::<f64>()
             .ok()
             .filter(|f| f.is_finite())
-            .or_else(|| parse_timestamp_token(s));
+            .or_else(|| parse_vtt_timestamp(s).map(|ms| ms as f64 / 1000.0));
     }
     None
 }
@@ -1361,34 +1317,6 @@ pub fn parse_transcript_auto(
     Ok(parse_vtt(trimmed))
 }
 
-fn parse_cue_timing(line: &str) -> Option<(f64, f64)> {
-    let (left, right) = line.split_once("-->")?;
-    let start = parse_timestamp_token(left.trim())?;
-    // Trailing cue settings (e.g. `align:start position:0%`) follow the end timestamp.
-    let end_tok = right.split_whitespace().next()?;
-    let end = parse_timestamp_token(end_tok)?;
-    Some((start, end.max(start)))
-}
-
-fn parse_timestamp_token(token: &str) -> Option<f64> {
-    let clean = token.trim().replace(',', ".");
-    let parts: Vec<&str> = clean.split(':').collect();
-    match parts.as_slice() {
-        [m, s] => {
-            let mins: f64 = m.parse().ok()?;
-            let secs: f64 = s.parse().ok()?;
-            Some(mins * 60.0 + secs)
-        }
-        [h, m, s] => {
-            let hrs: f64 = h.parse().ok()?;
-            let mins: f64 = m.parse().ok()?;
-            let secs: f64 = s.parse().ok()?;
-            Some(hrs * 3600.0 + mins * 60.0 + secs)
-        }
-        _ => None,
-    }
-}
-
 fn extract_vtt_speaker_and_text(raw: &str) -> (Option<String>, String) {
     let mut speaker: Option<String> = None;
     let trimmed = raw.trim();
@@ -1407,22 +1335,8 @@ fn extract_vtt_speaker_and_text(raw: &str) -> (Option<String>, String) {
             }
         }
     }
-    let stripped = strip_inline_tags(&decode_entities(trimmed));
+    let stripped = strip_vtt_tags(&decode_entities(trimmed));
     (speaker, clean_cue_text(&stripped))
-}
-
-fn strip_inline_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
 }
 
 /// Resegment short transcript cues into clean, readable timestamped blocks
@@ -2305,5 +2219,24 @@ mod tests {
 
         assert_eq!(grouped[3].speaker.as_deref(), Some("Alice"));
         assert_eq!(grouped[3].text, "Let's dive in.");
+    }
+
+    #[test]
+    fn vtt_and_srt_share_strict_timestamp_and_line_ending_behavior() {
+        let vtt = "\u{feff}webvtt\r\rnote\rskip me\r\r-00:01.000 --> 00:02.000\rbad negative\r\r00:01.000 --> 00:NaN\rbad nan\r\r00:05.000 --> 00:03.000\r<v Alice>Clamped end</v>\r";
+        let cues = parse_vtt(vtt);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_sec, 5.0);
+        assert_eq!(cues[0].end_sec, 5.0);
+        assert_eq!(cues[0].speaker.as_deref(), Some("Alice"));
+        assert_eq!(cues[0].text, "Clamped end");
+
+        // SRT must not skip normal cues whose identifier/first line begins with NOTE.
+        let srt = "NOTE\r00:00:01,500 --> 00:00:03,000\rKeep SRT cue\r\r2\r-00:00:04,000 --> 00:00:05,000\rReject negative\r";
+        let srt_cues = parse_srt(srt);
+        assert_eq!(srt_cues.len(), 1);
+        assert_eq!(srt_cues[0].start_sec, 1.5);
+        assert_eq!(srt_cues[0].end_sec, 3.0);
+        assert_eq!(srt_cues[0].text, "Keep SRT cue");
     }
 }

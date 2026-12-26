@@ -871,43 +871,22 @@ pub fn build_triage_messages(items: &[TriageArticleInput]) -> (String, String) {
 /// after the array is not pulled into the slice.
 fn parse_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
     let mut search_from = 0;
-    while let Some(rel) = raw[search_from..].find('[') {
-        let start = search_from + rel;
-        let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-        let mut end = None;
-        for (off, ch) in raw[start..].char_indices() {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
+    while search_from < raw.len() {
+        for span in crate::ai::extract_balanced_json_spans(&raw[search_from..]) {
+            if span.starts_with('[') {
+                if let Ok(serde_json::Value::Array(items)) =
+                    serde_json::from_str::<serde_json::Value>(span)
+                {
+                    return Some(items);
                 }
-                continue;
-            }
-            match ch {
-                '"' => in_string = true,
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(start + off + ch.len_utf8());
-                        break;
-                    }
-                }
-                _ => {}
             }
         }
-        if let Some(end) = end {
-            if let Ok(serde_json::Value::Array(items)) =
-                serde_json::from_str::<serde_json::Value>(&raw[start..end])
-            {
-                return Some(items);
-            }
-        }
-        // Not a valid array (prose bracket, etc.) — try the next `[`.
-        search_from = start + 1;
+        // An unclosed `[` or `{` in leading prose can prevent top-level balance
+        // for a later valid array; advance past the first opening delimiter and retry.
+        let Some(rel) = raw[search_from..].find(['[', '{']) else {
+            break;
+        };
+        search_from += rel + 1;
     }
     None
 }
@@ -2780,5 +2759,18 @@ mod tests {
             chunked.iter().map(|(_, b)| b.len()).collect::<Vec<_>>(),
             vec![3, 3, 1]
         );
+    }
+
+    #[test]
+    fn parse_json_array_skips_prose_brackets_and_unclosed_delimiters() {
+        let with_note = "[note] Here is the output: [{\"id\": 1, \"verdict\": \"keep\"}] [done]";
+        let parsed = parse_json_array(with_note).expect("should parse array after [note]");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["id"], 1);
+
+        let with_unclosed = "draft [ incomplete prefix [{\"id\": 2, \"verdict\": \"drop\"}]";
+        let parsed = parse_json_array(with_unclosed).expect("should recover after unclosed [");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["id"], 2);
     }
 }

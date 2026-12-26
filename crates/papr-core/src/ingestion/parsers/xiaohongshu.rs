@@ -32,9 +32,9 @@
 //! and a pasted logged-in cookie is the stable path.
 
 use crate::bun_runtime::{self, EngineProxyMode};
-use crate::db;
 use crate::error::AppError;
 use crate::ingestion::rsshub::engine::BrowserRuntimePaths;
+use crate::sanitize::escape_html;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -216,19 +216,12 @@ pub fn profile_id_from_feed_url(feed_url: &str) -> Option<String> {
 /// (case insensitive — ids are lowercased) or a profile URL (tokenized links
 /// tolerated). Returns the profile id.
 pub fn sanitize_profile_input(input: &str) -> Option<String> {
-    let trimmed = input.trim().to_lowercase();
-    if is_valid_profile_id(&trimmed) {
-        return Some(trimmed);
-    }
-    if trimmed.contains('.') || trimmed.contains('/') {
-        let with_scheme = crate::ingestion::discovery::normalize_query_url(&trimmed);
-        if let Ok(url) = Url::parse(&with_scheme) {
-            return normalize_xiaohongshu_url(&url)
-                .as_deref()
-                .and_then(profile_id_from_feed_url);
-        }
-    }
-    None
+    super::sanitize_profile_input_with(
+        input,
+        is_valid_profile_id,
+        normalize_xiaohongshu_url,
+        profile_id_from_feed_url,
+    )
 }
 
 /* ── __INITIAL_STATE__ extraction (pure) ─────────────────────────────── */
@@ -716,26 +709,19 @@ pub fn note_guid(profile_id: &str, note: &XhsNote) -> String {
 
 /* ── article builders (pure) ─────────────────────────────────────────── */
 
-fn escape_html_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// The ready-to-render card: cover image, title, and a light meta line.
 pub fn note_card_html(note: &XhsNote, profile_url: &str) -> String {
     let mut html = String::new();
     if let Some(cover) = &note.cover {
         html.push_str(&format!(
             "<p><img src=\"{}\" alt=\"{}\"></p>",
-            escape_html_text(cover),
-            escape_html_text(&note.title)
+            escape_html(cover),
+            escape_html(&note.title)
         ));
     }
     html.push_str(&format!(
         "<div class=\"xhs-card\"><p class=\"x-xhs-card-title\">{}</p>",
-        escape_html_text(&note.title)
+        escape_html(&note.title)
     ));
     let mut meta = Vec::new();
     if let Some(rfc3339) = note.time_ms.and_then(ms_to_rfc3339) {
@@ -743,7 +729,7 @@ pub fn note_card_html(note: &XhsNote, profile_url: &str) -> String {
         meta.push(rfc3339[..10.min(rfc3339.len())].to_string());
     }
     if let Some(likes) = &note.liked_count {
-        meta.push(format!("♥ {}", escape_html_text(likes)));
+        meta.push(format!("♥ {}", escape_html(likes)));
     }
     if note.kind.as_deref() == Some("video") {
         meta.push("▶".into());
@@ -751,13 +737,13 @@ pub fn note_card_html(note: &XhsNote, profile_url: &str) -> String {
     if !meta.is_empty() {
         html.push_str(&format!(
             "<p class=\"x-xhs-card-meta\">{}</p>",
-            escape_html_text(&meta.join(" · "))
+            escape_html(&meta.join(" · "))
         ));
     }
     html.push_str(&format!(
         "<p class=\"x-xhs-card-link\"><a href=\"{}\">{}</a></p></div>",
-        escape_html_text(profile_url),
-        escape_html_text(profile_url)
+        escape_html(profile_url),
+        escape_html(profile_url)
     ));
     html
 }
@@ -770,18 +756,18 @@ pub fn note_detail_html(detail: &XhsNoteDetailParsed, note_id: &str, token: &str
         if let Some(video) = detail.video_urls.first() {
             html.push_str(&format!(
                 "<p><video controls preload=\"metadata\" poster=\"{}\"><source src=\"{}\" type=\"video/mp4\"></video></p>",
-                escape_html_text(poster),
-                escape_html_text(video)
+                escape_html(poster),
+                escape_html(video)
             ));
         }
     }
     for image in &detail.images {
-        html.push_str(&format!("<p><img src=\"{}\"></p>", escape_html_text(image)));
+        html.push_str(&format!("<p><img src=\"{}\"></p>", escape_html(image)));
     }
     if let Some(desc) = &detail.desc {
         // Plain text with newlines → paragraphs; the sanitizer has the final
         // say on every tag before storage.
-        let body = escape_html_text(desc).replace('\n', "<br>");
+        let body = escape_html(desc).replace('\n', "<br>");
         html.push_str(&format!("<p>{body}</p>"));
     }
     let _ = (note_id, token);
@@ -1318,19 +1304,13 @@ impl XhsState {
     /// Load persisted state. A missing or malformed blob degrades to a fresh
     /// state — the queue is an accelerator, never correctness-critical.
     pub fn load(conn: &Connection) -> XhsState {
-        db::get_setting(conn, Self::SETTING_KEY)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        super::load_json_state(conn, Self::SETTING_KEY)
     }
 
     /// Persist the state back. Failures are swallowed: a lost queue costs
     /// one extra detail fetch attempt on the next refresh, never data.
     pub fn save(&self, conn: &Connection) {
-        if let Ok(json) = serde_json::to_string(self) {
-            let _ = db::set_setting(conn, Self::SETTING_KEY, &json);
-        }
+        super::save_json_state(conn, Self::SETTING_KEY, self);
     }
 
     /// True when the platform-level circuit breaker is currently open.
@@ -1920,7 +1900,7 @@ mod tests {
     fn circuit_breaker_trips_persists_and_recovers() {
         let conn = crate::db::test_conn();
         // Legacy state without circuitBreaker field loads cleanly.
-        db::set_setting(&conn, XhsState::SETTING_KEY, r#"{"pending":{}}"#).unwrap();
+        crate::db::set_setting(&conn, XhsState::SETTING_KEY, r#"{"pending":{}}"#).unwrap();
         let mut st = XhsState::load(&conn);
         assert!(!st.is_circuit_open());
 
