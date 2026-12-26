@@ -229,38 +229,53 @@ pub fn sanitize_profile_input(input: &str) -> Option<String> {
 /// Extract the `window.__INITIAL_STATE__={…}` object literal from the SSR
 /// HTML and normalize it into parseable JSON (pure).
 ///
-/// The literal is *not* JSON: it contains bare `undefined` values and empty
-/// `new Map([])` literals. The scanner walks the text with string-literal
+/// The literal is *not* JSON: it can embed bare `undefined`, `void 0`, `NaN`,
+/// `Infinity`/`-Infinity`, `new Map(...)` / `new Set(...)` / `new Date(...)` /
+/// `new RegExp(...)` expressions, and `function(...) { ... }` literals (Vue
+/// reactive serialization). The scanner walks the text with string-literal
 /// awareness (escapes included), finds the balanced end of the object, and
-/// rewrites the two foreign productions to `null` — but only outside string
+/// rewrites those non-JSON productions to `null` — but only outside string
 /// literals, never inside them.
 pub fn extract_initial_state(html: &str) -> Option<String> {
-    const MARKER: &str = "window.__INITIAL_STATE__=";
-    let start = html.find(MARKER)? + MARKER.len();
-    let rest = &html[start..];
-    // The literal opens with `{` (possibly after whitespace).
-    let open_rel = rest.find('{')?;
-    let body = &rest[open_rel..];
+    const MARKER: &str = "window.__INITIAL_STATE__";
+    let mut search_from = 0;
+    let body = loop {
+        let rel = html[search_from..].find(MARKER)?;
+        let after_marker = search_from + rel + MARKER.len();
+        let rest = html[after_marker..].trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            // Skip equality comparisons (`==` / `===`).
+            if !after_eq.starts_with('=') {
+                let after_ws = after_eq.trim_start();
+                if after_ws.starts_with('{') {
+                    break after_ws;
+                }
+            }
+        }
+        search_from = after_marker;
+    };
 
     // String-aware scan: track depth, find the closing brace of the object.
+    // ASCII quote/brace/backslash bytes never appear inside multi-byte UTF-8
+    // sequences, so byte scanning is safe for CJK content.
     let bytes = body.as_bytes();
     let mut depth: i32 = 0;
-    let mut in_string = false;
+    let mut quote: Option<u8> = None;
     let mut escaped = false;
     let mut end = None;
     for (i, &b) in bytes.iter().enumerate() {
-        if in_string {
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+            } else if b == q {
+                quote = None;
             }
             continue;
         }
         match b {
-            b'"' => in_string = true,
+            b'"' | b'\'' | b'`' => quote = Some(b),
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
@@ -276,12 +291,204 @@ pub fn extract_initial_state(html: &str) -> Option<String> {
     Some(normalize_state_literal(literal))
 }
 
-/// Rewrite bare `undefined` and empty `new Map([])` occurrences to `null`,
-/// skipping anything inside string literals (pure).
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
+}
+
+fn starts_with_keyword(input: &str, keyword: &str) -> bool {
+    input
+        .strip_prefix(keyword)
+        .is_some_and(|after| !after.starts_with(is_ident_char))
+}
+
+/// Skip a balanced delimited group (`(...)` or `{...}`) starting at byte 0 of
+/// `input`, ignoring delimiters inside `"..."`, `'...'`, or `` `...` ``
+/// strings. Returns the byte length consumed on success.
+fn skip_balanced(input: &str, open: char, close: char) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx + ch.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// Skip a single quoted string literal starting at byte 0 of `input`.
+fn skip_quoted(input: &str) -> Option<usize> {
+    let mut chars = input.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '"' && quote != '\'' && quote != '`' {
+        return None;
+    }
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(idx + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// Match `new <Constructor>(...)` (or bare `new <Constructor>`), including
+/// nested constructor calls such as `new Map([["k", new Map(...)]])`.
+fn consume_new_expr(input: &str) -> Option<usize> {
+    if !starts_with_keyword(input, "new") {
+        return None;
+    }
+    let mut pos = "new".len();
+    let ws_len = input[pos..].len() - input[pos..].trim_start().len();
+    if ws_len == 0 {
+        return None;
+    }
+    pos += ws_len;
+
+    let ctor_start = input[pos..].chars().next()?;
+    if !is_ident_start(ctor_start) {
+        return None;
+    }
+    while let Some(ch) = input[pos..].chars().next() {
+        if is_ident_char(ch) || ch == '.' {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let after_ctor_ws = pos + (input[pos..].len() - input[pos..].trim_start().len());
+    if input[after_ctor_ws..].starts_with('(') {
+        let group_len = skip_balanced(&input[after_ctor_ws..], '(', ')')?;
+        return Some(after_ctor_ws + group_len);
+    }
+    Some(pos)
+}
+
+/// Match `function [name](...) { ... }` or `async function [name](...) { ... }`.
+fn consume_function_expr(input: &str) -> Option<usize> {
+    let mut pos = 0;
+    if starts_with_keyword(input, "async") {
+        pos += "async".len();
+        let ws_len = input[pos..].len() - input[pos..].trim_start().len();
+        if ws_len == 0 {
+            return None;
+        }
+        pos += ws_len;
+    }
+    if !starts_with_keyword(&input[pos..], "function") {
+        return None;
+    }
+    pos += "function".len();
+    pos += input[pos..].len() - input[pos..].trim_start().len();
+
+    // Optional generator `*`.
+    if input[pos..].starts_with('*') {
+        pos += 1;
+        pos += input[pos..].len() - input[pos..].trim_start().len();
+    }
+
+    // Optional function name.
+    if input[pos..].chars().next().is_some_and(is_ident_start) {
+        while let Some(ch) = input[pos..].chars().next() {
+            if is_ident_char(ch) {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        pos += input[pos..].len() - input[pos..].trim_start().len();
+    }
+
+    if !input[pos..].starts_with('(') {
+        return None;
+    }
+    pos += skip_balanced(&input[pos..], '(', ')')?;
+    pos += input[pos..].len() - input[pos..].trim_start().len();
+
+    if !input[pos..].starts_with('{') {
+        return None;
+    }
+    pos += skip_balanced(&input[pos..], '{', '}')?;
+    Some(pos)
+}
+
+/// Match `void 0`, `void(0)`, or `void <literal/ident>`.
+fn consume_void_expr(input: &str) -> Option<usize> {
+    if !starts_with_keyword(input, "void") {
+        return None;
+    }
+    let mut pos = "void".len();
+    let ws_len = input[pos..].len() - input[pos..].trim_start().len();
+    pos += ws_len;
+
+    if input[pos..].starts_with('(') {
+        return Some(pos + skip_balanced(&input[pos..], '(', ')')?);
+    }
+    if input[pos..].starts_with(['"', '\'', '`']) {
+        return Some(pos + skip_quoted(&input[pos..])?);
+    }
+    if ws_len == 0 {
+        return None;
+    }
+    let start = pos;
+    while let Some(ch) = input[pos..].chars().next() {
+        if is_ident_char(ch) {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (pos > start).then_some(pos)
+}
+
+/// Match `-Infinity` (including optional whitespace after `-`).
+fn consume_neg_infinity(input: &str) -> Option<usize> {
+    let after_minus = input.strip_prefix('-')?;
+    let ws_len = after_minus.len() - after_minus.trim_start().len();
+    let rest = &after_minus[ws_len..];
+    starts_with_keyword(rest, "Infinity").then_some(1 + ws_len + "Infinity".len())
+}
+
+/// Rewrite non-JSON JS values (`undefined`, `void 0`, `NaN`, `Infinity`,
+/// `-Infinity`, `new Map(...)` / `new Set(...)` / `new Date(...)` /
+/// `new RegExp(...)`, and `function(...) { ... }`) to `null`, skipping
+/// anything inside string literals (pure).
 fn normalize_state_literal(literal: &str) -> String {
     let mut out = String::with_capacity(literal.len());
     let mut in_string = false;
     let mut escaped = false;
+    let mut prev_is_ident = false;
     let mut rest = literal;
     while !rest.is_empty() {
         let c = rest.chars().next().unwrap();
@@ -297,30 +504,36 @@ fn normalize_state_literal(literal: &str) -> String {
                 escaped = true;
             } else if c == '"' {
                 in_string = false;
+                prev_is_ident = false;
             }
             rest = &rest[advance..];
             continue;
         }
         if c == '"' {
             in_string = true;
+            prev_is_ident = false;
             out.push(c);
             rest = &rest[advance..];
             continue;
         }
-        if rest.starts_with("undefined")
-            && !rest["undefined".len()..]
-                .starts_with(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$')
-        {
-            out.push_str("null");
-            rest = &rest["undefined".len()..];
-            continue;
-        }
-        if rest.starts_with("new Map([])") {
-            out.push_str("null");
-            rest = &rest["new Map([])".len()..];
-            continue;
+        if !prev_is_ident {
+            if let Some(len) = starts_with_keyword(rest, "undefined")
+                .then_some("undefined".len())
+                .or_else(|| starts_with_keyword(rest, "NaN").then_some("NaN".len()))
+                .or_else(|| starts_with_keyword(rest, "Infinity").then_some("Infinity".len()))
+                .or_else(|| consume_neg_infinity(rest))
+                .or_else(|| consume_void_expr(rest))
+                .or_else(|| consume_new_expr(rest))
+                .or_else(|| consume_function_expr(rest))
+            {
+                out.push_str("null");
+                rest = &rest[len..];
+                prev_is_ident = false;
+                continue;
+            }
         }
         out.push(c);
+        prev_is_ident = is_ident_char(c);
         rest = &rest[advance..];
     }
     out
@@ -991,13 +1204,91 @@ try {
   } catch (_) {}
 
   const extracted = await page.evaluate(() => {
+    const serializeState = (root) => {
+      const MAX_DEPTH = 64;
+      const ancestors = new WeakSet();
+      const sanitize = (val, depth) => {
+        if (val === null) return null;
+        if (val === undefined) return undefined;
+        const t = typeof val;
+        if (t === 'boolean' || t === 'string') return val;
+        if (t === 'number') return Number.isFinite(val) ? val : null;
+        if (t === 'bigint') return val.toString();
+        if (t === 'function' || t === 'symbol') return undefined;
+        if (t !== 'object') return null;
+        if (depth >= MAX_DEPTH) return null;
+        if (val instanceof Map || val instanceof Set || val instanceof RegExp) return null;
+        if (val instanceof Date) {
+          try {
+            return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+          } catch (_) {
+            return null;
+          }
+        }
+        if (ancestors.has(val)) return null;
+        ancestors.add(val);
+        try {
+          if (Array.isArray(val)) {
+            const arr = [];
+            for (let i = 0; i < val.length; i += 1) {
+              let item;
+              try {
+                item = val[i];
+              } catch (_) {
+                item = null;
+              }
+              const clean = sanitize(item, depth + 1);
+              arr.push(clean === undefined ? null : clean);
+            }
+            return arr;
+          }
+          let keys;
+          try {
+            keys = Object.keys(val);
+          } catch (_) {
+            return null;
+          }
+          const out = {};
+          for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i];
+            let prop;
+            try {
+              prop = val[k];
+            } catch (_) {
+              continue;
+            }
+            const clean = sanitize(prop, depth + 1);
+            if (clean !== undefined) {
+              out[k] = clean;
+            }
+          }
+          return out;
+        } finally {
+          ancestors.delete(val);
+        }
+      };
+      return JSON.stringify(sanitize(root, 0));
+    };
+
     let stateJson = null;
     try {
-      if (window.__INITIAL_STATE__ && typeof window.__INITIAL_STATE__ === 'object') {
-        stateJson = JSON.stringify(window.__INITIAL_STATE__, (_k, v) => {
-          if (v instanceof Map) return null;
-          return v;
-        });
+      const raw = window.__INITIAL_STATE__;
+      if (raw && typeof raw === 'object') {
+        try {
+          stateJson = serializeState(raw);
+        } catch (_) {
+          const subset = {};
+          for (const key of ['user', 'note']) {
+            try {
+              if (raw[key] !== undefined) {
+                subset[key] = raw[key];
+              }
+            } catch (_) {}
+          }
+          if (Object.keys(subset).length > 0) {
+            stateJson = serializeState(subset);
+          }
+        }
       }
     } catch (_) {
       stateJson = null;
@@ -1566,6 +1857,181 @@ mod tests {
         assert!(v["b"].is_null());
         // `undefined` inside a CJK string stays a literal.
         assert_eq!(v["c"], "undefined未定义");
+    }
+
+    #[test]
+    fn normalizes_non_json_js_constructors_functions_and_special_values() {
+        let html = r#"<script>window.__INITIAL_STATE__ = {
+            "emptyMap": new Map(),
+            "nonEmptyMap": new Map([["k", "v"], ["k2", "has ) paren"]]),
+            "nestedMap": new Map([["outer", new Map([["inner", "val"]])]]),
+            "setVal": new Set([1, 2, "three"]),
+            "dateVal": new Date("2026-12-25T00:00:00Z"),
+            "regexVal": new RegExp("foo\\)bar", "gi"),
+            "fnAnon": function() { return 1; },
+            "fnNamed": function helper(a, b) { const s = "}"; return a + b; },
+            "fnAsync": async function(x) { return x; },
+            "voidZero": void 0,
+            "voidParen": void(0),
+            "nanVal": NaN,
+            "infVal": Infinity,
+            "negInfVal": -Infinity,
+            "undefVal": undefined,
+            "negNum": -42,
+            "ok": "kept"
+        }</script>"#;
+        let json = extract_initial_state(html).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        for key in [
+            "emptyMap",
+            "nonEmptyMap",
+            "nestedMap",
+            "setVal",
+            "dateVal",
+            "regexVal",
+            "fnAnon",
+            "fnNamed",
+            "fnAsync",
+            "voidZero",
+            "voidParen",
+            "nanVal",
+            "infVal",
+            "negInfVal",
+            "undefVal",
+        ] {
+            assert!(v[key].is_null(), "expected {key} to normalize to null");
+        }
+        assert_eq!(v["negNum"], -42);
+        assert_eq!(v["ok"], "kept");
+    }
+
+    #[test]
+    fn normalizer_preserves_strings_and_identifier_boundaries() {
+        let html = r#"<script>if (window.__INITIAL_STATE__) { console.log("skip"); }
+        window.__INITIAL_STATE__ = {
+            "s1": "new Map([[\"k\", \"v\"]]) and undefined and function() { return 1; }",
+            "s2": "中文字符串包含 } 和 \"转义引号\" 以及 NaN Infinity -Infinity void 0",
+            "undefined": undefined,
+            "Infinity": Infinity,
+            "fnWithSingleQuote": function() { return '}'; }
+        };</script>"#;
+        let json = extract_initial_state(html).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v["s1"],
+            r#"new Map([["k", "v"]]) and undefined and function() { return 1; }"#
+        );
+        assert_eq!(
+            v["s2"],
+            "中文字符串包含 } 和 \"转义引号\" 以及 NaN Infinity -Infinity void 0"
+        );
+        assert!(v["undefined"].is_null());
+        assert!(v["Infinity"].is_null());
+        assert!(v["fnWithSingleQuote"].is_null());
+
+        // Identifier boundary: `myundefined` must not be partially rewritten.
+        assert_eq!(
+            normalize_state_literal(r#"{"a":myundefined,"b":undefined}"#),
+            r#"{"a":myundefined,"b":null}"#
+        );
+    }
+
+    #[test]
+    fn end_to_end_profile_and_detail_html_with_non_json_state() {
+        let profile_html = r#"<html><script>window.__INITIAL_STATE__ = {
+            "global": {
+                "cache": new Map([["k", "v"], ["nested", new Map([["a", "b"]])]]),
+                "tags": new Set(["t1", "t2"]),
+                "updatedAt": new Date(1794462771000),
+                "matcher": new RegExp("abc", "i"),
+                "hook": function() { return 1; },
+                "empty": void 0,
+                "score": NaN,
+                "max": Infinity,
+                "min": -Infinity,
+                "missing": undefined
+            },
+            "user": {
+                "userPageData": {
+                    "_rawValue": {
+                        "basicInfo": {
+                            "nickname": "小红书测试博主",
+                            "desc": "包含 new Map([[\"a\",\"b\"]]) 与 undefined 的简介",
+                            "imageb": "https://sns-avatar-qc.xhscdn.com/avatar/test"
+                        }
+                    }
+                },
+                "notes": {
+                    "_rawValue": [[{
+                        "id": "66f00a22000000001e01c0e4",
+                        "xsecToken": "tok123",
+                        "noteCard": {
+                            "displayTitle": "笔记标题含 function() 和 }",
+                            "type": "normal",
+                            "time": 1794462771000,
+                            "cover": {"urlDefault": "https://sns-webpic-qc.xhscdn.com/c1"},
+                            "user": {"nickname": "小红书测试博主"},
+                            "interactInfo": {"likedCount": "88"}
+                        }
+                    }]]
+                }
+            }
+        };</script></html>"#;
+        let profile_json = extract_initial_state(profile_html).unwrap();
+        let page = parse_profile_state(&profile_json).unwrap();
+        assert_eq!(page.profile.nickname, "小红书测试博主");
+        assert_eq!(
+            page.profile.desc.as_deref(),
+            Some("包含 new Map([[\"a\",\"b\"]]) 与 undefined 的简介")
+        );
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.notes[0].title, "笔记标题含 function() 和 }");
+
+        let detail_html = r#"<html><script>window.__INITIAL_STATE__ = {
+            "runtime": {
+                "map": new Map([["id", "66f00a22000000001e01c0e4"]]),
+                "set": new Set([1, 2]),
+                "ts": new Date("2026-12-25"),
+                "cb": function() { return 1; },
+                "v": void 0,
+                "n": NaN,
+                "inf": Infinity,
+                "ninf": -Infinity,
+                "u": undefined
+            },
+            "note": {
+                "firstNoteId": "66f00a22000000001e01c0e4",
+                "noteDetailMap": {
+                    "66f00a22000000001e01c0e4": {
+                        "note": {
+                            "title": "详情页测试",
+                            "desc": "正文含 undefined 和 new Map([])",
+                            "type": "normal",
+                            "time": 1794111111000,
+                            "imageList": [{"urlDefault": "https://sns-webpic-qc.xhscdn.com/img1"}]
+                        }
+                    }
+                }
+            }
+        }</script></html>"#;
+        let detail_json = extract_initial_state(detail_html).unwrap();
+        let detail = parse_note_detail_state(&detail_json, "66f00a22000000001e01c0e4").unwrap();
+        assert_eq!(detail.title.as_deref(), Some("详情页测试"));
+        assert_eq!(
+            detail.desc.as_deref(),
+            Some("正文含 undefined 和 new Map([])")
+        );
+        assert_eq!(detail.images, vec!["https://sns-webpic-qc.xhscdn.com/img1"]);
+    }
+
+    #[test]
+    fn browser_fetch_script_uses_cycle_safe_state_serializer() {
+        let script = XHS_BROWSER_FETCH_SCRIPT;
+        assert!(script.contains("new WeakSet()"));
+        assert!(script.contains("ancestors.delete(val)"));
+        assert!(script.contains("t === 'bigint'"));
+        assert!(script.contains("val instanceof Set"));
+        assert!(script.contains("val instanceof Map"));
     }
 
     /* ── profile state parsing ─────────────────────────────────────── */
