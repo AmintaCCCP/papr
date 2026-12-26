@@ -193,12 +193,29 @@ pub async fn refresh_all(
 
     // Background scheduler with nothing due this cycle: bow out before the
     // heavier tail (sync, notifications, tray) so an idle tick is genuinely idle.
-    if !summary.ran {
+    // The maintenance tail still runs once per global refresh interval even when
+    // adaptive intervals leave every feed idle, so low-frequency feeds cannot
+    // starve sync, prefetch, or cache pruning.
+    if !summary.ran && !summary.maintenance_due {
         return Ok(0);
     }
 
+    // Stamp the maintenance run so the next idle cycle waits a full global
+    // interval before running the tail again.
+    let maintenance_now = chrono::Utc::now().timestamp();
+    let _ = state
+        .db
+        .write(move |conn| {
+            let _ = db::set_setting(
+                conn,
+                refresh::MAINTENANCE_LAST_RUN_KEY,
+                &maintenance_now.to_string(),
+            );
+        })
+        .await;
+
     // A cycle that tripped the Xiaohongshu breaker always ran, so reporting
-    // it after the idle exit is enough — an idle tick never pays for it.
+    // it after the idle exit is enough — a truly idle tick never pays for it.
     crate::platform_auth::emit_xhs_status_if_newly_tripped(app, &state, xhs_circuit_before).await;
 
     let total_new = summary.new_articles;
