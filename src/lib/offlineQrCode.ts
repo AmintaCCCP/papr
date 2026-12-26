@@ -14,6 +14,8 @@ export interface QrSvgOptions {
   quietZone?: number;
   fg?: string;
   bg?: string;
+  /** When true, throw instead of truncating payloads larger than 213 UTF-8 bytes. */
+  strict?: boolean;
 }
 
 export interface QrCanvasOptions {
@@ -641,7 +643,12 @@ export function renderQrSvg(text: string, options: QrSvgOptions = {}): string {
     quietZone = 4,
     fg = DEFAULT_QR_FG,
     bg = DEFAULT_QR_BG,
+    strict = false,
   } = options;
+  const maxCapacity = VERSION_SPECS_M[VERSION_SPECS_M.length - 1].byteCapacity;
+  if (strict && new TextEncoder().encode(text ?? "").length > maxCapacity) {
+    throw new Error(`QR payload too long (max ${maxCapacity} UTF-8 bytes)`);
+  }
   const qz = Math.max(0, Math.floor(quietZone));
   const { size: matrixSize, modules } = generateQrMatrix(text);
   const total = matrixSize + qz * 2;

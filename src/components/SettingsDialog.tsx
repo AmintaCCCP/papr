@@ -3666,7 +3666,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const qrDataUrl = useMemo(() => {
     if (!accessUrl) return "";
     try {
-      return renderQrSvgDataUrl(accessUrl, { size: 156 });
+      return renderQrSvgDataUrl(accessUrl, { size: 156, strict: true });
     } catch {
       return "";
     }

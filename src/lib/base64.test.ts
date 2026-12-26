@@ -48,4 +48,9 @@ describe("base64 utilities", () => {
       spy.mockRestore();
     }
   });
+
+  it("throws on malformed base64 input", () => {
+    expect(() => base64ToBytes("not-valid-base64!!!")).toThrow();
+    expect(() => decodeBase64ToBlobUrl("!!!", "audio/mpeg")).toThrow();
+  });
 });
