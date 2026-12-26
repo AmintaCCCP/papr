@@ -30,6 +30,9 @@ import type {
   DedupCleanupResult,
   DedupDigestStats,
   DedupEvent,
+  DiagnosticExportFormat,
+  DiagnosticExportResult,
+  DiagnosticSummary,
   DiscoveryResult,
   EmbeddingIndexStatus,
   Feed,
@@ -196,7 +199,7 @@ export const getYoutubeAuthStatus = () =>
   invoke<boolean>("get_youtube_auth_status");
 
 // ── unified platform auth (Xiaohongshu / YouTube) ──
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
@@ -1609,3 +1612,30 @@ export const subscribeStarterPack = (
     packId,
     folderId,
   });
+
+// ── Diagnostics & Log Export ──
+/** Fetch a lightweight redacted diagnostic overview for UI preview. */
+export const getDiagnosticSummary = (): Promise<DiagnosticSummary> => {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Diagnostic summary is only available in the desktop app."),
+    );
+  }
+  return invoke<DiagnosticSummary>("get_diagnostic_summary");
+};
+
+/** Generate a strictly redacted diagnostic report in `"json"` or `"txt"` format.
+ *  Callers persisting to disk pass `content` and `suggestedFilename` to
+ *  `saveTextFile` (`save_text_file`), which owns destination selection. */
+export const exportDiagnosticReport = (
+  format: DiagnosticExportFormat,
+): Promise<DiagnosticExportResult> => {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Diagnostic export is only available in the desktop app."),
+    );
+  }
+  return invoke<DiagnosticExportResult>("export_diagnostic_report", {
+    format,
+  });
+};

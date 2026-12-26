@@ -1504,6 +1504,48 @@ export interface XiaohongshuAuthChangedPayload {
   circuitOpen: boolean;
 }
 
+/** Application and runtime environment metadata (mirrors
+ *  `papr_core::diagnostics::DiagnosticAppInfo` — serialized in `snake_case`). */
+export interface DiagnosticAppInfo {
+  name: string;
+  version: string;
+  os: string;
+  arch: string;
+  target_family: string;
+  build_mode: string;
+}
+
+/** Lightweight redacted diagnostic overview returned by `get_diagnostic_summary`
+ *  (mirrors `papr_core::diagnostics::DiagnosticSummary` in `camelCase`). */
+export interface DiagnosticSummary {
+  schemaVersion: number;
+  generatedAt: string;
+  app: DiagnosticAppInfo;
+  totalFeeds: number;
+  failingFeeds: number;
+  autoPausedFeeds: number;
+  errorClassCounts: Record<string, number>;
+  recentFetchFailures: number;
+  recentPipelineErrors: number;
+  recentRuntimeWarnings: number;
+  recentRuntimeErrors: number;
+  bufferedEvents: number;
+  droppedEvents: number;
+}
+
+/** Supported export formats for diagnostic bundles. */
+export type DiagnosticExportFormat = "json" | "txt";
+
+/** Result returned by `export_diagnostic_report`
+ *  (mirrors `papr_core::diagnostics::DiagnosticExportResult` in `camelCase`). */
+export interface DiagnosticExportResult {
+  format: DiagnosticExportFormat | string;
+  suggestedFilename: string;
+  content: string;
+  byteLen: number;
+  writtenPath?: string | null;
+}
+
 export type {
   ArticleInfoCardAspect,
   ArticleInfoCardColumn,

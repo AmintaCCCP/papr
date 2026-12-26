@@ -764,7 +764,7 @@
       "integrations": "把文章保存到常用服务",
       "shortcuts": "键盘快捷键",
       "notifications": "新文章提醒与角标",
-      "advanced": "缓存、网络与存储",
+      "advanced": "缓存、网络、存储与诊断日志",
       "about": "版本信息与致谢",
       "parsers": "内置解析器与凭据",
       "ai": "云端或本地模型、任务级路由与月度费用护栏",
@@ -2764,5 +2764,43 @@
       "resetBreaker": "解除熔断",
       "openSettings": "前往设置"
     }
+  },
+  "diagnostics": {
+    "title": "诊断日志导出",
+    "desc": "导出脱敏后的运行摘要、订阅源健康状态与近期错误日志，便于排查问题或反馈 Bug。",
+    "summaryTitle": "当前诊断摘要",
+    "refreshSummary": "刷新摘要",
+    "refreshing": "刷新中…",
+    "summaryLoading": "正在加载诊断摘要…",
+    "summaryUnavailable": "当前环境暂无法读取诊断摘要",
+    "summaryRefreshFailed": "刷新诊断摘要失败（当前仍显示上次加载的数据）",
+    "desktopOnly": "诊断日志与摘要仅在桌面应用中可用。",
+    "metrics": {
+      "feeds": "订阅源",
+      "failingCount": "{{count}} 异常",
+      "autoPausedCount": "{{count}} 自动暂停",
+      "fetchFailures": "近期抓取失败",
+      "pipelineErrorsCount": "管线错误 {{count}}",
+      "runtimeLogs": "运行时警告 / 错误",
+      "runtimeWarnErr": "WARN / ERROR",
+      "bufferedEvents": "缓冲诊断事件",
+      "droppedCount": "已丢弃 {{count}} 条",
+      "noDropped": "无丢弃事件"
+    },
+    "formatLabel": "导出格式",
+    "formatJson": "JSON",
+    "formatTxt": "TXT",
+    "formatJsonHint": "结构化 JSON 格式，适合程序解析或交由 AI 辅助排查。",
+    "formatTxtHint": "纯文本格式，便于直接阅读或附在 GitHub Issue 中提交。",
+    "exportLabel": "一键导出诊断包",
+    "exportDesc": "生成并保存完整的脱敏诊断报告。",
+    "exportButton": "导出诊断日志",
+    "exporting": "导出中…",
+    "quickExportButton": "导出诊断日志",
+    "quickExportTitle": "导出脱敏 JSON 诊断包用于排查订阅源异常",
+    "privacyNotice": "隐私保护：导出的诊断包会自动脱敏 API Key、Token、Cookie、代理密码及本机敏感路径，可安心分享排查。",
+    "exportSuccess": "诊断日志已保存：{{target}}（{{size}}）",
+    "exportSavedSuggested": "诊断日志已保存（建议文件名：{{target}}，{{size}}）",
+    "exportFailed": "导出诊断日志失败：{{error}}"
   }
 }
