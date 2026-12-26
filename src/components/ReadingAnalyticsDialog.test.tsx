@@ -85,4 +85,44 @@ describe("ReadingAnalyticsDialog", () => {
       expect(clearSpy).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("distinguishes load errors from empty state and supports retry", async () => {
+    const getSpy = vi
+      .spyOn(api, "getReadingAnalytics")
+      .mockRejectedValueOnce(new Error("SQLite busy"))
+      .mockResolvedValueOnce({
+        windowDays: 30,
+        totalDurationSecs: 1800,
+        readingDurationSecs: 1800,
+        audioDurationSecs: 0,
+        ttsDurationSecs: 0,
+        completedCount: 2,
+        sessionCount: 3,
+        mediaBreakdown: [
+          { sourceType: "rss", durationSecs: 1800, sessionCount: 3 },
+        ],
+        topSources: [],
+        hourlyBuckets: Array.from({ length: 24 }, (_, hour) => ({
+          hour,
+          durationSecs: 0,
+        })),
+      });
+
+    renderDialog();
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(
+      screen.getByText(
+        /Failed to load reading analytics|加载阅读统计失败|読書統計の読み込みに失敗しました/,
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Retry|重试|再試行/ }));
+    await waitFor(() => {
+      expect(screen.getByText("30m")).toBeTruthy();
+    });
+    expect(getSpy).toHaveBeenCalledTimes(2);
+  });
 });

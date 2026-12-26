@@ -2826,6 +2826,9 @@
     "emptyTitle": "No reading sessions yet",
     "emptyDesc": "Open articles or play podcasts to build your local reading ledger.",
     "emptyPausedDesc": "Tracking is currently paused. Turn tracking back on below to record new sessions.",
+    "loadErrorTitle": "Failed to load reading analytics",
+    "loadErrorDesc": "Could not read your local reading statistics. Please try again.",
+    "retry": "Retry",
     "pauseTracking": "Pause tracking",
     "clearHistory": "Clear history",
     "confirmClear": "Confirm clear",
@@ -2849,7 +2852,7 @@
   },
   "localDocs": {
     "tabTitle": "Local Files",
-    "hint": "Import Markdown (.md), plain text (.txt), EPUB (.epub), or PDF (.pdf) documents up to 50 MB into your Local Library.",
+    "hint": "Import Markdown (.md), plain text (.txt), EPUB (.epub), or PDF (.pdf) documents up to 50 MB into your Local Library. Text and structure are extracted and sanitized for reading; embedded images and complex styles may be simplified or omitted.",
     "chooseFiles": "Choose files…",
     "importing": "Importing…",
     "dropHint": "You can also drag and drop supported files anywhere onto the Papr window.",

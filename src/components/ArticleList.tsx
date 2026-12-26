@@ -1929,6 +1929,7 @@ function ArticleList({ onToast }: Props) {
                   <button
                     type="button"
                     className={`list-meta-btn ${effectiveViewMode !== "list" ? "on" : ""}`}
+                    aria-pressed={effectiveViewMode !== "list"}
                     onClick={() => {
                       const nextMode =
                         effectiveViewMode === "list"
@@ -1954,10 +1955,22 @@ function ArticleList({ onToast }: Props) {
                           ? t("settings.appearance.listStyleCard")
                           : t("settings.appearance.listStyleList")
                     }`}
-                    aria-label={t("settings.appearance.listStyle")}
+                    aria-label={`${t("settings.appearance.listStyle")} (${
+                      effectiveViewMode === "gallery"
+                        ? t("settings.appearance.listStyleGallery")
+                        : effectiveViewMode === "card"
+                          ? t("settings.appearance.listStyleCard")
+                          : t("settings.appearance.listStyleList")
+                    })`}
                   >
                     <Icon
-                      name={effectiveViewMode === "gallery" ? "grid" : "list"}
+                      name={
+                        effectiveViewMode === "gallery"
+                          ? "grid"
+                          : effectiveViewMode === "card"
+                            ? "image"
+                            : "list"
+                      }
                       size={12}
                     />
                   </button>
@@ -2611,12 +2624,12 @@ export function resetRecoveredThumbCache() {
   recoveredThumbCache.clear();
 }
 
-/** Card-view thumbnail: the article image, or nothing. When a card has no
- *  usable image — none supplied and none extractable from the body, or both
- *  the direct load and the backend disk-cache/Referer fallback fail — the card
- *  renders without a thumbnail rather than showing a generic placeholder. */
-export function CardThumb({ article }: { article: ArticleSummary }) {
-  const imageUrl = article.imageUrl;
+/** Shared thumbnail loader with `recoveredThumbCache` + `api.fetchImage`
+ *  hotlink/disk-cache fallback used by both `CardThumb` and `ArticleGalleryCard`. */
+function useRecoveredThumb(
+  imageUrl: string | null,
+  articleUrl: string | null,
+): { src: string | null; onError: () => void } {
   const [recovered, setRecovered] = useState<{
     url: string;
     src: string;
@@ -2638,13 +2651,15 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
     setRecovered(imageUrl && cached ? { url: imageUrl, src: cached } : null);
   }, [imageUrl]);
 
-  if (!imageUrl || broken) return null;
+  if (!imageUrl || broken) {
+    return { src: null, onError: () => {} };
+  }
 
   // Ignore a recovered image belonging to the previous recycled row.
   const recoveredSrc = recovered?.url === imageUrl ? recovered.src : null;
   const src = recoveredSrc ?? imageUrl;
 
-  const handleError = () => {
+  const onError = () => {
     // If a recovered data: URL itself failed to decode, or we already tried
     // backend recovery for this URL, give up cleanly.
     if (
@@ -2658,7 +2673,7 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
     retriedUrlRef.current = imageUrl;
     const targetUrl = imageUrl;
     api
-      .fetchImage(targetUrl, article.url)
+      .fetchImage(targetUrl, articleUrl)
       .then((buf) => {
         const dataUrl = imageDataUrl(targetUrl, buf);
         rememberRecoveredThumb(targetUrl, dataUrl);
@@ -2673,13 +2688,24 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
       });
   };
 
+  return { src, onError };
+}
+
+/** Card-view thumbnail: the article image, or nothing. When a card has no
+ *  usable image — none supplied and none extractable from the body, or both
+ *  the direct load and the backend disk-cache/Referer fallback fail — the card
+ *  renders without a thumbnail rather than showing a generic placeholder. */
+export function CardThumb({ article }: { article: ArticleSummary }) {
+  const { src, onError } = useRecoveredThumb(article.imageUrl, article.url);
+  if (!src) return null;
+
   return (
     <div className="art-thumb">
       <img
         src={src}
         alt=""
         loading="lazy"
-        onError={handleError}
+        onError={onError}
         style={{
           position: "absolute",
           inset: 0,
@@ -3112,7 +3138,7 @@ const ArticleListRow = memo(function ArticleListRow({
   );
 });
 
-const ArticleGalleryCard = memo(function ArticleGalleryCard({
+export const ArticleGalleryCard = memo(function ArticleGalleryCard({
   article: a,
   feed,
   selected,
@@ -3133,9 +3159,20 @@ const ArticleGalleryCard = memo(function ArticleGalleryCard({
   onHover: (a: ArticleSummary, e: React.MouseEvent) => void;
   onLeaveHover: () => void;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const src = !imgFailed && a.imageUrl ? a.imageUrl : null;
-  const sourceLabel = feed?.title || a.feedTitle || "";
+  const { t } = useTranslation();
+  const { src, onError } = useRecoveredThumb(a.imageUrl, a.url);
+  const sourceLabel =
+    feed?.sourceType === "local_document" &&
+    (feed.title === "Local Library" ||
+      feed.title === "本地文档库" ||
+      feed.title === "ローカルライブラリ")
+      ? t("analytics.sourceLocalDocument")
+      : feed?.sourceType === "web_clip" &&
+          (feed.title === "Saved Web Pages" ||
+            feed.title === "网页剪藏" ||
+            feed.title === "ウェブクリッパー")
+        ? t("analytics.sourceWebClip")
+        : feed?.title || a.feedTitle || "";
 
   return (
     // biome-ignore lint/a11y/useFocusableInteractive: listbox manages focus via aria-activedescendant
@@ -3159,7 +3196,7 @@ const ArticleGalleryCard = memo(function ArticleGalleryCard({
             src={src}
             alt=""
             loading="lazy"
-            onError={() => setImgFailed(true)}
+            onError={onError}
           />
         ) : (
           <div className="art-gallery-typo">

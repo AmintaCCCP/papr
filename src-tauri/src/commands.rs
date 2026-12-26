@@ -2318,7 +2318,8 @@ pub async fn import_local_documents(
                 let id = state
                     .db
                     .write(move |conn| {
-                        db::ensure_local_library_feed(conn, folder_id, "Local Library")
+                        let title = localized_local_library_title(conn);
+                        db::ensure_local_library_feed(conn, folder_id, title)
                     })
                     .await?;
                 feed_id_cache = Some(id);
@@ -2481,6 +2482,55 @@ pub async fn open_local_document_file(
 
 // ── Web Clipping command ─────────────────────────────────────────────────
 
+fn localized_local_library_title(conn: &rusqlite::Connection) -> &'static str {
+    let lang = db::get_setting(conn, "language")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lang.starts_with("zh") {
+        "本地文档库"
+    } else if lang.starts_with("ja") {
+        "ローカルライブラリ"
+    } else {
+        "Local Library"
+    }
+}
+
+fn localized_web_clip_title(conn: &rusqlite::Connection) -> &'static str {
+    let lang = db::get_setting(conn, "language")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lang.starts_with("zh") {
+        "网页剪藏"
+    } else if lang.starts_with("ja") {
+        "ウェブクリッパー"
+    } else {
+        "Saved Web Pages"
+    }
+}
+
+fn is_tracking_query_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "igshid"
+                | "mc_cid"
+                | "mc_eid"
+                | "ref_src"
+                | "ref_url"
+                | "spm"
+                | "yclid"
+        )
+}
+
 fn normalize_clip_url(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2494,6 +2544,38 @@ fn normalize_clip_url(raw: &str) -> AppResult<String> {
         ));
     }
     parsed.set_fragment(None);
+
+    // Strip common analytics/tracking query parameters while preserving meaningful ones.
+    if parsed.query().is_some() {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !is_tracking_query_param(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in kept {
+                serializer.append_pair(&k, &v);
+            }
+            let encoded = serializer.finish();
+            parsed.set_query(Some(&encoded));
+        }
+    }
+
+    // Normalize trailing slashes on non-root paths so `/post/` and `/post` deduplicate.
+    let path = parsed.path().to_string();
+    if path.len() > 1 && path.ends_with('/') {
+        let trimmed_path = path.trim_end_matches('/');
+        let next_path = if trimmed_path.is_empty() {
+            "/"
+        } else {
+            trimmed_path
+        };
+        parsed.set_path(next_path);
+    }
+
     Ok(parsed.to_string())
 }
 
@@ -2526,7 +2608,8 @@ pub async fn clip_url(
     let (article_id, already_existed) = state
         .db
         .write(move |conn| {
-            let feed_id = db::ensure_web_clip_feed(conn, "Saved Web Pages")?;
+            let title = localized_web_clip_title(conn);
+            let feed_id = db::ensure_web_clip_feed(conn, title)?;
             db::upsert_web_clip_article(conn, feed_id, &url_for_db, &clipped)
         })
         .await?;
@@ -12162,5 +12245,24 @@ mod tests {
         assert!(non_local_err.to_string().contains("not a local document"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_clip_url_strips_trailing_slash_fragments_and_tracking_params() {
+        assert_eq!(
+            normalize_clip_url("https://example.com/posts/hello/?utm_source=x&utm_medium=social&id=42&fbclid=abc#section")
+                .unwrap(),
+            "https://example.com/posts/hello?id=42"
+        );
+        assert_eq!(
+            normalize_clip_url("https://example.com/posts/hello/?utm_campaign=launch").unwrap(),
+            "https://example.com/posts/hello"
+        );
+        assert_eq!(
+            normalize_clip_url("https://example.com/").unwrap(),
+            "https://example.com/"
+        );
+        assert!(normalize_clip_url("file:///etc/passwd").is_err());
+        assert!(normalize_clip_url("   ").is_err());
     }
 }

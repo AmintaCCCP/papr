@@ -225,6 +225,22 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
 
             {analyticsQuery.isLoading ? (
               <ListSkeleton rows={4} />
+            ) : analyticsQuery.isError ? (
+              <div className="reading-analytics-empty" role="alert">
+                <p className="reading-analytics-empty-title">
+                  {t("analytics.loadErrorTitle")}
+                </p>
+                <p className="reading-analytics-empty-desc">
+                  {t("analytics.loadErrorDesc")}
+                </p>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => void analyticsQuery.refetch()}
+                >
+                  {t("analytics.retry")}
+                </button>
+              </div>
             ) : !data || data.totalDurationSecs === 0 ? (
               <div className="reading-analytics-empty">
                 <p className="reading-analytics-empty-title">
@@ -318,30 +334,40 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                       {t("analytics.topSources")}
                     </h3>
                     <div className="reading-analytics-bars">
-                      {data.topSources.map((src) => (
-                        <div
-                          key={src.feedId}
-                          className="reading-analytics-bar-row"
-                        >
-                          <span
-                            className="reading-analytics-bar-name"
-                            title={src.feedTitle}
+                      {data.topSources.map((src) => {
+                        const displaySourceTitle =
+                          src.sourceType === "local_document" &&
+                          src.feedTitle === "Local Library"
+                            ? t("analytics.sourceLocalDocument")
+                            : src.sourceType === "web_clip" &&
+                                src.feedTitle === "Saved Web Pages"
+                              ? t("analytics.sourceWebClip")
+                              : src.feedTitle;
+                        return (
+                          <div
+                            key={src.feedId}
+                            className="reading-analytics-bar-row"
                           >
-                            {src.feedTitle}
-                          </span>
-                          <div className="reading-analytics-bar-track">
-                            <div
-                              className="reading-analytics-bar-fill"
-                              style={{
-                                width: `${Math.max(4, Math.round((src.durationSecs / maxSource) * 100))}%`,
-                              }}
-                            />
+                            <span
+                              className="reading-analytics-bar-name"
+                              title={displaySourceTitle}
+                            >
+                              {displaySourceTitle}
+                            </span>
+                            <div className="reading-analytics-bar-track">
+                              <div
+                                className="reading-analytics-bar-fill"
+                                style={{
+                                  width: `${Math.max(4, Math.round((src.durationSecs / maxSource) * 100))}%`,
+                                }}
+                              />
+                            </div>
+                            <span className="reading-analytics-bar-value">
+                              {formatDurationCompact(src.durationSecs)}
+                            </span>
                           </div>
-                          <span className="reading-analytics-bar-value">
-                            {formatDurationCompact(src.durationSecs)}
-                          </span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </section>
                 )}

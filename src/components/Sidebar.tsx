@@ -1185,7 +1185,17 @@ function Sidebar({
           setDragId(null);
           setDropFolder(null);
         }}
-        onClick={() => select({ kind: "feed", value: f.id }, f.title)}
+        onClick={() =>
+          select(
+            { kind: "feed", value: f.id },
+            f.sourceType === "local_document" &&
+              (f.title === "Local Library" ||
+                f.title === "本地文档库" ||
+                f.title === "ローカルライブラリ")
+              ? t("analytics.sourceLocalDocument")
+              : f.title,
+          )
+        }
         onKeyDown={(e) => {
           if (
             openMenuFromKeyboard(e, (x, y) => ({
@@ -1197,7 +1207,17 @@ function Sidebar({
           ) {
             return;
           }
-          onActivate(() => select({ kind: "feed", value: f.id }, f.title))(e);
+          onActivate(() =>
+            select(
+              { kind: "feed", value: f.id },
+              f.sourceType === "local_document" &&
+                (f.title === "Local Library" ||
+                  f.title === "本地文档库" ||
+                  f.title === "ローカルライブラリ")
+                ? t("analytics.sourceLocalDocument")
+                : f.title,
+            ),
+          )(e);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -1208,11 +1228,34 @@ function Sidebar({
             ? fetchErrorText(f.fetchError, t)
             : f.autoPausedAt
               ? t("feedHealth.autoPaused")
-              : f.title
+              : f.sourceType === "local_document" &&
+                  (f.title === "Local Library" ||
+                    f.title === "本地文档库" ||
+                    f.title === "ローカルライブラリ")
+                ? t("analytics.sourceLocalDocument")
+                : f.title
         }
       >
-        <FeedAvatar title={f.title} faviconUrl={f.faviconUrl} seed={f.id} />
-        <span className="sb-label">{f.title}</span>
+        <FeedAvatar
+          title={
+            f.sourceType === "local_document" &&
+            (f.title === "Local Library" ||
+              f.title === "本地文档库" ||
+              f.title === "ローカルライブラリ")
+              ? t("analytics.sourceLocalDocument")
+              : f.title
+          }
+          faviconUrl={f.faviconUrl}
+          seed={f.id}
+        />
+        <span className="sb-label">
+          {f.sourceType === "local_document" &&
+          (f.title === "Local Library" ||
+            f.title === "本地文档库" ||
+            f.title === "ローカルライブラリ")
+            ? t("analytics.sourceLocalDocument")
+            : f.title}
+        </span>
         {(f.fetchError ||
           f.autoPausedAt ||
           (f.consecutiveFailures ?? 0) > 0) && (

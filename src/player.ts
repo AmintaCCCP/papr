@@ -620,13 +620,17 @@ interface ActiveAudioSession {
 }
 
 const AUDIO_FLUSH_INTERVAL_MS = 30_000;
+/** Cap per-tick wall-clock delta so system sleep/wake cannot inflate hours. */
+export const MAX_AUDIO_TICK_MS = 2 * AUDIO_FLUSH_INTERVAL_MS;
 let activeAudioSession: ActiveAudioSession | null = null;
 let audioFlushTimer: ReturnType<typeof setInterval> | null = null;
 
 function flushActiveAudioSession(nowMs = Date.now()): void {
   if (!activeAudioSession) return;
   const { articleId, mediaKind, startedAtMs } = activeAudioSession;
-  const elapsedSecs = Math.floor((nowMs - startedAtMs) / 1000);
+  const rawElapsedMs = Math.max(0, nowMs - startedAtMs);
+  const cappedElapsedMs = Math.min(rawElapsedMs, MAX_AUDIO_TICK_MS);
+  const elapsedSecs = Math.floor(cappedElapsedMs / 1000);
   if (elapsedSecs > 0) {
     flushReadingSession(
       articleId,

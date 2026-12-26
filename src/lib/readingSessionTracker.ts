@@ -22,8 +22,20 @@ export function isReadingAnalyticsTrackingPaused(): boolean {
   }
 }
 
+function persistTrackingPaused(paused: boolean): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(PAUSED_STORAGE_KEY, paused ? "1" : "0");
+    }
+  } catch {
+    // Ignore storage quota / disabled localStorage errors.
+  }
+}
+
 /**
- * Keep tracker pause state in sync without importing store.ts (which pulls in DOM i18n).
+ * Single source of truth for reading analytics pause state (shared by `store.ts`,
+ * `Reader.tsx`, and `player.ts`). Persists to `localStorage` under
+ * `"readingAnalyticsPaused"` and notifies subscribers synchronously.
  *
  * When pausing (`false -> true`), listeners are notified *before* flipping the
  * paused flag so active reading/audio segments can flush their elapsed pre-pause
@@ -41,8 +53,10 @@ export function setReadingAnalyticsTrackingPaused(paused: boolean): void {
       }
     }
     trackingPausedOverride = true;
+    persistTrackingPaused(true);
   } else {
     trackingPausedOverride = false;
+    persistTrackingPaused(false);
     if (prev) {
       for (const fn of pauseListeners) {
         fn(false);

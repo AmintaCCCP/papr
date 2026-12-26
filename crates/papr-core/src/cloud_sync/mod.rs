@@ -615,7 +615,7 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
         let mut stmt = conn.prepare(
             "SELECT f.feed_url, f.site_url, f.title, f.custom_title, f.description,
                     f.favicon_url, f.folder_id, fl.name, f.source_type, f.refresh_interval_min,
-                    f.auto_translate, f.open_mode, f.position,
+                    f.auto_translate, f.open_mode, f.view_mode, f.position,
                     COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', f.created_at), '')
              FROM feeds f
              LEFT JOIN folders fl ON fl.id = f.folder_id
@@ -644,8 +644,9 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
                 refresh_interval_min: r.get(9)?,
                 auto_translate: r.get::<_, i64>(10)? != 0,
                 open_mode: r.get(11)?,
-                position: r.get(12)?,
-                updated_at: r.get(13)?,
+                view_mode: r.get(12)?,
+                position: r.get(13)?,
+                updated_at: r.get(14)?,
                 deleted: false,
             })
         })?;
@@ -676,6 +677,7 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
                 refresh_interval_min: None,
                 auto_translate: false,
                 open_mode: None,
+                view_mode: None,
                 position: 0,
                 updated_at: r.get(1)?,
                 deleted: true,
@@ -1331,8 +1333,8 @@ fn apply_subscriptions(
                      SET site_url = ?1, title = ?2, custom_title = ?3, description = ?4,
                          favicon_url = ?5, folder_id = ?6, source_type = ?7,
                          refresh_interval_min = ?8, auto_translate = ?9, open_mode = ?10,
-                         position = ?11
-                     WHERE id = ?12",
+                         view_mode = ?11, position = ?12
+                     WHERE id = ?13",
                     params![
                         f.site_url,
                         f.title,
@@ -1344,6 +1346,7 @@ fn apply_subscriptions(
                         f.refresh_interval_min,
                         i64::from(f.auto_translate),
                         f.open_mode,
+                        f.view_mode,
                         f.position,
                         id,
                     ],
@@ -1355,8 +1358,8 @@ fn apply_subscriptions(
                     "INSERT INTO feeds(
                         feed_url, site_url, title, custom_title, description, favicon_url,
                         folder_id, source_type, refresh_interval_min, auto_translate,
-                        open_mode, position
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        open_mode, view_mode, position
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         f.feed_url,
                         f.site_url,
@@ -1369,6 +1372,7 @@ fn apply_subscriptions(
                         f.refresh_interval_min,
                         i64::from(f.auto_translate),
                         f.open_mode,
+                        f.view_mode,
                         f.position,
                     ],
                 )?;
@@ -3526,6 +3530,31 @@ mod tests {
         assert_eq!(article_tags.len(), 1);
         assert_eq!(article_tags[0].feed_url, "https://public.example/rss");
 
+        // Verify the v54 triggers never recorded cloud_sync_entity_meta or
+        // cloud_sync_tombstones for local_document or web_clip entities.
+        let leaked_meta_or_tombstones: i64 = db
+            .read(|conn| -> AppResult<i64> {
+                let meta: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cloud_sync_entity_meta
+                      WHERE sync_key LIKE 'papr-internal://%' OR sync_key LIKE '%file://%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let tombs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cloud_sync_tombstones
+                      WHERE record_key LIKE 'papr-internal://%' OR record_key LIKE '%file://%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(meta + tombs)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            leaked_meta_or_tombstones, 0,
+            "v54 triggers must not write entity_meta or tombstones for local_document/web_clip"
+        );
+
         // Verify none of the written sync files contain file:// paths, internal feed URLs, or secret quotes.
         for domain in ALL_DOMAINS {
             let path = sync_dir.join(domain_rel_path(domain));
@@ -3550,5 +3579,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_roundtrips_feed_view_mode() {
+        let dir = TempDir::new().unwrap();
+        let sync_dir = dir.path().join("sync");
+        let db_a = open_test_pool(&dir, "view-mode-a.db");
+        let db_b = open_test_pool(&dir, "view-mode-b.db");
+
+        let (feed_a, _) = seed_basic_article(
+            &db_a,
+            "https://visual.example/rss",
+            "g1",
+            "https://visual.example/1",
+        )
+        .await;
+        db_a.write(move |conn| db::set_feed_view_mode(conn, feed_a, Some("gallery")))
+            .await
+            .unwrap();
+
+        let transport = LocalFolderTransport::new(sync_dir).unwrap();
+        sync_with_transport(&db_a, &transport).await.unwrap();
+        sync_with_transport(&db_b, &transport).await.unwrap();
+
+        let synced_mode: Option<String> = db_b
+            .read(|conn| -> AppResult<Option<String>> {
+                Ok(conn.query_row(
+                    "SELECT view_mode FROM feeds WHERE feed_url = 'https://visual.example/rss'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(synced_mode.as_deref(), Some("gallery"));
     }
 }

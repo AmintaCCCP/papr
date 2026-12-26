@@ -2826,6 +2826,9 @@
     "emptyTitle": "暂无阅读记录",
     "emptyDesc": "打开文章或收听播客后，这里会汇总你的本地阅读统计。",
     "emptyPausedDesc": "当前已暂停记录。在下方恢复记录后即可统计新的阅读会话。",
+    "loadErrorTitle": "加载阅读统计失败",
+    "loadErrorDesc": "无法读取本地阅读统计数据，请稍后重试。",
+    "retry": "重试",
     "pauseTracking": "暂停记录",
     "clearHistory": "清除记录",
     "confirmClear": "确认清除",
@@ -2849,7 +2852,7 @@
   },
   "localDocs": {
     "tabTitle": "本地文档",
-    "hint": "将 Markdown (.md)、纯文本 (.txt)、EPUB (.epub) 或 PDF (.pdf) 文件（最大 50 MB）导入本地文档库。",
+    "hint": "将 Markdown (.md)、纯文本 (.txt)、EPUB (.epub) 或 PDF (.pdf) 文件（最大 50 MB）导入本地文档库。系统会提取并清洗正文与结构用于阅读，内嵌图片与复杂排版样式可能会被简化或省略。",
     "chooseFiles": "选择文件…",
     "importing": "正在导入…",
     "dropHint": "也可以直接将支持的文件拖放到 Papr 窗口中导入。",

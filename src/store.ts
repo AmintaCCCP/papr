@@ -5,7 +5,10 @@
 import { create } from "zustand";
 import * as api from "./api";
 import i18n from "./i18n";
-import { setReadingAnalyticsTrackingPaused } from "./lib/readingSessionTracker";
+import {
+  isReadingAnalyticsTrackingPaused,
+  setReadingAnalyticsTrackingPaused,
+} from "./lib/readingSessionTracker";
 import {
   CHARACTER_SHORTCUTS_MODES,
   type CharacterShortcutsMode,
@@ -962,7 +965,7 @@ export const useUi = create<UiState>((set, get) => ({
     "cozy",
   ),
   viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card", "gallery"], "list"),
-  readingAnalyticsPaused: ls.bool("readingAnalyticsPaused", false),
+  readingAnalyticsPaused: isReadingAnalyticsTrackingPaused(),
   readerFont: loadReaderFont(),
   readerFontCustomized: loadReaderFontCustomized(),
   readerCustomFont: sanitizeCustomFont(
@@ -1282,7 +1285,6 @@ export const useUi = create<UiState>((set, get) => ({
     set({ viewMode });
   },
   setReadingAnalyticsPaused: (readingAnalyticsPaused) => {
-    ls.set("readingAnalyticsPaused", readingAnalyticsPaused ? "1" : "0");
     setReadingAnalyticsTrackingPaused(readingAnalyticsPaused);
     set({ readingAnalyticsPaused });
   },

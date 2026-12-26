@@ -1385,6 +1385,144 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         // v53: per-feed article list layout override (`list`, `card`, `gallery`,
         // or NULL to follow visual-source defaults / global viewMode).
         M::up("ALTER TABLE feeds ADD COLUMN view_mode TEXT;"),
+        // v54:
+        // 1. Dedicated `articles.content_hash` column so local document SHA-256
+        //    deduplication no longer overloads `articles.summary` (and backfill
+        //    any legacy `sha256:` markers out of `summary`).
+        // 2. Normalize any ISO-8601 `T...Z` timestamps in `reading_sessions.started_at`
+        //    to canonical SQLite UTC (`YYYY-MM-DD HH:MM:SS`) so range queries hit
+        //    `idx_reading_sessions_started` directly.
+        // 3. Rebuild cloud_sync triggers to exclude `web_clip` and `local_document`
+        //    alongside `newsletter` and `ai_dedup`, watch `feeds.view_mode` on update,
+        //    and purge any stale meta/tombstones for those local-only sources.
+        M::up(
+            r#"
+            ALTER TABLE articles ADD COLUMN content_hash TEXT;
+
+            UPDATE articles
+               SET content_hash = substr(summary, 8),
+                   summary = NULL
+             WHERE summary LIKE 'sha256:%'
+               AND feed_id IN (SELECT id FROM feeds WHERE source_type = 'local_document');
+
+            UPDATE reading_sessions
+               SET started_at = datetime(started_at)
+             WHERE started_at LIKE '%T%';
+
+            DROP TRIGGER IF EXISTS cloud_sync_feeds_ai;
+            DROP TRIGGER IF EXISTS cloud_sync_feeds_au;
+            DROP TRIGGER IF EXISTS cloud_sync_feeds_ad;
+            DROP TRIGGER IF EXISTS cloud_sync_article_tags_ad;
+            DROP TRIGGER IF EXISTS cloud_sync_highlights_ai;
+            DROP TRIGGER IF EXISTS cloud_sync_highlights_au;
+            DROP TRIGGER IF EXISTS cloud_sync_highlights_ad;
+
+            CREATE TRIGGER cloud_sync_feeds_ai
+            AFTER INSERT ON feeds
+            WHEN new.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('feeds', new.id, new.feed_url, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones WHERE domain = 'feeds' AND record_key = new.feed_url;
+            END;
+
+            CREATE TRIGGER cloud_sync_feeds_au
+            AFTER UPDATE OF title, custom_title, site_url, description, favicon_url, folder_id, refresh_interval_min, auto_translate, open_mode, view_mode, position ON feeds
+            WHEN new.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('feeds', new.id, new.feed_url, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_feeds_ad
+            AFTER DELETE ON feeds
+            WHEN old.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                VALUES ('feeds', old.feed_url, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'feeds' AND local_id = old.id;
+            END;
+
+            CREATE TRIGGER cloud_sync_article_tags_ad
+            AFTER DELETE ON article_tags
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'article_tags',
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || t.name,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                JOIN tags t ON t.id = old.tag_id
+                WHERE a.id = old.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_highlights_ai
+            AFTER INSERT ON highlights
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                SELECT 'highlights',
+                       new.id,
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || new.text_offset || char(31) || new.quote,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = new.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+
+                DELETE FROM cloud_sync_tombstones
+                WHERE domain = 'highlights'
+                  AND record_key = (
+                      SELECT f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || new.text_offset || char(31) || new.quote
+                      FROM articles a
+                      JOIN feeds f ON f.id = a.feed_id
+                      WHERE a.id = new.article_id
+                  );
+            END;
+
+            CREATE TRIGGER cloud_sync_highlights_au
+            AFTER UPDATE OF quote, prefix, suffix, text_offset, color, note ON highlights
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                SELECT 'highlights',
+                       new.id,
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || new.text_offset || char(31) || new.quote,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = new.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_highlights_ad
+            AFTER DELETE ON highlights
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'highlights',
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || old.text_offset || char(31) || old.quote,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = old.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'highlights' AND local_id = old.id;
+            END;
+
+            DELETE FROM cloud_sync_entity_meta
+             WHERE sync_key LIKE 'papr-internal://%'
+                OR sync_key LIKE '%file://%';
+            DELETE FROM cloud_sync_tombstones
+             WHERE record_key LIKE 'papr-internal://%'
+                OR record_key LIKE '%file://%';
+            "#,
+        ),
     ])
 });
 
@@ -2947,7 +3085,7 @@ pub fn bulk_set_feeds_paused(
         let changed = if paused {
             tx.execute(
                 "UPDATE feeds SET refresh_interval_min = ?2
-                 WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip')",
+                 WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip', 'local_document')",
                 params![id, REFRESH_OFF_MINUTES],
             )?
         } else {
@@ -2961,7 +3099,7 @@ pub fn bulk_set_feeds_paused(
                                       WHEN refresh_interval_min >= ?2 THEN NULL
                                       ELSE refresh_interval_min
                                   END
-                 WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip')",
+                 WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip', 'local_document')",
                 params![id, REFRESH_OFF_MINUTES],
             )?
         };
@@ -2985,7 +3123,7 @@ pub fn bulk_move_feeds(
     for &id in feed_ids {
         updated += tx.execute(
             "UPDATE feeds SET folder_id = ?2
-             WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip')",
+             WHERE id = ?1 AND source_type NOT IN ('ai_dedup', 'web_clip', 'local_document')",
             params![id, folder_id],
         )?;
     }
@@ -3066,7 +3204,7 @@ pub fn get_feed_health_summary(
                 ))) AS REAL) AS days_since_activity
          FROM feeds f
          LEFT JOIN folders fo ON fo.id = f.folder_id
-         WHERE f.source_type NOT IN ('ai_dedup', 'web_clip')
+         WHERE f.source_type NOT IN ('ai_dedup', 'web_clip', 'local_document')
          ORDER BY f.consecutive_failures DESC, f.title COLLATE NOCASE ASC",
     )?;
 
@@ -9272,7 +9410,7 @@ pub fn storage_stats(conn: &Connection) -> AppResult<(i64, i64, i64)> {
     let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let articles: i64 = conn.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
     let feeds: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM feeds WHERE source_type NOT IN ('ai_dedup', 'web_clip')",
+        "SELECT COUNT(*) FROM feeds WHERE source_type NOT IN ('ai_dedup', 'web_clip', 'local_document')",
         [],
         |r| r.get(0),
     )?;
@@ -9478,6 +9616,8 @@ pub fn cleanup_old_articles(conn: &Connection, days: i64) -> AppResult<usize> {
         &format!("DELETE FROM articles WHERE {PURGE_WHERE}"),
         params![modifier],
     )?;
+    // Keep the local reading_sessions ledger bounded on the same cleanup cadence.
+    let _ = prune_old_reading_sessions(&tx, READING_SESSION_RETENTION_DAYS)?;
     tx.commit()?;
     Ok(removed)
 }
@@ -10997,7 +11137,7 @@ pub fn record_reading_session(conn: &Connection, input: &ReadingSessionInput) ->
         conn.execute(
             "INSERT INTO reading_sessions
                 (article_id, feed_id, source_type, media_mode, started_at, duration_secs, local_hour)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, COALESCE(datetime(?5), datetime('now')), ?6, ?7)",
             params![
                 input.article_id,
                 feed_id,
@@ -11024,6 +11164,22 @@ pub fn record_reading_session(conn: &Connection, input: &ReadingSessionInput) ->
         )?;
     }
     Ok(true)
+}
+
+/// Default retention window (days) for local `reading_sessions` rows.
+pub const READING_SESSION_RETENTION_DAYS: i64 = 180;
+
+/// Prune `reading_sessions` rows older than `retention_days` (no-op when `<= 0`).
+pub fn prune_old_reading_sessions(conn: &Connection, retention_days: i64) -> AppResult<usize> {
+    if retention_days <= 0 {
+        return Ok(0);
+    }
+    let modifier = format!("-{retention_days} days");
+    let removed = conn.execute(
+        "DELETE FROM reading_sessions WHERE started_at < datetime('now', ?1)",
+        params![modifier],
+    )?;
+    Ok(removed)
 }
 
 /// Minimum cumulative active reading/listening duration (seconds) within the
@@ -11056,7 +11212,7 @@ pub fn get_reading_analytics(
                 COUNT(*)
            FROM reading_sessions rs
           WHERE rs.source_type != 'ai_dedup'
-            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))",
+            AND (?1 IS NULL OR rs.started_at >= datetime('now', ?1))",
         params![modifier],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
@@ -11069,7 +11225,7 @@ pub fn get_reading_analytics(
                  JOIN articles a ON a.id = rs.article_id
                 WHERE rs.source_type != 'ai_dedup'
                   AND a.is_read = 1
-                  AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+                  AND (?1 IS NULL OR rs.started_at >= datetime('now', ?1))
                 GROUP BY rs.article_id
                HAVING SUM(rs.duration_secs) >= ?2
            )",
@@ -11081,7 +11237,7 @@ pub fn get_reading_analytics(
         "SELECT rs.source_type, COALESCE(SUM(rs.duration_secs), 0) AS dur, COUNT(*) AS cnt
            FROM reading_sessions rs
           WHERE rs.source_type != 'ai_dedup'
-            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+            AND (?1 IS NULL OR rs.started_at >= datetime('now', ?1))
           GROUP BY rs.source_type
           ORDER BY dur DESC, rs.source_type ASC",
     )?;
@@ -11105,7 +11261,7 @@ pub fn get_reading_analytics(
            FROM reading_sessions rs
            LEFT JOIN feeds f ON f.id = rs.feed_id
           WHERE rs.source_type != 'ai_dedup'
-            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+            AND (?1 IS NULL OR rs.started_at >= datetime('now', ?1))
           GROUP BY rs.feed_id
           ORDER BY dur DESC, f.title COLLATE NOCASE ASC
           LIMIT 10",
@@ -11128,7 +11284,7 @@ pub fn get_reading_analytics(
         "SELECT rs.local_hour, COALESCE(SUM(rs.duration_secs), 0)
            FROM reading_sessions rs
           WHERE rs.source_type != 'ai_dedup'
-            AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+            AND (?1 IS NULL OR rs.started_at >= datetime('now', ?1))
           GROUP BY rs.local_hour",
     )?;
     let hour_rows = hour_stmt.query_map(params![modifier], |r| {
@@ -11212,23 +11368,23 @@ pub enum LocalDocUpsertStatus {
 
 /// Insert or update a parsed local document in the `Local Library` feed.
 /// Deduplicates by `(feed_id, guid)` (derived from canonical path) and skips
-/// rewrites when the SHA-256 content hash stored in `summary` is unchanged.
+/// rewrites when the SHA-256 `content_hash` is unchanged (leaving `summary`
+/// untouched for normal excerpts / AI summaries).
 pub fn upsert_local_document_article(
     conn: &Connection,
     feed_id: i64,
     doc: &crate::ingestion::local_doc::ParsedLocalDoc,
 ) -> AppResult<(i64, LocalDocUpsertStatus)> {
-    let hash_marker = format!("sha256:{}", doc.content_hash);
     let existing: Option<(i64, Option<String>)> = conn
         .query_row(
-            "SELECT id, summary FROM articles WHERE feed_id = ?1 AND guid = ?2",
+            "SELECT id, content_hash FROM articles WHERE feed_id = ?1 AND guid = ?2",
             params![feed_id, doc.guid],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
 
-    if let Some((article_id, prev_summary)) = existing {
-        if prev_summary.as_deref() == Some(hash_marker.as_str()) {
+    if let Some((article_id, prev_hash)) = existing {
+        if prev_hash.as_deref() == Some(doc.content_hash.as_str()) {
             return Ok((article_id, LocalDocUpsertStatus::Skipped));
         }
         conn.execute(
@@ -11236,7 +11392,7 @@ pub fn upsert_local_document_article(
                 SET url = ?2,
                     title = ?3,
                     author = ?4,
-                    summary = ?5,
+                    content_hash = ?5,
                     content_html = ?6,
                     body_text = ?7,
                     fetched_at = datetime('now')
@@ -11246,7 +11402,7 @@ pub fn upsert_local_document_article(
                 doc.file_url,
                 doc.title,
                 doc.author,
-                hash_marker,
+                doc.content_hash,
                 doc.content_html,
                 doc.body_text,
             ],
@@ -11257,7 +11413,7 @@ pub fn upsert_local_document_article(
 
     conn.execute(
         "INSERT INTO articles
-            (feed_id, guid, url, title, author, summary, content_html, body_text, published_at, fetched_at)
+            (feed_id, guid, url, title, author, content_hash, content_html, body_text, published_at, fetched_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))",
         params![
             feed_id,
@@ -11265,7 +11421,7 @@ pub fn upsert_local_document_article(
             doc.file_url,
             doc.title,
             doc.author,
-            hash_marker,
+            doc.content_hash,
             doc.content_html,
             doc.body_text,
         ],
@@ -11337,17 +11493,22 @@ pub fn upsert_web_clip_article(
 
     if let Some(prev) = existing {
         let article_id = prev.id;
-        let prev_has_body = prev
+        let prev_body_len = prev
             .body_text
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+            .map_or(0, |s| s.trim().chars().count());
+        let incoming_body_len = clipped.body_text.trim().chars().count();
+        let prev_has_body = prev_body_len > 0
             && prev
                 .content_html
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
+        let incoming_is_much_shorter =
+            prev_body_len >= 200 && incoming_body_len < prev_body_len / 2;
         let incoming_is_degraded = clipped.is_fallback_bookmark
-            || clipped.body_text.trim().is_empty()
-            || clipped.content_html.trim().is_empty();
+            || incoming_body_len == 0
+            || clipped.content_html.trim().is_empty()
+            || incoming_is_much_shorter;
 
         if prev_has_body && incoming_is_degraded {
             // Preserve the previously saved full body (and title/author on fallback)
@@ -15427,7 +15588,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -15439,7 +15600,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(53)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(54)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -15451,27 +15612,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 54 {
+            if version == 55 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 54).unwrap();
+                conn.pragma_update(None, "user_version", 55).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 54 {
+            if version == 55 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    54
+                    55
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    53
+                    54
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -26440,5 +26601,231 @@ mod tests {
         assert_eq!(stats.completed_count, 1);
         assert_eq!(stats.session_count, 4);
         assert_eq!(stats.total_duration_secs, 155);
+    }
+
+    #[test]
+    fn local_document_uses_content_hash_not_summary_and_excluded_from_bulk_health_storage() {
+        let (conn, _) = test_db();
+        let local_feed_id = ensure_local_library_feed(&conn, None, "Local Library").unwrap();
+        let folder_id = create_folder(&conn, "Docs").unwrap();
+
+        // Excluded from bulk_set_feeds_paused, bulk_move_feeds, get_feed_health_summary, storage_stats.
+        assert_eq!(
+            bulk_set_feeds_paused(&conn, &[local_feed_id], true).unwrap(),
+            0
+        );
+        assert_eq!(
+            bulk_move_feeds(&conn, &[local_feed_id], Some(folder_id)).unwrap(),
+            0
+        );
+        let health = get_feed_health_summary(&conn, 30, 7, 50).unwrap();
+        assert!(
+            !health.items.iter().any(|i| i.id == local_feed_id),
+            "local_document must be excluded from feed health summary"
+        );
+        let (_, _, feed_count) = storage_stats(&conn).unwrap();
+        assert_eq!(
+            feed_count, 1,
+            "local_document must be excluded from storage_stats feed count"
+        );
+
+        let doc = crate::ingestion::local_doc::ParsedLocalDoc {
+            guid: "local-doc:/tmp/hash-test.md".into(),
+            file_url: "file:///tmp/hash-test.md".into(),
+            canonical_path: "/tmp/hash-test.md".into(),
+            content_hash: "abcdef123456".into(),
+            title: "Hash Test".into(),
+            author: None,
+            content_html: "<p>Body</p>".into(),
+            body_text: "Body".into(),
+            is_scanned_pdf: false,
+        };
+        let (art_id, status) = upsert_local_document_article(&conn, local_feed_id, &doc).unwrap();
+        assert_eq!(status, LocalDocUpsertStatus::Imported);
+
+        // `summary` must remain NULL (not polluted with `sha256:`), while `content_hash` holds the hash.
+        let (summary, content_hash): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT summary, content_hash FROM articles WHERE id = ?1",
+                params![art_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(summary, None);
+        assert_eq!(content_hash.as_deref(), Some("abcdef123456"));
+
+        // Writing an AI summary into `articles.summary` must NOT break re-import skip detection.
+        conn.execute(
+            "UPDATE articles SET summary = 'AI generated summary' WHERE id = ?1",
+            params![art_id],
+        )
+        .unwrap();
+        let (_, status2) = upsert_local_document_article(&conn, local_feed_id, &doc).unwrap();
+        assert_eq!(status2, LocalDocUpsertStatus::Skipped);
+    }
+
+    #[test]
+    fn migration_v54_backfills_local_doc_content_hash_and_normalizes_reading_sessions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 53).unwrap();
+
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title, source_type)
+             VALUES (?1, 'Local Library', 'local_document')",
+            params![LOCAL_LIBRARY_FEED_URL],
+        )
+        .unwrap();
+        let local_feed_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, url, title, summary, body_text)
+             VALUES (?1, 'g-legacy', 'file:///tmp/a.md', 'Legacy', 'sha256:cafebabe', 'text')",
+            params![local_feed_id],
+        )
+        .unwrap();
+        let art_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO reading_sessions(article_id, feed_id, source_type, media_mode, started_at, duration_secs, local_hour)
+             VALUES (?1, ?2, 'local_document', 'reading', '2026-12-20T10:15:30.000Z', 45, 10)",
+            params![art_id, local_feed_id],
+        )
+        .unwrap();
+
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+
+        let (summary, hash): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT summary, content_hash FROM articles WHERE id = ?1",
+                params![art_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(summary, None);
+        assert_eq!(hash.as_deref(), Some("cafebabe"));
+
+        let normalized_ts: String = conn
+            .query_row(
+                "SELECT started_at FROM reading_sessions WHERE article_id = ?1",
+                params![art_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(normalized_ts, "2026-12-20 10:15:30");
+
+        // Stale cloud_sync_entity_meta rows created by pre-v54 triggers must be purged.
+        let stale_meta: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_sync_entity_meta WHERE sync_key LIKE 'papr-internal://%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_meta, 0);
+    }
+
+    #[test]
+    fn reading_analytics_uses_started_at_index_normalizes_iso_and_prunes_old_sessions() {
+        let (conn, art_id) = test_db();
+        // Record a recent session using ISO-8601 UTC format and an old session >180 days ago.
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id: art_id,
+                media_mode: "reading".into(),
+                duration_secs: 60,
+                started_at: Some("2026-12-26T10:00:00.000Z".into()),
+                local_hour: 10,
+            }
+        )
+        .unwrap());
+        let feed_id: i64 = conn
+            .query_row(
+                "SELECT feed_id FROM articles WHERE id = ?1",
+                params![art_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO reading_sessions(article_id, feed_id, source_type, media_mode, started_at, duration_secs, local_hour)
+             VALUES (?1, ?2, 'rss', 'reading', datetime('now', '-200 days'), 90, 9)",
+            params![art_id, feed_id],
+        )
+        .unwrap();
+
+        // Confirm EXPLAIN QUERY PLAN uses `idx_reading_sessions_started` for windowed query.
+        let mut plan_stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*) FROM reading_sessions rs
+                  WHERE rs.source_type != 'ai_dedup'
+                    AND rs.started_at >= datetime('now', '-30 days')",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = plan_stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|line| line.contains("idx_reading_sessions_started")),
+            "expected query plan to use idx_reading_sessions_started, got: {plan_lines:?}"
+        );
+
+        let pruned = prune_old_reading_sessions(&conn, READING_SESSION_RETENTION_DAYS).unwrap();
+        assert_eq!(pruned, 1);
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reading_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn web_clip_reclip_preserves_full_body_against_shorter_degraded_extraction() {
+        let (conn, _) = test_db();
+        let clip_feed_id = ensure_web_clip_feed(&conn, "Saved Web Pages").unwrap();
+        let long_body = "This is a full-length clipped article paragraph. ".repeat(10);
+        let full_page = crate::extraction::ClippedPage {
+            title: "Long Article".into(),
+            byline: Some("Author".into()),
+            content_html: format!("<p>{long_body}</p>"),
+            body_text: long_body.clone(),
+            lead_image: None,
+            is_fallback_bookmark: false,
+        };
+        let (art_id, _) = upsert_web_clip_article(
+            &conn,
+            clip_feed_id,
+            "https://example.com/long-post",
+            &full_page,
+        )
+        .unwrap();
+
+        // Re-clipping with a much shorter paywall/teaser snippet must preserve the full body.
+        let short_degraded = crate::extraction::ClippedPage {
+            title: "Long Article".into(),
+            byline: None,
+            content_html: "<p>Please subscribe to read more.</p>".into(),
+            body_text: "Please subscribe to read more.".into(),
+            lead_image: None,
+            is_fallback_bookmark: false,
+        };
+        upsert_web_clip_article(
+            &conn,
+            clip_feed_id,
+            "https://example.com/long-post",
+            &short_degraded,
+        )
+        .unwrap();
+
+        let saved_body: String = conn
+            .query_row(
+                "SELECT body_text FROM articles WHERE id = ?1",
+                params![art_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_body, long_body);
     }
 }
