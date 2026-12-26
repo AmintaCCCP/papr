@@ -2314,11 +2314,23 @@ pub fn delete_folder(conn: &Connection, id: i64) -> AppResult<()> {
         )
         .optional()?
         .flatten();
+    let child_ids: Vec<i64> = {
+        let mut stmt = tx.prepare("SELECT id FROM folders WHERE parent_id = ?1")?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     tx.execute(
         "UPDATE folders SET parent_id = ?2 WHERE parent_id = ?1",
         params![id, parent_id],
     )?;
     tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+    // The UPDATE trigger only updates direct children's `sync_key`; refresh
+    // each promoted child's subtree so grandchildren get updated keys / old-path
+    // tombstones and feeds inside the promoted subtrees receive a fresh
+    // `updated_at` for LWW cloud sync merge.
+    for child_id in child_ids {
+        refresh_folder_subtree_sync_meta(&tx, child_id)?;
+    }
     tx.commit()?;
     Ok(())
 }

@@ -3091,12 +3091,15 @@ mod tests {
         let dev_a = open_test_pool(&tmp, "a.db");
         let dev_b = open_test_pool(&tmp, "b.db");
 
-        // Device A creates Work/News/Deep and Personal/News with feeds in each.
-        let (work_id, work_news_id, deep_id, personal_id, personal_news_id) = dev_a
+        // Device A creates Work/News/Zebra/Leaf and Personal/News with feeds in each.
+        // Using "Zebra" (sorts after "News") plus grandchild "Leaf" ensures
+        // delete_folder refreshes both promoted grandchild keys and feed timestamps.
+        let (work_id, work_news_id, zebra_id, personal_id, personal_news_id) = dev_a
             .write_mut(|conn| -> AppResult<(i64, i64, i64, i64, i64)> {
                 let work = db::create_folder_with_parent(conn, "Work", None)?;
                 let work_news = db::create_folder_with_parent(conn, "News", Some(work))?;
-                let deep = db::create_folder_with_parent(conn, "Deep", Some(work_news))?;
+                let zebra = db::create_folder_with_parent(conn, "Zebra", Some(work_news))?;
+                let leaf = db::create_folder_with_parent(conn, "Leaf", Some(zebra))?;
                 let personal = db::create_folder_with_parent(conn, "Personal", None)?;
                 let personal_news = db::create_folder_with_parent(conn, "News", Some(personal))?;
                 db::insert_feed(
@@ -3119,14 +3122,23 @@ mod tests {
                 )?;
                 db::insert_feed(
                     conn,
-                    "https://deep.example/rss",
+                    "https://zebra.example/rss",
                     None,
-                    "Deep Feed",
+                    "Zebra Feed",
                     None,
                     crate::models::SourceType::Rss,
-                    Some(deep),
+                    Some(zebra),
                 )?;
-                Ok((work, work_news, deep, personal, personal_news))
+                db::insert_feed(
+                    conn,
+                    "https://leaf.example/rss",
+                    None,
+                    "Leaf Feed",
+                    None,
+                    crate::models::SourceType::Rss,
+                    Some(leaf),
+                )?;
+                Ok((work, work_news, zebra, personal, personal_news))
             })
             .await
             .unwrap();
@@ -3158,8 +3170,12 @@ mod tests {
                     &vec!["Personal", "News"]
                 );
                 assert_eq!(
-                    by_url.get("https://deep.example/rss").unwrap(),
-                    &vec!["Work", "News", "Deep"]
+                    by_url.get("https://zebra.example/rss").unwrap(),
+                    &vec!["Work", "News", "Zebra"]
+                );
+                assert_eq!(
+                    by_url.get("https://leaf.example/rss").unwrap(),
+                    &vec!["Work", "News", "Zebra", "Leaf"]
                 );
                 Ok(())
             })
@@ -3169,7 +3185,8 @@ mod tests {
         // Wait so subsequent mutations have strictly newer timestamps.
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-        // Device A deletes Work/News -> promotes Deep to Work/Deep, preserves Personal/News.
+        // Device A deletes Work/News -> promotes Zebra/Leaf to Work/Zebra/Leaf,
+        // preserves Personal/News, and updates feeds in both Zebra and Leaf.
         dev_a
             .write_mut(move |conn| -> AppResult<()> {
                 db::delete_folder(conn, work_news_id)?;
@@ -3186,16 +3203,39 @@ mod tests {
                 let paths = db::folder_paths_map(conn)?;
                 let all_paths: Vec<Vec<String>> = paths.values().cloned().collect();
                 assert!(all_paths.contains(&vec!["Work".to_string()]));
-                assert!(all_paths.contains(&vec!["Work".to_string(), "Deep".to_string()]));
+                assert!(all_paths.contains(&vec!["Work".to_string(), "Zebra".to_string()]));
+                assert!(all_paths.contains(&vec![
+                    "Work".to_string(),
+                    "Zebra".to_string(),
+                    "Leaf".to_string()
+                ]));
                 assert!(all_paths.contains(&vec!["Personal".to_string(), "News".to_string()]));
                 assert!(!all_paths.contains(&vec!["Work".to_string(), "News".to_string()]));
-                let personal_feed = db::list_feeds(conn)?
-                    .into_iter()
-                    .find(|f| f.feed_url == "https://personal-news.example/rss")
-                    .unwrap();
+                let feeds = db::list_feeds(conn)?;
+                let path_of = |url: &str| {
+                    feeds
+                        .iter()
+                        .find(|f| f.feed_url == url)
+                        .unwrap()
+                        .folder_id
+                        .and_then(|fid| paths.get(&fid))
+                        .cloned()
+                };
                 assert_eq!(
-                    personal_feed.folder_id.and_then(|fid| paths.get(&fid)),
-                    Some(&vec!["Personal".to_string(), "News".to_string()])
+                    path_of("https://personal-news.example/rss"),
+                    Some(vec!["Personal".to_string(), "News".to_string()])
+                );
+                assert_eq!(
+                    path_of("https://zebra.example/rss"),
+                    Some(vec!["Work".to_string(), "Zebra".to_string()])
+                );
+                assert_eq!(
+                    path_of("https://leaf.example/rss"),
+                    Some(vec![
+                        "Work".to_string(),
+                        "Zebra".to_string(),
+                        "Leaf".to_string()
+                    ])
                 );
                 Ok(())
             })
@@ -3204,11 +3244,11 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-        // Device A moves Work/Deep under Personal -> Personal/Deep.
+        // Device A moves Work/Zebra under Personal -> Personal/Zebra/Leaf.
         dev_a
             .write_mut(move |conn| -> AppResult<()> {
                 let _ = work_id;
-                db::move_folder(conn, deep_id, Some(personal_id))?;
+                db::move_folder(conn, zebra_id, Some(personal_id))?;
                 Ok(())
             })
             .await
@@ -3221,15 +3261,34 @@ mod tests {
             .read(|conn| -> AppResult<()> {
                 let paths = db::folder_paths_map(conn)?;
                 let all_paths: Vec<Vec<String>> = paths.values().cloned().collect();
-                assert!(all_paths.contains(&vec!["Personal".to_string(), "Deep".to_string()]));
-                assert!(!all_paths.contains(&vec!["Work".to_string(), "Deep".to_string()]));
-                let deep_feed = db::list_feeds(conn)?
-                    .into_iter()
-                    .find(|f| f.feed_url == "https://deep.example/rss")
-                    .unwrap();
+                assert!(all_paths.contains(&vec!["Personal".to_string(), "Zebra".to_string()]));
+                assert!(all_paths.contains(&vec![
+                    "Personal".to_string(),
+                    "Zebra".to_string(),
+                    "Leaf".to_string()
+                ]));
+                assert!(!all_paths.contains(&vec!["Work".to_string(), "Zebra".to_string()]));
+                let feeds = db::list_feeds(conn)?;
+                let path_of = |url: &str| {
+                    feeds
+                        .iter()
+                        .find(|f| f.feed_url == url)
+                        .unwrap()
+                        .folder_id
+                        .and_then(|fid| paths.get(&fid))
+                        .cloned()
+                };
                 assert_eq!(
-                    deep_feed.folder_id.and_then(|fid| paths.get(&fid)),
-                    Some(&vec!["Personal".to_string(), "Deep".to_string()])
+                    path_of("https://zebra.example/rss"),
+                    Some(vec!["Personal".to_string(), "Zebra".to_string()])
+                );
+                assert_eq!(
+                    path_of("https://leaf.example/rss"),
+                    Some(vec![
+                        "Personal".to_string(),
+                        "Zebra".to_string(),
+                        "Leaf".to_string()
+                    ])
                 );
                 Ok(())
             })
