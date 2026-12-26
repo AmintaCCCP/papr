@@ -35,7 +35,7 @@ flowchart TD
     LOOP --> HASHDIFF{"远端域 SHA-256 与<br/>本地上次同步摘要不同？"}
     HASHDIFF -->|"是"| PULL["GET 差量拉取 v1/{domain}.jsonl"]
     HASHDIFF -->|"否"| LOCALONLY["跳过远端下载，仅使用本地快照"]
-    PULL --> MERGE["CRDT / LWW + Tombstone 确定性合并<br/>（merge_subscriptions / merge_article_states / ...）"]
+    PULL --> MERGE["CRDT / LWW + Tombstone 确定性合并<br/>（subscriptions 嵌套路径键 \x1f 与旧版扁平回退合并 /<br/>merge_article_states / ...）"]
     LOCALONLY --> MERGE
     MERGE --> APPLY["应用远端变更至本地 SQLite"]
     APPLY --> CHANGED{"合并后域 SHA-256<br/>与远端 Manifest 不同？"}
@@ -105,7 +105,7 @@ flowchart TD
 
 | 同步域 | 包含数据 | 刻意不同步的数据 |
 | --- | --- | --- |
-| `subscriptions` | `folders`、`feeds`（含自定义标题、刷新间隔、自动翻译、打开模式、排序与删除标记） | `newsletter_sources`（含 IMAP 凭据）、`ai_dedup` 虚拟合并源 |
+| `subscriptions` | `folders`（含层级路径 `path: Option<Vec<String>>`）、`feeds`（含层级归属 `folder_path: Option<Vec<String>>`、自定义标题、刷新间隔、自动翻译、打开模式、排序与删除标记） | `newsletter_sources`（含 IMAP 凭据）、`ai_dedup` 虚拟合并源 |
 | `article_state` | 按 `(feedUrl, articleKey)` 标识的 `isRead`、`isStarred`、`readLater` 及各自 LWW 时间戳 | 文章 HTML 正文、提取正文、FTS5 索引、本地向量 BLOB、媒体缓存 |
 | `highlights` | 按 `syncKey` 标识的划线文本、颜色、批注与删除标记 | — |
 | `tags` | `tags`（按 `name`）与 `article_tags`（按 `syncKey`） | — |
@@ -120,6 +120,8 @@ flowchart TD
    - 若两端时间戳完全相同，`true` 胜出（`a_val || b_val`），避免已读或星标操作在极端并发下被静默吞掉。
 2. **集合类记录（`folders`、`feeds`、`highlights`、`tags`、`article_tags`、`rules`）**：
    - 按稳定主键做 **Set-Union**，并携带 `deleted` 墓碑（Tombstone）字段与 `updated_at` 时间戳。
+   - **嵌套文件夹路径主键（`crates/papr-core/src/cloud_sync/model.rs`）**：`FolderSyncRecord` 新增可选层级路径字段 `path: Option<Vec<String>>`，`FeedSyncRecord` 新增可选层级归属字段 `folder_path: Option<Vec<String>>`。计算文件夹主键时，先通过 `effective_path()` 取得完整路径（若 `path` 为 `None` 或空数组则回退为 `[name]`），再经 `db::folder_path_key` 使用 ASCII 单元分隔符 **`KEY_SEP`（`\x1f`）** 拼接为规范 `sync_key()`（例如顶层目录 `"Tech"`、嵌套子目录 `"Work\x1fNews"`），彻底避免不同父级下的同名子文件夹在合并时互相覆盖。
+   - **旧版扁平记录向后兼容回退（`crates/papr-core/src/cloud_sync/mod.rs`）**：在合并与导入阶段，若收到未携带 `path` / `folder_path` 的旧客户端扁平文件夹记录，引擎自动通过 `effective_path()` 回退至顶层单段路径 `[name]`，且在将 `FeedSyncRecord` 映射至本地文件夹 ID 时优先匹配 `folder_path`、缺失时回退匹配扁平 `folder_name`，确保新旧版本客户端混用时不丢失订阅归属。
    - 合并同键记录时 `updated_at` 更新者胜出；若时间戳完全相等，**`deleted == true` 优先胜出**（确保删除操作稳定传播，不会“幽灵复活”），若删除状态也一致则按规范 JSON 字符串字典序确定性裁决。
 
 ---

@@ -271,10 +271,10 @@
   --ink: #1d1d1f; /* near-black cool */
   --ink-2: #3a3a3c;
   --muted: #636368;
-  --muted-2: #6c6c72;
+  --muted-2: #64646a;
   --hair: rgba(60, 60, 67, 0.11); /* cool-grey separators, macOS style */
   --hair-strong: rgba(60, 60, 67, 0.18);
-  --control-border: rgba(60, 60, 67, 0.58);
+  --control-border: rgba(60, 60, 67, 0.6);
   --scrollbar-thumb: rgba(60, 60, 67, 0.2);
   --scrollbar-thumb-hover: rgba(60, 60, 67, 0.36);
   --hover: rgba(60, 60, 67, 0.05);
@@ -15609,13 +15609,14 @@ mark.hl-mark-pulse {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .trend-sample-btn {
   width: 100%;
+  min-height: 24px;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 3px 4px;

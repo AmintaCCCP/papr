@@ -632,7 +632,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
                   )}
                 </div>
                 {scriptPreview.totalItems === 0 ? (
-                  <div className="modal-error">
+                  <div className="modal-error" role="alert">
                     {t("addFeed.scriptPreviewEmpty")}
                   </div>
                 ) : (
@@ -702,7 +702,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
                   )}
                 </div>
                 {preview.totalItems === 0 ? (
-                  <div className="modal-error">
+                  <div className="modal-error" role="alert">
                     {t("addFeed.htmlPreviewZero")}
                   </div>
                 ) : (
@@ -826,7 +826,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
         {(error != null ||
           recipeQuery.isError ||
           scriptConfigQuery.isError) && (
-          <div className="modal-error">
+          <div className="modal-error" role="alert">
             {errorText(error ?? recipeQuery.error ?? scriptConfigQuery.error)}
           </div>
         )}

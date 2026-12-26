@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -19,7 +26,7 @@ interface Props {
   onClose: () => void;
 }
 
-const SAVED_VIEW_ICONS: readonly IconName[] = [
+const SAVED_VIEW_ICONS = [
   "sparkle",
   "layers",
   "book-open",
@@ -28,7 +35,35 @@ const SAVED_VIEW_ICONS: readonly IconName[] = [
   "star",
   "tag",
   "search",
-];
+] as const satisfies readonly IconName[];
+
+type SavedViewIcon = (typeof SAVED_VIEW_ICONS)[number];
+
+const SAVED_VIEW_ICON_FALLBACK_LABELS: Record<
+  "en" | "zh",
+  Record<SavedViewIcon, string>
+> = {
+  en: {
+    sparkle: "Sparkle",
+    layers: "Layers",
+    "book-open": "Open book",
+    flask: "Flask",
+    bookmark: "Bookmark",
+    star: "Star",
+    tag: "Tag",
+    search: "Search",
+  },
+  zh: {
+    sparkle: "星光",
+    layers: "图层",
+    "book-open": "打开的书",
+    flask: "烧瓶",
+    bookmark: "书签",
+    star: "星标",
+    tag: "标签",
+    search: "搜索",
+  },
+};
 
 const OPERATOR_CHIPS: readonly string[] = [
   "state:unread",
@@ -54,16 +89,20 @@ export default function SavedViewDialog({
   onSaved,
   onClose,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const titleId = useId();
   const nameId = useId();
   const queryId = useId();
+  const queryStatusId = useId();
   const pinLabelId = useId();
   const pushTopicModal = useUi((s) => s.pushTopicModal);
   const popTopicModal = useUi((s) => s.popTopicModal);
   const dialogRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const queryInputRef = useRef<HTMLInputElement>(null);
+  const iconBtnRef = useRef<HTMLButtonElement>(null);
+  const iconMenuRef = useRef<HTMLDivElement>(null);
+  const wasIconMenuOpenRef = useRef(false);
 
   useFocusTrap(dialogRef);
   const backdropProps = useBackdropClose(onClose);
@@ -101,6 +140,69 @@ export default function SavedViewDialog({
   }, [iconMenuOpen, onClose]);
 
   useEffect(() => registerOverlayEscape(handleEscape), [handleEscape]);
+
+  // Manage focus entry into the icon menu on open and focus restoration to the
+  // trigger button on close (Escape, selection, toggle, or outside click).
+  useEffect(() => {
+    if (iconMenuOpen) {
+      wasIconMenuOpenRef.current = true;
+      const menu = iconMenuRef.current;
+      if (!menu) return;
+      const checked = menu.querySelector<HTMLElement>(
+        '[role="menuitemradio"][aria-checked="true"]',
+      );
+      const first = menu.querySelector<HTMLElement>('[role="menuitemradio"]');
+      (checked ?? first)?.focus();
+      return;
+    }
+    if (wasIconMenuOpenRef.current) {
+      wasIconMenuOpenRef.current = false;
+      iconBtnRef.current?.focus();
+    }
+  }, [iconMenuOpen]);
+
+  const handleIconMenuKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const items = Array.from(
+        iconMenuRef.current?.querySelectorAll<HTMLElement>(
+          '[role="menuitemradio"]',
+        ) ?? [],
+      );
+      if (items.length === 0) return;
+      const idx = items.indexOf(document.activeElement as HTMLElement);
+      const focusAt = (targetIndex: number) => {
+        e.preventDefault();
+        items[(targetIndex + items.length) % items.length]?.focus();
+      };
+      switch (e.key) {
+        case "ArrowDown":
+        case "ArrowRight":
+          focusAt(idx < 0 ? 0 : idx + 1);
+          break;
+        case "ArrowUp":
+        case "ArrowLeft":
+          focusAt(idx <= 0 ? items.length - 1 : idx - 1);
+          break;
+        case "Home":
+          focusAt(0);
+          break;
+        case "End":
+          focusAt(items.length - 1);
+          break;
+      }
+    },
+    [],
+  );
+
+  const getIconLabel = (choice: SavedViewIcon): string => {
+    const lang = (i18n.language ?? "en").toLowerCase().startsWith("zh")
+      ? "zh"
+      : "en";
+    return t(`savedViews.icons.${choice}`, {
+      defaultValue: SAVED_VIEW_ICON_FALLBACK_LABELS[lang][choice],
+    });
+  };
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -242,6 +344,7 @@ export default function SavedViewDialog({
             <div className="sv-name-row">
               <div className="sv-icon-picker">
                 <button
+                  ref={iconBtnRef}
                   type="button"
                   className="sv-icon-btn"
                   aria-label={t("savedViews.chooseIcon")}
@@ -258,27 +361,33 @@ export default function SavedViewDialog({
                 </button>
                 {iconMenuOpen && (
                   <div
+                    ref={iconMenuRef}
                     className="sv-icon-menu"
                     role="menu"
                     aria-label={t("savedViews.chooseIcon")}
+                    onKeyDown={handleIconMenuKeyDown}
                   >
-                    {SAVED_VIEW_ICONS.map((choice) => (
-                      <button
-                        key={choice}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={choice === icon}
-                        aria-label={choice}
-                        className={`sv-icon-choice ${choice === icon ? "active" : ""}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setIcon(choice);
-                          setIconMenuOpen(false);
-                        }}
-                      >
-                        <Icon name={choice} size={16} />
-                      </button>
-                    ))}
+                    {SAVED_VIEW_ICONS.map((choice) => {
+                      const label = getIconLabel(choice);
+                      return (
+                        <button
+                          key={choice}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={choice === icon}
+                          aria-label={label}
+                          title={label}
+                          className={`sv-icon-choice ${choice === icon ? "active" : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIcon(choice);
+                            setIconMenuOpen(false);
+                          }}
+                        >
+                          <Icon name={choice} size={16} />
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -308,6 +417,7 @@ export default function SavedViewDialog({
               value={queryText}
               placeholder={t("savedViews.queryPlaceholder")}
               aria-invalid={queryInvalid || undefined}
+              aria-describedby={queryStatusId}
               onChange={(e) => {
                 setQueryText(e.target.value);
                 if (submitError) setSubmitError(null);
@@ -315,7 +425,12 @@ export default function SavedViewDialog({
               {...NO_AUTOCORRECT}
             />
 
-            <div className="sv-status-row" role="status" aria-live="polite">
+            <div
+              id={queryStatusId}
+              className="sv-status-row"
+              role="status"
+              aria-live="polite"
+            >
               {!trimmedQuery ? (
                 <span className="sv-status-muted">
                   {t("savedViews.queryHint")}

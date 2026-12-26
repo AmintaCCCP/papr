@@ -121,4 +121,51 @@ describe("EmergingTrendsSection", () => {
       expect(apiMock.dismissCandidateTopic).toHaveBeenCalledWith(11);
     });
   });
+
+  it("renders semantic h3/h4 headings and exposes role=status while loading", async () => {
+    let resolveCandidates!: (res: CandidateTopicsResponse) => void;
+    apiMock.listCandidateTopics.mockImplementationOnce(
+      () =>
+        new Promise<CandidateTopicsResponse>((resolve) => {
+          resolveCandidates = resolve;
+        }),
+    );
+
+    renderWithQuery(<EmergingTrendsSection onOpenArticle={vi.fn()} />);
+
+    const sectionHeading = screen.getByRole("heading", {
+      level: 3,
+      name: /Emerging Trends/,
+    });
+    expect(sectionHeading).toBeTruthy();
+
+    const loadingStatus = screen.getByRole("status");
+    expect(loadingStatus.textContent).toBe("Loading…");
+
+    resolveCandidates({
+      embeddingsEnabled: true,
+      candidates: [
+        {
+          id: 21,
+          label: "Local-First Sync",
+          normalizedLabel: "local-first sync",
+          seedTags: ["crdt"],
+          hitCount: 2,
+          consecutiveDays: 2,
+          feedCount: 2,
+          state: "emerging",
+          status: "promotable",
+          firstSeenDate: "2026-04-01",
+          lastSeenDate: "2026-04-02",
+          sampleArticles: [],
+        },
+      ],
+    });
+
+    const cardHeading = await screen.findByRole("heading", {
+      level: 4,
+      name: "Local-First Sync",
+    });
+    expect(cardHeading).toBeTruthy();
+  });
 });

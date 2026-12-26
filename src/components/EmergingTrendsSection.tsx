@@ -78,21 +78,33 @@ export default function EmergingTrendsSection({ onOpenArticle }: Props) {
   return (
     <section className="trends-section" aria-label={t("trends.sectionTitle")}>
       <div className="trends-header">
-        <button
-          type="button"
-          className="trends-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
+        <h3
+          style={{
+            margin: 0,
+            fontSize: "inherit",
+            fontWeight: "inherit",
+            lineHeight: "inherit",
+          }}
         >
-          <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
-          <span className="trends-title">{t("trends.sectionTitle")}</span>
-          {candidates.length > 0 && (
-            <span className="trends-count">{candidates.length}</span>
-          )}
-          <span className="trends-zero-llm-badge">
-            {t("trends.zeroLlmBadge")}
-          </span>
-        </button>
+          <button
+            type="button"
+            className="trends-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <Icon
+              name={expanded ? "chevron-down" : "chevron-right"}
+              size={12}
+            />
+            <span className="trends-title">{t("trends.sectionTitle")}</span>
+            {candidates.length > 0 && (
+              <span className="trends-count">{candidates.length}</span>
+            )}
+            <span className="trends-zero-llm-badge">
+              {t("trends.zeroLlmBadge")}
+            </span>
+          </button>
+        </h3>
 
         <button
           type="button"
@@ -118,7 +130,9 @@ export default function EmergingTrendsSection({ onOpenArticle }: Props) {
           )}
 
           {candidatesQuery.isLoading ? (
-            <p className="trends-empty">{t("common.loading")}</p>
+            <p className="trends-empty" role="status">
+              {t("common.loading")}
+            </p>
           ) : candidatesQuery.isError ? (
             <p className="trends-empty" role="alert">
               {t("common.loadFailed")}
@@ -133,9 +147,9 @@ export default function EmergingTrendsSection({ onOpenArticle }: Props) {
                   <article key={candidate.id} className="trend-card">
                     <div className="trend-card-top">
                       <div className="trend-card-heading">
-                        <span className="trend-card-label">
+                        <h4 className="trend-card-label" style={{ margin: 0 }}>
                           {candidate.label}
-                        </span>
+                        </h4>
                         <span
                           className={`trend-state-badge is-${candidate.state}`}
                         >

@@ -612,6 +612,7 @@ export default function CommandPalette({
 
   if (!open) return null;
 
+  const modeGroupLabelKey = "commandPalette.modeGroupLabel";
   const run = (it: Item) => {
     it.run();
     onClose();
@@ -619,14 +620,13 @@ export default function CommandPalette({
 
   const handleKey = (e: React.KeyboardEvent) => {
     if (
-      e.key === "Tab" &&
-      !e.shiftKey &&
-      !e.altKey &&
-      !e.metaKey &&
+      e.altKey &&
       !e.ctrlKey &&
+      !e.metaKey &&
+      (e.key === "m" || e.key === "M" || e.code === "KeyM") &&
       !isComposingKey(e.nativeEvent)
     ) {
-      // Tab cycles the retrieval mode; IME candidate navigation stays intact.
+      // Alt+M cycles the retrieval mode without trapping standard Tab focus.
       e.preventDefault();
       cycleMode();
     } else if (e.key === "ArrowDown") {
@@ -752,7 +752,28 @@ export default function CommandPalette({
           <div
             className="cp-mode-tabs"
             role="group"
-            aria-label={t("commandPalette.modeHybrid")}
+            aria-label={t(modeGroupLabelKey, {
+              defaultValue: "Search mode",
+            })}
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+              const buttons = Array.from(
+                e.currentTarget.querySelectorAll<HTMLButtonElement>(
+                  "button.cp-mode-tab",
+                ),
+              );
+              const currentIdx = buttons.indexOf(
+                document.activeElement as HTMLButtonElement,
+              );
+              if (currentIdx === -1 || buttons.length === 0) return;
+              e.preventDefault();
+              const delta = e.key === "ArrowRight" ? 1 : -1;
+              const nextIdx =
+                (currentIdx + delta + buttons.length) % buttons.length;
+              buttons[nextIdx]?.focus();
+              const nextMode = SEARCH_MODES[nextIdx];
+              if (nextMode) setPref({ searchMode: nextMode });
+            }}
           >
             {SEARCH_MODES.map((mode) => (
               <button
@@ -770,20 +791,43 @@ export default function CommandPalette({
           </div>
           <span className="cp-esc">ESC</span>
         </div>
-        <div className="cp-list" id="cp-listbox" role="listbox" ref={listRef}>
+        <div className="cp-list" ref={listRef}>
+          <div
+            id="cp-listbox"
+            role="listbox"
+            aria-label={t("commandPalette.dialogLabel")}
+          >
+            {items.length > 0 && (
+              <>
+                {renderGroup("action", t("commandPalette.groupActions"))}
+                {renderGroup("savedView", t("savedViews.sectionTitle"))}
+                {renderGroup("feed", t("commandPalette.groupFeeds"))}
+                {renderGroup("article", t("commandPalette.groupArticles"))}
+              </>
+            )}
+          </div>
           {items.length === 0 ? (
             <div className="cp-empty">
               {isArticleSearchPending ? (
-                <span role="status">{t("commandPalette.searching")}</span>
+                <span role="status" aria-live="polite">
+                  {t("commandPalette.searching")}
+                </span>
               ) : showDslTypingHint ? (
-                <span role="status">{t("savedViews.queryHint")}</span>
+                <span role="status" aria-live="polite">
+                  {t("savedViews.queryHint")}
+                </span>
               ) : hasArticleSearchError ? (
                 <>
-                  <span>{t("commandPalette.searchError")}</span>{" "}
+                  <span role="status" aria-live="polite">
+                    {t("commandPalette.searchError")}
+                  </span>{" "}
                   <button
                     type="button"
                     className="s-btn"
-                    onClick={() => void articleResults.refetch()}
+                    onClick={() => {
+                      void articleResults.refetch();
+                      inputRef.current?.focus();
+                    }}
                   >
                     {t("common.retry")}
                   </button>
@@ -791,26 +835,28 @@ export default function CommandPalette({
               ) : searchMode === "semantic" &&
                 indexStatus.data &&
                 !indexStatus.data.modelReady ? (
-                t("commandPalette.semanticNeedsModel")
+                <span role="status" aria-live="polite">
+                  {t("commandPalette.semanticNeedsModel")}
+                </span>
               ) : searchMode === "semantic" ? (
-                t("commandPalette.semanticEmpty")
+                <span role="status" aria-live="polite">
+                  {t("commandPalette.semanticEmpty")}
+                </span>
               ) : (
-                t("commandPalette.noResults")
+                <span role="status" aria-live="polite">
+                  {t("commandPalette.noResults")}
+                </span>
               )}
             </div>
           ) : (
             <>
-              {renderGroup("action", t("commandPalette.groupActions"))}
-              {renderGroup("savedView", t("savedViews.sectionTitle"))}
-              {renderGroup("feed", t("commandPalette.groupFeeds"))}
-              {renderGroup("article", t("commandPalette.groupArticles"))}
               {isArticleSearchPending && (
-                <div className="cp-notice" role="status">
+                <div className="cp-notice" role="status" aria-live="polite">
                   {t("commandPalette.searching")}
                 </div>
               )}
               {!isArticleSearchPending && showDslTypingHint && (
-                <div className="cp-notice" role="status">
+                <div className="cp-notice" role="status" aria-live="polite">
                   {t("savedViews.queryHint")}
                 </div>
               )}
@@ -821,13 +867,18 @@ export default function CommandPalette({
                   partial result list still tells the user article search broke
                   rather than silently omitting matches. */}
               {!isArticleSearchPending && hasArticleSearchError && (
-                <div className="cp-notice" role="status">
+                <div className="cp-notice">
                   <Icon name="alert" size={13} />
-                  <span>{t("commandPalette.searchError")}</span>
+                  <span role="status" aria-live="polite">
+                    {t("commandPalette.searchError")}
+                  </span>
                   <button
                     type="button"
                     className="s-btn"
-                    onClick={() => void articleResults.refetch()}
+                    onClick={() => {
+                      void articleResults.refetch();
+                      inputRef.current?.focus();
+                    }}
                   >
                     {t("common.retry")}
                   </button>

@@ -1328,9 +1328,14 @@ describe("AIChatPanel (Global)", () => {
         expect(composer.getAttribute("aria-controls")).toBeNull();
 
         fireEvent.change(composer, { target: { value: "/" } });
-        const listbox = container.querySelector(
+        const slashMenu = container.querySelector(
           ".ai-slash-menu",
         ) as HTMLElement;
+        expect(slashMenu.getAttribute("role")).toBeNull();
+        const listbox = container.querySelector(
+          ".ai-slash-list[role='listbox']",
+        ) as HTMLElement;
+        expect(listbox).not.toBeNull();
         const options =
           listbox.querySelectorAll<HTMLButtonElement>(".ai-slash-item");
         expect(composer.getAttribute("aria-expanded")).toBe("true");
@@ -1338,6 +1343,10 @@ describe("AIChatPanel (Global)", () => {
         expect(composer.getAttribute("aria-activedescendant")).toBe(
           options[0].id,
         );
+        for (const opt of options) {
+          expect(opt.getAttribute("role")).toBe("option");
+          expect(opt.tabIndex).toBe(-1);
+        }
         expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "nearest" });
 
         scrollIntoViewMock.mockClear();
@@ -1347,8 +1356,21 @@ describe("AIChatPanel (Global)", () => {
         );
         expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "nearest" });
 
-        // Selecting a prompt that starts with `/` must NOT immediately reopen the slash menu
-        fireEvent.keyDown(composer, { key: "ArrowUp" });
+        // Zero-match slash filter renders role="status" aria-live="polite" without an empty listbox
+        fireEvent.change(composer, {
+          target: { value: "/no-such-prompt-xyz" },
+        });
+        expect(container.querySelector("[role='listbox']")).toBeNull();
+        const emptyStatus = container.querySelector(
+          ".ai-slash-menu .ai-history-empty[role='status']",
+        ) as HTMLElement;
+        expect(emptyStatus).not.toBeNull();
+        expect(emptyStatus.getAttribute("aria-live")).toBe("polite");
+        expect(composer.getAttribute("aria-controls")).toBeNull();
+        expect(composer.getAttribute("aria-activedescendant")).toBeNull();
+
+        // Restore match and verify selecting a prompt that starts with `/` does NOT reopen slash menu
+        fireEvent.change(composer, { target: { value: "/" } });
         fireEvent.keyDown(composer, { key: "Enter" });
         expect(composer.value).toBe("/summarize key points in bullets");
         expect(container.querySelector(".ai-slash-menu")).toBeNull();
@@ -1379,6 +1401,105 @@ describe("AIChatPanel (Global)", () => {
           delete HTMLElement.prototype.scrollIntoView;
         }
       }
+    });
+
+    it("associates visible labels and validation errors on quick prompts form and includes item names in delete/close buttons", async () => {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify([
+          {
+            id: "qp-a",
+            label: "Alpha Summary",
+            prompt: "Summarize alpha",
+          },
+        ]),
+      );
+      h.aiChatListSessions.mockResolvedValue([
+        {
+          id: "sess-1",
+          title: "Rust Async Notes",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ]);
+      useUi.setState({
+        aiPinnedContexts: [
+          {
+            kind: "selection",
+            articleId: 7,
+            title: "An Article",
+            quote: "Quoted text",
+          },
+        ],
+      });
+
+      const { container, getByLabelText, getByTitle } = renderPanel(true);
+
+      // Context chip remove button includes context label
+      const ctxClose = container.querySelector(
+        ".ai-ctx-chip--quote .ai-ctx-x",
+      ) as HTMLButtonElement;
+      expect(ctxClose.getAttribute("aria-label")).toContain("Quoted text");
+      expect(ctxClose.getAttribute("title")).toContain("Quoted text");
+
+      // History session delete button includes session title
+      fireEvent.click(getByTitle(i18n.t("ai.history")));
+      await waitFor(() => {
+        const histDel = container.querySelector(
+          ".ai-history-del",
+        ) as HTMLButtonElement | null;
+        expect(histDel).not.toBeNull();
+        expect(histDel?.getAttribute("aria-label")).toContain(
+          "Rust Async Notes",
+        );
+        expect(histDel?.getAttribute("title")).toContain("Rust Async Notes");
+      });
+
+      // Open quick prompts drawer
+      fireEvent.click(
+        container.querySelector(".ai-prompts-btn") as HTMLButtonElement,
+      );
+
+      // Visible <label htmlFor> elements associate with input and textarea
+      const labels = container.querySelectorAll<HTMLLabelElement>(
+        ".ai-prompts-form label.ai-prompts-field-label",
+      );
+      expect(labels).toHaveLength(2);
+      const titleInput = getByLabelText(
+        labels[0].textContent ?? "",
+      ) as HTMLInputElement;
+      const bodyTextarea = getByLabelText(
+        labels[1].textContent ?? "",
+      ) as HTMLTextAreaElement;
+      expect(titleInput.classList.contains("ai-prompts-input")).toBe(true);
+      expect(bodyTextarea.classList.contains("ai-prompts-textarea")).toBe(true);
+      expect(bodyTextarea.getAttribute("aria-invalid")).toBe("false");
+      expect(bodyTextarea.getAttribute("aria-describedby")).toBeNull();
+
+      // Submitting empty prompt wires aria-invalid and aria-describedby to error element
+      fireEvent.submit(
+        container.querySelector(".ai-prompts-form") as HTMLFormElement,
+      );
+      const errorEl = container.querySelector(
+        ".ai-prompts-error",
+      ) as HTMLElement;
+      expect(errorEl).not.toBeNull();
+      expect(errorEl.id).toBeTruthy();
+      expect(bodyTextarea.getAttribute("aria-invalid")).toBe("true");
+      expect(bodyTextarea.getAttribute("aria-describedby")).toBe(errorEl.id);
+
+      // Typing clears error and resets aria-invalid / aria-describedby
+      fireEvent.change(bodyTextarea, { target: { value: "Valid prompt" } });
+      expect(container.querySelector(".ai-prompts-error")).toBeNull();
+      expect(bodyTextarea.getAttribute("aria-invalid")).toBe("false");
+      expect(bodyTextarea.getAttribute("aria-describedby")).toBeNull();
+
+      // Quick prompt delete button includes item label
+      const promptDel = container.querySelector(
+        ".ai-prompts-del",
+      ) as HTMLButtonElement;
+      expect(promptDel.getAttribute("aria-label")).toContain("Alpha Summary");
+      expect(promptDel.getAttribute("title")).toContain("Alpha Summary");
     });
   });
 });

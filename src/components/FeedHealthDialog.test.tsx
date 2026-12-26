@@ -515,4 +515,61 @@ describe("FeedHealthDialog", () => {
       "papr-diagnostics-20261225-160000.json",
     );
   });
+
+  it("implements complete tablist/tabpanel keyboard semantics and dormant window aria-pressed group", async () => {
+    const { findByText, getByRole, getAllByRole } = renderDialog();
+    await findByText("Gone Blog");
+
+    const tablist = getByRole("tablist", { name: "Feed Health" });
+    expect(tablist).toBeTruthy();
+
+    const tabs = getAllByRole("tab");
+    expect(tabs).toHaveLength(4);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[0].tabIndex).toBe(0);
+    for (const inactive of tabs.slice(1)) {
+      expect(inactive.tabIndex).toBe(-1);
+    }
+
+    const panel = getByRole("tabpanel");
+    expect(tabs[0].getAttribute("aria-controls")).toBe(panel.id);
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+
+    // ArrowRight -> Lagging, End -> High-noise, Home -> Failing, ArrowLeft -> High-noise
+    tabs[0].focus();
+    fireEvent.keyDown(tabs[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].tabIndex).toBe(0);
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[1].id);
+
+    fireEvent.keyDown(tabs[1], { key: "End" });
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.keyDown(tabs[3], { key: "Home" });
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.keyDown(tabs[0], { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+
+    // Navigate to Dormant tab and verify dormant window group + aria-pressed
+    fireEvent.keyDown(tabs[3], { key: "ArrowLeft" });
+    expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+
+    const windowGroup = getByRole("group", { name: "No new articles for" });
+    expect(windowGroup.getAttribute("aria-labelledby")).toBeTruthy();
+    const btn30 = getByRole("button", { name: "30d" });
+    const btn60 = getByRole("button", { name: "60d" });
+    const btn90 = getByRole("button", { name: "90d" });
+    expect(btn30.getAttribute("aria-pressed")).toBe("true");
+    expect(btn60.getAttribute("aria-pressed")).toBe("false");
+    expect(btn90.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(btn60);
+    expect(btn30.getAttribute("aria-pressed")).toBe("false");
+    expect(btn60.getAttribute("aria-pressed")).toBe("true");
+  });
 });

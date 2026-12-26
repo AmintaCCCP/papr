@@ -223,6 +223,9 @@ function AIChatPanel({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const slashOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const slashListId = useId();
+  const promptLabelId = useId();
+  const promptTextId = useId();
+  const promptErrorId = useId();
   const stickToBottomRef = useRef(true);
 
   // Auto-context tracks the currently open article, or the active timeline view
@@ -905,8 +908,8 @@ function AIChatPanel({
                   <button
                     type="button"
                     className="ai-history-del icon-btn-sm"
-                    title={t("common.delete")}
-                    aria-label={t("common.delete")}
+                    title={`${t("common.delete")}: ${s.title || t("ai.untitledSession")}`}
+                    aria-label={`${t("common.delete")}: ${s.title || t("ai.untitledSession")}`}
                     disabled={pendingDeleteIds.has(s.id)}
                     onClick={() => deleteSession(s.id)}
                   >
@@ -1049,8 +1052,8 @@ function AIChatPanel({
               type="button"
               className="ai-ctx-x"
               onClick={() => setDismissedAutoKey(autoKey)}
-              aria-label={t("common.close")}
-              title={t("common.close")}
+              aria-label={`${t("common.close")}: ${contextLabel(activeAutoContext, t)}`}
+              title={`${t("common.close")}: ${contextLabel(activeAutoContext, t)}`}
             >
               <Icon name="x" size={10} />
             </button>
@@ -1082,8 +1085,8 @@ function AIChatPanel({
               type="button"
               className="ai-ctx-x"
               onClick={() => removeAiContext(idx)}
-              aria-label={t("common.close")}
-              title={t("common.close")}
+              aria-label={`${t("common.close")}: ${contextLabel(ctx, t)}`}
+              title={`${t("common.close")}: ${contextLabel(ctx, t)}`}
             >
               <Icon name="x" size={10} />
             </button>
@@ -1177,10 +1180,13 @@ function AIChatPanel({
             </button>
           </div>
           <form className="ai-prompts-form" onSubmit={handleAddCustomPrompt}>
+            <label htmlFor={promptLabelId} className="ai-prompts-field-label">
+              {qpCopy.labelAria}
+            </label>
             <input
+              id={promptLabelId}
               type="text"
               className="ai-prompts-input"
-              aria-label={qpCopy.labelAria}
               placeholder={qpCopy.labelPlaceholder}
               maxLength={MAX_QUICK_PROMPT_LABEL_LENGTH}
               value={newPromptLabel}
@@ -1189,11 +1195,16 @@ function AIChatPanel({
                 if (promptError) setPromptError(null);
               }}
             />
+            <label htmlFor={promptTextId} className="ai-prompts-field-label">
+              {qpCopy.promptAria}
+            </label>
             <textarea
+              id={promptTextId}
               className="ai-prompts-textarea"
-              aria-label={qpCopy.promptAria}
               placeholder={qpCopy.promptPlaceholder}
               rows={2}
+              aria-invalid={Boolean(promptError)}
+              aria-describedby={promptError ? promptErrorId : undefined}
               value={newPromptText}
               onChange={(e) => {
                 setNewPromptText(e.target.value);
@@ -1201,7 +1212,7 @@ function AIChatPanel({
               }}
             />
             {promptError && (
-              <div className="ai-prompts-error" role="alert">
+              <div id={promptErrorId} className="ai-prompts-error" role="alert">
                 {promptError}
               </div>
             )}
@@ -1243,8 +1254,8 @@ function AIChatPanel({
                   <button
                     type="button"
                     className="ai-prompts-del"
-                    aria-label={qpCopy.deletePrompt}
-                    title={qpCopy.deletePrompt}
+                    aria-label={`${qpCopy.deletePrompt}: ${item.label}`}
+                    title={`${qpCopy.deletePrompt}: ${item.label}`}
                     onClick={() => handleDeleteCustomPrompt(item.id)}
                   >
                     <Icon name="trash" size={12} />
@@ -1257,21 +1268,23 @@ function AIChatPanel({
       )}
 
       {slashOpen && slashOptions && (
-        <div
-          id={slashListId}
-          className="ai-slash-menu"
-          role="listbox"
-          aria-label={qpCopy.slashMenuLabel}
-        >
+        <div className="ai-slash-menu">
           <div className="ai-slash-head">
             <span>{qpCopy.slashMenuLabel}</span>
             <span>{qpCopy.slashMenuHint}</span>
           </div>
-          <div className="ai-slash-list">
-            {slashOptions.length === 0 ? (
-              <div className="ai-history-empty">{qpCopy.slashEmpty}</div>
-            ) : (
-              slashOptions.map((opt, idx) => (
+          {slashOptions.length === 0 ? (
+            <div className="ai-history-empty" role="status" aria-live="polite">
+              {qpCopy.slashEmpty}
+            </div>
+          ) : (
+            <div
+              id={slashListId}
+              className="ai-slash-list"
+              role="listbox"
+              aria-label={qpCopy.slashMenuLabel}
+            >
+              {slashOptions.map((opt, idx) => (
                 <button
                   key={opt.id}
                   id={`${slashListId}-option-${idx}`}
@@ -1280,6 +1293,7 @@ function AIChatPanel({
                   }}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={idx === activeSlashIdx}
                   className={`ai-slash-item${idx === activeSlashIdx ? " active" : ""}`}
                   onMouseEnter={() => setSlashActiveIdx(idx)}
@@ -1298,9 +1312,9 @@ function AIChatPanel({
                     {opt.isCustom ? qpCopy.customBadge : qpCopy.builtinBadge}
                   </span>
                 </button>
-              ))
-            )}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1313,7 +1327,11 @@ function AIChatPanel({
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={slashOpen}
-          aria-controls={slashOpen ? slashListId : undefined}
+          aria-controls={
+            slashOpen && slashOptions && slashOptions.length > 0
+              ? slashListId
+              : undefined
+          }
           aria-activedescendant={
             slashOpen && slashOptions && slashOptions.length > 0
               ? `${slashListId}-option-${activeSlashIdx}`

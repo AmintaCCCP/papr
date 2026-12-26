@@ -35,6 +35,7 @@ on:
       - ".github/workflows/release.yml"
       - ".github/dependabot.yml"
       - "scripts/check-design-tokens.mjs"
+      - "scripts/check-form-labels.mjs"
       - "scripts/check-workflow-pinning.py"
       - "scripts/finalize-updater.py"
       - "scripts/prune-actions-caches.py"

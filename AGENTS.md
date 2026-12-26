@@ -34,6 +34,13 @@ Biome (`biome.json`) checks TypeScript/JavaScript in `src/**`, `extension/**`, a
   pnpm check:tokens
   ```
 
+### Form Control Accessible Labels
+
+- **Verify form controls in desktop components have accessible names (`scripts/check-form-labels.mjs`):**
+  ```bash
+  pnpm check:a11y-labels
+  ```
+
 ### Type-check, Build & Test
 
 - **Run TypeScript type-checking (`tsconfig.json` and `tsconfig.node.json`, including `src/**/*.test.ts`, `extension/test`, and `vitest.config.ts`):**
@@ -59,6 +66,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 pnpm install --frozen-lockfile
 pnpm check
 pnpm check:tokens
+pnpm check:a11y-labels
 pnpm build
 pnpm test
 ```
@@ -123,7 +131,7 @@ Notes:
 A pre-commit hook managed by `simple-git-hooks` runs fast CI checks automatically before each commit:
 
 ```bash
-pnpm exec biome check --staged --no-errors-on-unmatched && pnpm check:tokens && cargo fmt --all -- --check && python3 scripts/check-workflow-pinning.py
+pnpm exec biome check --staged --no-errors-on-unmatched && pnpm check:tokens && pnpm check:a11y-labels && cargo fmt --all -- --check && python3 scripts/check-workflow-pinning.py
 ```
 
 If hooks are not installed yet (or after updating `package.json`), run `pnpm prepare`.

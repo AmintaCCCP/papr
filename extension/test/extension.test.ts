@@ -522,6 +522,7 @@ describe("popup.js", () => {
       expect(copyBtns[0].textContent).toBe("复制链接");
 
       // Click Subscribe — uses hidden iframe, NOT chrome.tabs.create
+      subBtns[0].focus();
       subBtns[0].click();
       expect(tabsCreate).not.toHaveBeenCalled();
       const iframe = document.querySelector("iframe");
@@ -529,28 +530,33 @@ describe("popup.js", () => {
       expect(iframe?.getAttribute("src")).toBe(
         `papr://subscribe?url=${encodeURIComponent(feeds[0].feedUrl)}`,
       );
-      expect(subBtns[0].disabled).toBe(true);
+      expect(subBtns[0].disabled).toBe(false);
+      expect(subBtns[0].getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(subBtns[0]);
       expect(subBtns[0].classList.contains("is-sent")).toBe(true);
       expect(subBtns[0].textContent).toContain("已发送");
 
       // Hidden iframe cleans up after 1s; button resets after 2.5s
       vi.advanceTimersByTime(1000);
       expect(document.querySelector("iframe")).toBeNull();
-      expect(subBtns[0].disabled).toBe(true);
+      expect(subBtns[0].getAttribute("aria-disabled")).toBe("true");
 
       vi.advanceTimersByTime(1500);
-      expect(subBtns[0].disabled).toBe(false);
+      expect(subBtns[0].hasAttribute("aria-disabled")).toBe(false);
       expect(subBtns[0].classList.contains("is-sent")).toBe(false);
       expect(subBtns[0].textContent).toBe("在 Papr 中订阅");
 
       // Click Copy URL — writes exact feedUrl and shows temporary Copied label
+      const copyStatus = document.getElementById("copy-status");
       copyBtns[1].click();
       await vi.advanceTimersByTimeAsync(0);
       expect(writeText).toHaveBeenCalledWith("https://stratechery.com/feed/");
       expect(copyBtns[1].textContent).toBe("已复制");
+      expect(copyStatus?.textContent).toBe("已复制: Stratechery");
 
       vi.advanceTimersByTime(1500);
       expect(copyBtns[1].textContent).toBe("复制链接");
+      expect(copyStatus?.textContent).toBe("");
 
       // Protocol handoff displays accessible localized guidance
       const handoffHint = document.getElementById("handoff-hint");
@@ -847,16 +853,21 @@ describe("popup.js", () => {
       document.dispatchEvent(new Event("DOMContentLoaded"));
 
       const copyBtn = document.querySelector<HTMLButtonElement>("button.copy");
+      const copyStatus = document.getElementById("copy-status");
       expect(copyBtn).not.toBeNull();
       copyBtn?.click();
       await vi.advanceTimersByTimeAsync(0);
 
       expect(copyBtn?.textContent).toBe(loadLocale("ja").copyUrlFailed.message);
       expect(copyBtn?.classList.contains("is-error")).toBe(true);
+      expect(copyStatus?.textContent).toBe(
+        `${loadLocale("ja").copyUrlFailed.message}: Example Feed`,
+      );
 
       vi.advanceTimersByTime(1500);
       expect(copyBtn?.textContent).toBe(loadLocale("ja").copyUrlButton.message);
       expect(copyBtn?.classList.contains("is-error")).toBe(false);
+      expect(copyStatus?.textContent).toBe("");
     } finally {
       g.chrome = prevChrome;
       g.PaprDetect = prevDetect;
@@ -1093,6 +1104,188 @@ describe("popup.js", () => {
       expect(subtitle?.textContent).toBe(
         loadLocale("zh_CN").popupNoFeeds.message,
       );
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+
+  it("wraps main content in <main>, mounts a persistent polite copy status region, retains focus with aria-disabled cooldown, and distinguishes multi-feed button labels", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const feeds = [
+      {
+        title: "Blog A",
+        feedUrl: "https://a.example.com/feed.xml",
+        kind: "declared",
+      },
+      {
+        title: "",
+        feedUrl: "https://b.example.com/atom.xml",
+        kind: "declared",
+      },
+    ];
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      // Landmark & persistent live region exist before DOMContentLoaded / user interaction.
+      const main = document.querySelector("main");
+      expect(main).not.toBeNull();
+      expect(main?.contains(document.getElementById("feeds"))).toBe(true);
+      expect(main?.contains(document.getElementById("handoff-hint"))).toBe(
+        true,
+      );
+      expect(main?.contains(document.getElementById("empty"))).toBe(true);
+
+      const copyStatus = document.getElementById("copy-status");
+      expect(copyStatus).not.toBeNull();
+      expect(copyStatus?.getAttribute("role")).toBe("status");
+      expect(copyStatus?.getAttribute("aria-live")).toBe("polite");
+
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: {},
+        tabs: {
+          query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+            cb([{ id: 5 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: { feeds: typeof feeds }) => void,
+          ) => cb({ feeds }),
+        },
+      };
+
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+      );
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+      );
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      const subBtns =
+        document.querySelectorAll<HTMLButtonElement>("button.sub");
+      const copyBtns =
+        document.querySelectorAll<HTMLButtonElement>("button.copy");
+      expect(subBtns).toHaveLength(2);
+      expect(copyBtns).toHaveLength(2);
+
+      // Unique aria-labels including feed title or feedUrl fallback.
+      expect(subBtns[0].getAttribute("aria-label")).toBe(
+        "Subscribe in Papr: Blog A",
+      );
+      expect(subBtns[1].getAttribute("aria-label")).toBe(
+        "Subscribe in Papr: https://b.example.com/atom.xml",
+      );
+      expect(copyBtns[0].getAttribute("aria-label")).toBe("Copy URL: Blog A");
+      expect(copyBtns[1].getAttribute("aria-label")).toBe(
+        "Copy URL: https://b.example.com/atom.xml",
+      );
+      expect(
+        new Set(Array.from(subBtns).map((b) => b.getAttribute("aria-label")))
+          .size,
+      ).toBe(2);
+      expect(
+        new Set(Array.from(copyBtns).map((b) => b.getAttribute("aria-label")))
+          .size,
+      ).toBe(2);
+
+      // Clicking subBtn retains focus and blocks duplicate protocol handoffs during cooldown.
+      subBtns[0].focus();
+      expect(document.activeElement).toBe(subBtns[0]);
+      subBtns[0].click();
+      expect(document.activeElement).toBe(subBtns[0]);
+      expect(subBtns[0].disabled).toBe(false);
+      expect(subBtns[0].getAttribute("aria-disabled")).toBe("true");
+      expect(document.querySelectorAll("iframe")).toHaveLength(1);
+
+      // Second click during cooldown is ignored (no second iframe launched).
+      subBtns[0].click();
+      expect(document.querySelectorAll("iframe")).toHaveLength(1);
+      expect(document.activeElement).toBe(subBtns[0]);
+
+      // After cooldown, aria-disabled is removed and clicking works again.
+      vi.advanceTimersByTime(2500);
+      expect(subBtns[0].hasAttribute("aria-disabled")).toBe(false);
+      subBtns[0].click();
+      expect(document.querySelectorAll("iframe")).toHaveLength(1);
+
+      // Copy status announces success on the persistent live region without moving focus.
+      copyBtns[0].focus();
+      copyBtns[0].click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.activeElement).toBe(copyBtns[0]);
+      expect(copyStatus?.textContent).toBe("Copied: Blog A");
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+
+  it("renders clip-bar inside <main>, clips http(s) pages via papr://clip, and retains focus with aria-disabled cooldown", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      const main = document.querySelector("main");
+      const clipBar = document.getElementById("clip-bar") as HTMLElement;
+      const clipBtn = document.getElementById("clip-btn") as HTMLButtonElement;
+      expect(main?.contains(clipBar)).toBe(true);
+
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: {},
+        tabs: {
+          query: (
+            _q: unknown,
+            cb: (tabs: Array<{ id: number; url: string }>) => void,
+          ) => cb([{ id: 12, url: "https://example.com/article?id=7" }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: { feeds: unknown[] }) => void,
+          ) => cb({ feeds: [] }),
+        },
+      };
+
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+      );
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+      );
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      expect(clipBar.hidden).toBe(false);
+      clipBtn.focus();
+      clipBtn.click();
+      expect(document.activeElement).toBe(clipBtn);
+      expect(clipBtn.disabled).toBe(false);
+      expect(clipBtn.getAttribute("aria-disabled")).toBe("true");
+      expect(clipBtn.classList.contains("is-sent")).toBe(true);
+      const iframes = document.querySelectorAll("iframe");
+      expect(iframes).toHaveLength(1);
+      expect(iframes[0].getAttribute("src")).toBe(
+        `papr://clip?url=${encodeURIComponent("https://example.com/article?id=7")}`,
+      );
+
+      // Second click during cooldown is ignored.
+      clipBtn.click();
+      expect(document.querySelectorAll("iframe")).toHaveLength(1);
+
+      // Resets after 2.5s.
+      vi.advanceTimersByTime(2500);
+      expect(clipBtn.hasAttribute("aria-disabled")).toBe(false);
+      expect(clipBtn.classList.contains("is-sent")).toBe(false);
     } finally {
       g.chrome = prevChrome;
       g.PaprDetect = prevDetect;

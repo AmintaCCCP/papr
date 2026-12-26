@@ -68,7 +68,7 @@
 
 .lightbox-thumb[aria-current="true"] {
   opacity: 1;
-  border-color: var(--accent);
+  border-color: var(--on-solid);
 }
 
 .lightbox-thumb[aria-current="true"]::after {
@@ -79,7 +79,7 @@
   bottom: 3px;
   height: 3px;
   border-radius: var(--radius-pill);
-  background: var(--accent);
+  background: var(--on-solid);
   pointer-events: none;
 }
 
@@ -87,6 +87,12 @@
   outline: var(--focus-ring-width) solid var(--on-solid);
   outline-offset: 2px;
   opacity: 1;
+}
+
+.lightbox-prev:focus-visible,
+.lightbox-next:focus-visible {
+  outline: 2px solid var(--on-solid);
+  outline-offset: 2px;
 }
 
 .lightbox-thumb img {

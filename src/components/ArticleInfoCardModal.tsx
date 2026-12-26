@@ -488,8 +488,11 @@ export default function ArticleInfoCardModal({
               <canvas
                 ref={canvasRef}
                 className="aic-preview-canvas"
+                role="img"
                 aria-label={t("articleInfoCard.previewLabel")}
-              />
+              >
+                {t("articleInfoCard.previewLabel")}
+              </canvas>
             </div>
 
             {editorOpen && (
