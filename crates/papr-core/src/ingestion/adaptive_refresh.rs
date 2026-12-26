@@ -138,7 +138,13 @@ fn filter_due_feeds_at(
         };
 
         // Respect manual per-feed intervals, never-fetched feeds, and existing
-        // failure backoff without adding adaptive delay or stagger.
+        // failure backoff without adding adaptive delay or stagger. A failing
+        // feed retries on its exponential backoff schedule (`next_retry_at`,
+        // 15m → 24h) rather than waiting for the global/adaptive interval: the
+        // 5m pre-filter lets it through as soon as `next_retry_at` elapses, so
+        // a transient failure recovers sooner than the old
+        // `max(global_min, next_retry_at)` rule. Auto-pause after repeated
+        // failures is still enforced by the SQL pre-filter.
         if refresh_interval_min.is_some() || last_fetched_at.is_none() || consecutive_failures > 0 {
             due.push(candidate);
             continue;
@@ -646,8 +652,35 @@ mod tests {
     }
 
     #[test]
-    fn recent_articles_query_uses_feed_index() {
+    fn failing_feed_retries_on_backoff_schedule_before_global_interval() {
         let conn = setup_memory_db();
+        let now = Utc::now();
+
+        // Global interval 60m, first failure 15m ago with next_retry_at
+        // elapsed. The old max(global_min, next_retry_at) rule would have
+        // waited 60m; adaptive refresh intentionally honors the exponential
+        // backoff schedule instead.
+        insert_feed(
+            &conn,
+            301,
+            Some(now - TimeDelta::minutes(15)),
+            None,
+            1,
+            Some(now - TimeDelta::seconds(1)),
+            None,
+        );
+
+        let candidates = db::feeds_due_for_refresh(&conn, MIN_ADAPTIVE_INTERVAL_MIN).unwrap();
+        let due = filter_due_feeds(&conn, candidates, 60).unwrap();
+        let ids: Vec<i64> = due.into_iter().map(|f| f.0).collect();
+        assert_eq!(ids, vec![301]);
+    }
+
+    #[test]
+    fn recent_articles_query_uses_covering_feed_index_without_temp_btree() {
+        // Use the real migrated schema (including idx_articles_feed_sort) so
+        // the plan matches production rather than a hand-written subset.
+        let conn = db::test_conn();
         let mut stmt = conn
             .prepare(
                 "EXPLAIN QUERY PLAN
@@ -667,12 +700,16 @@ mod tests {
             .unwrap();
         let plan = details.join(" | ");
         assert!(
-            plan.contains("idx_articles_feed"),
-            "expected query plan to use idx_articles_feed, got: {plan}"
+            plan.contains("idx_articles_feed_sort"),
+            "expected query plan to use idx_articles_feed_sort, got: {plan}"
         );
         assert!(
             !plan.contains("SCAN articles"),
             "query must not full-scan articles table, got: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "query must not sort in a temp B-tree, got: {plan}"
         );
     }
 }

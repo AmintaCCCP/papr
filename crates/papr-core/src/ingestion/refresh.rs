@@ -33,6 +33,12 @@ use tokio::task::JoinSet;
 /// `add_newsletter_source` probe so a hung server can't hang the Add dialog.
 pub const NEWSLETTER_POLL_TIMEOUT_SECS: u64 = 90;
 
+/// Settings key storing the Unix timestamp (seconds) of the last desktop
+/// maintenance tail run (sync, prefetch, cache pruning). The scheduler uses it
+/// to keep running that tail at the global refresh cadence even when adaptive
+/// intervals leave every feed idle.
+pub const MAINTENANCE_LAST_RUN_KEY: &str = "maintenance_last_run";
+
 /// Result of polling one newsletter mailbox: the feed id paired with either the
 /// raw RFC822 message bytes or an error string describing the failure.
 type MailboxPoll = (i64, Result<Vec<Vec<u8>>, String>);
@@ -46,6 +52,11 @@ pub struct RefreshSummary {
     /// pipeline entirely. Lets the desktop scheduler keep idle ticks genuinely
     /// idle (no notifications / sync / tray refresh on an empty cycle).
     pub ran: bool,
+    /// `true` when the desktop maintenance tail (sync, prefetch, cache pruning)
+    /// is due even though no feed was fetched this cycle. Adaptive intervals
+    /// can leave every feed idle for up to 24 hours; the tail must still run at
+    /// the global refresh cadence so it is never starved.
+    pub maintenance_due: bool,
     /// Post-commit rule side effects (`notify` / `webhook`) for newly inserted
     /// articles, dispatched asynchronously after ingestion commits.
     pub post_commit_effects: Vec<db::PostCommitRuleEffect>,
@@ -672,6 +683,7 @@ pub async fn refresh_core(
         dedup,
         rules,
         retention_due,
+        maintenance_due,
     ) = db
         .read(move |conn| -> AppResult<_> {
             // One read snapshot for the feed sets, settings and rules: readers
@@ -754,6 +766,11 @@ pub async fn refresh_core(
                     let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
                     now - last_run >= 86_400
                 });
+            let maintenance_due = global_min < db::REFRESH_OFF_MINUTES && {
+                let now = chrono::Utc::now().timestamp();
+                let last_run = db::setting_parsed::<i64>(conn, MAINTENANCE_LAST_RUN_KEY, 0);
+                now.saturating_sub(last_run) >= global_min.saturating_mul(60)
+            };
             Ok((
                 feeds,
                 newsletters,
@@ -766,6 +783,7 @@ pub async fn refresh_core(
                 dedup,
                 rules,
                 retention_due,
+                maintenance_due,
             ))
         })
         .await?;
@@ -795,6 +813,7 @@ pub async fn refresh_core(
         return Ok(RefreshSummary {
             new_articles: 0,
             ran: false,
+            maintenance_due,
             post_commit_effects: Vec::new(),
             retention_ran: false,
         });
@@ -1066,6 +1085,7 @@ pub async fn refresh_core(
     Ok(RefreshSummary {
         new_articles: total_new,
         ran: !idle_by_breaker,
+        maintenance_due,
         post_commit_effects,
         retention_ran,
     })
@@ -5027,5 +5047,213 @@ EOF
             assert_eq!(rss_error.as_deref(), Some("boom"));
         })
         .await;
+    }
+
+    fn seed_feed_with_articles(
+        conn: &Connection,
+        feed_url: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        article_offsets: &[chrono::TimeDelta],
+        fetched_ago: chrono::TimeDelta,
+    ) -> i64 {
+        let feed_id = db::insert_feed(
+            conn,
+            feed_url,
+            None,
+            "Test Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        for (idx, offset) in article_offsets.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO articles (feed_id, guid, title, published_at, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    feed_id,
+                    format!("guid-{idx}"),
+                    format!("Article {idx}"),
+                    (now - *offset).to_rfc3339(),
+                    now.format("%Y-%m-%d %H:%M:%S").to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE feeds SET last_fetched_at = ?2 WHERE id = ?1",
+            rusqlite::params![
+                feed_id,
+                (now - fetched_ago).format("%Y-%m-%d %H:%M:%S").to_string()
+            ],
+        )
+        .unwrap();
+        feed_id
+    }
+
+    #[tokio::test]
+    async fn due_refresh_signals_maintenance_when_all_feeds_are_low_frequency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("maintenance_due.db")).unwrap();
+        let now = chrono::Utc::now();
+        db.write(move |conn| {
+            db::set_setting(conn, "refresh_interval_min", "30").unwrap();
+            // Weekly publishing cadence -> adaptive interval clamps to 1440m.
+            let offsets: Vec<chrono::TimeDelta> =
+                (1..=5).map(|i| chrono::TimeDelta::days(i * 7)).collect();
+            seed_feed_with_articles(
+                conn,
+                "https://example.com/low-frequency.xml",
+                now,
+                &offsets,
+                chrono::TimeDelta::hours(2),
+            );
+        })
+        .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // No maintenance run recorded yet: the idle cycle must still tell the
+        // scheduler to run its maintenance tail (sync / prefetch / cache prune).
+        let summary = refresh_core(&db, &client, None, None, RefreshScope::Due, |_| {})
+            .await
+            .unwrap();
+        assert!(!summary.ran, "low-frequency feed must not be fetched");
+        assert!(
+            summary.maintenance_due,
+            "maintenance must still be due on an idle cycle"
+        );
+
+        // Once the tail has run and stamped the timestamp, the next idle tick
+        // within the global interval stays genuinely idle.
+        let now_ts = chrono::Utc::now().timestamp();
+        db.write(move |conn| {
+            db::set_setting(conn, MAINTENANCE_LAST_RUN_KEY, &now_ts.to_string()).unwrap();
+        })
+        .await;
+        let summary = refresh_core(&db, &client, None, None, RefreshScope::Due, |_| {})
+            .await
+            .unwrap();
+        assert!(!summary.ran);
+        assert!(
+            !summary.maintenance_due,
+            "maintenance must wait a full global interval"
+        );
+
+        // After the global interval elapses, maintenance is due again even
+        // though the feed is still not due.
+        let stale_ts = chrono::Utc::now().timestamp() - 31 * 60;
+        db.write(move |conn| {
+            db::set_setting(conn, MAINTENANCE_LAST_RUN_KEY, &stale_ts.to_string()).unwrap();
+        })
+        .await;
+        let summary = refresh_core(&db, &client, None, None, RefreshScope::Due, |_| {})
+            .await
+            .unwrap();
+        assert!(!summary.ran);
+        assert!(summary.maintenance_due);
+    }
+
+    #[tokio::test]
+    async fn due_refresh_with_refresh_off_uses_legacy_path_and_stays_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("refresh_off.db")).unwrap();
+        let now = chrono::Utc::now();
+        db.write(move |conn| {
+            db::set_setting(
+                conn,
+                "refresh_interval_min",
+                &db::REFRESH_OFF_MINUTES.to_string(),
+            )
+            .unwrap();
+            seed_feed_with_articles(
+                conn,
+                "https://example.com/feed.xml",
+                now,
+                &[],
+                chrono::TimeDelta::hours(2),
+            );
+        })
+        .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let summary = refresh_core(&db, &client, None, None, RefreshScope::Due, |_| {})
+            .await
+            .unwrap();
+        assert!(
+            !summary.ran,
+            "refresh off must exclude feeds without a manual interval"
+        );
+        assert!(
+            !summary.maintenance_due,
+            "refresh off must not trigger maintenance"
+        );
+    }
+
+    #[tokio::test]
+    async fn due_refresh_fetches_high_frequency_feed_before_global_interval() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rss_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Fast Feed</title>
+    <link>https://fast.example.com</link>
+    <item>
+      <guid>fast-1</guid>
+      <title>Fast Article</title>
+      <link>https://fast.example.com/1</link>
+      <description>Fast body</description>
+    </item>
+  </channel>
+</rss>"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _loopback_guard = fetch::allow_test_loopback_addr(addr);
+        let body_owned = rss_body.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_owned.len(),
+                body_owned
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("due_fast.db")).unwrap();
+        let feed_url = format!("http://{addr}/feed.xml");
+        let now = chrono::Utc::now();
+        db.write(move |conn| {
+            db::set_setting(conn, "refresh_interval_min", "30").unwrap();
+            // Articles every 10 minutes -> adaptive interval 5m.
+            let offsets: Vec<chrono::TimeDelta> = (1..=5)
+                .map(|i| chrono::TimeDelta::minutes(i * 10))
+                .collect();
+            // Fetched 11 minutes ago: past 5m + <=5m stagger, but well before
+            // the 30m global interval.
+            seed_feed_with_articles(
+                conn,
+                &feed_url,
+                now,
+                &offsets,
+                chrono::TimeDelta::minutes(11),
+            );
+        })
+        .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let summary = refresh_core(&db, &client, None, None, RefreshScope::Due, |_| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(
+            summary.ran,
+            "high-frequency feed must be fetched before the global interval"
+        );
     }
 }

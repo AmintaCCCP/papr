@@ -1352,6 +1352,18 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             END;
             "#,
         ),
+        // v51: covering index for the adaptive-refresh scheduler's per-feed
+        // "latest 10 articles" lookup. Without it SQLite reads every article
+        // of the feed and sorts them in a temp B-tree on every scheduler tick;
+        // with it the query is an index-only range scan in the requested order.
+        M::up(
+            "CREATE INDEX IF NOT EXISTS idx_articles_feed_sort
+                ON articles(feed_id,
+                            datetime(COALESCE(published_at, fetched_at)) DESC,
+                            id DESC,
+                            published_at,
+                            fetched_at);",
+        ),
     ])
 });
 
@@ -14904,7 +14916,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -14916,7 +14928,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(50)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(51)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -14928,27 +14940,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 51 {
+            if version == 52 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 51).unwrap();
+                conn.pragma_update(None, "user_version", 52).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 51 {
+            if version == 52 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    51
+                    52
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    50
+                    51
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
