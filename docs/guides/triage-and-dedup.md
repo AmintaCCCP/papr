@@ -60,6 +60,8 @@ flowchart TB
 | **Layer 4：单源覆盖（`feeds`）** | 为特定订阅源定制细粒度过滤规则，单条上限 **`MAX_SCOPE_OVERRIDE_CHARS = 800`** 字符；文件夹与单源覆盖总条目上限 **`MAX_OVERRIDE_ENTRIES = 500`** | 命中该订阅源的文章 |
 
 > 批处理边界：每批送审 **`TRIAGE_BATCH_SIZE = 12`** 篇；后台刷新自动触发上限 **`REFRESH_TRIAGE_LIMIT = 36`** 篇，手动触发上限 **`MAX_TRIAGE_LIMIT = 120`** 篇。当 AI 每日/月度预算耗尽时，流水线会立即暂停并返回 `budget_paused = true` 与剩余未评文章数 `remaining`，确保已评结果完整落盘。
+>
+> 设置表单护栏（PR #231）：`TriageCriteriaDialog.tsx` 与 `TriageDedupSettingsSection.tsx` 对各配置项采用独立读取结算（单项加载失败不会伪造默认值覆盖破坏性清理操作），在字符上限、复投边界、候选上限与去重摘要清理等表单动作中提供互斥锁与二次确认弹窗。
 
 ### 3.2 一键生成读者画像草稿（基于本地阅读足迹）
 
@@ -106,7 +108,7 @@ flowchart TB
 1. **输出截断紧凑重试（Stage 2）**：若模型返回 `completed == false`（对应标准错误码 `aiDedupIncomplete`），自动在 Prompt 末尾追加 **`STAGE2_COMPACT_RETRY_SUFFIX`**（要求精简篇幅并完整闭合结构）并重试 **1 次**。
 2. **一般瞬时网络/5xx 故障重试（Stage 2）**：经 `is_transient_stage2_error` 判定为非 429 的网络超时、连接重置或 500/502/503/504 服务端错误时，等待 **`STAGE2_TRANSIENT_RETRY_DELAY = 1200ms`**（可取消）后自动重试 **1 次**。
 3. **HTTP 429 / 529 限流分类与 `DedupRateLimitCoordinator`（覆盖 Stage 1 与 Stage 2）**：
-   - **限流分类（`AiRateLimitKind`）**：区分临时 RPM/TPM 限流（`Transient`）与账号/免费层额度耗尽（`QuotaExhausted`）。解析上游 `Retry-After`、`retry-after-ms` 或 `x-ratelimit-reset-*` 响应头，并将等待时间安全钳制在 **`RATE_LIMIT_RETRY_AFTER_MIN = 500ms`** 至 **`RATE_LIMIT_RETRY_AFTER_MAX = 120s`** 之间。
+   - **限流分类与响应头解析（`AiRateLimitKind` / `parse_retry_after_headers`）**：区分临时 RPM/TPM 限流（`Transient`）与账号/免费层额度耗尽（`QuotaExhausted`）。`parse_retry_after_headers` 依次解析上游 `retry-after-ms`、`Retry-After` 与 `x-ratelimit-reset-requests` 响应头，并将等待时间安全钳制在 **`RATE_LIMIT_RETRY_AFTER_MIN = 500ms`** 至 **`RATE_LIMIT_RETRY_AFTER_MAX = 120s`** 之间。
    - **自适应并发降级与指数退避**：首次遭遇 429 时，协调器立即将有效并发从 `STAGE2_CONCURRENCY = 2` 降级为**串行（并发 1）**并在恢复后保持 **`degraded_pacing = 1500ms`** 的请求间隔；若服务端未提供 `Retry-After`，则按 **`base_backoff = 2s`** 至 **`max_backoff = 30s`** 执行指数退避并叠加 **`max_jitter = 500ms`** 随机抖动。
    - **单条重试与运行级熔断**：单个 Stage 1 批次或 Stage 2 簇最多重试 **`max_retries_per_item = 2`** 次；若整次运行累计出现 **`max_consecutive_rate_limits = 4`** 次连续瞬时 429（或任意一次明确命中 `QuotaExhausted`），立即触发运行级熔断器，快速跳过剩余簇并向 UI 返回脱敏后的可操作提示。
 4. **错误脱敏截断**：最终失败的诊断信息经 **`STAGE2_ERROR_MAX_CHARS = 240`** 截断并剥离敏感凭据（如 Bearer Token、`sk-*` 密钥）后再返回 UI，避免超长 HTML 错误页或密钥泄露污染前端提示。

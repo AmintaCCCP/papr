@@ -141,10 +141,10 @@ flowchart LR
     TRIG["触发入口<br/>定时轮询 / 手动刷新 / OPML 导入 / CLI refresh"] --> LOCK["scheduler::refresh_all<br/>单飞锁 AppState::refresh_lock"]
     LOCK --> CORE["papr_core::ingestion::refresh::refresh_core<br/>按 RefreshScope（All/Due/Feed/Folder）筛选"]
 
-    CORE --> RSS["RSS / Atom / JSON Feed<br/>sources.rs 实时 URL 归一化（Bluesky/GitHub/ArXiv/Bilibili）<br/>Semaphore 并发 + reqwest rustls"]
+    CORE --> RSS["RSS / Atom / JSON Feed<br/>sources.rs 实时 URL 归一化（Bluesky/GitHub/ArXiv/Bilibili/小宇宙）<br/>Semaphore 并发 + reqwest rustls + YouTube 多客户端字幕"]
     CORE --> IMAP["IMAP Newsletter<br/>90s 超时（NEWSLETTER_POLL_TIMEOUT_SECS）"]
     CORE --> HTML["HTML CSS 选择器抓源<br/>html_selector.rs"]
-    CORE --> SOCIAL["内置社媒解析器<br/>X / 小红书 / 快手（抖动限频）"]
+    CORE --> SOCIAL["内置社媒解析器<br/>X / 小红书（抖动限频 + Playwright 回退 + XhsCircuitBreaker 熔断）/ 快手"]
     CORE --> RSSHUB["本地 RSSHub 引擎<br/>EngineManager（Bun 子进程）"]
     CORE --> SCRIPT["自定义脚本源<br/>custom_script.rs"]
 
@@ -154,7 +154,7 @@ flowchart LR
     end
 
     SCRIPT --> GATE
-    EXEC --> PARSE["feed-rs 解析 + FeedSanitizer HTML 清洗"]
+    EXEC --> PARSE["feed-rs 解析 + sanitize.rs 清洗<br/>安全内嵌 SVG 与数学公式渲染 · 规则改写后二次清洗"]
     RSS --> PARSE
     IMAP --> PARSE
     HTML --> PARSE
@@ -183,15 +183,15 @@ flowchart TB
     subgraph Dedup["两阶段 AI 去重合并与摘要保留（dedup_runner.rs + dedup.rs）"]
         S0["Stage 0：筛选未读候选<br/>默认 72h / 上限 100（10-1000 可配）<br/>提取图片清单（每簇 ≤ 16 张）"]
         S05["Stage 0.5：向量召回与按需补算<br/>内存向量 Z 值校准 + 单例剪枝<br/>无向量时回退词法分块（每批 ≤ 24 篇）"]
-        S1["Stage 1：批量 LLM 聚类（每簇 2-8 篇）<br/>截断/解析失败自动增额重试并二分拆批"]
-        S2["Stage 2：并发合成（并发 2 · 全文预算 28000 字）<br/>不完整触发紧凑重试 · 瞬态故障 1200ms 退避重试<br/>[IMG_k] 还原 figure + [k] 转为 papr://article/{id}"]
+        S1["Stage 1：批量 LLM 聚类（每簇 2-8 篇）<br/>截断/解析失败自动增额重试并二分拆批<br/>接入 DedupRateLimitCoordinator 429 限流协调"]
+        S2["Stage 2：并发合成（并发 2 · 全文预算 28000 字）<br/>不完整触发紧凑重试 · 非 429 瞬态 1200ms 重试<br/>429 降级串行 1500ms/指数退避/连续 4 次熔断<br/>[IMG_k] 还原 figure + [k] 转为 papr://article/{id}"]
         S0 --> S05 --> S1 --> S2 --> DCOMMIT["原子提交 db::commit_dedup_cluster<br/>原文标已读 + 摘要手动/批量清理与自动保留策略"]
     end
 
     subgraph Briefing["定时简报调度与脱敏投递（briefing_scheduler.rs + briefing_delivery.rs）"]
         BSCHED["briefing_scheduler 单飞锁<br/>交互式 AI 对话优先让行"] --> SLOTS["计算到期与漏跑槽位<br/>最多回补 7 天（MAX_BACKFILL_DAYS = 7）<br/>按 3s 节流（BACKFILL_PACE_DELAY）"]
         SLOTS --> CLAIM["SQLite 幂等抢占<br/>(schedule_id, scheduled_date)"]
-        CLAIM --> RUNB["ai_pipelines::run_briefing<br/>复用 AI 分级路由与预算护栏"]
+        CLAIM --> RUNB["ai_pipelines::run_briefing<br/>briefing_engine_config：均衡配额(3/8/24)+零丢弃兜底<br/>ProcessingProfile · BM25 历史检索 · 两阶段头中尾采样"]
         RUNB --> BSAVE["落盘简报 + 发送 briefings-updated 与桌面通知"]
         BSAVE --> DELIVER["事务外异步外发（dispatch_briefing_deliveries）<br/>自定义 Webhook（并发 4 / 超时 15s）<br/>rustls TLS + AUTH PLAIN SMTP 邮件（脱敏日志）"]
     end
@@ -270,7 +270,8 @@ flowchart TB
 | --- | --- | --- |
 | `src/` | React 19 桌面端入口、全局状态、IPC 封装、8 套视觉主题、300 PPI 墨水屏模式、自定义 CSS 与播放控制 | `main.tsx`、`App.tsx`、`api.ts`、`store.ts`、`themes.ts`、`themePresets.css`、`einkMode.ts`、`einkMode.css`、`player.ts`、`podcastAsr.ts`、`styles.css` |
 | `src/components/` | 阅读器、四层分诊准则弹窗、墨水屏控制面板、快捷键浮层、高亮库、金句海报、自定义脚本指引、设置页、AI 简报与定时弹窗 | `TriageCriteriaDialog.tsx`、`EinkControlPopover.tsx`、`EinkOverlay.tsx`、`ShortcutsOverlay.tsx`、`CustomFontPicker.tsx`、`AIBriefingView.tsx`、`BriefingScheduleModal.tsx`、`HighlightsView.tsx`、`QuotePosterModal.tsx`、`CustomScriptGuide.tsx` |
-| `src/lib/` | 离线 Canvas 渲染、A4 PDF/Markdown 导出、图片动作、自定义快捷键注册表（WCAG 2.1.4）与平台工具 | `shortcuts.ts`、`quotePosterCanvas.ts`、`exportDocument.ts`、`imageActions.ts`、`overlay.ts`、`parsers.ts` |
+| `public/` | 首屏渲染前主题/密度/语言防闪烁启动脚本与静态资源 | `boot-theme.js` |
+| `src/lib/` | 离线 Canvas 渲染、A4 PDF/Markdown 导出、图片动作、URL 协议白名单校验、自定义快捷键注册表（WCAG 2.1.4）与平台工具 | `shortcuts.ts`、`safeUrl.ts`、`quotePosterCanvas.ts`、`exportDocument.ts`、`imageActions.ts`、`overlay.ts`、`parsers.ts` |
 | `src-tauri/src/` | Tauri v2 桌面宿主、274 个 IPC 命令、后台调度、平台登录态窗口、免费翻译降级链、服务生命周期托管与导出连接器 | `lib.rs`、`state.rs`、`commands.rs`、`triage_criteria_commands.rs`、`platform_auth.rs`、`server_lifecycle.rs`、`scheduler.rs`、`ai_pipelines.rs`、`dedup_runner.rs`、`briefing_scheduler.rs`、`briefing_delivery.rs`、`web_server.rs`、`mcp_server.rs`、`yt_embed.rs`、`page_view.rs`、`integrations.rs`、`tray.rs`、`notify.rs`、`backing.rs`、`translate.rs` |
 | `src-tauri/mobile-web/` | 零构建内嵌移动端 Web + PWA（由 `web_server.rs` 通过 `include_str!` 编译期内嵌） | `index.html`、`app.js`、`styles.css`、`manifest.webmanifest` |
 | `crates/papr-core/src/` | UI 无关共享核心库（33 个公共模块）：SQLite 池、智能视图 DSL、零 LLM 趋势、检索、Ollama 分块向量、AI、播客、FSRS、Bun 运行时与 HTTP 底座 | `lib.rs`、`db.rs`、`models.rs`、`error.rs`、`net_guard.rs`、`saved_views.rs`、`trends.rs`、`ai.rs`、`search.rs`、`embeddings.rs`、`dedup.rs`、`dedup_eval.rs`、`topics.rs`、`triage.rs`、`fsrs.rs`、`briefing_audio.rs`、`podcast.rs`、`podcast_asr.rs`、`podcast_downloads.rs`、`youtube.rs`、`sync.rs`、`media_cache.rs`、`fonts.rs`、`sanitize.rs`、`bun_runtime.rs`、`http_server.rs`、`opml.rs`、`folo.rs`、`mcp_setup.rs`、`agent_helpers.rs` |
@@ -291,11 +292,11 @@ flowchart TB
 - **Ollama 向量分块与协议兼容**：`OllamaEmbedder` 默认按 **`OLLAMA_EMBED_CHUNK_SIZE = 16`** 分块调用批量 `/api/embed`；遇到 HTTP `404` 时自动探测回退至旧版 `/api/embeddings`，且**仅在 `/api/embeddings` 确实成功后才锁定回退标志**，防止因「模型尚未拉取」导致的 404 永久禁用新版批量接口。
 - **单飞锁保护与退出清理**：定时刷新（`refresh_lock`）、AI 去重（`DedupRunGuard`）、定时简报（`briefing_scheduler_lock`）、移动 Web 服务启停（`web_server_lock`）与 MCP HTTP 启停（`mcp_server_lock`）均由独立锁保护，防止并发重入；`RunEvent::Exit` 统一回收 `web_server`、`mcp_server`、`yt_embed` 以及本地 RSSHub / `webxtract` 子进程。
 - **CSP、URL 协议白名单、子进程与子窗口隔离**：
-  - Tauri 主窗口启用严格 CSP 策略（PR #227），摄取、WebView 导航、外部链接打开与导出链接统一强制 **HTTP(S) URL 协议白名单**（PR #228）；
-  - 自定义脚本默认关闭（`custom_scripts_enabled = false`）并锁定在 `scripts_dir`；本地 RSSHub 子进程仅允许透传白名单环境变量键（PR #226），防止无关敏感环境变量泄漏；
+  - Tauri 主窗口启用严格 `csp` 与开发态 `devCsp` 双策略（PR #227），摄取、WebView 导航、外部链接打开与导出链接统一强制 **HTTP(S) URL 协议白名单**（含前端 `src/lib/safeUrl.ts`，PR #228）；
+  - 规则改写 HTML 后强制执行二次 `sanitize` 清洗；自定义脚本默认关闭（`custom_scripts_enabled = false`）并锁定在 `scripts_dir`；本地 RSSHub 子进程路由配置通过**危险环境变量黑名单**（`DISALLOWED_ENV_KEY_PREFIXES`：`LD_`、`DYLD_`、`BUN_`、`PLAYWRIGHT_`、`OPENSSL_` 及 `DISALLOWED_ENV_KEYS` 如 `NODE_OPTIONS`/`NODE_TLS_REJECT_UNAUTHORIZED`/`PATH`/`PORT` 等，PR #226）拦截高危系统与运行时键注入；
   - MCP HTTP 默认仅监听 `127.0.0.1:14321` 并强制校验 `Host`/`Origin`；
   - YouTube 播放窗口（`yt-player`）、YouTube 登录窗口（`yt-signin`）与小红书登录窗口（`xhs-signin`）均未列入 `capabilities/default.json`，具备**零 Tauri IPC 权限**（PR #242）。
 - **前端交互安全、免费翻译容错与无障碍门禁**：
   - 桌面端快捷键提供 WCAG 2.1.4 三档单字符门控（`single`/`alt`/`off`）与 `pref.shortcutOverrides` 冲突检测；自定义 CSS 受 `256 KiB` UTF-8 上限、NUL 净化及 `?safeCss=1` 安全绕过保护（PR #236）；
   - 免密钥免费翻译通过 `Google (clients5)` → `Google (googleapis)` → `Bing` → `DeepL` 四端点有序降级与每端点 `EndpointCircuitBreaker`（默认冷却 `300s`、`Retry-After` 上限 `24h`）保障可用性（PR #237）；
-  - 前端 CI 流水线强制执行 `pnpm check && pnpm check:tokens && pnpm check:a11y-labels && pnpm build && pnpm test`，持续守护设计令牌与表单控件无障碍标签合规（PR #241）。
+  - 前端与跨端无障碍持续加固（移动端 PWA/浏览器扩展无障碍 PR #235、`CustomFontPicker` ARIA 组合框键盘导航 PR #238、桌面端无障碍加固 PR #241、全量 CSS 样式表自动发现令牌校验 PR #243），CI 流水线强制执行 `pnpm check && pnpm check:tokens && pnpm check:a11y-labels && pnpm build && pnpm test`。

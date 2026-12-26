@@ -74,7 +74,7 @@ DEFAULT_EINK_STATE = {
 }
 ```
 
-三种环境光预设对应不同的纸纹颗粒强度（`--eink-grain-opacity`）：
+三种环境光预设对应不同的纸纹颗粒强度（`--eink-grain-opacity`），且对应的预览色板变量（`--eink-swatch-window`、`--eink-swatch-sunlight`、`--eink-swatch-lamp`）已无条件提升至 `:root`（PR #231），即使当前尚未开启 `data-eink="on"` 也能在控制面板中清晰渲染色板预览：
 
 | 预设值（`ambient`） | 纸纹颗粒不透明度（`grain`） | 视觉观感 |
 | --- | --- | --- |
@@ -101,7 +101,8 @@ DEFAULT_EINK_STATE = {
 - **总开关（Enable）**：一键开启或退出 E-Ink 光学层；
 - **环境光预设（Ambient Presets）**：在 `window` / `sunlight` / `lamp` 之间切换；
 - **前光亮度与色温滑块（`0..100`）**：实时驱动 `computeEinkOpticalVars` 无卡顿预览；
-- **哑光单色配图（Monochrome Images）**：开启后将文章插图转为柔和单色纸面反差；`data-eink-mono-images` 与 `monoImages` 状态保持严格联动（PR #231），仅在 `enabled === true` 且 `monoImages === true` 时应用单色滤镜，关闭 E-Ink 模式或取消勾选时立即恢复原彩；
+- **哑光单色配图（Monochrome Images）**：开启后将文章插图转为柔和单色纸面反差；在 `EinkControlPopover.tsx` 中，**当 E-Ink 尚未开启时点击 `monoImages` 开关会自动开启 E-Ink 模式**（`if (!enabled) setEnabled(true)`），同时 `data-eink-mono-images` 与 `monoImages` 状态保持严格联动，关闭 E-Ink 模式或取消勾选时立即恢复原彩（PR #231）；
+- **全工作区样式覆盖（PR #231）**：`src/einkMode.css` 在开启 `data-eink="on"` 后除正文阅读器外，同步完整覆盖 **AI 简报（`.briefing-view`）、高亮库（`.highlights-pane`）、欢迎页（`.welcome-canvas`）与 AI 聊天（`.ai-chat`）** 等区域，确保跨视图切换保持一致的电子纸质感；
 - **重置（Reset）**：一键恢复至 `DEFAULT_EINK_STATE` 推荐值。
 
 ---

@@ -25,7 +25,7 @@ flowchart TB
         TICK["后台刷新完成后异步触发"] --> LOCK["单飞锁 briefing_scheduler_lock<br/>交互式 AI 对话进行中则主动让行"]
         LOCK --> CALC["compute_due_and_missed_slots<br/>支持 daily / weekly<br/>过去漏跑最多回补 7 天（MAX_BACKFILL_DAYS = 7）"]
         CALC --> CLAIM["按 (schedule_id, scheduled_date) 幂等抢占<br/>连续补跑间隔 3s（BACKFILL_PACE_DELAY）"]
-        CLAIM --> GEN["ai_pipelines::run_briefing<br/>briefing_engine_config：均衡配额(3/8/24+零丢弃溢出)<br/>4 种领域配置 · BM25 历史检索(K1=1.5/B=0.75)<br/>45%/30%/25% 头中尾采样 · 旧知重现"]
+        CLAIM --> GEN["ai_pipelines::run_briefing<br/>briefing_engine_config：均衡配额(3/8/24+零丢弃溢出+papr://article兜底)<br/>ProcessingProfile 自动识别 · 零 LLM BM25 历史检索(K1=1.5/B=0.75)<br/>两阶段 45%/30%/25% 头中尾采样 · 旧知重现"]
         GEN -->|"成功"| SAVE["落盘简报 + 通知 + briefings-updated"]
         GEN -->|"无文章"| SKIP["标记 skipped_empty（不打扰通知）"]
         GEN -->|"失败"| FAIL["标记 failed + 本地化错误通知<br/>aiIncompleteResponse / aiEmptyResponse"]
@@ -47,11 +47,11 @@ flowchart TB
     end
 
     subgraph PodcastCache["播客离线缓存与云端 ASR（podcast_downloads.rs / podcast_asr.rs）"]
-        DL["下载单集（episode-{id}.{ext}）<br/>白名单扩展名 + 路径穿越校验"] --> QUOTA{"总占用 > podcast_cache_quota_mb？<br/>（默认 2048 MiB）"}
+        DL["下载单集（episode-{id}.{ext}）<br/>白名单扩展名 · 路径穿越校验<br/>仅跟随 301/302/303/307/308 重定向"] --> QUOTA{"总占用 > podcast_cache_quota_mb？<br/>（默认 2048 MiB）"}
         QUOTA -->|"是"| LRU["LRU 自动淘汰<br/>优先已听/已读，其次按 last_accessed_at"]
         QUOTA -->|"否"| READY["就绪 · 本地 Range 播放"]
         LRU --> READY
-        READY -.->|"无官方字幕时按需转写"| ASR["云端 ASR 分片上传<br/>单片 ≤ MAX_CLOUD_CHUNK_BYTES (20 MiB)<br/>tokio::sync::Semaphore 有界并发"]
+        READY -.->|"无官方字幕时按需转写"| ASR["云端 ASR 分片上传（仅跟随 301/302/303/307/308）<br/>单片 ≤ MAX_CLOUD_CHUNK_BYTES (20 MiB)<br/>tokio::sync::Semaphore 有界并发"]
     end
 ```
 
@@ -73,18 +73,18 @@ flowchart TB
 
 ### 3.2 AI 简报引擎四大升级（`briefing_engine_config`，PR #247）
 
-在 `crates/papr-core/src/ai.rs` 与 `src-tauri/src/ai_pipelines.rs` 中，简报生成引擎通过 **`briefing_engine_config`** 统一编排以下四项核心能力（均仅影响临时 LLM Prompt 上下文，绝不修改本地存储的文章原文）：
+在 `crates/papr-core/src/ai.rs` 与 `src-tauri/src/ai_pipelines.rs` 中，简报生成引擎通过 **`briefing_engine_config`**（对应结构体 `BriefingEngineConfig`）统一编排以下四项核心能力（均仅影响临时 LLM Prompt 上下文，绝不修改本地存储的文章原文）：
 
-1. **无损均衡配额（`BriefingQuotaConfig`）**：
+1. **无损均衡配额与零丢弃溢出覆盖（`BriefingQuotaConfig`）**：
    - 默认配额：**单订阅源精选上限 `max_featured_per_feed = 3`**、**单文件夹精选上限 `max_featured_per_folder = 8`**、**总精选上限 `max_total_featured = 24`**；
-   - **零丢弃溢出层（Zero-Drop Overflow）**：超出精选配额的文章**绝不会被静默丢弃**，而是全部进入紧凑溢出层（coarse snippet），确保 100% 输入文章均被简报覆盖，避免单个高频源垄断整份简报。
-2. **4 种领域处理配置（`ProcessingProfile`）**：
-   - 支持 `Auto`（自动依据关键词与领域特征选择）、`NewsDigest`（新闻脉络与时间线）、`TechDeepDive`（技术架构、机制、基准与工程权衡）及 `FinanceBrief`（宏观/市场信号、关键数据、催化剂与受影响标的/风险）。
-3. **轻量本地 BM25 历史简报检索（`HistorySearchConfig`）**：
-   - 使用标准 BM25 公式（**`K1 = 1.5`**、**`B = 0.75`**）纯本地扫描近期历史简报，自动注入高度相关的往期脉络以追踪事件连续性；
+   - **零丢弃溢出层与 `papr://article/<id>` 兜底补齐**：超出精选配额的文章**绝不会被静默丢弃**，而是全部进入紧凑溢出层（coarse snippet）；生成完成后，后置校验会检查每篇输入文章是否均已在正文（代码块外）出现精确的 `papr://article/<id>` 引用，若有遗漏则自动追加兜底条目补齐，确保 100% 输入文章覆盖且避免单个高频源垄断整份简报。
+2. **领域处理预设与自动识别（`ProcessingProfile`）**：
+   - 支持 `Auto`（`auto_detect_profile = true` 时依据文件夹/订阅源名称与文章关键词自动识别，同时支持按 `folderProfiles` / `feedProfiles` 绑定）、`NewsDigest`（新闻脉络与时间线）、`TechDeepDive`（技术架构、机制、基准与工程权衡）及 `FinanceBrief`（宏观/市场信号、关键数据、催化剂与受影响标的/风险）。
+3. **本地零 LLM BM25 历史简报检索（`HistorySearchConfig`）**：
+   - 使用标准 BM25 公式（**`K1 = 1.5`**、**`B = 0.75`**）纯本地零 LLM 扫描近期历史简报，自动注入高度相关的往期脉络以追踪事件连续性；
    - 默认参数：**扫描最近 `max_history_docs = 12` 份历史简报**、**最多注入 `max_hits = 3` 条命中**、**最低相关性得分 `min_score = 1.2`**、**单条摘录上限 `max_excerpt_chars = 360`**、**总注入预算 `max_total_chars = 1200`**。
-4. **头中尾三段长文采样（`SamplingConfig`）**：
-   - 对超长精选文章按 **45% 开头（Head） / 30% 中段（Middle） / 25% 结尾（Tail）** 比例分配上下文预算，段间以 `\n[...]\n` 标记衔接，避免传统头部截断丢失文章结论与关键数据。
+4. **两阶段头中尾采样（`SamplingConfig`）**：
+   - 粗览/溢出阶段使用紧凑摘要（`coarse_snippet_chars = 160`），精选与单篇深度阶段（`featured_max_chars = 900`、`deep_article_max_chars = 6000`）对超长文章按 **45% 开头（`head_ratio_pct`） / 30% 中段（`middle_ratio_pct`） / 25% 结尾（`tail_ratio_pct`）** 比例分配上下文预算，段间以 `\n[...]\n` 标记衔接，避免传统头部截断丢失文章结论与关键数据。
 
 ---
 
@@ -160,7 +160,7 @@ flowchart TB
 ## 6. 播客离线缓存与 LRU 配额管理
 
 - **缓存目录与命名**：单集音频下载到 `app_cache_dir/podcast-cache/`，文件名为确定性格式 `episode-<article_id>.<ext>`。
-- **扩展名白名单与重定向状态码边界**：仅允许 `mp3`、`m4a`、`ogg`、`opus`、`wav`、`aac`、`flac`、`mp4`（优先依据 MIME 类型推断，其次 URL 后缀，默认回退 `mp3`）。下载与外发链路遵循严格的 HTTP 重定向边界（PR #249）：仅对 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 重定向，不再将 `304 Not Modified` 或其他非重定向 `3xx` 状态码误判为缺失 `Location` 头的重定向错误。
+- **扩展名白名单与重定向状态码边界**：仅允许 `mp3`、`m4a`、`ogg`、`opus`、`wav`、`aac`、`flac`、`mp4`（优先依据 MIME 类型推断，其次 URL 后缀，默认回退 `mp3`）。播客离线下载（`podcast_downloads.rs`）与云端 ASR 音频拉取（`podcast_asr.rs`）均遵循严格的 HTTP 重定向边界（PR #249）：仅对 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 重定向，不再将 `304 Not Modified` 或其他非重定向 `3xx` 状态码误判为缺失 `Location` 头的重定向错误。
 - **路径安全校验**：`resolve_safe_cache_path` 与 `validate_path_in_cache_dir` 强制校验规范化后的物理路径严格位于缓存目录内部，拦截 `..` 路径穿越与越界符号链接。
 - **配额与自动 LRU 淘汰**：
   - 配置键：**`podcast_cache_quota_mb`**，默认 **`2048 MiB`**（`DEFAULT_PODCAST_CACHE_QUOTA_MB = 2048`，即 `2 GiB`），最小生效值 `64 MiB`（低于 `64` 时回退默认）。

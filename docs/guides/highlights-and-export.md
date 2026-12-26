@@ -44,7 +44,7 @@ flowchart TB
     subgraph OfflineExport["离线视觉与文档导出"]
         HL --> POSTER["金句海报工作室（QuotePosterModal）<br/>2x Canvas 2D · document.fonts 就绪等待<br/>16 套模板 · 3:4 / 1:1 / 16:9 · 多语言日期/标签"]
         ART["文章 / 学习指南 / 播客转写 / AI 对话"] --> DOC["A4 PDF 打印与 Markdown 导出<br/>exportDocument.ts（多语言元信息 + 排版加固）"]
-        ART --> IMG["文章图片复制 PNG / 本地保存<br/>imageActions.ts（Tauri 原生 + Web 回退）"]
+        ART --> IMG["文章图片复制 PNG / 本地保存<br/>imageActions.ts（Tauri 原生 SOCKS5 + WebView/25 MiB 回退）"]
     end
 ```
 
@@ -146,7 +146,7 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 - `transcript`：播客带时间戳文稿转写
 - `ai-chat`：AI 对话记录
 
-后端对应注册 `export_article_markdown`、`export_a4_pdf`、`save_text_file`、`save_binary_file` 等 Tauri 命令。导出的 A4 打印 HTML 与 Markdown 头部元数据（作者、来源、发布时间、分节标签与文档类型标题）均随当前界面语言自动本地化，所有导出文档中的外部超链接均经 **HTTP(S) 协议白名单** 校验（PR #228），并内联安全打印样式（固定页边距、代码块与引用块防跨页撕裂、字体回退链加固），保证中英文与日文长文档在导出 PDF 时排版稳定。
+后端对应注册 `export_article_markdown`、`export_a4_pdf`、`save_text_file`、`save_binary_file` 等 Tauri 命令。导出的 A4 打印 HTML 与 Markdown 头部元数据（作者、来源、发布时间、分节标签与文档类型标题）均随当前界面语言自动本地化，所有文章与高亮导出文档（含 `src/lib/highlightExport.ts`）中的外部超链接均经 `isSafeWebUrl` **HTTP(S) 协议白名单** 校验过滤（PR #228），并内联安全打印样式（固定页边距、代码块与引用块防跨页撕裂、字体回退链加固），保证中英文与日文长文档在导出 PDF 时排版稳定。
 
 ### 6.2 文章图片复制与本地保存（`src/lib/imageActions.ts`、`crates/papr-core/src/ingestion/image.rs`）
 
