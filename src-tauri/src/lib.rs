@@ -507,6 +507,7 @@ pub fn run() {
             commands::pick_local_documents,
             commands::import_local_documents,
             commands::reimport_local_document,
+            commands::open_local_document_file,
             commands::clip_url,
             commands::rename_feed,
             commands::edit_feed_url,

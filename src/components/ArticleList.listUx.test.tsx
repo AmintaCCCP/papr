@@ -571,4 +571,90 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
       queryKey: ["saved-view-counts"],
     });
   });
+
+  it("maps scrolled-past gallery rows to all articles in that row without marking unscrolled rows", async () => {
+    const galleryArticles: ArticleSummary[] = [
+      makeArticle(1, { isRead: false }),
+      makeArticle(2, { isRead: false }),
+      makeArticle(3, { isRead: false }),
+      makeArticle(4, { isRead: false }),
+      makeArticle(5, { isRead: false }),
+      makeArticle(6, { isRead: false }),
+    ];
+    h.listArticles.mockResolvedValue(galleryArticles);
+
+    // 700px wide list-scroll -> 3 gallery columns (row 0: [1,2,3], row 1: [4,5,6]).
+    const origClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return this.classList?.contains("list-scroll") ? 700 : 0;
+      },
+    });
+
+    try {
+      useUi.setState((s) => ({
+        viewMode: "gallery",
+        prefs: {
+          ...s.prefs,
+          markReadOnListScroll: true,
+        },
+      }));
+
+      const { container } = renderList();
+      await waitFor(() => {
+        expect(container.querySelector(".art-gallery-row")).toBeTruthy();
+      });
+
+      vi.useFakeTimers();
+
+      const scroller = mustFind(
+        container.querySelector<HTMLDivElement>(".list-scroll"),
+        ".list-scroll",
+      );
+      // Gallery rowEstimate is 236px: scrolling to 240px crosses row 0 (end = 236)
+      // while row 1 (end = 472) is still visible.
+      Object.defineProperty(scroller, "scrollTop", {
+        value: 240,
+        writable: true,
+        configurable: true,
+      });
+      fireEvent.scroll(scroller);
+
+      await act(async () => {
+        vi.advanceTimersByTime(SCROLL_MARK_READ_DEBOUNCE_MS + 20);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(h.markArticlesReadIds).toHaveBeenCalledTimes(1);
+      expect(h.markArticlesReadIds).toHaveBeenCalledWith([1, 2, 3], true);
+
+      // Scrolling past row 1 (end = 472) marks articles [4, 5, 6].
+      scroller.scrollTop = 480;
+      fireEvent.scroll(scroller);
+
+      await act(async () => {
+        vi.advanceTimersByTime(SCROLL_MARK_READ_DEBOUNCE_MS + 20);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(h.markArticlesReadIds).toHaveBeenCalledTimes(2);
+      expect(h.markArticlesReadIds).toHaveBeenLastCalledWith([4, 5, 6], true);
+    } finally {
+      if (origClientWidth) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "clientWidth",
+          origClientWidth,
+        );
+      } else {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    }
+  });
 });

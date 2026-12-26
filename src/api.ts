@@ -490,6 +490,9 @@ export const importLocalDocuments = (
 export const reimportLocalDocument = (articleId: number) =>
   invoke<LocalDocImportItem>("reimport_local_document", { articleId });
 
+export const openLocalDocumentFile = (articleId: number) =>
+  invoke<void>("open_local_document_file", { articleId });
+
 export const clipUrl = (url: string) =>
   invoke<ClipUrlResult>("clip_url", { url });
 

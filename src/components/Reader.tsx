@@ -60,7 +60,9 @@ import { formatAsrEngineSummary, getCloudAsrPreset } from "../lib/podcastAsr";
 import {
   flushReadingSession,
   isArticlePlayingAudio,
+  isReadingAnalyticsTrackingPaused,
   subscribeAudioPlayback,
+  subscribeTrackingPaused,
 } from "../lib/readingSessionTracker";
 import {
   enhanceArticleHtml,
@@ -469,6 +471,7 @@ function Reader({ onToast }: Props) {
     let flushTimer: ReturnType<typeof setInterval> | null = null;
 
     const canTrackNow = (): boolean => {
+      if (isReadingAnalyticsTrackingPaused()) return false;
       if (typeof document !== "undefined" && document.hidden) return false;
       if (typeof document !== "undefined" && !document.hasFocus()) return false;
       if (Date.now() - lastActivityMs >= IDLE_MS) return false;
@@ -525,6 +528,14 @@ function Reader({ onToast }: Props) {
     window.addEventListener("keydown", resetIdleTimer, { passive: true });
     window.addEventListener("wheel", resetIdleTimer, { passive: true });
     const unsubAudio = subscribeAudioPlayback(() => syncRunning());
+    const unsubPaused = subscribeTrackingPaused((paused) => {
+      if (paused) {
+        flushSegment();
+      } else {
+        lastActivityMs = Date.now();
+        syncRunning();
+      }
+    });
 
     return () => {
       if (idleTimer !== null) clearTimeout(idleTimer);
@@ -536,6 +547,7 @@ function Reader({ onToast }: Props) {
       window.removeEventListener("keydown", resetIdleTimer);
       window.removeEventListener("wheel", resetIdleTimer);
       unsubAudio();
+      unsubPaused();
       flushSegment();
     };
   }, [id]);
@@ -5045,7 +5057,7 @@ function Reader({ onToast }: Props) {
                   type="button"
                   className="btn btn-sm"
                   onClick={() => {
-                    void openUrl(a.url!).catch(reportError);
+                    void api.openLocalDocumentFile(a.id).catch(reportError);
                   }}
                 >
                   <Icon name="open" size={13} />

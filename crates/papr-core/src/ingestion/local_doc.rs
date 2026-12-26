@@ -16,6 +16,33 @@ use std::path::{Path, PathBuf};
 /// Default maximum single-file size accepted by the local document importer (50 MB).
 pub const DEFAULT_MAX_LOCAL_DOC_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Default maximum number of ZIP entries allowed inside an EPUB archive.
+pub const DEFAULT_MAX_EPUB_ENTRIES: usize = 2_048;
+
+/// Default maximum uncompressed size of a single EPUB ZIP entry (16 MB).
+pub const DEFAULT_MAX_EPUB_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default maximum cumulative uncompressed bytes read across an entire EPUB (64 MB).
+pub const DEFAULT_MAX_EPUB_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Configurable decompression bounds for EPUB archive parsing to prevent zip bombs / OOM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpubExtractionLimits {
+    pub max_entries: usize,
+    pub max_entry_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for EpubExtractionLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_EPUB_ENTRIES,
+            max_entry_bytes: DEFAULT_MAX_EPUB_ENTRY_BYTES,
+            max_total_bytes: DEFAULT_MAX_EPUB_TOTAL_BYTES,
+        }
+    }
+}
+
 /// Supported local document file extensions (lowercased, without leading dot).
 pub const SUPPORTED_LOCAL_DOC_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "epub", "pdf"];
 
@@ -314,22 +341,89 @@ fn resolve_zip_path(base_dir: &str, href: &str) -> String {
     stack.join("/")
 }
 
-fn read_zip_entry_string(
+fn read_zip_entry_string_bounded(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     name: &str,
-) -> Option<String> {
-    let mut entry = archive.by_name(name).ok()?;
+    remaining_total_bytes: &mut u64,
+    limits: EpubExtractionLimits,
+) -> AppResult<Option<String>> {
+    let entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => {
+            return Err(AppError::other(format!(
+                "Failed to read EPUB entry '{name}': {e}"
+            )));
+        }
+    };
+
+    if entry.size() > limits.max_entry_bytes {
+        return Err(AppError::other(format!(
+            "EPUB entry '{name}' exceeds the maximum uncompressed entry size limit ({} bytes)",
+            limits.max_entry_bytes
+        )));
+    }
+    if entry.size() > *remaining_total_bytes {
+        return Err(AppError::other(format!(
+            "EPUB uncompressed content exceeds the maximum total size limit ({} bytes)",
+            limits.max_total_bytes
+        )));
+    }
+
+    let allowed = limits.max_entry_bytes.min(*remaining_total_bytes);
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    entry
+        .take(allowed.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| AppError::other(format!("Failed to decompress EPUB entry '{name}': {e}")))?;
+
+    let read_len = buf.len() as u64;
+    if read_len > limits.max_entry_bytes {
+        return Err(AppError::other(format!(
+            "EPUB entry '{name}' exceeds the maximum uncompressed entry size limit ({} bytes)",
+            limits.max_entry_bytes
+        )));
+    }
+    if read_len > *remaining_total_bytes {
+        return Err(AppError::other(format!(
+            "EPUB uncompressed content exceeds the maximum total size limit ({} bytes)",
+            limits.max_total_bytes
+        )));
+    }
+    *remaining_total_bytes -= read_len;
+
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn parse_epub(bytes: &[u8], fallback_title: &str) -> AppResult<(String, Option<String>, String)> {
+    parse_epub_with_limits(bytes, fallback_title, EpubExtractionLimits::default())
+}
+
+fn parse_epub_with_limits(
+    bytes: &[u8],
+    fallback_title: &str,
+    limits: EpubExtractionLimits,
+) -> AppResult<(String, Option<String>, String)> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| AppError::other(format!("Invalid or corrupted EPUB archive: {e}")))?;
 
-    let container_xml = read_zip_entry_string(&mut archive, "META-INF/container.xml")
-        .ok_or_else(|| AppError::other("EPUB is missing META-INF/container.xml"))?;
+    if archive.len() > limits.max_entries {
+        return Err(AppError::other(format!(
+            "EPUB archive contains too many entries ({} > max {})",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
+
+    let mut remaining_total_bytes = limits.max_total_bytes;
+
+    let container_xml = read_zip_entry_string_bounded(
+        &mut archive,
+        "META-INF/container.xml",
+        &mut remaining_total_bytes,
+        limits,
+    )?
+    .ok_or_else(|| AppError::other("EPUB is missing META-INF/container.xml"))?;
 
     let container_doc = Html::parse_document(&container_xml);
     let rootfile_sel = Selector::parse("rootfile[full-path]").expect("valid selector");
@@ -341,8 +435,9 @@ fn parse_epub(bytes: &[u8], fallback_title: &str) -> AppResult<(String, Option<S
         .ok_or_else(|| AppError::other("EPUB container.xml has no rootfile path"))?
         .to_string();
 
-    let opf_xml = read_zip_entry_string(&mut archive, &opf_path)
-        .ok_or_else(|| AppError::other(format!("EPUB is missing package file: {opf_path}")))?;
+    let opf_xml =
+        read_zip_entry_string_bounded(&mut archive, &opf_path, &mut remaining_total_bytes, limits)?
+            .ok_or_else(|| AppError::other(format!("EPUB is missing package file: {opf_path}")))?;
 
     let opf_dir = opf_path
         .rsplit_once('/')
@@ -412,12 +507,24 @@ fn parse_epub(bytes: &[u8], fallback_title: &str) -> AppResult<(String, Option<S
     if spine_hrefs.is_empty() {
         return Err(AppError::other("EPUB contains no readable chapters"));
     }
+    if spine_hrefs.len() > limits.max_entries {
+        return Err(AppError::other(format!(
+            "EPUB spine contains too many chapters ({} > max {})",
+            spine_hrefs.len(),
+            limits.max_entries
+        )));
+    }
 
     let body_sel = Selector::parse("body").expect("valid selector");
     let mut chapters_html = Vec::new();
     for href in spine_hrefs {
         let zip_path = resolve_zip_path(&opf_dir, &href);
-        if let Some(chapter_raw) = read_zip_entry_string(&mut archive, &zip_path) {
+        if let Some(chapter_raw) = read_zip_entry_string_bounded(
+            &mut archive,
+            &zip_path,
+            &mut remaining_total_bytes,
+            limits,
+        )? {
             let doc = Html::parse_document(&chapter_raw);
             let inner = doc
                 .select(&body_sel)
@@ -667,5 +774,119 @@ mod tests {
         fs::write(&bad_ext, [0u8; 4]).unwrap();
         let err = parse_local_document(&bad_ext).unwrap_err();
         assert!(err.to_string().contains("Unsupported file format"));
+    }
+
+    fn build_epub_bytes(chapters: &[(&str, &str)], extra_entries: usize) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>"#,
+            )
+            .unwrap();
+
+            let mut manifest_items = String::new();
+            let mut spine_refs = String::new();
+            for (idx, (name, _)) in chapters.iter().enumerate() {
+                manifest_items.push_str(&format!(
+                    r#"<item id="ch{idx}" href="{name}" media-type="application/xhtml+xml"/>"#
+                ));
+                spine_refs.push_str(&format!(r#"<itemref idref="ch{idx}"/>"#));
+            }
+            let opf = format!(
+                r#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Bounded EPUB</dc:title>
+                  </metadata>
+                  <manifest>{manifest_items}</manifest>
+                  <spine>{spine_refs}</spine>
+                </package>"#
+            );
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            zip.write_all(opf.as_bytes()).unwrap();
+
+            for (name, body) in chapters {
+                zip.start_file(format!("OEBPS/{name}"), opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            for i in 0..extra_entries {
+                zip.start_file(format!("OEBPS/extra_{i}.txt"), opts)
+                    .unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn epub_rejects_excessive_entry_count() {
+        let epub = build_epub_bytes(&[("ch1.xhtml", "<html><body><p>hi</p></body></html>")], 5);
+        // Archive has 2 + 1 + 5 = 8 entries; cap at 4.
+        let err = parse_epub_with_limits(
+            &epub,
+            "book",
+            EpubExtractionLimits {
+                max_entries: 4,
+                max_entry_bytes: 1024 * 1024,
+                max_total_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("too many entries"));
+    }
+
+    #[test]
+    fn epub_rejects_single_entry_exceeding_uncompressed_limit() {
+        // Highly compressible chapter (8 KB of repeated 'a' compresses to < 100 bytes).
+        let big_chapter = format!("<html><body><p>{}</p></body></html>", "a".repeat(8192));
+        let epub = build_epub_bytes(&[("ch1.xhtml", &big_chapter)], 0);
+        assert!(epub.len() < 2048);
+
+        let err = parse_epub_with_limits(
+            &epub,
+            "book",
+            EpubExtractionLimits {
+                max_entries: 64,
+                max_entry_bytes: 4096,
+                max_total_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("maximum uncompressed entry size limit"));
+    }
+
+    #[test]
+    fn epub_rejects_cumulative_uncompressed_bytes_exceeding_total_limit() {
+        // Each chapter is 3 KB (under 4 KB per-entry limit), but 3 chapters + metadata exceed 8 KB total.
+        let ch = format!("<html><body><p>{}</p></body></html>", "b".repeat(3000));
+        let epub = build_epub_bytes(
+            &[("ch1.xhtml", &ch), ("ch2.xhtml", &ch), ("ch3.xhtml", &ch)],
+            0,
+        );
+
+        let err = parse_epub_with_limits(
+            &epub,
+            "book",
+            EpubExtractionLimits {
+                max_entries: 64,
+                max_entry_bytes: 4096,
+                max_total_bytes: 8192,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("maximum total size limit"));
     }
 }

@@ -9,13 +9,9 @@ export const READING_IDLE_TIMEOUT_MS = 90_000;
 
 const PAUSED_STORAGE_KEY = "readingAnalyticsPaused";
 let trackingPausedOverride: boolean | null = null;
+const pauseListeners = new Set<(paused: boolean) => void>();
 
-/** Keep tracker pause state in sync without importing store.ts (which pulls in DOM i18n). */
-export function setReadingAnalyticsTrackingPaused(paused: boolean): void {
-  trackingPausedOverride = paused;
-}
-
-function isTrackingPaused(): boolean {
+export function isReadingAnalyticsTrackingPaused(): boolean {
   if (trackingPausedOverride !== null) return trackingPausedOverride;
   try {
     if (typeof localStorage === "undefined") return false;
@@ -24,6 +20,44 @@ function isTrackingPaused(): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Keep tracker pause state in sync without importing store.ts (which pulls in DOM i18n).
+ *
+ * When pausing (`false -> true`), listeners are notified *before* flipping the
+ * paused flag so active reading/audio segments can flush their elapsed pre-pause
+ * interval up to the exact pause moment and then stop. When resuming
+ * (`true -> false`), the flag is cleared *before* notifying listeners so active
+ * sessions start a fresh interval from the resume moment.
+ */
+export function setReadingAnalyticsTrackingPaused(paused: boolean): void {
+  const prev = isReadingAnalyticsTrackingPaused();
+  if (prev === paused && trackingPausedOverride === paused) return;
+  if (paused) {
+    if (!prev) {
+      for (const fn of pauseListeners) {
+        fn(true);
+      }
+    }
+    trackingPausedOverride = true;
+  } else {
+    trackingPausedOverride = false;
+    if (prev) {
+      for (const fn of pauseListeners) {
+        fn(false);
+      }
+    }
+  }
+}
+
+export function subscribeTrackingPaused(
+  listener: (paused: boolean) => void,
+): () => void {
+  pauseListeners.add(listener);
+  return () => {
+    pauseListeners.delete(listener);
+  };
 }
 
 /** Active audio/TTS playback state for Listen-and-Read deduplication. */
@@ -77,7 +111,7 @@ export function flushReadingSession(
   startedAtDate?: Date,
 ): void {
   if (articleId == null || !Number.isFinite(durationSecs)) return;
-  if (isTrackingPaused()) return;
+  if (isReadingAnalyticsTrackingPaused()) return;
   const rounded = Math.round(durationSecs);
   if (rounded < MIN_SESSION_FLUSH_SECS) return;
   const now = startedAtDate ?? new Date();

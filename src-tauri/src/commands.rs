@@ -2432,6 +2432,53 @@ pub async fn reimport_local_document(
     })
 }
 
+/// Validate that `article_id` refers to a `local_document` article whose
+/// stored `file://` URL resolves to an existing regular file on disk.
+fn resolve_local_document_file_path(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> AppResult<std::path::PathBuf> {
+    let detail = db::get_article(conn, article_id)?;
+    if detail.source_type != SourceType::LocalDocument.as_str() {
+        return Err(AppError::other("Article is not a local document"));
+    }
+    let file_url = detail
+        .url
+        .ok_or_else(|| AppError::other("Local document has no source file path"))?;
+    let path = crate::ingestion::local_doc::file_url_to_path(&file_url)
+        .ok_or_else(|| AppError::other("Invalid local file URL"))?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|_| AppError::other(format!("Original file not found: {}", path.display())))?;
+    if !meta.is_file() {
+        return Err(AppError::other(format!(
+            "Original path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Open the original local document file in the OS default application after
+/// verifying in SQLite that `article_id` belongs to `local_document` and the
+/// file exists on disk. Avoids widening frontend `file://` opener capabilities.
+#[tauri::command]
+pub async fn open_local_document_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let path = state
+        .db
+        .read(move |conn| resolve_local_document_file_path(conn, article_id))
+        .await?;
+    let path_str = path.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(path_str, None::<&str>)
+        .map_err(|e| AppError::other(format!("Failed to open local file: {e}")))
+}
+
 // ── Web Clipping command ─────────────────────────────────────────────────
 
 fn normalize_clip_url(raw: &str) -> AppResult<String> {
@@ -12065,6 +12112,54 @@ mod tests {
         // Explicit quit always bypasses close-to-tray even when enabled.
         state.mark_quitting();
         assert!(!state.should_hide_on_close_request());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_local_document_file_path_validates_source_type_and_existence() {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-open-local-doc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let conn = db::open(&db_path).unwrap();
+
+        let md_path = dir.join("sample.md");
+        std::fs::write(&md_path, "# Hello\n\nBody").unwrap();
+        let parsed = crate::ingestion::local_doc::parse_local_document(&md_path).unwrap();
+        let local_feed = db::ensure_local_library_feed(&conn, None, "Local Library").unwrap();
+        let (local_art_id, _) =
+            db::upsert_local_document_article(&conn, local_feed, &parsed).unwrap();
+
+        // Happy path: local_document with existing file resolves cleanly.
+        let resolved = resolve_local_document_file_path(&conn, local_art_id).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&md_path).unwrap());
+
+        // Missing file on disk is rejected cleanly.
+        std::fs::remove_file(&md_path).unwrap();
+        let missing_err = resolve_local_document_file_path(&conn, local_art_id).unwrap_err();
+        assert!(missing_err.to_string().contains("not found"));
+
+        // Non-local-document article (even if URL were file://) is rejected.
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title, source_type) VALUES ('https://example.com/rss', 'RSS', 'rss')",
+            [],
+        )
+        .unwrap();
+        let rss_feed_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, url, title) VALUES (?1, 'g1', 'file:///etc/passwd', 'Sneaky')",
+            rusqlite::params![rss_feed_id],
+        )
+        .unwrap();
+        let rss_art_id = conn.last_insert_rowid();
+        let non_local_err = resolve_local_document_file_path(&conn, rss_art_id).unwrap_err();
+        assert!(non_local_err.to_string().contains("not a local document"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

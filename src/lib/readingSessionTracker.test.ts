@@ -3,9 +3,11 @@ import * as api from "../api";
 import {
   flushReadingSession,
   isArticlePlayingAudio,
+  isReadingAnalyticsTrackingPaused,
   setActiveAudioPlayback,
   setReadingAnalyticsTrackingPaused,
   subscribeAudioPlayback,
+  subscribeTrackingPaused,
 } from "./readingSessionTracker";
 
 describe("readingSessionTracker", () => {
@@ -66,5 +68,49 @@ describe("readingSessionTracker", () => {
       durationSecs: 45,
       localHour: 14,
     });
+  });
+
+  it("flushes pre-pause elapsed time before locking pause and clears pause before notifying resume", () => {
+    const spy = vi.spyOn(api, "recordReadingSession").mockResolvedValue(true);
+    const events: Array<{ paused: boolean; flagDuringCallback: boolean }> = [];
+
+    const unsub = subscribeTrackingPaused((paused) => {
+      events.push({
+        paused,
+        flagDuringCallback: isReadingAnalyticsTrackingPaused(),
+      });
+      if (paused) {
+        // Active session flushes elapsed time up to the exact pause instant.
+        flushReadingSession(77, "reading", 25, new Date(2026, 4, 10, 9, 0, 0));
+      }
+    });
+
+    // Pausing flushes the pre-pause 25s interval, then blocks subsequent flushes.
+    setReadingAnalyticsTrackingPaused(true);
+    expect(isReadingAnalyticsTrackingPaused()).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenLastCalledWith({
+      articleId: 77,
+      mediaMode: "reading",
+      durationSecs: 25,
+      localHour: 9,
+    });
+
+    // Anything flushed while paused is dropped.
+    flushReadingSession(77, "reading", 60, new Date(2026, 4, 10, 9, 5, 0));
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // Resuming clears the flag before notifying listeners so fresh sessions can start.
+    setReadingAnalyticsTrackingPaused(false);
+    expect(isReadingAnalyticsTrackingPaused()).toBe(false);
+    expect(events).toEqual([
+      { paused: true, flagDuringCallback: false },
+      { paused: false, flagDuringCallback: false },
+    ]);
+
+    flushReadingSession(77, "reading", 12, new Date(2026, 4, 10, 9, 10, 0));
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    unsub();
   });
 });

@@ -9,7 +9,9 @@ import { create } from "zustand";
 import * as api from "./api";
 import {
   flushReadingSession,
+  isReadingAnalyticsTrackingPaused,
   setActiveAudioPlayback,
+  subscribeTrackingPaused,
 } from "./lib/readingSessionTracker";
 import type { PodcastChapter } from "./types";
 
@@ -654,7 +656,7 @@ function startAudioFlushTimer(): void {
   }, AUDIO_FLUSH_INTERVAL_MS);
 }
 
-usePlayer.subscribe((state) => {
+function syncAudioSessionFromPlayerState(state: PlayerState): void {
   const articleId =
     state.track?.kind === "audio"
       ? state.track.articleId
@@ -671,6 +673,14 @@ usePlayer.subscribe((state) => {
     state.playing && articleId != null && mediaKind != null;
 
   setActiveAudioPlayback(isPlayingArticle ? articleId : null, isPlayingArticle);
+
+  if (isReadingAnalyticsTrackingPaused()) {
+    if (activeAudioSession) {
+      activeAudioSession = null;
+      stopAudioFlushTimer();
+    }
+    return;
+  }
 
   const sameSession =
     isPlayingArticle &&
@@ -694,5 +704,21 @@ usePlayer.subscribe((state) => {
       startedAtMs: Date.now(),
     };
     startAudioFlushTimer();
+  }
+}
+
+usePlayer.subscribe((state) => {
+  syncAudioSessionFromPlayerState(state);
+});
+
+subscribeTrackingPaused((paused) => {
+  if (paused) {
+    if (activeAudioSession) {
+      flushActiveAudioSession();
+      activeAudioSession = null;
+      stopAudioFlushTimer();
+    }
+  } else {
+    syncAudioSessionFromPlayerState(usePlayer.getState());
   }
 });

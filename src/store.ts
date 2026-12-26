@@ -5,6 +5,7 @@
 import { create } from "zustand";
 import * as api from "./api";
 import i18n from "./i18n";
+import { setReadingAnalyticsTrackingPaused } from "./lib/readingSessionTracker";
 import {
   CHARACTER_SHORTCUTS_MODES,
   type CharacterShortcutsMode,
@@ -1282,6 +1283,7 @@ export const useUi = create<UiState>((set, get) => ({
   },
   setReadingAnalyticsPaused: (readingAnalyticsPaused) => {
     ls.set("readingAnalyticsPaused", readingAnalyticsPaused ? "1" : "0");
+    setReadingAnalyticsTrackingPaused(readingAnalyticsPaused);
     set({ readingAnalyticsPaused });
   },
   setReaderFont: (readerFont) => {

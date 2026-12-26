@@ -578,6 +578,8 @@ function ArticleList({ onToast }: Props) {
   }, []);
 
   const galleryColumns = isGallery ? computeGalleryColumns(listWidthPx) : 1;
+  const galleryColumnsRef = useRef(galleryColumns);
+  galleryColumnsRef.current = galleryColumns;
   const virtualRowCount = isGallery
     ? Math.ceil(items.length / galleryColumns)
     : items.length;
@@ -658,6 +660,7 @@ function ArticleList({ onToast }: Props) {
     scrollRef,
     virtualizer: virt,
     items,
+    columnsPerRow: galleryColumns,
     tracking: browse.isFetchingPreviousPage,
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -760,13 +763,16 @@ function ArticleList({ onToast }: Props) {
 
         const anchorAfter =
           anchor != null ? items.findIndex((row) => row.id === anchor.id) : -1;
+        const cols = Math.max(1, galleryColumns);
         if (anchor != null && anchorAfter >= 0) {
+          // Map article index to virtual row index (1:1 in list/card, row-grouped in gallery).
+          const anchorRowAfter = Math.floor(anchorAfter / cols);
           // Ensure measurementsCache covers the newly prepended range before
           // reading the anchor row's start offset.
           virt.getTotalSize();
           const measuredStart =
-            virt.measurementsCache[anchorAfter]?.start ??
-            virt.getOffsetForIndex(anchorAfter, "start")?.[0];
+            virt.measurementsCache[anchorRowAfter]?.start ??
+            virt.getOffsetForIndex(anchorRowAfter, "start")?.[0];
           if (measuredStart != null) {
             const targetScrollTop = Math.max(
               0,
@@ -783,23 +789,22 @@ function ArticleList({ onToast }: Props) {
             lastScrollTopRef.current = el.scrollTop;
             schedulePrependSettle();
           } else {
-            const added = scrollCompensation(
-              anchor.index,
-              anchor.id,
-              items,
-              fallback,
+            const addedRows = Math.max(
+              0,
+              anchorRowAfter - Math.floor(anchor.index / cols),
             );
-            el.scrollTop += added * rowEstimate;
+            el.scrollTop += addedRows * rowEstimate;
             lastScrollTopRef.current = el.scrollTop;
           }
         } else {
-          const added = scrollCompensation(
+          const addedArticles = scrollCompensation(
             anchor ? anchor.index : null,
             anchor ? anchor.id : null,
             items,
             fallback,
           );
-          el.scrollTop += added * rowEstimate;
+          const addedRows = Math.ceil(addedArticles / cols);
+          el.scrollTop += addedRows * rowEstimate;
           lastScrollTopRef.current = el.scrollTop;
         }
       }
@@ -814,6 +819,7 @@ function ArticleList({ onToast }: Props) {
     sortOldest,
     listAnchor,
     rowEstimate,
+    galleryColumns,
   ]);
 
   // The article we're keeping in view. A one-shot scroll lands on *estimated*
@@ -848,9 +854,10 @@ function ArticleList({ onToast }: Props) {
       clearPendingPrependAnchor();
       return;
     }
+    const rowIdx = Math.floor(idx / Math.max(1, galleryColumns));
     const measuredStart =
-      virt.measurementsCache[idx]?.start ??
-      virt.getOffsetForIndex(idx, "start")?.[0];
+      virt.measurementsCache[rowIdx]?.start ??
+      virt.getOffsetForIndex(rowIdx, "start")?.[0];
     if (measuredStart == null) return;
     const targetScrollTop = Math.max(
       0,
@@ -862,7 +869,13 @@ function ArticleList({ onToast }: Props) {
       pending.lastAppliedScrollTop = el.scrollTop;
       schedulePrependSettle();
     }
-  }, [totalSize, items, clearPendingPrependAnchor, schedulePrependSettle]);
+  }, [
+    totalSize,
+    items,
+    galleryColumns,
+    clearPendingPrependAnchor,
+    schedulePrependSettle,
+  ]);
 
   // Cancel any pending prepend reconciliation on user interaction or unmount.
   useEffect(() => {
@@ -1137,19 +1150,24 @@ function ArticleList({ onToast }: Props) {
 
       const currentItems = itemsRef.current;
       const virtualItems = virtRef.current.getVirtualItems();
+      const cols = Math.max(1, galleryColumnsRef.current);
       let added = false;
       for (const vi of virtualItems) {
         // Only mark rows that completely crossed above the top edge during this
         // downward scroll step (`end <= currentTop` and `end > prevTop`).
         if (vi.end <= currentTop && vi.end > prevTop) {
-          const article = currentItems[vi.index];
-          if (
-            article &&
-            !article.isRead &&
-            !autoReadInFlightRef.current.has(article.id)
-          ) {
-            scrollMarkQueueRef.current.add(article.id);
-            added = true;
+          const startIdx = vi.index * cols;
+          const endIdx = Math.min(startIdx + cols, currentItems.length);
+          for (let idx = startIdx; idx < endIdx; idx++) {
+            const article = currentItems[idx];
+            if (
+              article &&
+              !article.isRead &&
+              !autoReadInFlightRef.current.has(article.id)
+            ) {
+              scrollMarkQueueRef.current.add(article.id);
+              added = true;
+            }
           }
         }
       }

@@ -11026,7 +11026,13 @@ pub fn record_reading_session(conn: &Connection, input: &ReadingSessionInput) ->
     Ok(true)
 }
 
-/// Aggregate local reading & listening analytics over `window_days` (`Some(7)`,
+/// Minimum cumulative active reading/listening duration (seconds) within the
+/// analytics window before a read article (`articles.is_read = 1`) is counted
+/// as "completed" (prevents brief accidental clicks/glances from inflating the
+/// completion count).
+pub const MIN_COMPLETED_ARTICLE_SECS: i64 = 30;
+
+/// Aggregate local reading analytics for the requested time window (`Some(7)`,
 /// `Some(30)`, `Some(90)`, or `None` for all time). Excludes hidden `ai_dedup`
 /// virtual sources from media breakdown and top sources.
 pub fn get_reading_analytics(
@@ -11042,29 +11048,33 @@ pub fn get_reading_analytics(
         audio_duration_secs,
         tts_duration_secs,
         session_count,
-        completed_count,
-    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+    ): (i64, i64, i64, i64, i64) = conn.query_row(
         "SELECT COALESCE(SUM(rs.duration_secs), 0),
                 COALESCE(SUM(CASE WHEN rs.media_mode = 'reading' THEN rs.duration_secs ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN rs.media_mode = 'audio' THEN rs.duration_secs ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN rs.media_mode = 'tts' THEN rs.duration_secs ELSE 0 END), 0),
-                COUNT(*),
-                COUNT(DISTINCT CASE WHEN a.is_read = 1 THEN rs.article_id END)
+                COUNT(*)
            FROM reading_sessions rs
-           LEFT JOIN articles a ON a.id = rs.article_id
           WHERE rs.source_type != 'ai_dedup'
             AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))",
         params![modifier],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        },
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+
+    let completed_count: i64 = conn.query_row(
+        "SELECT COUNT(*)
+           FROM (
+               SELECT rs.article_id
+                 FROM reading_sessions rs
+                 JOIN articles a ON a.id = rs.article_id
+                WHERE rs.source_type != 'ai_dedup'
+                  AND a.is_read = 1
+                  AND (?1 IS NULL OR datetime(rs.started_at) >= datetime('now', ?1))
+                GROUP BY rs.article_id
+               HAVING SUM(rs.duration_secs) >= ?2
+           )",
+        params![modifier, MIN_COMPLETED_ARTICLE_SECS],
+        |r| r.get(0),
     )?;
 
     let mut media_stmt = conn.prepare(
@@ -11299,15 +11309,81 @@ pub fn upsert_web_clip_article(
     normalized_url: &str,
     clipped: &crate::extraction::ClippedPage,
 ) -> AppResult<(i64, bool)> {
-    let existing: Option<i64> = conn
+    struct ExistingWebClip {
+        id: i64,
+        title: String,
+        author: Option<String>,
+        content_html: Option<String>,
+        body_text: Option<String>,
+    }
+
+    let existing: Option<ExistingWebClip> = conn
         .query_row(
-            "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+            "SELECT id, title, author, content_html, body_text
+               FROM articles
+              WHERE feed_id = ?1 AND guid = ?2",
             params![feed_id, normalized_url],
-            |r| r.get(0),
+            |r| {
+                Ok(ExistingWebClip {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    author: r.get(2)?,
+                    content_html: r.get(3)?,
+                    body_text: r.get(4)?,
+                })
+            },
         )
         .optional()?;
 
-    if let Some(article_id) = existing {
+    if let Some(prev) = existing {
+        let article_id = prev.id;
+        let prev_has_body = prev
+            .body_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && prev
+                .content_html
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let incoming_is_degraded = clipped.is_fallback_bookmark
+            || clipped.body_text.trim().is_empty()
+            || clipped.content_html.trim().is_empty();
+
+        if prev_has_body && incoming_is_degraded {
+            // Preserve the previously saved full body (and title/author on fallback)
+            // while still refreshing read_later, lead image, and fetched_at.
+            let keep_title = if (clipped.is_fallback_bookmark && !prev.title.trim().is_empty())
+                || clipped.title.trim().is_empty()
+            {
+                prev.title
+            } else {
+                clipped.title.clone()
+            };
+            let keep_author = if clipped.is_fallback_bookmark {
+                prev.author.or_else(|| clipped.byline.clone())
+            } else {
+                clipped.byline.clone().or(prev.author)
+            };
+            conn.execute(
+                "UPDATE articles
+                    SET url = ?2,
+                        title = ?3,
+                        author = ?4,
+                        image_url = COALESCE(?5, image_url),
+                        read_later = 1,
+                        fetched_at = datetime('now')
+                  WHERE id = ?1",
+                params![
+                    article_id,
+                    normalized_url,
+                    keep_title,
+                    keep_author,
+                    clipped.lead_image,
+                ],
+            )?;
+            return Ok((article_id, true));
+        }
+
         conn.execute(
             "UPDATE articles
                 SET url = ?2,
@@ -26229,5 +26305,140 @@ mod tests {
         let fts_hits = search_articles_for_rag(&conn, "unique_clip_token", 5).unwrap();
         assert_eq!(fts_hits.len(), 1);
         assert_eq!(fts_hits[0].0, art_id);
+
+        // Unmark read_later, then re-clip with a degraded fallback bookmark:
+        // must preserve the previously saved full HTML/body/title and restore read_later = 1.
+        conn.execute(
+            "UPDATE articles SET read_later = 0 WHERE id = ?1",
+            params![art_id],
+        )
+        .unwrap();
+        let fallback_page = crate::extraction::ClippedPage {
+            title: "https://example.com/essay".into(),
+            byline: None,
+            content_html: "<p>Bookmark only</p>".into(),
+            body_text: "Bookmark only".into(),
+            lead_image: None,
+            is_fallback_bookmark: true,
+        };
+        let (art_id3, existed3) = upsert_web_clip_article(
+            &conn,
+            clip_feed_id,
+            "https://example.com/essay",
+            &fallback_page,
+        )
+        .unwrap();
+        assert!(existed3);
+        assert_eq!(art_id3, art_id);
+        let (saved_title, saved_html, saved_body, saved_rl): (String, String, String, i64) = conn
+            .query_row(
+                "SELECT title, content_html, body_text, read_later FROM articles WHERE id = ?1",
+                params![art_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(saved_title, "Clipped Essay Revised");
+        assert_eq!(saved_html, "<p>Clipped body</p>");
+        assert_eq!(saved_body, "Clipped body unique_clip_token");
+        assert_eq!(saved_rl, 1);
+
+        // Re-clipping with empty extracted body also preserves the saved full body.
+        let empty_page = crate::extraction::ClippedPage {
+            title: "Empty".into(),
+            byline: None,
+            content_html: "   ".into(),
+            body_text: "".into(),
+            lead_image: None,
+            is_fallback_bookmark: false,
+        };
+        upsert_web_clip_article(
+            &conn,
+            clip_feed_id,
+            "https://example.com/essay",
+            &empty_page,
+        )
+        .unwrap();
+        let preserved_body: String = conn
+            .query_row(
+                "SELECT body_text FROM articles WHERE id = ?1",
+                params![art_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_body, "Clipped body unique_clip_token");
+    }
+
+    #[test]
+    fn reading_analytics_completed_count_requires_minimum_duration_and_is_read() {
+        let (conn, feed_id) = test_db();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text, is_read)
+             VALUES (?1, 'glance', 'Brief Glance', 'body', 1),
+                    (?1, 'multi', 'Multi-session Read', 'body', 1),
+                    (?1, 'unread', 'Long Unread', 'body', 0)",
+            params![feed_id],
+        )
+        .unwrap();
+        let glance_id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'glance'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let multi_id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'multi'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let unread_id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'unread'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // 5-second glance on a read article must NOT count as completed.
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id: glance_id,
+                media_mode: "reading".into(),
+                duration_secs: 5,
+                started_at: None,
+                local_hour: 10,
+            }
+        )
+        .unwrap());
+
+        // Two 15-second sessions on a read article sum to 30s -> counts as completed.
+        for _ in 0..2 {
+            assert!(record_reading_session(
+                &conn,
+                &ReadingSessionInput {
+                    article_id: multi_id,
+                    media_mode: "reading".into(),
+                    duration_secs: 15,
+                    started_at: None,
+                    local_hour: 11,
+                }
+            )
+            .unwrap());
+        }
+
+        // 120-second session on an unread article must NOT count as completed.
+        assert!(record_reading_session(
+            &conn,
+            &ReadingSessionInput {
+                article_id: unread_id,
+                media_mode: "reading".into(),
+                duration_secs: 120,
+                started_at: None,
+                local_hour: 12,
+            }
+        )
+        .unwrap());
+
+        let stats = get_reading_analytics(&conn, Some(7)).unwrap();
+        assert_eq!(stats.completed_count, 1);
+        assert_eq!(stats.session_count, 4);
+        assert_eq!(stats.total_duration_secs, 155);
     }
 }
