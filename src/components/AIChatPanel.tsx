@@ -1,10 +1,31 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
 import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
+import {
+  type AiQuickPrompt,
+  addAiQuickPrompt,
+  filterSlashPrompts,
+  getAiQuickPromptCopy,
+  loadAiQuickPrompts,
+  MAX_QUICK_PROMPT_LABEL_LENGTH,
+  MAX_QUICK_PROMPT_LENGTH,
+  MAX_QUICK_PROMPTS,
+  removeAiQuickPrompt,
+  type SlashPromptOption,
+  saveAiQuickPrompts,
+} from "../lib/aiQuickPrompts";
 import { persistedErrorText } from "../lib/errors";
 import {
   buildAiChatPrintDocument,
@@ -12,12 +33,14 @@ import {
   formatAiChatMarkdown,
   safeFileStem,
 } from "../lib/exportDocument";
+import { isComposingKey } from "../lib/ime";
 import { renderMarkdown } from "../lib/markdown";
 import { isSafeExternalUrl } from "../lib/safeUrl";
 import { saveTextFile } from "../lib/save";
 import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
 import { reportError, toast, withUndo } from "../toast";
 import type { AiChatSession, AiContextRef, AiToolTrace } from "../types";
+import "./AIChatPanel.css";
 import Icon from "./Icon";
 import ResizeHandle from "./ResizeHandle";
 
@@ -124,7 +147,8 @@ function AIChatPanel({
   open: boolean;
   onClose: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const qpCopy = getAiQuickPromptCopy(i18n.language);
   const qc = useQueryClient();
 
   const selectedArticleId = useUi((s) => s.selectedArticleId);
@@ -176,6 +200,15 @@ function AIChatPanel({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFilter, setPickerFilter] = useState("");
+  const [customPrompts, setCustomPrompts] = useState<AiQuickPrompt[]>(() =>
+    loadAiQuickPrompts(),
+  );
+  const [promptsOpen, setPromptsOpen] = useState(false);
+  const [newPromptLabel, setNewPromptLabel] = useState("");
+  const [newPromptText, setNewPromptText] = useState("");
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [dismissedAutoKey, setDismissedAutoKey] = useState<string | null>(null);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(
     () => new Set(),
@@ -188,6 +221,8 @@ function AIChatPanel({
   const deltaBatcher = useStreamDeltaBatcher();
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const slashOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const slashListId = useId();
   const stickToBottomRef = useRef(true);
 
   // Auto-context tracks the currently open article, or the active timeline view
@@ -468,8 +503,12 @@ function AIChatPanel({
     const question = rawQuestion.trim();
     if (!question || busy || loadingSession) return;
     sessionLoadRef.current += 1;
-    if (clearDraft) setDraft("");
+    if (clearDraft) {
+      setDraft("");
+      setSlashDismissed(false);
+    }
     setPickerOpen(false);
+    setPromptsOpen(false);
     stickToBottomRef.current = true;
 
     const sid = activeSessionId ?? newSessionId();
@@ -528,13 +567,6 @@ function AIChatPanel({
     run(history, lastUser.content, lastUser.contexts ?? effectiveContexts, sid);
   };
 
-  const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      send();
-    }
-  };
-
   // Starter prompt suggestions (adapt to whether an article is open).
   const starters = useMemo(() => {
     if (selectedArticleId != null && currentArticle.data) {
@@ -552,6 +584,95 @@ function AIChatPanel({
       t("ai.starterReviewHighlights"),
     ];
   }, [selectedArticleId, currentArticle.data, t]);
+
+  const slashOptions = useMemo(
+    () => filterSlashPrompts(draft, customPrompts, starters),
+    [draft, customPrompts, starters],
+  );
+  const slashOpen =
+    slashOptions !== null && !slashDismissed && !busy && !loadingSession;
+  const activeSlashIdx =
+    slashOptions && slashOptions.length > 0
+      ? Math.min(slashActiveIdx, slashOptions.length - 1)
+      : 0;
+
+  useEffect(() => {
+    if (!slashOpen || !slashOptions || slashOptions.length === 0) return;
+    const el = slashOptionRefs.current[activeSlashIdx];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [slashOpen, slashOptions, activeSlashIdx]);
+
+  const applySlashOption = useCallback((option: SlashPromptOption) => {
+    setDraft(option.prompt);
+    setSlashDismissed(true);
+    setSlashActiveIdx(0);
+    setPromptsOpen(false);
+    setPickerOpen(false);
+    inputRef.current?.focus();
+  }, []);
+
+  const handleAddCustomPrompt = (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = addAiQuickPrompt(customPrompts, {
+      label: newPromptLabel,
+      prompt: newPromptText,
+    });
+    if (!res.ok) {
+      setPromptError(qpCopy.errors[res.reason]);
+      return;
+    }
+    setCustomPrompts(res.prompts);
+    const saved = saveAiQuickPrompts(res.prompts);
+    setNewPromptLabel("");
+    setNewPromptText("");
+    setPromptError(saved ? null : qpCopy.saveFailed);
+  };
+
+  const handleDeleteCustomPrompt = (id: string) => {
+    const next = removeAiQuickPrompt(customPrompts, id);
+    setCustomPrompts(next);
+    const saved = saveAiQuickPrompts(next);
+    setPromptError(saved ? null : qpCopy.saveFailed);
+  };
+
+  const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || isComposingKey(e.nativeEvent)) {
+      return;
+    }
+    if (slashOpen && slashOptions) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (e.key === "ArrowDown" && slashOptions.length > 0) {
+        e.preventDefault();
+        setSlashActiveIdx((idx) => (idx + 1) % slashOptions.length);
+        return;
+      }
+      if (e.key === "ArrowUp" && slashOptions.length > 0) {
+        e.preventDefault();
+        setSlashActiveIdx(
+          (idx) => (idx - 1 + slashOptions.length) % slashOptions.length,
+        );
+        return;
+      }
+      if (
+        (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) &&
+        slashOptions.length > 0
+      ) {
+        e.preventDefault();
+        applySlashOption(slashOptions[activeSlashIdx]);
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      send();
+    }
+  };
 
   const pickerItems = useMemo(() => {
     const q = pickerFilter.trim().toLowerCase();
@@ -817,9 +938,20 @@ function AIChatPanel({
             <Icon name="sparkle" size={22} />
             <p>{t("ai.emptyHint")}</p>
             <div className="ai-starters">
+              {customPrompts.map((item) => (
+                <button
+                  key={`custom-${item.id}`}
+                  type="button"
+                  className="ai-starter-chip ai-starter-chip--custom"
+                  title={item.prompt}
+                  onClick={() => sendQuestion(item.prompt)}
+                >
+                  {item.label}
+                </button>
+              ))}
               {starters.map((prompt) => (
                 <button
-                  key={prompt}
+                  key={`starter-${prompt}`}
                   type="button"
                   className="ai-starter-chip"
                   onClick={() => sendQuestion(prompt)}
@@ -961,6 +1093,7 @@ function AIChatPanel({
           type="button"
           className="ai-ctx-add"
           onClick={() => {
+            setPromptsOpen(false);
             setPickerOpen((v) => !v);
             setPickerFilter("");
           }}
@@ -969,6 +1102,21 @@ function AIChatPanel({
         >
           <Icon name="plus" size={11} />
           <span>{t("ai.contextBtn")}</span>
+        </button>
+        <button
+          type="button"
+          className={`ai-ctx-add ai-prompts-btn${promptsOpen ? " active" : ""}`}
+          onClick={() => {
+            setPickerOpen(false);
+            setPromptsOpen((v) => !v);
+            setPromptError(null);
+          }}
+          title={qpCopy.manageButton}
+          aria-label={qpCopy.manageButton}
+          aria-expanded={promptsOpen}
+        >
+          <Icon name="sparkle" size={11} />
+          <span>{qpCopy.manageButton}</span>
         </button>
       </div>
 
@@ -1009,14 +1157,174 @@ function AIChatPanel({
         </div>
       )}
 
+      {promptsOpen && (
+        <div className="ai-prompts-drawer">
+          <div className="ai-prompts-head">
+            <span className="ai-prompts-head-left">
+              <span>{qpCopy.drawerTitle}</span>
+              <span className="ai-prompts-count">
+                {customPrompts.length}/{MAX_QUICK_PROMPTS}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="ai-prompts-close"
+              onClick={() => setPromptsOpen(false)}
+              title={t("common.close")}
+              aria-label={t("common.close")}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
+          <form className="ai-prompts-form" onSubmit={handleAddCustomPrompt}>
+            <input
+              type="text"
+              className="ai-prompts-input"
+              aria-label={qpCopy.labelAria}
+              placeholder={qpCopy.labelPlaceholder}
+              maxLength={MAX_QUICK_PROMPT_LABEL_LENGTH}
+              value={newPromptLabel}
+              onChange={(e) => {
+                setNewPromptLabel(e.target.value);
+                if (promptError) setPromptError(null);
+              }}
+            />
+            <textarea
+              className="ai-prompts-textarea"
+              aria-label={qpCopy.promptAria}
+              placeholder={qpCopy.promptPlaceholder}
+              rows={2}
+              value={newPromptText}
+              onChange={(e) => {
+                setNewPromptText(e.target.value);
+                if (promptError) setPromptError(null);
+              }}
+            />
+            {promptError && (
+              <div className="ai-prompts-error" role="alert">
+                {promptError}
+              </div>
+            )}
+            <div className="ai-prompts-form-foot">
+              <span
+                className={`ai-prompts-meta${newPromptText.trim().length > MAX_QUICK_PROMPT_LENGTH ? " is-over" : ""}`}
+              >
+                {newPromptText.trim().length}/{MAX_QUICK_PROMPT_LENGTH}
+              </span>
+              <button
+                type="submit"
+                className="ai-prompts-add-btn"
+                aria-label={qpCopy.addButton}
+              >
+                <Icon name="plus" size={12} />
+                <span>{qpCopy.addButton}</span>
+              </button>
+            </div>
+          </form>
+          <div className="ai-prompts-list">
+            {customPrompts.length === 0 ? (
+              <div className="ai-history-empty">{qpCopy.emptyListHint}</div>
+            ) : (
+              customPrompts.map((item) => (
+                <div key={item.id} className="ai-prompts-row">
+                  <button
+                    type="button"
+                    className="ai-prompts-use"
+                    onClick={() => {
+                      setDraft(item.prompt);
+                      setSlashDismissed(true);
+                      setPromptsOpen(false);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    <span className="ai-prompts-row-label">{item.label}</span>
+                    <span className="ai-prompts-row-text">{item.prompt}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-prompts-del"
+                    aria-label={qpCopy.deletePrompt}
+                    title={qpCopy.deletePrompt}
+                    onClick={() => handleDeleteCustomPrompt(item.id)}
+                  >
+                    <Icon name="trash" size={12} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {slashOpen && slashOptions && (
+        <div
+          id={slashListId}
+          className="ai-slash-menu"
+          role="listbox"
+          aria-label={qpCopy.slashMenuLabel}
+        >
+          <div className="ai-slash-head">
+            <span>{qpCopy.slashMenuLabel}</span>
+            <span>{qpCopy.slashMenuHint}</span>
+          </div>
+          <div className="ai-slash-list">
+            {slashOptions.length === 0 ? (
+              <div className="ai-history-empty">{qpCopy.slashEmpty}</div>
+            ) : (
+              slashOptions.map((opt, idx) => (
+                <button
+                  key={opt.id}
+                  id={`${slashListId}-option-${idx}`}
+                  ref={(el) => {
+                    slashOptionRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === activeSlashIdx}
+                  className={`ai-slash-item${idx === activeSlashIdx ? " active" : ""}`}
+                  onMouseEnter={() => setSlashActiveIdx(idx)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applySlashOption(opt)}
+                >
+                  <span className="ai-slash-item-body">
+                    <span className="ai-slash-item-label">{opt.label}</span>
+                    {opt.prompt !== opt.label && (
+                      <span className="ai-slash-item-preview">
+                        {opt.prompt}
+                      </span>
+                    )}
+                  </span>
+                  <span className="ai-slash-badge">
+                    {opt.isCustom ? qpCopy.customBadge : qpCopy.builtinBadge}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="ai-chat-composer">
         <textarea
           ref={inputRef}
           value={draft}
           placeholder={t("ai.placeholder")}
           aria-label={t("ai.placeholder")}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={slashOpen}
+          aria-controls={slashOpen ? slashListId : undefined}
+          aria-activedescendant={
+            slashOpen && slashOptions && slashOptions.length > 0
+              ? `${slashListId}-option-${activeSlashIdx}`
+              : undefined
+          }
           rows={1}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setSlashDismissed(false);
+            setSlashActiveIdx(0);
+          }}
           onKeyDown={onKey}
         />
         {busy ? (

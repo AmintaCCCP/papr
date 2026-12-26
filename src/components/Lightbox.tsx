@@ -3,10 +3,84 @@ import { useTranslation } from "react-i18next";
 import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { isComposingKey } from "../lib/ime";
 import Icon from "./Icon";
+import "./Lightbox.css";
 
 export interface LightboxItem {
   src: string;
   alt: string;
+}
+
+interface LightboxCopy {
+  showFilmstrip: string;
+  hideFilmstrip: string;
+  filmstripLabel: string;
+  selectImage: (index: number, total: number) => string;
+  enterFullscreen: string;
+  exitFullscreen: string;
+}
+
+function getLightboxCopy(language: string | undefined): LightboxCopy {
+  const lang = (language ?? "en").toLowerCase();
+  if (lang.startsWith("zh")) {
+    return {
+      showFilmstrip: "展开缩略图胶片带",
+      hideFilmstrip: "收起缩略图胶片带",
+      filmstripLabel: "图片缩略图胶片带",
+      selectImage: (index, total) => `查看第 ${index} 张图片（共 ${total} 张）`,
+      enterFullscreen: "进入全屏 (F)",
+      exitFullscreen: "退出全屏 (F)",
+    };
+  }
+  if (lang.startsWith("ja")) {
+    return {
+      showFilmstrip: "サムネイル一覧を表示",
+      hideFilmstrip: "サムネイル一覧を隠す",
+      filmstripLabel: "サムネイルフィルムストリップ",
+      selectImage: (index, total) => `${total}枚中${index}枚目の画像を表示`,
+      enterFullscreen: "全画面表示 (F)",
+      exitFullscreen: "全画面を終了 (F)",
+    };
+  }
+  return {
+    showFilmstrip: "Show thumbnail strip",
+    hideFilmstrip: "Hide thumbnail strip",
+    filmstripLabel: "Image thumbnail strip",
+    selectImage: (index, total) => `View image ${index} of ${total}`,
+    enterFullscreen: "Enter fullscreen (F)",
+    exitFullscreen: "Exit fullscreen (F)",
+  };
+}
+
+function FullscreenIcon({ active }: { active: boolean }) {
+  return (
+    <svg
+      width={18}
+      height={18}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {active ? (
+        <>
+          <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+          <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+          <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+          <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+        </>
+      ) : (
+        <>
+          <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+          <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+          <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+          <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+        </>
+      )}
+    </svg>
+  );
 }
 
 interface Props {
@@ -57,25 +131,101 @@ export default function Lightbox({
   onSaveToEagle,
   savingEagle,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const copy = getLightboxCopy(i18n.language);
   const [i, setI] = useState(index);
   const [zoomPct, setZoomPct] = useState(100);
   const [isPanned, setIsPanned] = useState(false);
+  const [filmstripOpen, setFilmstripOpen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [canFullscreen, setCanFullscreen] = useState(false);
   const many = items.length > 1;
+  const showFilmstrip = many && filmstripOpen;
   const currentItem = items[i] ?? { src: "", alt: "" };
 
   const rootRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+  const filmstripRef = useRef<HTMLElement>(null);
+  const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const zoomOutBtnRef = useRef<HTMLButtonElement>(null);
   const zoomResetBtnRef = useRef<HTMLButtonElement>(null);
   const zoomInBtnRef = useRef<HTMLButtonElement>(null);
+  const isFullscreenRef = useRef(false);
+  isFullscreenRef.current = isFullscreen;
+  const canFullscreenRef = useRef(false);
+  canFullscreenRef.current = canFullscreen;
+
+  const exitFullscreenSafe = useCallback(() => {
+    if (typeof document.exitFullscreen !== "function") return;
+    try {
+      Promise.resolve(document.exitFullscreen()).catch(() => {});
+    } catch {
+      /* ignore fullscreen exit errors in restricted WebViews */
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const active =
+      document.fullscreenElement === root || isFullscreenRef.current;
+    if (active) {
+      exitFullscreenSafe();
+      return;
+    }
+    if (typeof root.requestFullscreen !== "function") return;
+    try {
+      Promise.resolve(root.requestFullscreen()).catch(() => {});
+    } catch {
+      /* ignore fullscreen request errors in restricted WebViews */
+    }
+  }, [exitFullscreenSafe]);
+
+  // Layered Escape: exit fullscreen first; second Escape closes the lightbox.
+  const handleOverlayEscape = useCallback(() => {
+    const root = rootRef.current;
+    const active =
+      (root !== null && document.fullscreenElement === root) ||
+      isFullscreenRef.current;
+    if (active) {
+      exitFullscreenSafe();
+      return;
+    }
+    onClose();
+  }, [exitFullscreenSafe, onClose]);
 
   // Modal focus trap + LIFO Escape dismissal + focus restoration.
   useOverlaySurface({
     ref: rootRef,
     open: true,
-    onClose,
+    onClose: handleOverlayEscape,
   });
+
+  // Detect Fullscreen API support, sync fullscreenchange, and exit on unmount.
+  useEffect(() => {
+    const root = rootRef.current;
+    const supported =
+      root !== null &&
+      typeof root.requestFullscreen === "function" &&
+      document.fullscreenEnabled !== false;
+    setCanFullscreen(supported);
+    setIsFullscreen(root !== null && document.fullscreenElement === root);
+
+    const onFullscreenChange = () => {
+      const active =
+        rootRef.current !== null &&
+        document.fullscreenElement === rootRef.current;
+      isFullscreenRef.current = active;
+      setIsFullscreen(active);
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      if (root !== null && document.fullscreenElement === root) {
+        exitFullscreenSafe();
+      }
+    };
+  }, [exitFullscreenSafe]);
 
   // The current zoom/pan transform. Kept in a ref and applied straight to the
   // <img> style — wheel events fire far faster than React can re-render, so
@@ -175,6 +325,16 @@ export default function Lightbox({
     [applyView],
   );
 
+  const selectImage = useCallback(
+    (nextIndex: number) => {
+      if (items.length === 0) return;
+      const clamped = clamp(nextIndex, 0, items.length - 1);
+      resetView();
+      setI(clamped);
+    },
+    [items.length, resetView],
+  );
+
   const prev = useCallback(() => {
     if (items.length <= 1) return;
     resetView();
@@ -190,6 +350,18 @@ export default function Lightbox({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e)) return;
+      if (
+        (e.key === "f" || e.key === "F") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        if (canFullscreenRef.current) {
+          e.preventDefault();
+          toggleFullscreen();
+        }
+        return;
+      }
       if (e.key === "+" || e.key === "=") {
         e.preventDefault();
         zoomBy(ZOOM_STEP);
@@ -235,7 +407,7 @@ export default function Lightbox({
     return () => {
       window.removeEventListener("keydown", onKey);
     };
-  }, [prev, next, zoomBy, panBy, resetView]);
+  }, [prev, next, zoomBy, panBy, resetView, toggleFullscreen]);
 
   // The wheel handler needs `passive: false` so it can stop the reader behind
   // the lightbox scrolling (and ctrl+wheel page-zoom); React attaches wheel
@@ -249,6 +421,19 @@ export default function Lightbox({
     const root = rootRef.current;
     if (!root) return;
     const onWheel = (e: WheelEvent) => {
+      const filmstrip = filmstripRef.current;
+      if (
+        filmstrip &&
+        e.target instanceof Node &&
+        filmstrip.contains(e.target)
+      ) {
+        e.preventDefault();
+        const rawDelta =
+          Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        const delta = e.deltaMode === 1 ? rawDelta * 16 : rawDelta;
+        filmstrip.scrollLeft += delta;
+        return;
+      }
       e.preventDefault();
       // Line-mode wheel events carry tiny deltas (e.g. 3); scale them up.
       const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
@@ -264,6 +449,22 @@ export default function Lightbox({
   useEffect(() => {
     resetView();
   }, [i, resetView]);
+
+  // Keep the active thumbnail centered in the filmstrip when index or visibility changes.
+  useEffect(() => {
+    if (!showFilmstrip) return;
+    const activeThumb = thumbRefs.current[i];
+    if (!activeThumb || typeof activeThumb.scrollIntoView !== "function") {
+      return;
+    }
+    const reduceMotion =
+      document.documentElement.getAttribute("data-reduce-motion") === "true";
+    activeThumb.scrollIntoView({
+      inline: "center",
+      block: "nearest",
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
+  }, [i, showFilmstrip]);
 
   // Dragging pans the image — freely, to any position, at any zoom level.
   const onPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
@@ -323,7 +524,7 @@ export default function Lightbox({
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape is handled by useOverlaySurface
     <div
-      className="lightbox"
+      className={`lightbox${showFilmstrip ? " lightbox--with-filmstrip" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label={t("reader.lightboxLabel")}
@@ -410,6 +611,24 @@ export default function Lightbox({
               size={18}
               className={savingEagle ? "spinning" : undefined}
             />
+          </button>
+        )}
+
+        {canFullscreen && (
+          <button
+            type="button"
+            className={`lightbox-btn lightbox-fullscreen${isFullscreen ? " is-active" : ""}`}
+            aria-label={
+              isFullscreen ? copy.exitFullscreen : copy.enterFullscreen
+            }
+            title={isFullscreen ? copy.exitFullscreen : copy.enterFullscreen}
+            aria-pressed={isFullscreen}
+            onClick={(e) => {
+              stop(e);
+              toggleFullscreen();
+            }}
+          >
+            <FullscreenIcon active={isFullscreen} />
           </button>
         )}
 
@@ -578,9 +797,62 @@ export default function Lightbox({
             <span className="lightbox-counter">
               {i + 1} / {items.length}
             </span>
+            <button
+              type="button"
+              className={`lightbox-ctrl-btn lightbox-filmstrip-toggle${filmstripOpen ? " is-active" : ""}`}
+              aria-label={
+                filmstripOpen ? copy.hideFilmstrip : copy.showFilmstrip
+              }
+              title={filmstripOpen ? copy.hideFilmstrip : copy.showFilmstrip}
+              aria-pressed={filmstripOpen}
+              onClick={() => setFilmstripOpen((v) => !v)}
+            >
+              <Icon name="grid" size={14} />
+            </button>
           </>
         )}
       </div>
+
+      {showFilmstrip && (
+        // biome-ignore lint/a11y/useKeyWithClickEvents: stops backdrop click propagation on the filmstrip container
+        // biome-ignore lint/a11y/noStaticElementInteractions: filmstrip container only stops backdrop click
+        <nav
+          ref={filmstripRef}
+          className="lightbox-filmstrip"
+          aria-label={copy.filmstripLabel}
+          onClick={stop}
+        >
+          {items.map((item, idx) => {
+            const label = copy.selectImage(idx + 1, items.length);
+            return (
+              <button
+                // biome-ignore lint/suspicious/noArrayIndexKey: ordered article images may share identical src URLs
+                key={`${idx}-${item.src}`}
+                ref={(el) => {
+                  thumbRefs.current[idx] = el;
+                }}
+                type="button"
+                className="lightbox-thumb"
+                aria-current={idx === i ? "true" : undefined}
+                aria-label={label}
+                title={item.alt || label}
+                onClick={(e) => {
+                  stop(e);
+                  selectImage(idx);
+                }}
+              >
+                <img
+                  src={item.src}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  draggable={false}
+                />
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       <div className="lightbox-hint">{t("reader.lightboxHint")}</div>
     </div>
