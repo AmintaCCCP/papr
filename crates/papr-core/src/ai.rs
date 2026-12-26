@@ -3645,44 +3645,120 @@ struct RawArticleInfoCardData {
     source_url: String,
 }
 
+/// Extract markdown fenced code block bodies (```json ... ``` or ``` ... ```).
+///
+/// When `allow_unclosed` is `true`, a trailing unclosed fence still yields its
+/// trimmed body; when `false`, only closed fences are returned.
+pub(crate) fn extract_fenced_blocks(text: &str, allow_unclosed: bool) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let after_open = &rest[open + 3..];
+        let body_start = after_open.find('\n').map(|n| n + 1).unwrap_or(0);
+        let after_header = &after_open[body_start..];
+        if let Some(close) = after_header.find("```") {
+            let body = after_header[..close].trim();
+            if !body.is_empty() {
+                blocks.push(body);
+            }
+            rest = &after_header[close + 3..];
+        } else {
+            if allow_unclosed {
+                let body = after_header.trim();
+                if !body.is_empty() {
+                    blocks.push(body);
+                }
+            }
+            break;
+        }
+    }
+    blocks
+}
+
+/// Scan balanced top-level JSON `{...}` and `[...]` spans in `text`, respecting
+/// string literals and escape sequences so braces in prose or strings do not
+/// corrupt extraction.
+pub(crate) fn extract_balanced_json_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
+    let mut start_idx: Option<usize> = None;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' if start_idx.is_some() => {
+                in_string = true;
+            }
+            '{' | '[' => {
+                if stack.is_empty() {
+                    start_idx = Some(idx);
+                }
+                stack.push(ch);
+            }
+            '}' => {
+                if stack.last() == Some(&'{') {
+                    stack.pop();
+                    if stack.is_empty() {
+                        if let Some(s) = start_idx.take() {
+                            spans.push(&text[s..=idx]);
+                        }
+                    }
+                } else {
+                    stack.clear();
+                    start_idx = None;
+                }
+            }
+            ']' => {
+                if stack.last() == Some(&'[') {
+                    stack.pop();
+                    if stack.is_empty() {
+                        if let Some(s) = start_idx.take() {
+                            spans.push(&text[s..=idx]);
+                        }
+                    }
+                } else {
+                    stack.clear();
+                    start_idx = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
 /// Extract a JSON object string from an LLM reply, stripping optional Markdown
 /// fenced code blocks (` ```json ... ``` `) anywhere in the reply before
-/// falling back to the outermost `{...}` span.
+/// falling back to the first balanced `{...}` span.
 fn extract_json_object_slice(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    fn find_braces(s: &str) -> Option<&str> {
-        let start = s.find('{')?;
-        let end = s.rfind('}')?;
-        (end >= start).then_some(&s[start..=end])
-    }
-
-    // Search for ```...``` fenced code blocks anywhere in the response first so
-    // prose containing `{}` before a ```json fence cannot corrupt extraction.
-    let mut search_from = 0;
-    while let Some(rel_open) = trimmed[search_from..].find("```") {
-        let open = search_from + rel_open;
-        let after_fence = &trimmed[open + 3..];
-        let body_offset = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &after_fence[body_offset..];
-        let (inner, next_pos) = if let Some(rel_close) = body.find("```") {
-            (
-                body[..rel_close].trim(),
-                open + 3 + body_offset + rel_close + 3,
-            )
-        } else {
-            (body.trim(), trimmed.len())
-        };
-        if let Some(slice) = find_braces(inner) {
-            return Some(slice);
+    for block in extract_fenced_blocks(trimmed, true) {
+        if let Some(span) = extract_balanced_json_spans(block)
+            .into_iter()
+            .find(|s| s.starts_with('{'))
+        {
+            return Some(span);
         }
-        search_from = next_pos;
     }
 
-    find_braces(trimmed)
+    extract_balanced_json_spans(trimmed)
+        .into_iter()
+        .find(|s| s.starts_with('{'))
 }
 
 fn sanitize_http_url(raw: &str) -> Option<String> {
@@ -6207,5 +6283,43 @@ Trailing note: {}"#;
             Some("{\"b\":2}")
         );
         assert_eq!(super::extract_json_object_slice("   "), None);
+    }
+
+    #[test]
+    fn extract_json_object_slice_ignores_trailing_and_string_braces() {
+        assert_eq!(
+            super::extract_json_object_slice("Here is the card: {\"title\":\"a}b{c\"} Note: }"),
+            Some("{\"title\":\"a}b{c\"}")
+        );
+        assert_eq!(
+            super::extract_json_object_slice(
+                "```json\n{\"quote\":\"escaped \\\"}\\\" brace\"}\n``` trailing }"
+            ),
+            Some("{\"quote\":\"escaped \\\"}\\\" brace\"}")
+        );
+    }
+
+    #[test]
+    fn extract_fenced_blocks_respects_allow_unclosed_multiple_and_empty_fences() {
+        let text = "intro\n```json\n   \n```\nmiddle\n```json\n{\"a\":1}\n```\n```\n[2,3]";
+        assert_eq!(super::extract_fenced_blocks(text, false), vec!["{\"a\":1}"]);
+        assert_eq!(
+            super::extract_fenced_blocks(text, true),
+            vec!["{\"a\":1}", "[2,3]"]
+        );
+
+        let closed_only = "```\nfirst\n```\ntext\n```txt\nsecond\n```";
+        assert_eq!(
+            super::extract_fenced_blocks(closed_only, false),
+            vec!["first", "second"]
+        );
+    }
+
+    #[test]
+    fn extract_balanced_json_spans_resets_on_mismatched_delimiters() {
+        assert_eq!(
+            super::extract_balanced_json_spans("[foo} {\"ok\":1} {bar] [2,3]"),
+            vec!["{\"ok\":1}", "[2,3]"]
+        );
     }
 }

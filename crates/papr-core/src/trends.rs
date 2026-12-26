@@ -496,7 +496,7 @@ fn cluster_by_embeddings(
         let vec = art.embedding.as_ref().unwrap();
         let mut best: Option<(usize, f32)> = None;
         for (g_idx, g) in groups.iter().enumerate() {
-            let sim = dot(&g.centroid, vec);
+            let sim = crate::embeddings::dot_product(&g.centroid, vec);
             if sim >= VECTOR_CLUSTER_COSINE && best.is_none_or(|(_, s)| sim > s) {
                 best = Some((g_idx, sim));
             }
@@ -552,7 +552,8 @@ fn cluster_by_embeddings(
         for &i in &g.members {
             let art = embedded[i];
             *daily_counts.entry(art.date.clone()).or_default() += 1;
-            let score = dot(&g.centroid, art.embedding.as_ref().unwrap()) as f64;
+            let score =
+                crate::embeddings::dot_product(&g.centroid, art.embedding.as_ref().unwrap()) as f64;
             article_ids.push((art.id, score, primary_tag.clone()));
         }
 
@@ -760,7 +761,7 @@ fn upsert_candidate_cluster(
     let seed_json = serde_json::to_string(&cluster.seed_tags).unwrap_or_else(|_| "[]".into());
     let (centroid_blob, centroid_model, centroid_dim) = match (&cluster.centroid, active_model) {
         (Some(vec), Some(model)) => (
-            Some(encode_f32_blob(vec)),
+            Some(crate::embeddings::encode_f32_le(vec)),
             Some(model.to_string()),
             Some(vec.len() as i64),
         ),
@@ -965,29 +966,10 @@ fn display_label(norm: &str) -> String {
         .join(" ")
 }
 
-fn encode_f32_blob(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
 fn decode_f32_blob(blob: &[u8]) -> Vec<f32> {
-    if !blob.len().is_multiple_of(4) {
-        return Vec::new();
-    }
-    let vec: Vec<f32> = blob
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    if vec.iter().all(|x| x.is_finite()) {
-        vec
-    } else {
-        Vec::new()
-    }
+    crate::embeddings::decode_f32_le(blob)
+        .filter(|v| v.iter().all(|x| x.is_finite()))
+        .unwrap_or_default()
 }
 
 fn normalize_vec(mut v: Vec<f32>) -> Vec<f32> {
@@ -996,20 +978,11 @@ fn normalize_vec(mut v: Vec<f32>) -> Vec<f32> {
     }
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm.is_finite() && norm > 1e-6 {
-        for x in &mut v {
-            *x /= norm;
-        }
+        crate::embeddings::l2_normalize(&mut v);
         v
     } else {
         Vec::new()
     }
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() {
-        return 0.0;
-    }
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
 #[cfg(test)]
@@ -1374,9 +1347,14 @@ mod tests {
 
     #[test]
     fn rejects_non_finite_embedding_vectors() {
-        assert!(decode_f32_blob(&encode_f32_blob(&[1.0, f32::NAN])).is_empty());
-        assert!(decode_f32_blob(&encode_f32_blob(&[f32::INFINITY, 0.0])).is_empty());
-        assert!(decode_f32_blob(&encode_f32_blob(&[0.0, f32::NEG_INFINITY])).is_empty());
+        assert!(decode_f32_blob(&crate::embeddings::encode_f32_le(&[1.0, f32::NAN])).is_empty());
+        assert!(
+            decode_f32_blob(&crate::embeddings::encode_f32_le(&[f32::INFINITY, 0.0])).is_empty()
+        );
+        assert!(
+            decode_f32_blob(&crate::embeddings::encode_f32_le(&[0.0, f32::NEG_INFINITY]))
+                .is_empty()
+        );
         assert!(normalize_vec(vec![1.0, f32::NAN]).is_empty());
         assert!(normalize_vec(vec![f32::INFINITY, 1.0]).is_empty());
         assert!(normalize_vec(vec![0.0, 0.0]).is_empty());

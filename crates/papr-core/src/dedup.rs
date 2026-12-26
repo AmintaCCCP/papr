@@ -1797,90 +1797,6 @@ fn strip_trailing_json_commas(input: &str) -> String {
     out
 }
 
-/// Extract markdown fenced code block bodies (```json ... ``` or ``` ... ```).
-fn extract_fenced_blocks(text: &str) -> Vec<&str> {
-    let mut blocks = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("```") {
-        let after_open = &rest[open + 3..];
-        let body_start = after_open.find('\n').map(|n| n + 1).unwrap_or(0);
-        let after_header = &after_open[body_start..];
-        if let Some(close) = after_header.find("```") {
-            let body = after_header[..close].trim();
-            if !body.is_empty() {
-                blocks.push(body);
-            }
-            rest = &after_header[close + 3..];
-        } else {
-            break;
-        }
-    }
-    blocks
-}
-
-/// Scan balanced top-level JSON `{...}` and `[...]` spans in `text`, respecting
-/// string literals and escape sequences so braces in prose or strings do not
-/// corrupt extraction.
-fn extract_balanced_json_spans(text: &str) -> Vec<&str> {
-    let mut spans = Vec::new();
-    let mut stack: Vec<char> = Vec::new();
-    let mut start_idx: Option<usize> = None;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (idx, ch) in text.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' if start_idx.is_some() => {
-                in_string = true;
-            }
-            '{' | '[' => {
-                if stack.is_empty() {
-                    start_idx = Some(idx);
-                }
-                stack.push(ch);
-            }
-            '}' => {
-                if stack.last() == Some(&'{') {
-                    stack.pop();
-                    if stack.is_empty() {
-                        if let Some(s) = start_idx.take() {
-                            spans.push(&text[s..=idx]);
-                        }
-                    }
-                } else {
-                    stack.clear();
-                    start_idx = None;
-                }
-            }
-            ']' => {
-                if stack.last() == Some(&'[') {
-                    stack.pop();
-                    if stack.is_empty() {
-                        if let Some(s) = start_idx.take() {
-                            spans.push(&text[s..=idx]);
-                        }
-                    }
-                } else {
-                    stack.clear();
-                    start_idx = None;
-                }
-            }
-            _ => {}
-        }
-    }
-    spans
-}
-
 fn parse_json_lenient(candidate: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(candidate)
         .ok()
@@ -2012,7 +1928,10 @@ pub fn parse_and_validate_clusters(
         }
     }
     if parsed_value.is_none() {
-        for block in extract_fenced_blocks(trimmed).into_iter().rev() {
+        for block in crate::ai::extract_fenced_blocks(trimmed, false)
+            .into_iter()
+            .rev()
+        {
             if let Some(v) = parse_json_lenient(block) {
                 if extract_cluster_entries(&v).is_some() {
                     parsed_value = Some(v);
@@ -2022,7 +1941,10 @@ pub fn parse_and_validate_clusters(
         }
     }
     if parsed_value.is_none() {
-        for span in extract_balanced_json_spans(trimmed).into_iter().rev() {
+        for span in crate::ai::extract_balanced_json_spans(trimmed)
+            .into_iter()
+            .rev()
+        {
             if let Some(v) = parse_json_lenient(span) {
                 if extract_cluster_entries(&v).is_some() {
                     parsed_value = Some(v);

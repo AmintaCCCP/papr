@@ -26,8 +26,8 @@
 //! re-pulls the newest page each cycle and dedupes by tweet id, which needs
 //! no cursor.
 
-use crate::db;
 use crate::error::AppError;
+use crate::sanitize::escape_html;
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
 use rusqlite::Connection;
@@ -449,19 +449,13 @@ impl XState {
     /// Load persisted state. A missing or malformed blob degrades to a fresh
     /// state — the caches are accelerators, never correctness-critical.
     pub fn load(conn: &Connection) -> XState {
-        db::get_setting(conn, Self::SETTING_KEY)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        super::load_json_state(conn, Self::SETTING_KEY)
     }
 
     /// Persist the state back. Failures are swallowed: a lost cache costs one
     /// extra request on the next refresh, never data.
     pub fn save(&self, conn: &Connection) {
-        if let Ok(json) = serde_json::to_string(self) {
-            let _ = db::set_setting(conn, Self::SETTING_KEY, &json);
-        }
+        super::save_json_state(conn, Self::SETTING_KEY, self);
     }
 }
 
@@ -632,13 +626,6 @@ pub fn tweet_created_at_to_rfc3339(value: &str) -> Option<String> {
 
 /* ── tweet text / HTML rendering (pure) ──────────────────────────────── */
 
-fn escape_html_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// A text-range entity in `full_text`. `href: Some(..)` renders an anchor
 /// over the range; `None` drops the range (media t.co placeholders vanish
 /// from the text — the media itself renders below).
@@ -716,11 +703,11 @@ fn split_on_entities(
         if start < pos || start >= end || end > full_text.len() {
             continue;
         }
-        parts.push(escape_html_text(&full_text[pos..start]));
+        parts.push(escape_html(&full_text[pos..start]));
         parts.push(render(entity, &full_text[start..end]));
         pos = end;
     }
-    parts.push(escape_html_text(&full_text[pos..]));
+    parts.push(escape_html(&full_text[pos..]));
     parts.join("")
 }
 
@@ -731,8 +718,8 @@ fn split_on_entities(
 fn render_tweet_html(full_text: &str, entities: &[TextEntity], media: &[XMedia]) -> String {
     let mut html = split_on_entities(full_text, entities, |entity, segment| match &entity.href {
         Some(href) => {
-            let target = escape_html_text(href);
-            let orig = escape_html_text(segment);
+            let target = escape_html(href);
+            let orig = escape_html(segment);
             if target == orig || !is_tco_url(segment) {
                 format!("<a href=\"{target}\">{target}</a>")
             } else {
@@ -752,7 +739,7 @@ fn render_tweet_html(full_text: &str, entities: &[TextEntity], media: &[XMedia])
         let img = |url: &str| {
             format!(
                 "<img src=\"{}\" loading=\"lazy\" alt=\"\">",
-                escape_html_text(url)
+                escape_html(url)
             )
         };
         if m.kind == "photo" {
@@ -764,7 +751,7 @@ fn render_tweet_html(full_text: &str, entities: &[TextEntity], media: &[XMedia])
         if let Some(url) = &m.video_url {
             html.push_str(&format!(
                 "<video src=\"{}\" playsinline loop muted preload=\"none\"></video>",
-                escape_html_text(url)
+                escape_html(url)
             ));
         } else if let Some(url) = &m.image_url {
             html.push_str(&img(url));
@@ -1218,22 +1205,19 @@ fn card_head(
     chip: Option<&str>,
 ) -> String {
     let handle = handle.unwrap_or_default();
-    let name = escape_html_text(
+    let name = escape_html(
         author_name
             .map(str::trim)
             .filter(|n| !n.is_empty())
             .unwrap_or(handle),
     );
     let chip_html = chip
-        .map(|c| format!(r#"<span class="x-chip">{}</span>"#, escape_html_text(c)))
+        .map(|c| format!(r#"<span class="x-chip">{}</span>"#, escape_html(c)))
         .unwrap_or_default();
     let handle_html = if handle.is_empty() {
         String::new()
     } else {
-        format!(
-            r#"<span class="x-handle">@{}</span>"#,
-            escape_html_text(handle)
-        )
+        format!(r#"<span class="x-handle">@{}</span>"#, escape_html(handle))
     };
     let date = card_date_label(published_at);
     let link = if date.is_empty() {
@@ -1241,8 +1225,8 @@ fn card_head(
     } else {
         format!(
             r#"<a class="x-permalink" href="{}">{}</a>"#,
-            escape_html_text(url),
-            escape_html_text(&date)
+            escape_html(url),
+            escape_html(&date)
         )
     };
     format!(
@@ -1338,8 +1322,8 @@ fn nested_tweet(result: &serde_json::Value) -> Option<XNestedTweet> {
     let content_html = if let Some(title) = article_title {
         format!(
             r#"<a href="{}">{}</a>"#,
-            escape_html_text(&url),
-            escape_html_text(title)
+            escape_html(&url),
+            escape_html(title)
         )
     } else {
         render_tweet_html(&full_text, &entities, &media)
@@ -1439,8 +1423,8 @@ fn tweet_from_result(
     } else if let Some(title) = article_title {
         Some(format!(
             r#"<a href="{}">{}</a>"#,
-            escape_html_text(&url),
-            escape_html_text(title)
+            escape_html(&url),
+            escape_html(title)
         ))
     } else if text.is_empty() && media.is_empty() {
         None
@@ -1865,9 +1849,9 @@ fn render_block_text(
         return if plain {
             text.to_string()
         } else if is_code {
-            escape_html_text(text)
+            escape_html(text)
         } else {
-            escape_html_text(text)
+            escape_html(text)
                 .replace("\r\n", "<br/>")
                 .replace('\n', "<br/>")
         };
@@ -1952,13 +1936,12 @@ fn render_block_text(
                                 match orig {
                                     Some(orig) => out.push_str(&format!(
                                         "<a href=\"{}\" data-orig-text=\"{}\">",
-                                        escape_html_text(url),
-                                        escape_html_text(orig)
+                                        escape_html(url),
+                                        escape_html(orig)
                                     )),
-                                    None => out.push_str(&format!(
-                                        "<a href=\"{}\">",
-                                        escape_html_text(url)
-                                    )),
+                                    None => {
+                                        out.push_str(&format!("<a href=\"{}\">", escape_html(url)))
+                                    }
                                 }
                             }
                             BlockRange::Drop => {}
@@ -1969,7 +1952,7 @@ fn render_block_text(
                         .filter(|entry| entry.0 == seg_start)
                         .map(|entry| entry.2)
                         .unwrap_or(segment);
-                    let escaped = escape_html_text(display_text);
+                    let escaped = escape_html(display_text);
                     if is_code {
                         out.push_str(&escaped);
                     } else {
@@ -2093,16 +2076,16 @@ fn atomic_block_html(
                     let poster = m
                         .image_url
                         .as_deref()
-                        .map(|p| format!(" poster=\"{}\"", escape_html_text(p)))
+                        .map(|p| format!(" poster=\"{}\"", escape_html(p)))
                         .unwrap_or_default();
                     out.push_str(&format!(
                         "<video src=\"{}\"{poster} playsinline loop muted preload=\"none\"></video>",
-                        escape_html_text(url)
+                        escape_html(url)
                     ));
                 } else if let Some(url) = &m.image_url {
                     out.push_str(&format!(
                         "<img src=\"{}\" loading=\"lazy\" alt=\"\">",
-                        escape_html_text(url)
+                        escape_html(url)
                     ));
                 }
             }
@@ -2286,19 +2269,19 @@ fn apply_article_body(tweet: &mut XTweet, article: XArticleBody) {
     } else {
         format!(
             r#"<a class="x-article-title" href="{}">{}</a>"#,
-            escape_html_text(&tweet.url),
-            escape_html_text(&article.title)
+            escape_html(&tweet.url),
+            escape_html(&article.title)
         )
     };
     let cover = match (&article.cover_video_url, &article.cover_image_url) {
         (Some(url), poster) => format!(
             "<video src=\"{}\" poster=\"{}\" playsinline loop muted preload=\"none\"></video>",
-            escape_html_text(url),
-            escape_html_text(poster.as_deref().unwrap_or_default())
+            escape_html(url),
+            escape_html(poster.as_deref().unwrap_or_default())
         ),
         (None, Some(url)) => format!(
             "<img class=\"x-article-cover\" src=\"{}\" loading=\"lazy\" alt=\"\">",
-            escape_html_text(url)
+            escape_html(url)
         ),
         (None, None) => String::new(),
     };

@@ -1467,9 +1467,33 @@ fn with_json3_format(base_url: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-/// Parse WebVTT caption payloads into timed cues.
-fn parse_vtt_captions(vtt: &str) -> AppResult<Vec<CaptionCue>> {
-    let normalized = vtt.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+/// Raw subtitle cue extracted from a WebVTT or SRT payload before pipeline-specific
+/// tag stripping, speaker extraction, or HTML entity decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawSubtitleCue {
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) raw_text: String,
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Parse WebVTT or SRT subtitle blocks into raw timed cues.
+///
+/// Strips UTF-8 BOM, normalizes `\r\n` and isolated `\r` line endings, splits
+/// on blank lines, optionally skips case-insensitive WebVTT metadata headers
+/// (`WEBVTT`, `NOTE`, `STYLE`, `REGION`), and validates timestamps strictly.
+pub(crate) fn parse_raw_subtitle_blocks(
+    input: &str,
+    skip_vtt_headers: bool,
+) -> Vec<RawSubtitleCue> {
+    let normalized = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut cues = Vec::new();
 
     for block in normalized.split("\n\n") {
@@ -1481,13 +1505,15 @@ fn parse_vtt_captions(vtt: &str) -> AppResult<Vec<CaptionCue>> {
         if lines.is_empty() {
             continue;
         }
-        let first = lines[0];
-        if first.starts_with("WEBVTT")
-            || first.starts_with("NOTE")
-            || first.starts_with("STYLE")
-            || first.starts_with("REGION")
-        {
-            continue;
+        if skip_vtt_headers {
+            let first = lines[0];
+            if starts_with_ignore_ascii_case(first, "WEBVTT")
+                || starts_with_ignore_ascii_case(first, "NOTE")
+                || starts_with_ignore_ascii_case(first, "STYLE")
+                || starts_with_ignore_ascii_case(first, "REGION")
+            {
+                continue;
+            }
         }
 
         let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
@@ -1500,18 +1526,31 @@ fn parse_vtt_captions(vtt: &str) -> AppResult<Vec<CaptionCue>> {
             continue;
         }
         let raw_text = lines[ts_idx + 1..].join(" ");
-        let stripped = strip_vtt_tags(&raw_text);
+        cues.push(RawSubtitleCue {
+            start_ms,
+            end_ms,
+            raw_text,
+        });
+    }
+
+    cues
+}
+
+/// Parse WebVTT caption payloads into timed cues.
+fn parse_vtt_captions(vtt: &str) -> AppResult<Vec<CaptionCue>> {
+    let mut cues = Vec::new();
+    for raw in parse_raw_subtitle_blocks(vtt, true) {
+        let stripped = strip_vtt_tags(&raw.raw_text);
         let cleaned = clean_cue_text(&decode_entities(&stripped));
         if cleaned.is_empty() {
             continue;
         }
         cues.push(CaptionCue {
-            start_ms,
-            dur_ms: end_ms.saturating_sub(start_ms),
+            start_ms: raw.start_ms,
+            dur_ms: raw.end_ms.saturating_sub(raw.start_ms),
             text: cleaned,
         });
     }
-
     Ok(cues)
 }
 
@@ -1524,7 +1563,7 @@ fn parse_vtt_timestamp_line(line: &str) -> Option<(u64, u64)> {
     Some((start_ms, end_ms))
 }
 
-fn parse_vtt_timestamp(token: &str) -> Option<u64> {
+pub(crate) fn parse_vtt_timestamp(token: &str) -> Option<u64> {
     let normalized = token.trim().replace(',', ".");
     let (hms, frac) = match normalized.split_once('.') {
         Some((h, f)) => (h, f),
@@ -1566,7 +1605,7 @@ fn parse_vtt_digits(value: &str) -> Option<u64> {
     value.parse::<u64>().ok()
 }
 
-fn strip_vtt_tags(input: &str) -> String {
+pub(crate) fn strip_vtt_tags(input: &str) -> String {
     if !input.contains('<') {
         return input.to_string();
     }
@@ -4882,5 +4921,22 @@ mod tests {
             );
         }
         assert!(!is_youtube_or_google_cookie_domain(None));
+    }
+
+    #[test]
+    fn parse_vtt_captions_handles_isolated_cr_lowercase_headers_and_invalid_timestamps() {
+        let vtt = "\u{feff}webvtt\r\rnote\rignored comment\r\rStyle\r::cue { color: white; }\r\rregion\rid:r1\r\r-00:01.000 --> 00:02.000\rnegative start\r\r00:01.000 --> NaN\rnon-finite end\r\r00:02.500 --> 00:05.000 align:start\r<c>Hello &amp; world</c>\r";
+        let cues = parse_vtt_captions(vtt).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_ms, 2_500);
+        assert_eq!(cues[0].dur_ms, 2_500);
+        assert_eq!(cues[0].text, "Hello & world");
+        assert!(parse_vtt_timestamp("-00:01.000").is_none());
+        assert!(parse_vtt_timestamp("00:NaN").is_none());
+        assert!(parse_vtt_timestamp("00:inf").is_none());
+        assert!(parse_vtt_timestamp("00:01.abc").is_none());
+        assert_eq!(parse_vtt_timestamp("01:02.5"), Some(62_500));
+        assert_eq!(parse_vtt_timestamp("01:02.34"), Some(62_340));
+        assert_eq!(parse_vtt_timestamp("01:02.3459"), Some(62_345));
     }
 }

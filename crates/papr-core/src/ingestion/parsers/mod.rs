@@ -256,6 +256,48 @@ pub fn cookie_credentials(conn: &Connection, id: &str) -> Option<String> {
     (!cookie.is_empty()).then(|| cookie.to_string())
 }
 
+/// Load a JSON-encoded parser state blob from the SQLite settings table,
+/// silently degrading to `T::default()` when missing or malformed.
+pub(crate) fn load_json_state<T: Default + serde::de::DeserializeOwned>(
+    conn: &Connection,
+    key: &str,
+) -> T {
+    db::get_setting(conn, key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist a JSON-encoded parser state blob into the SQLite settings table,
+/// silently ignoring serialization or write errors.
+pub(crate) fn save_json_state<T: serde::Serialize>(conn: &Connection, key: &str, state: &T) {
+    if let Ok(json) = serde_json::to_string(state) {
+        let _ = db::set_setting(conn, key, &json);
+    }
+}
+
+/// Normalize free-form profile input (bare id or profile URL) using
+/// platform-specific validation, URL normalization, and id extraction hooks.
+pub(crate) fn sanitize_profile_input_with(
+    input: &str,
+    is_valid_id: impl Fn(&str) -> bool,
+    normalize_url: impl Fn(&url::Url) -> Option<String>,
+    extract_id: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let trimmed = input.trim().to_lowercase();
+    if is_valid_id(&trimmed) {
+        return Some(trimmed);
+    }
+    if trimmed.contains('.') || trimmed.contains('/') {
+        let with_scheme = crate::ingestion::discovery::normalize_query_url(&trimmed);
+        if let Ok(url) = url::Url::parse(&with_scheme) {
+            return normalize_url(&url).as_deref().and_then(extract_id);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +566,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn load_and_save_json_state_round_trip_and_degrade_on_invalid() {
+        #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct DummyState {
+            count: u32,
+            label: String,
+        }
+
+        let conn = conn();
+        let key = "parser_dummy_state";
+        assert_eq!(
+            load_json_state::<DummyState>(&conn, key),
+            DummyState::default()
+        );
+
+        let state = DummyState {
+            count: 7,
+            label: "ok".into(),
+        };
+        save_json_state(&conn, key, &state);
+        assert_eq!(load_json_state::<DummyState>(&conn, key), state);
+
+        db::set_setting(&conn, key, "{malformed json").unwrap();
+        assert_eq!(
+            load_json_state::<DummyState>(&conn, key),
+            DummyState::default()
+        );
+    }
+
+    #[test]
+    fn sanitize_profile_input_with_handles_bare_id_url_and_invalid() {
+        let is_valid_id = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric());
+        let normalize_url = |url: &url::Url| {
+            (url.host_str() == Some("example.com")).then(|| url.path().to_string())
+        };
+        let extract_id = |path: &str| {
+            path.strip_prefix("/u/")
+                .filter(|id| is_valid_id(id))
+                .map(str::to_string)
+        };
+
+        assert_eq!(
+            sanitize_profile_input_with("  Alice42  ", is_valid_id, normalize_url, extract_id),
+            Some("alice42".into())
+        );
+        assert_eq!(
+            sanitize_profile_input_with(
+                "https://Example.COM/u/Bob99",
+                is_valid_id,
+                normalize_url,
+                extract_id
+            ),
+            Some("bob99".into())
+        );
+        assert_eq!(
+            sanitize_profile_input_with(
+                "example.com/u/Carol",
+                is_valid_id,
+                normalize_url,
+                extract_id
+            ),
+            Some("carol".into())
+        );
+        assert_eq!(
+            sanitize_profile_input_with(
+                "https://other.example/u/Bob99",
+                is_valid_id,
+                normalize_url,
+                extract_id
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_profile_input_with("bad id!", is_valid_id, normalize_url, extract_id),
+            None
+        );
     }
 }
