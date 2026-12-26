@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   type ArticleInfoCardData,
@@ -403,5 +404,24 @@ describe("articleInfoCard", () => {
     );
     expect(truncated.length).toBeLessThanOrEqual(36);
     expect(truncated).toContain("…");
+  });
+
+  it("keeps TE_CARD_PALETTE.accent and --aic-accent synchronized at #c82513 with >= 4.5:1 contrast on paper", () => {
+    expect(TE_CARD_PALETTE.accent).toBe("#c82513");
+    const css = readFileSync("src/articleInfoCard.css", "utf8");
+    expect(css).toMatch(/--aic-accent:\s*#c82513;/i);
+
+    const relativeLuminance = (hex: string) => {
+      const n = Number.parseInt(hex.slice(1), 16);
+      const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const l1 = relativeLuminance(TE_CARD_PALETTE.paper);
+    const l2 = relativeLuminance(TE_CARD_PALETTE.accent);
+    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    expect(ratio).toBeGreaterThanOrEqual(4.5);
   });
 });

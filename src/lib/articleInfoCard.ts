@@ -72,7 +72,7 @@ export const TE_CARD_PALETTE = Object.freeze({
   paper: "#f4f3f0",
   ink: "#111111",
   muted: "#6e6e6e",
-  accent: "#e6321e",
+  accent: "#c82513",
   rule: "#d4d2cc",
   qrBg: "#ffffff",
 });

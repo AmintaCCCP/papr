@@ -130,15 +130,15 @@ export function ExplorePanel({
             {...NO_AUTOCORRECT}
           />
         </div>
+        {/* biome-ignore lint/a11y/useSemanticElements: category filter chip group matches existing UI pattern */}
         <div
           className="explore-chips"
-          role="tablist"
+          role="group"
           aria-label={t("explore.categories")}
         >
           <button
             type="button"
-            role="tab"
-            aria-selected={category === null}
+            aria-pressed={category === null}
             className={`explore-chip${category === null ? " active" : ""}`}
             onClick={() => setCategory(null)}
           >
@@ -148,8 +148,7 @@ export function ExplorePanel({
             <button
               type="button"
               key={c}
-              role="tab"
-              aria-selected={category === c}
+              aria-pressed={category === c}
               className={`explore-chip${category === c ? " active" : ""}`}
               onClick={() => setCategory(c)}
             >
@@ -229,6 +228,11 @@ export function ExplorePanel({
         {filtered.map((r) => {
           const subscribed = subscribedUrls.has(r.feedUrl);
           const pending = pendingUrl === r.feedUrl;
+          const actionLabel = subscribed
+            ? t("explore.subscribed")
+            : pending
+              ? t("explore.adding")
+              : t("explore.add");
           return (
             <div className="explore-card" key={r.feedUrl}>
               <div className="explore-card-head">
@@ -260,7 +264,7 @@ export function ExplorePanel({
                 }`}
                 disabled={subscribed || pendingUrl !== null}
                 onClick={() => add.mutate(r.feedUrl)}
-                aria-label={`${t("explore.add")} — ${r.title}`}
+                aria-label={`${actionLabel} — ${r.title}`}
               >
                 {subscribed ? (
                   <>

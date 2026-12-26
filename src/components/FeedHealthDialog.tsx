@@ -1,5 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
@@ -68,7 +75,10 @@ export default function FeedHealthDialog({
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions();
+  const tabsIdPrefix = useId();
+  const dormantWindowLabelId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   useFocusTrap(dialogRef);
   const backdropProps = useBackdropClose(onClose);
 
@@ -374,6 +384,40 @@ export default function FeedHealthDialog({
   const anySelectedPaused = selectedItems.some((i) => i.isPaused);
   const anySelectedActive = selectedItems.some((i) => !i.isPaused);
 
+  const tabId = (c: FeedHealthCategory) => `${tabsIdPrefix}-tab-${c}`;
+  const panelId = `${tabsIdPrefix}-panel`;
+
+  const selectTab = (next: FeedHealthCategory) => {
+    setUserPickedTab(true);
+    setTab(next);
+    setSelectedIds(new Set());
+  };
+
+  const handleTabKeyDown = (
+    e: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    let nextIndex: number | null = null;
+    switch (e.key) {
+      case "ArrowRight":
+        nextIndex = (index + 1) % TABS.length;
+        break;
+      case "ArrowLeft":
+        nextIndex = (index - 1 + TABS.length) % TABS.length;
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = TABS.length - 1;
+        break;
+    }
+    if (nextIndex === null) return;
+    e.preventDefault();
+    selectTab(TABS[nextIndex]);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <div
       className="settings-backdrop"
@@ -411,22 +455,29 @@ export default function FeedHealthDialog({
               <DiagnosticQuickExportButton />
             </div>
 
-            <div className="feed-health-tabs" role="tablist">
-              {TABS.map((c) => {
+            <div
+              className="feed-health-tabs"
+              role="tablist"
+              aria-label={t("feedHealth.title")}
+            >
+              {TABS.map((c, index) => {
                 const active = tab === c;
                 const count = tabCount(c);
                 return (
                   <button
                     key={c}
+                    ref={(el) => {
+                      tabRefs.current[index] = el;
+                    }}
+                    id={tabId(c)}
                     type="button"
                     role="tab"
                     aria-selected={active}
+                    aria-controls={panelId}
+                    tabIndex={active ? 0 : -1}
                     className={`feed-health-tab ${active ? "active" : ""}`}
-                    onClick={() => {
-                      setUserPickedTab(true);
-                      setTab(c);
-                      setSelectedIds(new Set());
-                    }}
+                    onClick={() => selectTab(c)}
+                    onKeyDown={(e) => handleTabKeyDown(e, index)}
                   >
                     <span>{tabLabel(c)}</span>
                     <span className="feed-health-tab-count">{count}</span>
@@ -435,331 +486,359 @@ export default function FeedHealthDialog({
               })}
             </div>
 
-            {tab === "dormant" && (
-              <div className="feed-health-window-row">
-                <span className="feed-health-meta-label">
-                  {t("feedHealth.dormantWindow")}
-                </span>
-                <div className="feed-health-window-pills">
-                  {DORMANT_WINDOWS.map((days) => (
-                    <button
-                      key={days}
-                      type="button"
-                      className={`feed-health-pill-btn ${dormantDays === days ? "active" : ""}`}
-                      onClick={() => {
-                        setDormantDays(days);
-                        setSelectedIds(new Set());
-                      }}
-                    >
-                      {t("feedHealth.daysCount", { count: days })}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {summaryQuery.isLoading && (
-              <ListSkeleton rows={5} variant="compact" />
-            )}
-
-            {!summaryQuery.isLoading && summaryQuery.isError && (
-              <div className="empty-state topic-health-empty" role="alert">
-                <p>{t("common.loadFailed")}</p>
-                {summaryQuery.error ? (
-                  <p className="topic-preview-muted">
-                    {errorText(summaryQuery.error)}
-                  </p>
-                ) : null}
-                <button
-                  type="button"
-                  className="empty-retry"
-                  onClick={() => void summaryQuery.refetch()}
-                  disabled={summaryQuery.isFetching}
-                >
-                  {t("common.retry")}
-                </button>
-              </div>
-            )}
-
-            {data && !summaryQuery.isError && (
-              <>
-                {visibleItems.length > 0 && (
-                  <div className="feed-health-toolbar">
-                    <label className="feed-health-select-all">
-                      <input
-                        type="checkbox"
-                        checked={allVisibleSelected}
-                        onChange={toggleSelectAll}
-                      />
-                      <span>
-                        {activeSelectedIds.length > 0
-                          ? t("feedHealth.selectedCount", {
-                              count: activeSelectedIds.length,
-                            })
-                          : t("feedHealth.selectAll")}
-                      </span>
-                    </label>
-
-                    <div className="feed-health-bulk-actions">
+            <div
+              id={panelId}
+              role="tabpanel"
+              aria-labelledby={tabId(tab)}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+                minWidth: 0,
+              }}
+            >
+              {tab === "dormant" && (
+                <div className="feed-health-window-row">
+                  <span
+                    id={dormantWindowLabelId}
+                    className="feed-health-meta-label"
+                  >
+                    {t("feedHealth.dormantWindow")}
+                  </span>
+                  {/* biome-ignore lint/a11y/useSemanticElements: segmented dormant window selector matches existing UI pattern */}
+                  <div
+                    className="feed-health-window-pills"
+                    role="group"
+                    aria-labelledby={dormantWindowLabelId}
+                  >
+                    {DORMANT_WINDOWS.map((days) => (
                       <button
+                        key={days}
                         type="button"
-                        className="s-btn"
-                        aria-busy={busyAction === "retry" || undefined}
-                        disabled={
-                          busyAction != null || activeSelectedIds.length === 0
-                        }
-                        onClick={() => void handleBulkRetry()}
-                      >
-                        <Icon name="refresh" size={12} />{" "}
-                        {busyAction === "retry"
-                          ? t("feedHealth.retrying")
-                          : t("feedHealth.retrySelected")}
-                      </button>
-
-                      {anySelectedPaused && (
-                        <button
-                          type="button"
-                          className="s-btn"
-                          aria-busy={busyAction === "resume" || undefined}
-                          disabled={
-                            busyAction != null || activeSelectedIds.length === 0
-                          }
-                          onClick={() => void handleBulkPause(false)}
-                        >
-                          <Icon name="play" size={12} />{" "}
-                          {busyAction === "resume"
-                            ? t("common.loading")
-                            : t("feedHealth.resumeSelected")}
-                        </button>
-                      )}
-
-                      {(anySelectedActive ||
-                        activeSelectedIds.length === 0) && (
-                        <button
-                          type="button"
-                          className="s-btn"
-                          aria-busy={busyAction === "pause" || undefined}
-                          disabled={
-                            busyAction != null || activeSelectedIds.length === 0
-                          }
-                          onClick={() => void handleBulkPause(true)}
-                        >
-                          <Icon name="pause" size={12} />{" "}
-                          {busyAction === "pause"
-                            ? t("common.loading")
-                            : t("feedHealth.pauseSelected")}
-                        </button>
-                      )}
-
-                      <select
-                        className="feed-health-move-select"
-                        aria-label={t("feedHealth.moveToFolder")}
-                        aria-busy={busyAction === "move" || undefined}
-                        value={
-                          busyAction === "move" ? "__moving__" : moveTarget
-                        }
-                        disabled={
-                          busyAction != null || activeSelectedIds.length === 0
-                        }
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setMoveTarget(v);
-                          void handleBulkMove(v);
+                        aria-pressed={dormantDays === days}
+                        className={`feed-health-pill-btn ${dormantDays === days ? "active" : ""}`}
+                        onClick={() => {
+                          setDormantDays(days);
+                          setSelectedIds(new Set());
                         }}
                       >
-                        {busyAction === "move" && (
-                          <option value="__moving__">
-                            {t("common.loading")}
-                          </option>
-                        )}
-                        <option value="">{t("feedHealth.moveToFolder")}</option>
-                        <option value="__none__">
-                          {t("feedHealth.uncategorized")}
-                        </option>
-                        {flattenFoldersWithPath(folders).map(
-                          ({ folder, pathLabel }) => (
-                            <option key={folder.id} value={String(folder.id)}>
-                              {pathLabel}
-                            </option>
-                          ),
-                        )}
-                      </select>
-
-                      <button
-                        type="button"
-                        className="s-btn danger"
-                        disabled={
-                          busyAction != null || activeSelectedIds.length === 0
-                        }
-                        onClick={handleBulkUnsubscribe}
-                      >
-                        <Icon name="trash" size={12} />{" "}
-                        {t("feedHealth.unsubscribeSelected")}
+                        {t("feedHealth.daysCount", { count: days })}
                       </button>
-                    </div>
+                    ))}
                   </div>
-                )}
+                </div>
+              )}
 
-                {visibleItems.length === 0 ? (
-                  <div className="empty-state feed-health-empty">
-                    <Icon name="check" size={18} color="var(--muted)" />
-                    <p>{emptyLabel(tab)}</p>
-                  </div>
-                ) : (
-                  <ul className="feed-health-list">
-                    {visibleItems.map((item) => {
-                      const checked = selectedIds.has(item.id);
-                      const errClassText = errorClassLabel(item.lastErrorClass);
-                      return (
-                        <li
-                          key={item.id}
-                          className={`feed-health-row ${checked ? "selected" : ""} ${item.autoPausedAt ? "auto-paused" : ""}`}
+              {summaryQuery.isLoading && (
+                <ListSkeleton rows={5} variant="compact" />
+              )}
+
+              {!summaryQuery.isLoading && summaryQuery.isError && (
+                <div className="empty-state topic-health-empty" role="alert">
+                  <p>{t("common.loadFailed")}</p>
+                  {summaryQuery.error ? (
+                    <p className="topic-preview-muted">
+                      {errorText(summaryQuery.error)}
+                    </p>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="empty-retry"
+                    onClick={() => void summaryQuery.refetch()}
+                    disabled={summaryQuery.isFetching}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              )}
+
+              {data && !summaryQuery.isError && (
+                <>
+                  {visibleItems.length > 0 && (
+                    <div className="feed-health-toolbar">
+                      <label className="feed-health-select-all">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectAll}
+                        />
+                        <span>
+                          {activeSelectedIds.length > 0
+                            ? t("feedHealth.selectedCount", {
+                                count: activeSelectedIds.length,
+                              })
+                            : t("feedHealth.selectAll")}
+                        </span>
+                      </label>
+
+                      <div className="feed-health-bulk-actions">
+                        <button
+                          type="button"
+                          className="s-btn"
+                          aria-busy={busyAction === "retry" || undefined}
+                          disabled={
+                            busyAction != null || activeSelectedIds.length === 0
+                          }
+                          onClick={() => void handleBulkRetry()}
                         >
-                          <input
-                            type="checkbox"
-                            className="feed-health-checkbox"
-                            checked={checked}
-                            aria-label={item.title}
-                            onChange={() => toggleSelect(item.id)}
-                          />
-                          <FeedAvatar
-                            title={item.title}
-                            faviconUrl={item.faviconUrl}
-                            seed={item.id}
-                            style={{ width: 22, height: 22, borderRadius: 5 }}
-                          />
-                          <div className="feed-health-row-main">
-                            <div className="feed-health-row-head">
-                              <span className="feed-health-row-title">
-                                {item.title}
-                              </span>
-                              <span className="feed-health-row-host">
-                                {feedHost({
-                                  feedUrl: item.feedUrl,
-                                  siteUrl: item.siteUrl,
-                                })}
-                              </span>
-                              {item.folderName && (
-                                <span className="feed-health-chip">
-                                  {item.folderName}
-                                </span>
-                              )}
-                            </div>
+                          <Icon name="refresh" size={12} />{" "}
+                          {busyAction === "retry"
+                            ? t("feedHealth.retrying")
+                            : t("feedHealth.retrySelected")}
+                        </button>
 
-                            <div className="feed-health-row-badges">
-                              {item.autoPausedAt && (
-                                <span className="feed-health-chip warn">
-                                  {t("feedHealth.autoPaused")}
+                        {anySelectedPaused && (
+                          <button
+                            type="button"
+                            className="s-btn"
+                            aria-busy={busyAction === "resume" || undefined}
+                            disabled={
+                              busyAction != null ||
+                              activeSelectedIds.length === 0
+                            }
+                            onClick={() => void handleBulkPause(false)}
+                          >
+                            <Icon name="play" size={12} />{" "}
+                            {busyAction === "resume"
+                              ? t("common.loading")
+                              : t("feedHealth.resumeSelected")}
+                          </button>
+                        )}
+
+                        {(anySelectedActive ||
+                          activeSelectedIds.length === 0) && (
+                          <button
+                            type="button"
+                            className="s-btn"
+                            aria-busy={busyAction === "pause" || undefined}
+                            disabled={
+                              busyAction != null ||
+                              activeSelectedIds.length === 0
+                            }
+                            onClick={() => void handleBulkPause(true)}
+                          >
+                            <Icon name="pause" size={12} />{" "}
+                            {busyAction === "pause"
+                              ? t("common.loading")
+                              : t("feedHealth.pauseSelected")}
+                          </button>
+                        )}
+
+                        <select
+                          className="feed-health-move-select"
+                          aria-label={t("feedHealth.moveToFolder")}
+                          aria-busy={busyAction === "move" || undefined}
+                          value={
+                            busyAction === "move" ? "__moving__" : moveTarget
+                          }
+                          disabled={
+                            busyAction != null || activeSelectedIds.length === 0
+                          }
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setMoveTarget(v);
+                            void handleBulkMove(v);
+                          }}
+                        >
+                          {busyAction === "move" && (
+                            <option value="__moving__">
+                              {t("common.loading")}
+                            </option>
+                          )}
+                          <option value="">
+                            {t("feedHealth.moveToFolder")}
+                          </option>
+                          <option value="__none__">
+                            {t("feedHealth.uncategorized")}
+                          </option>
+                          {flattenFoldersWithPath(folders).map(
+                            ({ folder, pathLabel }) => (
+                              <option key={folder.id} value={String(folder.id)}>
+                                {pathLabel}
+                              </option>
+                            ),
+                          )}
+                        </select>
+
+                        <button
+                          type="button"
+                          className="s-btn danger"
+                          disabled={
+                            busyAction != null || activeSelectedIds.length === 0
+                          }
+                          onClick={handleBulkUnsubscribe}
+                        >
+                          <Icon name="trash" size={12} />{" "}
+                          {t("feedHealth.unsubscribeSelected")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {visibleItems.length === 0 ? (
+                    <div className="empty-state feed-health-empty">
+                      <Icon name="check" size={18} color="var(--muted)" />
+                      <p>{emptyLabel(tab)}</p>
+                    </div>
+                  ) : (
+                    <ul className="feed-health-list">
+                      {visibleItems.map((item) => {
+                        const checked = selectedIds.has(item.id);
+                        const errClassText = errorClassLabel(
+                          item.lastErrorClass,
+                        );
+                        return (
+                          <li
+                            key={item.id}
+                            className={`feed-health-row ${checked ? "selected" : ""} ${item.autoPausedAt ? "auto-paused" : ""}`}
+                          >
+                            <input
+                              type="checkbox"
+                              className="feed-health-checkbox"
+                              checked={checked}
+                              aria-label={item.title}
+                              onChange={() => toggleSelect(item.id)}
+                            />
+                            <FeedAvatar
+                              title={item.title}
+                              faviconUrl={item.faviconUrl}
+                              seed={item.id}
+                              style={{ width: 22, height: 22, borderRadius: 5 }}
+                            />
+                            <div className="feed-health-row-main">
+                              <div className="feed-health-row-head">
+                                <span className="feed-health-row-title">
+                                  {item.title}
                                 </span>
-                              )}
-                              {!item.autoPausedAt && item.isPaused && (
-                                <span className="feed-health-chip">
-                                  {t("feedHealth.paused")}
-                                </span>
-                              )}
-                              {errClassText && (
-                                <span className="feed-health-chip warn">
-                                  {errClassText}
-                                </span>
-                              )}
-                              {item.consecutiveFailures > 0 && (
-                                <span className="feed-health-meta">
-                                  {t("feedHealth.failuresCount", {
-                                    count: item.consecutiveFailures,
+                                <span className="feed-health-row-host">
+                                  {feedHost({
+                                    feedUrl: item.feedUrl,
+                                    siteUrl: item.siteUrl,
                                   })}
                                 </span>
-                              )}
-                              {tab === "lagging" && item.lagMinutes != null && (
-                                <span className="feed-health-meta">
-                                  {t("feedHealth.laggingFor", {
-                                    duration: formatLagDuration(
-                                      item.lagMinutes,
-                                    ),
-                                  })}
-                                </span>
-                              )}
-                              {tab === "dormant" && (
-                                <span className="feed-health-meta">
-                                  {item.lastArticleAt
-                                    ? t("feedHealth.lastArticle", {
-                                        time: formatTimestamp(
-                                          item.lastArticleAt,
+                                {item.folderName && (
+                                  <span className="feed-health-chip">
+                                    {item.folderName}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="feed-health-row-badges">
+                                {item.autoPausedAt && (
+                                  <span className="feed-health-chip warn">
+                                    {t("feedHealth.autoPaused")}
+                                  </span>
+                                )}
+                                {!item.autoPausedAt && item.isPaused && (
+                                  <span className="feed-health-chip">
+                                    {t("feedHealth.paused")}
+                                  </span>
+                                )}
+                                {errClassText && (
+                                  <span className="feed-health-chip warn">
+                                    {errClassText}
+                                  </span>
+                                )}
+                                {item.consecutiveFailures > 0 && (
+                                  <span className="feed-health-meta">
+                                    {t("feedHealth.failuresCount", {
+                                      count: item.consecutiveFailures,
+                                    })}
+                                  </span>
+                                )}
+                                {tab === "lagging" &&
+                                  item.lagMinutes != null && (
+                                    <span className="feed-health-meta">
+                                      {t("feedHealth.laggingFor", {
+                                        duration: formatLagDuration(
+                                          item.lagMinutes,
                                         ),
-                                      })
-                                    : t("feedHealth.noArticles")}
-                                </span>
-                              )}
-                              {tab === "high_noise" && (
+                                      })}
+                                    </span>
+                                  )}
+                                {tab === "dormant" && (
+                                  <span className="feed-health-meta">
+                                    {item.lastArticleAt
+                                      ? t("feedHealth.lastArticle", {
+                                          time: formatTimestamp(
+                                            item.lastArticleAt,
+                                          ),
+                                        })
+                                      : t("feedHealth.noArticles")}
+                                  </span>
+                                )}
+                                {tab === "high_noise" && (
+                                  <span className="feed-health-meta">
+                                    {t("feedHealth.recentUnread", {
+                                      count: item.recentUnreadCount,
+                                      days: data.highNoiseDays,
+                                    })}
+                                  </span>
+                                )}
                                 <span className="feed-health-meta">
-                                  {t("feedHealth.recentUnread", {
-                                    count: item.recentUnreadCount,
-                                    days: data.highNoiseDays,
+                                  {t("feedHealth.lastSuccess", {
+                                    time: formatTimestamp(item.lastSuccessAt),
                                   })}
                                 </span>
-                              )}
-                              <span className="feed-health-meta">
-                                {t("feedHealth.lastSuccess", {
-                                  time: formatTimestamp(item.lastSuccessAt),
-                                })}
-                              </span>
-                              {item.nextRetryAt && !item.autoPausedAt && (
-                                <span className="feed-health-meta">
-                                  {t("feedHealth.nextRetry", {
-                                    time: formatTimestamp(item.nextRetryAt),
-                                  })}
-                                </span>
+                                {item.nextRetryAt && !item.autoPausedAt && (
+                                  <span className="feed-health-meta">
+                                    {t("feedHealth.nextRetry", {
+                                      time: formatTimestamp(item.nextRetryAt),
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+
+                              {item.fetchError && (
+                                <div className="feed-health-error-detail">
+                                  {fetchErrorText(item.fetchError, t)}
+                                </div>
                               )}
                             </div>
-
-                            {item.fetchError && (
-                              <div className="feed-health-error-detail">
-                                {fetchErrorText(item.fetchError, t)}
+                            {(onOpenFeed || onEditFeed) && (
+                              <div className="feed-health-row-actions">
+                                {onOpenFeed && (
+                                  <button
+                                    type="button"
+                                    className="s-btn feed-health-row-action"
+                                    title={t("feedHealth.openFeed")}
+                                    aria-label={t("feedHealth.openFeedAria", {
+                                      title: item.title,
+                                    })}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenFeed(item.id);
+                                    }}
+                                  >
+                                    <Icon name="open" size={12} />
+                                  </button>
+                                )}
+                                {onEditFeed && (
+                                  <button
+                                    type="button"
+                                    className="s-btn feed-health-row-action"
+                                    title={t("feedHealth.editFeed")}
+                                    aria-label={t("feedHealth.editFeedAria", {
+                                      title: item.title,
+                                    })}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onEditFeed(item.id);
+                                    }}
+                                  >
+                                    <Icon name="settings" size={12} />
+                                  </button>
+                                )}
                               </div>
                             )}
-                          </div>
-                          {(onOpenFeed || onEditFeed) && (
-                            <div className="feed-health-row-actions">
-                              {onOpenFeed && (
-                                <button
-                                  type="button"
-                                  className="s-btn feed-health-row-action"
-                                  title={t("feedHealth.openFeed")}
-                                  aria-label={t("feedHealth.openFeedAria", {
-                                    title: item.title,
-                                  })}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenFeed(item.id);
-                                  }}
-                                >
-                                  <Icon name="open" size={12} />
-                                </button>
-                              )}
-                              {onEditFeed && (
-                                <button
-                                  type="button"
-                                  className="s-btn feed-health-row-action"
-                                  title={t("feedHealth.editFeed")}
-                                  aria-label={t("feedHealth.editFeedAria", {
-                                    title: item.title,
-                                  })}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onEditFeed(item.id);
-                                  }}
-                                >
-                                  <Icon name="settings" size={12} />
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </>
-            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         </div>
       </div>

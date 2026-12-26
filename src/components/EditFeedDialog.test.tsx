@@ -488,4 +488,97 @@ describe("EditFeedDialog for custom_script feeds", () => {
     }) as HTMLButtonElement;
     expect(disabledBtn.disabled).toBe(true);
   });
+
+  it("announces empty script preview, empty HTML preview, and save errors with role=alert", async () => {
+    // 1. Empty HTML preview + save error
+    h.previewHtmlSelectorFeed.mockResolvedValueOnce({
+      docUrl: HTML_FEED.feedUrl,
+      pageTitle: "Empty Page",
+      recipe: SAVED_RECIPE,
+      suggestions: [],
+      samples: [],
+      totalItems: 0,
+    });
+    h.updateHtmlSelectorRecipe.mockRejectedValueOnce(
+      new Error("Save recipe failed"),
+    );
+
+    const qcHtml = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const htmlView = render(
+      <QueryClientProvider client={qcHtml}>
+        <EditFeedDialog feed={HTML_FEED} onToast={vi.fn()} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        (htmlView.getByLabelText("Item selector") as HTMLInputElement).value,
+      ).toBe("article.post");
+    });
+
+    fireEvent.click(htmlView.getByRole("button", { name: "Preview" }));
+    await waitFor(() => {
+      const alerts = htmlView.getAllByRole("alert");
+      expect(
+        alerts.some((el) =>
+          el.textContent?.includes(i18n.t("addFeed.htmlPreviewZero")),
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.change(htmlView.getByLabelText("Item selector"), {
+      target: { value: "section.entry" },
+    });
+    fireEvent.click(htmlView.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const alerts = htmlView.getAllByRole("alert");
+      expect(
+        alerts.some((el) => el.textContent?.includes("Save recipe failed")),
+      ).toBe(true);
+    });
+
+    cleanup();
+
+    // 2. Empty custom script preview
+    h.previewCustomScriptFeed.mockResolvedValueOnce({
+      feedTitle: "Local Hacker Script",
+      siteUrl: null,
+      totalItems: 0,
+      samples: [],
+    });
+
+    const qcScript = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const scriptView = render(
+      <QueryClientProvider client={qcScript}>
+        <EditFeedDialog
+          feed={SCRIPT_FEED}
+          onToast={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const testBtn = await waitFor(() =>
+      scriptView.getByRole("button", {
+        name: /Test & Preview/i,
+      }),
+    );
+    await waitFor(() => {
+      expect((testBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(testBtn);
+
+    await waitFor(() => {
+      const alerts = scriptView.getAllByRole("alert");
+      expect(
+        alerts.some((el) =>
+          el.textContent?.includes(i18n.t("addFeed.scriptPreviewEmpty")),
+        ),
+      ).toBe(true);
+    });
+  });
 });
