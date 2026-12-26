@@ -591,36 +591,7 @@ async fn ensure_ai_summary(
     state: &AppState,
     article: &mut ArticleDetail,
 ) -> AppResult<()> {
-    let article_id = article.id;
-    let (cfg, system, user) = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            let (title, body) = crate::db::article_text(conn, article_id)?;
-            let cfg = crate::commands::load_ai_config(conn)?;
-            // A title-only item gives the model nothing to summarize and the
-            // reader's summarize bails with the same error — mirror it so the
-            // failure is explicit instead of a fabricated summary from the title.
-            if body.trim().is_empty() {
-                return Err(AppError::code("noArticleBody"));
-            }
-            Ok((
-                cfg,
-                crate::commands::summary_system_prompt(conn),
-                crate::commands::summary_user_turn(&title, &body),
-            ))
-        })
-        .await?;
-    let http = state.http();
-    let text = crate::ai::complete_chat(&http, &cfg, &system, &user, crate::ai::MAX_TOKENS).await?;
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err(AppError::code("aiEmptyResponse"));
-    }
-    let text_for_db = text.clone();
-    state
-        .db
-        .write(move |conn| crate::db::set_ai_summary(conn, article_id, &text_for_db))
-        .await?;
+    let text = crate::ai_pipelines::run_article_summary(state, article.id, false).await?;
     let _ = app.emit("mobile-sync", ());
     article.ai_summary = Some(text);
     Ok(())

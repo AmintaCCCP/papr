@@ -19,14 +19,13 @@ use crate::ai_pipelines::{
     DedupRunGuard, DedupSink, TranslateBudgetPolicy, TranslateOutcome, TranslateRequest,
 };
 use crate::commands::{
-    extract_fulltext_with_state, load_ai_config, mark_all_read, mark_read, mark_starred,
-    summary_system_prompt, summary_user_turn, translate_target_lang,
+    extract_fulltext_with_state, mark_all_read, mark_read, mark_starred, translate_target_lang,
 };
+use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
 use crate::server_lifecycle::{self, HasManagedServerHandle, ManagedServerHandle};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
-use crate::{ai, db};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -2321,42 +2320,7 @@ async fn api_bootstrap_from_pool(db: &db::DbPool) -> AppResult<Value> {
 
 async fn api_summarize(app: &AppHandle, article_id: i64) -> AppResult<String> {
     let state = app.state::<AppState>();
-    let prep = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            let detail = db::get_article(conn, article_id)?;
-            if let Some(s) = detail.ai_summary.filter(|s| !s.trim().is_empty()) {
-                return Ok(Err(s));
-            }
-            let (title, body) = db::article_text(conn, article_id)?;
-            Ok(Ok((
-                title,
-                body,
-                load_ai_config(conn)?,
-                summary_system_prompt(conn),
-            )))
-        })
-        .await?;
-    let (title, body, cfg, system) = match prep {
-        Err(cached) => return Ok(cached),
-        Ok(data) => data,
-    };
-    if body.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-    let user = summary_user_turn(&title, &body);
-    let http = state.http();
-    let text = ai::complete_chat(&http, &cfg, &system, &user, ai::MAX_TOKENS).await?;
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err(AppError::code("aiEmptyResponse"));
-    }
-    let text_for_db = text.clone();
-    state
-        .db
-        .write(move |conn| db::set_ai_summary(conn, article_id, &text_for_db))
-        .await?;
-    Ok(text)
+    ai_pipelines::run_article_summary(&state, article_id, true).await
 }
 
 async fn api_translate(
