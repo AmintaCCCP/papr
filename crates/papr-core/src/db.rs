@@ -1231,13 +1231,125 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON candidate_topic_articles(article_id);
             "#,
         ),
-        // v50: Nested folders (`folders.parent_id`) with parent lookup index.
+        // v50: Nested folders (`folders.parent_id`) with parent lookup index
+        // and hierarchical cloud sync triggers watching `parent_id`.
         M::up(
             r#"
             ALTER TABLE folders
                 ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
             CREATE INDEX IF NOT EXISTS idx_folders_parent
                 ON folders(parent_id);
+
+            DROP TRIGGER IF EXISTS cloud_sync_folders_ai;
+            DROP TRIGGER IF EXISTS cloud_sync_folders_au;
+            DROP TRIGGER IF EXISTS cloud_sync_folders_ad;
+
+            CREATE TRIGGER cloud_sync_folders_ai
+            AFTER INSERT ON folders
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES (
+                    'folders',
+                    new.id,
+                    (
+                        WITH RECURSIVE anc(id, parent_id, path, depth) AS (
+                            SELECT f.id, f.parent_id, f.name, 1
+                            FROM folders f
+                            WHERE f.id = new.id
+                            UNION ALL
+                            SELECT p.id, p.parent_id, p.name || char(31) || anc.path, anc.depth + 1
+                            FROM folders p
+                            JOIN anc ON p.id = anc.parent_id
+                            WHERE anc.depth < 16
+                        )
+                        SELECT path FROM anc ORDER BY depth DESC LIMIT 1
+                    ),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+                ON CONFLICT(domain, local_id) DO UPDATE
+                    SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones
+                WHERE domain = 'folders'
+                  AND record_key = (
+                      SELECT sync_key FROM cloud_sync_entity_meta
+                      WHERE domain = 'folders' AND local_id = new.id
+                  );
+            END;
+
+            CREATE TRIGGER cloud_sync_folders_au
+            AFTER UPDATE OF name, position, parent_id ON folders
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT
+                    'folders',
+                    COALESCE(
+                        (SELECT sync_key FROM cloud_sync_entity_meta WHERE domain = 'folders' AND local_id = old.id),
+                        old.name
+                    ),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE COALESCE(
+                    (SELECT sync_key FROM cloud_sync_entity_meta WHERE domain = 'folders' AND local_id = old.id),
+                    old.name
+                ) != (
+                    WITH RECURSIVE anc(id, parent_id, path, depth) AS (
+                        SELECT f.id, f.parent_id, f.name, 1
+                        FROM folders f
+                        WHERE f.id = new.id
+                        UNION ALL
+                        SELECT p.id, p.parent_id, p.name || char(31) || anc.path, anc.depth + 1
+                        FROM folders p
+                        JOIN anc ON p.id = anc.parent_id
+                        WHERE anc.depth < 16
+                    )
+                    SELECT path FROM anc ORDER BY depth DESC LIMIT 1
+                )
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES (
+                    'folders',
+                    new.id,
+                    (
+                        WITH RECURSIVE anc(id, parent_id, path, depth) AS (
+                            SELECT f.id, f.parent_id, f.name, 1
+                            FROM folders f
+                            WHERE f.id = new.id
+                            UNION ALL
+                            SELECT p.id, p.parent_id, p.name || char(31) || anc.path, anc.depth + 1
+                            FROM folders p
+                            JOIN anc ON p.id = anc.parent_id
+                            WHERE anc.depth < 16
+                        )
+                        SELECT path FROM anc ORDER BY depth DESC LIMIT 1
+                    ),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+                ON CONFLICT(domain, local_id) DO UPDATE
+                    SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+
+                DELETE FROM cloud_sync_tombstones
+                WHERE domain = 'folders'
+                  AND record_key = (
+                      SELECT sync_key FROM cloud_sync_entity_meta
+                      WHERE domain = 'folders' AND local_id = new.id
+                  );
+            END;
+
+            CREATE TRIGGER cloud_sync_folders_ad
+            AFTER DELETE ON folders
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                VALUES (
+                    'folders',
+                    COALESCE(
+                        (SELECT sync_key FROM cloud_sync_entity_meta WHERE domain = 'folders' AND local_id = old.id),
+                        old.name
+                    ),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'folders' AND local_id = old.id;
+            END;
             "#,
         ),
     ])
@@ -1747,6 +1859,200 @@ impl DbPool {
 
 // ─────────────────────────── folders ───────────────────────────
 
+/// Maximum allowed folder nesting depth (1-based: root = 1, child = 2, ..., 16).
+pub const MAX_FOLDER_DEPTH: usize = 16;
+
+/// Separator used to encode canonical hierarchical folder paths in
+/// `cloud_sync_entity_meta.sync_key` and `cloud_sync_tombstones.record_key`.
+pub const FOLDER_PATH_SEP: char = '\x1f';
+
+/// Cycle-safe recursive CTE matching `folder_id` and all of its descendants.
+pub(crate) fn folder_subtree_cte_sql(param: &str) -> String {
+    format!(
+        "WITH RECURSIVE subtree(id) AS (\
+             SELECT {param} \
+             UNION \
+             SELECT fl.id FROM folders fl JOIN subtree s ON fl.parent_id = s.id\
+         ) SELECT id FROM subtree"
+    )
+}
+
+/// Encode a folder path slice into its canonical sync key.
+/// Single-segment paths equal the plain folder name for backward compatibility
+/// with legacy flat cloud sync records.
+pub fn folder_path_key(path: &[String]) -> String {
+    path.join(&FOLDER_PATH_SEP.to_string())
+}
+
+/// Return the 1-based depth of `folder_id` (root = 1), guarded against cycles.
+pub fn folder_depth(conn: &Connection, folder_id: i64) -> AppResult<usize> {
+    let mut depth = 0usize;
+    let mut visited = HashSet::new();
+    let mut curr = Some(folder_id);
+    while let Some(id) = curr {
+        if !visited.insert(id) {
+            break;
+        }
+        let parent: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT parent_id FROM folders WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(next_parent) = parent else {
+            break;
+        };
+        depth += 1;
+        curr = next_parent;
+    }
+    Ok(depth)
+}
+
+/// Return the height of the subtree rooted at `folder_id` (leaf = 1), guarded
+/// against cycles.
+fn folder_subtree_height(conn: &Connection, folder_id: i64) -> AppResult<usize> {
+    let mut stmt = conn.prepare("SELECT id, parent_id FROM folders")?;
+    let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+    })?;
+    for row in rows {
+        let (id, parent_id) = row?;
+        if let Some(pid) = parent_id {
+            children.entry(pid).or_default().push(id);
+        }
+    }
+
+    let mut max_height = 1usize;
+    let mut visited = HashSet::new();
+    let mut stack = vec![(folder_id, 1usize)];
+    while let Some((curr, height)) = stack.pop() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        if height > max_height {
+            max_height = height;
+        }
+        if let Some(kids) = children.get(&curr) {
+            for &kid in kids {
+                if !visited.contains(&kid) {
+                    stack.push((kid, height + 1));
+                }
+            }
+        }
+    }
+    Ok(max_height)
+}
+
+/// Build the full path (root to leaf) for every folder in the database,
+/// guarded against cycles and capped at [`MAX_FOLDER_DEPTH`].
+pub fn folder_paths_map(conn: &Connection) -> AppResult<HashMap<i64, Vec<String>>> {
+    let mut stmt = conn.prepare("SELECT id, name, parent_id FROM folders")?;
+    let mut by_id: HashMap<i64, (String, Option<i64>)> = HashMap::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, name, parent_id) = row?;
+        by_id.insert(id, (name, parent_id));
+    }
+
+    let mut out = HashMap::with_capacity(by_id.len());
+    for &id in by_id.keys() {
+        let mut parts = Vec::new();
+        let mut visited = HashSet::new();
+        let mut curr = Some(id);
+        while let Some(cid) = curr {
+            if !visited.insert(cid) || parts.len() >= MAX_FOLDER_DEPTH {
+                break;
+            }
+            if let Some((name, pid)) = by_id.get(&cid) {
+                parts.push(name.clone());
+                curr = *pid;
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        out.insert(id, parts);
+    }
+    Ok(out)
+}
+
+/// Refresh `cloud_sync_entity_meta` and `cloud_sync_tombstones` for every
+/// descendant folder (and bump `updated_at` for every feed) inside
+/// `root_folder_id`'s subtree after a rename or move of `root_folder_id`.
+fn refresh_folder_subtree_sync_meta(tx: &Connection, root_folder_id: i64) -> AppResult<()> {
+    let subtree = folder_subtree_ids(tx, root_folder_id)?;
+    if subtree.is_empty() {
+        return Ok(());
+    }
+    let paths = folder_paths_map(tx)?;
+    let now: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+        r.get(0)
+    })?;
+
+    for &fid in &subtree {
+        if fid == root_folder_id {
+            continue;
+        }
+        let Some(path) = paths.get(&fid) else {
+            continue;
+        };
+        let new_key = folder_path_key(path);
+        let old_key: Option<String> = tx
+            .query_row(
+                "SELECT sync_key FROM cloud_sync_entity_meta WHERE domain = 'folders' AND local_id = ?1",
+                params![fid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev) = old_key {
+            if prev != new_key {
+                tx.execute(
+                    "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                     VALUES ('folders', ?1, ?2)
+                     ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                    params![prev, now],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+             VALUES ('folders', ?1, ?2, ?3)
+             ON CONFLICT(domain, local_id) DO UPDATE
+               SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
+            params![fid, new_key, now],
+        )?;
+        tx.execute(
+            "DELETE FROM cloud_sync_tombstones WHERE domain = 'folders' AND record_key = ?1",
+            params![new_key],
+        )?;
+    }
+
+    // Bump feed sync metadata for feeds inside the moved/renamed subtree so
+    // remote devices re-link them to their updated canonical folder path.
+    let cte = folder_subtree_cte_sql("?1");
+    tx.execute(
+        &format!(
+            "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+             SELECT 'feeds', f.id, f.feed_url, ?2
+             FROM feeds f
+             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup')
+               AND f.folder_id IN ({cte})
+             ON CONFLICT(domain, local_id) DO UPDATE
+               SET sync_key = excluded.sync_key, updated_at = excluded.updated_at"
+        ),
+        params![root_folder_id, now],
+    )?;
+    Ok(())
+}
+
 /// Collect `folder_id` together with all of its descendant folder IDs.
 ///
 /// Uses a `HashSet` visited guard so even a corrupted database containing a
@@ -1781,10 +2087,6 @@ pub fn folder_subtree_ids(conn: &Connection, folder_id: i64) -> AppResult<Vec<i6
         }
     }
     Ok(result)
-}
-
-fn folder_subtree_placeholders(count: usize) -> String {
-    vec!["?"; count].join(", ")
 }
 
 pub fn list_folders(conn: &Connection) -> AppResult<Vec<Folder>> {
@@ -1881,6 +2183,11 @@ pub fn create_folder_with_parent(
     {
         return Ok(id);
     }
+    if let Some(pid) = parent_id {
+        if folder_depth(conn, pid)? >= MAX_FOLDER_DEPTH {
+            return Err(AppError::code("folderDepthExceeded"));
+        }
+    }
     conn.execute(
         "INSERT INTO folders(name, position, parent_id)
          VALUES (?1, (SELECT COALESCE(MAX(position),0)+1 FROM folders), ?2)",
@@ -1895,22 +2202,23 @@ pub fn create_folder(conn: &Connection, name: &str) -> AppResult<i64> {
     create_folder_with_parent(conn, name, None)
 }
 
-/// Rename a folder, rejecting a name that collides with a *different* sibling
-/// folder under the same parent.
+/// Rename a folder, rejecting a missing `id` (`folderNotFound`) or a name that
+/// collides with a *different* sibling folder under the same parent.
 pub fn rename_folder(conn: &Connection, id: i64, name: &str) -> AppResult<()> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::code("emptyFolderName"));
     }
-    let parent_id: Option<i64> = conn
+    let tx = conn.unchecked_transaction()?;
+    let parent_id: Option<i64> = tx
         .query_row(
             "SELECT parent_id FROM folders WHERE id = ?1",
             params![id],
             |r| r.get(0),
         )
         .optional()?
-        .flatten();
-    let clash: Option<i64> = conn
+        .ok_or_else(|| AppError::code("folderNotFound"))?;
+    let clash: Option<i64> = tx
         .query_row(
             "SELECT id FROM folders WHERE name = ?1 COLLATE NOCASE AND id != ?2 AND parent_id IS ?3",
             params![name, id, parent_id],
@@ -1920,10 +2228,12 @@ pub fn rename_folder(conn: &Connection, id: i64, name: &str) -> AppResult<()> {
     if clash.is_some() {
         return Err(AppError::code("folderNameExists"));
     }
-    conn.execute(
+    tx.execute(
         "UPDATE folders SET name = ?2 WHERE id = ?1",
         params![id, name],
     )?;
+    refresh_folder_subtree_sync_meta(&tx, id)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1933,9 +2243,11 @@ pub fn rename_folder(conn: &Connection, id: i64, name: &str) -> AppResult<()> {
 /// - `id` exists (`folderNotFound`);
 /// - `parent_id` exists when `Some` (`parentFolderNotFound`);
 /// - `parent_id` is neither `id` itself nor any descendant of `id` (`folderCycle`);
+/// - Resulting subtree depth does not exceed [`MAX_FOLDER_DEPTH`] (`folderDepthExceeded`);
 /// - No sibling under `parent_id` already has the same name (`folderNameExists`).
 pub fn move_folder(conn: &Connection, id: i64, parent_id: Option<i64>) -> AppResult<()> {
-    let row: Option<(String, Option<i64>)> = conn
+    let tx = conn.unchecked_transaction()?;
+    let row: Option<(String, Option<i64>)> = tx
         .query_row(
             "SELECT name, parent_id FROM folders WHERE id = ?1",
             params![id],
@@ -1952,7 +2264,7 @@ pub fn move_folder(conn: &Connection, id: i64, parent_id: Option<i64>) -> AppRes
         if pid == id {
             return Err(AppError::code("folderCycle"));
         }
-        let parent_exists: Option<i64> = conn
+        let parent_exists: Option<i64> = tx
             .query_row("SELECT id FROM folders WHERE id = ?1", params![pid], |r| {
                 r.get(0)
             })
@@ -1960,12 +2272,17 @@ pub fn move_folder(conn: &Connection, id: i64, parent_id: Option<i64>) -> AppRes
         if parent_exists.is_none() {
             return Err(AppError::code("parentFolderNotFound"));
         }
-        let subtree = folder_subtree_ids(conn, id)?;
+        let subtree = folder_subtree_ids(&tx, id)?;
         if subtree.contains(&pid) {
             return Err(AppError::code("folderCycle"));
         }
+        let target_depth = folder_depth(&tx, pid)?;
+        let subtree_height = folder_subtree_height(&tx, id)?;
+        if target_depth + subtree_height > MAX_FOLDER_DEPTH {
+            return Err(AppError::code("folderDepthExceeded"));
+        }
     }
-    let clash: Option<i64> = conn
+    let clash: Option<i64> = tx
         .query_row(
             "SELECT id FROM folders WHERE name = ?1 COLLATE NOCASE AND id != ?2 AND parent_id IS ?3",
             params![name, id, parent_id],
@@ -1975,10 +2292,12 @@ pub fn move_folder(conn: &Connection, id: i64, parent_id: Option<i64>) -> AppRes
     if clash.is_some() {
         return Err(AppError::code("folderNameExists"));
     }
-    conn.execute(
+    tx.execute(
         "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
         params![id, parent_id],
     )?;
+    refresh_folder_subtree_sync_meta(&tx, id)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -2212,23 +2531,13 @@ where
             rows
         }
         RefreshQueryScope::Folder(folder_id) => {
-            let ids = folder_subtree_ids(conn, folder_id)?;
-            if ids.len() <= 1 {
-                let sql = format!("{base_sql} {clause} {feed_prefix}folder_id = ?1");
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt
-                    .query_map(params![folder_id], map_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            } else {
-                let placeholders = folder_subtree_placeholders(ids.len());
-                let sql = format!("{base_sql} {clause} {feed_prefix}folder_id IN ({placeholders})");
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt
-                    .query_map(params_from_iter(ids.iter()), map_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            }
+            let cte = folder_subtree_cte_sql("?1");
+            let sql = format!("{base_sql} {clause} {feed_prefix}folder_id IN ({cte})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![folder_id], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
         }
     };
     Ok(rows)
@@ -4915,17 +5224,9 @@ fn article_filter(
             binds.push(Value::Integer(*id));
         }
         ArticleQuery::Folder(id) => {
-            let ids = folder_subtree_ids(conn, *id).unwrap_or_else(|_| vec![*id]);
-            if ids.len() <= 1 {
-                where_clauses.push("f.folder_id = ?".into());
-                binds.push(Value::Integer(*id));
-            } else {
-                let placeholders = folder_subtree_placeholders(ids.len());
-                where_clauses.push(format!("f.folder_id IN ({placeholders})"));
-                for fid in ids {
-                    binds.push(Value::Integer(fid));
-                }
-            }
+            let cte = folder_subtree_cte_sql("?");
+            where_clauses.push(format!("f.folder_id IN ({cte})"));
+            binds.push(Value::Integer(*id));
         }
         ArticleQuery::Tag(id) => {
             where_clauses
@@ -7002,14 +7303,13 @@ pub fn mark_all_read_ids(
 
     if let ArticleQuery::Folder(folder_id) = query {
         let tx = conn.unchecked_transaction()?;
-        let ids_in_subtree = folder_subtree_ids(&tx, *folder_id)?;
-        let placeholders = folder_subtree_placeholders(ids_in_subtree.len());
-        let pred = format!("feed_id IN (SELECT id FROM feeds WHERE folder_id IN ({placeholders}))");
+        let cte = folder_subtree_cte_sql("?1");
+        let pred = format!("feed_id IN (SELECT id FROM feeds WHERE folder_id IN ({cte}))");
         let ids: Vec<i64> = {
             let mut sel = tx.prepare(&format!(
                 "SELECT id FROM articles WHERE {pred} AND is_read = 0"
             ))?;
-            let rows = sel.query_map(params_from_iter(ids_in_subtree.iter()), |r| r.get(0))?;
+            let rows = sel.query_map(params![folder_id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<i64>>>()?
         };
         if ids.is_empty() {
@@ -7024,12 +7324,12 @@ pub fn mark_all_read_ids(
                      WHERE {pred} AND is_read = 0 AND article_kind <> 'ai_merged'
                      ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
                 ),
-                params_from_iter(ids_in_subtree.iter()),
+                params![folder_id],
             )?;
         }
         tx.execute(
             &format!("UPDATE articles SET is_read = 1 WHERE {pred} AND is_read = 0"),
-            params_from_iter(ids_in_subtree.iter()),
+            params![folder_id],
         )?;
         tx.commit()?;
         return Ok(ids);
@@ -10077,17 +10377,9 @@ fn query_tool_articles(
         vals.push(Value::Integer(fid));
     }
     if let Some(foid) = q.folder_id {
-        let ids = folder_subtree_ids(conn, foid)?;
-        if ids.len() <= 1 {
-            sql.push_str(" AND f.folder_id = ?");
-            vals.push(Value::Integer(foid));
-        } else {
-            let placeholders = folder_subtree_placeholders(ids.len());
-            sql.push_str(&format!(" AND f.folder_id IN ({placeholders})"));
-            for fid in ids {
-                vals.push(Value::Integer(fid));
-            }
-        }
+        let cte = folder_subtree_cte_sql("?");
+        sql.push_str(&format!(" AND f.folder_id IN ({cte})"));
+        vals.push(Value::Integer(foid));
     }
     if let Some(tid) = q.tag_id {
         sql.push_str(" AND EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.tag_id = ?)");
@@ -13781,7 +14073,7 @@ mod tests {
         );
 
         let list_folders_plan = explain(
-            "SELECT fl.id, fl.name, fl.position,
+            "SELECT fl.id, fl.name, fl.position, fl.parent_id,
                     (SELECT COUNT(*) FROM articles a
                      JOIN feeds f ON f.id = a.feed_id
                      WHERE f.folder_id = fl.id AND a.is_read = 0) AS unread_count
@@ -20613,6 +20905,37 @@ mod tests {
                 .parent_id,
             None
         );
+    }
+
+    #[test]
+    fn nested_folders_enforce_max_depth_and_rename_missing_returns_not_found() {
+        let (conn, _aid) = test_db();
+        assert!(matches!(
+            rename_folder(&conn, 999_999, "Ghost").unwrap_err(),
+            AppError::Coded("folderNotFound")
+        ));
+
+        let mut parent = None;
+        let mut chain = Vec::new();
+        for i in 0..MAX_FOLDER_DEPTH {
+            let id = create_folder_with_parent(&conn, &format!("D{i}"), parent).unwrap();
+            chain.push(id);
+            parent = Some(id);
+        }
+        // Creating depth MAX_FOLDER_DEPTH + 1 is rejected.
+        assert!(matches!(
+            create_folder_with_parent(&conn, "TooDeep", parent).unwrap_err(),
+            AppError::Coded("folderDepthExceeded")
+        ));
+
+        // Moving a 2-level subtree under depth MAX_FOLDER_DEPTH - 1 exceeds limit.
+        let extra_root = create_folder_with_parent(&conn, "ExtraRoot", None).unwrap();
+        let _extra_child =
+            create_folder_with_parent(&conn, "ExtraChild", Some(extra_root)).unwrap();
+        assert!(matches!(
+            move_folder(&conn, extra_root, Some(chain[MAX_FOLDER_DEPTH - 2])).unwrap_err(),
+            AppError::Coded("folderDepthExceeded")
+        ));
     }
 
     #[test]

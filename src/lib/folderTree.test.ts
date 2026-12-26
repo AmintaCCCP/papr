@@ -7,6 +7,7 @@ import {
   flattenFoldersWithPath,
   getAncestorFolderIds,
   isFolderDescendant,
+  MAX_FOLDER_DEPTH,
 } from "./folderTree";
 
 const FOLDERS: Folder[] = [
@@ -109,5 +110,50 @@ describe("folderTree helpers", () => {
     expect(computeSubtreeUnread(3, tree, feedsByFolder)).toBe(4);
     expect(computeSubtreeUnread(2, tree, feedsByFolder)).toBe(5);
     expect(computeSubtreeUnread(1, tree, feedsByFolder)).toBe(7);
+  });
+
+  it("enforces MAX_FOLDER_DEPTH in canMoveFolder and caps depth in flattenFoldersWithPath", () => {
+    const chain: Folder[] = Array.from(
+      { length: MAX_FOLDER_DEPTH },
+      (_, i) => ({
+        id: i + 1,
+        name: `L${i}`,
+        position: i,
+        parentId: i === 0 ? null : i,
+      }),
+    );
+    const extraRoot: Folder = {
+      id: 100,
+      name: "ExtraRoot",
+      position: 100,
+      parentId: null,
+    };
+    const extraChild: Folder = {
+      id: 101,
+      name: "ExtraChild",
+      position: 101,
+      parentId: 100,
+    };
+    const all = [...chain, extraRoot, extraChild];
+    // Leaf extraChild (height 1) can move under depth MAX_FOLDER_DEPTH - 1.
+    expect(canMoveFolder(all, 101, MAX_FOLDER_DEPTH - 1)).toBe(true);
+    // Leaf extraChild cannot move under depth MAX_FOLDER_DEPTH.
+    expect(canMoveFolder(all, 101, MAX_FOLDER_DEPTH)).toBe(false);
+    // 2-node subtree extraRoot cannot move under depth MAX_FOLDER_DEPTH - 1.
+    expect(canMoveFolder(all, 100, MAX_FOLDER_DEPTH - 1)).toBe(false);
+
+    // Malformed deeper dataset (> MAX_FOLDER_DEPTH) flattens safely and clamps depth.
+    const deep: Folder[] = Array.from(
+      { length: MAX_FOLDER_DEPTH + 5 },
+      (_, i) => ({
+        id: i + 1,
+        name: `D${i}`,
+        position: i,
+        parentId: i === 0 ? null : i,
+      }),
+    );
+    const flat = flattenFoldersWithPath(deep);
+    expect(flat).toHaveLength(MAX_FOLDER_DEPTH + 5);
+    expect(Math.max(...flat.map((o) => o.depth))).toBe(MAX_FOLDER_DEPTH - 1);
   });
 });

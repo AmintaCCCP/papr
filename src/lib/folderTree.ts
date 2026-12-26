@@ -4,6 +4,10 @@ import type { Feed, Folder } from "../types";
  *  never crush their labels or unread badges against the right edge. */
 export const MAX_VISUAL_FOLDER_DEPTH = 5;
 
+/** Maximum allowed folder nesting depth (1-based: root = 1, ..., 16),
+ *  matching `papr_core::db::MAX_FOLDER_DEPTH`. */
+export const MAX_FOLDER_DEPTH = 16;
+
 export interface FolderTree {
   roots: Folder[];
   childrenByParent: Map<number, Folder[]>;
@@ -105,48 +109,110 @@ export function isFolderDescendant(
   return false;
 }
 
+/** Return the 1-based depth of `folderId` (root = 1), guarded against cycles. */
+export function getFolderDepth(
+  folderById: ReadonlyMap<number, Folder>,
+  folderId: number,
+): number {
+  let depth = 0;
+  const visited = new Set<number>();
+  let curr: number | null | undefined = folderId;
+  while (curr != null && !visited.has(curr) && folderById.has(curr)) {
+    visited.add(curr);
+    depth += 1;
+    curr = folderById.get(curr)?.parentId ?? null;
+  }
+  return depth;
+}
+
+/** Return the height of the subtree rooted at `folderId` (leaf = 1),
+ *  guarded against cycles. */
+export function getSubtreeHeight(
+  childrenByParent: ReadonlyMap<number, readonly Folder[]>,
+  folderId: number,
+): number {
+  let maxHeight = 1;
+  const visited = new Set<number>();
+  const stack: Array<{ id: number; height: number }> = [
+    { id: folderId, height: 1 },
+  ];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (!item || visited.has(item.id)) continue;
+    visited.add(item.id);
+    if (item.height > maxHeight) maxHeight = item.height;
+    const kids = childrenByParent.get(item.id);
+    if (kids) {
+      for (const kid of kids) {
+        if (!visited.has(kid.id)) {
+          stack.push({ id: kid.id, height: item.height + 1 });
+        }
+      }
+    }
+  }
+  return maxHeight;
+}
+
 /** Frontend guard for moving `folderId` under `targetParentId` (`null` = root).
- *  Prevents no-op moves, self-parenting, and cycles (moving into any descendant). */
+ *  Prevents no-op moves, self-parenting, cycles, and exceeding
+ *  `MAX_FOLDER_DEPTH`. */
 export function canMoveFolder(
   folders: readonly Folder[],
   folderId: number,
   targetParentId: number | null,
 ): boolean {
-  const folderById = new Map<number, Folder>();
-  for (const f of folders) folderById.set(f.id, f);
-  const source = folderById.get(folderId);
+  const tree = buildFolderTree(folders);
+  const source = tree.folderById.get(folderId);
   if (!source) return false;
   const currentParent = source.parentId ?? null;
   if (currentParent === targetParentId) return false;
   if (targetParentId == null) return true;
-  if (!folderById.has(targetParentId)) return false;
-  return !isFolderDescendant(folderById, targetParentId, folderId);
+  if (!tree.folderById.has(targetParentId)) return false;
+  if (isFolderDescendant(tree.folderById, targetParentId, folderId)) {
+    return false;
+  }
+  const targetDepth = getFolderDepth(tree.folderById, targetParentId);
+  const subtreeHeight = getSubtreeHeight(tree.childrenByParent, folderId);
+  return targetDepth + subtreeHeight <= MAX_FOLDER_DEPTH;
 }
 
 /** Flatten folders in DFS pre-order with their depth and full hierarchical
- *  `"Parent / Child"` path label for dropdown selectors and move menus. */
+ *  `"Parent / Child"` path label for dropdown selectors and move menus.
+ *  Uses an explicit stack with cycle protection and clamps reported depth to
+ *  `MAX_FOLDER_DEPTH - 1`. */
 export function flattenFoldersWithPath(
   folders: readonly Folder[],
 ): FlatFolderOption[] {
   const tree = buildFolderTree(folders);
   const out: FlatFolderOption[] = [];
   const visited = new Set<number>();
+  const stack: Array<{ folder: Folder; depth: number; prefix: string }> = [];
 
-  const walk = (folder: Folder, depth: number, prefix: string) => {
-    if (visited.has(folder.id)) return;
-    visited.add(folder.id);
-    const pathLabel = prefix ? `${prefix} / ${folder.name}` : folder.name;
-    out.push({ folder, depth, pathLabel });
-    const kids = tree.childrenByParent.get(folder.id);
+  for (let i = tree.roots.length - 1; i >= 0; i--) {
+    stack.push({ folder: tree.roots[i], depth: 0, prefix: "" });
+  }
+
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (!item || visited.has(item.folder.id)) continue;
+    visited.add(item.folder.id);
+    const pathLabel = item.prefix
+      ? `${item.prefix} / ${item.folder.name}`
+      : item.folder.name;
+    const clampedDepth = Math.min(item.depth, MAX_FOLDER_DEPTH - 1);
+    out.push({ folder: item.folder, depth: clampedDepth, pathLabel });
+    const kids = tree.childrenByParent.get(item.folder.id);
     if (kids) {
-      for (const kid of kids) {
-        walk(kid, depth + 1, pathLabel);
+      for (let i = kids.length - 1; i >= 0; i--) {
+        if (!visited.has(kids[i].id)) {
+          stack.push({
+            folder: kids[i],
+            depth: Math.min(item.depth + 1, MAX_FOLDER_DEPTH - 1),
+            prefix: pathLabel,
+          });
+        }
       }
     }
-  };
-
-  for (const root of tree.roots) {
-    walk(root, 0, "");
   }
   return out;
 }

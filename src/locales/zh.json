@@ -1955,6 +1955,7 @@
     "tagNameExists": "已存在同名标签",
     "folderNameExists": "已存在同名文件夹",
     "folderCycle": "不能将文件夹移入自身或其子文件夹",
+    "folderDepthExceeded": "文件夹嵌套层级不能超过 16 层",
     "folderNotFound": "文件夹不存在",
     "parentFolderNotFound": "父文件夹不存在",
     "noFeedFound": "在该网址未找到可订阅的源",

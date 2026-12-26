@@ -1955,6 +1955,7 @@
     "tagNameExists": "A tag with that name already exists",
     "folderNameExists": "A folder with that name already exists",
     "folderCycle": "Cannot move a folder into itself or its subfolder",
+    "folderDepthExceeded": "Folders can't be nested deeper than 16 levels",
     "folderNotFound": "Folder not found",
     "parentFolderNotFound": "Parent folder not found",
     "noFeedFound": "No feed found at that URL",

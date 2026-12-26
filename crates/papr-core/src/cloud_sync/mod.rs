@@ -524,26 +524,35 @@ struct LocalSnapshot {
 
 fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>> {
     let mut records = Vec::new();
+    let folder_paths = db::folder_paths_map(conn)?;
 
     // Live folders
     {
         let mut stmt = conn.prepare(
-            "SELECT f.name, f.position, COALESCE(m.updated_at, '')
+            "SELECT f.id, f.name, f.position, COALESCE(m.updated_at, '')
              FROM folders f
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'folders' AND m.local_id = f.id
-             ORDER BY f.name ASC",
+             ORDER BY f.id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(FolderSyncRecord {
-                name: r.get(0)?,
-                position: r.get(1)?,
-                updated_at: r.get(2)?,
-                deleted: false,
-            })
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })?;
         for row in rows {
-            records.push(SubscriptionRecord::Folder(row?));
+            let (id, name, position, updated_at) = row?;
+            let path = folder_paths.get(&id).filter(|p| p.len() > 1).cloned();
+            records.push(SubscriptionRecord::Folder(FolderSyncRecord {
+                name,
+                path,
+                position,
+                updated_at,
+                deleted: false,
+            }));
         }
     }
 
@@ -556,10 +565,16 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
              ORDER BY record_key ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let key: String = r.get(0)?;
+            let updated_at: String = r.get(1)?;
+            let parts: Vec<String> = key.split(db::FOLDER_PATH_SEP).map(str::to_string).collect();
+            let name = parts.last().cloned().unwrap_or_else(|| key.clone());
+            let path = if parts.len() > 1 { Some(parts) } else { None };
             Ok(FolderSyncRecord {
-                name: r.get(0)?,
+                name,
+                path,
                 position: 0,
-                updated_at: r.get(1)?,
+                updated_at,
                 deleted: true,
             })
         })?;
@@ -572,7 +587,7 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
     {
         let mut stmt = conn.prepare(
             "SELECT f.feed_url, f.site_url, f.title, f.custom_title, f.description,
-                    f.favicon_url, fl.name, f.source_type, f.refresh_interval_min,
+                    f.favicon_url, f.folder_id, fl.name, f.source_type, f.refresh_interval_min,
                     f.auto_translate, f.open_mode, f.position,
                     COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', f.created_at), '')
              FROM feeds f
@@ -583,6 +598,12 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
              ORDER BY f.feed_url ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let folder_id: Option<i64> = r.get(6)?;
+            let folder_name: Option<String> = r.get(7)?;
+            let folder_path = folder_id
+                .and_then(|fid| folder_paths.get(&fid))
+                .filter(|p| p.len() > 1)
+                .cloned();
             Ok(FeedSyncRecord {
                 feed_url: r.get(0)?,
                 site_url: r.get(1)?,
@@ -590,13 +611,14 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
                 custom_title: r.get::<_, i64>(3)? != 0,
                 description: r.get(4)?,
                 favicon_url: r.get(5)?,
-                folder_name: r.get(6)?,
-                source_type: r.get(7)?,
-                refresh_interval_min: r.get(8)?,
-                auto_translate: r.get::<_, i64>(9)? != 0,
-                open_mode: r.get(10)?,
-                position: r.get(11)?,
-                updated_at: r.get(12)?,
+                folder_name,
+                folder_path,
+                source_type: r.get(8)?,
+                refresh_interval_min: r.get(9)?,
+                auto_translate: r.get::<_, i64>(10)? != 0,
+                open_mode: r.get(11)?,
+                position: r.get(12)?,
+                updated_at: r.get(13)?,
                 deleted: false,
             })
         })?;
@@ -622,6 +644,7 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
                 description: None,
                 favicon_url: None,
                 folder_name: None,
+                folder_path: None,
                 source_type: "rss".to_string(),
                 refresh_interval_min: None,
                 auto_translate: false,
@@ -1040,6 +1063,71 @@ fn find_article_id(
     Ok(id)
 }
 
+fn find_folder_by_exact_path(
+    tx: &Connection,
+    path: &[String],
+) -> AppResult<Option<(i64, Option<i64>)>> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let mut parent_id: Option<i64> = None;
+    let mut found_id: Option<i64> = None;
+    let mut found_parent: Option<i64> = None;
+    for seg in path {
+        let row: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, parent_id FROM folders WHERE name = ?1 AND parent_id IS ?2 LIMIT 1",
+                params![seg, parent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, pid)) = row else {
+            return Ok(None);
+        };
+        found_id = Some(id);
+        found_parent = pid;
+        parent_id = Some(id);
+    }
+    Ok(found_id.map(|id| (id, found_parent)))
+}
+
+fn ensure_folder_parent_for_sync(
+    tx: &Connection,
+    ancestors: &[String],
+    changes: &mut usize,
+) -> AppResult<Option<i64>> {
+    let mut parent_id: Option<i64> = None;
+    for seg in ancestors
+        .iter()
+        .take(db::MAX_FOLDER_DEPTH.saturating_sub(1))
+    {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM folders WHERE name = ?1 COLLATE NOCASE AND parent_id IS ?2 LIMIT 1",
+                params![trimmed, parent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO folders(name, position, parent_id) VALUES (?1, 0, ?2)",
+                    params![trimmed, parent_id],
+                )?;
+                *changes += 1;
+                tx.last_insert_rowid()
+            }
+        };
+        parent_id = Some(id);
+    }
+    Ok(parent_id)
+}
+
 fn apply_subscriptions(
     tx: &Connection,
     local: &[SubscriptionRecord],
@@ -1050,72 +1138,112 @@ fn apply_subscriptions(
     }
     let mut changes = 0usize;
 
-    // 1. Apply folders first so feeds can resolve folder_name -> folder_id.
+    let mut live_folders: Vec<(&FolderSyncRecord, Vec<String>, String)> = Vec::new();
+    let mut deleted_folders: Vec<(&FolderSyncRecord, Vec<String>, String)> = Vec::new();
     for rec in merged {
         let SubscriptionRecord::Folder(f) = rec else {
             continue;
         };
-        let existing: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT id, position FROM folders WHERE name = ?1 LIMIT 1",
-                params![f.name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-
+        let path: Vec<String> = f
+            .effective_path()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(db::MAX_FOLDER_DEPTH)
+            .collect();
+        if path.is_empty() {
+            continue;
+        }
+        let key = db::folder_path_key(&path);
         if f.deleted {
-            if let Some((id, _)) = existing {
-                tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
-                changes += 1;
-            }
-            tx.execute(
-                "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-                 VALUES ('folders', ?1, ?2)
-                 ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![f.name, f.updated_at],
-            )?;
+            deleted_folders.push((f, path, key));
         } else {
-            let folder_id = if let Some((id, pos)) = existing {
-                if pos != f.position {
-                    tx.execute(
-                        "UPDATE folders SET position = ?1 WHERE id = ?2",
-                        params![f.position, id],
-                    )?;
-                    changes += 1;
-                }
-                id
-            } else {
+            live_folders.push((f, path, key));
+        }
+    }
+
+    // 1a. Apply live folders top-down (parents before children).
+    live_folders.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.2.cmp(&b.2)));
+    for (f, path, key) in &live_folders {
+        let (ancestors, leaf) = path.split_at(path.len() - 1);
+        let leaf_name = &leaf[0];
+        let parent_id = ensure_folder_parent_for_sync(tx, ancestors, &mut changes)?;
+
+        let existing: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT id, name, position FROM folders WHERE name = ?1 AND parent_id IS ?2 LIMIT 1",
+                params![leaf_name, parent_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .or_else(|| {
+                tx.query_row(
+                    "SELECT id, name, position FROM folders WHERE name = ?1 COLLATE NOCASE AND parent_id IS ?2 LIMIT 1",
+                    params![leaf_name, parent_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+
+        let folder_id = if let Some((id, curr_name, pos)) = existing {
+            if curr_name != *leaf_name || pos != f.position {
                 tx.execute(
-                    "INSERT INTO folders(name, position) VALUES (?1, ?2)",
-                    params![f.name, f.position],
+                    "UPDATE folders SET name = ?1, position = ?2 WHERE id = ?3",
+                    params![leaf_name, f.position, id],
                 )?;
                 changes += 1;
-                tx.last_insert_rowid()
-            };
+            }
+            id
+        } else {
             tx.execute(
-                "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-                 VALUES ('folders', ?1, ?2, ?3)
-                 ON CONFLICT(domain, local_id) DO UPDATE
-                   SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
-                params![folder_id, f.name, f.updated_at],
+                "INSERT INTO folders(name, position, parent_id) VALUES (?1, ?2, ?3)",
+                params![leaf_name, f.position, parent_id],
             )?;
-            tx.execute(
-                "DELETE FROM cloud_sync_tombstones WHERE domain = 'folders' AND record_key = ?1",
-                params![f.name],
-            )?;
-        }
+            changes += 1;
+            tx.last_insert_rowid()
+        };
+        tx.execute(
+            "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+             VALUES ('folders', ?1, ?2, ?3)
+             ON CONFLICT(domain, local_id) DO UPDATE
+               SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
+            params![folder_id, key, f.updated_at],
+        )?;
+        tx.execute(
+            "DELETE FROM cloud_sync_tombstones WHERE domain = 'folders' AND record_key = ?1",
+            params![key],
+        )?;
     }
 
-    // Build folder name -> id lookup.
-    let mut folder_ids: HashMap<String, i64> = HashMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT id, name FROM folders")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (id, name) = row?;
-            folder_ids.insert(name, id);
+    // 1b. Apply folder tombstones bottom-up (deepest first), promoting any
+    //     direct child folders to the deleted folder's parent instead of
+    //     orphaning them to root. Case-sensitive matching ensures a rename
+    //     from "news" -> "News" never deletes the renamed folder.
+    deleted_folders.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.2.cmp(&b.2)));
+    for (f, path, key) in &deleted_folders {
+        if let Some((id, parent_id)) = find_folder_by_exact_path(tx, path)? {
+            tx.execute(
+                "UPDATE folders SET parent_id = ?2 WHERE parent_id = ?1",
+                params![id, parent_id],
+            )?;
+            tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+            changes += 1;
         }
+        tx.execute(
+            "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+             VALUES ('folders', ?1, ?2)
+             ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![key, f.updated_at],
+        )?;
     }
+
+    // Build canonical folder path key -> id lookup (disambiguating duplicate sibling names).
+    let folder_ids: HashMap<String, i64> = db::folder_paths_map(tx)?
+        .into_iter()
+        .map(|(id, path)| (db::folder_path_key(&path), id))
+        .collect();
 
     // 2. Apply feeds.
     for rec in merged {
@@ -1147,9 +1275,8 @@ fn apply_subscriptions(
             )?;
         } else {
             let folder_id = f
-                .folder_name
-                .as_ref()
-                .and_then(|name| folder_ids.get(name).copied());
+                .effective_folder_path()
+                .and_then(|path| folder_ids.get(&db::folder_path_key(&path)).copied());
             let feed_id = if let Some(id) = existing {
                 tx.execute(
                     "UPDATE feeds
@@ -2954,5 +3081,177 @@ mod tests {
         let out = normalise_highlight_created_at(&rec);
         assert_eq!(out.len(), 19, "fallback must be canonical: {out}");
         assert_eq!(out.as_bytes()[10], b' ');
+    }
+
+    #[tokio::test]
+    async fn nested_folders_sync_duplicate_siblings_move_and_tombstone_promotion() {
+        let tmp = TempDir::new().unwrap();
+        let transport = LocalFolderTransport::new(tmp.path().join("sync")).unwrap();
+
+        let dev_a = open_test_pool(&tmp, "a.db");
+        let dev_b = open_test_pool(&tmp, "b.db");
+
+        // Device A creates Work/News/Deep and Personal/News with feeds in each.
+        let (work_id, work_news_id, deep_id, personal_id, personal_news_id) = dev_a
+            .write_mut(|conn| -> AppResult<(i64, i64, i64, i64, i64)> {
+                let work = db::create_folder_with_parent(conn, "Work", None)?;
+                let work_news = db::create_folder_with_parent(conn, "News", Some(work))?;
+                let deep = db::create_folder_with_parent(conn, "Deep", Some(work_news))?;
+                let personal = db::create_folder_with_parent(conn, "Personal", None)?;
+                let personal_news = db::create_folder_with_parent(conn, "News", Some(personal))?;
+                db::insert_feed(
+                    conn,
+                    "https://work-news.example/rss",
+                    None,
+                    "Work News",
+                    None,
+                    crate::models::SourceType::Rss,
+                    Some(work_news),
+                )?;
+                db::insert_feed(
+                    conn,
+                    "https://personal-news.example/rss",
+                    None,
+                    "Personal News",
+                    None,
+                    crate::models::SourceType::Rss,
+                    Some(personal_news),
+                )?;
+                db::insert_feed(
+                    conn,
+                    "https://deep.example/rss",
+                    None,
+                    "Deep Feed",
+                    None,
+                    crate::models::SourceType::Rss,
+                    Some(deep),
+                )?;
+                Ok((work, work_news, deep, personal, personal_news))
+            })
+            .await
+            .unwrap();
+        assert_ne!(work_news_id, personal_news_id);
+
+        sync_with_transport(&dev_a, &transport).await.unwrap();
+        sync_with_transport(&dev_b, &transport).await.unwrap();
+
+        // Device B must have both distinct "News" folders and feeds in their exact paths.
+        dev_b
+            .read(|conn| -> AppResult<()> {
+                let paths = db::folder_paths_map(conn)?;
+                let by_url: HashMap<String, Vec<String>> = db::list_feeds(conn)?
+                    .into_iter()
+                    .map(|f| {
+                        let p = f
+                            .folder_id
+                            .and_then(|fid| paths.get(&fid).cloned())
+                            .unwrap_or_default();
+                        (f.feed_url, p)
+                    })
+                    .collect();
+                assert_eq!(
+                    by_url.get("https://work-news.example/rss").unwrap(),
+                    &vec!["Work", "News"]
+                );
+                assert_eq!(
+                    by_url.get("https://personal-news.example/rss").unwrap(),
+                    &vec!["Personal", "News"]
+                );
+                assert_eq!(
+                    by_url.get("https://deep.example/rss").unwrap(),
+                    &vec!["Work", "News", "Deep"]
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Wait so subsequent mutations have strictly newer timestamps.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Device A deletes Work/News -> promotes Deep to Work/Deep, preserves Personal/News.
+        dev_a
+            .write_mut(move |conn| -> AppResult<()> {
+                db::delete_folder(conn, work_news_id)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        sync_with_transport(&dev_a, &transport).await.unwrap();
+        sync_with_transport(&dev_b, &transport).await.unwrap();
+
+        dev_b
+            .read(|conn| -> AppResult<()> {
+                let paths = db::folder_paths_map(conn)?;
+                let all_paths: Vec<Vec<String>> = paths.values().cloned().collect();
+                assert!(all_paths.contains(&vec!["Work".to_string()]));
+                assert!(all_paths.contains(&vec!["Work".to_string(), "Deep".to_string()]));
+                assert!(all_paths.contains(&vec!["Personal".to_string(), "News".to_string()]));
+                assert!(!all_paths.contains(&vec!["Work".to_string(), "News".to_string()]));
+                let personal_feed = db::list_feeds(conn)?
+                    .into_iter()
+                    .find(|f| f.feed_url == "https://personal-news.example/rss")
+                    .unwrap();
+                assert_eq!(
+                    personal_feed.folder_id.and_then(|fid| paths.get(&fid)),
+                    Some(&vec!["Personal".to_string(), "News".to_string()])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Device A moves Work/Deep under Personal -> Personal/Deep.
+        dev_a
+            .write_mut(move |conn| -> AppResult<()> {
+                let _ = work_id;
+                db::move_folder(conn, deep_id, Some(personal_id))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        sync_with_transport(&dev_a, &transport).await.unwrap();
+        sync_with_transport(&dev_b, &transport).await.unwrap();
+
+        dev_b
+            .read(|conn| -> AppResult<()> {
+                let paths = db::folder_paths_map(conn)?;
+                let all_paths: Vec<Vec<String>> = paths.values().cloned().collect();
+                assert!(all_paths.contains(&vec!["Personal".to_string(), "Deep".to_string()]));
+                assert!(!all_paths.contains(&vec!["Work".to_string(), "Deep".to_string()]));
+                let deep_feed = db::list_feeds(conn)?
+                    .into_iter()
+                    .find(|f| f.feed_url == "https://deep.example/rss")
+                    .unwrap();
+                assert_eq!(
+                    deep_feed.folder_id.and_then(|fid| paths.get(&fid)),
+                    Some(&vec!["Personal".to_string(), "Deep".to_string()])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_flat_subscription_payload_deserializes_and_resolves_path() {
+        let folder_json = r#"{"kind":"folder","name":"Tech","position":1,"updatedAt":"2026-01-01T00:00:00.000Z"}"#;
+        let feed_json = r#"{"kind":"feed","feedUrl":"https://legacy.example/rss","title":"Legacy","folderName":"Tech","updatedAt":"2026-01-01T00:00:00.000Z"}"#;
+        let SubscriptionRecord::Folder(folder) = serde_json::from_str(folder_json).unwrap() else {
+            panic!("expected folder record");
+        };
+        assert!(folder.path.is_none());
+        assert_eq!(folder.effective_path(), vec!["Tech"]);
+        assert_eq!(folder.sync_key(), "Tech");
+
+        let SubscriptionRecord::Feed(feed) = serde_json::from_str(feed_json).unwrap() else {
+            panic!("expected feed record");
+        };
+        assert!(feed.folder_path.is_none());
+        assert_eq!(feed.effective_folder_path(), Some(vec!["Tech".to_string()]));
     }
 }

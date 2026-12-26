@@ -35,9 +35,8 @@ pub fn parse(content: &str) -> AppResult<Vec<ImportedFeed>> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut feeds = Vec::new();
     let mut collect_into: Vec<ImportedFeed> = Vec::new();
-    let mut path: Vec<String> = Vec::new();
     for outline in &doc.body.outlines {
-        collect(outline, &mut path, &mut collect_into);
+        collect(outline, &mut collect_into);
     }
     for feed in collect_into {
         if crate::net_guard::validate_public_url(&feed.feed_url).is_err() {
@@ -114,35 +113,54 @@ fn outline_label(outline: &Outline) -> Option<&str> {
     label.filter(|t| !t.trim().is_empty())
 }
 
-fn collect(outline: &Outline, path: &mut Vec<String>, out: &mut Vec<ImportedFeed>) {
-    if let Some(url) = &outline.xml_url {
-        let title = outline_label(outline).unwrap_or(url).to_string();
-        out.push(ImportedFeed {
-            feed_url: url.clone(),
-            title,
-            folder: path.last().cloned(),
-            folder_path: path.clone(),
-        });
+fn collect(root: &Outline, out: &mut Vec<ImportedFeed>) {
+    let max_depth = crate::db::MAX_FOLDER_DEPTH;
+    // Explicit stack avoids stack overflow on maliciously deep OPML documents.
+    enum Frame<'a> {
+        Enter(&'a Outline),
+        Exit,
     }
-    // A childless-of-feeds outline acts as a folder for its descendants. Use
-    // the same `text`-then-`title` label resolution feeds get — otherwise a
-    // folder outline labelled only with `title` would import its feeds into a
-    // folder with an empty name.
-    let pushed = if outline.xml_url.is_none() && !outline.outlines.is_empty() {
-        if let Some(label) = outline_label(outline) {
-            path.push(label.trim().to_string());
-            true
-        } else {
-            false
+    let mut path: Vec<String> = Vec::new();
+    let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(root)];
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit => {
+                path.pop();
+            }
+            Frame::Enter(outline) => {
+                if let Some(url) = &outline.xml_url {
+                    let title = outline_label(outline).unwrap_or(url).to_string();
+                    out.push(ImportedFeed {
+                        feed_url: url.clone(),
+                        title,
+                        folder: path.last().cloned(),
+                        folder_path: path.clone(),
+                    });
+                }
+                if outline.outlines.is_empty() {
+                    continue;
+                }
+                // A folder outline contributes a path segment up to MAX_FOLDER_DEPTH.
+                // Deeper outlines are still walked iteratively so feeds aren't lost.
+                let pushed = if outline.xml_url.is_none() && path.len() < max_depth {
+                    if let Some(label) = outline_label(outline) {
+                        path.push(label.trim().to_string());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if pushed {
+                    stack.push(Frame::Exit);
+                }
+                for child in outline.outlines.iter().rev() {
+                    stack.push(Frame::Enter(child));
+                }
+            }
         }
-    } else {
-        false
-    };
-    for child in &outline.outlines {
-        collect(child, path, out);
-    }
-    if pushed {
-        path.pop();
     }
 }
 
@@ -260,45 +278,135 @@ pub fn build_nested(
             });
     }
 
-    fn build_folder_outline(
-        folder: &Folder,
+    let max_depth = crate::db::MAX_FOLDER_DEPTH;
+    // Iterative post-order traversal avoids stack overflow on deep or cyclic
+    // synthetic folder slices while enforcing MAX_FOLDER_DEPTH. At the depth
+    // cap, descendant feeds are flattened into the depth-cap folder outline so
+    // no subscriptions are dropped on export.
+    fn collect_descendant_feeds(
+        start_id: i64,
         children_by_parent: &HashMap<Option<i64>, Vec<&Folder>>,
         feeds_by_folder: &HashMap<Option<i64>, Vec<Outline>>,
         visited: &mut HashSet<i64>,
-    ) -> Option<Outline> {
-        if !visited.insert(folder.id) {
-            return None;
-        }
-        let name = folder.name.trim();
-        let mut outlines = Vec::new();
-        if let Some(children) = children_by_parent.get(&Some(folder.id)) {
-            for child in children {
-                if let Some(child_outline) =
-                    build_folder_outline(child, children_by_parent, feeds_by_folder, visited)
-                {
-                    outlines.push(child_outline);
+    ) -> Vec<Outline> {
+        let mut out = Vec::new();
+        let mut stack = vec![start_id];
+        while let Some(curr) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            if let Some(direct) = feeds_by_folder.get(&Some(curr)) {
+                out.extend(direct.iter().cloned());
+            }
+            if let Some(kids) = children_by_parent.get(&Some(curr)) {
+                for kid in kids.iter().rev() {
+                    if !visited.contains(&kid.id) {
+                        stack.push(kid.id);
+                    }
                 }
             }
         }
-        if let Some(direct_feeds) = feeds_by_folder.get(&Some(folder.id)) {
-            outlines.extend(direct_feeds.iter().cloned());
+        out
+    }
+
+    fn build_folder_outline(
+        root: &Folder,
+        children_by_parent: &HashMap<Option<i64>, Vec<&Folder>>,
+        feeds_by_folder: &HashMap<Option<i64>, Vec<Outline>>,
+        visited: &mut HashSet<i64>,
+        max_depth: usize,
+    ) -> Option<Outline> {
+        enum Frame<'a> {
+            Enter(&'a Folder, usize),
+            Exit(&'a Folder, usize),
         }
-        if outlines.is_empty() || name.is_empty() {
-            return None;
+        let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(root, 1)];
+        let mut children_acc: HashMap<i64, Vec<Outline>> = HashMap::new();
+        let mut built: HashMap<i64, Outline> = HashMap::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(folder, depth) => {
+                    if !visited.insert(folder.id) {
+                        continue;
+                    }
+                    let mut outlines = Vec::new();
+                    if depth >= max_depth {
+                        if let Some(kids) = children_by_parent.get(&Some(folder.id)) {
+                            for kid in kids {
+                                outlines.extend(collect_descendant_feeds(
+                                    kid.id,
+                                    children_by_parent,
+                                    feeds_by_folder,
+                                    visited,
+                                ));
+                            }
+                        }
+                        if let Some(direct_feeds) = feeds_by_folder.get(&Some(folder.id)) {
+                            outlines.extend(direct_feeds.iter().cloned());
+                        }
+                        let name = folder.name.trim();
+                        if !outlines.is_empty() && !name.is_empty() {
+                            built.insert(
+                                folder.id,
+                                Outline {
+                                    text: name.to_string(),
+                                    outlines,
+                                    ..Outline::default()
+                                },
+                            );
+                        }
+                    } else {
+                        children_acc.insert(folder.id, Vec::new());
+                        stack.push(Frame::Exit(folder, depth));
+                        if let Some(kids) = children_by_parent.get(&Some(folder.id)) {
+                            for kid in kids.iter().rev() {
+                                if !visited.contains(&kid.id) {
+                                    stack.push(Frame::Enter(kid, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                Frame::Exit(folder, _depth) => {
+                    let mut outlines = children_acc.remove(&folder.id).unwrap_or_default();
+                    if let Some(kids) = children_by_parent.get(&Some(folder.id)) {
+                        for kid in kids {
+                            if let Some(child_outline) = built.remove(&kid.id) {
+                                outlines.push(child_outline);
+                            }
+                        }
+                    }
+                    if let Some(direct_feeds) = feeds_by_folder.get(&Some(folder.id)) {
+                        outlines.extend(direct_feeds.iter().cloned());
+                    }
+                    let name = folder.name.trim();
+                    if !outlines.is_empty() && !name.is_empty() {
+                        built.insert(
+                            folder.id,
+                            Outline {
+                                text: name.to_string(),
+                                outlines,
+                                ..Outline::default()
+                            },
+                        );
+                    }
+                }
+            }
         }
-        Some(Outline {
-            text: name.to_string(),
-            outlines,
-            ..Outline::default()
-        })
+        built.remove(&root.id)
     }
 
     let mut visited = HashSet::new();
     if let Some(roots) = children_by_parent.get(&None) {
         for root in roots {
-            if let Some(outline) =
-                build_folder_outline(root, &children_by_parent, &feeds_by_folder, &mut visited)
-            {
+            if let Some(outline) = build_folder_outline(
+                root,
+                &children_by_parent,
+                &feeds_by_folder,
+                &mut visited,
+                max_depth,
+            ) {
                 doc.body.outlines.push(outline);
             }
         }
@@ -595,5 +703,124 @@ mod tests {
             .find(|f| f.feed_url == "https://loose.example/rss")
             .expect("loose feed");
         assert!(loose.folder_path.is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_opml_parse_and_export_cap_depth_without_overflow() {
+        let depth = crate::db::MAX_FOLDER_DEPTH + 10;
+        let mut xml = String::from(r#"<opml version="2.0"><head/><body>"#);
+        for i in 0..depth {
+            xml.push_str(&format!(r#"<outline text="L{i}">"#));
+        }
+        xml.push_str(r#"<outline text="Deep Feed" xmlUrl="https://deep.example/rss"/>"#);
+        for _ in 0..depth {
+            xml.push_str("</outline>");
+        }
+        xml.push_str("</body></opml>");
+
+        let parsed = parse(&xml).expect("parse deep OPML");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].folder_path.len(), crate::db::MAX_FOLDER_DEPTH);
+        assert_eq!(parsed[0].folder_path[0], "L0");
+
+        let folders: Vec<crate::models::Folder> = (0..depth)
+            .map(|i| crate::models::Folder {
+                id: (i + 1) as i64,
+                name: format!("L{i}"),
+                position: i as i64,
+                parent_id: if i == 0 { None } else { Some(i as i64) },
+                unread_count: 0,
+            })
+            .collect();
+        let feeds = vec![(
+            "Deep Feed".to_string(),
+            "https://deep.example/rss".to_string(),
+            Some(depth as i64),
+        )];
+        let exported = super::build_nested(&folders, &feeds).expect("build_nested deep");
+        let reparsed = parse(&exported).expect("reparse deep");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].folder_path.len(), crate::db::MAX_FOLDER_DEPTH);
+    }
+
+    #[test]
+    fn build_nested_terminates_on_cyclic_folders() {
+        let folders = vec![
+            crate::models::Folder {
+                id: 1,
+                name: "A".into(),
+                position: 1,
+                parent_id: Some(2),
+                unread_count: 0,
+            },
+            crate::models::Folder {
+                id: 2,
+                name: "B".into(),
+                position: 2,
+                parent_id: Some(1),
+                unread_count: 0,
+            },
+        ];
+        let feeds = vec![("F".into(), "https://cycle.example/rss".into(), Some(1))];
+        let out = super::build_nested(&folders, &feeds).expect("cycle must terminate");
+        assert!(out.contains("<opml"));
+    }
+
+    #[test]
+    fn nested_opml_handles_empty_folders_cjk_special_chars_and_title_only() {
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline title="技术 & 阅读">
+                <outline title="AI &lt;ML&gt; &amp; Notes">
+                    <outline text="中文博客" xmlUrl="https://cjk.example/rss"/>
+                </outline>
+                <outline text="Empty Child"/>
+            </outline>
+            <outline text="Empty Root">
+                <outline text="Also Empty"/>
+            </outline>
+        </body></opml>"#;
+        let parsed = parse(xml).expect("parse edge cases");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "中文博客");
+        assert_eq!(
+            parsed[0].folder_path,
+            vec!["技术 & 阅读", "AI <ML> & Notes"]
+        );
+
+        let folders = vec![
+            crate::models::Folder {
+                id: 1,
+                name: "技术 & 阅读".into(),
+                position: 1,
+                parent_id: None,
+                unread_count: 0,
+            },
+            crate::models::Folder {
+                id: 2,
+                name: "AI <ML> & Notes".into(),
+                position: 2,
+                parent_id: Some(1),
+                unread_count: 0,
+            },
+            crate::models::Folder {
+                id: 3,
+                name: "Empty Nested".into(),
+                position: 3,
+                parent_id: Some(1),
+                unread_count: 0,
+            },
+        ];
+        let exported = super::build_nested(
+            &folders,
+            &[("中文博客".into(), "https://cjk.example/rss".into(), Some(2))],
+        )
+        .expect("export edge cases");
+        assert!(!exported.contains("Empty Nested"));
+        let reparsed = parse(&exported).expect("reparse edge cases");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(
+            reparsed[0].folder_path,
+            vec!["技术 & 阅读", "AI <ML> & Notes"]
+        );
     }
 }

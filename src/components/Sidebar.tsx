@@ -23,6 +23,7 @@ import {
   flattenFoldersWithPath,
   folderHasVisibleContent,
   getAncestorFolderIds,
+  MAX_FOLDER_DEPTH,
   MAX_VISUAL_FOLDER_DEPTH,
 } from "../lib/folderTree";
 import { isComposingKey } from "../lib/ime";
@@ -1130,6 +1131,7 @@ function Sidebar({
         draggable
         onDragStart={(e) => {
           e.stopPropagation();
+          e.dataTransfer?.setData("text/plain", `feed:${f.id}`);
           setDragId(f.id);
         }}
         onDragEnd={() => {
@@ -1569,6 +1571,7 @@ function Sidebar({
             folder: Folder,
             depth: number,
             visited: Set<number>,
+            flatLeaf = false,
           ) => {
             if (visited.has(folder.id)) return null;
             const nextVisited = new Set(visited);
@@ -1613,6 +1616,8 @@ function Sidebar({
                   if (canAcceptDrop) {
                     e.preventDefault();
                     setDropFolder(folder.id);
+                  } else {
+                    setDropFolder(null);
                   }
                 }}
                 onDrop={(e) => {
@@ -1639,6 +1644,10 @@ function Sidebar({
                   draggable
                   onDragStart={(e) => {
                     e.stopPropagation();
+                    e.dataTransfer?.setData(
+                      "text/plain",
+                      `folder:${folder.id}`,
+                    );
                     setDragFolderId(folder.id);
                   }}
                   onDragEnd={() => {
@@ -1691,9 +1700,36 @@ function Sidebar({
                 </div>
                 {!isCollapsed && (
                   <>
-                    {childFolders.map((child) =>
-                      renderFolderNode(child, depth + 1, nextVisited),
-                    )}
+                    {!flatLeaf &&
+                      (depth >= MAX_FOLDER_DEPTH - 1
+                        ? (() => {
+                            const flatChildren: Folder[] = [];
+                            const seen = new Set(nextVisited);
+                            const stack = [...childFolders].reverse();
+                            while (stack.length > 0) {
+                              const curr = stack.pop();
+                              if (!curr || seen.has(curr.id)) continue;
+                              seen.add(curr.id);
+                              flatChildren.push(curr);
+                              const kids =
+                                folderTree.childrenByParent.get(curr.id) ??
+                                EMPTY_FOLDERS;
+                              for (let i = kids.length - 1; i >= 0; i--) {
+                                if (!seen.has(kids[i].id)) stack.push(kids[i]);
+                              }
+                            }
+                            return flatChildren.map((child) =>
+                              renderFolderNode(
+                                child,
+                                MAX_FOLDER_DEPTH - 1,
+                                nextVisited,
+                                true,
+                              ),
+                            );
+                          })()
+                        : childFolders.map((child) =>
+                            renderFolderNode(child, depth + 1, nextVisited),
+                          ))}
                     {inFolder.map((f) => feedRow(f, depth + 1))}
                   </>
                 )}

@@ -5,7 +5,8 @@
 //! - `state:` (`unread`, `read`, `starred`, `read_later`)
 //! - `tag:` (matches user `tags` and `article_ai_tags`, case-insensitive)
 //! - `feed:` (matches `feeds.title` substring case-insensitively, or numeric feed id)
-//! - `folder:` (matches `folders.name` substring case-insensitively)
+//! - `folder:` (matches `folders.name` substring case-insensitively, including
+//!   descendant folders; matches individual folder names, not `Parent / Child` paths)
 //! - `has:` (`highlights`, `notes`)
 //! - `saved:` relative time ranges (`7d..`, `..24h`, `30d..7d`) against
 //!   `COALESCE(a.published_at, a.fetched_at)`
@@ -954,5 +955,56 @@ mod tests {
 
         let older = preview_query(&conn, "saved:30d..7d").unwrap();
         assert_eq!(older.total_count, 1);
+    }
+
+    #[test]
+    fn folder_operator_matches_nested_subfolders_and_terminates_on_cycle() {
+        let conn = test_conn();
+        let tech = db::create_folder_with_parent(&conn, "Tech", None).unwrap();
+        let lang = db::create_folder_with_parent(&conn, "Languages", Some(tech)).unwrap();
+        let rust = db::create_folder_with_parent(&conn, "Rust", Some(lang)).unwrap();
+        let other = db::create_folder_with_parent(&conn, "Other", None).unwrap();
+
+        let f_rust = db::insert_feed(
+            &conn,
+            "https://rust.example/rss",
+            None,
+            "Rust Feed",
+            None,
+            SourceType::Rss,
+            Some(rust),
+        )
+        .unwrap();
+        let f_other = db::insert_feed(
+            &conn,
+            "https://other.example/rss",
+            None,
+            "Other Feed",
+            None,
+            SourceType::Rss,
+            Some(other),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, body_text, is_read)
+             VALUES (1, ?1, 'g1', 'Nested Rust', 'body', 0),
+                    (2, ?2, 'g2', 'Unrelated', 'body', 0)",
+            rusqlite::params![f_rust, f_other],
+        )
+        .unwrap();
+
+        let res = preview_query(&conn, "folder:Tech").unwrap();
+        assert!(res.validation.valid);
+        assert_eq!(res.total_count, 1);
+
+        // Inject a cycle (Tech -> Rust -> Languages -> Tech) and verify UNION terminates.
+        conn.execute(
+            "UPDATE folders SET parent_id = ?1 WHERE id = ?2",
+            rusqlite::params![rust, tech],
+        )
+        .unwrap();
+        let cyclic = preview_query(&conn, "folder:Tech").unwrap();
+        assert!(cyclic.validation.valid);
+        assert_eq!(cyclic.total_count, 1);
     }
 }

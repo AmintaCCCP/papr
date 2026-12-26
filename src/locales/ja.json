@@ -1955,6 +1955,7 @@
     "tagNameExists": "同じ名前のタグがすでに存在します",
     "folderNameExists": "同じ名前のフォルダーがすでに存在します",
     "folderCycle": "フォルダを自身またはサブフォルダ内に移動できません",
+    "folderDepthExceeded": "フォルダは16階層より深くネストできません",
     "folderNotFound": "フォルダが見つかりません",
     "parentFolderNotFound": "親フォルダが見つかりません",
     "noFeedFound": "その URL ではフィードが見つかりませんでした",

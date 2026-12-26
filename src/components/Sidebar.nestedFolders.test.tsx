@@ -190,7 +190,7 @@ describe("Nested folders UI & interactions", () => {
     });
   });
 
-  it("blocks cyclic folder drag-and-drop and allows valid folder and feed drops", async () => {
+  it("blocks cyclic folder drag-and-drop, clears stale drop highlight, and allows valid drops", async () => {
     const { container, getByText } = renderSidebar();
     await waitFor(() => expect(getByText("Engineering")).toBeTruthy());
 
@@ -203,9 +203,14 @@ describe("Nested folders UI & interactions", () => {
       throw new Error("Expected folder elements");
     }
 
-    // Attempt cyclic drag: Engineering (1) -> descendant Rust (3)
-    fireEvent.dragStart(rootHeader);
+    const setData = vi.fn();
+    // Hover valid target first (sets outline), then hover cyclic target (must clear outline)
+    fireEvent.dragStart(rootHeader, { dataTransfer: { setData } });
+    expect(setData).toHaveBeenCalledWith("text/plain", "folder:1");
+    fireEvent.dragOver(designWrapper);
+    expect((designWrapper as HTMLElement).style.outline).toContain("solid");
     fireEvent.dragOver(leafWrapper);
+    expect((designWrapper as HTMLElement).style.outline).toBe("");
     fireEvent.drop(leafWrapper);
     fireEvent.dragEnd(rootHeader);
     expect(mocks.moveFolder).not.toHaveBeenCalled();
@@ -221,9 +226,11 @@ describe("Nested folders UI & interactions", () => {
     });
 
     // Valid feed drag: Loose Feed (102) -> nested Rust (3)
+    const feedSetData = vi.fn();
     const looseRow = getByText("Loose Feed").closest(".sb-item");
     if (!looseRow) throw new Error("Expected loose feed row");
-    fireEvent.dragStart(looseRow);
+    fireEvent.dragStart(looseRow, { dataTransfer: { setData: feedSetData } });
+    expect(feedSetData).toHaveBeenCalledWith("text/plain", "feed:102");
     fireEvent.dragOver(leafWrapper);
     fireEvent.drop(leafWrapper);
     fireEvent.dragEnd(looseRow);
@@ -233,16 +240,57 @@ describe("Nested folders UI & interactions", () => {
     });
   });
 
-  it("displays hierarchical Parent / Child paths in EditFeedDialog folder selector", async () => {
+  it("submits newSubfolder prompt and auto-expands collapsed parent folder", async () => {
+    const { container, getByText, getByPlaceholderText, getByRole } =
+      renderSidebar();
+    await waitFor(() => expect(getByText("Engineering")).toBeTruthy());
+
+    // Collapse Engineering (1) first
+    const toggleBtn = container.querySelector<HTMLButtonElement>(
+      '[data-folder-id="1"] > .sb-folder > .sb-folder-toggle',
+    );
+    if (!toggleBtn) throw new Error("Expected toggle button");
+    fireEvent.click(toggleBtn);
+    await waitFor(() =>
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("false"),
+    );
+
+    const rootHeader = container.querySelector(
+      '[data-folder-id="1"] > .sb-folder',
+    );
+    if (!rootHeader) throw new Error("Expected root header");
+    fireEvent.contextMenu(rootHeader);
+    const newSubBtn = await waitFor(() =>
+      getByText(i18n.t("sidebar.newSubfolder")),
+    );
+    fireEvent.click(newSubBtn);
+
+    const input = await waitFor(() =>
+      getByPlaceholderText(i18n.t("sidebar.folderNamePlaceholder")),
+    );
+    fireEvent.change(input, { target: { value: "Frontend" } });
+    fireEvent.click(getByRole("button", { name: i18n.t("common.confirm") }));
+
+    await waitFor(() => {
+      expect(mocks.createFolder).toHaveBeenCalledWith("Frontend", 1);
+    });
+    await waitFor(() => {
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    });
+  });
+
+  it("displays hierarchical Parent / Child paths in EditFeedDialog and saves folder changes", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const { getByLabelText } = render(
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const onClose = vi.fn();
+    const { getByLabelText, getByRole } = render(
       <QueryClientProvider client={qc}>
         <EditFeedDialog
           feed={SAMPLE_FEEDS[0]}
           onToast={() => {}}
-          onClose={() => {}}
+          onClose={onClose}
         />
       </QueryClientProvider>,
     );
@@ -253,5 +301,14 @@ describe("Nested folders UI & interactions", () => {
     const optionTexts = Array.from(select.options).map((o) => o.textContent);
     expect(optionTexts).toContain("Engineering / Backend / Rust");
     expect(optionTexts).toContain("Design / Rust");
+
+    fireEvent.change(select, { target: { value: "5" } });
+    fireEvent.click(getByRole("button", { name: i18n.t("common.save") }));
+
+    await waitFor(() => {
+      expect(mocks.moveFeed).toHaveBeenCalledWith(101, 5);
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["folders"] });
+    expect(onClose).toHaveBeenCalled();
   });
 });

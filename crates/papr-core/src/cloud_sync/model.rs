@@ -67,11 +67,30 @@ pub enum SubscriptionRecord {
 #[serde(rename_all = "camelCase")]
 pub struct FolderSyncRecord {
     pub name: String,
+    /// Optional full hierarchical path from outermost ancestor to this folder
+    /// (inclusive). `None` represents a top-level folder or a legacy flat record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<String>>,
     #[serde(default)]
     pub position: i64,
     pub updated_at: String,
     #[serde(default)]
     pub deleted: bool,
+}
+
+impl FolderSyncRecord {
+    /// Full hierarchical folder path (falling back to `[name]` for legacy flat records).
+    pub fn effective_path(&self) -> Vec<String> {
+        match &self.path {
+            Some(p) if !p.is_empty() => p.clone(),
+            _ => vec![self.name.clone()],
+        }
+    }
+
+    /// Canonical sync key (`"Tech"` for top-level, `"Work\x1fNews"` for nested).
+    pub fn sync_key(&self) -> String {
+        crate::db::folder_path_key(&self.effective_path())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +108,10 @@ pub struct FeedSyncRecord {
     pub favicon_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_name: Option<String>,
+    /// Optional full hierarchical folder path for nested folder disambiguation.
+    /// `None` represents an ungrouped/top-level feed or a legacy flat record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<Vec<String>>,
     #[serde(default = "default_source_type")]
     pub source_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +125,22 @@ pub struct FeedSyncRecord {
     pub updated_at: String,
     #[serde(default)]
     pub deleted: bool,
+}
+
+impl FeedSyncRecord {
+    /// Full hierarchical folder path (falling back to `[folder_name]` for legacy flat records).
+    pub fn effective_folder_path(&self) -> Option<Vec<String>> {
+        if let Some(p) = &self.folder_path {
+            if !p.is_empty() {
+                return Some(p.clone());
+            }
+        }
+        self.folder_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| vec![n.to_string()])
+    }
 }
 
 fn default_source_type() -> String {
