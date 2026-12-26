@@ -6,6 +6,7 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorCode, errorText } from "../lib/errors";
+import { flattenFoldersWithPath } from "../lib/folderTree";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import type {
@@ -1644,11 +1645,13 @@ export default function AddFeedDialog({
               }
             >
               <option value="">{t("addFeed.noFolder")}</option>
-              {(folders.data ?? []).map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
+              {flattenFoldersWithPath(folders.data ?? []).map(
+                ({ folder: f, pathLabel }) => (
+                  <option key={f.id} value={f.id}>
+                    {pathLabel}
+                  </option>
+                ),
+              )}
             </select>
           ) : (
             <span />

@@ -7,6 +7,7 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { errorText } from "../lib/errors";
+import { flattenFoldersWithPath } from "../lib/folderTree";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import type {
@@ -81,10 +82,21 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   const isCustomScript = feed.sourceType === "custom_script";
 
   const [url, setUrl] = useState(feed.feedUrl);
+  const [folderId, setFolderId] = useState<number | null>(
+    feed.folderId ?? null,
+  );
   const [autoTranslate, setAutoTranslate] = useState(feed.autoTranslate);
   const [openMode, setOpenMode] = useState<OpenModeChoice>(
     (feed.openMode as OpenModeChoice | null) ?? "default",
   );
+  const foldersQuery = useQuery({
+    queryKey: ["folders"],
+    queryFn: () =>
+      typeof api.listFolders === "function"
+        ? api.listFolders()
+        : Promise.resolve([]),
+  });
+  const flatFolders = flattenFoldersWithPath(foldersQuery.data ?? []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -357,6 +369,10 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
       }
       if (scriptConfigChanged) {
         await api.updateCustomScriptConfig(feed.id, currentScriptConfig);
+        applied = "some";
+      }
+      if (folderId !== (feed.folderId ?? null)) {
+        await api.moveFeed(feed.id, folderId);
         applied = "some";
       }
       if (autoTranslateChanged) {
@@ -704,6 +720,37 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
         <p className="modal-hint" style={{ marginTop: 2 }}>
           {t("settings.subscriptions.autoTranslateDesc")}
         </p>
+
+        {/* Folder assignment — shows full hierarchical path for nested folders. */}
+        {flatFolders.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              marginTop: 10,
+            }}
+          >
+            <label htmlFor="editfeed-folder">{t("editFeed.folderLabel")}</label>
+            <select
+              id="editfeed-folder"
+              className="s-select"
+              value={folderId ?? ""}
+              disabled={saving}
+              onChange={(e) =>
+                setFolderId(e.target.value ? Number(e.target.value) : null)
+              }
+            >
+              <option value="">{t("addFeed.noFolder")}</option>
+              {flatFolders.map(({ folder, pathLabel }) => (
+                <option key={folder.id} value={folder.id}>
+                  {pathLabel}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Per-feed open mode: how this feed's articles open in the reader. */}
         <div

@@ -182,10 +182,13 @@ pub struct Folder {
     pub id: i64,
     pub name: String,
     pub position: i64,
-    /// Unread articles across every feed in this folder — including the
-    /// hidden `ai_dedup` virtual source — computed directly in
-    /// `db::list_folders`'s SQL so the sidebar keeps counting merged
-    /// digests that live in a source `list_feeds` never shows.
+    /// Optional parent folder ID for nested folder hierarchies (`None` = top-level).
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    /// Unread articles across every feed in this folder and its descendants —
+    /// including the hidden `ai_dedup` virtual source — computed directly in
+    /// `db::list_folders` so the sidebar keeps counting merged digests that
+    /// live in a source `list_feeds` never shows.
     #[serde(default)]
     pub unread_count: i64,
 }

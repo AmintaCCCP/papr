@@ -75,10 +75,26 @@ pub async fn list_folders(state: State<'_, AppState>) -> AppResult<Vec<Folder>> 
 }
 
 #[tauri::command]
-pub async fn create_folder(state: State<'_, AppState>, name: String) -> AppResult<i64> {
+pub async fn create_folder(
+    state: State<'_, AppState>,
+    name: String,
+    parent_id: Option<i64>,
+) -> AppResult<i64> {
     state
         .db
-        .write(move |conn| db::create_folder(conn, &name))
+        .write(move |conn| db::create_folder_with_parent(conn, &name, parent_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn move_folder(
+    state: State<'_, AppState>,
+    id: i64,
+    parent_id: Option<i64>,
+) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::move_folder(conn, id, parent_id))
         .await
 }
 
@@ -3820,10 +3836,7 @@ pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
                     if db::find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
                         continue;
                     }
-                    let folder_id = match &feed.folder {
-                        Some(name) => Some(db::folder_id_by_name(&tx, name)?),
-                        None => None,
-                    };
+                    let folder_id = db::folder_id_by_path(&tx, &feed.folder_path)?;
                     let source_type = parse::detect_source_type(&feed.feed_url);
                     db::insert_feed(
                         &tx,
@@ -3853,8 +3866,11 @@ pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
 
 #[tauri::command]
 pub async fn export_opml(state: State<'_, AppState>) -> AppResult<String> {
-    let feeds = state.db.read(db::feeds_for_export).await?;
-    opml::build(&feeds)
+    let (folders, feeds) = state
+        .db
+        .read(|conn| AppResult::Ok((db::list_folders(conn)?, db::feeds_for_nested_export(conn)?)))
+        .await?;
+    opml::build_nested(&folders, &feeds)
 }
 
 // ─────────────────────────── Folo lists ───────────────────────────

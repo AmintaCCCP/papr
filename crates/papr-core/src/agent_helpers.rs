@@ -117,13 +117,16 @@ pub fn count_articles(
             format!("SELECT count(*) FROM articles WHERE feed_id = ?1{unread}"),
             Some(*id),
         ),
-        ArticleQuery::Folder(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE feed_id IN \
-                 (SELECT id FROM feeds WHERE folder_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
+        ArticleQuery::Folder(id) => {
+            let cte = db::folder_subtree_cte_sql("?1");
+            (
+                format!(
+                    "SELECT count(*) FROM articles WHERE feed_id IN \
+                     (SELECT id FROM feeds WHERE folder_id IN ({cte})){unread}"
+                ),
+                Some(*id),
+            )
+        }
         ArticleQuery::Tag(id) => (
             format!(
                 "SELECT count(*) FROM articles WHERE id IN \
@@ -362,5 +365,85 @@ mod tests {
         .unwrap()
         .is_none());
         assert_eq!(count_articles(&conn, &ArticleQuery::All, true).unwrap(), 1);
+    }
+
+    #[test]
+    fn count_articles_for_folder_includes_descendants() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = db::open(tmp.path()).unwrap();
+        let root = db::create_folder_with_parent(&conn, "Tech", None).unwrap();
+        let child = db::create_folder_with_parent(&conn, "Rust", Some(root)).unwrap();
+        let other = db::create_folder_with_parent(&conn, "Other", None).unwrap();
+
+        let f_root = db::insert_feed(
+            &conn,
+            "https://root.example/rss",
+            None,
+            "Root",
+            None,
+            SourceType::Rss,
+            Some(root),
+        )
+        .unwrap();
+        let f_child = db::insert_feed(
+            &conn,
+            "https://child.example/rss",
+            None,
+            "Child",
+            None,
+            SourceType::Rss,
+            Some(child),
+        )
+        .unwrap();
+        let f_other = db::insert_feed(
+            &conn,
+            "https://other.example/rss",
+            None,
+            "Other",
+            None,
+            SourceType::Rss,
+            Some(other),
+        )
+        .unwrap();
+
+        for (fid, guid, is_read) in [
+            (f_root, "r1", 0),
+            (f_child, "c1", 0),
+            (f_child, "c2", 1),
+            (f_other, "o1", 0),
+        ] {
+            db::upsert_article(
+                &conn,
+                fid,
+                &NewArticle {
+                    guid: guid.into(),
+                    title: guid.into(),
+                    ..Default::default()
+                },
+                false,
+                &[],
+            )
+            .unwrap();
+            if is_read == 1 {
+                conn.execute(
+                    "UPDATE articles SET is_read = 1 WHERE feed_id = ?1 AND guid = ?2",
+                    params![fid, guid],
+                )
+                .unwrap();
+            }
+        }
+
+        assert_eq!(
+            count_articles(&conn, &ArticleQuery::Folder(root), false).unwrap(),
+            3
+        );
+        assert_eq!(
+            count_articles(&conn, &ArticleQuery::Folder(root), true).unwrap(),
+            2
+        );
+        assert_eq!(
+            count_articles(&conn, &ArticleQuery::Folder(child), false).unwrap(),
+            2
+        );
     }
 }

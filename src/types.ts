@@ -334,10 +334,13 @@ export interface Folder {
   id: number;
   name: string;
   position: number;
-  /** Computed by `list_folders` in SQL across every feed in the folder —
-   *  including the hidden `ai_dedup` virtual sources, whose unread merged
-   *  articles would otherwise vanish from the sidebar badge. Optional for
-   *  backward compatibility with cached fixtures. */
+  /** Optional parent folder ID for nested folder hierarchies (`null` = top-level).
+   *  Optional for backward compatibility with cached/test fixtures. */
+  parentId?: number | null;
+  /** Computed by `list_folders` in SQL/Rust across every feed in this folder
+   *  and all descendant folders — including the hidden `ai_dedup` virtual
+   *  sources, whose unread merged articles would otherwise vanish from the
+   *  sidebar badge. Optional for backward compatibility with cached fixtures. */
   unreadCount?: number;
 }
 

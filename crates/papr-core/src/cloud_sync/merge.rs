@@ -91,7 +91,7 @@ pub fn merge_subscriptions(
     for rec in local.into_iter().chain(remote) {
         match rec {
             SubscriptionRecord::Folder(f) => {
-                let key = f.name.clone();
+                let key = f.sync_key();
                 upsert_tombstoned(&mut folders, key, f, |r| &r.updated_at, |r| r.deleted);
             }
             SubscriptionRecord::Feed(f) => {
@@ -233,6 +233,7 @@ mod tests {
     fn folder(pos: i64, ts: &str, deleted: bool) -> SubscriptionRecord {
         SubscriptionRecord::Folder(FolderSyncRecord {
             name: "Tech".to_string(),
+            path: None,
             position: pos,
             updated_at: ts.to_string(),
             deleted,
