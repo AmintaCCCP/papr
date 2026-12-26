@@ -813,4 +813,118 @@ describe("Mobile PWA accessibility primitives", () => {
       /\.article-list\s*\{[^}]*scroll-padding-bottom:/,
     );
   });
+
+  it("meets WCAG AA (>= 4.5:1) contrast for light and dark --text-faint tokens on elevated surfaces", () => {
+    const parseHex = (hex: string): [number, number, number] => {
+      const normalized = hex.trim().replace(/^#/, "");
+      return [
+        Number.parseInt(normalized.slice(0, 2), 16),
+        Number.parseInt(normalized.slice(2, 4), 16),
+        Number.parseInt(normalized.slice(4, 6), 16),
+      ];
+    };
+    const luminance = (hex: string): number => {
+      const [r, g, b] = parseHex(hex).map((c) => {
+        const s = c / 255;
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrastRatio = (fg: string, bg: string): number => {
+      const l1 = luminance(fg);
+      const l2 = luminance(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const lightBlock = STYLES_CSS.match(/:root\s*\{([^}]*)\}/)?.[1] ?? "";
+    const darkBlock =
+      STYLES_CSS.match(
+        /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    const readVar = (block: string, name: string): string => {
+      const m = block.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
+      if (!m) throw new Error(`Missing token ${name}`);
+      return m[1];
+    };
+
+    const lightTextFaint = readVar(lightBlock, "--text-faint");
+    const lightBgElevated = readVar(lightBlock, "--bg-elevated");
+    const lightBgSurface = readVar(lightBlock, "--bg-surface");
+    const lightBg = readVar(lightBlock, "--bg");
+    expect(
+      contrastRatio(lightTextFaint, lightBgElevated),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(lightTextFaint, lightBgSurface),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(lightTextFaint, lightBg)).toBeGreaterThanOrEqual(4.5);
+
+    const darkTextFaint = readVar(darkBlock, "--text-faint");
+    const darkBgElevated = readVar(darkBlock, "--bg-elevated");
+    const darkBgSurface = readVar(darkBlock, "--bg-surface");
+    const darkBg = readVar(darkBlock, "--bg");
+    expect(contrastRatio(darkTextFaint, darkBgElevated)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(darkTextFaint, darkBgSurface)).toBeGreaterThanOrEqual(
+      4.5,
+    );
+    expect(contrastRatio(darkTextFaint, darkBg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("provides <main> landmarks across all four views, hides inactive views, and maintains continuous h1 -> h2 -> h3 heading hierarchy", async () => {
+    await bootMobileApp();
+
+    // Every primary view exposes a <main> landmark.
+    for (const viewId of [
+      "list-view",
+      "briefing-view",
+      "highlights-view",
+      "reader-view",
+    ]) {
+      const view = document.getElementById(viewId);
+      expect(view).not.toBeNull();
+      expect(view?.querySelectorAll("main")).toHaveLength(1);
+    }
+
+    // Inactive off-screen views are hidden via CSS visibility so they don't expose conflicting <main> landmarks.
+    expect(STYLES_CSS).toMatch(/#reader-view\s*\{[^}]*visibility:\s*hidden;/);
+    expect(STYLES_CSS).toMatch(
+      /#reader-view\.active\s*\{[^}]*visibility:\s*visible;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.briefing-view\s*\{[^}]*visibility:\s*hidden;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.briefing-view\.active\s*\{[^}]*visibility:\s*visible;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.highlights-view\s*\{[^}]*visibility:\s*hidden;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.highlights-view\.active\s*\{[^}]*visibility:\s*visible;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.app-shell:has\(>\s*\.view:not\(#list-view\)\.active\)\s*>\s*#list-view\s*\{[^}]*visibility:\s*hidden;/,
+    );
+
+    // Semantic heading hierarchy in #list-view: h1 -> h2 -> h3 (no skipped levels).
+    const listView = document.getElementById("list-view") as HTMLElement;
+    const listHeadings = Array.from(
+      listView.querySelectorAll("h1, h2, h3, h4, h5, h6"),
+    ).map((el) => Number(el.tagName.slice(1)));
+    expect(listHeadings[0]).toBe(1);
+    expect(listHeadings[1]).toBe(2);
+    expect(listHeadings.slice(2)).toContain(3);
+    for (let i = 1; i < listHeadings.length; i += 1) {
+      expect(listHeadings[i] - listHeadings[i - 1]).toBeLessThanOrEqual(1);
+    }
+
+    // Top-bar semantic <h1> in #briefing-view and #highlights-view.
+    expect(document.getElementById("briefing-head-title")?.tagName).toBe("H1");
+    expect(document.getElementById("highlights-head-title")?.tagName).toBe(
+      "H1",
+    );
+    expect(STYLES_CSS).toMatch(/\.reader-feed-name\s*\{[^}]*margin:\s*0;/);
+  });
 });

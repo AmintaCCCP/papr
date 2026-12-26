@@ -6,7 +6,7 @@
   --bg-surface: #f7f3eb;
   --text: #1a1816;
   --text-muted: #6f6a61;
-  --text-faint: #736e65;
+  --text-faint: #706b62;
   --border: rgba(20, 18, 16, 0.09);
   --border-strong: rgba(20, 18, 16, 0.14);
   --control-border: rgba(31, 29, 26, 0.5);
@@ -166,6 +166,18 @@ body {
   display: none !important;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Pin the shell edge-to-edge across the viewport. On iOS with
    `viewport-fit=cover` + `apple-mobile-web-app-status-bar-style=black-translucent`
    in standalone PWA mode, WebKit sizes `100%` and `100dvh` to `screen.height - safe-area-top`,
@@ -224,13 +236,31 @@ html.is-standalone .app-shell {
   z-index: 1;
 }
 
+.app-shell:has(> .view:not(#list-view).active) > #list-view {
+  visibility: hidden;
+  transition: visibility 0s linear 0.24s;
+}
+
 #reader-view {
   z-index: 4;
+  visibility: hidden;
   transform: translateX(100%);
+  transition:
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.24s;
 }
 
 #reader-view.active {
+  visibility: visible;
   transform: translateX(0);
+  transition:
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
+
+.app-shell:has(> #reader-view.active) > #briefing-view,
+.app-shell:has(> #reader-view.active) > #highlights-view {
+  visibility: hidden;
 }
 
 /* ── Top Bar (Dynamic Island & Notch safe area) ── */
@@ -245,6 +275,13 @@ html.is-standalone .app-shell {
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   min-height: calc(56px + var(--safe-top));
+}
+
+.top-title-heading {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  display: flex;
 }
 
 .top-title-btn {
@@ -376,6 +413,13 @@ html.is-standalone .app-shell {
 }
 
 /* ── Article List ── */
+.list-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .article-list {
   flex: 1;
   min-height: 0;
@@ -720,6 +764,7 @@ html.is-standalone .app-shell {
 .reader-feed-name {
   flex: 1;
   min-width: 0;
+  margin: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--text-muted);
@@ -1483,12 +1528,26 @@ html.is-standalone .app-shell {
 /* ── AI Briefing ── */
 .briefing-view {
   z-index: 3;
+  visibility: hidden;
   transform: translateX(100%);
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.24s;
 }
 
 .briefing-view.active {
+  visibility: visible;
   transform: translateX(0);
+  transition:
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
+
+.briefing-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .briefing-controls {
@@ -1667,12 +1726,19 @@ html.is-standalone .app-shell {
 /* ── Highlights View (Read-only) ── */
 .highlights-view {
   z-index: 3;
+  visibility: hidden;
   transform: translateX(100%);
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0.24s;
 }
 
 .highlights-view.active {
+  visibility: visible;
   transform: translateX(0);
+  transition:
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
 }
 
 .highlights-list {
