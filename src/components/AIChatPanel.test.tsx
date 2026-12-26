@@ -1213,10 +1213,14 @@ describe("AIChatPanel (Global)", () => {
       ).toHaveLength(0);
       first.unmount();
 
-      vi.spyOn(localStorage, "getItem").mockImplementation(() => {
+      const storageTarget =
+        typeof Storage !== "undefined" && localStorage instanceof Storage
+          ? Storage.prototype
+          : localStorage;
+      vi.spyOn(storageTarget, "getItem").mockImplementation(() => {
         throw new Error("SecurityError");
       });
-      vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      vi.spyOn(storageTarget, "setItem").mockImplementation(() => {
         throw new Error("QuotaExceededError");
       });
 
