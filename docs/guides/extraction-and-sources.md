@@ -24,7 +24,12 @@ flowchart TB
         MATCH -->|"GitHub"| GH["/{owner} → .atom<br/>/{owner}/{repo}[/releases|/tags|/commits[/branch]] → .atom<br/>（自动过滤保留路径）"]
         MATCH -->|"ArXiv"| ARX["arxiv.org/list/{cat}[/recent|/new]<br/>→ rss.arxiv.org/rss/{cat}"]
         MATCH -->|"Bilibili"| BILI["space.bilibili.com/{uid}[/video|/dynamic]<br/>m.bilibili.com/space/{uid}<br/>→ rsshub:///bilibili/user/{type}/{uid}"]
-        MATCH -->|"YouTube / Reddit / Mastodon"| OTHER["频道/播放列表 · Subreddit .rss<br/>· ActivityPub 校验"]
+        MATCH -->|"YouTube / Reddit / Mastodon / 小宇宙"| OTHER["频道/播放列表 · Subreddit .rss<br/>· ActivityPub 校验 · 小宇宙播客 RSS 发现"]
+    end
+
+    subgraph PlatformFetch["平台专项抓取与登录联动（youtube.rs / xiaohongshu.rs / platform_auth.rs）"]
+        YT["YouTube InnerTube 多客户端字幕<br/>PO-Token 过滤 · 原声音轨优先 · HlsBudget 护栏<br/>yt-signin 零 IPC 登录窗 + SAPISIDHASH"]
+        XHS["小红书低频抖动节流 + Playwright/Patchright 回退<br/>XhsCircuitBreaker 持久熔断（15m-6h + 半开探针）<br/>xhs-signin 零 IPC 登录窗"]
     end
 
     subgraph Extraction["全文提取流水线（extraction/mod.rs + commands.rs）"]
@@ -52,7 +57,7 @@ flowchart TB
 | **Stage 2** | `metadata::extract_metadata` | 从 OpenGraph、Twitter Card、JSON-LD 及语义标签中抽取结构化标题、作者、发布时间与封面图 |
 | **Stage 3** | `discussions::try_extract_discussion` | 专门识别论坛与技术讨论串（如楼层/评论树结构）；若命中则直接输出保真讨论排版，避免被传统文章算法误删回复 |
 | **Stage 4** | `academic` + `dom_smoothie::Readability` | 先执行 `academic::extract_footnotes` 与 `academic::normalize_math_html`（保护 KaTeX/MathML/LaTeX 公式），再经 `dom_smoothie::Readability` 提取主正文，最后通过 `academic::reattach_missing_footnotes` 回挂可能被裁掉的学术脚注 |
-| **Stage 5** | `sanitize::sanitize` | 执行严格 HTML 白名单净化，剥离脚本、危险事件属性与跟踪像素，强制 HTTP(S) 链接白名单（PR #228）并对改写后的 HTML 执行二次净化（PR #226）；支持**安全内嵌 SVG 矢量图与 MathJax/KaTeX SVG 公式渲染**（PR #248），对 `<svg>` 内 `id`/`url(#...)`/`href` 实施命名空间隔离与桌面/移动端响应式尺寸约束 |
+| **Stage 5** | `sanitize::sanitize` | 执行严格 HTML 白名单净化，剥离脚本、危险事件属性与跟踪像素，强制 HTTP(S) 链接白名单（PR #228）并对规则改写后的 HTML 执行二次净化（PR #226）；支持**安全内嵌 SVG 矢量图与 MathJax/KaTeX SVG 公式渲染**（PR #248）：通过 `SVG_TAGS` 白名单放行安全矢量标签、由 `EXTRA_CLEAN_CONTENT_TAGS` 整树剥离危险标签（如 `foreignObject`/`animate`/`handler`/`iframe`/`object`/`embed` 等），并经 `sanitize_svg_dom` 保留本地 `#id` 片段引用同时施加唯一命名空间前缀（`papr-svg-{n}-`） |
 
 ### 3.1 桌面端自动回退与手动深度提取
 
@@ -86,15 +91,15 @@ flowchart TB
 - **InnerTube 多客户端与 PO-Token 过滤（`crates/papr-core/src/youtube.rs`）**：按顺序调度多套 InnerTube 客户端提取视频字幕，自动过滤需要 PO-Token 的受限轨道，优先选择视频原声音轨（避免误抓自动配音轨道），并在遇到 HLS-VTT 分片字幕时受 **`HlsBudget`** 预算护栏控制执行有界重试。
 - **登录态 `SAPISIDHASH` 与 `yt-signin` 窗口（`src-tauri/src/platform_auth.rs`）**：用户可通过独立零 IPC 权限的 `yt-signin` 持久化窗口登录 YouTube；认证抓取时仅向固定 InnerTube 端点发送 `Authorization: SAPISIDHASH` 与严格限定域名（`youtube.com` / `www.youtube.com` / `m.youtube.com`）的会话 Cookie，并使用独立无共享 Cookie Jar 的 HTTP 客户端（`build_client_no_cookies`），准确区分登录失效（`youtubeAuthInvalid`）与私密/会员视频不可播放（`youtubeUnplayable`）。
 
-### 5.2 小红书 Bun + Patchright 运行时与自主熔断器（PR #242）
+### 5.2 小红书反风控、Playwright 回退与持久熔断器（PR #242）
 
-- **浏览器运行时与节流**：小红书解析器（`crates/papr-core/src/ingestion/parsers/xiaohongshu.rs`）基于受管 Bun + **Patchright**（Chromium）运行，统一使用一致的桌面浏览器 UA，应用代理配置并内置严格节流（列表抓取间隔 **`FEED_THROTTLE_MS = 4500ms`**、详情抓取间隔 **`DETAIL_THROTTLE_MS = 3500ms`**、单次超时 **`BROWSER_FETCH_TIMEOUT = 45s`**，单轮详情上限 `maxDetailsPerRefresh` 钳制在 `0..=10`）。
+- **低频抖动节流与 Playwright / Patchright 浏览器回退**：小红书解析器（`crates/papr-core/src/ingestion/parsers/xiaohongshu.rs`）支持受管 Bun + **Patchright**（Playwright 兼容 Chromium 运行时）浏览器回退，统一使用一致的桌面浏览器 UA，应用代理配置并内置低频 ±50% 抖动节流（列表抓取基准间隔 **`FEED_THROTTLE_MS = 4500ms`**、详情抓取基准间隔 **`DETAIL_THROTTLE_MS = 3500ms`**、单次超时 **`BROWSER_FETCH_TIMEOUT = 45s`**，单轮详情上限 `maxDetailsPerRefresh` 钳制在 `0..=10`）。
 - **持久化登录窗与 `XhsCircuitBreaker` 熔断器**：支持通过零 IPC 权限的 **`xhs-signin`** 持久化 Cookie 窗口完成登录；当检测到风控验证页或封禁信号时，`XhsCircuitBreaker` 自动熔断，执行 **15 分钟至 6 小时指数退避冷却** 与单次半开探测（half-open probe），熔断期间自动跳过调度周期并在恢复后重置失败计数与退避状态。
 
 ### 5.3 抓取协议与子进程安全边界（PR #226 / PR #228 / PR #249）
 
 - **HTTP 重定向状态码边界（PR #249）**：`fetch.rs` 仅对标准重定向状态码 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 跳转，避免将 `304 Not Modified` 或其他非重定向 `3xx` 响应误报为 `Redirect missing Location header`。
-- **HTTP(S) 链接白名单与 RSSHub 环境变量过滤（PR #226 / PR #228）**：全摄取与打开链路仅允许 `http://` / `https://` 协议；本地 RSSHub 子进程严格按白名单透传环境变量，禁止把宿主无关敏感变量暴露给子进程。
+- **HTTP(S) 链接白名单、规则二次清洗与 RSSHub 危险环境变量过滤（PR #226 / PR #228）**：全摄取与打开链路仅允许 `http://` / `https://` 协议；规则改写 HTML 后强制重新经过 `sanitize` 二次清洗；本地 RSSHub 子进程通过**危险环境变量前缀与敏感键黑名单**（`DISALLOWED_ENV_KEY_PREFIXES`：`LD_`、`DYLD_`、`BUN_`、`PLAYWRIGHT_`、`OPENSSL_` 以及 `DISALLOWED_ENV_KEYS` 如 `NODE_OPTIONS`/`NODE_TLS_REJECT_UNAUTHORIZED`/`PATH`/`PORT` 等）拒绝高危系统、运行时与代理键注入。
 
 ---
 
