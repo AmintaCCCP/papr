@@ -90,6 +90,7 @@ mod translate;
 mod tray;
 mod triage_criteria_commands;
 mod web_server;
+mod wiki_commands;
 mod yt_embed;
 
 use ingestion::discovery::{self, DeepLink};
@@ -738,6 +739,15 @@ pub fn run() {
             platform_auth::clear_platform_auth,
             platform_auth::reset_platform_circuit_breaker,
             platform_auth::sync_platform_cookies,
+            // Local Vault Wiki compile & approval workflow
+            wiki_commands::wiki_pick_vault_folder,
+            wiki_commands::wiki_scan_vault,
+            wiki_commands::wiki_list_drafts,
+            wiki_commands::wiki_save_draft,
+            wiki_commands::wiki_delete_draft,
+            wiki_commands::wiki_compile_highlights,
+            wiki_commands::wiki_preview_merge,
+            wiki_commands::wiki_approve_batch,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

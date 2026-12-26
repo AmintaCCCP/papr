@@ -29,6 +29,7 @@ import type { HighlightWithArticle, ReviewRating } from "../types";
 import Icon from "./Icon";
 import QuotePosterModal from "./QuotePosterModal";
 import { ListSkeleton, StateView } from "./StateView";
+import WikiCompileDialog from "./WikiCompileDialog";
 
 type GroupMode = "recent" | "article" | "review";
 
@@ -128,6 +129,7 @@ export default function HighlightsView({ onToast }: Props) {
   const savingNoteIdsRef = useRef<Set<number>>(new Set());
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [wikiCompileOpen, setWikiCompileOpen] = useState(false);
   const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
   const [revealed, setRevealed] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
@@ -1024,6 +1026,24 @@ export default function HighlightsView({ onToast }: Props) {
               </>
             )}
           </span>
+          <button
+            type="button"
+            className="hl-wiki-compile-btn"
+            disabled={exportTargets.length === 0}
+            aria-label="编译高亮到知识库"
+            title={
+              obsidianVaultPath
+                ? `编译到 Wiki · ${obsidianVaultPath}`
+                : "编译高亮到知识库"
+            }
+            onClick={() => {
+              setExportOpen(false);
+              setWikiCompileOpen(true);
+            }}
+          >
+            <Icon name="sparkle" size={13} />
+            <span>编译到 Wiki</span>
+          </button>
           <div className="hl-export-wrap" ref={exportWrapRef}>
             <button
               type="button"
@@ -1647,6 +1667,14 @@ export default function HighlightsView({ onToast }: Props) {
         <QuotePosterModal
           input={posterInput}
           onClose={() => setPosterInput(null)}
+        />
+      )}
+      {wikiCompileOpen && (
+        <WikiCompileDialog
+          highlights={exportTargets}
+          initialVaultPath={obsidianVaultPath}
+          onClose={() => setWikiCompileOpen(false)}
+          onToast={onToast}
         />
       )}
     </section>
