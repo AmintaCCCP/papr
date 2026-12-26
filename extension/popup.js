@@ -197,6 +197,7 @@
     const emptyActions = document.getElementById("empty-actions");
     const reloadBtn = document.getElementById("reload-btn");
     const handoffHint = document.getElementById("handoff-hint");
+    const copyStatus = document.getElementById("copy-status");
     const subtitle = document.getElementById("subtitle");
 
     clearReloadWatcher();
@@ -204,6 +205,9 @@
     if (handoffHint) {
       handoffHint.hidden = true;
       handoffHint.textContent = "";
+    }
+    if (copyStatus) {
+      copyStatus.textContent = "";
     }
     empty.hidden = false;
     empty.dataset.state = kind;
@@ -368,6 +372,7 @@
     const list = document.getElementById("feeds");
     const empty = document.getElementById("empty");
     const handoffHint = document.getElementById("handoff-hint");
+    const copyStatus = document.getElementById("copy-status");
     const subtitle = document.getElementById("subtitle");
     list.textContent = "";
 
@@ -379,6 +384,9 @@
     if (handoffHint) {
       handoffHint.hidden = true;
       handoffHint.textContent = "";
+    }
+    if (copyStatus) {
+      copyStatus.textContent = "";
     }
     subtitle.textContent =
       feeds.length === 1
@@ -401,6 +409,7 @@
     const copyFailedLabel = t("copyUrlFailed", undefined, "Copy failed");
 
     for (const feed of feeds) {
+      const feedName = feed.title || feed.feedUrl;
       const li = document.createElement("li");
 
       const rowHead = document.createElement("div");
@@ -408,7 +417,7 @@
 
       const title = document.createElement("h2");
       title.className = "title";
-      title.textContent = feed.title || feed.feedUrl;
+      title.textContent = feedName;
       rowHead.appendChild(title);
 
       if (feed.kind && feed.kind !== "declared") {
@@ -430,8 +439,12 @@
       subBtn.type = "button";
       subBtn.className = "sub";
       subBtn.textContent = subscribeLabel;
+      subBtn.setAttribute("aria-label", `${subscribeLabel}: ${feedName}`);
       let sentTimer = 0;
       subBtn.addEventListener("click", () => {
+        if (subBtn.getAttribute("aria-disabled") === "true") {
+          return;
+        }
         const link = PaprDetect.buildSubscribeLink(feed.feedUrl);
         launchProtocolUrl(link);
         if (handoffHint) {
@@ -444,12 +457,12 @@
         label.textContent = sentLabel;
         subBtn.appendChild(label);
         subBtn.classList.add("is-sent");
-        subBtn.disabled = true;
+        subBtn.setAttribute("aria-disabled", "true");
         clearTimeout(sentTimer);
         sentTimer = setTimeout(() => {
           subBtn.classList.remove("is-sent");
           subBtn.textContent = subscribeLabel;
-          subBtn.disabled = false;
+          subBtn.removeAttribute("aria-disabled");
         }, SENT_RESET_MS);
       });
 
@@ -457,26 +470,41 @@
       copyBtn.type = "button";
       copyBtn.className = "copy";
       copyBtn.textContent = copyLabel;
+      copyBtn.setAttribute("aria-label", `${copyLabel}: ${feedName}`);
       let copyTimer = 0;
       copyBtn.addEventListener("click", () => {
         copyText(feed.feedUrl).then((ok) => {
           clearTimeout(copyTimer);
           if (!ok) {
+            const failStatus = `${copyFailedLabel}: ${feedName}`;
             copyBtn.classList.remove("is-copied");
             copyBtn.classList.add("is-error");
             copyBtn.textContent = copyFailedLabel;
+            if (copyStatus) {
+              copyStatus.textContent = failStatus;
+            }
             copyTimer = setTimeout(() => {
               copyBtn.classList.remove("is-error");
               copyBtn.textContent = copyLabel;
+              if (copyStatus && copyStatus.textContent === failStatus) {
+                copyStatus.textContent = "";
+              }
             }, COPIED_RESET_MS);
             return;
           }
+          const okStatus = `${copiedLabel}: ${feedName}`;
           copyBtn.classList.remove("is-error");
           copyBtn.textContent = copiedLabel;
           copyBtn.classList.add("is-copied");
+          if (copyStatus) {
+            copyStatus.textContent = okStatus;
+          }
           copyTimer = setTimeout(() => {
             copyBtn.classList.remove("is-copied");
             copyBtn.textContent = copyLabel;
+            if (copyStatus && copyStatus.textContent === okStatus) {
+              copyStatus.textContent = "";
+            }
           }, COPIED_RESET_MS);
         });
       });
