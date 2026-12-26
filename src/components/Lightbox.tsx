@@ -189,8 +189,6 @@ export default function Lightbox({
       isFullscreenRef.current;
     if (active) {
       exitFullscreenSafe();
-      isFullscreenRef.current = false;
-      setIsFullscreen(false);
       return;
     }
     onClose();

@@ -1,5 +1,6 @@
 export const AI_QUICK_PROMPTS_STORAGE_KEY = "papr-ai-quick-prompts-v1";
 export const MAX_QUICK_PROMPT_LENGTH = 500;
+export const MAX_QUICK_PROMPT_LABEL_LENGTH = 80;
 export const MAX_QUICK_PROMPTS = 20;
 
 export interface AiQuickPrompt {
@@ -36,6 +37,7 @@ export interface AiQuickPromptCopy {
   slashEmpty: string;
   customBadge: string;
   builtinBadge: string;
+  saveFailed: string;
   errors: Record<AddQuickPromptError, string>;
 }
 
@@ -79,6 +81,7 @@ export function loadAiQuickPrompts(): AiQuickPrompt[] {
   if (!Array.isArray(parsed)) return [];
 
   const seen = new Set<string>();
+  const seenIds = new Set<string>();
   const out: AiQuickPrompt[] = [];
   for (let idx = 0; idx < parsed.length; idx++) {
     if (out.length >= MAX_QUICK_PROMPTS) break;
@@ -91,11 +94,24 @@ export function loadAiQuickPrompts(): AiQuickPrompt[] {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const rawLabel = typeof rec.label === "string" ? rec.label.trim() : "";
-    const rawId =
+    const rawLabel =
+      typeof rec.label === "string"
+        ? rec.label.trim().slice(0, MAX_QUICK_PROMPT_LABEL_LENGTH).trim()
+        : "";
+    let id =
       typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `qp-${idx}`;
+    if (seenIds.has(id)) {
+      let suffix = 1;
+      let candidate = `qp-${idx}-${suffix}`;
+      while (seenIds.has(candidate)) {
+        suffix += 1;
+        candidate = `qp-${idx}-${suffix}`;
+      }
+      id = candidate;
+    }
+    seenIds.add(id);
     out.push({
-      id: rawId,
+      id,
       label: rawLabel || defaultLabelForPrompt(rawPrompt),
       prompt: rawPrompt,
     });
@@ -136,7 +152,10 @@ export function addAiQuickPrompt(
   if (existing.some((item) => normalizePromptKey(item.prompt) === key)) {
     return { ok: false, reason: "duplicate" };
   }
-  const rawLabel = (input.label ?? "").trim();
+  const rawLabel = (input.label ?? "")
+    .trim()
+    .slice(0, MAX_QUICK_PROMPT_LABEL_LENGTH)
+    .trim();
   const added: AiQuickPrompt = {
     id: createPromptId(),
     label: rawLabel || defaultLabelForPrompt(prompt),
@@ -231,6 +250,7 @@ export function getAiQuickPromptCopy(
       slashEmpty: "没有匹配的快捷提示词",
       customBadge: "自定义",
       builtinBadge: "内置",
+      saveFailed: "无法保存到本地存储，更改仅在当前会话有效",
       errors: {
         empty: "提示词内容不能为空",
         too_long: `提示词不能超过 ${MAX_QUICK_PROMPT_LENGTH} 个字符`,
@@ -256,6 +276,8 @@ export function getAiQuickPromptCopy(
       slashEmpty: "一致するプロンプトがありません",
       customBadge: "カスタム",
       builtinBadge: "標準",
+      saveFailed:
+        "ローカルストレージに保存できませんでした。変更はこのセッションのみ有効です",
       errors: {
         empty: "プロンプトを入力してください",
         too_long: `プロンプトは ${MAX_QUICK_PROMPT_LENGTH} 文字以内で入力してください`,
@@ -281,6 +303,8 @@ export function getAiQuickPromptCopy(
     slashEmpty: "No matching prompts",
     customBadge: "Custom",
     builtinBadge: "Built-in",
+    saveFailed:
+      "Could not save to local storage; changes apply to this session only",
     errors: {
       empty: "Prompt cannot be empty",
       too_long: `Prompt must be ${MAX_QUICK_PROMPT_LENGTH} characters or fewer`,

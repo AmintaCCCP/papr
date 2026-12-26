@@ -21,6 +21,10 @@ describe("Lightbox filmstrip & fullscreen", () => {
     document,
     "fullscreenEnabled",
   );
+  const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "scrollIntoView",
+  );
 
   let fullscreenEl: Element | null = null;
   let requestFullscreenMock: ReturnType<typeof vi.fn>;
@@ -29,6 +33,7 @@ describe("Lightbox filmstrip & fullscreen", () => {
   const installFullscreenMock = (options?: {
     supported?: boolean;
     rejectRequest?: boolean;
+    rejectExit?: boolean;
   }) => {
     const supported = options?.supported ?? true;
     fullscreenEl = null;
@@ -52,6 +57,9 @@ describe("Lightbox filmstrip & fullscreen", () => {
     });
 
     exitFullscreenMock = vi.fn(() => {
+      if (options?.rejectExit) {
+        return Promise.reject(new Error("Exit denied"));
+      }
       fullscreenEl = null;
       document.dispatchEvent(new Event("fullscreenchange"));
       return Promise.resolve();
@@ -99,6 +107,16 @@ describe("Lightbox filmstrip & fullscreen", () => {
     } else {
       // @ts-expect-error restoring test-defined property
       delete document.fullscreenEnabled;
+    }
+    if (originalScrollIntoViewDesc) {
+      Object.defineProperty(
+        HTMLElement.prototype,
+        "scrollIntoView",
+        originalScrollIntoViewDesc,
+      );
+    } else {
+      // @ts-expect-error restoring test-defined property
+      delete HTMLElement.prototype.scrollIntoView;
     }
   });
 
@@ -280,6 +298,33 @@ describe("Lightbox filmstrip & fullscreen", () => {
       );
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps fullscreen button synced with fullscreenchange when exitFullscreen rejects", async () => {
+    installFullscreenMock({ supported: true, rejectExit: true });
+    const onClose = vi.fn();
+    const { container } = render(
+      <Lightbox items={ITEMS} index={0} onClose={onClose} />,
+    );
+    const fsBtn = container.querySelector(
+      ".lightbox-fullscreen",
+    ) as HTMLButtonElement;
+
+    fireEvent.click(fsBtn);
+    expect(fullscreenEl).not.toBeNull();
+    expect(fsBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Escape attempts exitFullscreen(), which rejects without firing fullscreenchange.
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", cancelable: true }),
+      );
+    });
+    await Promise.resolve();
+    expect(exitFullscreenMock).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(fullscreenEl).not.toBeNull();
+    expect(fsBtn.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("exits fullscreen automatically on unmount if still active", () => {

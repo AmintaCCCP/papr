@@ -1,6 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
@@ -11,6 +19,7 @@ import {
   filterSlashPrompts,
   getAiQuickPromptCopy,
   loadAiQuickPrompts,
+  MAX_QUICK_PROMPT_LABEL_LENGTH,
   MAX_QUICK_PROMPT_LENGTH,
   MAX_QUICK_PROMPTS,
   removeAiQuickPrompt,
@@ -212,6 +221,8 @@ function AIChatPanel({
   const deltaBatcher = useStreamDeltaBatcher();
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const slashOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const slashListId = useId();
   const stickToBottomRef = useRef(true);
 
   // Auto-context tracks the currently open article, or the active timeline view
@@ -585,9 +596,17 @@ function AIChatPanel({
       ? Math.min(slashActiveIdx, slashOptions.length - 1)
       : 0;
 
+  useEffect(() => {
+    if (!slashOpen || !slashOptions || slashOptions.length === 0) return;
+    const el = slashOptionRefs.current[activeSlashIdx];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [slashOpen, slashOptions, activeSlashIdx]);
+
   const applySlashOption = useCallback((option: SlashPromptOption) => {
     setDraft(option.prompt);
-    setSlashDismissed(false);
+    setSlashDismissed(true);
     setSlashActiveIdx(0);
     setPromptsOpen(false);
     setPickerOpen(false);
@@ -605,17 +624,17 @@ function AIChatPanel({
       return;
     }
     setCustomPrompts(res.prompts);
-    saveAiQuickPrompts(res.prompts);
+    const saved = saveAiQuickPrompts(res.prompts);
     setNewPromptLabel("");
     setNewPromptText("");
-    setPromptError(null);
+    setPromptError(saved ? null : qpCopy.saveFailed);
   };
 
   const handleDeleteCustomPrompt = (id: string) => {
     const next = removeAiQuickPrompt(customPrompts, id);
     setCustomPrompts(next);
-    saveAiQuickPrompts(next);
-    setPromptError(null);
+    const saved = saveAiQuickPrompts(next);
+    setPromptError(saved ? null : qpCopy.saveFailed);
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1163,6 +1182,7 @@ function AIChatPanel({
               className="ai-prompts-input"
               aria-label={qpCopy.labelAria}
               placeholder={qpCopy.labelPlaceholder}
+              maxLength={MAX_QUICK_PROMPT_LABEL_LENGTH}
               value={newPromptLabel}
               onChange={(e) => {
                 setNewPromptLabel(e.target.value);
@@ -1212,7 +1232,7 @@ function AIChatPanel({
                     className="ai-prompts-use"
                     onClick={() => {
                       setDraft(item.prompt);
-                      setSlashDismissed(false);
+                      setSlashDismissed(true);
                       setPromptsOpen(false);
                       inputRef.current?.focus();
                     }}
@@ -1238,6 +1258,7 @@ function AIChatPanel({
 
       {slashOpen && slashOptions && (
         <div
+          id={slashListId}
           className="ai-slash-menu"
           role="listbox"
           aria-label={qpCopy.slashMenuLabel}
@@ -1253,6 +1274,10 @@ function AIChatPanel({
               slashOptions.map((opt, idx) => (
                 <button
                   key={opt.id}
+                  id={`${slashListId}-option-${idx}`}
+                  ref={(el) => {
+                    slashOptionRefs.current[idx] = el;
+                  }}
                   type="button"
                   role="option"
                   aria-selected={idx === activeSlashIdx}
@@ -1285,6 +1310,15 @@ function AIChatPanel({
           value={draft}
           placeholder={t("ai.placeholder")}
           aria-label={t("ai.placeholder")}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={slashOpen}
+          aria-controls={slashOpen ? slashListId : undefined}
+          aria-activedescendant={
+            slashOpen && slashOptions && slashOptions.length > 0
+              ? `${slashListId}-option-${activeSlashIdx}`
+              : undefined
+          }
           rows={1}
           onChange={(e) => {
             setDraft(e.target.value);

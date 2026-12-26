@@ -1213,10 +1213,10 @@ describe("AIChatPanel (Global)", () => {
       ).toHaveLength(0);
       first.unmount();
 
-      vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      vi.spyOn(localStorage, "getItem").mockImplementation(() => {
         throw new Error("SecurityError");
       });
-      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      vi.spyOn(localStorage, "setItem").mockImplementation(() => {
         throw new Error("QuotaExceededError");
       });
 
@@ -1240,6 +1240,141 @@ describe("AIChatPanel (Global)", () => {
           ) as HTMLButtonElement,
         ),
       ).not.toThrow();
+      expect(
+        second.container.querySelector(".ai-prompts-error")?.textContent,
+      ).toMatch(/local storage/i);
+
+      // Deleting when storage throws also surfaces the warning instead of silently dropping it
+      fireEvent.click(
+        second.container.querySelector(".ai-prompts-del") as HTMLButtonElement,
+      );
+      expect(
+        second.container.querySelector(".ai-prompts-error")?.textContent,
+      ).toMatch(/local storage/i);
+    });
+
+    it("deduplicates colliding IDs and caps label length on load", () => {
+      const longLabel = "L".repeat(120);
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify([
+          { id: "dup", label: longLabel, prompt: "First unique prompt" },
+          { id: "dup", label: "Second", prompt: "Second unique prompt" },
+          { id: "qp-3", label: "Explicit qp-3", prompt: "Third unique prompt" },
+          { label: "Auto qp-3", prompt: "Fourth unique prompt" },
+        ]),
+      );
+
+      const { container } = renderPanel(true);
+      fireEvent.click(
+        container.querySelector(".ai-prompts-btn") as HTMLButtonElement,
+      );
+      const rows = container.querySelectorAll(".ai-prompts-row");
+      expect(rows).toHaveLength(4);
+      expect(
+        rows[0].querySelector(".ai-prompts-row-label")?.textContent?.length,
+      ).toBe(80);
+      expect(
+        (container.querySelector(".ai-prompts-input") as HTMLInputElement)
+          .maxLength,
+      ).toBe(80);
+
+      // Deleting the first row removes only that row (no colliding id wipeout)
+      fireEvent.click(
+        rows[0].querySelector(".ai-prompts-del") as HTMLButtonElement,
+      );
+      expect(container.querySelectorAll(".ai-prompts-row")).toHaveLength(3);
+      const remaining = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+      expect(remaining).toHaveLength(3);
+      expect(new Set(remaining.map((r: { id: string }) => r.id)).size).toBe(3);
+    });
+
+    it("wires combobox ARIA attributes, scrolls active slash option into view, and keeps slash menu closed when inserting a /-prefixed prompt", () => {
+      const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        "scrollIntoView",
+      );
+      const scrollIntoViewMock = vi.fn();
+      HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify([
+            {
+              id: "slash-1",
+              label: "Slash Command Prompt",
+              prompt: "/summarize key points in bullets",
+            },
+            {
+              id: "slash-2",
+              label: "Second Prompt",
+              prompt: "Second prompt body",
+            },
+          ]),
+        );
+
+        const { container } = renderPanel(true);
+        const composer = container.querySelector(
+          ".ai-chat-composer textarea",
+        ) as HTMLTextAreaElement;
+
+        expect(composer.getAttribute("role")).toBe("combobox");
+        expect(composer.getAttribute("aria-expanded")).toBe("false");
+        expect(composer.getAttribute("aria-controls")).toBeNull();
+
+        fireEvent.change(composer, { target: { value: "/" } });
+        const listbox = container.querySelector(
+          ".ai-slash-menu",
+        ) as HTMLElement;
+        const options =
+          listbox.querySelectorAll<HTMLButtonElement>(".ai-slash-item");
+        expect(composer.getAttribute("aria-expanded")).toBe("true");
+        expect(composer.getAttribute("aria-controls")).toBe(listbox.id);
+        expect(composer.getAttribute("aria-activedescendant")).toBe(
+          options[0].id,
+        );
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "nearest" });
+
+        scrollIntoViewMock.mockClear();
+        fireEvent.keyDown(composer, { key: "ArrowDown" });
+        expect(composer.getAttribute("aria-activedescendant")).toBe(
+          options[1].id,
+        );
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "nearest" });
+
+        // Selecting a prompt that starts with `/` must NOT immediately reopen the slash menu
+        fireEvent.keyDown(composer, { key: "ArrowUp" });
+        fireEvent.keyDown(composer, { key: "Enter" });
+        expect(composer.value).toBe("/summarize key points in bullets");
+        expect(container.querySelector(".ai-slash-menu")).toBeNull();
+        expect(composer.getAttribute("aria-expanded")).toBe("false");
+
+        // Drawer button selection also keeps slash menu dismissed for /-prefixed prompts
+        fireEvent.click(
+          container.querySelector(".ai-prompts-btn") as HTMLButtonElement,
+        );
+        fireEvent.click(
+          container.querySelector(".ai-prompts-use") as HTMLButtonElement,
+        );
+        expect(composer.value).toBe("/summarize key points in bullets");
+        expect(container.querySelector(".ai-slash-menu")).toBeNull();
+
+        // Subsequent user edit re-enables slash menu matching
+        fireEvent.change(composer, { target: { value: "/sum" } });
+        expect(container.querySelector(".ai-slash-menu")).not.toBeNull();
+      } finally {
+        if (originalScrollIntoViewDesc) {
+          Object.defineProperty(
+            HTMLElement.prototype,
+            "scrollIntoView",
+            originalScrollIntoViewDesc,
+          );
+        } else {
+          // @ts-expect-error restoring test-defined property
+          delete HTMLElement.prototype.scrollIntoView;
+        }
+      }
     });
   });
 });
