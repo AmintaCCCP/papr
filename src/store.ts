@@ -312,7 +312,7 @@ export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-export function sanitizeCustomCss(raw: string): string {
+function sanitizeCustomCss(raw: string): string {
   return raw.replaceAll("\0", "");
 }
 

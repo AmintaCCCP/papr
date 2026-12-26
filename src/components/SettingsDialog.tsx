@@ -46,6 +46,7 @@ import {
   schemeStaticallyValid,
   WEBHOOK_METHODS,
 } from "../lib/integrations";
+import { renderQrSvgDataUrl } from "../lib/offlineQrCode";
 import { importOpmlFile } from "../lib/opml";
 import { registerOverlayEscape } from "../lib/overlay";
 import {
@@ -71,7 +72,6 @@ import {
   formatBytesCompact,
   getCloudAsrPreset,
 } from "../lib/podcastAsr";
-import { qrSvgDataUrl } from "../lib/qrcode";
 import {
   computeExpiresAt,
   formatRuleRemaining,
@@ -3666,7 +3666,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const qrDataUrl = useMemo(() => {
     if (!accessUrl) return "";
     try {
-      return qrSvgDataUrl(accessUrl, 156);
+      return renderQrSvgDataUrl(accessUrl, { size: 156 });
     } catch {
       return "";
     }

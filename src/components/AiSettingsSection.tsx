@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { saveTextFile } from "../lib/save";
@@ -112,16 +113,6 @@ function formatBytes(n: number): string {
   if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GB`;
   if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(0)} MB`;
   return `${n} B`;
-}
-
-function decodeBase64ToBlobUrl(audioBase64: string, mimeType: string): string {
-  const binary = atob(audioBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType || "audio/mpeg" });
-  return URL.createObjectURL(blob);
 }
 
 /** AI & Models — provider slots, Fast/Strong routing, budget and the usage

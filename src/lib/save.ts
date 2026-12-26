@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { bytesToBase64 } from "./base64";
 
 export interface ExportPdfResult {
   status: "saved" | "cancelled" | "print";
@@ -18,16 +19,6 @@ export function saveTextFile(
     filterName,
     extensions,
   });
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x2000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
 }
 
 /** Choose a destination in Rust and write binary bytes (e.g. a 2x PNG poster). */

@@ -19,7 +19,7 @@ interface Props {
   onClose: () => void;
 }
 
-export const SAVED_VIEW_ICONS: readonly IconName[] = [
+const SAVED_VIEW_ICONS: readonly IconName[] = [
   "sparkle",
   "layers",
   "book-open",

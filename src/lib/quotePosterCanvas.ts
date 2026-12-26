@@ -4,6 +4,8 @@
 // @fontsource/atkinson-hyperlegible) and pure 2D drawing primitives so
 // canvas export never triggers CORS tainting or network requests.
 
+import { base64ToBytes } from "./base64";
+
 export type PosterStyleGroup = "paper" | "ink" | "botanical" | "mono";
 
 export type PosterAspectRatio = "3:4" | "1:1" | "16:9";
@@ -884,10 +886,7 @@ export function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
     }
     // Fallback for test environments without toBlob
     const dataUrl = canvas.toDataURL("image/png");
-    const base64 = dataUrl.split(",")[1] ?? "";
-    const binary = atob(base64);
-    const arr = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
+    const arr = base64ToBytes(dataUrl.split(",")[1] ?? "");
     resolve(new Blob([arr], { type: "image/png" }));
   });
 }
@@ -901,11 +900,7 @@ export async function canvasToPngBytes(
     return new Uint8Array(await blob.arrayBuffer());
   }
   const dataUrl = canvas.toDataURL("image/png");
-  const base64 = dataUrl.split(",")[1] ?? "";
-  const binary = atob(base64);
-  const arr = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
-  return arr;
+  return base64ToBytes(dataUrl.split(",")[1] ?? "");
 }
 
 /** Build a clean default `.png` filename for a quote poster. */

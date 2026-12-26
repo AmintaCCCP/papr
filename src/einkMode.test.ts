@@ -6,7 +6,6 @@ import {
   clampEinkPercent,
   computeEinkOpticalVars,
   DEFAULT_EINK_STATE,
-  EINK_AMBIENT_PRESETS,
   EINK_STORAGE_KEY,
   initEinkMode,
   loadEinkState,
@@ -144,8 +143,7 @@ describe("einkMode state, clamping, persistence, and optical vars", () => {
   });
 
   it("supports all three ambient presets and keeps distinct paper grain opacities", () => {
-    expect(EINK_AMBIENT_PRESETS).toEqual(["window", "sunlight", "lamp"]);
-    for (const ambient of EINK_AMBIENT_PRESETS) {
+    for (const ambient of ["window", "sunlight", "lamp"] as const) {
       const vars = computeEinkOpticalVars({
         ...DEFAULT_EINK_STATE,
         enabled: true,

@@ -666,6 +666,18 @@ export function renderQrSvg(text: string, options: QrSvgOptions = {}): string {
 }
 
 /**
+ * Render an offline QR Code as a `data:image/svg+xml;charset=utf-8,...` Data URL
+ * suitable for `<img src={...}>`.
+ */
+export function renderQrSvgDataUrl(
+  text: string,
+  options?: QrSvgOptions,
+): string {
+  const svg = renderQrSvg(text, options);
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/**
  * Draw an offline QR Code directly onto a 2D Canvas context at `(x, y)` with
  * crisp pixel-snapped edges and zero rounded corners.
  */

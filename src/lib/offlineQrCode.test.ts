@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { drawQrToCanvas, generateQrMatrix, renderQrSvg } from "./offlineQrCode";
+import {
+  drawQrToCanvas,
+  generateQrMatrix,
+  renderQrSvg,
+  renderQrSvgDataUrl,
+} from "./offlineQrCode";
 
 function assertFinderPatternAt(
   modules: boolean[][],
@@ -466,5 +471,20 @@ describe("offlineQrCode", () => {
       expect(rw).toBeGreaterThanOrEqual(1);
       expect(rh).toBeGreaterThanOrEqual(1);
     }
+  });
+
+  it("renders a valid UTF-8 SVG data URL with custom options", () => {
+    const url = "http://192.168.1.42:8765/#token=test-token";
+    const options = { size: 156, fg: "#111111", bg: "#ffffff" };
+    const dataUrl = renderQrSvgDataUrl(url, options);
+    const prefix = "data:image/svg+xml;charset=utf-8,";
+
+    expect(dataUrl.startsWith(prefix)).toBe(true);
+    const decodedSvg = decodeURIComponent(dataUrl.slice(prefix.length));
+    expect(decodedSvg).toBe(renderQrSvg(url, options));
+    expect(decodedSvg).toContain('width="156"');
+    expect(decodedSvg).toContain('height="156"');
+    expect(decodedSvg).toContain('fill="#ffffff"');
+    expect(decodedSvg).toContain('fill="#111111"');
   });
 });

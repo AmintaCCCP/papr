@@ -14,7 +14,6 @@ import {
   type CuratedPalette,
   getThemePreset,
   isPalette,
-  normalizePalette,
   THEME_PRESETS,
 } from "./themes";
 
@@ -217,15 +216,13 @@ describe("Theme preset registry & backward compatibility", () => {
     expect(THEME_PRESETS.map((t) => t.id)).toEqual([...ALL_PALETTES]);
   });
 
-  it("validates and normalizes legacy/unknown palette strings safely to paper", () => {
+  it("validates palette strings and rejects unknown values", () => {
     for (const id of ALL_PALETTES) {
       expect(isPalette(id)).toBe(true);
-      expect(normalizePalette(id)).toBe(id);
     }
     expect(isPalette("unknown-theme")).toBe(false);
-    expect(normalizePalette("unknown-theme")).toBe("paper");
-    expect(normalizePalette(null)).toBe("paper");
-    expect(normalizePalette(undefined)).toBe("paper");
+    expect(isPalette(null)).toBe(false);
+    expect(isPalette(undefined)).toBe(false);
   });
 
   it("keeps Rust cold-start backing RGB values aligned with theme presets", () => {
