@@ -1,9 +1,10 @@
 # 精选阅读主题与 E-Ink 墨水屏模式指南（Themes & E-Ink）
 
-本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制，以及 300 PPI Carta 墨水屏阅读模式：
-1. **三套经典主题与五套精选阅读主题（Curated Themes）**（`src/themes.ts`）
+本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制、300 PPI Carta 墨水屏阅读模式、自定义 CSS 与排版无障碍能力：
+1. **三套经典主题与五套精选阅读主题（Curated Themes）**（`src/themes.ts`、`src/themePresets.css`）
 2. **macOS 原生窗口背板同步（`set_native_backing`）**（`src-tauri/src/backing.rs`）
-3. **E-Ink 墨水屏光学仿真模式与悬浮控制面板**（`src/einkMode.ts`、`src/components/EinkControlPopover.tsx`）
+3. **E-Ink 墨水屏光学仿真模式与悬浮控制面板**（`src/einkMode.ts`、`src/einkMode.css`、`src/components/EinkControlPopover.tsx`）
+4. **自定义 CSS 安全注入与字体选择器无障碍加固**（`src/store.ts`、`src/App.tsx`、`src/components/CustomFontPicker.tsx`）
 
 ---
 
@@ -36,7 +37,7 @@ flowchart LR
 
 ## 3. 经典主题与 5 套精选阅读主题（`src/themes.ts`）
 
-Papr 提供 **3 套经典主题**（`paper`、`frost`、`contrast`）以及 **5 套精选阅读主题（Curated Themes）**。每套主题通过 `ThemePreviewSwatch` 描述完整 8 维预览令牌（`floor`、`sidebar`、`list`、`reader`、`accent`、`ink`、`hair`、`layout`）：
+Papr 提供 **3 套经典主题**（`paper`、`frost`、`contrast`）以及 **5 套精选阅读主题（Curated Themes）**。每套主题通过 `ThemePreviewSwatch` 描述完整 8 维预览令牌（`floor`、`sidebar`、`list`、`reader`、`accent`、`ink`、`hair`、`layout`），并在 `:root` 预设预览色板与 `src/themePresets.css` 中保持严格同步（PR #231 加固），确保设置页缩略预览与真实阅读视图色彩一致：
 
 | 主题 ID | 布局风格（`layout`） | 排版特征 | 明暗倾向 | 适用阅读场景 |
 | --- | --- | --- | --- | --- |
@@ -100,12 +101,19 @@ DEFAULT_EINK_STATE = {
 - **总开关（Enable）**：一键开启或退出 E-Ink 光学层；
 - **环境光预设（Ambient Presets）**：在 `window` / `sunlight` / `lamp` 之间切换；
 - **前光亮度与色温滑块（`0..100`）**：实时驱动 `computeEinkOpticalVars` 无卡顿预览；
-- **哑光单色配图（Monochrome Images）**：开启后将文章插图转为柔和单色纸面反差；
+- **哑光单色配图（Monochrome Images）**：开启后将文章插图转为柔和单色纸面反差；`data-eink-mono-images` 与 `monoImages` 状态保持严格联动（PR #231），仅在 `enabled === true` 且 `monoImages === true` 时应用单色滤镜，关闭 E-Ink 模式或取消勾选时立即恢复原彩；
 - **重置（Reset）**：一键恢复至 `DEFAULT_EINK_STATE` 推荐值。
 
 ---
 
-## 5. 常见故障排查
+## 5. 自定义 CSS 注入与排版无障碍加固
+
+- **自定义 CSS 实时注入（PR #236）**：在「设置 → 外观」中可编写或导入 `.css` 文件，持久化于 `customCss` / `customCssEnabled` 键下，并通过 `<style id="papr-custom-css">` 动态注入页面。输入受 **`CUSTOM_CSS_MAX_BYTES = 262_144`（256 KiB UTF-8）** 体积上限与 `sanitizeCustomCss` NUL 字符（`\0`）净化保护；若误写样式导致界面异常，可在 URL 附加 **`?safeCss=1`** 绕过注入恢复设置。完整规则与排障见 [`docs/guides/shortcuts-and-translation.md`](shortcuts-and-translation.md)。
+- **系统字体选择器与无障碍门禁（PR #238 / PR #241）**：桌面端本机系统字体选择器 `CustomFontPicker` 补全了完整的 ARIA `combobox` / `listbox` 语义属性与键盘上下导航、回车选择及 Esc 关闭交互；同时前端 CI 已强制接入 `pnpm check:tokens` 与 `pnpm check:a11y-labels` 门禁，确保主题色板对比度、表单控件可访问名称与键盘可访问灯箱查看器持续合规。
+
+---
+
+## 6. 常见故障排查
 
 | 症状 | 常见原因 | 排查与解决方法 |
 | --- | --- | --- |

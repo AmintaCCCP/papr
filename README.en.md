@@ -57,7 +57,7 @@ There has never been more to read — and fewer calm places to read it. We are g
 | **Browser Extension** | Zero-permission feed detector for RSS/Atom/JSON, YouTube, Reddit, and Mastodon with one-click subscribe into Papr. |
 | **AI Clients & CLI** | Built-in MCP server and token-efficient `papr` CLI so Claude, Cursor, Codex, and other AI tools can search and read your feeds on demand. |
 
-**Gratefully inherited from upstream (v0.16.1 baseline), out of the box**: feeds & folders (OPML), Smart Views, auto-tagging, full-text extraction, inline AI summary / ask-the-article / digest, an audio player, FreshRSS / Miniflux / Google Reader sync, link-based dedup, a browser extension, and the agent-facing `papr-cli`. On top of that solid foundation, this fork adds substantial day-to-day upgrades — see [Core Experience](#core-experience) and [Fork vs Upstream](#fork-vs-upstream) below.
+**Gratefully inherited from upstream (v0.16.1 baseline), out of the box**: feeds & folders (OPML), basic Smart Views, auto-tagging, full-text extraction, inline AI summary / ask-the-article / digest, an audio player, FreshRSS / Miniflux / Google Reader sync, link-based dedup, a browser extension, and the agent-facing `papr-cli`. On top of that solid foundation, this fork adds substantial day-to-day upgrades (including a composable Smart Views Query DSL) — see [Core Experience](#core-experience) and [Fork vs Upstream](#fork-vs-upstream) below.
 
 ---
 
@@ -68,8 +68,9 @@ There has never been more to read — and fewer calm places to read it. We are g
 Great writing deserves a calm, comfortable page. Papr polishes typography, themes, and full-text extraction down to the finest detail:
 
 - **8 Built-in Visual Themes with Interactive Preview** — Alongside the 3 classic base themes (*Paper*, *Frost*, *Contrast*), explore **5 curated multi-dimensional theme presets** — **Ink Workbench**, **Frosted Bento**, **Broadsheet Print**, **Botanical Study**, and **Obsidian Nocturne** — each supporting light/dark modes with a live visual preview panel in Settings.
-- **Optional E-Ink Reading Mode** — Overlay a **300 PPI Carta paper texture & optical layer** without changing your main theme. Choose from **3 ambient lighting presets** (*Window*, *Sunlight*, *Desk Lamp*), fine-tune **frontlight brightness and cool-to-warm color temperature**, and optionally render images in **matte monochrome**.
-- **Tailored Typography & Bilingual Reading** — Adjust font size, line height, and reading width live, and pick any installed system font on desktop. Switch seamlessly between *Original*, *Bilingual*, and *Translation* (powered by keyless Google, Bing/Edge or DeepL, plus DeepSeek via an LLM provider), complete with syntax highlighting, math formulas, an article outline (TOC), and a reading progress bar.
+- **Optional E-Ink Reading Mode** — Overlay a **300 PPI Carta paper texture & optical layer** without changing your main theme. Choose from **3 ambient lighting presets** (*Window*, *Sunlight*, *Desk Lamp*), fine-tune **frontlight brightness and cool-to-warm color temperature**, and toggle hardened **matte monochrome images** with settings interaction guardrails.
+- **Tailored Typography, Safe Inline SVG/Math & Resilient Bilingual Reading** — Adjust font size, line height, and reading width live, and pick any installed system font on desktop. Safely render **inline SVG vector graphics and MathJax/KaTeX SVG math formulas** (with ID namespace isolation) on both desktop and mobile. Switch seamlessly between *Original*, *Bilingual*, and *Translation* powered by a **4-endpoint keyless auto-failover chain with per-endpoint cooldown circuit breakers** (dual Google mirrors, Bing/Edge, DeepL, plus LLM providers such as DeepSeek), complete with syntax highlighting, an article outline (TOC), a reading progress bar, and desktop accessibility hardening including a **keyboard-accessible lightbox viewer**.
+- **Custom Keyboard Shortcuts (WCAG 2.1.4) & Live Custom CSS** — Remap or individually disable 24 desktop actions with live key recording, cross-action conflict detection, and **WCAG 2.1.4 3-tier character-key modes** (`single` / `alt` / `off`); author or import `.css` stylesheets (up to `256 KiB`) with `?safeCss=1` safe recovery mode.
 - **Upgraded Full-Text Extraction** — Enhanced native extraction handles modern Streaming SSR pages, community discussion threads (Hacker News, Reddit, GitHub, X), and academic LaTeX & footnotes. For complex JS-heavy sites, you can opt into the local **`webxtract` fallback engine** in Settings.
 
 <table>
@@ -78,6 +79,10 @@ Great writing deserves a calm, comfortable page. Papr polishes typography, theme
     <td width="50%"><img src="assets/screenshot/eink-reading-mode.webp" alt="Standalone 300 PPI Carta E-Ink reading mode with ambient lighting and frontlight control popover" /></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="assets/screenshot/custom-shortcuts-css.webp" alt="Desktop Custom Keyboard Shortcuts settings with WCAG 2.1.4 single-character shortcut modes and live keybinding editor" width="840" />
+</p>
 
 ---
 
@@ -88,7 +93,7 @@ Go beyond text — listen, watch, and study in one unified workspace:
 - **Podcast Discovery, Chapters & Study Workspace** — Search Apple Podcasts, or paste an Apple Podcasts, Xiaoyuzhou, or Ximalaya link (or a direct RSS feed). Jump through structured RSS chapters, download episodes for offline listening, click timestamped transcripts to seek, toggle one-click bilingual subtitles, and generate AI **Episode Guides** and **Deep Read** study notes.
 - **Local & Cloud ASR Transcription** — Official `<podcast:transcript>` files are always used first. When a show lacks a transcript, transcribe on demand using **on-device local ASR** by default (audio never leaves your machine) or switch to cloud presets including Doubao, SiliconFlow, Groq, OpenAI, or custom endpoints.
 - **Read-Aloud & Cloud TTS** — Listen to any article with free built-in Web Speech read-aloud, or connect **Cloud TTS / Fish Audio** for natural, expressive narration with smooth loading feedback and reliable recovery.
-- **YouTube Watch & Read** — Automatically extracts video captions for full-text search and AI summaries, displays an inline click-to-seek transcript bar inside the reader, and docks a mini-player as you scroll.
+- **YouTube Watch & Read with Multi-Client Captions** — Automatically extracts video captions via **InnerTube multi-client failover, PO-Token filtering, original audio track selection, bounded HLS-VTT retries**, and optional authenticated **`SAPISIDHASH`** fetching for full-text search and AI summaries; displays an inline click-to-seek transcript bar inside the reader and docks a mini-player as you scroll.
 
 <p align="center">
   <img src="assets/screenshot/podcast-study.webp" alt="Podcast listen-and-read workspace with Episode Guide, Transcript, and Deep Read" width="840" />
@@ -101,9 +106,13 @@ Go beyond text — listen, watch, and study in one unified workspace:
 Let AI quiet the noise and merge duplicate coverage so your attention goes to the pieces that actually matter:
 
 - **Non-Destructive AI Triage** — Tailor scoring with **4-layer rating criteria** (*Base → Editable Reader Profile → Folder overrides → Feed overrides*) and **adaptive low-score revote** to prevent batch-scoring drift. Low-relevance articles are gently tucked into a review drawer — **never auto-deleted or auto-marked read** — with one-click Rescue, plus a docked bulk triage toolbar with undo.
-- **AI Daily & Spoken Briefings** — Generate structured 24-hour, 3-day, or 7-day briefings with clickable citations and one-click follow-up in the assistant. Set up recurring daily or weekly schedules (with missed-day backfill and Webhook / SMTP email delivery), or synthesize **spoken audio briefings (WAV)** to listen on the go.
-- **AI Dedup & Digest Management** — Automatically cluster and merge overlapping unread stories (including across languages) into one lossless read while marking originals read with full undo. Manage merged digests cleanly with **manual deletion, batch cleanup, and opt-in auto-retention policies** (starred, read-later, and highlighted digests are always protected).
-- **Topics, Semantic Search & Global AI Assistant** — Zero-LLM local Topic categorization with 14/30-day timelines, hybrid CJK + semantic search, a persistent AI Assistant sidebar with cross-library search, zero-key **Ollama** support, and monthly spend guardrails.
+- **AI Daily & Spoken Briefings** — Generate structured 24-hour, 3-day, or 7-day briefings with clickable citations and one-click follow-up in the assistant. The upgraded briefing engine adds **4 domain processing profiles** (*Auto*, *News Digest*, *Tech Deep Dive*, *Finance Brief*), **lossless balanced quotas** (3/feed, 8/folder, 24 total + zero-drop overflow), **local BM25 historical briefing search**, and **45%/30%/25% head-middle-tail long-article sampling**. Set up recurring daily or weekly schedules (with missed-day backfill and Webhook / SMTP email delivery), or synthesize **spoken audio briefings (WAV)** to listen on the go.
+- **AI Dedup & Digest Management** — Automatically cluster and merge overlapping unread stories (including across languages, with adaptive HTTP 429 rate-limit coordination and circuit breaking) into one lossless read while marking originals read with full undo. Manage merged digests cleanly with **manual deletion, batch cleanup, and opt-in auto-retention policies** (starred, read-later, and highlighted digests are always protected).
+- **Topics, Zero-LLM Emerging Trends, Semantic Search & Global AI Assistant** — Zero-LLM local Topic categorization with 14/30-day timelines plus **zero-LLM 14-day cross-feed Emerging Trends discovery** (with one-click promote to Topic), hybrid CJK + semantic search, a persistent AI Assistant sidebar with cross-library search, zero-key **Ollama** support, and monthly spend guardrails.
+
+<p align="center">
+  <img src="assets/screenshot/smart-views-trends.webp" alt="Pinned Smart Views with live sidebar counts alongside the zero-LLM local Emerging Trends discovery panel" width="840" />
+</p>
 
 <table>
   <tr>
@@ -149,7 +158,7 @@ Whether you're at your desk, commuting, or offline on a flight, your reading sta
 
 - **Zero-Server Multi-Device Sync** — Sync subscriptions, read/star/later states, tags, highlights, and rules across devices via **WebDAV** or a **local cloud-sync folder** (auto-detecting iCloud Drive, Dropbox, OneDrive, or Syncthing). Only compact metadata is synced — article HTML and credentials never leave your machine. FreshRSS, Miniflux, and Google Reader API are also supported.
 - **Offline Media Cache & Background Prefetch** — Automatically caches article images and prefetches full text within configurable disk and retention budgets.
-- **LAN Mobile Web + PWA** — Toggle the built-in LAN web server on desktop and scan a QR code from your phone for bilingual reading, inline highlights, podcast study tabs with synced playback position, and AI briefings.
+- **LAN Mobile Web + PWA & Cross-Surface Accessibility** — Toggle the built-in LAN web server on desktop and scan a QR code from your phone for bilingual reading, inline highlights, podcast study tabs with synced playback position, and AI briefings, with unified accessibility hardening across both the Mobile PWA and Browser Extension (live status regions, BCP 47 language sync, and keyboard navigation).
 
 <table>
   <tr>
@@ -164,9 +173,14 @@ Whether you're at your desk, commuting, or offline on a flight, your reading sta
 
 From blogs and newsletters to social feeds, preprints, and custom scripts, gather everything you follow in one place:
 
-- **Smarter URL Discovery & 8-Tab Add Source** — Paste almost any link to subscribe: built-in URL normalizers for **Bluesky, GitHub, ArXiv, Bilibili**, YouTube, Reddit, Mastodon, X (including long-form Articles), Xiaohongshu, Kuaishou, and podcasts. Turn feedless pages into feeds with the visual **HTML CSS selector builder** or **sandboxed local custom scripts**, run the built-in **local RSSHub engine** (4,000 routes), or import OPML and Folo shared lists.
+- **Smart Views Query DSL & 10 Curated Starter Packs** — Compose saved views with 6 structured operators (`state:`, `tag:`, `feed:`, `folder:`, `has:`, `saved:`) and `-` negation, pinned to the sidebar with live counts; onboard in one click with **10 curated EN / ZH / JA Starter Packs** featuring idempotent folder & feed subscription.
+- **Smarter URL Discovery & 8-Tab Add Source** — Paste almost any link to subscribe: built-in URL normalizers for **Bluesky, GitHub, ArXiv, Bilibili**, YouTube, Reddit, Mastodon, X (including long-form Articles), **Xiaohongshu** (powered by a managed Bun + Patchright browser runtime, zero-IPC persistent sign-in window, and autonomous cooldown circuit breaker), Kuaishou, and podcasts. Turn feedless pages into feeds with the visual **HTML CSS selector builder** or **sandboxed local custom scripts**, run the built-in **local RSSHub engine** (4,000 routes), or import OPML and Folo shared lists.
 - **Feed Health Auditor & Rule Engine** — Spot failing, lagging, dormant, and high-noise feeds in one view and clean them up in bulk. Automate tagging, auto-translate/summarize, desktop notifications, webhooks, and **timed mute rules** (with undo) using the When / Then rule engine.
 - **Connect Your AI Tools (MCP & CLI)** — One-click setup in **Settings → Integrations → AI Clients (MCP)** for **Claude Desktop, Cursor, Windsurf, Claude Code, Codex, and OpenCode** over `stdio` or local Streamable HTTP (read-only by default), alongside the token-efficient `papr` CLI and on-demand `papr-rss` Agent Skill.
+
+<p align="center">
+  <img src="assets/screenshot/starter-packs.webp" alt="Curated multilingual Starter Packs onboarding screen with one-click Subscribe Pack buttons" width="840" />
+</p>
 
 <p align="center">
   <img src="assets/screenshot/mcp-clients.webp" alt="Interactive AI Clients (MCP) setup and built-in Streamable HTTP server" width="840" />
@@ -185,29 +199,30 @@ From blogs and newsletters to social feeds, preprints, and custom scripts, gathe
 
 Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) (v0.16.1, MIT) laid a wonderfully clean, fast, local-first foundation, and we remain sincerely grateful to the original author for open-sourcing it. **While grateful for that solid upstream base, upstream stopped updating after v0.16.1 — this fork is built for you if you want an actively maintained, end-to-end daily reading and knowledge companion:**
 
-- **Elevated reading, themes & extraction** — Goes beyond upstream's base themes and extraction with **5 curated style themes**, a standalone **300 PPI E-Ink reading mode** (leaves your main theme untouched, with 3 ambient lighting presets and dual frontlight sliders), one-click **bilingual reading**, a **local system font picker**, and upgraded native extraction plus an optional local **`webxtract` fallback**.
-- **Smarter, non-destructive AI intelligence** — Expands upstream's basic summaries and Q&A into **4-layer AI triage** (with an editable reader profile and adaptive low-score revote), **undoable bulk triage**, **scheduled & spoken AI briefings** (with missed-day backfill and Webhook/email delivery), cross-lingual **AI dedup & digest cleanup/retention**, a **global AI assistant**, and **hybrid semantic search**.
-- **Full podcast, video & natural read-aloud experience** — Turns upstream's basic audio player into a complete **podcast workspace** (discovery, structured chapters, offline downloads, local & cloud ASR transcription, bilingual study), adds **Cloud TTS / Fish Audio** read-aloud, and brings **YouTube captions, an inline transcript bar, and a docked mini-player**.
+- **Elevated reading, themes, customization & accessibility** — Goes beyond upstream's base themes and extraction with **5 curated style themes**, a standalone **300 PPI E-Ink reading mode** (leaves your main theme untouched, with 3 ambient lighting presets, dual frontlight sliders, and hardened monochrome image linkage), safe **inline SVG & MathJax/KaTeX SVG math rendering**, one-click **bilingual reading** (backed by a 4-endpoint keyless auto-failover chain and cooldown circuit breaker), a **local system font picker**, **custom keyboard shortcuts (WCAG 2.1.4 modes) & Custom CSS safe mode**, cross-surface accessibility hardening, and upgraded native extraction plus an optional local **`webxtract` fallback**.
+- **Smarter, non-destructive AI intelligence** — Expands upstream's basic summaries and Q&A into **4-layer AI triage** (with an editable reader profile and adaptive low-score revote), **undoable bulk triage**, **scheduled & spoken AI briefings** (with 4 processing profiles, lossless balanced quotas, local BM25 history search, head-middle-tail sampling, missed-day backfill, and Webhook/email delivery), **zero-LLM local Emerging Trends discovery**, cross-lingual **AI dedup & digest cleanup/retention**, a **global AI assistant**, and **hybrid semantic search**.
+- **Full podcast, video & natural read-aloud experience** — Turns upstream's basic audio player into a complete **podcast workspace** (discovery, structured chapters, offline downloads, local & cloud ASR transcription, bilingual study), adds **Cloud TTS / Fish Audio** read-aloud, and brings **YouTube InnerTube multi-client captions (with PO-Token filtering, original audio track selection, HLS-VTT retries, and `SAPISIDHASH` authenticated fetching), an inline transcript bar, and a docked mini-player**.
 - **Turn reading into lasting knowledge** — Adds a dedicated Highlights library with **FSRS spaced-repetition review**, an **offline Quote Poster Studio**, PDF / Markdown export, and **11 built-in export connectors** (Notion, SiYuan, AnkiConnect, Obsidian, Eagle, and more) so great ideas never get lost after you mark an item read.
 - **Zero-server multi-device sync & offline freedom** — Adds **zero-server WebDAV & cloud-folder delta sync** (auto-detecting iCloud Drive, Dropbox, OneDrive, and Syncthing), **offline media caching & background prefetch**, and a QR-paired **LAN Mobile Web + PWA**.
-- **Smart sources & effortless upkeep** — Adds an **8-tab Add Source** flow, built-in **Bluesky / GitHub / ArXiv / Bilibili** URL normalizers, visual **CSS selector feeds** and **sandboxed custom scripts**, a built-in **local RSSHub engine**, plus the **Feed Health Auditor** and automation rule engine.
+- **Smart Views DSL, Starter Packs & effortless upkeep** — Upgrades upstream's basic Smart Views with a **composable Query DSL and pinned sidebar counts**, adds **10 multilingual Curated Starter Packs**, an **8-tab Add Source** flow, built-in **Bluesky / GitHub / ArXiv / Bilibili** URL normalizers, **Xiaohongshu Bun + Patchright runtime & autonomous circuit breaker**, visual **CSS selector feeds** and **sandboxed custom scripts**, a built-in **local RSSHub engine**, plus the **Feed Health Auditor** and automation rule engine.
 - **Ready-to-use AI ecosystem** — Extends upstream's `papr-cli` with a built-in **MCP server** (`stdio` + Streamable HTTP) and **one-click AI Clients setup** in Settings (Claude Desktop, Cursor, Windsurf, Claude Code, Codex, OpenCode).
 
 Here is a quick side-by-side look at upstream v0.16.1 vs. this fork:
 
 | Capability | Upstream l0ng-ai/papr | This fork |
 | --- | --- | --- |
-| Desktop reader, Smart Views, auto-tagging, full-text extraction, sync, CLI, browser extension | ✅ | ✅ Fully inherited & refined |
-| Themes, reading & extraction (5 curated themes, optional E-Ink mode, bilingual view, local font picker, upgraded extraction + optional `webxtract`) | ⚠️ Basic themes & extraction | ✅ Upgraded end to end |
+| Desktop reader, auto-tagging, full-text extraction, sync, CLI, browser extension | ✅ | ✅ Fully inherited & refined (with cross-surface a11y hardening) |
+| Smart Views & Starter Packs | ⚠️ Basic Smart Views only | ✅ Composable Query DSL, pinned counts & 10 curated EN/ZH/JA Starter Packs |
+| Themes, reading, custom shortcuts/CSS & extraction (5 curated themes, optional E-Ink, safe SVG/math, 4-endpoint keyless translation failover, WCAG 2.1.4 shortcuts, Custom CSS, upgraded extraction + `webxtract`) | ⚠️ Basic themes & extraction | ✅ Upgraded end to end |
 | Podcast discovery, structured RSS chapters, offline cache, bilingual subtitles, study workspace, local/cloud ASR & Cloud TTS read-aloud | ⚠️ Basic audio player only | ✅ Full listen-and-read & TTS |
-| YouTube caption extractor, inline transcript bar, docked mini-player & native Webview player | ❌ | ✅ Built in |
+| YouTube InnerTube multi-client captions (PO-Token filter / original audio / `SAPISIDHASH` auth), inline transcript bar & docked mini-player | ❌ | ✅ Built in |
 | Highlights library, FSRS spaced repetition, offline Quote Poster Studio, PDF / Markdown export & image save | ❌ | ✅ Built in |
-| AI dedup & merge (semantic + cross-lingual pre-clustering + digest deletion, batch cleanup & auto-retention) | ❌ (link-based dedup only) | ✅ Smart merge & management |
-| Topics, 4-layer non-destructive AI triage (with adaptive low-score revote) & bulk triage toolbar | ❌ | ✅ Built in |
+| AI dedup & merge (semantic + cross-lingual pre-clustering + 429 rate-limit circuit breaker + digest deletion, batch cleanup & auto-retention) | ❌ (link-based dedup only) | ✅ Smart merge & management |
+| Topics, zero-LLM Emerging Trends, 4-layer non-destructive AI triage (with adaptive low-score revote) & bulk triage toolbar | ❌ | ✅ Built in |
 | Hybrid semantic search (CJK trigram FTS5 + ONNX / Ollama RRF) | ⚠️ Basic FTS only | ✅ Hybrid semantic search |
-| Scheduled & spoken AI briefings (backfill / Webhook & email delivery), global assistant, Ollama & budget guardrails | ⚠️ Basic summary / Q&A | ✅ Enhanced end to end |
+| Daily, scheduled & spoken AI briefings (4 profiles / balanced quotas / BM25 history / head-middle-tail sampling / backfill / Webhook & email), global assistant, Ollama & budget guardrails | ⚠️ Basic summary / Q&A | ✅ Enhanced end to end |
 | 8-tab Add Source, Bluesky / GitHub / ArXiv / Bilibili URL normalizers, CSS selector feeds, custom scripts, feed health & rule engine | ❌ | ✅ Built in |
-| Built-in X / Xiaohongshu / Kuaishou parsers, local RSSHub engine & route marketplace | ❌ | ✅ Built in |
+| Built-in X / Xiaohongshu (Bun + Patchright runtime & autonomous circuit breaker) / Kuaishou parsers, local RSSHub engine & route marketplace | ❌ | ✅ Built in |
 | 11 built-in export connectors (Notion / SiYuan / AnkiConnect / Obsidian / Eagle, etc.) & custom webhooks | ❌ | ✅ Built in |
 | Offline media cache, background full-text prefetch & zero-server WebDAV / cloud-folder delta sync | ❌ | ✅ Built in |
 | LAN Mobile Web + PWA (bilingual mode, highlights, podcast study sync, AI briefing/dedup) | ❌ | ✅ Built in |
@@ -249,7 +264,7 @@ gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
 
 ### 2. Start Reading in Minutes
 
-1. **Add your sources** — Click **Add Source** to import an OPML file, or paste any blog, YouTube, Bilibili, GitHub, ArXiv, Bluesky, or podcast URL.
+1. **Add your sources** — Subscribe in one click to any of the **10 curated multilingual Starter Packs**, or click **Add Source** to import an OPML file or paste any blog, YouTube, Bilibili, GitHub, ArXiv, Bluesky, Xiaohongshu, or podcast URL.
 2. **Make it yours** — Pick a curated theme in Appearance settings, or toggle **E-Ink Mode** and bilingual reading right from the reader toolbar.
 3. **Unlock optional superpowers** — Connect a cloud AI key or local Ollama for daily briefings and non-destructive triage; turn on WebDAV / cloud-folder sync or LAN Mobile PWA whenever you're ready.
 
@@ -260,6 +275,8 @@ gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
 Looking for step-by-step setup or deeper reference material? Explore the guides:
 
 - **Feature Guides**
+  - [Smart Views Query DSL, Zero-LLM Emerging Trends & Curated Starter Packs (ZH)](docs/guides/smart-views-and-trends.md)
+  - [Custom Shortcuts (WCAG 2.1.4), Custom CSS Safe Mode & Free Translation Failover (ZH)](docs/guides/shortcuts-and-translation.md)
   - [4-Layer AI Triage Criteria, Adaptive Revote & Dedup Retention (ZH)](docs/guides/triage-and-dedup.md)
   - [5-Stage Native Extraction, `webxtract` Fallback & URL Normalization (ZH)](docs/guides/extraction-and-sources.md)
   - [Curated Themes & 300 PPI E-Ink Reading Mode (ZH)](docs/guides/themes-and-eink.md)
@@ -303,7 +320,7 @@ python3 scripts/check-workflow-pinning.py
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 # Frontend checks & tests
-pnpm check && pnpm check:tokens && pnpm build && pnpm test
+pnpm check && pnpm check:tokens && pnpm check:a11y-labels && pnpm build && pnpm test
 
 # Rust checks & tests
 cargo fmt --all -- --check
