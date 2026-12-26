@@ -7,6 +7,8 @@ const readRepoFile = (relFromHere: string): string =>
   readFileSync(new URL(relFromHere, import.meta.url), "utf8");
 
 const stylesCss = readRepoFile("../styles.css");
+const themePresetsCss = readRepoFile("../themePresets.css");
+const einkModeCss = readRepoFile("../einkMode.css");
 const mobileCss = readRepoFile("../../src-tauri/mobile-web/styles.css");
 const popupHtml = readRepoFile("../../extension/popup.html");
 const indexHtml = readRepoFile("../../index.html");
@@ -366,7 +368,7 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
   for (const [palette, mode] of combos) {
     it(`passes text (>= 4.5:1) and non-text (>= 3.0:1) contrast for ${palette}/${mode}`, () => {
       const t = resolveDesktopTokens(palette, mode);
-      const surfaces = ["--panel", "--panel-2", "--reader"] as const;
+      const surfaces = ["--paper", "--panel", "--panel-2", "--reader"] as const;
       const textTokens = [
         "--ink",
         "--ink-2",
@@ -831,5 +833,210 @@ describe("Extension popup & boot splash tokens (WCAG 2.2 AA)", () => {
       offenders,
       `Found bare outline:none/0 without allowlisted focus indicator: ${offenders.join(", ")}`,
     ).toEqual([]);
+  });
+});
+
+describe("Curated theme presets (WCAG 2.2 AA)", () => {
+  const curatedPalettes = [
+    "ink-workbench",
+    "frosted-bento",
+    "broadsheet-print",
+    "botanical-study",
+    "obsidian-nocturne",
+  ] as const;
+  const modes: ModeName[] = ["light", "dark"];
+
+  function resolveCuratedPresetTokens(
+    palette: (typeof curatedPalettes)[number],
+    mode: ModeName,
+  ): Record<string, string> {
+    const tokens: Record<string, string> = {
+      ...parseCustomProps(extractRuleBlock(stylesCss, ":root")),
+    };
+    if (mode === "dark") {
+      Object.assign(
+        tokens,
+        parseCustomProps(extractRuleBlock(stylesCss, '[data-mode="dark"]')),
+      );
+    }
+    Object.assign(
+      tokens,
+      parseCustomProps(
+        extractRuleBlock(themePresetsCss, `[data-palette="${palette}"]`),
+      ),
+    );
+    if (mode === "dark") {
+      Object.assign(
+        tokens,
+        parseCustomProps(
+          extractRuleBlock(
+            themePresetsCss,
+            `[data-palette="${palette}"][data-mode="dark"]`,
+          ),
+        ),
+      );
+    }
+    return tokens;
+  }
+
+  it("keeps --paper and --resize-backing in hex format across all curated presets", () => {
+    const hexRe = /^#[0-9a-fA-F]{6}$/;
+    for (const palette of curatedPalettes) {
+      for (const mode of modes) {
+        const tokens = resolveCuratedPresetTokens(palette, mode);
+        expect(tokens["--paper"], `${palette}/${mode} --paper`).toMatch(hexRe);
+        expect(
+          tokens["--resize-backing"],
+          `${palette}/${mode} --resize-backing`,
+        ).toMatch(hexRe);
+      }
+    }
+  });
+
+  for (const palette of curatedPalettes) {
+    for (const mode of modes) {
+      it(`passes text (>= 4.5:1) and non-text (>= 3.0:1) contrast for ${palette}/${mode}`, () => {
+        const t = resolveCuratedPresetTokens(palette, mode);
+        const surfaces = [
+          "--paper",
+          "--panel",
+          "--panel-2",
+          "--reader",
+        ] as const;
+        const textTokens = [
+          "--ink",
+          "--ink-2",
+          "--muted",
+          "--muted-2",
+          "--accent",
+          "--danger",
+          "--success",
+          "--warn",
+        ] as const;
+
+        const checks: ContrastCheck[] = [];
+
+        for (const surface of surfaces) {
+          for (const fg of textTokens) {
+            checks.push({
+              label: `${palette}/${mode} ${fg} on ${surface}`,
+              fg: t[fg],
+              bg: t[surface],
+              min: WCAG_TEXT_AA,
+            });
+          }
+          checks.push({
+            label: `${palette}/${mode} --accent-ink on --accent-soft (${surface})`,
+            fg: t["--accent-ink"],
+            bg: t["--accent-soft"],
+            bgBase: t[surface],
+            min: WCAG_TEXT_AA,
+          });
+          checks.push({
+            label: `${palette}/${mode} --control-border on ${surface}`,
+            fg: t["--control-border"],
+            bg: t[surface],
+            min: WCAG_NON_TEXT_AA,
+          });
+        }
+
+        checks.push({
+          label: `${palette}/${mode} --on-accent on --accent`,
+          fg: t["--on-accent"],
+          bg: t["--accent"],
+          min: WCAG_TEXT_AA,
+        });
+
+        checks.push({
+          label: `${palette}/${mode} --on-solid on --danger-solid`,
+          fg: t["--on-solid"],
+          bg: t["--danger-solid"],
+          min: WCAG_TEXT_AA,
+        });
+
+        const highlightBgTokens = [
+          "--hl-yellow-bg",
+          "--hl-green-bg",
+          "--hl-blue-bg",
+          "--hl-pink-bg",
+          "--hl-purple-bg",
+        ] as const;
+        for (const hlToken of highlightBgTokens) {
+          checks.push({
+            label: `${palette}/${mode} --ink on ${hlToken} (--reader)`,
+            fg: t["--ink"],
+            bg: t[hlToken],
+            bgBase: t["--reader"],
+            min: WCAG_TEXT_AA,
+          });
+        }
+
+        assertContrastChecks(checks);
+      });
+    }
+  }
+});
+
+describe("E-Ink muted contrast & target size regression guardrails", () => {
+  function extractPxDeclaration(block: string, prop: string): number {
+    const match = block.match(
+      new RegExp(`(?:^|[;\\s])${prop}\\s*:\\s*([\\d.]+)px\\s*(?:;|$)`),
+    );
+    expect(
+      match,
+      `Expected ${prop} px declaration in CSS block`,
+    ).not.toBeNull();
+    return Number(match?.[1]);
+  }
+
+  it("does not degrade .eink-section.is-muted or .eink-switch-row.is-muted with opacity", () => {
+    const clean = stripCssComments(einkModeCss);
+    const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
+    let sawSectionMuted = false;
+    let sawSwitchRowMuted = false;
+
+    for (const match of clean.matchAll(ruleRe)) {
+      const selector = match[1].trim().replace(/\s+/g, " ");
+      const body = match[2];
+      const matchesSection = /\.eink-section\.is-muted\b/.test(selector);
+      const matchesSwitchRow = /\.eink-switch-row\.is-muted\b/.test(selector);
+      if (matchesSection) sawSectionMuted = true;
+      if (matchesSwitchRow) sawSwitchRowMuted = true;
+      if (matchesSection || matchesSwitchRow) {
+        expect(
+          body,
+          `Unexpected opacity degradation in ${selector}`,
+        ).not.toMatch(/(?:^|[;\s])opacity\s*:/);
+      }
+    }
+
+    expect(sawSectionMuted).toBe(true);
+    expect(sawSwitchRowMuted).toBe(true);
+  });
+
+  it("keeps .eink-switch at >= 24px target height with centered thumb", () => {
+    const switchBlock = extractRuleBlock(einkModeCss, ".eink-switch");
+    const height = extractPxDeclaration(switchBlock, "height");
+    const width = extractPxDeclaration(switchBlock, "width");
+    expect(height).toBeGreaterThanOrEqual(24);
+    expect(width).toBeGreaterThanOrEqual(24);
+
+    const thumbBlock = extractRuleBlock(einkModeCss, ".eink-switch-thumb");
+    const thumbHeight = extractPxDeclaration(thumbBlock, "height");
+    const thumbWidth = extractPxDeclaration(thumbBlock, "width");
+    const thumbTop = extractPxDeclaration(thumbBlock, "top");
+    // 1px top + 1px bottom border leaves (height - 2) inner track height
+    expect(thumbHeight + thumbTop * 2).toBe(height - 2);
+    expect(thumbWidth).toBe(thumbHeight);
+  });
+
+  it("keeps .trend-sample-btn at >= 24px min-height and .trend-samples gap >= 4px", () => {
+    const btnBlock = extractRuleBlock(stylesCss, ".trend-sample-btn");
+    const minHeight = extractPxDeclaration(btnBlock, "min-height");
+    expect(minHeight).toBeGreaterThanOrEqual(24);
+
+    const listBlock = extractRuleBlock(stylesCss, ".trend-samples");
+    const gap = extractPxDeclaration(listBlock, "gap");
+    expect(gap).toBeGreaterThanOrEqual(4);
   });
 });
