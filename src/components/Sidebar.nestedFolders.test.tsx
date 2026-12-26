@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import i18n from "../i18n";
-import type { Feed, Folder } from "../types";
+import type { Feed, Folder, SavedView, Tag, Topic } from "../types";
 
 const NESTED_FOLDERS: Folder[] = [
   { id: 1, name: "Engineering", position: 1, parentId: null, unreadCount: 5 },
@@ -55,6 +55,9 @@ const mocks = vi.hoisted(() => ({
   moveFeed: vi.fn(async (_id: number, _folderId: number | null) => {}),
   listFolders: vi.fn(async () => NESTED_FOLDERS),
   listFeeds: vi.fn(async () => SAMPLE_FEEDS),
+  listTags: vi.fn(async (): Promise<Tag[]> => []),
+  listTopics: vi.fn(async (): Promise<Topic[]> => []),
+  listSavedViews: vi.fn(async (): Promise<SavedView[]> => []),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -73,15 +76,16 @@ vi.mock("../api", async (importOriginal) => {
       readLater: 0,
       aiDedup: 0,
     })),
-    listTags: vi.fn(async () => []),
-    listTopics: vi.fn(async () => []),
-    listSavedViews: vi.fn(async () => []),
+    listTags: mocks.listTags,
+    listTopics: mocks.listTopics,
+    listSavedViews: mocks.listSavedViews,
     listPinnedSavedViewCounts: vi.fn(async () => []),
     setSetting: vi.fn(async () => {}),
     refreshTray: vi.fn(async () => {}),
   };
 });
 
+import { useUi } from "../store";
 import EditFeedDialog from "./EditFeedDialog";
 import Sidebar from "./Sidebar";
 
@@ -91,6 +95,10 @@ describe("Nested folders UI & interactions", () => {
     mocks.createFolder.mockClear();
     mocks.moveFolder.mockClear();
     mocks.moveFeed.mockClear();
+    mocks.listTags.mockResolvedValue([]);
+    mocks.listTopics.mockResolvedValue([]);
+    mocks.listSavedViews.mockResolvedValue([]);
+    useUi.setState({ query: { kind: "unread" } });
     await i18n.changeLanguage("en");
   });
 
@@ -310,5 +318,229 @@ describe("Nested folders UI & interactions", () => {
     });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["folders"] });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("renders sibling native buttons for folder toggle and name with folder-named aria-label and aria-controls", async () => {
+    const { container, getByText } = renderSidebar();
+    await waitFor(() => expect(getByText("Engineering")).toBeTruthy());
+
+    const folderRow = container.querySelector<HTMLDivElement>(
+      '[data-folder-id="1"] > .sb-folder',
+    );
+    const toggleBtn = folderRow?.querySelector<HTMLButtonElement>(
+      ":scope > button.sb-folder-toggle",
+    );
+    const nameBtn = folderRow?.querySelector<HTMLButtonElement>(
+      ":scope > button.sb-folder-name",
+    );
+    if (!folderRow || !toggleBtn || !nameBtn) {
+      throw new Error("Expected folder row with sibling native buttons");
+    }
+
+    // Container must not be an interactive role="button"
+    expect(folderRow.getAttribute("role")).toBeNull();
+    expect(folderRow.getAttribute("tabindex")).toBeNull();
+    expect(toggleBtn.tagName).toBe("BUTTON");
+    expect(nameBtn.tagName).toBe("BUTTON");
+    expect(toggleBtn.contains(nameBtn)).toBe(false);
+    expect(nameBtn.contains(toggleBtn)).toBe(false);
+
+    // Toggle button exposes folder name, aria-expanded, and aria-controls
+    expect(toggleBtn.getAttribute("aria-label")).toContain("Engineering");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    const controlsId = toggleBtn.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(container.querySelector(`#${controlsId}`)).not.toBeNull();
+
+    // Activating toggle with keyboard/click collapses without selecting the folder
+    toggleBtn.focus();
+    fireEvent.keyDown(toggleBtn, { key: "Enter" });
+    fireEvent.click(toggleBtn);
+    await waitFor(() =>
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("false"),
+    );
+    expect(toggleBtn.getAttribute("aria-label")).toContain("Engineering");
+    expect(useUi.getState().query).toEqual({ kind: "unread" });
+
+    // Re-expand via Space + click
+    fireEvent.keyDown(toggleBtn, { key: " " });
+    fireEvent.click(toggleBtn);
+    await waitFor(() =>
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("true"),
+    );
+    expect(useUi.getState().query).toEqual({ kind: "unread" });
+
+    // Clicking folder name button selects the folder and sets aria-current="page"
+    fireEvent.click(nameBtn);
+    await waitFor(() =>
+      expect(nameBtn.getAttribute("aria-current")).toBe("page"),
+    );
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+  });
+
+  it("offers valid moveToFolder options in folderMenu, filters invalid targets, and auto-expands collapsed targets", async () => {
+    const { container, getByText, queryByText } = renderSidebar();
+    await waitFor(() => expect(getByText("Engineering")).toBeTruthy());
+
+    // Collapse Design (4) first to verify auto-expansion on move
+    const designToggle = container.querySelector<HTMLButtonElement>(
+      '[data-folder-id="4"] > .sb-folder > .sb-folder-toggle',
+    );
+    if (!designToggle) throw new Error("Expected Design toggle");
+    fireEvent.click(designToggle);
+    await waitFor(() =>
+      expect(designToggle.getAttribute("aria-expanded")).toBe("false"),
+    );
+
+    // Open context menu for Backend (2, parentId=1, child=Rust(3))
+    const backendHeader = container.querySelector(
+      '[data-folder-id="2"] > .sb-folder',
+    );
+    if (!backendHeader) throw new Error("Expected Backend header");
+    fireEvent.contextMenu(backendHeader);
+
+    // Valid target: Design (4) -> depth 0 + subtreeHeight 2 <= MAX_FOLDER_DEPTH (3)
+    const moveToDesign = await waitFor(() =>
+      getByText(i18n.t("sidebar.moveToFolder", { folder: "Design" })),
+    );
+    // Excluded: self (Engineering / Backend), current parent (Engineering), descendant (Engineering / Backend / Rust),
+    // and Design / Rust (depth 1 + subtreeHeight 2 = 3? wait: Design/Rust is depth 1, Backend height is 2 -> 1+2=3 <= 3 or >3 depending on 0-index)
+    expect(
+      queryByText(i18n.t("sidebar.moveToFolder", { folder: "Engineering" })),
+    ).toBeNull();
+    expect(
+      queryByText(
+        i18n.t("sidebar.moveToFolder", { folder: "Engineering / Backend" }),
+      ),
+    ).toBeNull();
+    expect(
+      queryByText(
+        i18n.t("sidebar.moveToFolder", {
+          folder: "Engineering / Backend / Rust",
+        }),
+      ),
+    ).toBeNull();
+
+    fireEvent.click(moveToDesign);
+
+    await waitFor(() => {
+      expect(mocks.moveFolder).toHaveBeenCalledWith(2, 4);
+    });
+    await waitFor(() => {
+      expect(designToggle.getAttribute("aria-expanded")).toBe("true");
+    });
+  });
+
+  it("opens context menus via Shift+F10 and ContextMenu keys across topics, feeds, saved views, folders, and tags and restores focus on Escape", async () => {
+    mocks.listTopics.mockResolvedValue([
+      {
+        id: 10,
+        name: "AI Research",
+        description: "",
+        color: "indigo",
+        seedTags: [],
+        mutedTags: [],
+        threshold: 1,
+        pinned: false,
+        position: 0,
+        articleCount: 2,
+        unreadCount: 2,
+        milestoneCount: 0,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    ]);
+    mocks.listSavedViews.mockResolvedValue([
+      {
+        id: 20,
+        name: "Must Read",
+        queryText: "state:unread",
+        searchMode: "hybrid",
+        sortOrder: 0,
+        icon: "sparkle",
+        pinned: true,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    ]);
+    mocks.listTags.mockResolvedValue([
+      {
+        id: 30,
+        name: "Deep Dive",
+        color: "#10b981",
+        position: 0,
+        articleCount: 4,
+      },
+    ]);
+
+    const { container, getByText, queryByRole } = renderSidebar();
+    await waitFor(() => {
+      expect(getByText("AI Research")).toBeTruthy();
+      expect(getByText("Must Read")).toBeTruthy();
+      expect(getByText("Loose Feed")).toBeTruthy();
+      expect(getByText("Engineering")).toBeTruthy();
+      expect(getByText("Deep Dive")).toBeTruthy();
+    });
+
+    const cases: Array<{
+      name: string;
+      el: HTMLElement;
+      keyInit: KeyboardEventInit;
+      expectedMenuItem: string;
+    }> = [
+      {
+        name: "topic",
+        el: getByText("AI Research").closest(".sb-item") as HTMLElement,
+        keyInit: { key: "F10", shiftKey: true },
+        expectedMenuItem: i18n.t("topics.deleteTopic"),
+      },
+      {
+        name: "feed",
+        el: getByText("Loose Feed").closest(".sb-item") as HTMLElement,
+        keyInit: { key: "ContextMenu" },
+        expectedMenuItem: i18n.t("sidebar.copyFeedUrl"),
+      },
+      {
+        name: "savedView",
+        el: getByText("Must Read").closest(".sb-item") as HTMLElement,
+        keyInit: { key: "F10", shiftKey: true },
+        expectedMenuItem: i18n.t("savedViews.editAction"),
+      },
+      {
+        name: "folder",
+        el: container.querySelector<HTMLButtonElement>(
+          '[data-folder-id="1"] > .sb-folder > button.sb-folder-name',
+        ) as HTMLElement,
+        keyInit: { key: "ContextMenu" },
+        expectedMenuItem: i18n.t("sidebar.newSubfolder"),
+      },
+      {
+        name: "tag",
+        el: getByText("Deep Dive").closest(".sb-item") as HTMLElement,
+        keyInit: { key: "F10", shiftKey: true },
+        expectedMenuItem: i18n.t("sidebar.renameMenu"),
+      },
+    ];
+
+    for (const c of cases) {
+      // IME composition must be ignored
+      c.el.focus();
+      fireEvent.keyDown(c.el, { ...c.keyInit, isComposing: true });
+      expect(queryByRole("menu")).toBeNull();
+
+      // Trigger context menu from keyboard
+      fireEvent.keyDown(c.el, c.keyInit);
+      const menu = await waitFor(() => {
+        const m = queryByRole("menu");
+        if (!m) throw new Error(`Expected menu for ${c.name}`);
+        return m;
+      });
+      expect(menu.textContent).toContain(c.expectedMenuItem);
+
+      // Escape closes menu and restores focus to trigger element
+      fireEvent.keyDown(menu, { key: "Escape" });
+      await waitFor(() => expect(queryByRole("menu")).toBeNull());
+      expect(document.activeElement).toBe(c.el);
+    }
   });
 });

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { isComposingKey } from "../lib/ime";
+import { useUi } from "../store";
 import Icon from "./Icon";
 import "./Lightbox.css";
 
@@ -13,10 +14,12 @@ export interface LightboxItem {
 interface LightboxCopy {
   showFilmstrip: string;
   hideFilmstrip: string;
+  filmstripToggleLabel: string;
   filmstripLabel: string;
   selectImage: (index: number, total: number) => string;
   enterFullscreen: string;
   exitFullscreen: string;
+  fullscreenLabel: string;
 }
 
 function getLightboxCopy(language: string | undefined): LightboxCopy {
@@ -25,29 +28,35 @@ function getLightboxCopy(language: string | undefined): LightboxCopy {
     return {
       showFilmstrip: "展开缩略图胶片带",
       hideFilmstrip: "收起缩略图胶片带",
+      filmstripToggleLabel: "缩略图胶片带",
       filmstripLabel: "图片缩略图胶片带",
       selectImage: (index, total) => `查看第 ${index} 张图片（共 ${total} 张）`,
       enterFullscreen: "进入全屏 (F)",
       exitFullscreen: "退出全屏 (F)",
+      fullscreenLabel: "全屏",
     };
   }
   if (lang.startsWith("ja")) {
     return {
       showFilmstrip: "サムネイル一覧を表示",
       hideFilmstrip: "サムネイル一覧を隠す",
+      filmstripToggleLabel: "サムネイル一覧",
       filmstripLabel: "サムネイルフィルムストリップ",
       selectImage: (index, total) => `${total}枚中${index}枚目の画像を表示`,
       enterFullscreen: "全画面表示 (F)",
       exitFullscreen: "全画面を終了 (F)",
+      fullscreenLabel: "全画面表示",
     };
   }
   return {
     showFilmstrip: "Show thumbnail strip",
     hideFilmstrip: "Hide thumbnail strip",
+    filmstripToggleLabel: "Thumbnail strip",
     filmstripLabel: "Image thumbnail strip",
     selectImage: (index, total) => `View image ${index} of ${total}`,
     enterFullscreen: "Enter fullscreen (F)",
     exitFullscreen: "Exit fullscreen (F)",
+    fullscreenLabel: "Fullscreen",
   };
 }
 
@@ -132,6 +141,7 @@ export default function Lightbox({
   savingEagle,
 }: Props) {
   const { t, i18n } = useTranslation();
+  const characterShortcutsMode = useUi((s) => s.prefs.characterShortcutsMode);
   const copy = getLightboxCopy(i18n.language);
   const [i, setI] = useState(index);
   const [zoomPct, setZoomPct] = useState(100);
@@ -348,31 +358,33 @@ export default function Lightbox({
   }, [items.length, resetView]);
 
   useEffect(() => {
+    const matchesCharacterShortcut = (e: KeyboardEvent) => {
+      if (characterShortcutsMode === "off") return false;
+      if (e.ctrlKey || e.metaKey) return false;
+      if (characterShortcutsMode === "alt") return e.altKey;
+      return !e.altKey;
+    };
+
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e)) return;
-      if (
-        (e.key === "f" || e.key === "F") &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey
-      ) {
+      if ((e.key === "f" || e.key === "F") && matchesCharacterShortcut(e)) {
         if (canFullscreenRef.current) {
           e.preventDefault();
           toggleFullscreen();
         }
         return;
       }
-      if (e.key === "+" || e.key === "=") {
+      if ((e.key === "+" || e.key === "=") && matchesCharacterShortcut(e)) {
         e.preventDefault();
         zoomBy(ZOOM_STEP);
         return;
       }
-      if (e.key === "-" || e.key === "_") {
+      if ((e.key === "-" || e.key === "_") && matchesCharacterShortcut(e)) {
         e.preventDefault();
         zoomBy(1 / ZOOM_STEP);
         return;
       }
-      if (e.key === "0") {
+      if (e.key === "0" && matchesCharacterShortcut(e)) {
         e.preventDefault();
         resetView();
         return;
@@ -407,7 +419,15 @@ export default function Lightbox({
     return () => {
       window.removeEventListener("keydown", onKey);
     };
-  }, [prev, next, zoomBy, panBy, resetView, toggleFullscreen]);
+  }, [
+    characterShortcutsMode,
+    prev,
+    next,
+    zoomBy,
+    panBy,
+    resetView,
+    toggleFullscreen,
+  ]);
 
   // The wheel handler needs `passive: false` so it can stop the reader behind
   // the lightbox scrolling (and ctrl+wheel page-zoom); React attaches wheel
@@ -618,9 +638,7 @@ export default function Lightbox({
           <button
             type="button"
             className={`lightbox-btn lightbox-fullscreen${isFullscreen ? " is-active" : ""}`}
-            aria-label={
-              isFullscreen ? copy.exitFullscreen : copy.enterFullscreen
-            }
+            aria-label={copy.fullscreenLabel}
             title={isFullscreen ? copy.exitFullscreen : copy.enterFullscreen}
             aria-pressed={isFullscreen}
             onClick={(e) => {
@@ -794,15 +812,18 @@ export default function Lightbox({
         {many && (
           <>
             <span className="lightbox-ctrl-sep" aria-hidden="true" />
-            <span className="lightbox-counter">
+            <span
+              className="lightbox-counter"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
               {i + 1} / {items.length}
             </span>
             <button
               type="button"
               className={`lightbox-ctrl-btn lightbox-filmstrip-toggle${filmstripOpen ? " is-active" : ""}`}
-              aria-label={
-                filmstripOpen ? copy.hideFilmstrip : copy.showFilmstrip
-              }
+              aria-label={copy.filmstripToggleLabel}
               title={filmstripOpen ? copy.hideFilmstrip : copy.showFilmstrip}
               aria-pressed={filmstripOpen}
               onClick={() => setFilmstripOpen((v) => !v)}
