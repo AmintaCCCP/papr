@@ -764,7 +764,7 @@
       "integrations": "把文章保存到常用服务",
       "shortcuts": "键盘快捷键",
       "notifications": "新文章提醒与角标",
-      "advanced": "缓存、网络与存储",
+      "advanced": "缓存、网络、存储与诊断日志",
       "about": "版本信息与致谢",
       "parsers": "内置解析器与凭据",
       "ai": "云端或本地模型、任务级路由与月度费用护栏",
@@ -2773,6 +2773,8 @@
     "refreshing": "刷新中…",
     "summaryLoading": "正在加载诊断摘要…",
     "summaryUnavailable": "当前环境暂无法读取诊断摘要",
+    "summaryRefreshFailed": "刷新诊断摘要失败（当前仍显示上次加载的数据）",
+    "desktopOnly": "诊断日志与摘要仅在桌面应用中可用。",
     "metrics": {
       "feeds": "订阅源",
       "failingCount": "{{count}} 异常",
@@ -2798,7 +2800,7 @@
     "quickExportTitle": "导出脱敏 JSON 诊断包用于排查订阅源异常",
     "privacyNotice": "隐私保护：导出的诊断包会自动脱敏 API Key、Token、Cookie、代理密码及本机敏感路径，可安心分享排查。",
     "exportSuccess": "诊断日志已保存：{{target}}（{{size}}）",
-    "exportDownloaded": "诊断日志已下载：{{target}}（{{size}}）",
+    "exportSavedSuggested": "诊断日志已保存（建议文件名：{{target}}，{{size}}）",
     "exportFailed": "导出诊断日志失败：{{error}}"
   }
 }

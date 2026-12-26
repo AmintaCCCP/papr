@@ -24,6 +24,7 @@ export default function DiagnosticExportSection({
   onToast?: (message: string) => void;
 }) {
   const { t } = useTranslation();
+  const isDesktop = api.isTauriRuntime();
   const [format, setFormat] = useState<DiagnosticExportFormat>("json");
   const [exporting, setExporting] = useState(false);
   const [feedback, setFeedback] = useState<ExportFeedback | null>(null);
@@ -32,13 +33,14 @@ export default function DiagnosticExportSection({
   const summaryQuery = useQuery({
     queryKey: ["diagnostic-summary"],
     queryFn: api.getDiagnosticSummary,
+    enabled: isDesktop,
     retry: false,
   });
 
   const summary = summaryQuery.data;
 
   const handleExport = async () => {
-    if (exportingRef.current) return;
+    if (!isDesktop || exportingRef.current) return;
     exportingRef.current = true;
     setExporting(true);
     setFeedback(null);
@@ -47,12 +49,16 @@ export default function DiagnosticExportSection({
       if (outcome.status === "cancelled") {
         return;
       }
-      const target = outcome.report.writtenPath || outcome.filename;
       const size = formatDiagnosticBytes(outcome.report.byteLen);
-      const msg =
-        outcome.status === "downloaded"
-          ? t("diagnostics.exportDownloaded", { target, size })
-          : t("diagnostics.exportSuccess", { target, size });
+      const msg = outcome.report.writtenPath
+        ? t("diagnostics.exportSuccess", {
+            target: outcome.report.writtenPath,
+            size,
+          })
+        : t("diagnostics.exportSavedSuggested", {
+            target: outcome.filename,
+            size,
+          });
       setFeedback({ kind: "success", message: msg });
       if (onToast) onToast(msg);
       else toast.show(msg);
@@ -91,8 +97,9 @@ export default function DiagnosticExportSection({
           <button
             type="button"
             className="s-btn diag-refresh-btn"
-            disabled={summaryQuery.isFetching}
+            disabled={!isDesktop || summaryQuery.isFetching}
             aria-busy={summaryQuery.isFetching || undefined}
+            title={!isDesktop ? t("diagnostics.desktopOnly") : undefined}
             onClick={() => void summaryQuery.refetch()}
           >
             <Icon name="refresh" size={12} />
@@ -102,15 +109,28 @@ export default function DiagnosticExportSection({
           </button>
         </div>
 
-        {summaryQuery.isLoading && (
+        {!isDesktop && (
+          <div className="diag-summary-state is-error" role="status">
+            <span>{t("diagnostics.summaryUnavailable")}</span>
+            <span className="diag-summary-error-detail">
+              {t("diagnostics.desktopOnly")}
+            </span>
+          </div>
+        )}
+
+        {isDesktop && summaryQuery.isLoading && (
           <div className="diag-summary-state" role="status">
             {t("diagnostics.summaryLoading")}
           </div>
         )}
 
-        {!summaryQuery.isLoading && summaryQuery.isError && (
+        {isDesktop && !summaryQuery.isLoading && summaryQuery.isError && (
           <div className="diag-summary-state is-error" role="alert">
-            <span>{t("diagnostics.summaryUnavailable")}</span>
+            <span>
+              {summary
+                ? t("diagnostics.summaryRefreshFailed")
+                : t("diagnostics.summaryUnavailable")}
+            </span>
             {summaryQuery.error ? (
               <span className="diag-summary-error-detail">
                 {errorText(summaryQuery.error)}
@@ -119,7 +139,7 @@ export default function DiagnosticExportSection({
           </div>
         )}
 
-        {summary && !summaryQuery.isError && (
+        {summary && (
           <div className="diag-metrics-grid">
             <div className="diag-metric">
               <span className="diag-metric-label">
@@ -223,13 +243,18 @@ export default function DiagnosticExportSection({
 
       <Row
         label={t("diagnostics.exportLabel")}
-        desc={t("diagnostics.exportDesc")}
+        desc={
+          !isDesktop
+            ? t("diagnostics.desktopOnly")
+            : t("diagnostics.exportDesc")
+        }
       >
         <button
           type="button"
           className="s-btn primary"
-          disabled={exporting}
+          disabled={!isDesktop || exporting}
           aria-busy={exporting || undefined}
+          title={!isDesktop ? t("diagnostics.desktopOnly") : undefined}
           onClick={() => void handleExport()}
         >
           <Icon name="download" size={13} />
@@ -240,7 +265,7 @@ export default function DiagnosticExportSection({
       </Row>
 
       <div className="diag-privacy-note">
-        <Icon name="info" size={13} />
+        <Icon name="info" size={13} className="diag-privacy-icon" />
         <span>{t("diagnostics.privacyNotice")}</span>
       </div>
 
@@ -252,6 +277,7 @@ export default function DiagnosticExportSection({
           <Icon
             name={feedback.kind === "error" ? "alert" : "check"}
             size={13}
+            className="diag-feedback-icon"
           />
           <span>{feedback.message}</span>
         </div>
@@ -269,22 +295,28 @@ export function DiagnosticQuickExportButton({
   className?: string;
 }) {
   const { t } = useTranslation();
+  const isDesktop = api.isTauriRuntime();
   const [exporting, setExporting] = useState(false);
   const exportingRef = useRef(false);
 
   const handleQuickExport = async () => {
-    if (exportingRef.current) return;
+    if (!isDesktop || exportingRef.current) return;
     exportingRef.current = true;
     setExporting(true);
     try {
       const outcome = await exportAndSaveDiagnosticReport(format);
       if (outcome.status === "cancelled") return;
-      const target = outcome.report.writtenPath || outcome.filename;
       const size = formatDiagnosticBytes(outcome.report.byteLen);
       toast.show(
-        outcome.status === "downloaded"
-          ? t("diagnostics.exportDownloaded", { target, size })
-          : t("diagnostics.exportSuccess", { target, size }),
+        outcome.report.writtenPath
+          ? t("diagnostics.exportSuccess", {
+              target: outcome.report.writtenPath,
+              size,
+            })
+          : t("diagnostics.exportSavedSuggested", {
+              target: outcome.filename,
+              size,
+            }),
       );
     } catch (e) {
       reportError(e);
@@ -298,9 +330,13 @@ export function DiagnosticQuickExportButton({
     <button
       type="button"
       className={`s-btn diag-quick-btn ${className}`.trim()}
-      disabled={exporting}
+      disabled={!isDesktop || exporting}
       aria-busy={exporting || undefined}
-      title={t("diagnostics.quickExportTitle")}
+      title={
+        isDesktop
+          ? t("diagnostics.quickExportTitle")
+          : t("diagnostics.desktopOnly")
+      }
       onClick={() => void handleQuickExport()}
     >
       <Icon name="download" size={12} />

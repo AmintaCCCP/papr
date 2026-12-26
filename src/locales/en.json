@@ -764,7 +764,7 @@
       "integrations": "Save articles to connected services",
       "shortcuts": "Keyboard shortcuts",
       "notifications": "New article alerts and badges",
-      "advanced": "Cache, network, storage",
+      "advanced": "Cache, network, storage, diagnostic logs",
       "about": "Version info and credits",
       "parsers": "Built-in parsers and credentials",
       "ai": "Cloud or local models, task routing, monthly budget",
@@ -2773,6 +2773,8 @@
     "refreshing": "Refreshing…",
     "summaryLoading": "Loading diagnostic summary…",
     "summaryUnavailable": "Diagnostic summary is unavailable in this environment",
+    "summaryRefreshFailed": "Failed to refresh diagnostic summary (showing last loaded data)",
+    "desktopOnly": "Diagnostic logs and summary are only available in the desktop app.",
     "metrics": {
       "feeds": "Feeds",
       "failingCount": "{{count}} failing",
@@ -2798,7 +2800,7 @@
     "quickExportTitle": "Export a redacted JSON diagnostic bundle to troubleshoot failing feeds",
     "privacyNotice": "Privacy: exported bundles automatically redact API keys, tokens, cookies, proxy passwords, and sensitive local paths so they can be shared safely.",
     "exportSuccess": "Diagnostic report saved: {{target}} ({{size}})",
-    "exportDownloaded": "Diagnostic report downloaded: {{target}} ({{size}})",
+    "exportSavedSuggested": "Diagnostic report saved (suggested name: {{target}}, {{size}})",
     "exportFailed": "Failed to export diagnostic report: {{error}}"
   }
 }

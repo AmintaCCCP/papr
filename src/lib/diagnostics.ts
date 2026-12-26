@@ -3,7 +3,7 @@ import type { DiagnosticExportFormat, DiagnosticExportResult } from "../types";
 import { saveTextFile } from "./save";
 
 export interface DiagnosticExportOutcome {
-  status: "saved" | "downloaded" | "cancelled";
+  status: "saved" | "cancelled";
   filename: string;
   report: DiagnosticExportResult;
 }
@@ -25,7 +25,8 @@ function fallbackDiagnosticFilename(format: DiagnosticExportFormat): string {
   return `papr-diagnostics-${stamp}.${format}`;
 }
 
-function resolveFilename(
+/** Normalize a suggested diagnostic filename and ensure it has a matching extension. */
+export function resolveFilename(
   suggestedFilename: string | undefined,
   format: DiagnosticExportFormat,
 ): string {
@@ -40,59 +41,23 @@ function resolveFilename(
     : `${trimmed}.txt`;
 }
 
-/** Trigger a browser Blob file download (non-Tauri preview/browser fallback). */
-export function triggerBrowserDownload(
-  content: string,
-  filename: string,
-  mimeType: string,
-): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  link.style.display = "none";
-  document.body.appendChild(link);
-  try {
-    link.click();
-  } finally {
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  }
-}
-
 /** Generate a redacted diagnostic bundle and persist it via the native Tauri
- *  save dialog (or fall back to a browser Blob download outside Tauri). */
+ *  save dialog. Rejects outside the desktop app via `api.exportDiagnosticReport`. */
 export async function exportAndSaveDiagnosticReport(
   format: DiagnosticExportFormat,
 ): Promise<DiagnosticExportOutcome> {
   const report = await api.exportDiagnosticReport(format);
   const filename = resolveFilename(report.suggestedFilename, format);
-
-  if (api.isTauriRuntime()) {
-    const filterName = format === "json" ? "JSON" : "Text";
-    const extensions = format === "json" ? ["json"] : ["txt", "log"];
-    const saved = await saveTextFile(
-      report.content,
-      filename,
-      filterName,
-      extensions,
-    );
-    return {
-      status: saved ? "saved" : "cancelled",
-      filename,
-      report,
-    };
-  }
-
-  const mimeType =
-    format === "json"
-      ? "application/json;charset=utf-8"
-      : "text/plain;charset=utf-8";
-  triggerBrowserDownload(report.content, filename, mimeType);
+  const filterName = format === "json" ? "JSON" : "Text";
+  const extensions = format === "json" ? ["json"] : ["txt", "log"];
+  const saved = await saveTextFile(
+    report.content,
+    filename,
+    filterName,
+    extensions,
+  );
   return {
-    status: "downloaded",
+    status: saved ? "saved" : "cancelled",
     filename,
     report,
   };

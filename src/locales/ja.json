@@ -764,7 +764,7 @@
       "integrations": "記事を連携サービスに保存",
       "shortcuts": "キーボードショートカット",
       "notifications": "新着記事の通知とバッジ",
-      "advanced": "キャッシュ、ネットワーク、ストレージ",
+      "advanced": "キャッシュ、ネットワーク、ストレージ、診断ログ",
       "about": "バージョン情報とクレジット",
       "parsers": "内蔵パーサーと認証情報",
       "ai": "クラウド／ローカルモデル、タスク別ルーティング、月次予算ガード",
@@ -2773,6 +2773,8 @@
     "refreshing": "更新中…",
     "summaryLoading": "診断サマリーを読み込み中…",
     "summaryUnavailable": "この環境では診断サマリーを取得できません",
+    "summaryRefreshFailed": "診断サマリーの更新に失敗しました（前回取得したデータを表示中）",
+    "desktopOnly": "診断ログとサマリーはデスクトップアプリでのみ利用できます。",
     "metrics": {
       "feeds": "フィード",
       "failingCount": "異常 {{count}}",
@@ -2798,7 +2800,7 @@
     "quickExportTitle": "フィード異常の調査用にマスク済み JSON 診断バンドルをエクスポートします",
     "privacyNotice": "プライバシー保護：API キー・トークン・Cookie・プロキシパスワード・機密パスは自動的にマスクされるため、安心して共有できます。",
     "exportSuccess": "診断レポートを保存しました：{{target}}（{{size}}）",
-    "exportDownloaded": "診断レポートをダウンロードしました：{{target}}（{{size}}）",
+    "exportSavedSuggested": "診断レポートを保存しました（推奨名：{{target}}、{{size}}）",
     "exportFailed": "診断レポートのエクスポートに失敗しました：{{error}}"
   }
 }

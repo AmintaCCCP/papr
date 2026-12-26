@@ -174,10 +174,31 @@ describe("DiagnosticExportSection", () => {
     );
 
     await findByText(
-      /Diagnostic report saved: papr-diagnostics-20261225-160000\.txt \(2\.0 KB\)/,
+      /Diagnostic report saved \(suggested name: papr-diagnostics-20261225-160000\.txt, 2\.0 KB\)/,
     );
     expect(onToast).toHaveBeenCalledWith(
-      "Diagnostic report saved: papr-diagnostics-20261225-160000.txt (2.0 KB)",
+      "Diagnostic report saved (suggested name: papr-diagnostics-20261225-160000.txt, 2.0 KB)",
+    );
+  });
+
+  it("uses exact writtenPath in success message when backend returns one", async () => {
+    h.exportDiagnosticReport.mockResolvedValueOnce(
+      makeExportResult({
+        writtenPath: "/Users/me/Desktop/diag.json",
+        byteLen: 512,
+      }),
+    );
+
+    const { findByText, getByRole, onToast } = renderSection();
+    await findByText(/Papr v0\.21\.0/);
+
+    fireEvent.click(getByRole("button", { name: /Export diagnostic logs/i }));
+
+    await findByText(
+      /Diagnostic report saved: \/Users\/me\/Desktop\/diag\.json \(512 B\)/,
+    );
+    expect(onToast).toHaveBeenCalledWith(
+      "Diagnostic report saved: /Users/me/Desktop/diag.json (512 B)",
     );
   });
 
@@ -215,36 +236,91 @@ describe("DiagnosticExportSection", () => {
     expect(useToasts.getState().toasts.length).toBeGreaterThan(0);
   });
 
-  it("falls back to browser Blob download in non-Tauri runtime", async () => {
-    h.isTauriRuntime.mockReturnValue(false);
+  it("displays an error alert and reports error when saveTextFile rejects", async () => {
+    h.saveTextFile.mockRejectedValueOnce(new Error("No space left on device"));
 
-    const createObjectURL = vi.fn(() => "blob:papr-diag-test");
-    const revokeObjectURL = vi.fn();
-    vi.stubGlobal("URL", {
-      ...URL,
-      createObjectURL,
-      revokeObjectURL,
-    });
-    const clickSpy = vi
-      .spyOn(HTMLAnchorElement.prototype, "click")
-      .mockImplementation(() => {});
-
-    const { findByText, getByRole, onToast } = renderSection();
+    const { findByRole, findByText, getByRole, onToast } = renderSection();
     await findByText(/Papr v0\.21\.0/);
 
     fireEvent.click(getByRole("button", { name: /Export diagnostic logs/i }));
 
-    await waitFor(() => {
-      expect(h.exportDiagnosticReport).toHaveBeenCalledWith("json");
-      expect(createObjectURL).toHaveBeenCalledTimes(1);
-      expect(clickSpy).toHaveBeenCalledTimes(1);
-      expect(revokeObjectURL).toHaveBeenCalledWith("blob:papr-diag-test");
-    });
-    expect(h.saveTextFile).not.toHaveBeenCalled();
-    await findByText(
-      /Diagnostic report downloaded: papr-diagnostics-20261225-160000\.json/,
+    const alert = await findByRole("alert");
+    expect(alert.textContent).toContain("No space left on device");
+    expect(onToast).not.toHaveBeenCalled();
+    expect(useToasts.getState().toasts.length).toBeGreaterThan(0);
+  });
+
+  it("guards against double-click / concurrent exports while an export is pending", async () => {
+    let resolveExport!: (value: DiagnosticExportResult) => void;
+    h.exportDiagnosticReport.mockImplementationOnce(
+      () =>
+        new Promise<DiagnosticExportResult>((resolve) => {
+          resolveExport = resolve;
+        }),
     );
-    expect(onToast).toHaveBeenCalledTimes(1);
+
+    const { findByText, getByRole } = renderSection();
+    await findByText(/Papr v0\.21\.0/);
+
+    const button = getByRole("button", { name: /Export diagnostic logs/i });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    expect(h.exportDiagnosticReport).toHaveBeenCalledTimes(1);
+    expect(button.hasAttribute("disabled")).toBe(true);
+
+    resolveExport(makeExportResult());
+    await findByText(/Diagnostic report saved/);
+    expect(button.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("disables summary refresh and export actions with desktop-only message outside Tauri", async () => {
+    h.isTauriRuntime.mockReturnValue(false);
+
+    const { getByRole, getAllByText } = renderSection();
+
+    expect(h.getDiagnosticSummary).not.toHaveBeenCalled();
+    expect(
+      getAllByText(
+        /Diagnostic logs and summary are only available in the desktop app/i,
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    const refreshBtn = getByRole("button", { name: /Refresh summary/i });
+    const exportBtn = getByRole("button", { name: /Export diagnostic logs/i });
+    expect(refreshBtn.hasAttribute("disabled")).toBe(true);
+    expect(exportBtn.hasAttribute("disabled")).toBe(true);
+
+    fireEvent.click(exportBtn);
+    expect(h.exportDiagnosticReport).not.toHaveBeenCalled();
+    expect(h.saveTextFile).not.toHaveBeenCalled();
+  });
+
+  it("keeps last loaded header and metrics visible when refetch fails after initial success", async () => {
+    h.getDiagnosticSummary
+      .mockResolvedValueOnce(
+        makeSummary({ bufferedEvents: 128, droppedEvents: 4 }),
+      )
+      .mockRejectedValueOnce(new Error("Temporary IPC timeout"));
+
+    const { findByRole, findByText, getByRole, getByText } = renderSection();
+    await findByText(/Papr v0\.21\.0 · macos\/aarch64 · unix \(release\)/);
+    expect(getByText("128")).toBeTruthy();
+
+    fireEvent.click(getByRole("button", { name: /Refresh summary/i }));
+
+    const alert = await findByRole("alert");
+    expect(alert.textContent).toContain(
+      "Failed to refresh diagnostic summary (showing last loaded data)",
+    );
+    expect(alert.textContent).toContain("Temporary IPC timeout");
+    // Both header metadata and metrics stay visible consistently
+    expect(
+      getByText(/Papr v0\.21\.0 · macos\/aarch64 · unix \(release\)/),
+    ).toBeTruthy();
+    expect(getByText("128")).toBeTruthy();
+    expect(getByText("4 dropped")).toBeTruthy();
   });
 
   it("renders summary load error gracefully without crashing", async () => {
@@ -281,5 +357,37 @@ describe("DiagnosticExportSection", () => {
       expect(h.saveTextFile).toHaveBeenCalledTimes(2);
     });
     expect(useToasts.getState().toasts).toHaveLength(0);
+  });
+
+  it("DiagnosticQuickExportButton reports error and re-enables button on rejection", async () => {
+    h.exportDiagnosticReport.mockRejectedValueOnce(
+      new Error("Export pipeline crashed"),
+    );
+
+    const { getByRole } = render(<DiagnosticQuickExportButton />);
+    const btn = getByRole("button", { name: /Export diagnostics/i });
+
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(useToasts.getState().toasts.length).toBeGreaterThan(0);
+    });
+    expect(useToasts.getState().toasts[0]?.text).toContain(
+      "Export pipeline crashed",
+    );
+    expect(btn.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("DiagnosticQuickExportButton is disabled outside Tauri runtime", () => {
+    h.isTauriRuntime.mockReturnValue(false);
+
+    const { getByRole } = render(<DiagnosticQuickExportButton />);
+    const btn = getByRole("button", { name: /Export diagnostics/i });
+
+    expect(btn.hasAttribute("disabled")).toBe(true);
+    expect(btn.getAttribute("title")).toContain(
+      "only available in the desktop app",
+    );
+    fireEvent.click(btn);
+    expect(h.exportDiagnosticReport).not.toHaveBeenCalled();
   });
 });

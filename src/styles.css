@@ -16039,13 +16039,8 @@ mark.hl-mark-pulse {
 }
 .diag-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 8px;
-}
-@media (max-width: 560px) {
-  .diag-metrics-grid {
-    grid-template-columns: 1fr;
-  }
 }
 .diag-metric {
   display: flex;
@@ -16092,7 +16087,7 @@ mark.hl-mark-pulse {
   line-height: 1.45;
   color: var(--muted);
 }
-.diag-privacy-note svg {
+.diag-privacy-icon {
   flex-shrink: 0;
   margin-top: 2px;
   color: var(--muted);
@@ -16109,7 +16104,7 @@ mark.hl-mark-pulse {
   line-height: 1.45;
   word-break: break-word;
 }
-.diag-feedback svg {
+.diag-feedback-icon {
   flex-shrink: 0;
   margin-top: 2px;
 }
