@@ -39,7 +39,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::process::Stdio;
 use std::time::Duration;
@@ -229,38 +229,62 @@ pub fn sanitize_profile_input(input: &str) -> Option<String> {
 /// Extract the `window.__INITIAL_STATE__={…}` object literal from the SSR
 /// HTML and normalize it into parseable JSON (pure).
 ///
-/// The literal is *not* JSON: it contains bare `undefined` values and empty
-/// `new Map([])` literals. The scanner walks the text with string-literal
+/// The literal is *not* JSON: it can embed bare `undefined`, `void 0`, `NaN`,
+/// `Infinity`/`-Infinity`, `new Map(...)` / `new Set(...)` / `new Date(...)` /
+/// `new RegExp(...)` expressions, and `function(...) { ... }` literals (Vue
+/// reactive serialization). The scanner walks the text with string-literal
 /// awareness (escapes included), finds the balanced end of the object, and
-/// rewrites the two foreign productions to `null` — but only outside string
+/// rewrites those non-JSON productions to `null` — but only outside string
 /// literals, never inside them.
 pub fn extract_initial_state(html: &str) -> Option<String> {
-    const MARKER: &str = "window.__INITIAL_STATE__=";
-    let start = html.find(MARKER)? + MARKER.len();
-    let rest = &html[start..];
-    // The literal opens with `{` (possibly after whitespace).
-    let open_rel = rest.find('{')?;
-    let body = &rest[open_rel..];
+    const MARKER: &str = "window.__INITIAL_STATE__";
+    let mut search_from = 0;
+    let body = loop {
+        let rel = html[search_from..].find(MARKER)?;
+        let after_marker = search_from + rel + MARKER.len();
+        let rest = html[after_marker..].trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            // Skip equality comparisons (`==` / `===`).
+            if !after_eq.starts_with('=') {
+                let after_ws = after_eq.trim_start();
+                if after_ws.starts_with('{') {
+                    break after_ws;
+                }
+            }
+        }
+        search_from = after_marker;
+    };
 
-    // String-aware scan: track depth, find the closing brace of the object.
+    // String- and comment-aware scan: track depth, find the closing brace of
+    // the object. ASCII quote/brace/slash/backslash bytes never appear inside
+    // multi-byte UTF-8 sequences, so byte scanning is safe for CJK content.
     let bytes = body.as_bytes();
     let mut depth: i32 = 0;
-    let mut in_string = false;
+    let mut quote: Option<u8> = None;
     let mut escaped = false;
     let mut end = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_string {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+            } else if b == q {
+                quote = None;
             }
+            i += 1;
             continue;
         }
+        if b == b'/' {
+            if let Some(comment_len) = skip_js_comment(&body[i..]) {
+                i += comment_len;
+                continue;
+            }
+        }
         match b {
-            b'"' => in_string = true,
+            b'"' | b'\'' | b'`' => quote = Some(b),
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
@@ -271,57 +295,518 @@ pub fn extract_initial_state(html: &str) -> Option<String> {
             }
             _ => {}
         }
+        i += 1;
     }
     let literal = &body[..end?];
     Some(normalize_state_literal(literal))
 }
 
-/// Rewrite bare `undefined` and empty `new Map([])` occurrences to `null`,
-/// skipping anything inside string literals (pure).
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
+}
+
+fn starts_with_keyword(input: &str, keyword: &str) -> bool {
+    input
+        .strip_prefix(keyword)
+        .is_some_and(|after| !after.starts_with(is_ident_char))
+}
+
+/// Skip a JS single-line (`//...\n`) or block (`/*...*/`) comment starting at
+/// byte 0 of `input`. Unterminated comments consume through EOF so trailing
+/// text does not corrupt quote or delimiter tracking.
+fn skip_js_comment(input: &str) -> Option<usize> {
+    if let Some(rest) = input.strip_prefix("//") {
+        let end = rest
+            .find(['\n', '\r'])
+            .map_or(input.len(), |rel| 2 + rel + 1);
+        return Some(end);
+    }
+    if let Some(rest) = input.strip_prefix("/*") {
+        let end = rest.find("*/").map_or(input.len(), |rel| 2 + rel + 2);
+        return Some(end);
+    }
+    None
+}
+
+/// Precomputed matching closing-delimiter end byte offsets for `(`, `{`, `[`.
+/// Built lazily only when a naive scan hits EOF without closing or cumulative
+/// failed-attempt rescanning exceeds `literal.len()`, keeping normal inputs
+/// zero-allocation and worst-case malformed inputs strictly O(n).
+struct CloseIndex {
+    parens: HashMap<usize, usize>,
+    braces: HashMap<usize, usize>,
+    brackets: HashMap<usize, usize>,
+}
+
+impl CloseIndex {
+    fn build(literal: &str) -> Self {
+        let mut parens = HashMap::new();
+        let mut braces = HashMap::new();
+        let mut brackets = HashMap::new();
+        let mut paren_stack = Vec::new();
+        let mut brace_stack = Vec::new();
+        let mut bracket_stack = Vec::new();
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut idx = 0;
+
+        while idx < literal.len() {
+            let rest = &literal[idx..];
+            if let Some(q) = quote {
+                let ch = rest.chars().next().unwrap();
+                idx += ch.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if let Some(comment_len) = skip_js_comment(rest) {
+                idx += comment_len;
+                continue;
+            }
+            let ch = rest.chars().next().unwrap();
+            let next_idx = idx + ch.len_utf8();
+            match ch {
+                '"' | '\'' | '`' => quote = Some(ch),
+                '(' => paren_stack.push(idx),
+                ')' => {
+                    if let Some(open_idx) = paren_stack.pop() {
+                        parens.insert(open_idx, next_idx);
+                    }
+                }
+                '{' => brace_stack.push(idx),
+                '}' => {
+                    if let Some(open_idx) = brace_stack.pop() {
+                        braces.insert(open_idx, next_idx);
+                    }
+                }
+                '[' => bracket_stack.push(idx),
+                ']' => {
+                    if let Some(open_idx) = bracket_stack.pop() {
+                        brackets.insert(open_idx, next_idx);
+                    }
+                }
+                _ => {}
+            }
+            idx = next_idx;
+        }
+
+        Self {
+            parens,
+            braces,
+            brackets,
+        }
+    }
+
+    fn lookup(&self, offset: usize, open: char) -> Option<usize> {
+        let map = match open {
+            '(' => &self.parens,
+            '{' => &self.braces,
+            '[' => &self.brackets,
+            _ => return None,
+        };
+        map.get(&offset).map(|&end| end - offset)
+    }
+}
+
+struct StateScanner<'a> {
+    literal: &'a str,
+    failed_scan_bytes: usize,
+    index: Option<CloseIndex>,
+}
+
+impl<'a> StateScanner<'a> {
+    fn new(literal: &'a str) -> Self {
+        Self {
+            literal,
+            failed_scan_bytes: 0,
+            index: None,
+        }
+    }
+
+    fn ensure_index(&mut self) {
+        if self.index.is_none() {
+            self.index = Some(CloseIndex::build(self.literal));
+        }
+    }
+
+    /// Skip a balanced delimited group (`(...)`, `{...}`, or `[...]`) starting
+    /// at `offset` in `self.literal`, ignoring delimiters inside strings and
+    /// JS comments. Returns `(Some(len), scanned)` on success or
+    /// `(None, scanned)` if unbalanced.
+    fn skip_balanced(&mut self, offset: usize, open: char, close: char) -> (Option<usize>, usize) {
+        if let Some(index) = &self.index {
+            return (index.lookup(offset, open), 0);
+        }
+        let input = &self.literal[offset..];
+        let (result, scanned) = skip_balanced(input, open, close);
+        if result.is_none() {
+            // Unmatched delimiter scanned to EOF: switch to the O(1) index so
+            // subsequent malformed tokens never rescan to EOF again.
+            self.ensure_index();
+        }
+        (result, scanned)
+    }
+
+    fn record_failed_attempt(&mut self, scanned: usize) {
+        if self.index.is_some() || scanned == 0 {
+            return;
+        }
+        self.failed_scan_bytes = self.failed_scan_bytes.saturating_add(scanned);
+        if self.failed_scan_bytes > self.literal.len() {
+            self.ensure_index();
+        }
+    }
+}
+
+/// Skip a balanced delimited group (`(...)`, `{...}`, or `[...]`) starting at
+/// byte 0 of `input`, ignoring delimiters inside `"..."`, `'...'`, `` `...` ``
+/// strings and JS comments. Returns `(Some(byte_len), byte_len)` on success or
+/// `(None, scanned_bytes)` on failure.
+fn skip_balanced(input: &str, open: char, close: char) -> (Option<usize>, usize) {
+    let mut depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut idx = 0;
+    while idx < input.len() {
+        let rest = &input[idx..];
+        if let Some(q) = quote {
+            let ch = rest.chars().next().unwrap();
+            idx += ch.len_utf8();
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if let Some(comment_len) = skip_js_comment(rest) {
+            idx += comment_len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        let next_idx = idx + ch.len_utf8();
+        if ch == '"' || ch == '\'' || ch == '`' {
+            quote = Some(ch);
+            idx = next_idx;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            if depth == 0 {
+                return (None, next_idx);
+            }
+            depth -= 1;
+            if depth == 0 {
+                return (Some(next_idx), next_idx);
+            }
+        }
+        idx = next_idx;
+    }
+    (None, input.len())
+}
+
+/// Skip a single quoted string literal starting at byte 0 of `input`.
+fn skip_quoted(input: &str) -> Option<usize> {
+    let mut chars = input.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '"' && quote != '\'' && quote != '`' {
+        return None;
+    }
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(idx + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// Match `new <Constructor>(...)` (or bare `new <Constructor>`), including
+/// nested constructor calls such as `new Map([["k", new Map(...)]])`.
+fn consume_new_expr(scanner: &mut StateScanner<'_>, offset: usize) -> Option<usize> {
+    let input = &scanner.literal[offset..];
+    if !starts_with_keyword(input, "new") {
+        return None;
+    }
+    let mut pos = "new".len();
+    let ws_len = input[pos..].len() - input[pos..].trim_start().len();
+    if ws_len == 0 {
+        return None;
+    }
+    pos += ws_len;
+
+    let ctor_start = input[pos..].chars().next()?;
+    if !is_ident_start(ctor_start) {
+        return None;
+    }
+    while let Some(ch) = input[pos..].chars().next() {
+        if is_ident_char(ch) || ch == '.' {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let after_ctor_ws = pos + (input[pos..].len() - input[pos..].trim_start().len());
+    if input[after_ctor_ws..].starts_with('(') {
+        let (group_len, scanned) = scanner.skip_balanced(offset + after_ctor_ws, '(', ')');
+        if let Some(len) = group_len {
+            return Some(after_ctor_ws + len);
+        }
+        scanner.record_failed_attempt(scanned);
+        return None;
+    }
+    Some(pos)
+}
+
+/// Match `function [name](...) { ... }` or `async function [name](...) { ... }`.
+fn consume_function_expr(scanner: &mut StateScanner<'_>, offset: usize) -> Option<usize> {
+    let input = &scanner.literal[offset..];
+    let mut pos = 0;
+    if starts_with_keyword(input, "async") {
+        pos += "async".len();
+        let ws_len = input[pos..].len() - input[pos..].trim_start().len();
+        if ws_len == 0 {
+            return None;
+        }
+        pos += ws_len;
+    }
+    if !starts_with_keyword(&input[pos..], "function") {
+        return None;
+    }
+    pos += "function".len();
+    pos += input[pos..].len() - input[pos..].trim_start().len();
+
+    // Optional generator `*`.
+    if input[pos..].starts_with('*') {
+        pos += 1;
+        pos += input[pos..].len() - input[pos..].trim_start().len();
+    }
+
+    // Optional function name.
+    if input[pos..].chars().next().is_some_and(is_ident_start) {
+        while let Some(ch) = input[pos..].chars().next() {
+            if is_ident_char(ch) {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        pos += input[pos..].len() - input[pos..].trim_start().len();
+    }
+
+    if !input[pos..].starts_with('(') {
+        return None;
+    }
+    let mut scanned_total = 0usize;
+    let (paren_len, scanned) = scanner.skip_balanced(offset + pos, '(', ')');
+    scanned_total = scanned_total.saturating_add(scanned);
+    let Some(len) = paren_len else {
+        scanner.record_failed_attempt(scanned_total);
+        return None;
+    };
+    pos += len;
+    pos += input[pos..].len() - input[pos..].trim_start().len();
+
+    if !input[pos..].starts_with('{') {
+        scanner.record_failed_attempt(scanned_total);
+        return None;
+    }
+    let (brace_len, scanned) = scanner.skip_balanced(offset + pos, '{', '}');
+    scanned_total = scanned_total.saturating_add(scanned);
+    let Some(len) = brace_len else {
+        scanner.record_failed_attempt(scanned_total);
+        return None;
+    };
+    pos += len;
+    Some(pos)
+}
+
+/// Consume a numeric literal (decimal, fractional, exponent, hex/binary/octal,
+/// or BigInt suffix) starting at byte 0 of `input`.
+fn consume_number_atom(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let starts_decimal = bytes.first().is_some_and(u8::is_ascii_digit)
+        || (bytes.first() == Some(&b'.') && bytes.get(1).is_some_and(u8::is_ascii_digit));
+    if !starts_decimal {
+        return None;
+    }
+    let mut pos = 0;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+        let mut exp_pos = pos + 1;
+        if exp_pos < bytes.len() && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+            exp_pos += 1;
+        }
+        let digits_start = exp_pos;
+        while exp_pos < bytes.len() && bytes[exp_pos].is_ascii_digit() {
+            exp_pos += 1;
+        }
+        if exp_pos > digits_start {
+            pos = exp_pos;
+        }
+    }
+    while let Some(ch) = input[pos..].chars().next() {
+        if is_ident_char(ch) {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (pos > 0).then_some(pos)
+}
+
+/// Match `void 0`, `void(0)`, `void 0.5`, `void -1`, `void +1`, `void !0`,
+/// `void []`, `void {}`, or `void <literal/ident>`.
+fn consume_void_expr(scanner: &mut StateScanner<'_>, offset: usize) -> Option<usize> {
+    let input = &scanner.literal[offset..];
+    if !starts_with_keyword(input, "void") {
+        return None;
+    }
+    let mut pos = "void".len();
+    let ws_len = input[pos..].len() - input[pos..].trim_start().len();
+    pos += ws_len;
+
+    // Consume optional chained unary operators (`-`, `+`, `!`, `~`).
+    let mut had_unary = false;
+    while input[pos..].starts_with(['-', '+', '!', '~']) {
+        had_unary = true;
+        pos += 1;
+        pos += input[pos..].len() - input[pos..].trim_start().len();
+    }
+
+    if let Some((open, close)) = input[pos..].chars().next().and_then(|ch| match ch {
+        '(' => Some(('(', ')')),
+        '[' => Some(('[', ']')),
+        '{' => Some(('{', '}')),
+        _ => None,
+    }) {
+        let (group_len, scanned) = scanner.skip_balanced(offset + pos, open, close);
+        if let Some(len) = group_len {
+            return Some(pos + len);
+        }
+        scanner.record_failed_attempt(scanned);
+        return None;
+    }
+    if input[pos..].starts_with(['"', '\'', '`']) {
+        return Some(pos + skip_quoted(&input[pos..])?);
+    }
+    if ws_len == 0 && !had_unary {
+        return None;
+    }
+    if let Some(num_len) = consume_number_atom(&input[pos..]) {
+        return Some(pos + num_len);
+    }
+    let start = pos;
+    if input[pos..].chars().next().is_some_and(is_ident_start) {
+        while let Some(ch) = input[pos..].chars().next() {
+            if is_ident_char(ch) {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    (pos > start).then_some(pos)
+}
+
+/// Match `-Infinity` or `+Infinity` (including optional whitespace after the sign).
+fn consume_signed_infinity(input: &str) -> Option<usize> {
+    let after_sign = input
+        .strip_prefix('-')
+        .or_else(|| input.strip_prefix('+'))?;
+    let ws_len = after_sign.len() - after_sign.trim_start().len();
+    let rest = &after_sign[ws_len..];
+    starts_with_keyword(rest, "Infinity").then_some(1 + ws_len + "Infinity".len())
+}
+
+/// Rewrite non-JSON JS values (`undefined`, `void <expr>`, `NaN`, `Infinity`,
+/// `+Infinity`, `-Infinity`, `new Map(...)` / `new Set(...)` / `new Date(...)`
+/// / `new RegExp(...)`, and `function(...) { ... }`) to `null`, skipping
+/// anything inside string literals (`"`, `'`, `` ` ``) and stripping JS
+/// comments outside strings (pure).
 fn normalize_state_literal(literal: &str) -> String {
     let mut out = String::with_capacity(literal.len());
-    let mut in_string = false;
+    let mut scanner = StateScanner::new(literal);
+    let mut quote: Option<char> = None;
     let mut escaped = false;
-    let mut rest = literal;
-    while !rest.is_empty() {
+    let mut prev_is_ident = false;
+    let mut offset = 0;
+    while offset < literal.len() {
+        let rest = &literal[offset..];
         let c = rest.chars().next().unwrap();
         // Walk by `char`, never by byte — the state carries CJK text whose
         // characters span several bytes, so slicing at +1 would panic (and
         // byte-level scanning would risk splitting inside a code point).
         let advance = c.len_utf8();
-        if in_string {
+        if let Some(q) = quote {
             out.push(c);
             if escaped {
                 escaped = false;
             } else if c == '\\' {
                 escaped = true;
-            } else if c == '"' {
-                in_string = false;
+            } else if c == q {
+                quote = None;
+                prev_is_ident = false;
             }
-            rest = &rest[advance..];
+            offset += advance;
             continue;
         }
-        if c == '"' {
-            in_string = true;
+        if let Some(comment_len) = skip_js_comment(rest) {
+            offset += comment_len;
+            prev_is_ident = false;
+            continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            quote = Some(c);
+            prev_is_ident = false;
             out.push(c);
-            rest = &rest[advance..];
+            offset += advance;
             continue;
         }
-        if rest.starts_with("undefined")
-            && !rest["undefined".len()..]
-                .starts_with(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$')
-        {
-            out.push_str("null");
-            rest = &rest["undefined".len()..];
-            continue;
-        }
-        if rest.starts_with("new Map([])") {
-            out.push_str("null");
-            rest = &rest["new Map([])".len()..];
-            continue;
+        if !prev_is_ident {
+            if let Some(len) = starts_with_keyword(rest, "undefined")
+                .then_some("undefined".len())
+                .or_else(|| starts_with_keyword(rest, "NaN").then_some("NaN".len()))
+                .or_else(|| starts_with_keyword(rest, "Infinity").then_some("Infinity".len()))
+                .or_else(|| consume_signed_infinity(rest))
+                .or_else(|| consume_void_expr(&mut scanner, offset))
+                .or_else(|| consume_new_expr(&mut scanner, offset))
+                .or_else(|| consume_function_expr(&mut scanner, offset))
+            {
+                out.push_str("null");
+                offset += len;
+                prev_is_ident = false;
+                continue;
+            }
         }
         out.push(c);
-        rest = &rest[advance..];
+        prev_is_ident = is_ident_char(c);
+        offset += advance;
     }
     out
 }
@@ -991,13 +1476,139 @@ try {
   } catch (_) {}
 
   const extracted = await page.evaluate(() => {
+    const serializeState = (root) => {
+      const MAX_DEPTH = 64;
+      const MAX_NODES = 50000;
+      const MAX_ARRAY_LEN = 10000;
+      const ancestors = new WeakSet();
+      let nodes = 0;
+      let budgetExceeded = false;
+      const sanitize = (val, depth) => {
+        if (budgetExceeded) return null;
+        if (nodes >= MAX_NODES) {
+          budgetExceeded = true;
+          return null;
+        }
+        nodes += 1;
+        if (val === null) return null;
+        if (val === undefined) return undefined;
+        const t = typeof val;
+        if (t === 'boolean' || t === 'string') return val;
+        if (t === 'number') return Number.isFinite(val) ? val : null;
+        if (t === 'bigint') return val.toString();
+        if (t === 'function' || t === 'symbol') return undefined;
+        if (t !== 'object') return null;
+        if (depth >= MAX_DEPTH) return null;
+        try {
+          if (val instanceof Map || val instanceof Set || val instanceof RegExp) return null;
+          if (val instanceof Date) {
+            return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+          }
+        } catch (_) {
+          return null;
+        }
+        let isArr = false;
+        let arrLen = 0;
+        try {
+          isArr = Array.isArray(val);
+          if (isArr) arrLen = val.length;
+        } catch (_) {
+          return null;
+        }
+        if (ancestors.has(val)) return null;
+        ancestors.add(val);
+        try {
+          if (isArr) {
+            if (!Number.isFinite(arrLen) || arrLen < 0 || arrLen > MAX_ARRAY_LEN) {
+              return null;
+            }
+            const arr = [];
+            for (let i = 0; i < arrLen; i += 1) {
+              if (nodes >= MAX_NODES) {
+                budgetExceeded = true;
+                return null;
+              }
+              let item;
+              try {
+                item = val[i];
+              } catch (_) {
+                item = null;
+              }
+              const clean = sanitize(item, depth + 1);
+              if (budgetExceeded) return null;
+              arr.push(clean === undefined ? null : clean);
+            }
+            return arr;
+          }
+          let keys;
+          try {
+            keys = Object.keys(val);
+          } catch (_) {
+            return null;
+          }
+          if (keys.length > MAX_NODES) {
+            budgetExceeded = true;
+            return null;
+          }
+          const out = Object.create(null);
+          for (let i = 0; i < keys.length; i += 1) {
+            if (nodes >= MAX_NODES) {
+              budgetExceeded = true;
+              return null;
+            }
+            const k = keys[i];
+            let prop;
+            try {
+              prop = val[k];
+            } catch (_) {
+              continue;
+            }
+            const clean = sanitize(prop, depth + 1);
+            if (budgetExceeded) return null;
+            if (clean !== undefined) {
+              out[k] = clean;
+            }
+          }
+          return out;
+        } finally {
+          ancestors.delete(val);
+        }
+      };
+      const cleanRoot = sanitize(root, 0);
+      if (budgetExceeded || cleanRoot === undefined) return null;
+      try {
+        return JSON.stringify(cleanRoot);
+      } catch (_) {
+        return null;
+      }
+    };
+
     let stateJson = null;
     try {
-      if (window.__INITIAL_STATE__ && typeof window.__INITIAL_STATE__ === 'object') {
-        stateJson = JSON.stringify(window.__INITIAL_STATE__, (_k, v) => {
-          if (v instanceof Map) return null;
-          return v;
-        });
+      const raw = window.__INITIAL_STATE__;
+      if (raw && typeof raw === 'object') {
+        try {
+          stateJson = serializeState(raw);
+        } catch (_) {
+          stateJson = null;
+        }
+        if (!stateJson || stateJson === 'null') {
+          const parts = [];
+          for (const key of ['user', 'note']) {
+            try {
+              const partVal = raw[key];
+              if (partVal !== undefined) {
+                const partJson = serializeState(partVal);
+                if (typeof partJson === 'string') {
+                  parts.push(JSON.stringify(key) + ':' + partJson);
+                }
+              }
+            } catch (_) {}
+          }
+          if (parts.length > 0) {
+            stateJson = '{' + parts.join(',') + '}';
+          }
+        }
       }
     } catch (_) {
       stateJson = null;
@@ -1566,6 +2177,236 @@ mod tests {
         assert!(v["b"].is_null());
         // `undefined` inside a CJK string stays a literal.
         assert_eq!(v["c"], "undefined未定义");
+    }
+
+    #[test]
+    fn normalizes_non_json_js_constructors_functions_and_special_values() {
+        let html = r#"<script>window.__INITIAL_STATE__ = {
+            "emptyMap": new Map(),
+            "nonEmptyMap": new Map([["k", "v"], ["k2", "has ) paren"]]),
+            "nestedMap": new Map([["outer", new Map([["inner", "val"]])]]),
+            "setVal": new Set([1, 2, "three"]),
+            "dateVal": new Date("2026-12-25T00:00:00Z"),
+            "regexVal": new RegExp("foo\\)bar", "gi"),
+            "fnAnon": function() { return 1; },
+            "fnNamed": function helper(a, b) { const s = "}"; return a + b; },
+            "fnAsync": async function(x) { return x; },
+            "voidZero": void 0,
+            "voidParen": void(0),
+            "nanVal": NaN,
+            "infVal": Infinity,
+            "negInfVal": -Infinity,
+            "undefVal": undefined,
+            "negNum": -42,
+            "ok": "kept"
+        }</script>"#;
+        let json = extract_initial_state(html).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        for key in [
+            "emptyMap",
+            "nonEmptyMap",
+            "nestedMap",
+            "setVal",
+            "dateVal",
+            "regexVal",
+            "fnAnon",
+            "fnNamed",
+            "fnAsync",
+            "voidZero",
+            "voidParen",
+            "nanVal",
+            "infVal",
+            "negInfVal",
+            "undefVal",
+        ] {
+            assert!(v[key].is_null(), "expected {key} to normalize to null");
+        }
+        assert_eq!(v["negNum"], -42);
+        assert_eq!(v["ok"], "kept");
+    }
+
+    #[test]
+    fn normalizer_preserves_strings_and_identifier_boundaries() {
+        let html = r#"<script>if (window.__INITIAL_STATE__) { console.log("skip"); }
+        window.__INITIAL_STATE__ = {
+            "s1": "new Map([[\"k\", \"v\"]]) and undefined and function() { return 1; }",
+            "s2": "中文字符串包含 } 和 \"转义引号\" 以及 NaN Infinity -Infinity void 0",
+            "undefined": undefined,
+            "Infinity": Infinity,
+            "fnWithSingleQuote": function() { return '}'; }
+        };</script>"#;
+        let json = extract_initial_state(html).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v["s1"],
+            r#"new Map([["k", "v"]]) and undefined and function() { return 1; }"#
+        );
+        assert_eq!(
+            v["s2"],
+            "中文字符串包含 } 和 \"转义引号\" 以及 NaN Infinity -Infinity void 0"
+        );
+        assert!(v["undefined"].is_null());
+        assert!(v["Infinity"].is_null());
+        assert!(v["fnWithSingleQuote"].is_null());
+
+        // Identifier boundary: `myundefined` must not be partially rewritten.
+        assert_eq!(
+            normalize_state_literal(r#"{"a":myundefined,"b":undefined}"#),
+            r#"{"a":myundefined,"b":null}"#
+        );
+    }
+
+    #[test]
+    fn end_to_end_profile_and_detail_html_with_non_json_state() {
+        let profile_html = r#"<html><script>window.__INITIAL_STATE__ = {
+            "global": {
+                "cache": new Map([["k", "v"], ["nested", new Map([["a", "b"]])]]),
+                "tags": new Set(["t1", "t2"]),
+                "updatedAt": new Date(1794462771000),
+                "matcher": new RegExp("abc", "i"),
+                "hook": function() { return 1; },
+                "empty": void 0,
+                "score": NaN,
+                "max": Infinity,
+                "min": -Infinity,
+                "missing": undefined
+            },
+            "user": {
+                "userPageData": {
+                    "_rawValue": {
+                        "basicInfo": {
+                            "nickname": "小红书测试博主",
+                            "desc": "包含 new Map([[\"a\",\"b\"]]) 与 undefined 的简介",
+                            "imageb": "https://sns-avatar-qc.xhscdn.com/avatar/test"
+                        }
+                    }
+                },
+                "notes": {
+                    "_rawValue": [[{
+                        "id": "66f00a22000000001e01c0e4",
+                        "xsecToken": "tok123",
+                        "noteCard": {
+                            "displayTitle": "笔记标题含 function() 和 }",
+                            "type": "normal",
+                            "time": 1794462771000,
+                            "cover": {"urlDefault": "https://sns-webpic-qc.xhscdn.com/c1"},
+                            "user": {"nickname": "小红书测试博主"},
+                            "interactInfo": {"likedCount": "88"}
+                        }
+                    }]]
+                }
+            }
+        };</script></html>"#;
+        let profile_json = extract_initial_state(profile_html).unwrap();
+        let page = parse_profile_state(&profile_json).unwrap();
+        assert_eq!(page.profile.nickname, "小红书测试博主");
+        assert_eq!(
+            page.profile.desc.as_deref(),
+            Some("包含 new Map([[\"a\",\"b\"]]) 与 undefined 的简介")
+        );
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.notes[0].title, "笔记标题含 function() 和 }");
+
+        let detail_html = r#"<html><script>window.__INITIAL_STATE__ = {
+            "runtime": {
+                "map": new Map([["id", "66f00a22000000001e01c0e4"]]),
+                "set": new Set([1, 2]),
+                "ts": new Date("2026-12-25"),
+                "cb": function() { return 1; },
+                "v": void 0,
+                "n": NaN,
+                "inf": Infinity,
+                "ninf": -Infinity,
+                "u": undefined
+            },
+            "note": {
+                "firstNoteId": "66f00a22000000001e01c0e4",
+                "noteDetailMap": {
+                    "66f00a22000000001e01c0e4": {
+                        "note": {
+                            "title": "详情页测试",
+                            "desc": "正文含 undefined 和 new Map([])",
+                            "type": "normal",
+                            "time": 1794111111000,
+                            "imageList": [{"urlDefault": "https://sns-webpic-qc.xhscdn.com/img1"}]
+                        }
+                    }
+                }
+            }
+        }</script></html>"#;
+        let detail_json = extract_initial_state(detail_html).unwrap();
+        let detail = parse_note_detail_state(&detail_json, "66f00a22000000001e01c0e4").unwrap();
+        assert_eq!(detail.title.as_deref(), Some("详情页测试"));
+        assert_eq!(
+            detail.desc.as_deref(),
+            Some("正文含 undefined 和 new Map([])")
+        );
+        assert_eq!(detail.images, vec!["https://sns-webpic-qc.xhscdn.com/img1"]);
+    }
+
+    #[test]
+    fn normalizer_handles_comments_quotes_void_forms_and_malformed_linearly() {
+        // Comments containing quotes/braces must not break extraction or normalization.
+        let commented_html = r#"<script>window.__INITIAL_STATE__ = {
+            // don't close } here
+            "a": /* 'still' } comment */ undefined,
+            "b": void 0.5,
+            "c": void .5,
+            "d": void -1,
+            "e": void +1,
+            "f": void !0,
+            "g": void [],
+            "h": void {},
+            "i": +Infinity,
+            "j": void 1e-3,
+            "url": "https://example.com//not-a-comment"
+        };</script>"#;
+        let json = extract_initial_state(commented_html).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            assert!(v[key].is_null(), "expected {key} to normalize to null");
+        }
+        assert_eq!(v["url"], "https://example.com//not-a-comment");
+
+        // Single-quoted and backtick strings containing `"` and keywords must stay intact.
+        assert_eq!(
+            normalize_state_literal(r#"{"a": 'x "undefined" NaN', "b": `y "Infinity" undefined`}"#),
+            r#"{"a": 'x "undefined" NaN', "b": `y "Infinity" undefined`}"#
+        );
+
+        // Unmatched `(` followed by a valid `new Map(...)` must still normalize the valid
+        // call, and repeated unmatched opens must not degrade into O(n^2) rescanning.
+        let mixed = r#"{"bad":new Foo(,"good":new Map([["k",1]])}"#;
+        assert_eq!(
+            normalize_state_literal(mixed),
+            r#"{"bad":new Foo(,"good":null}"#
+        );
+
+        let many_unmatched_new = format!("{{{}}}", "new A(".repeat(5_000));
+        let normalized_new = normalize_state_literal(&many_unmatched_new);
+        assert_eq!(normalized_new, many_unmatched_new);
+
+        let many_unmatched_void = format!("{{{}}}", "void(".repeat(5_000));
+        let normalized_void = normalize_state_literal(&many_unmatched_void);
+        assert_eq!(normalized_void, many_unmatched_void);
+
+        let many_nested_fn_no_brace = format!("{}{}", "function(".repeat(2_000), ")".repeat(2_000));
+        let normalized_fn = normalize_state_literal(&many_nested_fn_no_brace);
+        assert_eq!(normalized_fn, many_nested_fn_no_brace);
+    }
+
+    #[test]
+    fn browser_fetch_script_uses_cycle_safe_state_serializer() {
+        let script = XHS_BROWSER_FETCH_SCRIPT;
+        assert!(script.contains("new WeakSet()"));
+        assert!(script.contains("ancestors.delete(val)"));
+        assert!(script.contains("MAX_NODES = 50000"));
+        assert!(script.contains("MAX_ARRAY_LEN = 10000"));
+        assert!(script.contains("Object.create(null)"));
+        assert!(script.contains("t === 'bigint'"));
+        assert!(script.contains("val instanceof Set"));
+        assert!(script.contains("val instanceof Map"));
+        assert!(script.contains("const partJson = serializeState(partVal);"));
     }
 
     /* ── profile state parsing ─────────────────────────────────────── */
