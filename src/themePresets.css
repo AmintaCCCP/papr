@@ -206,7 +206,7 @@
   --ink: #162033;
   --ink-2: #33415c;
   --muted: #586782;
-  --muted-2: #62718c;
+  --muted-2: #5a6984;
   --hair: rgba(30, 58, 108, 0.09);
   --hair-strong: rgba(30, 58, 108, 0.16);
   --control-border: rgba(30, 58, 108, 0.56);
@@ -215,7 +215,7 @@
   --hover: rgba(37, 99, 235, 0.05);
   --selected: rgba(37, 99, 235, 0.1);
 
-  --accent: #2563eb;
+  --accent: #1e59d8;
   --accent-soft: rgba(37, 99, 235, 0.11);
   --accent-ink: #1d4ed8;
   --on-accent: #ffffff;
@@ -372,7 +372,7 @@
   --ink: #221d17;
   --ink-2: #3d352c;
   --muted: #645a4d;
-  --muted-2: #6e6355;
+  --muted-2: #675c4e;
   --hair: rgba(54, 42, 28, 0.11);
   --hair-strong: rgba(54, 42, 28, 0.22);
   --control-border: rgba(54, 42, 28, 0.56);
@@ -384,6 +384,7 @@
   --accent: #9a3b26;
   --accent-soft: rgba(154, 59, 38, 0.1);
   --accent-ink: #7d2c1b;
+  --danger: oklch(0.49 0.17 28);
   --on-accent: #faf6ee;
   --on-solid: #ffffff;
   --favicon-surface: #faf6ee;
@@ -422,6 +423,7 @@
   --accent: #df7a5e;
   --accent-soft: rgba(223, 122, 94, 0.18);
   --accent-ink: #f0a28b;
+  --danger: oklch(0.68 0.16 28);
   --on-accent: #191410;
   --on-solid: #ffffff;
   --favicon-surface: #efe9dc;
@@ -544,7 +546,7 @@
   --ink: #1b2620;
   --ink-2: #36473d;
   --muted: #53665b;
-  --muted-2: #5d7065;
+  --muted-2: #576a5f;
   --hair: #dce5df;
   --hair-strong: #c5d4cb;
   --control-border: rgba(27, 38, 32, 0.54);
@@ -683,7 +685,7 @@
   --ink: #231e18;
   --ink-2: #42392e;
   --muted: #665c4e;
-  --muted-2: #6f6557;
+  --muted-2: #6b6153;
   --hair: rgba(45, 36, 24, 0.1);
   --hair-strong: rgba(45, 36, 24, 0.18);
   --control-border: rgba(45, 36, 24, 0.54);

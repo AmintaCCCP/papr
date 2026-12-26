@@ -171,4 +171,90 @@ describe("SavedViewDialog", () => {
     expect(screen.queryByText("42 matching articles")).toBeNull();
     expect(saveBtn.disabled).toBe(true);
   });
+
+  it("manages icon menu focus, circular keyboard navigation, localized labels, and restores focus on close", () => {
+    render(<SavedViewDialog onSaved={vi.fn()} onClose={vi.fn()} />);
+
+    const trigger = screen.getByRole("button", { name: "Choose icon" });
+    fireEvent.click(trigger);
+
+    const menu = screen.getByRole("menu", { name: "Choose icon" });
+    const items = screen.getAllByRole("menuitemradio");
+    expect(items.length).toBe(8);
+    // Focus lands on the currently checked menuitemradio ("Sparkle")
+    expect(document.activeElement).toBe(items[0]);
+    expect(items[0].getAttribute("aria-checked")).toBe("true");
+    // Localized human-readable labels, never raw English slugs like "book-open"
+    const labels = items.map((el) => el.getAttribute("aria-label"));
+    expect(labels).not.toContain("book-open");
+    expect(labels).not.toContain("sparkle");
+    expect(labels).toContain("Open book");
+    expect(labels).toContain("Sparkle");
+
+    // Circular ArrowDown / ArrowRight / ArrowUp / ArrowLeft / Home / End navigation
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    fireEvent.keyDown(menu, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(items[2]);
+    fireEvent.keyDown(menu, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(items[1]);
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    fireEvent.keyDown(menu, { key: "Home" });
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(menu, { key: "End" });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    // Escape closes menu and restores focus to trigger button
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Choose icon" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Selecting an icon closes menu and restores focus to trigger button
+    fireEvent.click(trigger);
+    const openBookItem = screen.getByRole("menuitemradio", {
+      name: "Open book",
+    });
+    fireEvent.click(openBookItem);
+    expect(screen.queryByRole("menu", { name: "Choose icon" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Clicking outside inside dialog closes menu and restores focus to trigger
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu", { name: "Choose icon" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("dialog"));
+    expect(screen.queryByRole("menu", { name: "Choose icon" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("links the query input to .sv-status-row via aria-describedby and sets aria-invalid on invalid query", async () => {
+    apiMock.previewSavedView.mockResolvedValue({
+      validation: {
+        valid: false,
+        error: "Unknown operator: bad:",
+        suggestion: "Try tag:",
+        invalidToken: "bad:1",
+        operatorCount: 0,
+        freeTextTerms: 0,
+      },
+      totalCount: 0,
+      unreadCount: 0,
+    });
+
+    render(<SavedViewDialog onSaved={vi.fn()} onClose={vi.fn()} />);
+    const queryInput = screen.getByLabelText("Query");
+    const describedById = queryInput.getAttribute("aria-describedby");
+    expect(describedById).toBeTruthy();
+    const statusRow = document.getElementById(describedById as string);
+    expect(statusRow?.classList.contains("sv-status-row")).toBe(true);
+
+    fireEvent.change(queryInput, { target: { value: "bad:1" } });
+
+    await waitFor(() => {
+      expect(queryInput.getAttribute("aria-invalid")).toBe("true");
+      expect(statusRow?.textContent).toContain("Unknown operator: bad:");
+    });
+  });
 });

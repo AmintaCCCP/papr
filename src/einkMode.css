@@ -546,8 +546,8 @@
 .eink-switch {
   position: relative;
   flex-shrink: 0;
-  width: 36px;
-  height: 20px;
+  width: 42px;
+  height: 24px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid var(--control-border);
@@ -565,15 +565,15 @@
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   border-radius: 999px;
   background: var(--ink);
   transition: transform 0.14s ease;
 }
 
 .eink-switch[aria-checked="true"] .eink-switch-thumb {
-  transform: translateX(16px);
+  transform: translateX(18px);
   background: var(--on-accent);
 }
 
@@ -583,9 +583,39 @@
   gap: 6px;
 }
 
-.eink-section.is-muted,
+.eink-section.is-muted {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--control-border);
+  background: var(--paper);
+}
+
+.eink-section.is-muted .eink-val {
+  color: var(--muted);
+}
+
+.eink-section.is-muted .eink-preset-btn {
+  background: var(--panel);
+  border-style: dashed;
+  border-color: var(--control-border);
+  color: var(--muted);
+}
+
+.eink-section.is-muted .eink-preset-btn:hover {
+  border-style: solid;
+  border-color: var(--ink-2);
+  background: var(--hover);
+  color: var(--ink);
+}
+
 .eink-switch-row.is-muted {
-  opacity: 0.56;
+  background: var(--paper);
+  border-style: dashed;
+  border-color: var(--control-border);
+}
+
+.eink-switch-row.is-muted .eink-switch-label {
+  color: var(--muted);
 }
 
 .eink-label-row {

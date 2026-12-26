@@ -27,9 +27,10 @@ flowchart TB
         MATCH -->|"YouTube / Reddit / Mastodon / 小宇宙"| OTHER["频道/播放列表 · Subreddit .rss<br/>· ActivityPub 校验 · 小宇宙播客 RSS 发现"]
     end
 
-    subgraph PlatformFetch["平台专项抓取与登录联动（youtube.rs / xiaohongshu.rs / platform_auth.rs）"]
-        YT["YouTube InnerTube 多客户端字幕<br/>PO-Token 过滤 · 原声音轨优先 · HlsBudget 护栏<br/>yt-signin 零 IPC 登录窗 + SAPISIDHASH"]
-        XHS["小红书低频抖动节流 + Playwright/Patchright 回退<br/>XhsCircuitBreaker 持久熔断（15m-6h + 半开探针）<br/>xhs-signin 零 IPC 登录窗"]
+    subgraph PlatformFetch["平台专项抓取、自适应调度与解析护栏（youtube.rs / xiaohongshu.rs / adaptive_refresh.rs / platform_auth.rs）"]
+        SCHED["自适应刷新与错峰调度（adaptive_refresh.rs）<br/>区间 [5m, 24h] · 300s 确定性错峰 · 24h 沉睡衰减<br/>scheduler.rs MAINTENANCE_LAST_RUN_KEY 维护协调"]
+        YT["YouTube InnerTube 多客户端字幕<br/>PO-Token 过滤 · 原声音轨优先 · HlsBudget 护栏<br/>yt-signin 零 IPC 登录窗 + SAPISIDHASH + 设置/阅读器认证 UI"]
+        XHS["小红书低频抖动节流 + Patchright 回退 + PlatformAuthBanner<br/>XhsCircuitBreaker 持久熔断（15m-6h + 半开探针）<br/>StateScanner 线性扫描 + 有界序列化（64层 / 50000节点 / 10000数组 / WeakSet）"]
     end
 
     subgraph Extraction["全文提取流水线（extraction/mod.rs + commands.rs）"]
@@ -84,19 +85,34 @@ flowchart TB
 
 ---
 
-## 5. YouTube 字幕提取、小红书浏览器运行时与抓取护栏
+## 5. YouTube 字幕提取、小红书防风控解析、自适应刷新与抓取护栏
 
-### 5.1 YouTube 多客户端字幕提取与登录态联动（PR #239 / PR #242）
+### 5.1 YouTube 多客户端字幕提取与平台认证 UI（PR #239 / PR #242 / PR #252）
 
 - **InnerTube 多客户端与 PO-Token 过滤（`crates/papr-core/src/youtube.rs`）**：按顺序调度多套 InnerTube 客户端提取视频字幕，自动过滤需要 PO-Token 的受限轨道，优先选择视频原声音轨（避免误抓自动配音轨道），并在遇到 HLS-VTT 分片字幕时受 **`HlsBudget`** 预算护栏控制执行有界重试。
-- **登录态 `SAPISIDHASH` 与 `yt-signin` 窗口（`src-tauri/src/platform_auth.rs`）**：用户可通过独立零 IPC 权限的 `yt-signin` 持久化窗口登录 YouTube；认证抓取时仅向固定 InnerTube 端点发送 `Authorization: SAPISIDHASH` 与严格限定域名（`youtube.com` / `www.youtube.com` / `m.youtube.com`）的会话 Cookie，并使用独立无共享 Cookie Jar 的 HTTP 客户端（`build_client_no_cookies`），准确区分登录失效（`youtubeAuthInvalid`）与私密/会员视频不可播放（`youtubeUnplayable`）。
+- **登录态 `SAPISIDHASH`、`yt-signin` 窗口与前端认证引导（`src-tauri/src/platform_auth.rs`、`src/components/SettingsDialog.tsx`、`src/components/PlatformAuthBanner.tsx`）**：用户可通过独立零 IPC 权限的 `yt-signin` 持久化窗口登录 YouTube；设置页提供专属 YouTube 平台认证状态与登录/退出入口，阅读器在遇到登录失效（`youtubeAuthInvalid`）或需要认证的视频时也会主动展示内联登录引导，便于一键重新授权。认证抓取时仅向固定 InnerTube 端点发送 `Authorization: SAPISIDHASH` 与严格限定域名（`youtube.com` / `www.youtube.com` / `m.youtube.com`）的会话 Cookie，并使用独立无共享 Cookie Jar 的 HTTP 客户端（`build_client_no_cookies`），准确区分登录失效（`youtubeAuthInvalid`）与私密/会员视频不可播放（`youtubeUnplayable`）。
 
-### 5.2 小红书反风控、Playwright 回退与持久熔断器（PR #242）
+### 5.2 小红书反风控登录、熔断提示条与有界解析护栏（PR #242 / PR #252 / PR #264）
 
 - **低频抖动节流与 Playwright / Patchright 浏览器回退**：小红书解析器（`crates/papr-core/src/ingestion/parsers/xiaohongshu.rs`）支持受管 Bun + **Patchright**（Playwright 兼容 Chromium 运行时）浏览器回退，统一使用一致的桌面浏览器 UA，应用代理配置并内置低频 ±50% 抖动节流（列表抓取基准间隔 **`FEED_THROTTLE_MS = 4500ms`**、详情抓取基准间隔 **`DETAIL_THROTTLE_MS = 3500ms`**、单次超时 **`BROWSER_FETCH_TIMEOUT = 45s`**，单轮详情上限 `maxDetailsPerRefresh` 钳制在 `0..=10`）。
-- **持久化登录窗与 `XhsCircuitBreaker` 熔断器**：支持通过零 IPC 权限的 **`xhs-signin`** 持久化 Cookie 窗口完成登录；当检测到风控验证页或封禁信号时，`XhsCircuitBreaker` 自动熔断，执行 **15 分钟至 6 小时指数退避冷却** 与单次半开探测（half-open probe），熔断期间自动跳过调度周期并在恢复后重置失败计数与退避状态。
+- **应用内防风控登录与熔断提示条（`PlatformAuthBanner.tsx`、`SettingsDialog.tsx`）**：支持通过零 IPC 权限的 **`xhs-signin`** 持久化 Cookie 窗口完成应用内登录，并在设置页集中管理小红书认证状态与抓取详情上限；当检测到风控验证页或封禁信号时，`XhsCircuitBreaker` 自动熔断，执行 **15 分钟至 6 小时指数退避冷却** 与单次半开探测（half-open probe），同时向前端推送状态并在顶部渲染 **`PlatformAuthBanner`** 熔断提示条（展示剩余冷却时间与一键重新登录入口），熔断期间自动跳过调度周期并在恢复后重置失败计数与退避状态。
+- **`StateScanner` 线性规范化与有界序列化护栏（PR #264）**：为防止异常或超深 `__INITIAL_STATE__` 载荷引发回溯卡顿或内存膨胀，`xiaohongshu.rs` 引入基于配对索引的线性时间 JS 字面量扫描器 **`StateScanner`**（惰性构建 `CloseIndex` 跳过平衡括号块，忽略字符串与 JS 注释中的分隔符）；同时在浏览器端 `serializeState` 阶段强制执行有界序列化护栏——最大递归深度 **`MAX_DEPTH = 64`**、最大节点预算 **`MAX_NODES = 50000`**、单数组最大长度 **`MAX_ARRAY_LEN = 10000`**，并通过 **`WeakSet`** 祖先集合检测循环引用，超限时安全截断而非耗尽内存。
 
-### 5.3 抓取协议与子进程安全边界（PR #226 / PR #228 / PR #249）
+### 5.3 自适应刷新间隔、确定性错峰与周期维护调度（PR #260）
+
+针对后台 `RefreshScope::Due` 自动刷新链路，`crates/papr-core/src/ingestion/adaptive_refresh.rs` 与 `src-tauri/src/scheduler.rs` 协作实现按实际更新频率自适应伸缩的错峰调度：
+
+- **核心常量与调度函数（`adaptive_refresh.rs`）**：
+  - 最小自适应间隔 **`MIN_ADAPTIVE_INTERVAL_MIN = 5`**（分钟，同时作为 SQL 候选预筛阈值）；
+  - 最大自适应间隔 **`MAX_ADAPTIVE_INTERVAL_MIN = 1_440`**（分钟，即 24 小时）；
+  - 确定性错峰窗口上限 **`MAX_STAGGER_SECS = 300`**（秒，即 5 分钟），由 **`stagger_offset_secs(feed_id)`** 通过 Knuth 32 位乘法哈希将相邻 `feed_id` 均匀分散在 `0..300s` 内，避免整点并发尖峰。
+- **动态间隔与 24 小时沉睡衰减（`compute_adaptive_interval_min` / `filter_due_feeds`）**：
+  - 对未设置手动单源 `refresh_interval_min`、已完成首次抓取且 `consecutive_failures == 0` 的健康订阅源，采样最近 10 篇文章的发布时间戳（不足 2 篇或无正间隔时回退至全局间隔 `global_min`），取相邻正间隔均值的 **1/2** 并钳制到 `[5, 1440]` 分钟；
+  - 若最新文章距当前时间已超过 **24 小时**（`STALE_FEED_THRESHOLD_SECS = 24 * 3600`），按 `max(adaptive_min, min(age_since_latest / 2, 1440))` 平滑衰减拉长轮询间隔，避免曾经高频但现已停更的订阅源长期滞留在 5 分钟高频轮询；
+  - 手动配置过单源间隔、从未抓取或处于失败退避（`consecutive_failures > 0`）的源直接透传，保留既有退避与自动暂停规则；SQLite v51 新增覆盖索引加速候选文章时间采样。
+- **周期维护协调（`MAINTENANCE_LAST_RUN_KEY`）**：`src-tauri/src/scheduler.rs` 在每轮有效刷新后写入设置键 **`MAINTENANCE_LAST_RUN_KEY`** 时间戳，使空闲心跳周期在达到一个完整全局间隔前直接短路跳过重型尾部维护任务，降低空闲 I/O 与唤醒开销。
+
+### 5.4 抓取协议与子进程安全边界（PR #226 / PR #228 / PR #249）
 
 - **HTTP 重定向状态码边界（PR #249）**：`fetch.rs` 仅对标准重定向状态码 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 跳转，避免将 `304 Not Modified` 或其他非重定向 `3xx` 响应误报为 `Redirect missing Location header`。
 - **HTTP(S) 链接白名单、规则二次清洗与 RSSHub 危险环境变量过滤（PR #226 / PR #228）**：全摄取与打开链路仅允许 `http://` / `https://` 协议；规则改写 HTML 后强制重新经过 `sanitize` 二次清洗；本地 RSSHub 子进程通过**危险环境变量前缀与敏感键黑名单**（`DISALLOWED_ENV_KEY_PREFIXES`：`LD_`、`DYLD_`、`BUN_`、`PLAYWRIGHT_`、`OPENSSL_` 以及 `DISALLOWED_ENV_KEYS` 如 `NODE_OPTIONS`/`NODE_TLS_REJECT_UNAUTHORIZED`/`PATH`/`PORT` 等）拒绝高危系统、运行时与代理键注入。

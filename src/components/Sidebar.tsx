@@ -75,6 +75,7 @@ const sameQuery = (a: ArticleQuery, b: ArticleQuery) =>
 /** Enter / Space activator for a div that behaves as a button — gives the
  *  sidebar's clickable rows keyboard parity with their onClick. */
 const onActivate = (fn: () => void) => (e: React.KeyboardEvent) => {
+  if (e.target !== e.currentTarget) return;
   if (e.key === "Enter" || e.key === " ") {
     e.preventDefault();
     fn();
@@ -529,76 +530,109 @@ function Sidebar({
     ];
   };
 
-  const folderMenu = (folder: Folder): MenuEntry[] => [
-    {
-      icon: "check-all",
-      label: t("sidebar.markAllRead"),
-      onClick: () => markScopeAllRead({ kind: "folder", value: folder.id }),
-    },
-    {
-      icon: "refresh",
-      label: t("sidebar.refreshFolder"),
-      onClick: () => onRefresh({ folderId: folder.id }),
-    },
-    { separator: true },
-    {
-      icon: "folder",
-      label: t("sidebar.newSubfolder"),
-      onClick: () =>
-        setPrompt({
-          title: t("sidebar.newSubfolderTitle"),
-          initial: "",
-          placeholder: t("sidebar.folderNamePlaceholder"),
-          onSubmit: (v) =>
-            api
-              .createFolder(v, folder.id)
-              .then(() => {
-                setCollapsed((s) => ({ ...s, [folder.id]: false }));
-                qc.invalidateQueries({ queryKey: ["folders"] });
-                onToast(t("app.folderCreated"));
-              })
-              .catch((e) => reportError(e)),
-        }),
-    },
-    ...(folder.parentId != null
-      ? ([
-          {
-            icon: "arrow-up",
-            label: t("sidebar.moveFolderToRoot"),
-            onClick: () =>
-              guard(
-                api.moveFolder(folder.id, null),
-                t("sidebar.toastFolderMovedToRoot", { folder: folder.name }),
-              ),
-          },
-        ] as MenuEntry[])
-      : []),
-    {
-      icon: "settings",
-      label: t("sidebar.renameMenu"),
-      onClick: () =>
-        setPrompt({
-          title: t("sidebar.renameFolderTitle"),
-          initial: folder.name,
-          placeholder: t("sidebar.folderNamePlaceholder"),
-          onSubmit: (v) =>
-            guard(api.renameFolder(folder.id, v), t("sidebar.toastRenamed")),
-        }),
-    },
-    { separator: true },
-    {
-      icon: "trash",
-      label: t("sidebar.deleteFolder"),
-      danger: true,
-      onClick: () =>
-        guardDelete(
-          () => api.deleteFolder(folder.id),
-          t("sidebar.toastFolderDeleted"),
-          "folder",
-          folder.id,
-        ),
-    },
-  ];
+  const openMenuFromKeyboard = (
+    e: React.KeyboardEvent<HTMLElement>,
+    build: (x: number, y: number) => Menu,
+  ): boolean => {
+    if (isComposingKey(e.nativeEvent)) return false;
+    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      e.preventDefault();
+      const rect = e.currentTarget.getBoundingClientRect();
+      setMenu(build(rect.left + Math.min(24, rect.width / 2), rect.bottom));
+      return true;
+    }
+    return false;
+  };
+
+  const folderMenu = (folder: Folder): MenuEntry[] => {
+    const moves: MenuEntry[] = flatFolderOptions
+      .filter(({ folder: fo }) => canMoveFolder(allFolders, folder.id, fo.id))
+      .map(({ folder: fo, pathLabel }) => ({
+        icon: "folder" as const,
+        label: t("sidebar.moveToFolder", { folder: pathLabel }),
+        onClick: () => {
+          if (collapsed[fo.id]) {
+            setCollapsed((s) => ({ ...s, [fo.id]: false }));
+          }
+          guard(
+            api.moveFolder(folder.id, fo.id),
+            t("sidebar.toastFolderMoved", {
+              folder: folder.name,
+              target: pathLabel,
+            }),
+          );
+        },
+      }));
+    if (folder.parentId != null) {
+      moves.push({
+        icon: "arrow-up",
+        label: t("sidebar.moveFolderToRoot"),
+        onClick: () =>
+          guard(
+            api.moveFolder(folder.id, null),
+            t("sidebar.toastFolderMovedToRoot", { folder: folder.name }),
+          ),
+      });
+    }
+    return [
+      {
+        icon: "check-all",
+        label: t("sidebar.markAllRead"),
+        onClick: () => markScopeAllRead({ kind: "folder", value: folder.id }),
+      },
+      {
+        icon: "refresh",
+        label: t("sidebar.refreshFolder"),
+        onClick: () => onRefresh({ folderId: folder.id }),
+      },
+      { separator: true },
+      {
+        icon: "folder",
+        label: t("sidebar.newSubfolder"),
+        onClick: () =>
+          setPrompt({
+            title: t("sidebar.newSubfolderTitle"),
+            initial: "",
+            placeholder: t("sidebar.folderNamePlaceholder"),
+            onSubmit: (v) =>
+              api
+                .createFolder(v, folder.id)
+                .then(() => {
+                  setCollapsed((s) => ({ ...s, [folder.id]: false }));
+                  qc.invalidateQueries({ queryKey: ["folders"] });
+                  onToast(t("app.folderCreated"));
+                })
+                .catch((e) => reportError(e)),
+          }),
+      },
+      ...(moves.length ? [{ separator: true } as MenuEntry, ...moves] : []),
+      {
+        icon: "settings",
+        label: t("sidebar.renameMenu"),
+        onClick: () =>
+          setPrompt({
+            title: t("sidebar.renameFolderTitle"),
+            initial: folder.name,
+            placeholder: t("sidebar.folderNamePlaceholder"),
+            onSubmit: (v) =>
+              guard(api.renameFolder(folder.id, v), t("sidebar.toastRenamed")),
+          }),
+      },
+      { separator: true },
+      {
+        icon: "trash",
+        label: t("sidebar.deleteFolder"),
+        danger: true,
+        onClick: () =>
+          guardDelete(
+            () => api.deleteFolder(folder.id),
+            t("sidebar.toastFolderDeleted"),
+            "folder",
+            folder.id,
+          ),
+      },
+    ];
+  };
 
   const tagMenu = (tag: Tag): MenuEntry[] => {
     const idx = allTags.findIndex((tg) => tg.id === tag.id);
@@ -1079,6 +1113,16 @@ function Sidebar({
         }}
         onClick={() => select({ kind: "topic", value: topic.id }, topic.name)}
         onKeyDown={(e) => {
+          if (
+            openMenuFromKeyboard(e, (x, y) => ({
+              x,
+              y,
+              kind: "topic",
+              topic,
+            }))
+          ) {
+            return;
+          }
           if (isComposingKey(e.nativeEvent)) return;
           if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
             e.preventDefault();
@@ -1139,9 +1183,19 @@ function Sidebar({
           setDropFolder(null);
         }}
         onClick={() => select({ kind: "feed", value: f.id }, f.title)}
-        onKeyDown={onActivate(() =>
-          select({ kind: "feed", value: f.id }, f.title),
-        )}
+        onKeyDown={(e) => {
+          if (
+            openMenuFromKeyboard(e, (x, y) => ({
+              x,
+              y,
+              kind: "feed",
+              feed: f,
+            }))
+          ) {
+            return;
+          }
+          onActivate(() => select({ kind: "feed", value: f.id }, f.title))(e);
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY, kind: "feed", feed: f });
@@ -1290,12 +1344,24 @@ function Sidebar({
                         sv.name || t("smart.savedView"),
                       )
                     }
-                    onKeyDown={onActivate(() =>
-                      select(
-                        { kind: "savedView", value: sv.id },
-                        sv.name || t("smart.savedView"),
-                      ),
-                    )}
+                    onKeyDown={(e) => {
+                      if (
+                        openMenuFromKeyboard(e, (x, y) => ({
+                          x,
+                          y,
+                          kind: "savedView",
+                          view: sv,
+                        }))
+                      ) {
+                        return;
+                      }
+                      onActivate(() =>
+                        select(
+                          { kind: "savedView", value: sv.id },
+                          sv.name || t("smart.savedView"),
+                        ),
+                      )(e);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       setMenu({
@@ -1632,15 +1698,12 @@ function Sidebar({
                     : undefined
                 }
               >
-                {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
+                {/* biome-ignore lint/a11y/noStaticElementInteractions: non-interactive folder row container supports drag-and-drop and context menu while child controls are native buttons */}
                 <div
                   className={`sb-folder ${isCollapsed ? "collapsed" : ""} ${
                     folderActive ? "active" : ""
                   } ${dragFolderId === folder.id ? "dragging" : ""}`}
                   style={{ "--sb-depth": visualDepth } as CSSProperties}
-                  role="button"
-                  tabIndex={0}
-                  aria-current={folderActive || undefined}
                   draggable
                   onDragStart={(e) => {
                     e.stopPropagation();
@@ -1654,12 +1717,6 @@ function Sidebar({
                     setDragFolderId(null);
                     setDropFolder(null);
                   }}
-                  onClick={() =>
-                    select({ kind: "folder", value: folder.id }, folder.name)
-                  }
-                  onKeyDown={onActivate(() =>
-                    select({ kind: "folder", value: folder.id }, folder.name),
-                  )}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setMenu({
@@ -1670,17 +1727,18 @@ function Sidebar({
                     });
                   }}
                 >
-                  {/* The chevron is the expand/collapse affordance; clicking the
+                  {/* Sibling native buttons: chevron toggles expand/collapse;
                       folder name selects the folder's combined article view. */}
                   <button
                     type="button"
                     className="sb-folder-toggle"
-                    aria-label={t(
+                    aria-label={`${t(
                       isCollapsed
                         ? "sidebar.expandFolder"
                         : "sidebar.collapseFolder",
-                    )}
+                    )}: ${folder.name}`}
                     aria-expanded={!isCollapsed}
+                    aria-controls={`sb-folder-children-${folder.id}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       setCollapsed((s) => ({
@@ -1691,7 +1749,37 @@ function Sidebar({
                   >
                     <Icon name="chevron-down" size={11} />
                   </button>
-                  <span className="sb-folder-name">{folder.name}</span>
+                  <button
+                    type="button"
+                    className="sb-folder-name"
+                    aria-current={folderActive ? "page" : undefined}
+                    style={{
+                      appearance: "none",
+                      background: "none",
+                      border: "none",
+                      padding: 0,
+                      margin: 0,
+                      font: "inherit",
+                      letterSpacing: "inherit",
+                      color: "inherit",
+                      textAlign: "left",
+                      cursor: "pointer",
+                      minWidth: 0,
+                    }}
+                    onClick={() =>
+                      select({ kind: "folder", value: folder.id }, folder.name)
+                    }
+                    onKeyDown={(e) => {
+                      openMenuFromKeyboard(e, (x, y) => ({
+                        x,
+                        y,
+                        kind: "folder",
+                        folder,
+                      }));
+                    }}
+                  >
+                    {folder.name}
+                  </button>
                   {showCounts &&
                     (isCollapsed || folderActive) &&
                     folderUnread > 0 && (
@@ -1699,7 +1787,7 @@ function Sidebar({
                     )}
                 </div>
                 {!isCollapsed && (
-                  <>
+                  <div id={`sb-folder-children-${folder.id}`}>
                     {!flatLeaf &&
                       (depth >= MAX_FOLDER_DEPTH - 1
                         ? (() => {
@@ -1731,7 +1819,7 @@ function Sidebar({
                             renderFolderNode(child, depth + 1, nextVisited),
                           ))}
                     {inFolder.map((f) => feedRow(f, depth + 1))}
-                  </>
+                  </div>
                 )}
               </div>
             );
@@ -1800,9 +1888,21 @@ function Sidebar({
             }}
             onDrop={() => dropTag(tag.id)}
             onClick={() => select({ kind: "tag", value: tag.id }, tag.name)}
-            onKeyDown={onActivate(() =>
-              select({ kind: "tag", value: tag.id }, tag.name),
-            )}
+            onKeyDown={(e) => {
+              if (
+                openMenuFromKeyboard(e, (x, y) => ({
+                  x,
+                  y,
+                  kind: "tag",
+                  tag,
+                }))
+              ) {
+                return;
+              }
+              onActivate(() =>
+                select({ kind: "tag", value: tag.id }, tag.name),
+              )(e);
+            }}
             onContextMenu={(e) => {
               e.preventDefault();
               setMenu({ x: e.clientX, y: e.clientY, kind: "tag", tag });

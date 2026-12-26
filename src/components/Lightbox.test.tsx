@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { useUi } from "../store";
 import Lightbox, { type LightboxItem } from "./Lightbox";
 
 const ITEMS: LightboxItem[] = [
@@ -80,6 +81,7 @@ describe("Lightbox filmstrip & fullscreen", () => {
 
   beforeEach(async () => {
     await i18n.changeLanguage("en");
+    useUi.getState().setPref({ characterShortcutsMode: "single" });
     document.documentElement.removeAttribute("data-reduce-motion");
     installFullscreenMock();
   });
@@ -362,5 +364,119 @@ describe("Lightbox filmstrip & fullscreen", () => {
     expect(() => fireEvent.click(fsBtn)).not.toThrow();
     await Promise.resolve();
     expect(fsBtn.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("respects characterShortcutsMode (off, alt, single) while keeping navigation keys active", () => {
+    const onClose = vi.fn();
+    useUi.getState().setPref({ characterShortcutsMode: "off" });
+    const { container } = render(
+      <Lightbox items={ITEMS} index={0} onClose={onClose} />,
+    );
+
+    // Off mode: F, +, -, 0 (bare or Alt) must not trigger fullscreen or zoom
+    fireEvent.keyDown(window, { key: "f" });
+    fireEvent.keyDown(window, { key: "f", altKey: true });
+    fireEvent.keyDown(window, { key: "+" });
+    fireEvent.keyDown(window, { key: "+", altKey: true });
+    fireEvent.keyDown(window, { key: "-" });
+    fireEvent.keyDown(window, { key: "0" });
+    expect(requestFullscreenMock).not.toHaveBeenCalled();
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "100%",
+    );
+
+    // Arrow navigation and Escape still work in off mode
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(container.querySelector(".lightbox-counter")?.textContent).toBe(
+      "2 / 3",
+    );
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(container.querySelector(".lightbox-counter")?.textContent).toBe(
+      "1 / 3",
+    );
+
+    // Alt mode: bare keys ignored, Alt+key (including Alt+Shift++ / Alt+_) triggers
+    act(() => {
+      useUi.getState().setPref({ characterShortcutsMode: "alt" });
+    });
+    fireEvent.keyDown(window, { key: "f" });
+    fireEvent.keyDown(window, { key: "+" });
+    expect(requestFullscreenMock).not.toHaveBeenCalled();
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "100%",
+    );
+
+    fireEvent.keyDown(window, { key: "f", altKey: true });
+    expect(requestFullscreenMock).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: "+", altKey: true, shiftKey: true });
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "125%",
+    );
+    fireEvent.keyDown(window, { key: "_", altKey: true, shiftKey: true });
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "100%",
+    );
+    fireEvent.keyDown(window, { key: "=", altKey: true });
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "125%",
+    );
+    fireEvent.keyDown(window, { key: "0", altKey: true });
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "100%",
+    );
+
+    // Single mode must never hijack Ctrl/Meta browser zoom shortcuts
+    act(() => {
+      useUi.getState().setPref({ characterShortcutsMode: "single" });
+    });
+    const ctrlPlus = new KeyboardEvent("keydown", {
+      key: "+",
+      ctrlKey: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ctrlPlus);
+    expect(ctrlPlus.defaultPrevented).toBe(false);
+    expect(container.querySelector(".lightbox-ctrl-pct")?.textContent).toBe(
+      "100%",
+    );
+
+    const metaZero = new KeyboardEvent("keydown", {
+      key: "0",
+      metaKey: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(metaZero);
+    expect(metaZero.defaultPrevented).toBe(false);
+  });
+
+  it("exposes polite live status on counter and keeps aria-label stable on fullscreen and filmstrip toggle buttons", () => {
+    const { container } = render(
+      <Lightbox items={ITEMS} index={0} onClose={vi.fn()} />,
+    );
+
+    const counter = container.querySelector(".lightbox-counter") as HTMLElement;
+    expect(counter.getAttribute("role")).toBe("status");
+    expect(counter.getAttribute("aria-live")).toBe("polite");
+    expect(counter.getAttribute("aria-atomic")).toBe("true");
+
+    const fsBtn = container.querySelector(
+      ".lightbox-fullscreen",
+    ) as HTMLButtonElement;
+    const initialFsLabel = fsBtn.getAttribute("aria-label");
+    expect(initialFsLabel).toBe("Fullscreen");
+    expect(fsBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(fsBtn);
+    expect(fsBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(fsBtn.getAttribute("aria-label")).toBe(initialFsLabel);
+
+    const stripBtn = container.querySelector(
+      ".lightbox-filmstrip-toggle",
+    ) as HTMLButtonElement;
+    const initialStripLabel = stripBtn.getAttribute("aria-label");
+    expect(initialStripLabel).toBe("Thumbnail strip");
+    expect(stripBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(stripBtn);
+    expect(stripBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(stripBtn.getAttribute("aria-label")).toBe(initialStripLabel);
   });
 });

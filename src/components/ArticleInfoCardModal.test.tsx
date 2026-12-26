@@ -674,4 +674,24 @@ describe("ArticleInfoCardModal", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose2).toHaveBeenCalledTimes(1);
   });
+
+  it("exposes role=img, aria-label, and matching fallback text on the preview canvas", async () => {
+    mockCanvasApi();
+    vi.spyOn(api, "generateArticleInfoCard").mockResolvedValue(SAMPLE_CARD);
+
+    render(
+      <ArticleInfoCardModal
+        articleId={42}
+        articleTitle="Zero-Copy Parsing"
+        sourceUrl="https://example.com/zero-copy"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const canvas = await screen.findByRole("img", {
+      name: "Article AI Info Card live preview",
+    });
+    expect(canvas.tagName).toBe("CANVAS");
+    expect(canvas.textContent).toBe("Article AI Info Card live preview");
+  });
 });

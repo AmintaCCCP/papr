@@ -25,7 +25,7 @@ flowchart TB
         TICK["后台刷新完成后异步触发"] --> LOCK["单飞锁 briefing_scheduler_lock<br/>交互式 AI 对话进行中则主动让行"]
         LOCK --> CALC["compute_due_and_missed_slots<br/>支持 daily / weekly<br/>过去漏跑最多回补 7 天（MAX_BACKFILL_DAYS = 7）"]
         CALC --> CLAIM["按 (schedule_id, scheduled_date) 幂等抢占<br/>连续补跑间隔 3s（BACKFILL_PACE_DELAY）"]
-        CLAIM --> GEN["ai_pipelines::run_briefing<br/>briefing_engine_config：均衡配额(3/8/24+零丢弃溢出+papr://article兜底)<br/>ProcessingProfile 自动识别 · 零 LLM BM25 历史检索(K1=1.5/B=0.75)<br/>两阶段 45%/30%/25% 头中尾采样 · 旧知重现"]
+        CLAIM --> GEN["ai_pipelines::run_briefing<br/>folder 范围递归涵盖所有后代子文件夹文章<br/>briefing_engine_config：均衡配额(3/8/24+零丢弃溢出+papr://article兜底)<br/>ProcessingProfile 自动识别 · 零 LLM BM25 历史检索(K1=1.5/B=0.75)<br/>两阶段 45%/30%/25% 头中尾采样 · 旧知重现"]
         GEN -->|"成功"| SAVE["落盘简报 + 通知 + briefings-updated"]
         GEN -->|"无文章"| SKIP["标记 skipped_empty（不打扰通知）"]
         GEN -->|"失败"| FAIL["标记 failed + 本地化错误通知<br/>aiIncompleteResponse / aiEmptyResponse"]
@@ -67,6 +67,7 @@ flowchart TB
   - 漏跑日期按**时间正序（从旧到新）**依次执行，相邻补跑之间固定插入 **`BACKFILL_PACE_DELAY = 3s`** 节流延迟，避免触发上游 LLM 速率限制。
 - **单飞锁与交互优先**：调度器持有 `AppState::briefing_scheduler_lock` 防止重入；若检测到用户正在进行交互式 AI 对话或手动简报流式输出，后台调度会主动让行，避免抢占模型额度或卡顿体验。
 - **幂等防重与重试**：每次运行前在 SQLite 中以 `(schedule_id, scheduled_date)` 唯一键执行 `claim_briefing_run`。已记录为 `succeeded`、`running`、`failed` 或 `skipped_empty` 的日期不会被自动心跳重复执行或死循环重试；对于失败任务，用户可在界面查看漏跑缺口（`briefing_list_gaps`）、批量补跑（`briefing_backfill_gaps`）或单条手动重试（`briefing_retry_run`）。
+- **嵌套文件夹范围选择与后代递归涵盖（PR #256）**：简报与定时计划范围选择器（`src/components/BriefingScopeOptions.tsx`）通过 `flattenFoldersWithPath` 按树形层级渲染完整的 `pathLabel` 选项（如 `Parent / Child`）；当选择任意父文件夹作为简报范围（`folder:<id>`）时，后端自动递归纳入该文件夹及其所有后代子文件夹内的文章，无需手动逐一勾选子目录。
 - **调度面板护栏（PR #232）**：桌面端 `BriefingSchedulesPanel` 与 `BriefingScheduleModal` 增加了表单校验、状态锁与防重复提交护栏，避免快速连点导致重复创建或并发触发同一补跑任务。
 - **旧知重现开关（`briefing_resurface_highlights`）**：`ai_pipelines.rs` 读取设置键 `briefing_resurface_highlights`（默认在前端「旧知重现 / Resurface」按钮可控），在生成定时或手动简报时自动穿插近期高价值划线与批注，帮助旧知在日常简报中自然复现。
 - **桌面通知标准化 AI 错误码本地化**：当后台定时简报出现流式中断（`BriefingOutcome::Incomplete`）或模型返回空结果/取消（`BriefingOutcome::Empty` / `Cancelled`）时，`briefing_scheduler.rs` 统一产出标准化错误码 `aiIncompleteResponse` 与 `aiEmptyResponse`，由 `src-tauri/src/notify.rs` 按当前语言（`zh` / `ja` / `en`）本地化为自然可读的桌面通知文案，避免将原始技术代号直接暴露给用户。

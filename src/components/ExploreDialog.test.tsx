@@ -29,7 +29,9 @@ const ENTRIES: DirectoryEntries = [
 
 const h = vi.hoisted(() => ({
   searchFeedDirectory: vi.fn(async () => ENTRIES),
-  listFeeds: vi.fn(async () => []),
+  listFeeds: vi.fn(
+    async (): Promise<Awaited<ReturnType<typeof api.listFeeds>>> => [],
+  ),
   addFeed: vi.fn(),
 }));
 
@@ -90,5 +92,69 @@ describe("ExplorePanel", () => {
       expect(findByText("Daring Fireball")).toBeTruthy();
       expect((input as HTMLInputElement).value).toBe("");
     });
+  });
+
+  it("uses role=group with aria-pressed for category chips and aligns subscribe button aria-label with visible state", async () => {
+    let resolveAdd!: (feed: { title: string }) => void;
+    h.addFeed.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAdd = resolve;
+        }),
+    );
+    h.listFeeds.mockResolvedValueOnce([
+      {
+        id: 1,
+        title: "The Economist",
+        feedUrl: "https://economist.com/rss",
+        siteUrl: "https://economist.com",
+        description: null,
+        faviconUrl: null,
+        folderId: null,
+        unreadCount: 0,
+        fetchError: null,
+        lastFetchedAt: null,
+        refreshIntervalMin: null,
+        sourceType: "rss",
+        openMode: null,
+        autoTranslate: false,
+      },
+    ]);
+
+    const { findByText, getByRole } = renderExplore();
+    await findByText("Daring Fireball");
+
+    const catGroup = getByRole("group", { name: "Categories" });
+    expect(catGroup).toBeTruthy();
+    const allBtn = getByRole("button", { name: "All" });
+    const techBtn = getByRole("button", { name: "Tech" });
+    expect(allBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(techBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(techBtn);
+    expect(allBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(techBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(allBtn);
+
+    // Already-subscribed card starts aria-label with visible "Subscribed"
+    const subscribedBtn = getByRole("button", {
+      name: "Subscribed — The Economist",
+    });
+    expect(subscribedBtn.textContent).toContain("Subscribed");
+
+    // Unsubscribed card starts aria-label with visible "Add"
+    const addBtn = getByRole("button", { name: "Add — Daring Fireball" });
+    expect(addBtn.textContent).toContain("Add");
+
+    // Pending state starts aria-label with visible "Adding…"
+    fireEvent.click(addBtn);
+    await waitFor(() => {
+      expect(addBtn.getAttribute("aria-label")).toBe(
+        "Adding… — Daring Fireball",
+      );
+      expect(addBtn.textContent).toContain("Adding…");
+    });
+
+    resolveAdd({ title: "Daring Fireball" });
   });
 });

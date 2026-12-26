@@ -191,8 +191,11 @@ export default function QuotePosterModal({
                 <canvas
                   ref={canvasRef}
                   className="quote-poster-canvas"
+                  role="img"
                   aria-label={t("quotePoster.previewLabel")}
-                />
+                >
+                  {t("quotePoster.previewLabel")}
+                </canvas>
               </div>
             </div>
 
@@ -202,17 +205,17 @@ export default function QuotePosterModal({
                   <span className="quote-poster-label">
                     {t("quotePoster.styleLabel")}
                   </span>
+                  {/* biome-ignore lint/a11y/useSemanticElements: segmented style selector matches existing UI pattern */}
                   <div
                     className="quote-poster-group-tabs"
-                    role="tablist"
+                    role="group"
                     aria-label={t("quotePoster.styleLabel")}
                   >
                     {POSTER_STYLE_GROUPS.map((group) => (
                       <button
                         key={group}
                         type="button"
-                        role="tab"
-                        aria-selected={styleGroup === group}
+                        aria-pressed={styleGroup === group}
                         className={`quote-poster-tab${styleGroup === group ? " active" : ""}`}
                         onClick={() => handleGroupSelect(group)}
                       >
