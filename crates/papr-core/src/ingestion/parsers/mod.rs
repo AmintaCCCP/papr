@@ -567,4 +567,82 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn load_and_save_json_state_round_trip_and_degrade_on_invalid() {
+        #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct DummyState {
+            count: u32,
+            label: String,
+        }
+
+        let conn = conn();
+        let key = "parser_dummy_state";
+        assert_eq!(
+            load_json_state::<DummyState>(&conn, key),
+            DummyState::default()
+        );
+
+        let state = DummyState {
+            count: 7,
+            label: "ok".into(),
+        };
+        save_json_state(&conn, key, &state);
+        assert_eq!(load_json_state::<DummyState>(&conn, key), state);
+
+        db::set_setting(&conn, key, "{malformed json").unwrap();
+        assert_eq!(
+            load_json_state::<DummyState>(&conn, key),
+            DummyState::default()
+        );
+    }
+
+    #[test]
+    fn sanitize_profile_input_with_handles_bare_id_url_and_invalid() {
+        let is_valid_id = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric());
+        let normalize_url = |url: &url::Url| {
+            (url.host_str() == Some("example.com")).then(|| url.path().to_string())
+        };
+        let extract_id = |path: &str| {
+            path.strip_prefix("/u/")
+                .filter(|id| is_valid_id(id))
+                .map(str::to_string)
+        };
+
+        assert_eq!(
+            sanitize_profile_input_with("  Alice42  ", is_valid_id, normalize_url, extract_id),
+            Some("alice42".into())
+        );
+        assert_eq!(
+            sanitize_profile_input_with(
+                "https://Example.COM/u/Bob99",
+                is_valid_id,
+                normalize_url,
+                extract_id
+            ),
+            Some("bob99".into())
+        );
+        assert_eq!(
+            sanitize_profile_input_with(
+                "example.com/u/Carol",
+                is_valid_id,
+                normalize_url,
+                extract_id
+            ),
+            Some("carol".into())
+        );
+        assert_eq!(
+            sanitize_profile_input_with(
+                "https://other.example/u/Bob99",
+                is_valid_id,
+                normalize_url,
+                extract_id
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_profile_input_with("bad id!", is_valid_id, normalize_url, extract_id),
+            None
+        );
+    }
 }

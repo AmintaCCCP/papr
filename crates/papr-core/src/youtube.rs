@@ -4935,5 +4935,8 @@ mod tests {
         assert!(parse_vtt_timestamp("00:NaN").is_none());
         assert!(parse_vtt_timestamp("00:inf").is_none());
         assert!(parse_vtt_timestamp("00:01.abc").is_none());
+        assert_eq!(parse_vtt_timestamp("01:02.5"), Some(62_500));
+        assert_eq!(parse_vtt_timestamp("01:02.34"), Some(62_340));
+        assert_eq!(parse_vtt_timestamp("01:02.3459"), Some(62_345));
     }
 }

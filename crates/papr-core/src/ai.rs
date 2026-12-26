@@ -6298,4 +6298,28 @@ Trailing note: {}"#;
             Some("{\"quote\":\"escaped \\\"}\\\" brace\"}")
         );
     }
+
+    #[test]
+    fn extract_fenced_blocks_respects_allow_unclosed_multiple_and_empty_fences() {
+        let text = "intro\n```json\n   \n```\nmiddle\n```json\n{\"a\":1}\n```\n```\n[2,3]";
+        assert_eq!(super::extract_fenced_blocks(text, false), vec!["{\"a\":1}"]);
+        assert_eq!(
+            super::extract_fenced_blocks(text, true),
+            vec!["{\"a\":1}", "[2,3]"]
+        );
+
+        let closed_only = "```\nfirst\n```\ntext\n```txt\nsecond\n```";
+        assert_eq!(
+            super::extract_fenced_blocks(closed_only, false),
+            vec!["first", "second"]
+        );
+    }
+
+    #[test]
+    fn extract_balanced_json_spans_resets_on_mismatched_delimiters() {
+        assert_eq!(
+            super::extract_balanced_json_spans("[foo} {\"ok\":1} {bar] [2,3]"),
+            vec!["{\"ok\":1}", "[2,3]"]
+        );
+    }
 }

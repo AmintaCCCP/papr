@@ -2239,4 +2239,28 @@ mod tests {
         assert_eq!(srt_cues[0].end_sec, 3.0);
         assert_eq!(srt_cues[0].text, "Keep SRT cue");
     }
+
+    #[test]
+    fn json_time_secs_supports_timestamp_string_fallback_and_truncates_sub_ms() {
+        assert_eq!(json_time_secs(Some(&serde_json::json!(12.5))), Some(12.5));
+        assert_eq!(
+            json_time_secs(Some(&serde_json::json!("01:02.345"))),
+            Some(62.345)
+        );
+        assert_eq!(
+            json_time_secs(Some(&serde_json::json!("01:02.5"))),
+            Some(62.5)
+        );
+        assert_eq!(
+            json_time_secs(Some(&serde_json::json!("01:02.34"))),
+            Some(62.34)
+        );
+        assert_eq!(
+            json_time_secs(Some(&serde_json::json!("01:02.3459"))),
+            Some(62.345)
+        );
+        assert_eq!(json_time_secs(Some(&serde_json::json!("NaN"))), None);
+        assert_eq!(json_time_secs(Some(&serde_json::json!("inf"))), None);
+        assert_eq!(json_time_secs(Some(&serde_json::json!("-00:01.000"))), None);
+    }
 }
