@@ -43,4 +43,5 @@ pub mod sync;
 pub mod topics;
 pub mod trends;
 pub mod triage;
+pub mod wiki_compile;
 pub mod youtube;
