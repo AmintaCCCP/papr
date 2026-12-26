@@ -203,30 +203,63 @@ function applyFeedUnreadDelta(
   return applied;
 }
 
-/** Apply a clamped unread delta to a single folder in `["folders"]`, returning
- *  the actual applied delta (`next - prev`). */
+/** Apply a clamped unread delta to a folder and all of its ancestors in
+ *  `["folders"]`, returning a map of `folderId -> actualAppliedDelta` so a
+ *  failed mutation can revert every affected ancestor accurately. */
 function applyFolderUnreadDelta(
   qc: QueryClient,
   folderId: number,
   delta: number,
-): number {
-  if (delta === 0) return 0;
-  let applied = 0;
+): Map<number, number> {
+  const applied = new Map<number, number>();
+  if (delta === 0) return applied;
   qc.setQueryData<Folder[]>(["folders"], (old) => {
     if (!Array.isArray(old)) return old;
+    const byId = new Map<number, Folder>();
+    for (const f of old) byId.set(f.id, f);
+    const targetIds = new Set<number>();
+    const visited = new Set<number>();
+    let curr: number | null | undefined = folderId;
+    while (curr != null && !visited.has(curr)) {
+      visited.add(curr);
+      targetIds.add(curr);
+      curr = byId.get(curr)?.parentId ?? null;
+    }
     let changed = false;
     const nextList = old.map((folder) => {
-      if (folder.id !== folderId || folder.unreadCount == null) return folder;
+      if (!targetIds.has(folder.id) || folder.unreadCount == null)
+        return folder;
       const prev = folder.unreadCount;
       const next = Math.max(0, prev + delta);
-      applied = next - prev;
-      if (applied === 0) return folder;
+      const diff = next - prev;
+      if (diff === 0) return folder;
+      applied.set(folder.id, diff);
       changed = true;
       return { ...folder, unreadCount: next };
     });
     return changed ? nextList : old;
   });
   return applied;
+}
+
+/** Revert exact per-folder deltas produced by `applyFolderUnreadDelta`. */
+function revertFolderUnreadDeltas(
+  qc: QueryClient,
+  applied: ReadonlyMap<number, number>,
+) {
+  if (applied.size === 0) return;
+  qc.setQueryData<Folder[]>(["folders"], (old) => {
+    if (!Array.isArray(old)) return old;
+    let changed = false;
+    const nextList = old.map((folder) => {
+      const diff = applied.get(folder.id);
+      if (diff == null || diff === 0 || folder.unreadCount == null)
+        return folder;
+      changed = true;
+      return { ...folder, unreadCount: Math.max(0, folder.unreadCount - diff) };
+    });
+    return changed ? nextList : old;
+  });
 }
 
 /**
@@ -358,10 +391,10 @@ export function useArticleActions(onError?: (msg: string) => void) {
         changed && prev != null && feed != null
           ? applyFeedUnreadDelta(qc, prev.feedId, delta)
           : 0;
-      const appliedFolderDelta =
+      const appliedFolderDeltas =
         changed && folderId != null
           ? applyFolderUnreadDelta(qc, folderId, delta)
-          : 0;
+          : new Map<number, number>();
 
       try {
         await api.markRead(id, read);
@@ -387,9 +420,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
         if (prev != null && appliedFeedDelta !== 0) {
           applyFeedUnreadDelta(qc, prev.feedId, -appliedFeedDelta);
         }
-        if (folderId != null && appliedFolderDelta !== 0) {
-          applyFolderUnreadDelta(qc, folderId, -appliedFolderDelta);
-        }
+        revertFolderUnreadDeltas(qc, appliedFolderDeltas);
         onError?.(errorText(e));
       }
     },
@@ -452,7 +483,12 @@ export function useArticleActions(onError?: (msg: string) => void) {
       const appliedFolderDeltas = new Map<number, number>();
       for (const [folderId, delta] of folderDeltas) {
         const applied = applyFolderUnreadDelta(qc, folderId, delta);
-        if (applied !== 0) appliedFolderDeltas.set(folderId, applied);
+        for (const [fid, diff] of applied) {
+          appliedFolderDeltas.set(
+            fid,
+            (appliedFolderDeltas.get(fid) ?? 0) + diff,
+          );
+        }
       }
 
       try {
@@ -481,9 +517,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
         for (const [feedId, applied] of appliedFeedDeltas) {
           applyFeedUnreadDelta(qc, feedId, -applied);
         }
-        for (const [folderId, applied] of appliedFolderDeltas) {
-          applyFolderUnreadDelta(qc, folderId, -applied);
-        }
+        revertFolderUnreadDeltas(qc, appliedFolderDeltas);
         onError?.(errorText(e));
       }
     },

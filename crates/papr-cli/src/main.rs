@@ -2393,10 +2393,7 @@ fn cmd_opml(path: &Path, cmd: OpmlCmd) -> Result<String, AxiError> {
                     skipped += 1;
                     continue;
                 }
-                let folder_id = match &f.folder {
-                    Some(name) => Some(db::create_folder(&conn, name).map_err(db_err)?),
-                    None => None,
-                };
+                let folder_id = db::folder_id_by_path(&conn, &f.folder_path).map_err(db_err)?;
                 db::insert_feed(
                     &conn,
                     &f.feed_url,
@@ -2418,8 +2415,9 @@ fn cmd_opml(path: &Path, cmd: OpmlCmd) -> Result<String, AxiError> {
         }
         OpmlCmd::Export { out } => {
             let conn = open_ro(path)?;
-            let feeds = db::feeds_for_export(&conn).map_err(db_err)?;
-            let xml = papr_core::opml::build(&feeds)
+            let folders = db::list_folders(&conn).map_err(db_err)?;
+            let feeds = db::feeds_for_nested_export(&conn).map_err(db_err)?;
+            let xml = papr_core::opml::build_nested(&folders, &feeds)
                 .map_err(|e| AxiError::runtime(format!("OPML build failed: {e}")))?;
             match out {
                 Some(file) => {

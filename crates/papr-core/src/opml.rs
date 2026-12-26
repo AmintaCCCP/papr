@@ -2,17 +2,23 @@
 //! supports, so users can migrate in from (and out to) Reeder, Feedly, etc.
 
 use crate::error::{AppError, AppResult};
+use crate::models::Folder;
 use opml::{Head, Outline, OPML};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A subscription parsed out of an OPML file.
 pub struct ImportedFeed {
     pub feed_url: String,
     pub title: String,
+    /// Innermost folder name (`folder_path.last().cloned()`), kept for
+    /// backward compatibility with single-level callers.
     pub folder: Option<String>,
+    /// Full hierarchy of ancestor folder names from outermost to innermost.
+    /// Empty for top-level (ungrouped) feeds.
+    pub folder_path: Vec<String>,
 }
 
-/// Parse an OPML document into a flat list of feeds with their folder names.
+/// Parse an OPML document into a flat list of feeds with their folder paths.
 ///
 /// The document is run through [`tidy`] first: real-world OPML exports (Readwise
 /// Reader and many others) routinely emit bare `&` characters inside feed URLs
@@ -26,11 +32,12 @@ pub fn parse(content: &str) -> AppResult<Vec<ImportedFeed>> {
     // folders (NetNewsWire dumps its "Today" group, "All Articles", and
     // "Unread" views from the same source). Deduplicate by `xml_url` and
     // keep the first occurrence (preserves the user's original folder).
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut feeds = Vec::new();
     let mut collect_into: Vec<ImportedFeed> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
     for outline in &doc.body.outlines {
-        collect(outline, None, &mut collect_into);
+        collect(outline, &mut path, &mut collect_into);
     }
     for feed in collect_into {
         if crate::net_guard::validate_public_url(&feed.feed_url).is_err() {
@@ -107,26 +114,35 @@ fn outline_label(outline: &Outline) -> Option<&str> {
     label.filter(|t| !t.trim().is_empty())
 }
 
-fn collect(outline: &Outline, folder: Option<&str>, out: &mut Vec<ImportedFeed>) {
+fn collect(outline: &Outline, path: &mut Vec<String>, out: &mut Vec<ImportedFeed>) {
     if let Some(url) = &outline.xml_url {
         let title = outline_label(outline).unwrap_or(url).to_string();
         out.push(ImportedFeed {
             feed_url: url.clone(),
             title,
-            folder: folder.map(|s| s.to_string()),
+            folder: path.last().cloned(),
+            folder_path: path.clone(),
         });
     }
     // A childless-of-feeds outline acts as a folder for its descendants. Use
     // the same `text`-then-`title` label resolution feeds get — otherwise a
     // folder outline labelled only with `title` would import its feeds into a
     // folder with an empty name.
-    let child_folder = if outline.xml_url.is_none() && !outline.outlines.is_empty() {
-        outline_label(outline).or(folder)
+    let pushed = if outline.xml_url.is_none() && !outline.outlines.is_empty() {
+        if let Some(label) = outline_label(outline) {
+            path.push(label.trim().to_string());
+            true
+        } else {
+            false
+        }
     } else {
-        folder
+        false
     };
     for child in &outline.outlines {
-        collect(child, child_folder, out);
+        collect(child, path, out);
+    }
+    if pushed {
+        path.pop();
     }
 }
 
@@ -183,6 +199,112 @@ pub fn build(feeds: &[(String, String, Option<String>)]) -> AppResult<String> {
             }),
             None => doc.body.outlines.extend(outlines),
         }
+    }
+
+    doc.to_string().map_err(|e| AppError::Opml(e.to_string()))
+}
+
+/// Build a nested OPML document from the folder hierarchy and `(title, feed_url, folder_id)` tuples.
+///
+/// Folders are output recursively according to `parent_id` with cycle protection.
+/// Empty folders (containing no feeds in their entire subtree) are omitted;
+/// ungrouped feeds (`folder_id == None` or referencing an unknown folder) are
+/// emitted at the top level.
+pub fn build_nested(
+    folders: &[Folder],
+    feeds: &[(String, String, Option<i64>)],
+) -> AppResult<String> {
+    let mut doc = OPML {
+        head: Some(Head {
+            title: Some("Papr Subscriptions".to_string()),
+            ..Head::default()
+        }),
+        ..OPML::default()
+    };
+
+    let folder_by_id: HashMap<i64, &Folder> = folders.iter().map(|f| (f.id, f)).collect();
+    let mut children_by_parent: HashMap<Option<i64>, Vec<&Folder>> = HashMap::new();
+    for folder in folders {
+        // Treat folders pointing to a non-existent or self parent as roots.
+        let parent_key = folder
+            .parent_id
+            .filter(|pid| *pid != folder.id && folder_by_id.contains_key(pid));
+        children_by_parent
+            .entry(parent_key)
+            .or_default()
+            .push(folder);
+    }
+    for list in children_by_parent.values_mut() {
+        list.sort_by(|a, b| {
+            a.position
+                .cmp(&b.position)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
+    let mut feeds_by_folder: HashMap<Option<i64>, Vec<Outline>> = HashMap::new();
+    for (title, url, folder_id) in feeds {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() {
+            continue;
+        }
+        let target_folder = folder_id.filter(|fid| folder_by_id.contains_key(fid));
+        feeds_by_folder
+            .entry(target_folder)
+            .or_default()
+            .push(Outline {
+                text: title.clone(),
+                xml_url: Some(trimmed_url.to_string()),
+                r#type: Some("rss".to_string()),
+                ..Outline::default()
+            });
+    }
+
+    fn build_folder_outline(
+        folder: &Folder,
+        children_by_parent: &HashMap<Option<i64>, Vec<&Folder>>,
+        feeds_by_folder: &HashMap<Option<i64>, Vec<Outline>>,
+        visited: &mut HashSet<i64>,
+    ) -> Option<Outline> {
+        if !visited.insert(folder.id) {
+            return None;
+        }
+        let name = folder.name.trim();
+        let mut outlines = Vec::new();
+        if let Some(children) = children_by_parent.get(&Some(folder.id)) {
+            for child in children {
+                if let Some(child_outline) =
+                    build_folder_outline(child, children_by_parent, feeds_by_folder, visited)
+                {
+                    outlines.push(child_outline);
+                }
+            }
+        }
+        if let Some(direct_feeds) = feeds_by_folder.get(&Some(folder.id)) {
+            outlines.extend(direct_feeds.iter().cloned());
+        }
+        if outlines.is_empty() || name.is_empty() {
+            return None;
+        }
+        Some(Outline {
+            text: name.to_string(),
+            outlines,
+            ..Outline::default()
+        })
+    }
+
+    let mut visited = HashSet::new();
+    if let Some(roots) = children_by_parent.get(&None) {
+        for root in roots {
+            if let Some(outline) =
+                build_folder_outline(root, &children_by_parent, &feeds_by_folder, &mut visited)
+            {
+                doc.body.outlines.push(outline);
+            }
+        }
+    }
+    if let Some(ungrouped) = feeds_by_folder.remove(&None) {
+        doc.body.outlines.extend(ungrouped);
     }
 
     doc.to_string().map_err(|e| AppError::Opml(e.to_string()))
@@ -372,5 +494,106 @@ mod tests {
         let feeds = parse(xml).expect("parse");
         assert_eq!(feeds.len(), 1);
         assert_eq!(feeds[0].feed_url, "https://public.example/feed.xml");
+    }
+
+    #[test]
+    fn parses_deeply_nested_folder_paths() {
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline text="Tech">
+                <outline text="Languages">
+                    <outline text="Rust">
+                        <outline text="This Week in Rust" xmlUrl="https://rust.example/feed.xml"/>
+                    </outline>
+                </outline>
+                <outline text="General Tech" xmlUrl="https://tech.example/feed.xml"/>
+            </outline>
+            <outline text="Top Level" xmlUrl="https://top.example/feed.xml"/>
+        </body></opml>"#;
+        let feeds = parse(xml).expect("parse");
+        assert_eq!(feeds.len(), 3);
+        assert_eq!(feeds[0].folder_path, vec!["Tech", "Languages", "Rust"]);
+        assert_eq!(feeds[0].folder.as_deref(), Some("Rust"));
+        assert_eq!(feeds[1].folder_path, vec!["Tech"]);
+        assert_eq!(feeds[1].folder.as_deref(), Some("Tech"));
+        assert!(feeds[2].folder_path.is_empty());
+        assert!(feeds[2].folder.is_none());
+    }
+
+    #[test]
+    fn build_nested_round_trips_multi_level_hierarchy_and_ungrouped() {
+        use super::build_nested;
+        use crate::models::Folder;
+
+        let folders = vec![
+            Folder {
+                id: 1,
+                name: "Tech".into(),
+                position: 1,
+                parent_id: None,
+                unread_count: 0,
+            },
+            Folder {
+                id: 2,
+                name: "Systems".into(),
+                position: 2,
+                parent_id: Some(1),
+                unread_count: 0,
+            },
+            Folder {
+                id: 3,
+                name: "Rust".into(),
+                position: 3,
+                parent_id: Some(2),
+                unread_count: 0,
+            },
+            Folder {
+                id: 4,
+                name: "Empty Folder".into(),
+                position: 4,
+                parent_id: None,
+                unread_count: 0,
+            },
+        ];
+        let feeds = vec![
+            (
+                "Rust Blog".into(),
+                "https://blog.rust-lang.org/feed.xml".into(),
+                Some(3),
+            ),
+            (
+                "Tech Daily".into(),
+                "https://tech.example/rss".into(),
+                Some(1),
+            ),
+            (
+                "Loose Feed".into(),
+                "https://loose.example/rss".into(),
+                None,
+            ),
+        ];
+
+        let xml = build_nested(&folders, &feeds).expect("build_nested");
+        assert!(!xml.contains("Empty Folder"));
+
+        let parsed = parse(&xml).expect("re-parse nested OPML");
+        assert_eq!(parsed.len(), 3);
+
+        let rust = parsed
+            .iter()
+            .find(|f| f.feed_url == "https://blog.rust-lang.org/feed.xml")
+            .expect("rust feed");
+        assert_eq!(rust.folder_path, vec!["Tech", "Systems", "Rust"]);
+
+        let tech = parsed
+            .iter()
+            .find(|f| f.feed_url == "https://tech.example/rss")
+            .expect("tech feed");
+        assert_eq!(tech.folder_path, vec!["Tech"]);
+
+        let loose = parsed
+            .iter()
+            .find(|f| f.feed_url == "https://loose.example/rss")
+            .expect("loose feed");
+        assert!(loose.folder_path.is_empty());
     }
 }

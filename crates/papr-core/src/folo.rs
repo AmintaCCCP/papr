@@ -368,6 +368,7 @@ pub fn to_imported(
                 imported.push(ImportedFeed {
                     feed_url: url,
                     title: display_title(feed).to_string(),
+                    folder_path: folder.iter().cloned().collect(),
                     folder: folder.clone(),
                 });
             }

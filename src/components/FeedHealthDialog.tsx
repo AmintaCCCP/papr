@@ -7,6 +7,7 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText, fetchErrorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
+import { flattenFoldersWithPath } from "../lib/folderTree";
 import { registerOverlayEscape } from "../lib/overlay";
 import { useUi } from "../store";
 import { reportError, toast, withUndo } from "../toast";
@@ -569,11 +570,13 @@ export default function FeedHealthDialog({
                         <option value="__none__">
                           {t("feedHealth.uncategorized")}
                         </option>
-                        {folders.map((folder) => (
-                          <option key={folder.id} value={String(folder.id)}>
-                            {folder.name}
-                          </option>
-                        ))}
+                        {flattenFoldersWithPath(folders).map(
+                          ({ folder, pathLabel }) => (
+                            <option key={folder.id} value={String(folder.id)}>
+                              {pathLabel}
+                            </option>
+                          ),
+                        )}
                       </select>
 
                       <button

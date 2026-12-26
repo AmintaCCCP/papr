@@ -330,8 +330,15 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
             }
         }
         FilterPredicate::Folder(folder) => (
-            "f.folder_id IN (SELECT id FROM folders WHERE unicode_lower(name) LIKE ? ESCAPE '\\')"
-                .into(),
+            "f.folder_id IN (\
+                WITH RECURSIVE matched(id) AS (\
+                    SELECT id FROM folders WHERE unicode_lower(name) LIKE ? ESCAPE '\\' \
+                    UNION \
+                    SELECT fl.id FROM folders fl JOIN matched m ON fl.parent_id = m.id\
+                ) \
+                SELECT id FROM matched\
+            )"
+            .into(),
             vec![Value::Text(format!(
                 "%{}%",
                 escape_like(&folder.trim().to_lowercase())
