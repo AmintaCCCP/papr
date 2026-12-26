@@ -142,6 +142,7 @@ import {
 } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import CustomFontPicker from "./CustomFontPicker";
+import DiagnosticExportSection from "./DiagnosticExportSection";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
@@ -7782,6 +7783,7 @@ function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
       <StorageGroup onToast={onToast} />
       <NetworkGroup onToast={onToast} />
       <CustomScriptsGroup />
+      <DiagnosticExportSection onToast={onToast} />
       <DangerZone onToast={onToast} />
     </>
   );

@@ -18,6 +18,7 @@ import type {
   FeedHealthSummary,
   Folder,
 } from "../types";
+import { DiagnosticQuickExportButton } from "./DiagnosticExportSection";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
 import { ListSkeleton } from "./StateView";
@@ -403,7 +404,12 @@ export default function FeedHealthDialog({
           </button>
 
           <div className="settings-scroll feed-health-body">
-            <p className="topic-health-subtitle">{t("feedHealth.subtitle")}</p>
+            <div className="feed-health-subbar">
+              <p className="topic-health-subtitle">
+                {t("feedHealth.subtitle")}
+              </p>
+              <DiagnosticQuickExportButton />
+            </div>
 
             <div className="feed-health-tabs" role="tablist">
               {TABS.map((c) => {

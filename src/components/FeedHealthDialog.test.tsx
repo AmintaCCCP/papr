@@ -20,6 +20,9 @@ const h = vi.hoisted(() => ({
   bulkSetFeedsPaused: vi.fn(),
   bulkMoveFeeds: vi.fn(),
   bulkDeleteFeeds: vi.fn(),
+  isTauriRuntime: vi.fn(() => true),
+  exportDiagnosticReport: vi.fn(),
+  saveTextFile: vi.fn(async () => true),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -32,8 +35,14 @@ vi.mock("../api", async (importOriginal) => {
     bulkSetFeedsPaused: h.bulkSetFeedsPaused,
     bulkMoveFeeds: h.bulkMoveFeeds,
     bulkDeleteFeeds: h.bulkDeleteFeeds,
+    isTauriRuntime: h.isTauriRuntime,
+    exportDiagnosticReport: h.exportDiagnosticReport,
   };
 });
+
+vi.mock("../lib/save", () => ({
+  saveTextFile: h.saveTextFile,
+}));
 
 import FeedHealthDialog from "./FeedHealthDialog";
 
@@ -172,6 +181,15 @@ describe("FeedHealthDialog", () => {
     h.bulkSetFeedsPaused.mockReset();
     h.bulkMoveFeeds.mockReset();
     h.bulkDeleteFeeds.mockReset();
+    h.isTauriRuntime.mockReset().mockReturnValue(true);
+    h.exportDiagnosticReport.mockReset().mockResolvedValue({
+      format: "json",
+      suggestedFilename: "papr-diagnostics-20261225-160000.json",
+      content: '{"ok":true}',
+      byteLen: 11,
+      writtenPath: null,
+    });
+    h.saveTextFile.mockReset().mockResolvedValue(true);
     h.listFolders.mockResolvedValue(FOLDERS);
     h.getFeedHealthSummary.mockResolvedValue(makeSummary());
     useToasts.getState().clear();
@@ -475,5 +493,26 @@ describe("FeedHealthDialog", () => {
     await waitFor(() => {
       expect(moveSelect.getAttribute("aria-busy")).toBeNull();
     });
+  });
+
+  it("provides a quick diagnostic export button that exports JSON via saveTextFile", async () => {
+    const { findByText, getByRole } = renderDialog();
+    await findByText("Gone Blog");
+
+    const exportBtn = getByRole("button", { name: /Export diagnostics/i });
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => {
+      expect(h.exportDiagnosticReport).toHaveBeenCalledWith("json");
+      expect(h.saveTextFile).toHaveBeenCalledWith(
+        '{"ok":true}',
+        "papr-diagnostics-20261225-160000.json",
+        "JSON",
+        ["json"],
+      );
+    });
+    expect(useToasts.getState().toasts[0]?.text).toContain(
+      "papr-diagnostics-20261225-160000.json",
+    );
   });
 });

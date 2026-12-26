@@ -2764,5 +2764,41 @@
       "resetBreaker": "Reset pause",
       "openSettings": "Settings"
     }
+  },
+  "diagnostics": {
+    "title": "Diagnostic Logs",
+    "desc": "Export a redacted snapshot of app health, failing feeds, and recent runtime errors for troubleshooting or bug reports.",
+    "summaryTitle": "Diagnostic Summary",
+    "refreshSummary": "Refresh summary",
+    "refreshing": "Refreshing…",
+    "summaryLoading": "Loading diagnostic summary…",
+    "summaryUnavailable": "Diagnostic summary is unavailable in this environment",
+    "metrics": {
+      "feeds": "Feeds",
+      "failingCount": "{{count}} failing",
+      "autoPausedCount": "{{count}} auto-paused",
+      "fetchFailures": "Recent fetch failures",
+      "pipelineErrorsCount": "{{count}} pipeline errors",
+      "runtimeLogs": "Runtime warnings / errors",
+      "runtimeWarnErr": "WARN / ERROR",
+      "bufferedEvents": "Buffered events",
+      "droppedCount": "{{count}} dropped",
+      "noDropped": "No dropped events"
+    },
+    "formatLabel": "Export format",
+    "formatJson": "JSON",
+    "formatTxt": "TXT",
+    "formatJsonHint": "Structured JSON for automated tooling or AI-assisted analysis.",
+    "formatTxtHint": "Plain text report for direct reading and attaching to GitHub issues.",
+    "exportLabel": "One-click diagnostic bundle",
+    "exportDesc": "Generate and save a complete redacted diagnostic report.",
+    "exportButton": "Export diagnostic logs",
+    "exporting": "Exporting…",
+    "quickExportButton": "Export diagnostics",
+    "quickExportTitle": "Export a redacted JSON diagnostic bundle to troubleshoot failing feeds",
+    "privacyNotice": "Privacy: exported bundles automatically redact API keys, tokens, cookies, proxy passwords, and sensitive local paths so they can be shared safely.",
+    "exportSuccess": "Diagnostic report saved: {{target}} ({{size}})",
+    "exportDownloaded": "Diagnostic report downloaded: {{target}} ({{size}})",
+    "exportFailed": "Failed to export diagnostic report: {{error}}"
   }
 }
