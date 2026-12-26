@@ -271,7 +271,7 @@ jobs:
       # "Resolve signing environment" step above, never straight from secrets,
       # so an unset secret stays unset instead of arriving as an empty string.
       - name: Build and release
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         # GITHUB_ENV already passes the resolved signing vars to every later
         # step; do not re-map env.X here — an empty evaluation still defines
         # the variable as an empty string, which tauri-bundler treats as
