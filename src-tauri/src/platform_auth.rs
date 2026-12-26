@@ -535,29 +535,33 @@ pub(crate) struct SigninWebviewConfig<'a> {
     pub title: &'static str,
     pub inner_size: (f64, f64),
     pub min_inner_size: (f64, f64),
-    pub url: url::Url,
-    pub navigate_existing: bool,
+    pub existing_nav_url: Option<url::Url>,
     pub error_context: &'static str,
 }
 
 /// Open (or focus and optionally navigate) a singleton in-app sign-in WebView
 /// window with unified desktop User-Agent, HTTPS-only navigation guard,
 /// external popup forwarding, and `Arc<AtomicBool>` close-race protection.
-pub(crate) fn open_or_focus_signin_webview<FPage, FClose>(
+///
+/// `prepare` runs under `open_lock` only when no existing window is found,
+/// avoiding unnecessary cookie IPC checks when re-focusing an open window.
+pub(crate) fn open_or_focus_signin_webview<FPrepare, FPage, FClose>(
     app: &AppHandle,
     config: SigninWebviewConfig<'_>,
+    prepare: FPrepare,
     on_page_finished: FPage,
     on_destroyed: FClose,
 ) -> AppResult<()>
 where
-    FPage: Fn(tauri::WebviewWindow, &url::Url, Arc<AtomicBool>) + Send + Sync + 'static,
+    FPrepare: FnOnce() -> (url::Url, bool),
+    FPage: Fn(tauri::WebviewWindow, &url::Url, Arc<AtomicBool>, bool) + Send + Sync + 'static,
     FClose: Fn() + Send + 'static,
 {
     let _open_guard = config.open_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     if let Some(existing) = app.get_webview_window(config.label) {
-        if config.navigate_existing {
-            let _ = existing.navigate(config.url);
+        if let Some(nav_url) = config.existing_nav_url {
+            let _ = existing.navigate(nav_url);
         }
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -565,11 +569,12 @@ where
         return Ok(());
     }
 
+    let (url, already_signed_in) = prepare();
     let handled = Arc::new(AtomicBool::new(false));
     let handled_page = Arc::clone(&handled);
     let app_popup = app.clone();
 
-    let win = WebviewWindowBuilder::new(app, config.label, WebviewUrl::External(config.url))
+    let win = WebviewWindowBuilder::new(app, config.label, WebviewUrl::External(url))
         .title(config.title)
         .inner_size(config.inner_size.0, config.inner_size.1)
         .min_inner_size(config.min_inner_size.0, config.min_inner_size.1)
@@ -588,7 +593,12 @@ where
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
-            on_page_finished(window, payload.url(), Arc::clone(&handled_page));
+            on_page_finished(
+                window,
+                payload.url(),
+                Arc::clone(&handled_page),
+                already_signed_in,
+            );
         })
         .build()
         .map_err(|e| AppError::other(format!("{}: {e}", config.error_context)))?;
@@ -636,10 +646,13 @@ pub async fn open_xiaohongshu_signin(
         .await;
 
     let url = resolve_xhs_signin_url(target_url.as_deref());
-    let had_target_url = target_url.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let (_, already_signed_in) = read_xhs_cookies_from_webview(&app);
+    let existing_nav_url = target_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        .then(|| url.clone());
     let saw_challenge = Arc::new(AtomicBool::new(is_xhs_challenge_or_login_url(&url)));
 
+    let app_prepare = app.clone();
     let app_page = app.clone();
     let app_close = app.clone();
 
@@ -651,11 +664,14 @@ pub async fn open_xiaohongshu_signin(
             title: "Xiaohongshu Verification",
             inner_size: (540.0, 720.0),
             min_inner_size: (420.0, 540.0),
-            url,
-            navigate_existing: had_target_url,
+            existing_nav_url,
             error_context: "Failed to open Xiaohongshu window",
         },
-        move |window, loaded_url, handled| {
+        move || {
+            let (_, already_signed_in) = read_xhs_cookies_from_webview(&app_prepare);
+            (url, already_signed_in)
+        },
+        move |window, loaded_url, handled, already_signed_in| {
             if is_xhs_challenge_or_login_url(loaded_url) {
                 saw_challenge.store(true, Ordering::SeqCst);
                 return;

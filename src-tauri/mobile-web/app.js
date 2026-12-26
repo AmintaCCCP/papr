@@ -4551,7 +4551,9 @@
         method: "POST",
         body: JSON.stringify(body),
       });
-      loadBootstrap(true);
+      if (seqMap.get(articleId) === mutSeq) {
+        loadBootstrap(true);
+      }
     } catch (e) {
       const isLatest = seqMap.get(articleId) === mutSeq;
       if (isLatest && onRollback) {

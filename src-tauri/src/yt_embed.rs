@@ -1058,9 +1058,15 @@ pub(crate) fn open_youtube_signin_window(
     app: &AppHandle,
     target_url: Option<url::Url>,
 ) -> AppResult<()> {
-    let already_signed_in = check_youtube_signed_in(app);
-    let navigate_existing = target_url.is_some();
-    let url = resolve_signin_url(target_url, already_signed_in);
+    let (fallback_checked, existing_nav_url) = match target_url.as_ref() {
+        Some(t) if is_allowed_signin_start_url(t) => (None, Some(t.clone())),
+        Some(_) => {
+            let signed_in = check_youtube_signed_in(app);
+            (Some(signed_in), Some(resolve_signin_url(None, signed_in)))
+        }
+        None => (None, None),
+    };
+    let app_prepare = app.clone();
     let app_page = app.clone();
     let app_close = app.clone();
 
@@ -1072,11 +1078,16 @@ pub(crate) fn open_youtube_signin_window(
             title: "Sign in to YouTube",
             inner_size: (520.0, 680.0),
             min_inner_size: (400.0, 520.0),
-            url,
-            navigate_existing,
+            existing_nav_url,
             error_context: "Failed to open YouTube sign-in window",
         },
-        move |window, loaded_url, handled| {
+        move || {
+            let already_signed_in =
+                fallback_checked.unwrap_or_else(|| check_youtube_signed_in(&app_prepare));
+            let url = resolve_signin_url(target_url, already_signed_in);
+            (url, already_signed_in)
+        },
+        move |window, loaded_url, handled, _already_signed_in| {
             if !is_youtube_post_signin_url(loaded_url) {
                 return;
             }

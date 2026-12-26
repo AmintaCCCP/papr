@@ -105,6 +105,38 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 // ─────────────────────── non-streaming AI summary ───────────────────────
 
+enum ArticleSummaryPrep {
+    Cached(String),
+    Ready {
+        cfg: ai::AiConfig,
+        system: String,
+        user: String,
+    },
+}
+
+fn prepare_article_summary(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+    check_cache: bool,
+) -> AppResult<ArticleSummaryPrep> {
+    if check_cache {
+        let detail = db::get_article(conn, article_id)?;
+        if let Some(s) = detail.ai_summary.filter(|s| !s.trim().is_empty()) {
+            return Ok(ArticleSummaryPrep::Cached(s));
+        }
+    }
+    let (title, body) = db::article_text(conn, article_id)?;
+    let cfg = crate::commands::load_ai_config(conn)?;
+    if body.trim().is_empty() {
+        return Err(AppError::code("noArticleBody"));
+    }
+    Ok(ArticleSummaryPrep::Ready {
+        cfg,
+        system: crate::commands::summary_system_prompt(conn),
+        user: crate::commands::summary_user_turn(&title, &body),
+    })
+}
+
 /// Run the shared non-streaming article AI summary pipeline used by both
 /// third-party integrations (`integrations.rs`) and the LAN mobile web server
 /// (`web_server.rs`).
@@ -120,28 +152,11 @@ pub(crate) async fn run_article_summary(
 ) -> AppResult<String> {
     let prep = state
         .db
-        .read(move |conn| -> AppResult<_> {
-            if check_cache {
-                let detail = db::get_article(conn, article_id)?;
-                if let Some(s) = detail.ai_summary.filter(|s| !s.trim().is_empty()) {
-                    return Ok(Err(s));
-                }
-            }
-            let (title, body) = db::article_text(conn, article_id)?;
-            let cfg = crate::commands::load_ai_config(conn)?;
-            if body.trim().is_empty() {
-                return Err(AppError::code("noArticleBody"));
-            }
-            Ok(Ok((
-                cfg,
-                crate::commands::summary_system_prompt(conn),
-                crate::commands::summary_user_turn(&title, &body),
-            )))
-        })
+        .read(move |conn| prepare_article_summary(conn, article_id, check_cache))
         .await?;
     let (cfg, system, user) = match prep {
-        Err(cached) => return Ok(cached),
-        Ok(data) => data,
+        ArticleSummaryPrep::Cached(cached) => return Ok(cached),
+        ArticleSummaryPrep::Ready { cfg, system, user } => (cfg, system, user),
     };
     let http = state.http();
     let text = ai::complete_chat(&http, &cfg, &system, &user, ai::MAX_TOKENS).await?;
@@ -1951,5 +1966,97 @@ mod tests {
             ..empty
         };
         assert!(ensure_info_card_input_non_empty(&titled).is_ok());
+    }
+
+    fn seed_ai_config(conn: &rusqlite::Connection) {
+        db::set_setting(conn, "ai_provider", "openai").unwrap();
+        db::set_setting(conn, "ai_api_key", "sk-test-key").unwrap();
+        db::set_setting(conn, "ai_model", "gpt-4o-mini").unwrap();
+    }
+
+    fn seed_summary_article(
+        conn: &rusqlite::Connection,
+        id: i64,
+        title: &str,
+        body: &str,
+        cached_summary: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT OR IGNORE INTO feeds (id, title, feed_url, site_url, source_type) \
+             VALUES (1, 'Test Feed', 'https://example.com/feed.xml', 'https://example.com', 'rss')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles (id, feed_id, guid, title, body_text, ai_summary) \
+             VALUES (?1, 1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, format!("guid-{id}"), title, body, cached_summary],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prepare_article_summary_handles_cache_hit_and_bypass() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_ai_config(&conn);
+        seed_summary_article(
+            &conn,
+            1,
+            "Cached Article",
+            "Full article body.",
+            Some("Existing summary"),
+        );
+
+        let hit = prepare_article_summary(&conn, 1, true).unwrap();
+        match hit {
+            ArticleSummaryPrep::Cached(summary) => assert_eq!(summary, "Existing summary"),
+            ArticleSummaryPrep::Ready { .. } => {
+                panic!("expected Cached when check_cache is true")
+            }
+        }
+
+        let bypass = prepare_article_summary(&conn, 1, false).unwrap();
+        match bypass {
+            ArticleSummaryPrep::Ready { user, .. } => {
+                assert!(user.contains("Cached Article"));
+                assert!(user.contains("Full article body."));
+            }
+            ArticleSummaryPrep::Cached(_) => panic!("expected Ready when check_cache is false"),
+        }
+    }
+
+    #[test]
+    fn prepare_article_summary_ignores_blank_cached_summary() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_ai_config(&conn);
+        seed_summary_article(
+            &conn,
+            2,
+            "Blank Cache",
+            "Readable body text.",
+            Some("   \n\t "),
+        );
+
+        let prep = prepare_article_summary(&conn, 2, true).unwrap();
+        match prep {
+            ArticleSummaryPrep::Ready { user, .. } => {
+                assert!(user.contains("Blank Cache"));
+                assert!(user.contains("Readable body text."));
+            }
+            ArticleSummaryPrep::Cached(_) => panic!("blank cache must not short-circuit"),
+        }
+    }
+
+    #[test]
+    fn prepare_article_summary_returns_no_article_body_when_empty() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_ai_config(&conn);
+        seed_summary_article(&conn, 3, "Empty Body", "   \n ", None);
+
+        let err = match prepare_article_summary(&conn, 3, true) {
+            Err(err) => err,
+            Ok(_) => panic!("expected noArticleBody error when body is empty"),
+        };
+        assert_eq!(err.code_str(), "noArticleBody");
     }
 }
