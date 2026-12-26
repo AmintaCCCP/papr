@@ -102,7 +102,7 @@ describe("QuotePosterModal", () => {
     expect(canvas.height).toBe(900);
 
     // Switch style group to Dark Ink and select Obsidian Slate
-    fireEvent.click(screen.getByRole("tab", { name: "Dark Ink" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dark Ink" }));
     fireEvent.click(screen.getByRole("button", { name: "Obsidian Slate" }));
 
     // Toggle personal note visibility
@@ -243,5 +243,35 @@ describe("QuotePosterModal", () => {
     });
     await waitFor(() => expect(saveBinSpy).toHaveBeenCalledTimes(1));
     expect(renderSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it("exposes role=img with fallback text on preview canvas and role=group with aria-pressed on style filters", () => {
+    mockCanvasApi();
+    render(
+      <QuotePosterModal
+        input={{
+          quote: "Accessibility is foundational.",
+          articleTitle: "Inclusive Design",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const canvas = screen.getByRole("img", {
+      name: "Quote poster live preview",
+    });
+    expect(canvas.tagName).toBe("CANVAS");
+    expect(canvas.textContent).toBe("Quote poster live preview");
+
+    const styleGroup = screen.getByRole("group", { name: "Style" });
+    expect(styleGroup).toBeTruthy();
+    const paperBtn = screen.getByRole("button", { name: "Paper" });
+    const darkInkBtn = screen.getByRole("button", { name: "Dark Ink" });
+    expect(paperBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(darkInkBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(darkInkBtn);
+    expect(paperBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(darkInkBtn.getAttribute("aria-pressed")).toBe("true");
   });
 });
