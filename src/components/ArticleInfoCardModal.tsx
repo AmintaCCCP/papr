@@ -471,6 +471,8 @@ export default function ArticleInfoCardModal({
             <div className="aic-preview-stage">
               <canvas
                 ref={canvasRef}
+                width={dims.pixelWidth}
+                height={dims.pixelHeight}
                 className="aic-preview-canvas"
                 role="img"
                 aria-label={t("articleInfoCard.previewLabel")}
