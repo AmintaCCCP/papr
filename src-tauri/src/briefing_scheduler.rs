@@ -177,6 +177,48 @@ fn schedule_scope_args(schedule: &BriefingSchedule) -> (Option<i64>, Option<i64>
     }
 }
 
+/// Collect due and/or missed schedule slots across enabled schedules.
+///
+/// When `backfill_only` is `true`, schedules with `backfill_days <= 0` are
+/// skipped, backfill evaluation is forced on regardless of `auto_backfill`, and
+/// only `"backfill"` slots are retained. When `backfill_only` is `false`, each
+/// schedule uses its own `auto_backfill` setting and keeps both missed backfill
+/// slots and today's `"scheduled"` slot (even when `backfill_days == 0`).
+fn collect_schedule_slots(
+    conn: &rusqlite::Connection,
+    now_local: NaiveDateTime,
+    schedule_id: Option<i64>,
+    backfill_only: bool,
+) -> AppResult<Vec<(BriefingSchedule, Vec<PendingSlot>)>> {
+    let schedules = db::list_briefing_schedules(conn)?;
+    let mut out = Vec::new();
+    for s in schedules {
+        if !s.enabled {
+            continue;
+        }
+        if backfill_only && s.backfill_days <= 0 {
+            continue;
+        }
+        if let Some(target_sid) = schedule_id {
+            if s.id != target_sid {
+                continue;
+            }
+        }
+        let statuses = db::list_briefing_run_statuses_for_schedule(conn, s.id)?;
+        let created = schedule_created_local_date(&s.created_at);
+        let include_backfill = if backfill_only { true } else { s.auto_backfill };
+        let mut slots =
+            compute_due_and_missed_slots(&s, now_local, &statuses, created, include_backfill);
+        if backfill_only {
+            slots.retain(|slot| slot.trigger_kind == "backfill");
+        }
+        if !slots.is_empty() {
+            out.push((s, slots));
+        }
+    }
+    Ok(out)
+}
+
 /// Inspect all missed schedule dates within each enabled schedule's backfill
 /// window (capped at 7 days, chronological order).
 pub(crate) async fn list_missed_gaps(app: &AppHandle) -> AppResult<Vec<BriefingGap>> {
@@ -185,25 +227,17 @@ pub(crate) async fn list_missed_gaps(app: &AppHandle) -> AppResult<Vec<BriefingG
     state
         .db
         .read(move |conn| {
-            let schedules = db::list_briefing_schedules(conn)?;
+            let work = collect_schedule_slots(conn, now_local, None, true)?;
             let mut gaps = Vec::new();
-            for s in schedules {
-                if !s.enabled || s.backfill_days <= 0 {
-                    continue;
-                }
-                let statuses = db::list_briefing_run_statuses_for_schedule(conn, s.id)?;
-                let created = schedule_created_local_date(&s.created_at);
-                let slots = compute_due_and_missed_slots(&s, now_local, &statuses, created, true);
+            for (s, slots) in work {
                 for slot in slots {
-                    if slot.trigger_kind == "backfill" {
-                        gaps.push(BriefingGap {
-                            schedule_id: s.id,
-                            schedule_name: s.name.clone(),
-                            scheduled_date: slot.scheduled_date.format("%Y-%m-%d").to_string(),
-                            scope_label: s.scope_label.clone(),
-                            days: s.days,
-                        });
-                    }
+                    gaps.push(BriefingGap {
+                        schedule_id: s.id,
+                        schedule_name: s.name.clone(),
+                        scheduled_date: slot.scheduled_date.format("%Y-%m-%d").to_string(),
+                        scope_label: s.scope_label.clone(),
+                        days: s.days,
+                    });
                 }
             }
             gaps.sort_by(|a, b| {
@@ -234,6 +268,46 @@ fn emit_briefings_updated(
             "status": status,
         }),
     );
+}
+
+/// Classify a stream or pipeline error into `(run_status, should_notify)`.
+/// Missing articles (`noArticles`) are recorded silently as `"skipped_empty"`.
+fn classify_briefing_stream_error(err_str: &str) -> (&'static str, bool) {
+    if err_str.contains("noArticles") {
+        ("skipped_empty", false)
+    } else {
+        ("failed", true)
+    }
+}
+
+/// Persist a failed/skipped briefing run, broadcast `"briefings-updated"`, and
+/// optionally send a desktop failure notification in strict order.
+#[allow(clippy::too_many_arguments)]
+async fn record_briefing_run_failure(
+    app: &AppHandle,
+    state: &AppState,
+    run_id: i64,
+    schedule: &BriefingSchedule,
+    scheduled_date: &str,
+    status: &str,
+    reason: &str,
+    should_notify: bool,
+) -> AppResult<()> {
+    let sid = schedule.id;
+    let date_db = scheduled_date.to_string();
+    let status_db = status.to_string();
+    let reason_db = reason.to_string();
+    state
+        .db
+        .write(move |conn| {
+            db::complete_briefing_run_failure(conn, run_id, sid, &date_db, &status_db, &reason_db)
+        })
+        .await?;
+    emit_briefings_updated(app, sid, scheduled_date, None, status);
+    if should_notify {
+        notify::notify_briefing_failed(app, &schedule.name, reason).await;
+    }
+    Ok(())
 }
 
 /// Execute one claimed schedule slot end-to-end: generate briefing via
@@ -312,59 +386,31 @@ async fn execute_schedule_slot(
                 emit_briefings_updated(app, sid, &date_str, Some(bid), "succeeded");
             }
         }
-        Ok(BriefingOutcome::Incomplete) => {
-            let reason = briefing_outcome_error_code(&BriefingOutcome::Incomplete)
-                .unwrap_or("aiIncompleteResponse")
-                .to_string();
-            let date_db = date_str.clone();
-            let reason_db = reason.clone();
-            state
-                .db
-                .write(move |conn| {
-                    db::complete_briefing_run_failure(
-                        conn, run_id, sid, &date_db, "failed", &reason_db,
-                    )
-                })
-                .await?;
-            emit_briefings_updated(app, sid, &date_str, None, "failed");
-            notify::notify_briefing_failed(app, &schedule.name, &reason).await;
-        }
-        Ok(outcome @ (BriefingOutcome::Empty | BriefingOutcome::Cancelled)) => {
-            let reason = briefing_outcome_error_code(&outcome)
-                .unwrap_or("aiEmptyResponse")
-                .to_string();
-            let date_db = date_str.clone();
-            let reason_db = reason.clone();
-            state
-                .db
-                .write(move |conn| {
-                    db::complete_briefing_run_failure(
-                        conn, run_id, sid, &date_db, "failed", &reason_db,
-                    )
-                })
-                .await?;
-            emit_briefings_updated(app, sid, &date_str, None, "failed");
-            notify::notify_briefing_failed(app, &schedule.name, &reason).await;
+        Ok(
+            outcome @ (BriefingOutcome::Incomplete
+            | BriefingOutcome::Empty
+            | BriefingOutcome::Cancelled),
+        ) => {
+            let reason = briefing_outcome_error_code(&outcome).unwrap_or("aiEmptyResponse");
+            record_briefing_run_failure(
+                app, &state, run_id, schedule, &date_str, "failed", reason, true,
+            )
+            .await?;
         }
         Ok(BriefingOutcome::StreamError(e)) | Err(e) => {
             let err_str = e.to_string();
-            let (status, should_notify) = if err_str.contains("noArticles") {
-                ("skipped_empty", false)
-            } else {
-                ("failed", true)
-            };
-            let date_db = date_str.clone();
-            let err_db = err_str.clone();
-            state
-                .db
-                .write(move |conn| {
-                    db::complete_briefing_run_failure(conn, run_id, sid, &date_db, status, &err_db)
-                })
-                .await?;
-            emit_briefings_updated(app, sid, &date_str, None, status);
-            if should_notify {
-                notify::notify_briefing_failed(app, &schedule.name, &err_str).await;
-            }
+            let (status, should_notify) = classify_briefing_stream_error(&err_str);
+            record_briefing_run_failure(
+                app,
+                &state,
+                run_id,
+                schedule,
+                &date_str,
+                status,
+                &err_str,
+                should_notify,
+            )
+            .await?;
         }
     }
 
@@ -404,28 +450,7 @@ pub fn spawn_due_briefings(app: &AppHandle) {
         let now_local = Local::now().naive_local();
         let work: Vec<(BriefingSchedule, Vec<PendingSlot>)> = match state
             .db
-            .read(move |conn| {
-                let schedules = db::list_briefing_schedules(conn)?;
-                let mut out = Vec::new();
-                for s in schedules {
-                    if !s.enabled {
-                        continue;
-                    }
-                    let statuses = db::list_briefing_run_statuses_for_schedule(conn, s.id)?;
-                    let created = schedule_created_local_date(&s.created_at);
-                    let slots = compute_due_and_missed_slots(
-                        &s,
-                        now_local,
-                        &statuses,
-                        created,
-                        s.auto_backfill,
-                    );
-                    if !slots.is_empty() {
-                        out.push((s, slots));
-                    }
-                }
-                Ok::<_, AppError>(out)
-            })
+            .read(move |conn| collect_schedule_slots(conn, now_local, None, false))
             .await
         {
             Ok(w) => w,
@@ -485,31 +510,7 @@ pub(crate) async fn run_manual_backfill(
 
     let work: Vec<(BriefingSchedule, Vec<PendingSlot>)> = state
         .db
-        .read(move |conn| {
-            let schedules = db::list_briefing_schedules(conn)?;
-            let mut out = Vec::new();
-            for s in schedules {
-                if !s.enabled || s.backfill_days <= 0 {
-                    continue;
-                }
-                if let Some(target_sid) = schedule_id {
-                    if s.id != target_sid {
-                        continue;
-                    }
-                }
-                let statuses = db::list_briefing_run_statuses_for_schedule(conn, s.id)?;
-                let created = schedule_created_local_date(&s.created_at);
-                let slots: Vec<PendingSlot> =
-                    compute_due_and_missed_slots(&s, now_local, &statuses, created, true)
-                        .into_iter()
-                        .filter(|slot| slot.trigger_kind == "backfill")
-                        .collect();
-                if !slots.is_empty() {
-                    out.push((s, slots));
-                }
-            }
-            Ok::<_, AppError>(out)
-        })
+        .read(move |conn| collect_schedule_slots(conn, now_local, schedule_id, true))
         .await?;
 
     let mut runs = Vec::new();
@@ -701,5 +702,93 @@ mod tests {
             briefing_outcome_error_code(&BriefingOutcome::Cancelled),
             Some("aiEmptyResponse")
         );
+    }
+
+    #[test]
+    fn classify_briefing_stream_error_silently_skips_no_articles() {
+        assert_eq!(
+            classify_briefing_stream_error("code:noArticles"),
+            ("skipped_empty", false)
+        );
+        assert_eq!(
+            classify_briefing_stream_error("noArticles: 0 matching articles"),
+            ("skipped_empty", false)
+        );
+        assert_eq!(
+            classify_briefing_stream_error("rate limit exceeded"),
+            ("failed", true)
+        );
+    }
+
+    #[test]
+    fn collect_schedule_slots_respects_backfill_only_schedule_id_and_auto_backfill() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+
+        let insert_sched = |name: &str,
+                            enabled: bool,
+                            backfill_days: i64,
+                            auto_backfill: bool|
+         -> i64 {
+            conn.execute(
+                    "INSERT INTO briefing_schedules(
+                         name, cadence, time_of_day, day_of_week, scope_kind, folder_id, feed_id,
+                         scope_label, days, enabled, backfill_days, auto_backfill, webhook_ids,
+                         email_to, created_at, updated_at
+                     ) VALUES (?1, 'daily', '07:30', NULL, 'unread', NULL, NULL, 'Unread', 1, ?2, ?3, ?4, '[]', '', '2026-05-01 00:00:00', '2026-05-01 00:00:00')",
+                    rusqlite::params![name, i64::from(enabled), backfill_days, i64::from(auto_backfill)],
+                )
+                .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        // s1: enabled, backfill_days = 2, auto_backfill = true
+        let s1 = insert_sched("AutoBackfill", true, 2, true);
+        // s2: enabled, backfill_days = 2, auto_backfill = false
+        let s2 = insert_sched("ManualBackfillOnly", true, 2, false);
+        // s3: enabled, backfill_days = 0, auto_backfill = true (today's scheduled slot still due)
+        let s3 = insert_sched("NoBackfill", true, 0, true);
+        // s4: disabled
+        let _s4 = insert_sched("Disabled", false, 3, true);
+
+        let now =
+            NaiveDateTime::parse_from_str("2026-05-10 08:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+
+        // 1. Automatic scheduler mode (`backfill_only = false`):
+        // - s1 gets 2 backfill slots + today's scheduled slot (3 total)
+        // - s2 gets only today's scheduled slot (auto_backfill = false)
+        // - s3 gets today's scheduled slot despite backfill_days == 0
+        // - s4 is skipped (disabled)
+        let due_all = collect_schedule_slots(&conn, now, None, false).unwrap();
+        assert_eq!(due_all.len(), 3);
+        let by_id: HashMap<i64, Vec<PendingSlot>> = due_all
+            .into_iter()
+            .map(|(s, slots)| (s.id, slots))
+            .collect();
+        assert_eq!(by_id[&s1].len(), 3);
+        assert_eq!(by_id[&s1][0].trigger_kind, "backfill");
+        assert_eq!(by_id[&s1][1].trigger_kind, "backfill");
+        assert_eq!(by_id[&s1][2].trigger_kind, "scheduled");
+
+        assert_eq!(by_id[&s2].len(), 1);
+        assert_eq!(by_id[&s2][0].trigger_kind, "scheduled");
+
+        assert_eq!(by_id[&s3].len(), 1);
+        assert_eq!(by_id[&s3][0].trigger_kind, "scheduled");
+
+        // 2. Backfill-only mode (`backfill_only = true`, no schedule filter):
+        // - s1 and s2 both get 2 backfill slots (even though s2 has auto_backfill = false)
+        // - s3 is excluded (backfill_days == 0) and no "scheduled" slots are returned
+        let gaps_all = collect_schedule_slots(&conn, now, None, true).unwrap();
+        assert_eq!(gaps_all.len(), 2);
+        for (_, slots) in &gaps_all {
+            assert_eq!(slots.len(), 2);
+            assert!(slots.iter().all(|slot| slot.trigger_kind == "backfill"));
+        }
+
+        // 3. Exact `schedule_id` filter in backfill-only mode returns only s2.
+        let gaps_s2 = collect_schedule_slots(&conn, now, Some(s2), true).unwrap();
+        assert_eq!(gaps_s2.len(), 1);
+        assert_eq!(gaps_s2[0].0.id, s2);
+        assert_eq!(gaps_s2[0].1.len(), 2);
     }
 }

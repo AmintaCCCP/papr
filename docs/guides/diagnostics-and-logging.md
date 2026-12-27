@@ -2,7 +2,7 @@
 
 本指南覆盖 Papr 的诊断日志与隐私脱敏导出子系统（合入于 PR #253 / PR #257，基准提交 `70c7ada`）：
 1. **无 UI 诊断缓冲与严格脱敏引擎**（`crates/papr-core/src/diagnostics.rs`）
-2. **桌面端日志捕获、报告组装与路径安全护栏**（`src-tauri/src/diagnostics.rs`、`src-tauri/src/commands.rs`）
+2. **桌面端日志捕获、报告组装与安全导出**（`src-tauri/src/diagnostics.rs`、`src-tauri/src/commands.rs`）
 3. **前端双入口一键导出体验**（`src/lib/diagnostics.ts`、`src/components/DiagnosticExportSection.tsx`、`src/components/FeedHealthDialog.tsx`）
 
 ---
@@ -86,17 +86,12 @@ flowchart TB
 | **`redact_proxy_url(raw)`** | 专门清洗代理配置 URL（HTTP/HTTPS/SOCKS5），剥离内嵌认证凭据并保留代理协议、主机与端口信息 |
 | **`redact_text(input)`** | 对自由格式日志与错误堆栈执行多规则扫描，自动抹除 `Bearer ...` / `Basic ...` 令牌、常见云服务 API Key 前缀（如 `sk-`、`sk-ant-`、`ghp_`、`xoxb-` 等）、`key=value` 形式凭据、内嵌凭据 URL 与 Cookie 片段，全部替换为 `[REDACTED]` |
 
-### 4.2 导出路径安全校验与原子落盘护栏（`src-tauri/src/diagnostics.rs`）
+### 4.2 导出安全边界与原生保存落盘（`src-tauri/src/diagnostics.rs`、`src/lib/diagnostics.ts`）
 
-为防止路径穿越、符号链接劫持与非预期权限泄露，宿主侧实现了双层防护：
+为防止 Webview 触发任意路径写入，诊断报告导出采用**内存渲染 + 原生保存对话框**的安全边界：
 
-1. **Webview 零任意路径写入**：`export_diagnostic_report` IPC 命令仅接收格式参数（`"json"` / `"txt"`），返回脱敏后的报告内容与建议文件名（`suggestedFilename`），绝不接受前端传入任意文件系统路径；持久化落盘统一交由 `src/lib/diagnostics.ts` 调用原生保存对话框 `saveTextFile` 完成，确保目标路径由用户显式确认。
-2. **宿主路径校验（`validate_export_path`）与原子写入（`write_report_file`）**：
-   - **非空与 NUL 检查**：拒绝空路径与含 `\0` 字节的路径；
-   - **绝对路径与目录穿越拦截**：强制要求绝对路径，拒绝任何 `..`（`Component::ParentDir`）组件，并校验父目录真实存在；
-   - **文件名合法性与 Windows 保留名拦截**：拒绝非法文件名字符及 Windows 保留设备名（如 `CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`）；
-   - **扩展名强绑定**：`json` 格式仅允许 `.json`，`txt` 格式仅允许 `.txt` 或 `.log`；
-   - **符号链接拒绝与原子替换**：写入前及重命名前两次调用 `reject_symlink_or_dir` 拒绝目录或符号链接目标；先在同级目录以 `create_new(true)` 创建临时文件（`.papr-diag-<pid>-<seq>.tmp`），Unix 平台强制设置 **`0o600`** 仅属主可读写权限并附带 **`O_NOFOLLOW`**，完成 `write_all` + `sync_all` 后再原子 `rename` 覆盖目标文件。
+- **Webview 零任意路径写入**：`export_diagnostic_report` IPC 命令仅接收格式参数（`"json"` / `"txt"`），在内存中组装并渲染脱敏后的报告内容与建议文件名（`suggestedFilename`），始终返回 `written_path: None`，绝不接受前端传入任意文件系统路径；
+- **用户显式确认落盘**：持久化落盘统一交由前端 `src/lib/diagnostics.ts` 规范化建议文件名后调用原生保存对话框 `saveTextFile` 完成，确保写入目标路径完全由用户通过操作系统原生对话框显式选择并确认。
 
 ---
 
@@ -128,4 +123,4 @@ flowchart TB
 | 导出日志中某条错误消息末尾出现 `…[truncated]` | 单条文本字段长度超过了 `MAX_DIAGNOSTIC_FIELD_BYTES`（`4096` 字节）或原始响应超过 `PRE_REDACT_CAP_BYTES`（`64 KiB`） | 属于预期容量护栏，已保留最关键的前部错误信息与脱敏结果，避免超大 HTML 页面撑爆内存 |
 | 较早之前的抓取错误在导出报告中找不到了 | 内存环形缓冲达到 `800` 条或 `512 KiB` 上限，触发 FIFO 淘汰；或应用重启后内存缓冲已清空 | 复现问题后立即导出诊断报告；持续性订阅源失败记录仍持久化在 SQLite 中，会随报告的失败源清单一同导出 |
 | 报告中的代理地址、API 配置或 URL 参数显示 `[REDACTED]` | 严格脱敏引擎自动屏蔽了敏感键、认证头、Cookie 或 URL 凭据 | 属于预期隐私保护行为，可放心检查并分享导出文件；无需手动二次打码常规凭据字段（但分享前仍建议快速目视确认自定义源名称是否含个人隐私） |
-| 导出文件保存被拒绝或报错提示扩展名不匹配 | 目标文件名扩展名与所选格式不一致，或命中路径安全校验（如符号链接、保留文件名） | 保持默认建议文件名（`.json` 或 `.txt`/`.log`），并保存到常规可写本地目录 |
+| 导出文件保存失败或被取消 | 在原生保存对话框中取消了保存，或所选目标目录无写入权限 | 重新点击导出，保持默认建议文件名（`.json` 或 `.txt`），并保存到常规可写本地目录 |
