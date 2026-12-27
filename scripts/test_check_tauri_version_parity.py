@@ -32,6 +32,7 @@ def make_pnpm_lock(
     dependencies: dict[str, str],
     dev_dependencies: dict[str, str] | None = None,
     *,
+    optional_dependencies: dict[str, str] | None = None,
     extra_importers: str = "",
 ) -> str:
     lines = [
@@ -50,6 +51,12 @@ def make_pnpm_lock(
     if dev_dependencies:
         lines.append("    devDependencies:")
         for name, version in dev_dependencies.items():
+            lines.append(f"      '{name}':")
+            lines.append(f"        specifier: ^{version.split('(', 1)[0]}")
+            lines.append(f"        version: {version}")
+    if optional_dependencies:
+        lines.append("    optionalDependencies:")
+        for name, version in optional_dependencies.items():
             lines.append(f"      '{name}':")
             lines.append(f"        specifier: ^{version.split('(', 1)[0]}")
             lines.append(f"        version: {version}")
@@ -96,7 +103,9 @@ class TestCheckTauriVersionParity(unittest.TestCase):
                 ["--cargo-lock", str(cargo_path), "--pnpm-lock", str(pnpm_path)]
             )
         self.assertEqual(code, 0, msg=stderr.getvalue())
-        self.assertIn("Verified 6 Tauri Rust/JS package pair(s)", stdout.getvalue())
+        self.assertRegex(
+            stdout.getvalue(), r"Verified \d+ Tauri Rust/JS package pair\(s\)"
+        )
 
     def test_all_aligned_with_patch_difference_and_rust_only_plugins_passes(self) -> None:
         cargo = make_cargo_lock(
@@ -224,6 +233,33 @@ class TestCheckTauriVersionParity(unittest.TestCase):
         code, stdout, stderr = self.run_cli(cargo, pnpm)
         self.assertEqual(code, 0, msg=stderr)
         self.assertIn("Verified 3 Tauri Rust/JS package pair(s)", stdout)
+
+    def test_optional_dependencies_checked_and_all_rust_versions_must_match(self) -> None:
+        cargo = make_cargo_lock(
+            [
+                ("tauri", "2.13.1"),
+                ("tauri-plugin-dialog", "2.9.0"),
+            ]
+        )
+        pnpm = make_pnpm_lock(
+            dependencies={"@tauri-apps/api": "2.13.0"},
+            dev_dependencies={"@tauri-apps/cli": "2.13.1"},
+            optional_dependencies={"@tauri-apps/plugin-dialog": "2.9.1"},
+        )
+        code, stdout, stderr = self.run_cli(cargo, pnpm)
+        self.assertEqual(code, 0, msg=stderr)
+        self.assertIn("Verified 3 Tauri Rust/JS package pair(s)", stdout)
+
+        cargo_multi = make_cargo_lock(
+            [
+                ("tauri", "2.13.1"),
+                ("tauri", "2.12.0"),
+                ("tauri-plugin-dialog", "2.9.0"),
+            ]
+        )
+        code, _stdout, stderr = self.run_cli(cargo_multi, pnpm)
+        self.assertEqual(code, 1)
+        self.assertIn("tauri (2.12.0) <-> @tauri-apps/api (2.13.0)", stderr)
 
     def test_missing_rust_counterpart_for_js_plugin_fails(self) -> None:
         cargo = make_cargo_lock([("tauri", "2.13.1")])

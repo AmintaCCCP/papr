@@ -146,7 +146,7 @@ Every `uses:` reference in `.github/workflows/*.yml` must be pinned to a 40-char
 python3 scripts/check-workflow-pinning.py
 ```
 
-Tauri Rust (`Cargo.lock`) and JS (`pnpm-lock.yaml`) `major.minor` versions must stay aligned for `tauri` (`@tauri-apps/api`, `@tauri-apps/cli`) and all installed `@tauri-apps/plugin-*` pairs. Both the `frontend` and `rust` jobs in `.github/workflows/ci.yml` enforce this early; run the same check locally before committing dependency updates:
+Tauri Rust (`Cargo.lock`) and JS (`pnpm-lock.yaml`) `major.minor` versions must stay aligned for `tauri` (`@tauri-apps/api`, `@tauri-apps/cli`) and all installed `@tauri-apps/plugin-*` pairs (requires Python 3.11+ for `tomllib`). Both the `frontend` and `rust` jobs in `.github/workflows/ci.yml` enforce this early; run the same check locally before committing dependency updates:
 
 ```bash
 python3 scripts/check-tauri-version-parity.py

@@ -65,7 +65,12 @@ def split_yaml_mapping_line(stripped: str) -> tuple[str, str] | None:
 
 
 def normalize_pnpm_version(raw_version: str) -> str:
-    """Strip YAML quotes and pnpm peer-dependency suffixes like `(react@19.2.6)`."""
+    """Strip YAML quotes and pnpm peer-dependency suffixes like `(react@19.2.6)`.
+
+    Non-registry specifiers (`link:`, `workspace:`, `file:`) are left untouched
+    so `check_parity` reports them as unparseable; Tauri packages must resolve
+    to published versions.
+    """
     unquoted = strip_yaml_quotes(raw_version)
     if "(" in unquoted:
         unquoted = unquoted.split("(", 1)[0]
