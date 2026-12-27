@@ -539,6 +539,10 @@ fn build_tls_config() -> AppResult<Arc<ClientConfig>> {
     for cert in native.certs {
         let _ = roots.add(cert);
     }
+    // rustls 0.23.48 deprecated `ring::default_provider()` due to lack of
+    // post-quantum key exchange; keep `ring` here to avoid pulling `aws-lc-rs`
+    // (CMake/NASM build dependency) into desktop builds.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
