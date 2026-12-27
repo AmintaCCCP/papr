@@ -606,14 +606,12 @@ export default function AddFeedDialog({
    *  shows a rewrite the import won't do. An in-flight fetch for the old
    *  option is dropped (its result would be accepted against inputs it
    *  wasn't asked for); a preview shown or a fetch running gets redone. */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // biome-ignore lint/correctness/useExhaustiveDependencies: deliberate — only the foloMapTwitter toggle re-triggers this, not the preview it re-reads
   useEffect(() => {
     foloReqRef.current = null;
     if (foloUrl.trim() && (foloPreview || fetchPreview.isPending)) {
       fetchPreview.mutate({ url: foloUrl.trim(), mapTwitter: foloMapTwitter });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- deliberate:
-    // only the toggle re-triggers this, not the preview it re-reads
   }, [foloMapTwitter]);
 
   const submit = () => {

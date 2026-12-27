@@ -3,9 +3,11 @@ import type { ArticleQuery, Feed, SourceType } from "../types";
 
 /** Visual-first source types that default to `"gallery"` when no explicit
  *  per-feed `viewMode` override is set. */
-export const VISUAL_SOURCE_TYPES: ReadonlySet<SourceType> = new Set<SourceType>(
-  ["xiaohongshu", "kuaishou", "x"],
-);
+const VISUAL_SOURCE_TYPES: ReadonlySet<SourceType> = new Set<SourceType>([
+  "xiaohongshu",
+  "kuaishou",
+  "x",
+]);
 
 /**
  * Resolve the effective article-list layout mode for the current query:

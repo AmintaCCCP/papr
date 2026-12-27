@@ -73,7 +73,6 @@ export function useAutoTranslateOnOpen(i: AutoTranslateHookInput): void {
     // just surface it. Otherwise start a background translation.
     if (decision.start) i.onStart(i.articleId, decision.lang, decision.engine);
     i.onSurface();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     i.requested,
     i.articleId,

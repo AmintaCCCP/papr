@@ -8739,7 +8739,6 @@ function RuleEditor({
     };
     // `draft` is re-created on every keystroke — exactly when the preview
     // should re-run.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftComplete, JSON.stringify(draft), scope]);
 
   // A rule backfills the existing backlog only when it's active: new rules
