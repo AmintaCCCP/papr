@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { useEinkMode } from "../einkMode";
 import { formatShortcutKeys } from "../lib/shortcuts";
+import { useReflectiveLcd } from "../reflectiveLcd";
 import { useUi } from "../store";
 import CommandPalette, {
   COMMAND_ACTIONS,
@@ -227,5 +228,20 @@ describe("CommandPalette actions & cross-platform hints", () => {
     expect(useEinkMode.getState().enabled).toBe(true);
     expect(onClose).toHaveBeenCalledTimes(1);
     useEinkMode.getState().setEnabled(false);
+  });
+
+  it("exposes a global Reflective LCD toggle command even with no article selected", () => {
+    useReflectiveLcd.getState().setEnabled(false);
+    const { onClose } = renderPalette();
+    const input = screen.getByRole("combobox");
+
+    fireEvent.change(input, { target: { value: "reflective" } });
+    const lcdOption = screen.getByText("Toggle Reflective LCD mode");
+    expect(lcdOption).toBeTruthy();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useReflectiveLcd.getState().enabled).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    useReflectiveLcd.getState().setEnabled(false);
   });
 });

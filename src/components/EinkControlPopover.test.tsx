@@ -3,8 +3,14 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
 import en from "../locales/en.json";
+import {
+  applyReflectiveLcdToDom,
+  DEFAULT_REFLECTIVE_LCD_STATE,
+  useReflectiveLcd,
+} from "../reflectiveLcd";
 import EinkControlPopover from "./EinkControlPopover";
 import EinkOverlay from "./EinkOverlay";
+import ReflectiveLcdOverlay from "./ReflectiveLcdOverlay";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -24,6 +30,11 @@ describe("EinkControlPopover & EinkOverlay", () => {
     window.localStorage.clear();
     applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
     useEinkMode.setState({ ...DEFAULT_EINK_STATE });
+    applyReflectiveLcdToDom({
+      ...DEFAULT_REFLECTIVE_LCD_STATE,
+      enabled: false,
+    });
+    useReflectiveLcd.setState({ ...DEFAULT_REFLECTIVE_LCD_STATE });
   });
 
   afterEach(() => {
@@ -153,5 +164,56 @@ describe("EinkControlPopover & EinkOverlay", () => {
     expect(document.documentElement.dataset.eink).toBe("on");
     expect(document.documentElement.dataset.einkMonoImages).toBe("off");
     expect(monoRow?.classList.contains("is-muted")).toBe(false);
+  });
+
+  it("shows toolbar status badges and switches cleanly between E-Ink and Reflective LCD panels", () => {
+    render(
+      <>
+        <EinkControlPopover />
+        <EinkOverlay />
+        <ReflectiveLcdOverlay />
+      </>,
+    );
+
+    expect(screen.queryByTestId("toolbar-eink-badge")).toBeNull();
+    expect(screen.queryByTestId("toolbar-lcd-badge")).toBeNull();
+    expect(screen.queryByTestId("lcd-overlay")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: en.eink.toolbarButton }),
+    );
+
+    // Enable E-Ink -> shows E-Ink toolbar badge.
+    fireEvent.click(screen.getByRole("switch", { name: en.eink.enableLabel }));
+    expect(screen.getByTestId("toolbar-eink-badge").textContent).toBe(
+      en.eink.badgeShort,
+    );
+
+    // Click Cool Silver FSTN panel -> enables Reflective LCD, disables E-Ink, swaps badge & overlay.
+    const silverBtn = document.querySelector(
+      '[data-lcd-panel-btn="silver-fstn"]',
+    ) as HTMLButtonElement;
+    expect(silverBtn).toBeTruthy();
+    fireEvent.click(silverBtn);
+
+    expect(useReflectiveLcd.getState().enabled).toBe(true);
+    expect(useReflectiveLcd.getState().panel).toBe("silver-fstn");
+    expect(useEinkMode.getState().enabled).toBe(false);
+    expect(screen.queryByTestId("toolbar-eink-badge")).toBeNull();
+    expect(screen.getByTestId("toolbar-lcd-badge").textContent).toBe(
+      en.lcd.badgeShort,
+    );
+    expect(screen.queryByTestId("eink-overlay")).toBeNull();
+    expect(
+      screen.getByTestId("lcd-overlay").getAttribute("data-lcd-panel"),
+    ).toBe("silver-fstn");
+    expect(
+      screen.getByRole("dialog", { name: en.lcd.sectionTitle }),
+    ).toBeTruthy();
+    const lcdTrigger = screen.getByRole("button", {
+      name: en.lcd.sectionTitle,
+    });
+    expect(lcdTrigger.getAttribute("title")).toBe(en.lcd.sectionTitle);
+    expect(screen.getByText(en.lcd.sectionSubtitle)).toBeTruthy();
   });
 });

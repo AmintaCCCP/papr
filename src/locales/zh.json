@@ -2697,7 +2697,10 @@
     "warmthCool": "冷白",
     "warmthWarm": "暖琥珀",
     "monoImagesLabel": "图片哑光黑白",
-    "monoImagesHint": "正文插图与列表缩略图自动转为高对比黑白灰"
+    "monoImagesHint": "正文插图与列表缩略图自动转为高对比黑白灰",
+    "badgeShort": "墨水屏",
+    "statusOn": "已开启",
+    "statusOff": "已关闭"
   },
   "savedViews": {
     "sectionTitle": "智能视图",
@@ -2878,5 +2881,24 @@
     "savedToast": "已将「{{title}}」保存到稍后阅读",
     "updatedToast": "已更新稍后阅读中的「{{title}}」",
     "savedBookmarkToast": "已将「{{title}}」保存为书签"
+  },
+  "lcd": {
+    "badgeShort": "液晶",
+    "displayModesHeading": "显示模式",
+    "sectionTitle": "反射式液晶",
+    "sectionSubtitle": "3px 点阵像素网格与 1px 液晶视差",
+    "enableLabel": "开启反射式液晶",
+    "enableHint": "经典单色反射式液晶光学与像素网格质感",
+    "panelLabel": "液晶面板",
+    "panelOlive": "经典橄榄",
+    "panelOliveHint": "经典橄榄绿反射式 STN 基板（#98A488 / #1D2419）",
+    "panelSilver": "冷银灰",
+    "panelSilverHint": "冷银灰补偿膜 FSTN 基板（#BFC4BB / #181B17）",
+    "panelEl": "青绿背光",
+    "panelElHint": "电致发光青绿背光面板（#5CC2B6 / #0A2622）",
+    "overrideBannerShort": "反射式液晶模式已开启，正在覆盖当前主题配色。",
+    "overrideBannerSettings": "反射式液晶模式当前已开启，正在覆盖主题配色与明暗外观。您仍可修改偏好，关闭反射式液晶后立即生效。",
+    "turnOff": "关闭液晶模式",
+    "commandToggle": "切换反射式液晶模式"
   }
 }

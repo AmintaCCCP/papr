@@ -31,6 +31,7 @@ import {
   type ShortcutId,
   type ShortcutKeyToken,
 } from "../lib/shortcuts";
+import { useReflectiveLcd } from "../reflectiveLcd";
 import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
 import FeedAvatar from "./FeedAvatar";
@@ -520,6 +521,24 @@ export default function CommandPalette({
           label: einkLabel,
           hint: "",
           run: () => useEinkMode.getState().toggleEnabled(),
+        });
+      }
+
+      const lcdLabel = t("lcd.commandToggle");
+      if (
+        !q ||
+        lcdLabel.toLowerCase().includes(q) ||
+        ["lcd", "stn", "fstn", "reflective", "液晶"].some((kw) =>
+          kw.toLowerCase().includes(q),
+        )
+      ) {
+        out.push({
+          id: "act-toggle-lcd",
+          group: "action",
+          icon: "book-open",
+          label: lcdLabel,
+          hint: "",
+          run: () => useReflectiveLcd.getState().toggleEnabled(),
         });
       }
     }

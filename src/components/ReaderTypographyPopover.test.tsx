@@ -11,6 +11,11 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
 import "../i18n";
+import {
+  applyReflectiveLcdToDom,
+  DEFAULT_REFLECTIVE_LCD_STATE,
+  useReflectiveLcd,
+} from "../reflectiveLcd";
 import { READER_DEFAULTS, useUi } from "../store";
 import Reader from "./Reader";
 
@@ -294,6 +299,40 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     } finally {
       applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
       useEinkMode.setState({ ...DEFAULT_EINK_STATE });
+    }
+  });
+
+  it("shows Reflective LCD override banner when LCD mode is active and turns off LCD via quick action", async () => {
+    useReflectiveLcd.getState().setEnabled(true);
+    try {
+      const { container } = renderReader();
+
+      await waitFor(() => {
+        expect(screen.getByText("Typography and Code")).toBeTruthy();
+      });
+
+      const aaBtn = container.querySelector(
+        ".tb-btn.tb-aa",
+      ) as HTMLButtonElement;
+      fireEvent.click(aaBtn);
+
+      const dialog = await screen.findByRole("dialog");
+      const banner = dialog.querySelector('[data-lcd-override-banner="true"]');
+      expect(banner).toBeTruthy();
+
+      const disableBtn = screen.getByRole("button", { name: "Turn off LCD" });
+      fireEvent.click(disableBtn);
+
+      expect(useReflectiveLcd.getState().enabled).toBe(false);
+      expect(
+        dialog.querySelector('[data-lcd-override-banner="true"]'),
+      ).toBeNull();
+    } finally {
+      applyReflectiveLcdToDom({
+        ...DEFAULT_REFLECTIVE_LCD_STATE,
+        enabled: false,
+      });
+      useReflectiveLcd.setState({ ...DEFAULT_REFLECTIVE_LCD_STATE });
     }
   });
 });

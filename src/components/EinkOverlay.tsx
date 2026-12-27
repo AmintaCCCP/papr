@@ -30,11 +30,16 @@ export default function EinkOverlay() {
           <filter id="papr-eink-microcapsule-grain">
             <feTurbulence
               type="fractalNoise"
-              baseFrequency="0.82"
-              numOctaves="3"
+              baseFrequency="0.72"
+              numOctaves="4"
               stitchTiles="stitch"
             />
             <feColorMatrix type="saturate" values="0" />
+            <feComponentTransfer>
+              <feFuncR type="linear" slope="1.75" intercept="-0.38" />
+              <feFuncG type="linear" slope="1.75" intercept="-0.38" />
+              <feFuncB type="linear" slope="1.75" intercept="-0.38" />
+            </feComponentTransfer>
           </filter>
           <rect
             width="100%"

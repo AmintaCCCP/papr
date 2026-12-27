@@ -23,10 +23,12 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import Icon from "./components/Icon";
 import PlatformAuthBanner from "./components/PlatformAuthBanner";
 import Reader from "./components/Reader";
+import ReflectiveLcdOverlay from "./components/ReflectiveLcdOverlay";
 import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
 import { initEinkMode } from "./einkMode";
 import { useArticleActions } from "./hooks/articleActions";
+import { initReflectiveLcd } from "./reflectiveLcd";
 import "./einkMode.css";
 import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
@@ -256,6 +258,7 @@ export default function App() {
 
   useEffect(() => {
     initEinkMode();
+    initReflectiveLcd();
   }, []);
 
   // ── live custom CSS injection (with ?safeCss=1 recovery bypass) ──
@@ -1390,6 +1393,7 @@ export default function App() {
 
       <ToastHost />
       <EinkOverlay />
+      <ReflectiveLcdOverlay />
     </>
   );
 }

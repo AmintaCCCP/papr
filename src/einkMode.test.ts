@@ -142,7 +142,7 @@ describe("einkMode state, clamping, persistence, and optical vars", () => {
     expect(Number(brightWarm["--eink-cool-opacity"])).toBe(0);
   });
 
-  it("supports all three ambient presets and keeps distinct paper grain opacities", () => {
+  it("supports all three ambient presets and keeps distinct perceptible paper grain opacities", () => {
     for (const ambient of ["window", "sunlight", "lamp"] as const) {
       const vars = computeEinkOpticalVars({
         ...DEFAULT_EINK_STATE,
@@ -150,8 +150,8 @@ describe("einkMode state, clamping, persistence, and optical vars", () => {
         ambient,
       });
       const grain = Number(vars["--eink-grain-opacity"]);
-      expect(grain).toBeGreaterThan(0.03);
-      expect(grain).toBeLessThan(0.08);
+      expect(grain).toBeGreaterThanOrEqual(0.1);
+      expect(grain).toBeLessThanOrEqual(0.18);
     }
   });
 

@@ -11,6 +11,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
 import "../i18n";
 import i18n from "../i18n";
+import {
+  applyReflectiveLcdToDom,
+  DEFAULT_REFLECTIVE_LCD_STATE,
+  useReflectiveLcd,
+} from "../reflectiveLcd";
 import type { Feed, Rule, RulePreview } from "../types";
 
 const h = vi.hoisted(() => ({
@@ -427,6 +432,29 @@ describe("SettingsDialog hardening", () => {
     } finally {
       applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
       useEinkMode.setState({ ...DEFAULT_EINK_STATE });
+    }
+  });
+
+  it("shows Reflective LCD override banner in Appearance and disables LCD on click", async () => {
+    useReflectiveLcd.getState().setEnabled(true);
+    try {
+      const view = renderSettings("appearance");
+      const banner = view.container.querySelector(
+        '[data-lcd-override-banner="true"]',
+      );
+      expect(banner).toBeTruthy();
+
+      fireEvent.click(view.getByRole("button", { name: "Turn off LCD" }));
+      expect(useReflectiveLcd.getState().enabled).toBe(false);
+      expect(
+        view.container.querySelector('[data-lcd-override-banner="true"]'),
+      ).toBeNull();
+    } finally {
+      applyReflectiveLcdToDom({
+        ...DEFAULT_REFLECTIVE_LCD_STATE,
+        enabled: false,
+      });
+      useReflectiveLcd.setState({ ...DEFAULT_REFLECTIVE_LCD_STATE });
     }
   });
 
