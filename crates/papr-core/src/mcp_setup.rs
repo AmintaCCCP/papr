@@ -1132,10 +1132,10 @@ pub fn install_mcp_http_client_at(
     }
 }
 
-fn install_mcp_http_json_at(
+fn upsert_mcp_json_server_at(
     file: &Path,
     home: Option<&Path>,
-    url: &str,
+    build_entry: impl FnOnce(Option<&Value>) -> Value,
 ) -> Result<InstallResult, String> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)
@@ -1165,18 +1165,7 @@ fn install_mcp_http_json_at(
     };
 
     let existed = servers_obj.contains_key("papr");
-    let existing_headers = servers_obj
-        .get("papr")
-        .and_then(|v| v.get("headers"))
-        .filter(|h| h.is_object())
-        .cloned();
-
-    let mut entry = mcp_http_server_entry(url);
-    if let Some(headers) = existing_headers {
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("headers".to_string(), headers);
-        }
-    }
+    let entry = build_entry(servers_obj.get("papr"));
     servers_obj.insert("papr".to_string(), entry);
 
     let pretty =
@@ -1191,6 +1180,27 @@ fn install_mcp_http_json_at(
     })
 }
 
+fn install_mcp_http_json_at(
+    file: &Path,
+    home: Option<&Path>,
+    url: &str,
+) -> Result<InstallResult, String> {
+    upsert_mcp_json_server_at(file, home, |existing| {
+        let existing_headers = existing
+            .and_then(|v| v.get("headers"))
+            .filter(|h| h.is_object())
+            .cloned();
+
+        let mut entry = mcp_http_server_entry(url);
+        if let Some(headers) = existing_headers {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("headers".to_string(), headers);
+            }
+        }
+        entry
+    })
+}
+
 fn install_mcp_json_at(
     file: &Path,
     home: Option<&Path>,
@@ -1198,48 +1208,8 @@ fn install_mcp_json_at(
     allow_writes: bool,
     db_override: Option<&Path>,
 ) -> Result<InstallResult, String> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("mkdir {}: {e}", collapse_path_with_home(parent, home)))?;
-    }
-
-    let collapsed = collapse_path_with_home(file, home);
-
-    let mut root: Value = if file.exists() {
-        let text = std::fs::read_to_string(file).map_err(|e| format!("read {collapsed}: {e}"))?;
-        if text.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&text)
-                .map_err(|e| format!("{collapsed} is not valid JSON: {e}"))?
-        }
-    } else {
-        json!({})
-    };
-
-    let Some(root_obj) = root.as_object_mut() else {
-        return Err(format!("{collapsed} root is not a JSON object"));
-    };
-    let servers = root_obj.entry("mcpServers").or_insert_with(|| json!({}));
-    let Some(servers_obj) = servers.as_object_mut() else {
-        return Err(format!("{collapsed}: `mcpServers` is not a JSON object"));
-    };
-
-    let existed = servers_obj.contains_key("papr");
-    servers_obj.insert(
-        "papr".to_string(),
-        mcp_server_entry(bin, allow_writes, db_override),
-    );
-
-    let pretty =
-        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize {collapsed}: {e}"))?;
-    std::fs::write(file, pretty + "\n").map_err(|e| format!("write {collapsed}: {e}"))?;
-
-    let action = if existed { "updated" } else { "installed" };
-    Ok(InstallResult {
-        action: action.to_string(),
-        detail: format!("{action} → {collapsed}"),
-        config_path: collapsed,
+    upsert_mcp_json_server_at(file, home, |_| {
+        mcp_server_entry(bin, allow_writes, db_override)
     })
 }
 
