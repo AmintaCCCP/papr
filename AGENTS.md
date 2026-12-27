@@ -62,6 +62,7 @@ The `frontend` job in `.github/workflows/ci.yml` executes:
 
 ```bash
 python3 scripts/check-workflow-pinning.py
+python3 scripts/check-tauri-version-parity.py
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 pnpm install --frozen-lockfile
 pnpm check
@@ -106,6 +107,7 @@ The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `cr
 The `rust` job in `.github/workflows/ci.yml` executes on `ubuntu-latest`:
 
 ```bash
+python3 scripts/check-tauri-version-parity.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
@@ -131,7 +133,7 @@ Notes:
 A pre-commit hook managed by `simple-git-hooks` runs fast CI checks automatically before each commit:
 
 ```bash
-pnpm exec biome check --staged --no-errors-on-unmatched && pnpm check:tokens && pnpm check:a11y-labels && cargo fmt --all -- --check && python3 scripts/check-workflow-pinning.py
+pnpm exec biome check --staged --no-errors-on-unmatched && pnpm check:tokens && pnpm check:a11y-labels && cargo fmt --all -- --check && python3 scripts/check-workflow-pinning.py && python3 scripts/check-tauri-version-parity.py
 ```
 
 If hooks are not installed yet (or after updating `package.json`), run `pnpm prepare`.
@@ -142,6 +144,12 @@ Every `uses:` reference in `.github/workflows/*.yml` must be pinned to a 40-char
 
 ```bash
 python3 scripts/check-workflow-pinning.py
+```
+
+Tauri Rust (`Cargo.lock`) and JS (`pnpm-lock.yaml`) `major.minor` versions must stay aligned for `tauri` (`@tauri-apps/api`, `@tauri-apps/cli`) and all installed `@tauri-apps/plugin-*` pairs. Both the `frontend` and `rust` jobs in `.github/workflows/ci.yml` enforce this early; run the same check locally before committing dependency updates:
+
+```bash
+python3 scripts/check-tauri-version-parity.py
 ```
 
 Run Python script unit tests in `scripts/` before committing script changes:
