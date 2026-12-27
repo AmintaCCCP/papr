@@ -496,7 +496,8 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
                 vec![Value::Text("failed".into())],
             ),
             TriageFilter::Untriaged => (
-                "NOT EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id)".into(),
+                "NOT EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status != 'failed')"
+                    .into(),
                 vec![],
             ),
         },
@@ -1608,5 +1609,28 @@ mod tests {
         );
         assert_eq!(preview_query(&conn, "has:audio").unwrap().total_count, 1);
         assert_eq!(preview_query(&conn, "-has:audio").unwrap().total_count, 3);
+
+        // Failed triage rows are treated as untriaged, matching db::triage_condition.
+        conn.execute(
+            "INSERT INTO article_triage(article_id, status, final_score) VALUES (4, 'failed', NULL)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            preview_query(&conn, "triage:untriaged")
+                .unwrap()
+                .total_count,
+            1
+        );
+        assert_eq!(
+            preview_query(&conn, "-triage:untriaged")
+                .unwrap()
+                .total_count,
+            3
+        );
+        assert_eq!(
+            preview_query(&conn, "triage:failed").unwrap().total_count,
+            1
+        );
     }
 }

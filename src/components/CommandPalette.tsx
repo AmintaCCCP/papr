@@ -837,6 +837,15 @@ export default function CommandPalette({
     });
   }
 
+  const retryArticleSearch = () => {
+    if (isDslQuery) {
+      void dslResults.refetch();
+    } else {
+      void articleResults.refetch();
+    }
+    inputRef.current?.focus();
+  };
+
   const retryFailedKnowledgeSources = () => {
     for (const src of failedKnowledgeSources) {
       void src.refetch();
@@ -1063,10 +1072,7 @@ export default function CommandPalette({
                   <button
                     type="button"
                     className="s-btn"
-                    onClick={() => {
-                      void articleResults.refetch();
-                      inputRef.current?.focus();
-                    }}
+                    onClick={retryArticleSearch}
                   >
                     {t("common.retry")}
                   </button>
@@ -1114,10 +1120,7 @@ export default function CommandPalette({
                   <button
                     type="button"
                     className="s-btn"
-                    onClick={() => {
-                      void articleResults.refetch();
-                      inputRef.current?.focus();
-                    }}
+                    onClick={retryArticleSearch}
                   >
                     {t("common.retry")}
                   </button>
