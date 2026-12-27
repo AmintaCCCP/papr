@@ -39,7 +39,7 @@ function setBadge(tabId, count) {
         : msg(
             "badgeTitleMany",
             [String(count)],
-            count + " feeds found — open Papr",
+            `${count} feeds found — open Papr`,
           );
     chrome.action.setTitle({ tabId: tabId, title: title });
   } else {

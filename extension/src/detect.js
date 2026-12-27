@@ -20,7 +20,7 @@
  * Every function takes its inputs explicitly (no `document`/`window` access)
  * so the same code runs unchanged under Node and inside a tab.
  */
-((root, factory) => {
+((factory) => {
   const api = factory();
   // Classic-script / extension use: expose a global.
   if (typeof globalThis !== "undefined") {
@@ -30,7 +30,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   }
-})(this, () => {
+})(() => {
   "use strict";
 
   /** MIME types that mark a `<link rel="alternate">` as a feed. */
@@ -109,8 +109,7 @@
   function youtubeChannelFeed(channelId) {
     return {
       title: getMessage("youtubeChannelTitle", "YouTube channel"),
-      feedUrl:
-        "https://www.youtube.com/feeds/videos.xml?channel_id=" + channelId,
+      feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
       kind: "youtube",
     };
   }
@@ -213,8 +212,7 @@
         if (list && /^[A-Za-z0-9_-]{13,}$/.test(list)) {
           return {
             title: getMessage("youtubePlaylistTitle", "YouTube playlist"),
-            feedUrl:
-              "https://www.youtube.com/feeds/videos.xml?playlist_id=" + list,
+            feedUrl: `https://www.youtube.com/feeds/videos.xml?playlist_id=${list}`,
             kind: "youtube",
           };
         }
@@ -252,16 +250,15 @@
         const listing = segments[2];
         if (!listing) {
           return {
-            title: "r/" + sub,
-            feedUrl: "https://www.reddit.com/r/" + sub + "/.rss",
+            title: `r/${sub}`,
+            feedUrl: `https://www.reddit.com/r/${sub}/.rss`,
             kind: "reddit",
           };
         }
         if (REDDIT_LISTINGS.indexOf(listing) !== -1) {
           return {
-            title: "r/" + sub + "/" + listing,
-            feedUrl:
-              "https://www.reddit.com/r/" + sub + "/" + listing + "/.rss",
+            title: `r/${sub}/${listing}`,
+            feedUrl: `https://www.reddit.com/r/${sub}/${listing}/.rss`,
             kind: "reddit",
           };
         }
@@ -282,7 +279,7 @@
       if (!hasMastodonSignal(signals)) return null;
       return {
         title: segments[0],
-        feedUrl: url.protocol + "//" + host + "/" + segments[0] + ".rss",
+        feedUrl: `${url.protocol}//${host}/${segments[0]}.rss`,
         kind: "mastodon",
       };
     }
@@ -323,12 +320,12 @@
 
   /** Build a `papr://subscribe?url=…` deep link for a detected feed URL. */
   function buildSubscribeLink(feedUrl) {
-    return "papr://subscribe?url=" + encodeURIComponent(feedUrl);
+    return `papr://subscribe?url=${encodeURIComponent(feedUrl)}`;
   }
 
   /** Build a `papr://clip?url=…` deep link to save a web page to Read Later. */
   function buildClipLink(pageUrl) {
-    return "papr://clip?url=" + encodeURIComponent(pageUrl);
+    return `papr://clip?url=${encodeURIComponent(pageUrl)}`;
   }
 
   return {

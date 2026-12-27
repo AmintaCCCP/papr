@@ -171,6 +171,18 @@
       podcastDeepRead: "深度精读",
       podcastMiniPlayer: "迷你播客播放器",
       podcastCloseMini: "关闭播放器",
+      swipeMarkRead: "标为已读",
+      swipeMarkUnread: "标为未读",
+      swipeMarkedRead: "已标为已读",
+      swipeMarkedUnread: "已标为未读",
+      swipeReadLater: "稍后阅读",
+      swipeSavedReadLater: "已加稍后阅读",
+      swipeStarred: "已收藏",
+      swipeUnstarred: "已取消收藏",
+      undo: "撤销",
+      pullToRefresh: "下拉刷新",
+      releaseToRefresh: "松手刷新订阅流",
+      refreshing: "正在同步…",
     },
     en: {
       unread: "Unread",
@@ -345,6 +357,18 @@
       podcastDeepRead: "Deep Read",
       podcastMiniPlayer: "Podcast mini player",
       podcastCloseMini: "Close mini player",
+      swipeMarkRead: "Mark read",
+      swipeMarkUnread: "Mark unread",
+      swipeMarkedRead: "Marked as read",
+      swipeMarkedUnread: "Marked as unread",
+      swipeReadLater: "Read later",
+      swipeSavedReadLater: "In Read Later",
+      swipeStarred: "Starred",
+      swipeUnstarred: "Removed star",
+      undo: "Undo",
+      pullToRefresh: "Pull to refresh",
+      releaseToRefresh: "Release to refresh",
+      refreshing: "Syncing…",
     },
     ja: {
       unread: "未読",
@@ -525,6 +549,18 @@
       podcastDeepRead: "ディープリード",
       podcastMiniPlayer: "ミニポッドキャストプレーヤー",
       podcastCloseMini: "ミニプレーヤーを閉じる",
+      swipeMarkRead: "既読にする",
+      swipeMarkUnread: "未読にする",
+      swipeMarkedRead: "既読にしました",
+      swipeMarkedUnread: "未読にしました",
+      swipeReadLater: "あとで読む",
+      swipeSavedReadLater: "保存済み",
+      swipeStarred: "お気に入りに追加",
+      swipeUnstarred: "お気に入りを解除",
+      undo: "元に戻す",
+      pullToRefresh: "引き下げて更新",
+      releaseToRefresh: "離して更新",
+      refreshing: "同期中…",
     },
   };
 
@@ -894,25 +930,47 @@
   }
 
   let toastTimer = null;
-  function showToast(msg, actionHref, actionLabel) {
+  function showToast(msg, actionHrefOrOpts, actionLabel) {
     const el = $("toast");
     el.innerHTML = "";
+    el.classList.remove("has-action");
     const span = document.createElement("span");
     span.textContent = msg;
     el.appendChild(span);
-    if (actionHref && actionLabel) {
+    let durationMs = 2400;
+    if (
+      actionHrefOrOpts &&
+      typeof actionHrefOrOpts === "object" &&
+      actionHrefOrOpts.actionLabel &&
+      typeof actionHrefOrOpts.onAction === "function"
+    ) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action toast-action-btn";
+      btn.textContent = actionHrefOrOpts.actionLabel;
+      btn.addEventListener("click", () => {
+        clearTimeout(toastTimer);
+        el.classList.add("hidden");
+        el.classList.remove("has-action");
+        actionHrefOrOpts.onAction();
+      });
+      el.appendChild(btn);
+      el.classList.add("has-action");
+      durationMs = actionHrefOrOpts.durationMs || 4500;
+    } else if (actionHrefOrOpts && actionLabel) {
       const a = document.createElement("a");
-      a.href = actionHref;
+      a.href = actionHrefOrOpts;
       a.textContent = ` ${actionLabel}`;
       a.className = "toast-action";
       el.appendChild(a);
+      durationMs = 5000;
     }
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(
-      () => el.classList.add("hidden"),
-      actionHref ? 5000 : 2400,
-    );
+    toastTimer = setTimeout(() => {
+      el.classList.add("hidden");
+      el.classList.remove("has-action");
+    }, durationMs);
   }
 
   const TOKEN_KEY = "papr_mobile_token";
@@ -3311,7 +3369,222 @@
     });
   }
 
+  const SWIPE_DEADZONE_PX = 10;
+  const SWIPE_LOCK_RATIO = 1.5;
+  const SWIPE_EDGE_GUARD_PX = 20;
+  const SWIPE_READ_THRESHOLD_PX = 76;
+  const SWIPE_READ_MAX_PX = 128;
+  const SWIPE_LEFT_OPEN_WIDTH_PX = 160;
+  const SWIPE_LEFT_SNAP_THRESHOLD_PX = 56;
+  const SWIPE_LEFT_MAX_PX = 184;
+  const PTR_THRESHOLD_PX = 64;
+  const PTR_MAX_PULL_PX = 96;
+  const PTR_REFRESHING_HEIGHT_PX = 44;
+
+  let openSwipeArticleId = null;
+  let suppressListClickUntil = 0;
+  let ptrState = "idle";
+
+  function createSwipeSvgIcon(kind, active) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "18");
+    svg.setAttribute("height", "18");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (kind === "read") {
+      if (active) {
+        const circle = document.createElementNS(ns, "circle");
+        circle.setAttribute("cx", "12");
+        circle.setAttribute("cy", "12");
+        circle.setAttribute("r", "8");
+        svg.appendChild(circle);
+      } else {
+        const poly = document.createElementNS(ns, "polyline");
+        poly.setAttribute("points", "20 6 9 17 4 12");
+        svg.appendChild(poly);
+      }
+    } else if (kind === "star") {
+      svg.setAttribute("fill", active ? "currentColor" : "none");
+      const poly = document.createElementNS(ns, "polygon");
+      poly.setAttribute(
+        "points",
+        "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2",
+      );
+      svg.appendChild(poly);
+    } else if (kind === "read-later") {
+      svg.setAttribute("fill", active ? "currentColor" : "none");
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute(
+        "d",
+        "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z",
+      );
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  function setSwipeCardOffset(item, offsetX) {
+    if (!item) return;
+    const card = item.querySelector(":scope > .article-card");
+    if (!card) return;
+    card.style.transform =
+      offsetX === 0 ? "" : `translate3d(${Math.round(offsetX)}px, 0, 0)`;
+    item.classList.toggle("is-swipe-right", offsetX > 0);
+    item.classList.toggle("is-swipe-left", offsetX < 0);
+    item.classList.toggle(
+      "is-threshold-met",
+      offsetX >= SWIPE_READ_THRESHOLD_PX,
+    );
+  }
+
+  function syncSwipeButtonsTabindex(item, expanded) {
+    const rightActions = item.querySelector(
+      ":scope > .article-swipe-actions.is-right",
+    );
+    if (!rightActions) return;
+    rightActions.setAttribute("aria-hidden", expanded ? "false" : "true");
+    rightActions.querySelectorAll(".article-swipe-btn").forEach((btn) => {
+      btn.setAttribute("tabindex", expanded ? "0" : "-1");
+    });
+  }
+
+  function closeSwipeCard(item) {
+    if (!item) return;
+    const id = Number(item.getAttribute("data-id"));
+    item.classList.remove("is-swiping", "is-swiped-left");
+    setSwipeCardOffset(item, 0);
+    syncSwipeButtonsTabindex(item, false);
+    if (openSwipeArticleId === id) {
+      openSwipeArticleId = null;
+    }
+  }
+
+  function closeAllSwipeCards(exceptItem = null) {
+    const listEl = $("article-list");
+    if (!listEl) {
+      openSwipeArticleId = null;
+      return;
+    }
+    listEl
+      .querySelectorAll(
+        ".article-swipe-item.is-swiped-left, .article-swipe-item.is-swipe-left, .article-swipe-item.is-swipe-right",
+      )
+      .forEach((el) => {
+        if (el !== exceptItem) closeSwipeCard(el);
+      });
+    if (!exceptItem) {
+      openSwipeArticleId = null;
+    }
+  }
+
+  function openSwipeCard(item) {
+    if (!item) return;
+    closeAllSwipeCards(item);
+    const id = Number(item.getAttribute("data-id"));
+    item.classList.remove("is-swiping");
+    item.classList.add("is-swiped-left");
+    setSwipeCardOffset(item, -SWIPE_LEFT_OPEN_WIDTH_PX);
+    syncSwipeButtonsTabindex(item, true);
+    if (!Number.isNaN(id)) {
+      openSwipeArticleId = id;
+    }
+  }
+
+  function updatePullRefreshUi(nextState, pullPx = 0) {
+    ptrState = nextState;
+    const indicator = $("pull-refresh-indicator");
+    const textEl = $("pull-refresh-text");
+    if (!indicator || !textEl) return;
+    indicator.dataset.state = nextState;
+    const visible = nextState !== "idle";
+    indicator.setAttribute("aria-hidden", visible ? "false" : "true");
+    indicator.classList.toggle("is-visible", visible);
+    indicator.classList.toggle(
+      "is-pulling",
+      nextState === "pulling" || nextState === "ready",
+    );
+    indicator.classList.toggle("is-ready", nextState === "ready");
+    indicator.classList.toggle("is-refreshing", nextState === "refreshing");
+    const height =
+      nextState === "idle"
+        ? 0
+        : nextState === "refreshing"
+          ? PTR_REFRESHING_HEIGHT_PX
+          : Math.max(0, Math.round(pullPx));
+    indicator.style.height = `${height}px`;
+    const progress =
+      nextState === "refreshing"
+        ? 1
+        : Math.min(1, Math.max(0, height / PTR_THRESHOLD_PX));
+    indicator.style.setProperty("--ptr-progress", progress.toFixed(3));
+    const label =
+      nextState === "pulling"
+        ? tr("pullToRefresh")
+        : nextState === "ready"
+          ? tr("releaseToRefresh")
+          : nextState === "refreshing"
+            ? tr("refreshing")
+            : "";
+    setTextIfChanged(textEl, label);
+  }
+
   function createArticleCardEl(a) {
+    const wrap = document.createElement("div");
+    wrap.className = "article-swipe-item";
+    wrap.setAttribute("data-id", String(a.id));
+
+    const leftActions = document.createElement("div");
+    leftActions.className = "article-swipe-actions is-left";
+    leftActions.setAttribute("aria-hidden", "true");
+    const readAction = document.createElement("div");
+    readAction.className = "article-swipe-read-action";
+    const readIconSlot = document.createElement("span");
+    readIconSlot.className = "article-swipe-read-icon";
+    const readLabel = document.createElement("span");
+    readLabel.className = "article-swipe-read-label";
+    readAction.appendChild(readIconSlot);
+    readAction.appendChild(readLabel);
+    leftActions.appendChild(readAction);
+    wrap.appendChild(leftActions);
+
+    const rightActions = document.createElement("div");
+    rightActions.className = "article-swipe-actions is-right";
+    rightActions.setAttribute("aria-hidden", "true");
+
+    const starBtn = document.createElement("button");
+    starBtn.type = "button";
+    starBtn.className = "article-swipe-btn is-star";
+    starBtn.setAttribute("data-swipe-action", "star");
+    starBtn.setAttribute("tabindex", "-1");
+    const starIconSlot = document.createElement("span");
+    starIconSlot.className = "article-swipe-btn-icon";
+    const starLabel = document.createElement("span");
+    starLabel.className = "article-swipe-btn-label";
+    starBtn.appendChild(starIconSlot);
+    starBtn.appendChild(starLabel);
+    rightActions.appendChild(starBtn);
+
+    const rlBtn = document.createElement("button");
+    rlBtn.type = "button";
+    rlBtn.className = "article-swipe-btn is-read-later";
+    rlBtn.setAttribute("data-swipe-action", "read-later");
+    rlBtn.setAttribute("tabindex", "-1");
+    const rlIconSlot = document.createElement("span");
+    rlIconSlot.className = "article-swipe-btn-icon";
+    const rlLabel = document.createElement("span");
+    rlLabel.className = "article-swipe-btn-label";
+    rlBtn.appendChild(rlIconSlot);
+    rlBtn.appendChild(rlLabel);
+    rightActions.appendChild(rlBtn);
+
+    wrap.appendChild(rightActions);
+
     const card = document.createElement("div");
     card.className = "article-card";
     card.setAttribute("data-id", String(a.id));
@@ -3343,12 +3616,77 @@
     body.appendChild(titleEl);
 
     card.appendChild(body);
-    patchArticleCardEl(card, a);
-    return card;
+    wrap.appendChild(card);
+    patchArticleCardEl(wrap, a);
+    return wrap;
   }
 
-  function patchArticleCardEl(card, a) {
+  function patchArticleCardEl(itemOrCard, a) {
+    const wrap = itemOrCard.classList.contains("article-swipe-item")
+      ? itemOrCard
+      : itemOrCard.closest(".article-swipe-item");
+    const card = itemOrCard.classList.contains("article-card")
+      ? itemOrCard
+      : itemOrCard.querySelector(":scope > .article-card");
+    if (!card) return;
     card.classList.toggle("is-read", Boolean(a.isRead));
+
+    if (wrap) {
+      const isRead = Boolean(a.isRead);
+      const isStarred = Boolean(a.isStarred);
+      const isReadLater = Boolean(a.readLater);
+
+      const readLabel = wrap.querySelector(".article-swipe-read-label");
+      if (readLabel) {
+        setTextIfChanged(
+          readLabel,
+          tr(isRead ? "swipeMarkUnread" : "swipeMarkRead"),
+        );
+      }
+      const readIconSlot = wrap.querySelector(".article-swipe-read-icon");
+      const readIconKey = isRead ? "unread" : "read";
+      if (readIconSlot && readIconSlot.dataset.iconState !== readIconKey) {
+        readIconSlot.dataset.iconState = readIconKey;
+        readIconSlot.textContent = "";
+        readIconSlot.appendChild(createSwipeSvgIcon("read", isRead));
+      }
+
+      const starBtn = wrap.querySelector('[data-swipe-action="star"]');
+      if (starBtn) {
+        const starText = tr(isStarred ? "starredBtn" : "star");
+        starBtn.classList.toggle("is-active", isStarred);
+        starBtn.setAttribute("aria-pressed", isStarred ? "true" : "false");
+        starBtn.setAttribute("aria-label", starText);
+        const labelEl = starBtn.querySelector(".article-swipe-btn-label");
+        if (labelEl) setTextIfChanged(labelEl, starText);
+        const iconSlot = starBtn.querySelector(".article-swipe-btn-icon");
+        const starKey = isStarred ? "1" : "0";
+        if (iconSlot && iconSlot.dataset.iconState !== starKey) {
+          iconSlot.dataset.iconState = starKey;
+          iconSlot.textContent = "";
+          iconSlot.appendChild(createSwipeSvgIcon("star", isStarred));
+        }
+      }
+
+      const rlBtn = wrap.querySelector('[data-swipe-action="read-later"]');
+      if (rlBtn) {
+        const rlText = tr(
+          isReadLater ? "swipeSavedReadLater" : "swipeReadLater",
+        );
+        rlBtn.classList.toggle("is-active", isReadLater);
+        rlBtn.setAttribute("aria-pressed", isReadLater ? "true" : "false");
+        rlBtn.setAttribute("aria-label", rlText);
+        const labelEl = rlBtn.querySelector(".article-swipe-btn-label");
+        if (labelEl) setTextIfChanged(labelEl, rlText);
+        const iconSlot = rlBtn.querySelector(".article-swipe-btn-icon");
+        const rlKey = isReadLater ? "1" : "0";
+        if (iconSlot && iconSlot.dataset.iconState !== rlKey) {
+          iconSlot.dataset.iconState = rlKey;
+          iconSlot.textContent = "";
+          iconSlot.appendChild(createSwipeSvgIcon("read-later", isReadLater));
+        }
+      }
+    }
 
     const body = card.querySelector(":scope > .article-card-body");
     const meta = body && body.querySelector(":scope > .article-meta-row");
@@ -3537,7 +3875,7 @@
     const existingCards = new Map();
     let existingFooter = null;
     for (const child of listEl.children) {
-      if (child.classList.contains("article-card")) {
+      if (child.classList.contains("article-swipe-item")) {
         const id = child.getAttribute("data-id");
         if (id != null) existingCards.set(id, child);
       } else if (child.classList.contains("list-footer")) {
@@ -3555,6 +3893,13 @@
         card = createArticleCardEl(a);
       }
       desired.push(card);
+    }
+
+    if (
+      openSwipeArticleId !== null &&
+      !state.articles.some((a) => a.id === openSwipeArticleId)
+    ) {
+      openSwipeArticleId = null;
     }
 
     if (state.hasMore) {
@@ -5547,23 +5892,108 @@
   async function toggleReadLater() {
     const a = state.currentArticle;
     if (!a) return;
-    const targetId = a.id;
+    await toggleListArticleReadLater(a.id);
+  }
+
+  async function toggleListArticleRead(
+    articleId,
+    { showUndo = true, explicitNext = null } = {},
+  ) {
+    const a = state.articles.find((x) => x.id === articleId);
+    if (!a) return;
+    const prev = Boolean(a.isRead);
+    const next = explicitNext !== null ? Boolean(explicitNext) : !prev;
+    if (prev === next) return;
+    const prevUnread = state.counts.unread || 0;
+    await runOptimisticArticleMutation({
+      articleId,
+      seqKey: "read",
+      endpoint: `/api/articles/${articleId}/read`,
+      body: { read: next },
+      onOptimistic: () => {
+        patchLocalArticle(articleId, { isRead: next });
+        state.counts.unread = Math.max(0, prevUnread + (next ? -1 : 1));
+        renderDrawer();
+        if (state.currentArticle && state.currentArticle.id === articleId) {
+          updateReaderBarLabels();
+        }
+        if (showUndo) {
+          showToast(tr(next ? "swipeMarkedRead" : "swipeMarkedUnread"), {
+            actionLabel: tr("undo"),
+            onAction: () => {
+              toggleListArticleRead(articleId, {
+                showUndo: false,
+                explicitNext: prev,
+              });
+            },
+          });
+        }
+      },
+      onRollback: () => {
+        patchLocalArticle(articleId, { isRead: prev });
+        state.counts.unread = prevUnread;
+        renderDrawer();
+        if (state.currentArticle && state.currentArticle.id === articleId) {
+          updateReaderBarLabels();
+        }
+      },
+    });
+  }
+
+  async function toggleListArticleStar(articleId) {
+    const a = state.articles.find((x) => x.id === articleId);
+    if (!a) return;
+    const prev = Boolean(a.isStarred);
+    const next = !prev;
+    const prevCount = state.counts.starred || 0;
+    await runOptimisticArticleMutation({
+      articleId,
+      seqKey: "starred",
+      endpoint: `/api/articles/${articleId}/starred`,
+      body: { starred: next },
+      onOptimistic: () => {
+        patchLocalArticle(articleId, { isStarred: next });
+        state.counts.starred = Math.max(0, prevCount + (next ? 1 : -1));
+        renderDrawer();
+        if (state.currentArticle && state.currentArticle.id === articleId) {
+          updateReaderBarLabels();
+        }
+        showToast(tr(next ? "swipeStarred" : "swipeUnstarred"));
+      },
+      onRollback: () => {
+        patchLocalArticle(articleId, { isStarred: prev });
+        state.counts.starred = prevCount;
+        renderDrawer();
+        if (state.currentArticle && state.currentArticle.id === articleId) {
+          updateReaderBarLabels();
+        }
+      },
+    });
+  }
+
+  async function toggleListArticleReadLater(articleId) {
+    const a =
+      state.articles.find((x) => x.id === articleId) ||
+      (state.currentArticle && state.currentArticle.id === articleId
+        ? state.currentArticle
+        : null);
+    if (!a) return;
     const prev = Boolean(a.readLater);
     const next = !prev;
     const prevCount = state.counts.readLater || 0;
     await runOptimisticArticleMutation({
-      articleId: targetId,
+      articleId,
       seqKey: "readLater",
-      endpoint: `/api/articles/${targetId}/read-later`,
+      endpoint: `/api/articles/${articleId}/read-later`,
       body: { value: next },
       onOptimistic: () => {
-        patchLocalArticle(targetId, { readLater: next });
+        patchLocalArticle(articleId, { readLater: next });
         state.counts.readLater = Math.max(0, prevCount + (next ? 1 : -1));
         renderDrawer();
         showToast(tr(next ? "addedReadLater" : "removedReadLater"));
       },
       onRollback: () => {
-        patchLocalArticle(targetId, { readLater: prev });
+        patchLocalArticle(articleId, { readLater: prev });
         state.counts.readLater = prevCount;
         renderDrawer();
       },
@@ -6488,10 +6918,30 @@
       }
     });
 
-    // Delegated clicks on the article list container (cards, load-more, state cards).
-    $("article-list").addEventListener("click", async (e) => {
+    // Delegated clicks on the article list container (cards, swipe actions, load-more, state cards).
+    const articleListEl = $("article-list");
+    articleListEl.addEventListener("click", async (e) => {
       const target = e.target;
       if (!(target instanceof Element)) return;
+      if (Date.now() < suppressListClickUntil) {
+        e.preventDefault();
+        return;
+      }
+      const swipeBtn = target.closest(".article-swipe-btn");
+      if (swipeBtn) {
+        const item = swipeBtn.closest(".article-swipe-item");
+        const id = item ? Number(item.getAttribute("data-id")) : Number.NaN;
+        const action = swipeBtn.getAttribute("data-swipe-action");
+        if (item) closeSwipeCard(item);
+        if (!Number.isNaN(id)) {
+          if (action === "star") {
+            toggleListArticleStar(id);
+          } else if (action === "read-later") {
+            toggleListArticleReadLater(id);
+          }
+        }
+        return;
+      }
       const pairBtn = target.closest("#list-pair-btn");
       if (pairBtn) {
         const ok = await requestPairing("unauthorized");
@@ -6513,10 +6963,194 @@
       }
       const card = target.closest(".article-card");
       if (card) {
+        if (openSwipeArticleId !== null) {
+          closeAllSwipeCards();
+          return;
+        }
         const id = Number(card.getAttribute("data-id"));
         if (!Number.isNaN(id)) openArticle(id);
+        return;
+      }
+      if (openSwipeArticleId !== null) {
+        closeAllSwipeCards();
       }
     });
+
+    // Touch gestures on the article list: horizontal card swipe triage & top pull-to-refresh.
+    let listTouch = null;
+    articleListEl.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 1) {
+          listTouch = null;
+          return;
+        }
+        const target = e.target;
+        if (target instanceof Element && target.closest(".article-swipe-btn")) {
+          listTouch = null;
+          return;
+        }
+        const touch = e.touches[0];
+        const item =
+          target instanceof Element
+            ? target.closest(".article-swipe-item")
+            : null;
+        const itemId = item ? Number(item.getAttribute("data-id")) : null;
+        if (openSwipeArticleId !== null && itemId !== openSwipeArticleId) {
+          closeAllSwipeCards();
+        }
+        const viewportWidth = window.innerWidth || 0;
+        const edgeBlocked =
+          touch.clientX < SWIPE_EDGE_GUARD_PX ||
+          (viewportWidth > 0 &&
+            touch.clientX > viewportWidth - SWIPE_EDGE_GUARD_PX);
+        listTouch = {
+          startX: touch.clientX,
+          startY: touch.clientY,
+          item,
+          startOffset:
+            item && item.classList.contains("is-swiped-left")
+              ? -SWIPE_LEFT_OPEN_WIDTH_PX
+              : 0,
+          offset:
+            item && item.classList.contains("is-swiped-left")
+              ? -SWIPE_LEFT_OPEN_WIDTH_PX
+              : 0,
+          mode: null,
+          edgeBlocked,
+          canPull:
+            articleListEl.scrollTop <= 0 &&
+            !syncInFlight &&
+            ptrState === "idle" &&
+            !state.authNeeded,
+        };
+      },
+      { passive: true },
+    );
+
+    articleListEl.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!listTouch || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        const dx = touch.clientX - listTouch.startX;
+        const dy = touch.clientY - listTouch.startY;
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+
+        if (listTouch.mode === null) {
+          if (absDx < SWIPE_DEADZONE_PX && absDy < SWIPE_DEADZONE_PX) {
+            return;
+          }
+          if (
+            listTouch.item &&
+            !listTouch.edgeBlocked &&
+            absDx >= SWIPE_DEADZONE_PX &&
+            absDx > absDy * SWIPE_LOCK_RATIO
+          ) {
+            listTouch.mode = "swipe";
+            closeAllSwipeCards(listTouch.item);
+            listTouch.item.classList.add("is-swiping");
+          } else if (
+            listTouch.canPull &&
+            articleListEl.scrollTop <= 0 &&
+            dy >= SWIPE_DEADZONE_PX &&
+            dy > absDx * SWIPE_LOCK_RATIO &&
+            !syncInFlight
+          ) {
+            listTouch.mode = "pull";
+            closeAllSwipeCards();
+          } else {
+            listTouch.mode = "scroll";
+            return;
+          }
+        }
+
+        if (listTouch.mode === "swipe" && listTouch.item) {
+          if (e.cancelable) e.preventDefault();
+          let nextOffset = listTouch.startOffset + dx;
+          if (nextOffset > SWIPE_READ_THRESHOLD_PX) {
+            const extra = nextOffset - SWIPE_READ_THRESHOLD_PX;
+            nextOffset = Math.min(
+              SWIPE_READ_MAX_PX,
+              SWIPE_READ_THRESHOLD_PX + extra * 0.45,
+            );
+          } else if (nextOffset < -SWIPE_LEFT_OPEN_WIDTH_PX) {
+            const extra = -SWIPE_LEFT_OPEN_WIDTH_PX - nextOffset;
+            nextOffset = Math.max(
+              -SWIPE_LEFT_MAX_PX,
+              -SWIPE_LEFT_OPEN_WIDTH_PX - extra * 0.35,
+            );
+          }
+          listTouch.offset = nextOffset;
+          setSwipeCardOffset(listTouch.item, nextOffset);
+        } else if (listTouch.mode === "pull") {
+          if (dy <= 0 || articleListEl.scrollTop > 0) {
+            updatePullRefreshUi("idle", 0);
+            listTouch.mode = "scroll";
+            return;
+          }
+          if (e.cancelable) e.preventDefault();
+          const damped = Math.min(PTR_MAX_PULL_PX, Math.round(dy * 0.5));
+          updatePullRefreshUi(
+            damped >= PTR_THRESHOLD_PX ? "ready" : "pulling",
+            damped,
+          );
+        }
+      },
+      { passive: false },
+    );
+
+    const finishListTouch = (cancelled) => {
+      if (!listTouch) return;
+      const gesture = listTouch;
+      listTouch = null;
+
+      if (gesture.mode === "swipe" && gesture.item) {
+        gesture.item.classList.remove("is-swiping");
+        suppressListClickUntil = Date.now() + 400;
+        if (!cancelled && gesture.offset >= SWIPE_READ_THRESHOLD_PX) {
+          const id = Number(gesture.item.getAttribute("data-id"));
+          closeSwipeCard(gesture.item);
+          if (!Number.isNaN(id)) {
+            toggleListArticleRead(id);
+          }
+        } else if (
+          !cancelled &&
+          gesture.offset <= -SWIPE_LEFT_SNAP_THRESHOLD_PX
+        ) {
+          openSwipeCard(gesture.item);
+        } else {
+          closeSwipeCard(gesture.item);
+        }
+      } else if (gesture.mode === "pull") {
+        suppressListClickUntil = Date.now() + 400;
+        if (!cancelled && ptrState === "ready" && !syncInFlight) {
+          updatePullRefreshUi("refreshing", PTR_REFRESHING_HEIGHT_PX);
+          Promise.resolve(syncNow(false)).finally(() => {
+            updatePullRefreshUi("idle", 0);
+          });
+        } else {
+          updatePullRefreshUi("idle", 0);
+        }
+      }
+    };
+
+    articleListEl.addEventListener("touchend", () => finishListTouch(false), {
+      passive: true,
+    });
+    articleListEl.addEventListener("touchcancel", () => finishListTouch(true), {
+      passive: true,
+    });
+    articleListEl.addEventListener(
+      "scroll",
+      () => {
+        if (openSwipeArticleId !== null) {
+          closeAllSwipeCards();
+        }
+      },
+      { passive: true },
+    );
 
     $("article-list").addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;

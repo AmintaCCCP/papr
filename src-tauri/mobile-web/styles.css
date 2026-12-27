@@ -18,6 +18,8 @@
   --accent-soft: rgba(168, 78, 50, 0.11);
   --on-accent: #fbf9f3;
   --star: #b57400;
+  --swipe-star-bg: #855400;
+  --swipe-star-fg: #fbf9f3;
   --shadow: 0 12px 32px rgba(26, 24, 22, 0.14);
   --toast-bg: rgba(26, 24, 22, 0.92);
   --toast-text: #fbf9f3;
@@ -72,6 +74,8 @@
     --accent-soft: rgba(218, 133, 100, 0.16);
     --on-accent: #141516;
     --star: #f0ad43;
+    --swipe-star-bg: #d49428;
+    --swipe-star-fg: #141516;
     --shadow: 0 14px 38px rgba(0, 0, 0, 0.55);
     --toast-bg: #ebe7e4;
     --toast-text: #1a1816;
@@ -420,6 +424,59 @@ html.is-standalone .app-shell {
   flex-direction: column;
 }
 
+.pull-refresh-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 0;
+  flex-shrink: 0;
+  overflow: hidden;
+  padding: 0 16px;
+  background: var(--bg-paper);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  border-bottom: 0 solid var(--border);
+  opacity: 0;
+  transition:
+    height 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.18s ease,
+    border-bottom-width 0.18s ease;
+}
+
+.pull-refresh-indicator.is-pulling {
+  transition: none;
+}
+
+.pull-refresh-indicator.is-visible {
+  opacity: 1;
+  border-bottom-width: 1px;
+}
+
+.pull-refresh-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  border-top-color: transparent;
+  flex-shrink: 0;
+  transform: rotate(calc(var(--ptr-progress, 0) * 270deg));
+  transition: transform 0.12s ease;
+}
+
+.pull-refresh-indicator.is-pulling .pull-refresh-spinner {
+  transition: none;
+}
+
+.pull-refresh-indicator.is-refreshing .pull-refresh-spinner {
+  animation: spin 0.8s linear infinite;
+}
+
+.pull-refresh-text {
+  white-space: nowrap;
+}
+
 .article-list {
   flex: 1;
   min-height: 0;
@@ -428,27 +485,141 @@ html.is-standalone .app-shell {
   scroll-padding-bottom: calc(20px + var(--safe-bottom));
 }
 
+.article-swipe-item {
+  position: relative;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.article-swipe-actions {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.article-swipe-actions.is-left {
+  left: 0;
+  width: 140px;
+  background: var(--accent);
+  color: var(--on-accent);
+  justify-content: flex-start;
+}
+
+.article-swipe-actions.is-right {
+  right: 0;
+  justify-content: flex-end;
+}
+
+.article-swipe-item.is-swipe-right > .article-swipe-actions.is-left {
+  opacity: 1;
+}
+
+.article-swipe-item.is-swipe-left > .article-swipe-actions.is-right,
+.article-swipe-item.is-swiped-left > .article-swipe-actions.is-right {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.article-swipe-read-action {
+  width: 96px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+  transition: transform 0.14s ease;
+}
+
+.article-swipe-item.is-threshold-met .article-swipe-read-action {
+  transform: scale(1.06);
+}
+
+.article-swipe-btn {
+  width: 80px;
+  border: none;
+  padding: 0 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  text-align: center;
+}
+
+.article-swipe-btn:active {
+  opacity: 0.88;
+}
+
+.article-swipe-btn.is-star {
+  background: var(--swipe-star-bg);
+  color: var(--swipe-star-fg);
+}
+
+.article-swipe-btn.is-read-later {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.article-swipe-btn.is-read-later.is-active {
+  color: var(--accent);
+}
+
+.article-swipe-btn-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .article-card {
+  position: relative;
+  z-index: 1;
   display: flex;
   gap: 12px;
   padding: 14px calc(16px + var(--safe-right)) 14px
     calc(16px + var(--safe-left));
   margin-bottom: 0;
   border-radius: 0;
-  background: transparent;
+  background: var(--bg);
   border: none;
-  border-bottom: 1px solid var(--border);
   cursor: pointer;
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
   transition:
-    opacity 0.15s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
     background-color 0.12s ease;
 }
 
-.article-card:active {
-  background: var(--hover);
+.article-swipe-item.is-swiping > .article-card {
+  transition: none;
 }
 
-.article-card.is-read {
+.article-card:active {
+  background: var(--bg-paper);
+}
+
+.article-card-body,
+.article-thumb {
+  transition: opacity 0.15s ease;
+}
+
+.article-card.is-read .article-card-body,
+.article-card.is-read .article-thumb {
   opacity: 0.65;
 }
 
@@ -1519,10 +1690,40 @@ html.is-standalone .app-shell {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
 }
 
+.toast.has-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: min(320px, calc(100vw - 32px));
+  padding: 11px 16px;
+  border-radius: 12px;
+  text-align: left;
+}
+
 .toast-action {
   color: var(--toast-link);
   text-decoration: underline;
   margin-left: 6px;
+}
+
+.toast-action-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  color: var(--toast-link);
+  font: inherit;
+  font-weight: 600;
+  padding: 4px 8px;
+  margin: -4px -8px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  text-decoration: none;
+}
+
+.toast-action-btn:active {
+  opacity: 0.8;
 }
 
 /* ── AI Briefing ── */
@@ -2853,6 +3054,12 @@ html.is-standalone .app-shell {
   .highlights-view,
   .drawer,
   .article-card,
+  .article-card-body,
+  .article-thumb,
+  .article-swipe-actions,
+  .article-swipe-read-action,
+  .pull-refresh-indicator,
+  .pull-refresh-spinner,
   .highlight-card,
   .bar-btn,
   .nav-folder-toggle svg,
@@ -2863,6 +3070,7 @@ html.is-standalone .app-shell {
   }
 
   .icon-btn.spinning svg,
+  .pull-refresh-indicator.is-refreshing .pull-refresh-spinner,
   .connection-banner.is-reconnecting .connection-dot,
   .skeleton-line,
   .skeleton-thumb,
