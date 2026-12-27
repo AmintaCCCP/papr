@@ -271,6 +271,8 @@ function bootMobileApp(server: MockServer) {
   }
   localStorage.clear();
   localStorage.setItem("papr_mobile_token", "test-token-12345");
+  // start each boot from a clean history so a prior test's open reader is not restored
+  window.history.replaceState(null, "", window.location.pathname);
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
     value: "visible",
@@ -323,7 +325,10 @@ describe("mobile-web article list swipe gestures and pull-to-refresh", () => {
     vi.setSystemTime(new Date("2026-12-26T12:00:00Z"));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Let in-flight async work from this app instance settle against its own
+    // DOM before the next boot replaces document.body.
+    await flushMicrotasks(100);
     while (cleanups.length > 0) {
       cleanups.pop()?.();
     }
@@ -497,8 +502,8 @@ describe("mobile-web article list swipe gestures and pull-to-refresh", () => {
       /^translate3d\(-160px,\s*0(?:px)?,\s*0(?:px)?\)$/,
     );
 
-    // Advance past click suppression, then click Star on card 2 (unstar)
-    vi.advanceTimersByTime(450);
+    // Clicking Star right after the swipe must not be swallowed by the
+    // synthetic-click guard (unstar card 2).
     const starBtn2 = item2.querySelector(
       '[data-swipe-action="star"]',
     ) as HTMLButtonElement;
@@ -539,6 +544,40 @@ describe("mobile-web article list swipe gestures and pull-to-refresh", () => {
           (r.body as { value?: boolean })?.value === true,
       ),
     ).toBe(true);
+  });
+
+  it("opens swipe actions from the keyboard and closes them with Escape", async () => {
+    const server = createServer("en");
+    bootMobileApp(server);
+    await flushMicrotasks();
+
+    const card1 = document.querySelector(
+      '.article-card[data-id="1"]',
+    ) as HTMLElement;
+    const item1 = card1.closest(".article-swipe-item") as HTMLElement;
+
+    card1.focus();
+    card1.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+    );
+
+    const starBtn = item1.querySelector(
+      '[data-swipe-action="star"]',
+    ) as HTMLButtonElement;
+    expect(item1.classList.contains("is-swiped-left")).toBe(true);
+    expect(item1.querySelector(".is-right")?.getAttribute("aria-hidden")).toBe(
+      "false",
+    );
+    expect(starBtn.getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(starBtn);
+
+    starBtn.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(item1.classList.contains("is-swiped-left")).toBe(false);
+    expect(card1.style.transform).toBe("");
+    expect(starBtn.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(card1);
   });
 
   it("handles pull-to-refresh state transitions, respects scrollTop > 0 and syncInFlight guards, and renders bilingual copy", async () => {

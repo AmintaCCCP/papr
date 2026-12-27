@@ -6923,10 +6923,8 @@
     articleListEl.addEventListener("click", async (e) => {
       const target = e.target;
       if (!(target instanceof Element)) return;
-      if (Date.now() < suppressListClickUntil) {
-        e.preventDefault();
-        return;
-      }
+      // Swipe action buttons are deliberate taps, never the synthetic click
+      // that follows a swipe gesture, so handle them before the guard.
       const swipeBtn = target.closest(".article-swipe-btn");
       if (swipeBtn) {
         const item = swipeBtn.closest(".article-swipe-item");
@@ -6940,6 +6938,11 @@
             toggleListArticleReadLater(id);
           }
         }
+        return;
+      }
+      if (Date.now() < suppressListClickUntil) {
+        suppressListClickUntil = 0;
+        e.preventDefault();
         return;
       }
       const pairBtn = target.closest("#list-pair-btn");
@@ -6985,6 +6988,8 @@
           listTouch = null;
           return;
         }
+        // A new touch is user input, not a synthetic click from the last swipe.
+        suppressListClickUntil = 0;
         const target = e.target;
         if (target instanceof Element && target.closest(".article-swipe-btn")) {
           listTouch = null;
@@ -7127,9 +7132,11 @@
         suppressListClickUntil = Date.now() + 400;
         if (!cancelled && ptrState === "ready" && !syncInFlight) {
           updatePullRefreshUi("refreshing", PTR_REFRESHING_HEIGHT_PX);
-          Promise.resolve(syncNow(false)).finally(() => {
-            updatePullRefreshUi("idle", 0);
-          });
+          Promise.resolve(syncNow(false))
+            .catch(() => {})
+            .finally(() => {
+              updatePullRefreshUi("idle", 0);
+            });
         } else {
           updatePullRefreshUi("idle", 0);
         }
@@ -7153,9 +7160,30 @@
     );
 
     $("article-list").addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
       const target = e.target;
       if (!(target instanceof Element)) return;
+      if (e.key === "Escape") {
+        const openItem = articleListEl.querySelector(
+          ".article-swipe-item.is-swiped-left",
+        );
+        if (!openItem) return;
+        e.preventDefault();
+        closeSwipeCard(openItem);
+        const card = openItem.querySelector(":scope > .article-card");
+        if (card instanceof HTMLElement) card.focus();
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        const card = target.closest(".article-card");
+        const item = card ? card.closest(".article-swipe-item") : null;
+        if (!item) return;
+        e.preventDefault();
+        openSwipeCard(item);
+        const starBtn = item.querySelector('[data-swipe-action="star"]');
+        if (starBtn instanceof HTMLElement) starBtn.focus();
+        return;
+      }
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
       const card = target.closest(".article-card");
       if (!card) return;
       e.preventDefault();
