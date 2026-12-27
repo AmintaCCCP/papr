@@ -7,9 +7,14 @@
 //! - `feed:` (matches `feeds.title` substring case-insensitively, or numeric feed id)
 //! - `folder:` (matches `folders.name` substring case-insensitively, including
 //!   descendant folders; matches individual folder names, not `Parent / Child` paths)
-//! - `has:` (`highlights`, `notes`)
+//! - `has:` (`highlights`, `notes`, `summary`, `fulltext`, `translated`/`translation`, `audio`)
 //! - `saved:` relative time ranges (`7d..`, `..24h`, `30d..7d`) against
 //!   `COALESCE(a.published_at, a.fetched_at)`
+//! - `triage:` (`must_read`, `worth_reading`, `skippable`, `archived`, `high`, `normal`, `low`, `rescued`, `failed`, `untriaged`)
+//! - `score:` numeric threshold (`>=`, `>`, `<=`, `<`, `=`) supporting 0–10 native scale and 0–100 percentage scale
+//! - `type:` (`rss`, `youtube`, `podcast`, `newsletter`, `social`, `web`, `local`, plus exact `SourceType` values)
+//! - `author:` case-insensitive substring match against `articles.author`
+//! - `site:` / `domain:` host-boundary match against `articles.url` and `feeds.site_url`
 //! - Free-text terms (compiled via `search::build_lexical_where_clause` FTS5/trigram/LIKE)
 //!
 //! **SQL safety invariant**: every user-supplied value is bound via
@@ -41,6 +46,71 @@ pub enum StateFilter {
 pub enum HasFilter {
     Highlights,
     Notes,
+    Summary,
+    Fulltext,
+    Translated,
+    Audio,
+}
+
+/// Supported `triage:` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageFilter {
+    MustRead,
+    WorthReading,
+    Skippable,
+    Archived,
+    High,
+    Normal,
+    Low,
+    Rescued,
+    Failed,
+    Untriaged,
+}
+
+/// Comparison operator for `score:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScoreOp {
+    Gte,
+    Gt,
+    Lte,
+    Lt,
+    Eq,
+}
+
+impl ScoreOp {
+    fn as_sql(self) -> &'static str {
+        match self {
+            ScoreOp::Gte => ">=",
+            ScoreOp::Gt => ">",
+            ScoreOp::Lte => "<=",
+            ScoreOp::Lt => "<",
+            ScoreOp::Eq => "=",
+        }
+    }
+}
+
+/// Numeric threshold for `score:`, normalized to the 0.0–10.0 `article_triage.final_score` scale.
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreFilter {
+    pub op: ScoreOp,
+    pub threshold_10: f64,
+}
+
+impl PartialEq for ScoreFilter {
+    fn eq(&self, other: &Self) -> bool {
+        self.op == other.op && self.threshold_10.to_bits() == other.threshold_10.to_bits()
+    }
+}
+
+impl Eq for ScoreFilter {}
+
+/// Supported `type:` values (semantic categories + exact `SourceType` values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeFilter {
+    Social,
+    Web,
+    Local,
+    Exact(&'static str),
 }
 
 /// A parsed relative duration in SQLite `datetime('now', ...)` modifier form.
@@ -81,6 +151,11 @@ pub enum FilterPredicate {
     Folder(String),
     Has(HasFilter),
     Saved(SavedRange),
+    Triage(TriageFilter),
+    Score(ScoreFilter),
+    Type(TypeFilter),
+    Author(String),
+    Site(String),
 }
 
 /// A single structured term with optional negation.
@@ -207,9 +282,7 @@ pub fn parse_query(input: &str) -> Result<ParsedQuery, ParseError> {
             return Err(ParseError {
                 message: format!("Invalid operator syntax '{raw}'"),
                 invalid_token: raw,
-                suggestion: Some(
-                    "Supported operators: state:, tag:, feed:, folder:, has:, saved:".into(),
-                ),
+                suggestion: Some(SUPPORTED_OPERATORS_HINT.into()),
             });
         } else {
             free_text.push(raw);
@@ -356,6 +429,23 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
             "EXISTS (SELECT 1 FROM highlights h WHERE h.article_id = a.id AND TRIM(COALESCE(h.note, '')) != '')".into(),
             vec![],
         ),
+        FilterPredicate::Has(HasFilter::Summary) => (
+            "TRIM(COALESCE(a.ai_summary, '')) != ''".into(),
+            vec![],
+        ),
+        FilterPredicate::Has(HasFilter::Fulltext) => (
+            "TRIM(COALESCE(a.extracted_html, '')) != ''".into(),
+            vec![],
+        ),
+        FilterPredicate::Has(HasFilter::Translated) => (
+            "TRIM(COALESCE(a.translated_html, '')) != ''".into(),
+            vec![],
+        ),
+        FilterPredicate::Has(HasFilter::Audio) => (
+            "EXISTS (SELECT 1 FROM enclosures e WHERE e.article_id = a.id AND unicode_lower(COALESCE(e.mime_type, '')) LIKE ?)"
+                .into(),
+            vec![Value::Text("audio/%".into())],
+        ),
         FilterPredicate::Saved(range) => {
             let mut parts = Vec::new();
             let mut binds = Vec::new();
@@ -368,6 +458,123 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
                 binds.push(Value::Text(to.sqlite_modifier()));
             }
             (format!("({})", parts.join(" AND ")), binds)
+        }
+        FilterPredicate::Triage(tf) => match tf {
+            TriageFilter::MustRead => (
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status IN (?, ?))"
+                    .into(),
+                vec![Value::Text("high".into()), Value::Text("rescued".into())],
+            ),
+            TriageFilter::WorthReading | TriageFilter::Normal => (
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status = ?)"
+                    .into(),
+                vec![Value::Text("normal".into())],
+            ),
+            TriageFilter::Skippable | TriageFilter::Low => (
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status = ?)"
+                    .into(),
+                vec![Value::Text("low".into())],
+            ),
+            TriageFilter::Archived => (
+                "(a.is_read = 1 AND EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status = ?))"
+                    .into(),
+                vec![Value::Text("low".into())],
+            ),
+            TriageFilter::High => (
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status = ?)"
+                    .into(),
+                vec![Value::Text("high".into())],
+            ),
+            TriageFilter::Rescued => (
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status = ?)"
+                    .into(),
+                vec![Value::Text("rescued".into())],
+            ),
+            TriageFilter::Failed => (
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status = ?)"
+                    .into(),
+                vec![Value::Text("failed".into())],
+            ),
+            TriageFilter::Untriaged => (
+                "NOT EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.status != 'failed')"
+                    .into(),
+                vec![],
+            ),
+        },
+        FilterPredicate::Score(score) => (
+            format!(
+                "EXISTS (SELECT 1 FROM article_triage t WHERE t.article_id = a.id AND t.final_score IS NOT NULL AND t.final_score {} ?)",
+                score.op.as_sql()
+            ),
+            vec![Value::Real(score.threshold_10)],
+        ),
+        FilterPredicate::Type(tf) => match tf {
+            TypeFilter::Social => (
+                "f.source_type IN (?, ?, ?, ?, ?, ?)".into(),
+                vec![
+                    Value::Text("mastodon".into()),
+                    Value::Text("bluesky".into()),
+                    Value::Text("reddit".into()),
+                    Value::Text("x".into()),
+                    Value::Text("xiaohongshu".into()),
+                    Value::Text("kuaishou".into()),
+                ],
+            ),
+            TypeFilter::Web => (
+                "f.source_type IN (?, ?)".into(),
+                vec![
+                    Value::Text("web_clip".into()),
+                    Value::Text("html_selector".into()),
+                ],
+            ),
+            TypeFilter::Local => (
+                "f.source_type = ?".into(),
+                vec![Value::Text("local_document".into())],
+            ),
+            TypeFilter::Exact(src) => (
+                "f.source_type = ?".into(),
+                vec![Value::Text((*src).into())],
+            ),
+        },
+        FilterPredicate::Author(author) => (
+            "unicode_lower(COALESCE(a.author, '')) LIKE ? ESCAPE '\\'".into(),
+            vec![Value::Text(format!(
+                "%{}%",
+                search::escape_like(&author.trim().to_lowercase())
+            ))],
+        ),
+        FilterPredicate::Site(domain) => {
+            let escaped = search::escape_like(domain);
+            (
+                "EXISTS (\
+                    SELECT 1 FROM (\
+                        SELECT CASE WHEN instr(h3, ':') > 0 THEN substr(h3, 1, instr(h3, ':') - 1) ELSE h3 END AS host \
+                        FROM (\
+                            SELECT CASE WHEN instr(h2, '#') > 0 THEN substr(h2, 1, instr(h2, '#') - 1) ELSE h2 END AS h3 \
+                            FROM (\
+                                SELECT CASE WHEN instr(h1, '?') > 0 THEN substr(h1, 1, instr(h1, '?') - 1) ELSE h1 END AS h2 \
+                                FROM (\
+                                    SELECT CASE WHEN instr(h0, '/') > 0 THEN substr(h0, 1, instr(h0, '/') - 1) ELSE h0 END AS h1 \
+                                    FROM (\
+                                        SELECT CASE WHEN instr(u, '://') > 0 THEN substr(u, instr(u, '://') + 3) ELSE u END AS h0 \
+                                        FROM (\
+                                            SELECT unicode_lower(a.url) AS u WHERE a.url IS NOT NULL AND a.url != '' \
+                                            UNION ALL \
+                                            SELECT unicode_lower(f.site_url) AS u WHERE f.site_url IS NOT NULL AND f.site_url != ''\
+                                        )\
+                                    )\
+                                )\
+                            )\
+                        )\
+                    ) \
+                    WHERE host = ? OR host LIKE ? ESCAPE '\\'\
+                )"
+                .into(),
+                vec![
+                    Value::Text(domain.clone()),
+                    Value::Text(format!("%.{}", escaped)),
+                ],
+            )
         }
     }
 }
@@ -432,17 +639,36 @@ fn split_operator(token: &str) -> Option<(bool, &str, String)> {
     Some((negated, key, val.to_string()))
 }
 
+const SUPPORTED_OPERATORS_HINT: &str = "Supported operators: state:, tag:, feed:, folder:, has:, saved:, triage:, score:, type:, author:, site:/domain:";
+
 fn operator_suggestion(key: &str) -> Option<String> {
     match key.to_ascii_lowercase().as_str() {
         "state" => Some("Use state:unread, state:read, state:starred, or state:read_later".into()),
         "tag" => Some("Example: tag:ai or -tag:digest".into()),
         "feed" => Some("Example: feed:\"Hacker News\"".into()),
         "folder" => Some("Example: folder:Tech".into()),
-        "has" => Some("Use has:highlights or has:notes".into()),
+        "has" => Some(
+            "Use has:highlights, has:notes, has:summary, has:fulltext, has:translated, or has:audio"
+                .into(),
+        ),
         "saved" => {
             Some("Use relative ranges like saved:7d.., saved:..24h, or saved:30d..7d".into())
         }
-        _ => Some("Supported operators: state:, tag:, feed:, folder:, has:, saved:".into()),
+        "triage" => Some(
+            "Use triage:must_read, triage:worth_reading, triage:skippable, triage:archived, triage:high, triage:normal, triage:low, triage:rescued, triage:failed, or triage:untriaged"
+                .into(),
+        ),
+        "score" => Some(
+            "Use score:>=80, score:>7.5, score:<=40, or score:=90 (supports 0-10 or 0-100 scale)"
+                .into(),
+        ),
+        "type" => Some(
+            "Use type:rss, type:podcast, type:newsletter, type:youtube, type:social, type:web, or type:local"
+                .into(),
+        ),
+        "author" => Some("Example: author:\"Paul Graham\"".into()),
+        "site" | "domain" => Some("Example: site:paulgraham.com or -site:example.com".into()),
+        _ => Some(SUPPORTED_OPERATORS_HINT.into()),
     }
 }
 
@@ -467,6 +693,10 @@ fn parse_operator(key: &str, value: &str, raw: &str) -> Result<FilterPredicate, 
         "has" => match value.to_ascii_lowercase().as_str() {
             "highlights" | "highlight" => Ok(FilterPredicate::Has(HasFilter::Highlights)),
             "notes" | "note" => Ok(FilterPredicate::Has(HasFilter::Notes)),
+            "summary" => Ok(FilterPredicate::Has(HasFilter::Summary)),
+            "fulltext" | "full_text" | "full-text" => Ok(FilterPredicate::Has(HasFilter::Fulltext)),
+            "translated" | "translation" => Ok(FilterPredicate::Has(HasFilter::Translated)),
+            "audio" => Ok(FilterPredicate::Has(HasFilter::Audio)),
             _ => Err(ParseError {
                 message: format!("Unknown has value '{value}'"),
                 invalid_token: raw.to_string(),
@@ -474,14 +704,132 @@ fn parse_operator(key: &str, value: &str, raw: &str) -> Result<FilterPredicate, 
             }),
         },
         "saved" => parse_saved_range(value, raw).map(FilterPredicate::Saved),
+        "triage" => match value.to_ascii_lowercase().as_str() {
+            "must_read" | "must-read" | "mustread" => {
+                Ok(FilterPredicate::Triage(TriageFilter::MustRead))
+            }
+            "worth_reading" | "worth-reading" | "worthreading" => {
+                Ok(FilterPredicate::Triage(TriageFilter::WorthReading))
+            }
+            "skippable" => Ok(FilterPredicate::Triage(TriageFilter::Skippable)),
+            "archived" => Ok(FilterPredicate::Triage(TriageFilter::Archived)),
+            "high" => Ok(FilterPredicate::Triage(TriageFilter::High)),
+            "normal" => Ok(FilterPredicate::Triage(TriageFilter::Normal)),
+            "low" => Ok(FilterPredicate::Triage(TriageFilter::Low)),
+            "rescued" => Ok(FilterPredicate::Triage(TriageFilter::Rescued)),
+            "failed" => Ok(FilterPredicate::Triage(TriageFilter::Failed)),
+            "untriaged" => Ok(FilterPredicate::Triage(TriageFilter::Untriaged)),
+            _ => Err(ParseError {
+                message: format!("Unknown triage value '{value}'"),
+                invalid_token: raw.to_string(),
+                suggestion: operator_suggestion("triage"),
+            }),
+        },
+        "score" => parse_score_filter(value, raw).map(FilterPredicate::Score),
+        "type" => parse_type_filter(value, raw).map(FilterPredicate::Type),
+        "author" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(ParseError {
+                    message: "Missing value for operator 'author:'".into(),
+                    invalid_token: raw.to_string(),
+                    suggestion: operator_suggestion("author"),
+                });
+            }
+            Ok(FilterPredicate::Author(trimmed.to_string()))
+        }
+        "site" | "domain" => parse_site_filter(value, raw).map(FilterPredicate::Site),
         _ => Err(ParseError {
             message: format!("Unknown operator '{key}:'"),
             invalid_token: raw.to_string(),
-            suggestion: Some(
-                "Supported operators: state:, tag:, feed:, folder:, has:, saved:".into(),
-            ),
+            suggestion: Some(SUPPORTED_OPERATORS_HINT.into()),
         }),
     }
+}
+
+fn parse_score_filter(value: &str, raw: &str) -> Result<ScoreFilter, ParseError> {
+    let trimmed = value.trim();
+    let (op, num_str) = if let Some(rest) = trimmed.strip_prefix(">=") {
+        (ScoreOp::Gte, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("<=") {
+        (ScoreOp::Lte, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('>') {
+        (ScoreOp::Gt, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('<') {
+        (ScoreOp::Lt, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('=') {
+        (ScoreOp::Eq, rest)
+    } else {
+        (ScoreOp::Eq, trimmed)
+    };
+    let num_trimmed = num_str.trim();
+    let parsed: f64 = num_trimmed.parse().map_err(|_| ParseError {
+        message: format!("Invalid score value '{value}'"),
+        invalid_token: raw.to_string(),
+        suggestion: operator_suggestion("score"),
+    })?;
+    if !parsed.is_finite() || !(0.0..=100.0).contains(&parsed) {
+        return Err(ParseError {
+            message: format!("Score '{value}' must be between 0 and 100"),
+            invalid_token: raw.to_string(),
+            suggestion: operator_suggestion("score"),
+        });
+    }
+    let threshold_10 = if parsed > 10.0 { parsed / 10.0 } else { parsed };
+    Ok(ScoreFilter { op, threshold_10 })
+}
+
+fn parse_type_filter(value: &str, raw: &str) -> Result<TypeFilter, ParseError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "social" => Ok(TypeFilter::Social),
+        "web" => Ok(TypeFilter::Web),
+        "local" => Ok(TypeFilter::Local),
+        "rss" => Ok(TypeFilter::Exact("rss")),
+        "youtube" => Ok(TypeFilter::Exact("youtube")),
+        "podcast" => Ok(TypeFilter::Exact("podcast")),
+        "newsletter" => Ok(TypeFilter::Exact("newsletter")),
+        "mastodon" => Ok(TypeFilter::Exact("mastodon")),
+        "bluesky" => Ok(TypeFilter::Exact("bluesky")),
+        "reddit" => Ok(TypeFilter::Exact("reddit")),
+        "x" => Ok(TypeFilter::Exact("x")),
+        "xiaohongshu" => Ok(TypeFilter::Exact("xiaohongshu")),
+        "kuaishou" => Ok(TypeFilter::Exact("kuaishou")),
+        "rsshub" => Ok(TypeFilter::Exact("rsshub")),
+        "html_selector" | "html-selector" => Ok(TypeFilter::Exact("html_selector")),
+        "custom_script" | "custom-script" => Ok(TypeFilter::Exact("custom_script")),
+        "ai_dedup" | "ai-dedup" => Ok(TypeFilter::Exact("ai_dedup")),
+        "local_document" | "local-document" => Ok(TypeFilter::Exact("local_document")),
+        "web_clip" | "web-clip" => Ok(TypeFilter::Exact("web_clip")),
+        _ => Err(ParseError {
+            message: format!("Unknown type value '{value}'"),
+            invalid_token: raw.to_string(),
+            suggestion: operator_suggestion("type"),
+        }),
+    }
+}
+
+fn parse_site_filter(value: &str, raw: &str) -> Result<String, ParseError> {
+    let mut s = value.trim().to_ascii_lowercase();
+    if let Some(idx) = s.find("://") {
+        s = s[idx + 3..].to_string();
+    }
+    if let Some(idx) = s.find(['/', '?', '#', ':']) {
+        s.truncate(idx);
+    }
+    let trimmed = s.trim_matches('.');
+    let without_www = trimmed.strip_prefix("www.").unwrap_or(trimmed);
+    let normalized = without_www.trim_matches('.');
+    if normalized.is_empty()
+        || normalized.chars().any(|c| c.is_whitespace())
+        || !normalized.contains('.')
+    {
+        return Err(ParseError {
+            message: format!("Invalid site domain '{value}'"),
+            invalid_token: raw.to_string(),
+            suggestion: operator_suggestion("site"),
+        });
+    }
+    Ok(normalized.to_string())
 }
 
 fn parse_saved_range(value: &str, raw: &str) -> Result<SavedRange, ParseError> {
@@ -995,5 +1343,294 @@ mod tests {
         let cyclic = preview_query(&conn, "folder:Tech").unwrap();
         assert!(cyclic.validation.valid);
         assert_eq!(cyclic.total_count, 1);
+    }
+
+    #[test]
+    fn parses_new_operators_and_rejects_invalid_values() {
+        let parsed = parse_query(
+            r#"triage:must_read score:>=80 -score:<4.5 type:podcast author:"Paul Graham" site:paulgraham.com -domain:evil.org has:summary has:fulltext has:translation has:audio"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.terms.len(), 11);
+        assert_eq!(
+            parsed.terms[0].predicate,
+            FilterPredicate::Triage(TriageFilter::MustRead)
+        );
+        assert_eq!(
+            parsed.terms[1].predicate,
+            FilterPredicate::Score(ScoreFilter {
+                op: ScoreOp::Gte,
+                threshold_10: 8.0,
+            })
+        );
+        assert!(parsed.terms[2].negated);
+        assert_eq!(
+            parsed.terms[2].predicate,
+            FilterPredicate::Score(ScoreFilter {
+                op: ScoreOp::Lt,
+                threshold_10: 4.5,
+            })
+        );
+        assert_eq!(
+            parsed.terms[3].predicate,
+            FilterPredicate::Type(TypeFilter::Exact("podcast"))
+        );
+        assert_eq!(
+            parsed.terms[4].predicate,
+            FilterPredicate::Author("Paul Graham".into())
+        );
+        assert_eq!(
+            parsed.terms[5].predicate,
+            FilterPredicate::Site("paulgraham.com".into())
+        );
+        assert!(parsed.terms[6].negated);
+        assert_eq!(
+            parsed.terms[6].predicate,
+            FilterPredicate::Site("evil.org".into())
+        );
+        assert_eq!(
+            parsed.terms[7].predicate,
+            FilterPredicate::Has(HasFilter::Summary)
+        );
+        assert_eq!(
+            parsed.terms[8].predicate,
+            FilterPredicate::Has(HasFilter::Fulltext)
+        );
+        assert_eq!(
+            parsed.terms[9].predicate,
+            FilterPredicate::Has(HasFilter::Translated)
+        );
+        assert_eq!(
+            parsed.terms[10].predicate,
+            FilterPredicate::Has(HasFilter::Audio)
+        );
+
+        // Score boundary normalization: 10 stays 10.0, 100 becomes 10.0, 0 stays 0.0
+        assert_eq!(
+            parse_query("score:>=10").unwrap().terms[0].predicate,
+            FilterPredicate::Score(ScoreFilter {
+                op: ScoreOp::Gte,
+                threshold_10: 10.0,
+            })
+        );
+        assert_eq!(
+            parse_query("score:<=100").unwrap().terms[0].predicate,
+            FilterPredicate::Score(ScoreFilter {
+                op: ScoreOp::Lte,
+                threshold_10: 10.0,
+            })
+        );
+        assert_eq!(
+            parse_query("score:=0").unwrap().terms[0].predicate,
+            FilterPredicate::Score(ScoreFilter {
+                op: ScoreOp::Eq,
+                threshold_10: 0.0,
+            })
+        );
+
+        // Invalid values return actionable errors + suggestions
+        for bad in [
+            "triage:unknown",
+            "score:>=101",
+            "score:<=-1",
+            "score:abc",
+            "score:NaN",
+            "type:fax",
+            "site:localhost",
+            "domain:not a domain",
+            "author:",
+            "has:video",
+        ] {
+            let v = validate_query(bad);
+            assert!(!v.valid, "expected invalid for {bad}");
+            assert!(v.error.is_some(), "expected error message for {bad}");
+            assert!(v.suggestion.is_some(), "expected suggestion for {bad}");
+        }
+    }
+
+    #[test]
+    fn executes_triage_score_type_author_site_and_has_extensions() {
+        let conn = test_conn();
+        let f_rss = db::insert_feed(
+            &conn,
+            "https://paulgraham.com/rss.xml",
+            Some("https://paulgraham.com"),
+            "Paul Graham Essays",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let f_pod = db::insert_feed(
+            &conn,
+            "https://pod.example.org/feed.xml",
+            Some("https://pod.example.org"),
+            "AI Podcast",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+        let f_social = db::insert_feed(
+            &conn,
+            "https://mastodon.social/@rust.rss",
+            Some("https://mastodon.social"),
+            "Rust Mastodon",
+            None,
+            SourceType::Mastodon,
+            None,
+        )
+        .unwrap();
+        let f_web = db::insert_feed(
+            &conn,
+            "https://evil.com/rss",
+            Some("https://notpaulgraham.com"),
+            "Lookalike Blog",
+            None,
+            SourceType::WebClip,
+            None,
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, url, title, author, body_text, extracted_html, ai_summary, translated_html, published_at, is_read)
+             VALUES
+               (1, ?1, 'a1', 'https://www.paulgraham.com/superlinear.html', 'Superlinear Returns', 'Paul Graham', 'essay body', '<p>full</p>', 'Great summary', '<p>译文</p>', datetime('now', '-1 days'), 0),
+               (2, ?2, 'a2', 'https://pod.example.org/ep1', 'Deep Learning Pod', 'Lex Host', 'podcast notes', NULL, 'Pod summary', NULL, datetime('now', '-2 days'), 0),
+               (3, ?3, 'a3', 'https://mastodon.social/@rust/123', 'Rust 1.90', 'Rust Team', 'release', NULL, NULL, NULL, datetime('now', '-3 days'), 1),
+               (4, ?4, 'a4', 'https://evil.com/a.paulgraham.com/fake', 'Fake PG', 'Impostor', 'spam', NULL, NULL, NULL, datetime('now', '-1 days'), 0)",
+            rusqlite::params![f_rss, f_pod, f_social, f_web],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO enclosures(article_id, url, mime_type, length)
+             VALUES (2, 'https://pod.example.org/ep1.mp3', 'audio/mpeg', 12345)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO article_triage(article_id, status, final_score)
+             VALUES (1, 'high', 8.8), (2, 'rescued', 8.5), (3, 'low', 2.5)",
+            [],
+        )
+        .unwrap();
+
+        // triage:must_read matches high + rescued (articles 1 & 2)
+        assert_eq!(
+            preview_query(&conn, "triage:must_read")
+                .unwrap()
+                .total_count,
+            2
+        );
+        // triage:archived matches low + is_read = 1 (article 3)
+        assert_eq!(
+            preview_query(&conn, "triage:archived").unwrap().total_count,
+            1
+        );
+        // triage:untriaged matches article 4
+        assert_eq!(
+            preview_query(&conn, "triage:untriaged")
+                .unwrap()
+                .total_count,
+            1
+        );
+        // Negated triage
+        assert_eq!(
+            preview_query(&conn, "-triage:untriaged")
+                .unwrap()
+                .total_count,
+            3
+        );
+
+        // score: 0-100 and 0-10 equivalence
+        assert_eq!(preview_query(&conn, "score:>=85").unwrap().total_count, 2);
+        assert_eq!(preview_query(&conn, "score:>8.5").unwrap().total_count, 1);
+        assert_eq!(preview_query(&conn, "score:<=40").unwrap().total_count, 1);
+        assert_eq!(
+            preview_query(&conn, "state:unread triage:must_read score:>=80 saved:7d..")
+                .unwrap()
+                .total_count,
+            2
+        );
+
+        // type: exact + grouped (social, web)
+        assert_eq!(
+            preview_query(&conn, "type:podcast has:audio -state:read")
+                .unwrap()
+                .total_count,
+            1
+        );
+        assert_eq!(preview_query(&conn, "type:social").unwrap().total_count, 1);
+        assert_eq!(preview_query(&conn, "type:web").unwrap().total_count, 1);
+
+        // author: case-insensitive + SQL injection safe
+        assert_eq!(
+            preview_query(&conn, r#"author:"paul graham""#)
+                .unwrap()
+                .total_count,
+            1
+        );
+        let inj = compile_to_sql(&conn, r#"author:"' OR 1=1 --""#).unwrap();
+        assert!(!inj.clauses.join(" ").contains("OR 1=1"));
+        assert_eq!(count_compiled(&conn, &inj).unwrap().0, 0);
+
+        // site:/domain: host boundary must match www.paulgraham.com, NOT notpaulgraham.com or evil.com/a.paulgraham.com
+        assert_eq!(
+            preview_query(&conn, "site:paulgraham.com")
+                .unwrap()
+                .total_count,
+            1
+        );
+        assert_eq!(
+            preview_query(&conn, "domain:paulgraham.com")
+                .unwrap()
+                .total_count,
+            1
+        );
+        assert_eq!(
+            preview_query(&conn, "-site:paulgraham.com")
+                .unwrap()
+                .total_count,
+            3
+        );
+
+        // has: extensions
+        assert_eq!(preview_query(&conn, "has:summary").unwrap().total_count, 2);
+        assert_eq!(preview_query(&conn, "has:fulltext").unwrap().total_count, 1);
+        assert_eq!(
+            preview_query(&conn, "has:translated").unwrap().total_count,
+            1
+        );
+        assert_eq!(
+            preview_query(&conn, "has:translation").unwrap().total_count,
+            1
+        );
+        assert_eq!(preview_query(&conn, "has:audio").unwrap().total_count, 1);
+        assert_eq!(preview_query(&conn, "-has:audio").unwrap().total_count, 3);
+
+        // Failed triage rows are treated as untriaged, matching db::triage_condition.
+        conn.execute(
+            "INSERT INTO article_triage(article_id, status, final_score) VALUES (4, 'failed', NULL)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            preview_query(&conn, "triage:untriaged")
+                .unwrap()
+                .total_count,
+            1
+        );
+        assert_eq!(
+            preview_query(&conn, "-triage:untriaged")
+                .unwrap()
+                .total_count,
+            3
+        );
+        assert_eq!(
+            preview_query(&conn, "triage:failed").unwrap().total_count,
+            1
+        );
     }
 }
