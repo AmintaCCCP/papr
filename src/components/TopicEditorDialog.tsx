@@ -232,7 +232,6 @@ export default function TopicEditorDialog({
       enqueuePreview(latestInputRef.current);
     }, PREVIEW_DEBOUNCE_MS);
     return () => window.clearTimeout(handle);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name, description, seedTagsKey, threshold]);
 
   // Tag suggestions: typing is debounced, and the picked tags are part of the

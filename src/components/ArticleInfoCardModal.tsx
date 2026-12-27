@@ -13,6 +13,7 @@ import {
   renderArticleInfoCardToCanvas,
   sanitizeHttpUrl,
 } from "../lib/articleInfoCard";
+import { canvasToPngBlob, canvasToPngBytes } from "../lib/canvasExport";
 import { errorCode, errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
 import { saveBinaryFile, saveTextFile } from "../lib/save";
@@ -78,29 +79,6 @@ function defaultCardFilename(
   const stem = sanitizeFilenameStem(title);
   const aspectSlug = aspect.replace(":", "x");
   return `${stem}-${aspectSlug}.${ext}`;
-}
-
-function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
-      } else {
-        reject(new Error("Failed to encode Article Info Card PNG blob"));
-      }
-    }, "image/png");
-  });
-}
-
-async function canvasToPngBytes(
-  canvas: HTMLCanvasElement,
-): Promise<Uint8Array> {
-  const blob = await canvasToPngBlob(canvas);
-  const buf =
-    typeof blob.arrayBuffer === "function"
-      ? await blob.arrayBuffer()
-      : await new Response(blob).arrayBuffer();
-  return new Uint8Array(buf);
 }
 
 export default function ArticleInfoCardModal({
@@ -255,7 +233,10 @@ export default function ArticleInfoCardModal({
         typeof navigator.clipboard?.write === "function" &&
         typeof ClipboardItem !== "undefined"
       ) {
-        const blob = await canvasToPngBlob(canvas);
+        const blob = await canvasToPngBlob(
+          canvas,
+          "Failed to encode Article Info Card PNG blob",
+        );
         await navigator.clipboard.write([
           new ClipboardItem({ "image/png": blob }),
         ]);
@@ -276,7 +257,10 @@ export default function ArticleInfoCardModal({
     setBusyAction("save");
     try {
       renderPreview(canvas, cardData);
-      const bytes = await canvasToPngBytes(canvas);
+      const bytes = await canvasToPngBytes(
+        canvas,
+        "Failed to encode Article Info Card PNG blob",
+      );
       const filename = defaultCardFilename(
         cardData.title || articleTitle,
         aspect,

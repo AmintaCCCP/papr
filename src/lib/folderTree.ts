@@ -110,7 +110,7 @@ export function isFolderDescendant(
 }
 
 /** Return the 1-based depth of `folderId` (root = 1), guarded against cycles. */
-export function getFolderDepth(
+function getFolderDepth(
   folderById: ReadonlyMap<number, Folder>,
   folderId: number,
 ): number {
@@ -127,7 +127,7 @@ export function getFolderDepth(
 
 /** Return the height of the subtree rooted at `folderId` (leaf = 1),
  *  guarded against cycles. */
-export function getSubtreeHeight(
+function getSubtreeHeight(
   childrenByParent: ReadonlyMap<number, readonly Folder[]>,
   folderId: number,
 ): number {
