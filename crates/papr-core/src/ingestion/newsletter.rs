@@ -30,7 +30,19 @@ use crate::db::NewArticle;
 use crate::error::{AppError, AppResult};
 use crate::models::Enclosure;
 use crate::sanitize;
-use mail_parser::{MessageParser, MimeHeaders};
+use base64::Engine as _;
+use lol_html::{element, rewrite_str, RewriteStrSettings};
+use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
+use scraper::{Html, Selector};
+use std::collections::HashMap;
+
+/// Maximum raw byte size for a single `cid:` inline image (2 MiB).
+const MAX_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum cumulative raw bytes for all `cid:` inline images in one email (8 MiB).
+const MAX_TOTAL_INLINE_IMAGES_BYTES: usize = 8 * 1024 * 1024;
+/// Deterministic placeholder URL prefix preserved across `sanitize::sanitize`
+/// and restored back to safe `data:image/...;base64,...` URIs on `img[src]`.
+const CID_PLACEHOLDER_PREFIX: &str = "https://papr-cid.invalid/";
 
 /// IMAP connection details for one polled newsletter mailbox.
 #[derive(Debug, Clone)]
@@ -110,15 +122,19 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
     let has_html_part = msg
         .html_bodies()
         .any(|p| matches!(p.body, mail_parser::PartType::Html(_)));
-    let (content_html, body_text) = if has_html_part {
-        match msg.body_html(0) {
-            Some(html) => {
-                let sanitized = sanitize::sanitize(&html, None);
-                let text = sanitize::html_to_text(&html);
-                (Some(sanitized), text)
-            }
-            None => (None, String::new()),
-        }
+    let raw_html = if has_html_part {
+        msg.body_html(0).map(|h| h.into_owned())
+    } else {
+        None
+    };
+
+    let (content_html, body_text) = if let Some(ref html) = raw_html {
+        let cid_map = collect_cid_inline_images(&msg);
+        let (pre_cleaned, placeholder_map) = preprocess_newsletter_html(html, &cid_map);
+        let sanitized = sanitize::sanitize(&pre_cleaned, None);
+        let restored = restore_cid_placeholders(&sanitized, &placeholder_map);
+        let text = sanitize::html_to_text(&pre_cleaned);
+        (Some(restored), text)
     } else if let Some(text) = msg.body_text(0) {
         // Plain-text newsletter: preserve its line breaks by wrapping the
         // (HTML-escaped) text in a <pre> block.
@@ -128,6 +144,8 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
     } else {
         (None, String::new())
     };
+
+    let url = extract_web_version_url(&msg, raw_html.as_deref());
 
     // ── Date → RFC 3339. `mail-parser` already decodes RFC 2822 dates. A
     // future-dated `Date:` header (clock-wrong sender, spam) would otherwise
@@ -177,7 +195,7 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
 
     let article = NewArticle {
         guid,
-        url: None,
+        url,
         title,
         author: Some(author),
         summary,
@@ -190,6 +208,399 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
     };
 
     Some(ParsedEmail { article })
+}
+
+/// Normalize a MIME `Content-ID` by trimming whitespace, stripping surrounding
+/// `<...>` angle brackets, and lowercasing for case-insensitive matching.
+fn normalize_cid(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Percent-decode a `cid:` target (e.g. `logo%40example.com` -> `logo@example.com`).
+fn percent_decode_cid(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (h1, h2) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Return a canonical MIME string only for whitelisted raster image types.
+/// Explicitly rejects `image/svg+xml` and all non-image parts.
+fn whitelisted_inline_image_mime(part: &mail_parser::MessagePart<'_>) -> Option<&'static str> {
+    let ct = part.content_type()?;
+    if !ct.ctype().eq_ignore_ascii_case("image") {
+        return None;
+    }
+    let sub = ct.subtype()?.to_ascii_lowercase();
+    match sub.as_str() {
+        "png" => Some("image/png"),
+        "jpeg" | "jpg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg+xml" => None,
+        _ => None,
+    }
+}
+
+/// Collect safe `Content-ID` inline raster images from MIME parts into a map of
+/// normalized CID -> `data:{mime};base64,{b64}`, enforcing per-image and total
+/// byte budgets.
+fn collect_cid_inline_images(msg: &mail_parser::Message<'_>) -> HashMap<String, String> {
+    let mut images = HashMap::new();
+    let mut total_bytes = 0usize;
+
+    for part in &msg.parts {
+        let Some(cid_raw) = part.content_id() else {
+            continue;
+        };
+        let cid = normalize_cid(cid_raw);
+        if cid.is_empty() || images.contains_key(&cid) {
+            continue;
+        }
+        let Some(mime) = whitelisted_inline_image_mime(part) else {
+            continue;
+        };
+        let bytes = part.contents();
+        if bytes.is_empty() || bytes.len() > MAX_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        if total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_INLINE_IMAGES_BYTES {
+            continue;
+        }
+        total_bytes += bytes.len();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        images.insert(cid, format!("data:{mime};base64,{b64}"));
+    }
+
+    images
+}
+
+/// Parse a numeric pixel dimension such as `"0"`, `"1"`, `"0px"`, `"1px"`.
+/// Rejects percentages and non-numeric values like `"auto"`.
+fn parse_px_dimension(raw: &str) -> Option<f32> {
+    let mut s = raw.trim();
+    if s.len() >= 10 && s[s.len() - 10..].eq_ignore_ascii_case("!important") {
+        s = s[..s.len() - 10].trim();
+    }
+    if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
+        s = s[..s.len() - 2].trim();
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn is_tiny_dimension_attr(val: &str) -> bool {
+    parse_px_dimension(val).is_some_and(|v| v <= 1.0)
+}
+
+fn has_normal_display_dimensions(width: Option<&str>, height: Option<&str>) -> bool {
+    width.and_then(parse_px_dimension).is_some_and(|v| v > 1.0)
+        || height.and_then(parse_px_dimension).is_some_and(|v| v > 1.0)
+}
+
+fn has_hidden_inline_style(style: &str) -> bool {
+    for decl in style.split(';') {
+        let Some((prop_raw, val_raw)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop_raw.trim().to_ascii_lowercase();
+        let mut val = val_raw.trim();
+        if val.len() >= 10 && val[val.len() - 10..].eq_ignore_ascii_case("!important") {
+            val = val[..val.len() - 10].trim();
+        }
+        match prop.as_str() {
+            "display" if val.eq_ignore_ascii_case("none") => return true,
+            "visibility" if val.eq_ignore_ascii_case("hidden") => return true,
+            "opacity" if val.parse::<f32>().ok().is_some_and(|v| v == 0.0) => return true,
+            "width" | "height" if parse_px_dimension(val).is_some_and(|v| v <= 1.0) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_tracking_beacon_url(src: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    const BEACON_PATTERNS: &[&str] = &[
+        "/wf/open",
+        "/track/open",
+        "list-manage.com/track/open",
+        "open.substack.com/pub/",
+        "mailchi.mp/track",
+        "/pixel.",
+        "/pixel?",
+        "/pixel/",
+        "tracking-pixel",
+        "tracking_pixel",
+        "open-pixel",
+        "open_pixel",
+        "pixel.gif",
+        "pixel.png",
+    ];
+    BEACON_PATTERNS.iter().any(|p| lower.contains(p)) || lower.ends_with("/pixel")
+}
+
+/// Pre-clean newsletter HTML in a single `lol_html` pass prior to
+/// `sanitize::sanitize`:
+/// - Strip open-tracking pixels (1x1 attributes, hidden inline styles, and
+///   known tracking beacon URLs without normal display dimensions).
+/// - Rewrite valid `cid:` `img[src]` values to deterministic placeholder URLs
+///   (`https://papr-cid.invalid/img-<n>`) so `ammonia` preserves the `<img>`
+///   tag, and remove broken/rejected `cid:` images.
+fn preprocess_newsletter_html(
+    html: &str,
+    cid_map: &HashMap<String, String>,
+) -> (String, HashMap<String, String>) {
+    let mut placeholder_map: HashMap<String, String> = HashMap::new();
+    let mut cid_to_placeholder: HashMap<String, String> = HashMap::new();
+    let mut next_idx = 0usize;
+
+    let settings = RewriteStrSettings {
+        element_content_handlers: vec![element!("img", |el| {
+            let width = el.get_attribute("width");
+            let height = el.get_attribute("height");
+            let style = el.get_attribute("style");
+            let src = el.get_attribute("src");
+
+            if width.as_deref().is_some_and(is_tiny_dimension_attr)
+                || height.as_deref().is_some_and(is_tiny_dimension_attr)
+                || style.as_deref().is_some_and(has_hidden_inline_style)
+            {
+                el.remove();
+                return Ok(());
+            }
+
+            if let Some(src_val) = src.as_deref() {
+                let trimmed = src_val.trim();
+                if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cid:") {
+                    let target = &trimmed[4..];
+                    let norm = normalize_cid(target);
+                    let resolved = cid_map.get(&norm).map(|u| (norm, u)).or_else(|| {
+                        let decoded = percent_decode_cid(target)?;
+                        let decoded_norm = normalize_cid(&decoded);
+                        cid_map.get(&decoded_norm).map(|u| (decoded_norm, u))
+                    });
+
+                    if let Some((key, data_uri)) = resolved {
+                        let placeholder = cid_to_placeholder
+                            .entry(key)
+                            .or_insert_with(|| {
+                                let token = format!("{CID_PLACEHOLDER_PREFIX}img-{next_idx}");
+                                next_idx += 1;
+                                token
+                            })
+                            .clone();
+                        placeholder_map
+                            .entry(placeholder.clone())
+                            .or_insert_with(|| data_uri.clone());
+                        let _ = el.set_attribute("src", &placeholder);
+                    } else {
+                        el.remove();
+                    }
+                    return Ok(());
+                }
+
+                if !has_normal_display_dimensions(width.as_deref(), height.as_deref())
+                    && is_tracking_beacon_url(trimmed)
+                {
+                    el.remove();
+                }
+            }
+
+            Ok(())
+        })],
+        ..RewriteStrSettings::new()
+    };
+
+    match rewrite_str(html, settings) {
+        Ok(rewritten) => (rewritten, placeholder_map),
+        Err(_) => (html.to_string(), HashMap::new()),
+    }
+}
+
+/// Restore exact `img[src]` placeholder URLs back to their `data:image/...`
+/// URIs after `sanitize::sanitize` has finished. Never touches text nodes or
+/// non-`img[src]` attributes.
+fn restore_cid_placeholders(
+    sanitized_html: &str,
+    placeholder_map: &HashMap<String, String>,
+) -> String {
+    if placeholder_map.is_empty() {
+        return sanitized_html.to_string();
+    }
+
+    let settings = RewriteStrSettings {
+        element_content_handlers: vec![element!("img[src]", |el| {
+            if let Some(src) = el.get_attribute("src") {
+                if let Some(data_uri) = placeholder_map.get(&src) {
+                    let _ = el.set_attribute("src", data_uri);
+                }
+            }
+            Ok(())
+        })],
+        ..RewriteStrSettings::new()
+    };
+
+    rewrite_str(sanitized_html, settings).unwrap_or_else(|_| sanitized_html.to_string())
+}
+
+fn validate_http_url(candidate: &str) -> Option<String> {
+    let cleaned = candidate
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    let parsed = url::Url::parse(cleaned).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(parsed.into()),
+        _ => None,
+    }
+}
+
+fn extract_url_from_header_text(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            break;
+        };
+        if let Some(valid) = validate_http_url(&after_open[..close]) {
+            return Some(valid);
+        }
+        rest = &after_open[close + 1..];
+    }
+    validate_http_url(text)
+}
+
+fn header_value_to_http_url(value: &HeaderValue<'_>) -> Option<String> {
+    match value {
+        HeaderValue::Text(t) => extract_url_from_header_text(t),
+        HeaderValue::TextList(list) => list.iter().find_map(|t| extract_url_from_header_text(t)),
+        HeaderValue::Address(addr) => addr
+            .iter()
+            .filter_map(|a| a.address())
+            .find_map(extract_url_from_header_text),
+        _ => value.as_text().and_then(extract_url_from_header_text),
+    }
+}
+
+fn is_web_version_link_text(normalized_lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "view in browser",
+        "view this email in your browser",
+        "view email in browser",
+        "view in your browser",
+        "open in browser",
+        "read online",
+        "read in browser",
+        "view online",
+        "web version",
+        "read on the web",
+        "view on the web",
+        "read it online",
+        "在浏览器中查看",
+        "在网页中查看",
+        "阅读原文",
+        "查看原文",
+        "网页版",
+    ];
+    PHRASES.iter().any(|p| normalized_lower.contains(p))
+}
+
+fn is_unsubscribe_link(normalized_text: &str, href_lower: &str) -> bool {
+    const UNSUB_KEYWORDS: &[&str] = &[
+        "unsubscribe",
+        "opt-out",
+        "optout",
+        "manage preferences",
+        "退订",
+        "取消订阅",
+    ];
+    UNSUB_KEYWORDS
+        .iter()
+        .any(|kw| normalized_text.contains(kw) || href_lower.contains(kw))
+}
+
+/// Extract a web-version original URL for the newsletter using fixed priority:
+/// 1. `Archived-At` header
+/// 2. `List-Archive` header
+/// 3. Common "View in browser" / "阅读原文" `<a>` links in the raw HTML body
+fn extract_web_version_url(
+    msg: &mail_parser::Message<'_>,
+    raw_html: Option<&str>,
+) -> Option<String> {
+    for header in msg.headers() {
+        if header.name().eq_ignore_ascii_case("archived-at") {
+            if let Some(url) = header_value_to_http_url(header.value()) {
+                return Some(url);
+            }
+        }
+    }
+
+    for header in msg.headers() {
+        if header.name().eq_ignore_ascii_case("list-archive") {
+            if let Some(url) = header_value_to_http_url(header.value()) {
+                return Some(url);
+            }
+        }
+    }
+
+    let html = raw_html?;
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse("a[href]").ok()?;
+    for el in doc.select(&selector) {
+        let Some(href) = el.value().attr("href").map(str::trim) else {
+            continue;
+        };
+        if href.is_empty() {
+            continue;
+        }
+        let href_lower = href.to_ascii_lowercase();
+        if href_lower.starts_with("mailto:") {
+            continue;
+        }
+        let text: String = el
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if text.is_empty() || is_unsubscribe_link(&text, &href_lower) {
+            continue;
+        }
+        if is_web_version_link_text(&text) {
+            if let Some(url) = validate_http_url(href) {
+                return Some(url);
+            }
+        }
+    }
+
+    None
 }
 
 /// A deterministic 64-bit hash, used to synthesize a guid for an email that
@@ -509,5 +920,180 @@ Content-Type: text/html; charset=utf-8\r\n\
                 "extract_email_guid must match email_to_article guid"
             );
         }
+    }
+
+    #[test]
+    fn restores_whitelisted_cid_inline_images_and_rejects_svg_or_oversized() {
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png";
+        let jpeg_bytes = b"\xff\xd8\xff\xe0fake-jpeg";
+        let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPfake";
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
+        let webp_b64 = base64::engine::general_purpose::STANDARD.encode(webp_bytes);
+        let svg_b64 = base64::engine::general_purpose::STANDARD
+            .encode(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>");
+        let big_b64 =
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![0xABu8; MAX_INLINE_IMAGE_BYTES + 1]);
+
+        let raw = format!(
+            "From: Dispatch <hello@example.com>\r\n\
+Subject: Illustrated issue\r\n\
+Message-ID: <cid-test@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/related; boundary=\"REL\"\r\n\
+\r\n\
+--REL\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body>\
+<p>Fake placeholder text: https://papr-cid.invalid/img-0</p>\
+<a href=\"https://papr-cid.invalid/img-0\">keep link</a>\
+<img src=\"CID:hero%40example.com\" alt=\"hero\">\
+<img src=\"cid:photo@example.com\" alt=\"photo\">\
+<img src=\"cid:<webp@example.com>\" alt=\"webp\">\
+<img src=\"cid:evil@example.com\" alt=\"svg\">\
+<img src=\"cid:huge@example.com\" alt=\"huge\">\
+<img src=\"cid:missing@example.com\" alt=\"missing\">\
+</body></html>\r\n\
+--REL\r\n\
+Content-Type: image/png\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-ID: <hero@example.com>\r\n\
+\r\n\
+{png_b64}\r\n\
+--REL\r\n\
+Content-Type: image/jpeg\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-ID: <photo@example.com>\r\n\
+\r\n\
+{jpeg_b64}\r\n\
+--REL\r\n\
+Content-Type: image/webp\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-ID: <webp@example.com>\r\n\
+\r\n\
+{webp_b64}\r\n\
+--REL\r\n\
+Content-Type: image/svg+xml\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-ID: <evil@example.com>\r\n\
+\r\n\
+{svg_b64}\r\n\
+--REL\r\n\
+Content-Type: image/png\r\n\
+Content-Transfer-Encoding: base64\r\n\
+Content-ID: <huge@example.com>\r\n\
+\r\n\
+{big_b64}\r\n\
+--REL--\r\n"
+        );
+
+        let parsed = email_to_article(raw.as_bytes()).expect("should parse");
+        let html = parsed.article.content_html.as_deref().unwrap();
+
+        assert!(html.contains(&format!("data:image/png;base64,{png_b64}")));
+        assert!(html.contains(&format!("data:image/jpeg;base64,{jpeg_b64}")));
+        assert!(html.contains(&format!("data:image/webp;base64,{webp_b64}")));
+        // Rejected SVG, oversized, and missing cid: images must be removed.
+        assert!(!html.contains("image/svg+xml"));
+        assert!(!html.contains("alt=\"svg\""));
+        assert!(!html.contains("alt=\"huge\""));
+        assert!(!html.contains("alt=\"missing\""));
+        // Body text and <a> href mentioning the placeholder URL must not be rewritten.
+        assert!(html.contains("Fake placeholder text: https://papr-cid.invalid/img-0"));
+        assert!(html.contains("href=\"https://papr-cid.invalid/img-0\""));
+    }
+
+    #[test]
+    fn strips_tracking_pixels_and_preserves_normal_images() {
+        let raw = b"From: News <news@example.com>\r\n\
+Subject: Pixel cleanup\r\n\
+Message-ID: <pixel-test@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body>\
+<p>Readable newsletter paragraph.</p>\
+<img src=\"https://cdn.example.com/hero.jpg\" width=\"640\" height=\"360\" alt=\"hero\">\
+<img src=\"https://trk.example.com/a.gif\" width=\"1\" height=\"1\" alt=\"one-by-one\">\
+<img src=\"https://trk.example.com/b.gif\" width=\"0px\" alt=\"zero-px\">\
+<img src=\"https://trk.example.com/c.gif\" style=\"display: none;\" alt=\"display-none\">\
+<img src=\"https://trk.example.com/d.gif\" style=\"visibility:hidden\" alt=\"vis-hidden\">\
+<img src=\"https://trk.example.com/e.gif\" style=\"opacity: 0\" alt=\"opacity-zero\">\
+<img src=\"https://trk.example.com/f.gif\" style=\"width: 1px; height: 1px\" alt=\"style-1px\">\
+<img src=\"https://sendgrid.example.com/wf/open?upn=abc\" alt=\"sendgrid-open\">\
+<img src=\"https://open.substack.com/pub/demo/pixel\" alt=\"substack-open\">\
+<img src=\"https://us1.list-manage.com/track/open.php?u=1\" alt=\"mailchimp-open\">\
+<img src=\"https://cdn.example.com/pixel-art.png\" width=\"400\" height=\"300\" alt=\"pixel-art\">\
+</body></html>\r\n";
+
+        let parsed = email_to_article(raw).expect("should parse");
+        let html = parsed.article.content_html.as_deref().unwrap();
+
+        assert!(html.contains("https://cdn.example.com/hero.jpg"));
+        assert!(html.contains("https://cdn.example.com/pixel-art.png"));
+        assert!(!html.contains("trk.example.com"));
+        assert!(!html.contains("/wf/open"));
+        assert!(!html.contains("open.substack.com/pub/"));
+        assert!(!html.contains("list-manage.com/track/open"));
+        assert!(parsed
+            .article
+            .body_text
+            .contains("Readable newsletter paragraph."));
+    }
+
+    #[test]
+    fn extracts_web_version_url_by_priority_and_ignores_invalid_schemes() {
+        // 1. Archived-At wins over List-Archive and body link.
+        let archived_at_mail = b"From: News <n@example.com>\r\n\
+Subject: Priority 1\r\n\
+Message-ID: <p1@example.com>\r\n\
+Archived-At: <https://example.com/archive/1>\r\n\
+List-Archive: <https://example.com/list>\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p><a href=\"https://example.com/web\">View in browser</a></p>\r\n";
+        let p1 = email_to_article(archived_at_mail).expect("parse p1");
+        assert_eq!(
+            p1.article.url.as_deref(),
+            Some("https://example.com/archive/1")
+        );
+
+        // 2. List-Archive wins over body link when Archived-At is absent or non-HTTP.
+        let list_archive_mail = b"From: News <n@example.com>\r\n\
+Subject: Priority 2\r\n\
+Message-ID: <p2@example.com>\r\n\
+Archived-At: <javascript:alert(1)>\r\n\
+List-Archive: <mailto:archive@example.com>, <https://example.com/list/issue-2>\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p><a href=\"https://example.com/web\">View in browser</a></p>\r\n";
+        let p2 = email_to_article(list_archive_mail).expect("parse p2");
+        assert_eq!(
+            p2.article.url.as_deref(),
+            Some("https://example.com/list/issue-2")
+        );
+
+        // 3. Body fallback matches English and Chinese web-version links, skipping
+        //    mailto:, javascript:, and unsubscribe links.
+        let body_link_mail = "From: News <n@example.com>\r\n\
+Subject: Priority 3\r\n\
+Message-ID: <p3@example.com>\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p><a href=\"mailto:hi@example.com\">View in browser</a></p>\
+<p><a href=\"javascript:void(0)\">Read online</a></p>\
+<p><a href=\"https://example.com/unsubscribe\">Unsubscribe or view in browser</a></p>\
+<p><a href=\"https://example.com/zh/issue-3\">  在浏览器中查看  </a></p>\r\n";
+        let p3 = email_to_article(body_link_mail.as_bytes()).expect("parse p3");
+        assert_eq!(
+            p3.article.url.as_deref(),
+            Some("https://example.com/zh/issue-3")
+        );
+
+        // 4. Plain email without headers or links yields None.
+        let p4 = email_to_article(PLAIN).expect("parse plain");
+        assert_eq!(p4.article.url, None);
     }
 }

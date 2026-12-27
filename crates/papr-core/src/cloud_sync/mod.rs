@@ -53,11 +53,76 @@ const KEY_DOMAIN_ETAGS: &str = "cloud_sync_domain_etags";
 /// Source types that are strictly local or virtual and must never cross the
 /// cloud sync boundary in any domain (subscriptions, article_state, highlights,
 /// tags, rules, or tombstones).
+const EXCLUDED_CLOUD_SYNC_SOURCE_TYPES: &[&str] =
+    &["newsletter", "ai_dedup", "web_clip", "local_document"];
+
 fn is_excluded_cloud_sync_source_type(source_type: &str) -> bool {
-    matches!(
-        source_type,
-        "newsletter" | "ai_dedup" | "web_clip" | "local_document"
-    )
+    EXCLUDED_CLOUD_SYNC_SOURCE_TYPES.contains(&source_type)
+}
+
+fn excluded_cloud_sync_source_types_sql() -> String {
+    EXCLUDED_CLOUD_SYNC_SOURCE_TYPES
+        .iter()
+        .map(|source_type| format!("'{source_type}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn load_domain_tombstones(conn: &Connection, domain: &str) -> AppResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT record_key, deleted_at
+         FROM cloud_sync_tombstones
+         WHERE domain = ?1
+         ORDER BY record_key ASC",
+    )?;
+    let rows = stmt.query_map(params![domain], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut tombstones = Vec::new();
+    for row in rows {
+        tombstones.push(row?);
+    }
+    Ok(tombstones)
+}
+
+fn upsert_tombstone(
+    tx: &Connection,
+    domain: &str,
+    record_key: &str,
+    deleted_at: &str,
+) -> AppResult<()> {
+    tx.execute(
+        "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+        params![domain, record_key, deleted_at],
+    )?;
+    Ok(())
+}
+
+fn delete_tombstone(tx: &Connection, domain: &str, record_key: &str) -> AppResult<()> {
+    tx.execute(
+        "DELETE FROM cloud_sync_tombstones WHERE domain = ?1 AND record_key = ?2",
+        params![domain, record_key],
+    )?;
+    Ok(())
+}
+
+fn upsert_entity_meta_and_clear_tombstone(
+    tx: &Connection,
+    domain: &str,
+    local_id: i64,
+    sync_key: &str,
+    updated_at: &str,
+) -> AppResult<()> {
+    tx.execute(
+        "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(domain, local_id) DO UPDATE
+           SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
+        params![domain, local_id, sync_key, updated_at],
+    )?;
+    delete_tombstone(tx, domain, sync_key)
 }
 
 /// Feed URLs belonging to local-only or internal virtual sources that must
@@ -584,35 +649,23 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
     }
 
     // Folder tombstones
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, deleted_at
-             FROM cloud_sync_tombstones
-             WHERE domain = 'folders'
-             ORDER BY record_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let key: String = r.get(0)?;
-            let updated_at: String = r.get(1)?;
-            let parts: Vec<String> = key.split(db::FOLDER_PATH_SEP).map(str::to_string).collect();
-            let name = parts.last().cloned().unwrap_or_else(|| key.clone());
-            let path = if parts.len() > 1 { Some(parts) } else { None };
-            Ok(FolderSyncRecord {
-                name,
-                path,
-                position: 0,
-                updated_at,
-                deleted: true,
-            })
-        })?;
-        for row in rows {
-            records.push(SubscriptionRecord::Folder(row?));
-        }
+    for (key, updated_at) in load_domain_tombstones(conn, "folders")? {
+        let parts: Vec<String> = key.split(db::FOLDER_PATH_SEP).map(str::to_string).collect();
+        let name = parts.last().cloned().unwrap_or_else(|| key.clone());
+        let path = if parts.len() > 1 { Some(parts) } else { None };
+        records.push(SubscriptionRecord::Folder(FolderSyncRecord {
+            name,
+            path,
+            position: 0,
+            updated_at,
+            deleted: true,
+        }));
     }
 
-    // Live feeds (strictly excluding `newsletter` + `newsletter_sources` and `ai_dedup`)
+    // Live feeds (strictly excluding local/virtual source types)
     {
-        let mut stmt = conn.prepare(
+        let excluded = excluded_cloud_sync_source_types_sql();
+        let sql = format!(
             "SELECT f.feed_url, f.site_url, f.title, f.custom_title, f.description,
                     f.favicon_url, f.folder_id, fl.name, f.source_type, f.refresh_interval_min,
                     f.auto_translate, f.open_mode, f.view_mode, f.position,
@@ -621,9 +674,10 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
              LEFT JOIN folders fl ON fl.id = f.folder_id
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'feeds' AND m.local_id = f.id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
-             ORDER BY f.feed_url ASC",
-        )?;
+             WHERE f.source_type NOT IN ({excluded})
+             ORDER BY f.feed_url ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let folder_id: Option<i64> = r.get(6)?;
             let folder_name: Option<String> = r.get(7)?;
@@ -656,53 +710,42 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
     }
 
     // Feed tombstones
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, deleted_at
-             FROM cloud_sync_tombstones
-             WHERE domain = 'feeds'
-             ORDER BY record_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(FeedSyncRecord {
-                feed_url: r.get(0)?,
-                site_url: None,
-                title: String::new(),
-                custom_title: false,
-                description: None,
-                favicon_url: None,
-                folder_name: None,
-                folder_path: None,
-                source_type: "rss".to_string(),
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-                view_mode: None,
-                position: 0,
-                updated_at: r.get(1)?,
-                deleted: true,
-            })
-        })?;
-        for row in rows {
-            let rec = row?;
-            if is_excluded_cloud_sync_feed_url(&rec.feed_url) {
-                continue;
-            }
-            records.push(SubscriptionRecord::Feed(rec));
+    for (feed_url, updated_at) in load_domain_tombstones(conn, "feeds")? {
+        if is_excluded_cloud_sync_feed_url(&feed_url) {
+            continue;
         }
+        records.push(SubscriptionRecord::Feed(FeedSyncRecord {
+            feed_url,
+            site_url: None,
+            title: String::new(),
+            custom_title: false,
+            description: None,
+            favicon_url: None,
+            folder_name: None,
+            folder_path: None,
+            source_type: "rss".to_string(),
+            refresh_interval_min: None,
+            auto_translate: false,
+            open_mode: None,
+            view_mode: None,
+            position: 0,
+            updated_at,
+            deleted: true,
+        }));
     }
 
     Ok(merge_subscriptions(records, Vec::new()))
 }
 
 fn export_article_state(conn: &Connection) -> AppResult<Vec<ArticleStateRecord>> {
-    let mut stmt = conn.prepare(
+    let excluded = excluded_cloud_sync_source_types_sql();
+    let sql = format!(
         "SELECT f.feed_url, a.url, a.guid, a.is_read, a.is_starred, a.read_later,
                 COALESCE(t.is_read_at, ''), COALESCE(t.is_starred_at, ''), COALESCE(t.read_later_at, '')
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN cloud_sync_article_timestamps t ON t.article_id = a.id
-         WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+         WHERE f.source_type NOT IN ({excluded})
            AND a.article_kind = 'standard'
            AND (
                a.is_read != 0
@@ -710,8 +753,9 @@ fn export_article_state(conn: &Connection) -> AppResult<Vec<ArticleStateRecord>>
                OR a.read_later != 0
                OR t.article_id IS NOT NULL
            )
-         ORDER BY f.feed_url ASC, COALESCE(NULLIF(trim(a.url), ''), a.guid) ASC",
-    )?;
+         ORDER BY f.feed_url ASC, COALESCE(NULLIF(trim(a.url), ''), a.guid) ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| {
         let feed_url: String = r.get(0)?;
         let url: Option<String> = r.get(1)?;
@@ -742,7 +786,8 @@ fn export_highlights(conn: &Connection) -> AppResult<Vec<HighlightSyncRecord>> {
 
     // Live highlights
     {
-        let mut stmt = conn.prepare(
+        let excluded = excluded_cloud_sync_source_types_sql();
+        let sql = format!(
             "SELECT f.feed_url, a.url, a.guid, h.quote, h.prefix, h.suffix,
                     h.text_offset, h.color, h.note, h.created_at,
                     COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', h.created_at), '')
@@ -751,9 +796,10 @@ fn export_highlights(conn: &Connection) -> AppResult<Vec<HighlightSyncRecord>> {
              JOIN feeds f ON f.id = a.feed_id
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'highlights' AND m.local_id = h.id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
-             ORDER BY h.id ASC",
-        )?;
+             WHERE f.source_type NOT IN ({excluded})
+             ORDER BY h.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let feed_url: String = r.get(0)?;
             let url: Option<String> = r.get(1)?;
@@ -785,50 +831,36 @@ fn export_highlights(conn: &Connection) -> AppResult<Vec<HighlightSyncRecord>> {
     }
 
     // Highlight tombstones
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, deleted_at
-             FROM cloud_sync_tombstones
-             WHERE domain = 'highlights'
-             ORDER BY record_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let sync_key: String = r.get(0)?;
-            let deleted_at: String = r.get(1)?;
-            let mut parts = sync_key.splitn(4, KEY_SEP);
-            let feed_url = parts.next().unwrap_or("").to_string();
-            let article_key = parts.next().unwrap_or("").to_string();
-            let text_offset = parts
-                .next()
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            let quote = parts.next().unwrap_or("").to_string();
-            Ok(HighlightSyncRecord {
-                sync_key,
-                feed_url,
-                article_key,
-                article_url: None,
-                guid: None,
-                quote,
-                prefix: String::new(),
-                suffix: String::new(),
-                text_offset,
-                color: "yellow".to_string(),
-                note: String::new(),
-                created_at: String::new(),
-                updated_at: deleted_at,
-                deleted: true,
-            })
-        })?;
-        for row in rows {
-            let rec = row?;
-            if is_excluded_cloud_sync_feed_url(&rec.feed_url)
-                || is_excluded_cloud_sync_article_key(&rec.article_key)
-            {
-                continue;
-            }
-            records.push(rec);
+    for (sync_key, deleted_at) in load_domain_tombstones(conn, "highlights")? {
+        let mut parts = sync_key.splitn(4, KEY_SEP);
+        let feed_url = parts.next().unwrap_or("").to_string();
+        let article_key = parts.next().unwrap_or("").to_string();
+        let text_offset = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let quote = parts.next().unwrap_or("").to_string();
+        if is_excluded_cloud_sync_feed_url(&feed_url)
+            || is_excluded_cloud_sync_article_key(&article_key)
+        {
+            continue;
         }
+        records.push(HighlightSyncRecord {
+            sync_key,
+            feed_url,
+            article_key,
+            article_url: None,
+            guid: None,
+            quote,
+            prefix: String::new(),
+            suffix: String::new(),
+            text_offset,
+            color: "yellow".to_string(),
+            note: String::new(),
+            created_at: String::new(),
+            updated_at: deleted_at,
+            deleted: true,
+        });
     }
 
     Ok(merge_highlights(records, Vec::new()))
@@ -861,38 +893,29 @@ fn export_tags(conn: &Connection) -> AppResult<Vec<TagDomainRecord>> {
     }
 
     // Tag tombstones
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, deleted_at
-             FROM cloud_sync_tombstones
-             WHERE domain = 'tags'
-             ORDER BY record_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(TagSyncRecord {
-                name: r.get(0)?,
-                color: "clay".to_string(),
-                position: 0,
-                updated_at: r.get(1)?,
-                deleted: true,
-            })
-        })?;
-        for row in rows {
-            records.push(TagDomainRecord::Tag(row?));
-        }
+    for (name, updated_at) in load_domain_tombstones(conn, "tags")? {
+        records.push(TagDomainRecord::Tag(TagSyncRecord {
+            name,
+            color: "clay".to_string(),
+            position: 0,
+            updated_at,
+            deleted: true,
+        }));
     }
 
     // Live article_tags
     {
-        let mut stmt = conn.prepare(
+        let excluded = excluded_cloud_sync_source_types_sql();
+        let sql = format!(
             "SELECT f.feed_url, a.url, a.guid, t.name
              FROM article_tags at
              JOIN articles a ON a.id = at.article_id
              JOIN feeds f ON f.id = a.feed_id
              JOIN tags t ON t.id = at.tag_id
-             WHERE f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
-             ORDER BY f.feed_url ASC, COALESCE(NULLIF(trim(a.url), ''), a.guid) ASC, t.name ASC",
-        )?;
+             WHERE f.source_type NOT IN ({excluded})
+             ORDER BY f.feed_url ASC, COALESCE(NULLIF(trim(a.url), ''), a.guid) ASC, t.name ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let feed_url: String = r.get(0)?;
             let url: Option<String> = r.get(1)?;
@@ -917,40 +940,26 @@ fn export_tags(conn: &Connection) -> AppResult<Vec<TagDomainRecord>> {
     }
 
     // Article-tag tombstones
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, deleted_at
-             FROM cloud_sync_tombstones
-             WHERE domain = 'article_tags'
-             ORDER BY record_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let sync_key: String = r.get(0)?;
-            let deleted_at: String = r.get(1)?;
-            let mut parts = sync_key.splitn(3, KEY_SEP);
-            let feed_url = parts.next().unwrap_or("").to_string();
-            let article_key = parts.next().unwrap_or("").to_string();
-            let tag_name = parts.next().unwrap_or("").to_string();
-            Ok(ArticleTagSyncRecord {
-                sync_key,
-                feed_url,
-                article_key,
-                article_url: None,
-                guid: None,
-                tag_name,
-                updated_at: deleted_at,
-                deleted: true,
-            })
-        })?;
-        for row in rows {
-            let rec = row?;
-            if is_excluded_cloud_sync_feed_url(&rec.feed_url)
-                || is_excluded_cloud_sync_article_key(&rec.article_key)
-            {
-                continue;
-            }
-            records.push(TagDomainRecord::ArticleTag(rec));
+    for (sync_key, deleted_at) in load_domain_tombstones(conn, "article_tags")? {
+        let mut parts = sync_key.splitn(3, KEY_SEP);
+        let feed_url = parts.next().unwrap_or("").to_string();
+        let article_key = parts.next().unwrap_or("").to_string();
+        let tag_name = parts.next().unwrap_or("").to_string();
+        if is_excluded_cloud_sync_feed_url(&feed_url)
+            || is_excluded_cloud_sync_article_key(&article_key)
+        {
+            continue;
         }
+        records.push(TagDomainRecord::ArticleTag(ArticleTagSyncRecord {
+            sync_key,
+            feed_url,
+            article_key,
+            article_url: None,
+            guid: None,
+            tag_name,
+            updated_at: deleted_at,
+            deleted: true,
+        }));
     }
 
     Ok(merge_tags(records, Vec::new()))
@@ -961,7 +970,8 @@ fn export_rules(conn: &Connection) -> AppResult<Vec<RuleSyncRecord>> {
 
     // Live rules
     {
-        let mut stmt = conn.prepare(
+        let excluded = excluded_cloud_sync_source_types_sql();
+        let sql = format!(
             "SELECT r.id, r.name, r.enabled, f.feed_url, r.field, r.query, r.action,
                     r.position, r.conditions, r.rewrite_rules, r.expires_at, r.action_config,
                     COALESCE(m.sync_key, 'rule-' || r.id),
@@ -971,9 +981,10 @@ fn export_rules(conn: &Connection) -> AppResult<Vec<RuleSyncRecord>> {
              LEFT JOIN cloud_sync_entity_meta m
                ON m.domain = 'rules' AND m.local_id = r.id
              WHERE r.feed_id IS NULL
-                OR f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
-             ORDER BY r.id ASC",
-        )?;
+                OR f.source_type NOT IN ({excluded})
+             ORDER BY r.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let _id: i64 = r.get(0)?;
             let name: String = r.get(1)?;
@@ -1037,32 +1048,21 @@ fn export_rules(conn: &Connection) -> AppResult<Vec<RuleSyncRecord>> {
     }
 
     // Rule tombstones
-    {
-        let mut stmt = conn.prepare(
-            "SELECT record_key, deleted_at
-             FROM cloud_sync_tombstones
-             WHERE domain = 'rules'
-             ORDER BY record_key ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(RuleSyncRecord {
-                sync_key: r.get(0)?,
-                name: String::new(),
-                enabled: false,
-                feed_url: None,
-                conditions: Vec::new(),
-                action: "skip".to_string(),
-                rewrites: Vec::new(),
-                position: 0,
-                expires_at: None,
-                action_config: None,
-                updated_at: r.get(1)?,
-                deleted: true,
-            })
-        })?;
-        for row in rows {
-            records.push(row?);
-        }
+    for (sync_key, updated_at) in load_domain_tombstones(conn, "rules")? {
+        records.push(RuleSyncRecord {
+            sync_key,
+            name: String::new(),
+            enabled: false,
+            feed_url: None,
+            conditions: Vec::new(),
+            action: "skip".to_string(),
+            rewrites: Vec::new(),
+            position: 0,
+            expires_at: None,
+            action_config: None,
+            updated_at,
+            deleted: true,
+        });
     }
 
     Ok(merge_rules(records, Vec::new()))
@@ -1088,20 +1088,22 @@ fn find_article_id(
     guid: Option<&str>,
 ) -> AppResult<Option<i64>> {
     // Prefer matching by canonical URL / article_key first, then fall back to GUID.
-    let mut stmt = conn.prepare(
+    let excluded = excluded_cloud_sync_source_types_sql();
+    let sql = format!(
         "SELECT a.id
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          WHERE f.feed_url = ?1
-           AND f.source_type NOT IN ('newsletter', 'ai_dedup', 'web_clip', 'local_document')
+           AND f.source_type NOT IN ({excluded})
            AND (
                trim(COALESCE(a.url, '')) = ?2
                OR (?3 IS NOT NULL AND trim(COALESCE(a.url, '')) = ?3)
                OR a.guid = ?2
                OR (?4 IS NOT NULL AND a.guid = ?4)
            )
-         LIMIT 1",
-    )?;
+         LIMIT 1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let url_trimmed = article_url.map(str::trim).filter(|s| !s.is_empty());
     let id = stmt
         .query_row(params![feed_url, article_key, url_trimmed, guid], |r| {
@@ -1252,17 +1254,7 @@ fn apply_subscriptions(
             changes += 1;
             tx.last_insert_rowid()
         };
-        tx.execute(
-            "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-             VALUES ('folders', ?1, ?2, ?3)
-             ON CONFLICT(domain, local_id) DO UPDATE
-               SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
-            params![folder_id, key, f.updated_at],
-        )?;
-        tx.execute(
-            "DELETE FROM cloud_sync_tombstones WHERE domain = 'folders' AND record_key = ?1",
-            params![key],
-        )?;
+        upsert_entity_meta_and_clear_tombstone(tx, "folders", folder_id, key, &f.updated_at)?;
     }
 
     // 1b. Apply folder tombstones bottom-up (deepest first), promoting any
@@ -1279,12 +1271,7 @@ fn apply_subscriptions(
             tx.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
             changes += 1;
         }
-        tx.execute(
-            "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-             VALUES ('folders', ?1, ?2)
-             ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-            params![key, f.updated_at],
-        )?;
+        upsert_tombstone(tx, "folders", key, &f.updated_at)?;
     }
 
     // Build canonical folder path key -> id lookup (disambiguating duplicate sibling names).
@@ -1317,12 +1304,7 @@ fn apply_subscriptions(
                 tx.execute("DELETE FROM feeds WHERE id = ?1", params![id])?;
                 changes += 1;
             }
-            tx.execute(
-                "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-                 VALUES ('feeds', ?1, ?2)
-                 ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![f.feed_url, f.updated_at],
-            )?;
+            upsert_tombstone(tx, "feeds", &f.feed_url, &f.updated_at)?;
         } else {
             let folder_id = f
                 .effective_folder_path()
@@ -1379,16 +1361,12 @@ fn apply_subscriptions(
                 changes += 1;
                 tx.last_insert_rowid()
             };
-            tx.execute(
-                "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-                 VALUES ('feeds', ?1, ?2, ?3)
-                 ON CONFLICT(domain, local_id) DO UPDATE
-                   SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
-                params![feed_id, f.feed_url, f.updated_at],
-            )?;
-            tx.execute(
-                "DELETE FROM cloud_sync_tombstones WHERE domain = 'feeds' AND record_key = ?1",
-                params![f.feed_url],
+            upsert_entity_meta_and_clear_tombstone(
+                tx,
+                "feeds",
+                feed_id,
+                &f.feed_url,
+                &f.updated_at,
             )?;
         }
     }
@@ -1519,12 +1497,7 @@ fn apply_highlights(
                 tx.execute("DELETE FROM highlights WHERE id = ?1", params![id])?;
                 changes += 1;
             }
-            tx.execute(
-                "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-                 VALUES ('highlights', ?1, ?2)
-                 ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![rec.sync_key, rec.updated_at],
-            )?;
+            upsert_tombstone(tx, "highlights", &rec.sync_key, &rec.updated_at)?;
         } else {
             let Some(article_id) = find_article_id(
                 tx,
@@ -1573,16 +1546,12 @@ fn apply_highlights(
                 changes += 1;
                 tx.last_insert_rowid()
             };
-            tx.execute(
-                "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-                 VALUES ('highlights', ?1, ?2, ?3)
-                 ON CONFLICT(domain, local_id) DO UPDATE
-                   SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
-                params![hl_id, rec.sync_key, rec.updated_at],
-            )?;
-            tx.execute(
-                "DELETE FROM cloud_sync_tombstones WHERE domain = 'highlights' AND record_key = ?1",
-                params![rec.sync_key],
+            upsert_entity_meta_and_clear_tombstone(
+                tx,
+                "highlights",
+                hl_id,
+                &rec.sync_key,
+                &rec.updated_at,
             )?;
         }
     }
@@ -1617,12 +1586,7 @@ fn apply_tags(
                 tx.execute("DELETE FROM tags WHERE id = ?1", params![id])?;
                 changes += 1;
             }
-            tx.execute(
-                "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-                 VALUES ('tags', ?1, ?2)
-                 ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![t.name, t.updated_at],
-            )?;
+            upsert_tombstone(tx, "tags", &t.name, &t.updated_at)?;
         } else {
             let tag_id = if let Some((id, color, pos)) = existing {
                 if color != t.color || pos != t.position {
@@ -1641,17 +1605,7 @@ fn apply_tags(
                 changes += 1;
                 tx.last_insert_rowid()
             };
-            tx.execute(
-                "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-                 VALUES ('tags', ?1, ?2, ?3)
-                 ON CONFLICT(domain, local_id) DO UPDATE
-                   SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
-                params![tag_id, t.name, t.updated_at],
-            )?;
-            tx.execute(
-                "DELETE FROM cloud_sync_tombstones WHERE domain = 'tags' AND record_key = ?1",
-                params![t.name],
-            )?;
+            upsert_entity_meta_and_clear_tombstone(tx, "tags", tag_id, &t.name, &t.updated_at)?;
         }
     }
 
@@ -1693,12 +1647,7 @@ fn apply_tags(
                 )?;
                 changes += n;
             }
-            tx.execute(
-                "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-                 VALUES ('article_tags', ?1, ?2)
-                 ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![at.sync_key, at.updated_at],
-            )?;
+            upsert_tombstone(tx, "article_tags", &at.sync_key, &at.updated_at)?;
         } else {
             let Some(tag_id) = tag_ids.get(&at.tag_name).copied() else {
                 continue;
@@ -1718,10 +1667,7 @@ fn apply_tags(
                 params![article_id, tag_id],
             )?;
             changes += n;
-            tx.execute(
-                "DELETE FROM cloud_sync_tombstones WHERE domain = 'article_tags' AND record_key = ?1",
-                params![at.sync_key],
-            )?;
+            delete_tombstone(tx, "article_tags", &at.sync_key)?;
         }
     }
 
@@ -1768,12 +1714,7 @@ fn apply_rules(
                 tx.execute("DELETE FROM rules WHERE id = ?1", params![id])?;
                 changes += 1;
             }
-            tx.execute(
-                "INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
-                 VALUES ('rules', ?1, ?2)
-                 ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![rec.sync_key, rec.updated_at],
-            )?;
+            upsert_tombstone(tx, "rules", &rec.sync_key, &rec.updated_at)?;
         } else {
             let feed_id: Option<i64> = if let Some(ref url) = rec.feed_url {
                 tx.query_row(
@@ -1865,16 +1806,12 @@ fn apply_rules(
                 changes += 1;
                 tx.last_insert_rowid()
             };
-            tx.execute(
-                "INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-                 VALUES ('rules', ?1, ?2, ?3)
-                 ON CONFLICT(domain, local_id) DO UPDATE
-                   SET sync_key = excluded.sync_key, updated_at = excluded.updated_at",
-                params![rule_id, rec.sync_key, rec.updated_at],
-            )?;
-            tx.execute(
-                "DELETE FROM cloud_sync_tombstones WHERE domain = 'rules' AND record_key = ?1",
-                params![rec.sync_key],
+            upsert_entity_meta_and_clear_tombstone(
+                tx,
+                "rules",
+                rule_id,
+                &rec.sync_key,
+                &rec.updated_at,
             )?;
         }
     }
@@ -3614,5 +3551,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(synced_mode.as_deref(), Some("gallery"));
+    }
+
+    #[test]
+    fn excluded_source_types_constant_matches_predicate_and_sql() {
+        let sql = excluded_cloud_sync_source_types_sql();
+        for source_type in EXCLUDED_CLOUD_SYNC_SOURCE_TYPES {
+            assert!(is_excluded_cloud_sync_source_type(source_type));
+            assert!(sql.contains(&format!("'{source_type}'")));
+        }
+        assert!(!is_excluded_cloud_sync_source_type("rss"));
+        assert!(!is_excluded_cloud_sync_source_type("podcast"));
+        assert_eq!(
+            sql,
+            "'newsletter', 'ai_dedup', 'web_clip', 'local_document'"
+        );
     }
 }

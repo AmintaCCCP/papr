@@ -141,75 +141,38 @@ pub fn parse_local_document_with_limit(path: &Path, max_bytes: u64) -> AppResult
         .unwrap_or("Untitled Document")
         .to_string();
 
-    match ext.as_str() {
+    let (title, author, raw_html, is_scanned_pdf) = match ext.as_str() {
         "md" | "markdown" => {
             let text = String::from_utf8_lossy(&bytes);
             let (title, author, raw_html) = parse_markdown(&text, &fallback_title);
-            let content_html = sanitize::sanitize(&raw_html, None);
-            let body_text = sanitize::html_to_text(&content_html);
-            Ok(ParsedLocalDoc {
-                guid,
-                file_url,
-                canonical_path,
-                content_hash,
-                title,
-                author,
-                content_html,
-                body_text,
-                is_scanned_pdf: false,
-            })
+            (title, author, raw_html, false)
         }
         "txt" => {
             let text = String::from_utf8_lossy(&bytes);
             let raw_html = plain_text_to_html(&text);
-            let content_html = sanitize::sanitize(&raw_html, None);
-            let body_text = sanitize::html_to_text(&content_html);
-            Ok(ParsedLocalDoc {
-                guid,
-                file_url,
-                canonical_path,
-                content_hash,
-                title: fallback_title,
-                author: None,
-                content_html,
-                body_text,
-                is_scanned_pdf: false,
-            })
+            (fallback_title, None, raw_html, false)
         }
         "epub" => {
             let (title, author, raw_html) = parse_epub(&bytes, &fallback_title)?;
-            let content_html = sanitize::sanitize(&raw_html, None);
-            let body_text = sanitize::html_to_text(&content_html);
-            Ok(ParsedLocalDoc {
-                guid,
-                file_url,
-                canonical_path,
-                content_hash,
-                title,
-                author,
-                content_html,
-                body_text,
-                is_scanned_pdf: false,
-            })
+            (title, author, raw_html, false)
         }
-        "pdf" => {
-            let (title, author, raw_html, is_scanned_pdf) = parse_pdf(&bytes, &fallback_title)?;
-            let content_html = sanitize::sanitize(&raw_html, None);
-            let body_text = sanitize::html_to_text(&content_html);
-            Ok(ParsedLocalDoc {
-                guid,
-                file_url,
-                canonical_path,
-                content_hash,
-                title,
-                author,
-                content_html,
-                body_text,
-                is_scanned_pdf,
-            })
-        }
-        _ => Err(AppError::other(format!("Unsupported file format: .{ext}"))),
-    }
+        "pdf" => parse_pdf(&bytes, &fallback_title)?,
+        _ => return Err(AppError::other(format!("Unsupported file format: .{ext}"))),
+    };
+
+    let content_html = sanitize::sanitize(&raw_html, None);
+    let body_text = sanitize::html_to_text(&content_html);
+    Ok(ParsedLocalDoc {
+        guid,
+        file_url,
+        canonical_path,
+        content_hash,
+        title,
+        author,
+        content_html,
+        body_text,
+        is_scanned_pdf,
+    })
 }
 
 /// Resolve a stored `file://` URL back to a local filesystem path for re-import.
@@ -231,14 +194,6 @@ fn hex_sha256(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-fn escape_html(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 fn strip_yaml_frontmatter(input: &str) -> (Option<String>, Option<String>, &str) {
@@ -311,7 +266,7 @@ fn plain_text_to_html(input: &str) -> String {
             continue;
         }
         out.push_str("<p>");
-        let lines: Vec<String> = trimmed.lines().map(escape_html).collect();
+        let lines: Vec<String> = trimmed.lines().map(sanitize::escape_html).collect();
         out.push_str(&lines.join("<br />"));
         out.push_str("</p>\n");
     }
