@@ -156,18 +156,24 @@ describe("ArticleInfoCardModal", () => {
       "Article AI Info Card live preview",
     ) as HTMLCanvasElement;
     // Default 1:1 @2x = 2400 x 2400
-    expect(canvas.width).toBe(2400);
-    expect(canvas.height).toBe(2400);
+    await waitFor(() => {
+      expect(canvas.width).toBe(2400);
+      expect(canvas.height).toBe(2400);
+    });
 
     // Switch to 3:4 @2x = 2400 x 3200
     fireEvent.click(screen.getByRole("button", { name: /3:4/ }));
-    expect(canvas.width).toBe(2400);
-    expect(canvas.height).toBe(3200);
+    await waitFor(() => {
+      expect(canvas.width).toBe(2400);
+      expect(canvas.height).toBe(3200);
+    });
 
     // Switch to 5:2 @2x = 3000 x 1200
     fireEvent.click(screen.getByRole("button", { name: /5:2/ }));
-    expect(canvas.width).toBe(3000);
-    expect(canvas.height).toBe(1200);
+    await waitFor(() => {
+      expect(canvas.width).toBe(3000);
+      expect(canvas.height).toBe(1200);
+    });
 
     // Open fine-tune editor and edit title + claim
     fireEvent.click(screen.getByRole("button", { name: "Fine-tune copy" }));

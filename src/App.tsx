@@ -327,7 +327,6 @@ export default function App() {
     if (hideReadOnStartup && !useUi.getState().unreadOnly) {
       useUi.getState().toggleUnreadOnly();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {

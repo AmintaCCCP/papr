@@ -489,7 +489,6 @@ function ArticleList({ onToast }: Props) {
       window.removeEventListener("papr:triage-run", onRun);
       window.removeEventListener("papr:triage-rescue", rescueSelectedLow);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     items,
     selectedId,
@@ -630,7 +629,6 @@ function ArticleList({ onToast }: Props) {
     ) {
       browse.fetchNextPage();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     lastVirtualIndex,
     virtualRowCount,
@@ -694,7 +692,6 @@ function ArticleList({ onToast }: Props) {
       beginPrevTracking();
       browse.fetchPreviousPage();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     virt.range?.startIndex,
     browse.hasPreviousPage,
@@ -905,7 +902,6 @@ function ArticleList({ onToast }: Props) {
     if (i < 0) return; // not loaded into the window yet — wait
     const targetVirtualIndex = isGallery ? Math.floor(i / galleryColumns) : i;
     virt.scrollToIndex(targetVirtualIndex, { align: "auto" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, items, totalSize, isGallery, galleryColumns]);
 
   // Entering citation navigation retires any pending reveal outright, so a
@@ -971,7 +967,6 @@ function ArticleList({ onToast }: Props) {
         if (rank != null) setLocate({ id: target, rank });
       })
       .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     selectedId,
     items,
@@ -1213,7 +1208,6 @@ function ArticleList({ onToast }: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (selectedId == null) virt.scrollToOffset(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
 
   const [markingAll, setMarkingAll] = useState(false);

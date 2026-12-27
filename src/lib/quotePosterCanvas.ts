@@ -4,8 +4,6 @@
 // @fontsource/atkinson-hyperlegible) and pure 2D drawing primitives so
 // canvas export never triggers CORS tainting or network requests.
 
-import { base64ToBytes } from "./base64";
-
 export type PosterStyleGroup = "paper" | "ink" | "botanical" | "mono";
 
 export type PosterAspectRatio = "3:4" | "1:1" | "16:9";
@@ -874,34 +872,7 @@ export function renderQuotePoster(
   return { width: canvas.width, height: canvas.height, template: tpl };
 }
 
-/** Convert a rendered poster canvas into a PNG Blob. */
-export function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    if (typeof canvas.toBlob === "function") {
-      canvas.toBlob((blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error("Failed to encode PNG image"));
-      }, "image/png");
-      return;
-    }
-    // Fallback for test environments without toBlob
-    const dataUrl = canvas.toDataURL("image/png");
-    const arr = base64ToBytes(dataUrl.split(",")[1] ?? "");
-    resolve(new Blob([arr], { type: "image/png" }));
-  });
-}
-
-/** Convert a rendered poster canvas into raw PNG bytes for Rust save_binary_file. */
-export async function canvasToPngBytes(
-  canvas: HTMLCanvasElement,
-): Promise<Uint8Array> {
-  const blob = await canvasToPngBlob(canvas);
-  if (typeof blob.arrayBuffer === "function") {
-    return new Uint8Array(await blob.arrayBuffer());
-  }
-  const dataUrl = canvas.toDataURL("image/png");
-  return base64ToBytes(dataUrl.split(",")[1] ?? "");
-}
+export { canvasToPngBlob, canvasToPngBytes } from "./canvasExport";
 
 /** Build a clean default `.png` filename for a quote poster. */
 export function defaultPosterFilename(
