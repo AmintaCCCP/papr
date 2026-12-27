@@ -5,6 +5,21 @@ import * as api from "../api";
 import { useEinkMode } from "../einkMode";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import {
+  filterBriefingsForPalette,
+  filterHighlights,
+  filterTags,
+  filterTopics,
+  formatHighlightLabel,
+  getKnowledgeCopy,
+  KNOWLEDGE_CATEGORIES,
+  type KnowledgeCategory,
+  type KnowledgeSourceKey,
+  safeAiListBriefings,
+  safeListAllHighlights,
+  safeListTags,
+  safeListTopics,
+} from "../lib/commandPaletteKnowledge";
 import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -20,6 +35,7 @@ import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
+import "./CommandPaletteKnowledge.css";
 
 export type CommandAction =
   | "mark-all-read"
@@ -60,7 +76,15 @@ interface Props {
 
 interface Item {
   id: string;
-  group: "action" | "savedView" | "feed" | "article";
+  group:
+    | "action"
+    | "savedView"
+    | "feed"
+    | "article"
+    | "highlight"
+    | "topic"
+    | "tag"
+    | "briefing";
   icon: IconName | null;
   feed?: Feed;
   label: string;
@@ -71,9 +95,10 @@ interface Item {
   run: () => void;
 }
 
-const DSL_OPERATOR_RE = /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):/i;
+const DSL_OPERATOR_RE =
+  /(?:^|\s)-?(?:state|tag|feed|folder|has|saved|triage|score|type|author|site|domain):/i;
 const INCOMPLETE_DSL_OPERATOR_RE =
-  /(?:^|\s)-?(?:state|tag|feed|folder|has|saved):$/i;
+  /(?:^|\s)-?(?:state|tag|feed|folder|has|saved|triage|score|type|author|site|domain):$/i;
 
 function hasDslSyntax(query: string): boolean {
   return DSL_OPERATOR_RE.test(query);
@@ -283,7 +308,8 @@ export default function CommandPalette({
   onNavigateFeed,
   onNavigateArticle,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const kCopy = getKnowledgeCopy(i18n.language);
   // The "Toggle AI summary" action only does anything while an article is
   // open (its handler in App.tsx no-ops otherwise). Listing it unconditionally
   // would let the user pick a command that silently does nothing — so hide it
@@ -306,6 +332,7 @@ export default function CommandPalette({
   const setPref = useUi((s) => s.setPref);
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
+  const [category, setCategory] = useState<KnowledgeCategory>("all");
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -326,6 +353,7 @@ export default function CommandPalette({
     const trigger = document.activeElement as HTMLElement | null;
     setQuery("");
     setDebounced("");
+    setCategory("all");
     setActive(0);
     const id = setTimeout(() => inputRef.current?.focus(), 30);
     return () => {
@@ -351,6 +379,30 @@ export default function CommandPalette({
       typeof api.listSavedViews === "function"
         ? api.listSavedViews()
         : Promise.resolve([]),
+    enabled: open,
+  });
+
+  const highlightsQuery = useQuery({
+    queryKey: ["cp-highlights"],
+    queryFn: safeListAllHighlights,
+    enabled: open,
+  });
+
+  const topicsQuery = useQuery({
+    queryKey: ["cp-topics"],
+    queryFn: safeListTopics,
+    enabled: open,
+  });
+
+  const tagsQuery = useQuery({
+    queryKey: ["cp-tags"],
+    queryFn: safeListTags,
+    enabled: open,
+  });
+
+  const briefingsQuery = useQuery({
+    queryKey: ["cp-briefings"],
+    queryFn: safeAiListBriefings,
     enabled: open,
   });
 
@@ -414,59 +466,69 @@ export default function CommandPalette({
     const q = liveQuery;
     const rawTrimmed = query.trim();
     const out: Item[] = [];
+    const includeAll = category === "all";
+    const knowledgeLimit = includeAll ? 6 : 12;
 
-    for (const a of COMMAND_ACTIONS) {
-      // Skip article-scoped actions when nothing is open — they would no-op.
-      if (a.articleScoped && !hasArticle) continue;
-      // …and (when Reader is mounted for the selected article) the reader
-      // actions whose precondition is currently false (web view, no outline,
-      // or no translatable text) — those would also silently no-op.
-      if (readerCapsMatch) {
-        if (a.action === "reader-read-aloud" && !readerCaps.readAloud) continue;
-        if (a.action === "reader-outline" && !readerCaps.outline) continue;
-        if (a.action === "reader-translate" && !readerCaps.translate) continue;
+    if (includeAll) {
+      for (const a of COMMAND_ACTIONS) {
+        // Skip article-scoped actions when nothing is open — they would no-op.
+        if (a.articleScoped && !hasArticle) continue;
+        // …and (when Reader is mounted for the selected article) the reader
+        // actions whose precondition is currently false (web view, no outline,
+        // or no translatable text) — those would also silently no-op.
+        if (readerCapsMatch) {
+          if (a.action === "reader-read-aloud" && !readerCaps.readAloud)
+            continue;
+          if (a.action === "reader-outline" && !readerCaps.outline) continue;
+          if (a.action === "reader-translate" && !readerCaps.translate)
+            continue;
+        }
+        const label = t(a.labelKey);
+        if (
+          q &&
+          !label.toLowerCase().includes(q) &&
+          !a.keywords?.some((kw) => kw.toLowerCase().includes(q))
+        ) {
+          continue;
+        }
+        const effectiveKeys = a.shortcutId
+          ? getEffectiveShortcutKeys(a.shortcutId, {
+              overrides: shortcutOverrides,
+              characterShortcutsMode,
+            })
+          : (a.keys ?? null);
+        out.push({
+          id: `act-${a.action}`,
+          group: "action",
+          icon: a.icon,
+          label,
+          hint: effectiveKeys?.length ? formatShortcutKeys(effectiveKeys) : "",
+          run: () => onAction(a.action),
+        });
       }
-      const label = t(a.labelKey);
+
+      const einkLabel = t("eink.toolbarButton");
       if (
-        q &&
-        !label.toLowerCase().includes(q) &&
-        !a.keywords?.some((kw) => kw.toLowerCase().includes(q))
+        !q ||
+        einkLabel.toLowerCase().includes(q) ||
+        EINK_COMMAND_KEYWORDS.some((kw) => kw.toLowerCase().includes(q))
       ) {
-        continue;
+        out.push({
+          id: "act-toggle-eink",
+          group: "action",
+          icon: "book-open",
+          label: einkLabel,
+          hint: "",
+          run: () => useEinkMode.getState().toggleEnabled(),
+        });
       }
-      const effectiveKeys = a.shortcutId
-        ? getEffectiveShortcutKeys(a.shortcutId, {
-            overrides: shortcutOverrides,
-            characterShortcutsMode,
-          })
-        : (a.keys ?? null);
-      out.push({
-        id: `act-${a.action}`,
-        group: "action",
-        icon: a.icon,
-        label,
-        hint: effectiveKeys?.length ? formatShortcutKeys(effectiveKeys) : "",
-        run: () => onAction(a.action),
-      });
     }
 
-    const einkLabel = t("eink.toolbarButton");
     if (
-      !q ||
-      einkLabel.toLowerCase().includes(q) ||
-      EINK_COMMAND_KEYWORDS.some((kw) => kw.toLowerCase().includes(q))
+      (includeAll || category === "article") &&
+      rawTrimmed.length > 0 &&
+      hasDslSyntax(rawTrimmed)
     ) {
-      out.push({
-        id: "act-toggle-eink",
-        group: "action",
-        icon: "book-open",
-        label: einkLabel,
-        hint: "",
-        run: () => useEinkMode.getState().toggleEnabled(),
-      });
-    }
-
-    if (rawTrimmed.length > 0 && hasDslSyntax(rawTrimmed)) {
       out.push({
         id: "act-save-smart-view",
         group: "action",
@@ -483,47 +545,51 @@ export default function CommandPalette({
       });
     }
 
-    const matchedSavedViews = (savedViews.data ?? [])
-      .filter(
-        (sv) =>
-          !q ||
-          sv.name.toLowerCase().includes(q) ||
-          sv.queryText.toLowerCase().includes(q),
-      )
-      .slice(0, 6);
-    for (const sv of matchedSavedViews) {
-      out.push({
-        id: `saved-view-${sv.id}`,
-        group: "savedView",
-        icon: "sparkle",
-        label: sv.name,
-        hint: sv.queryText,
-        run: () =>
-          useUi.getState().select({ kind: "savedView", value: sv.id }, sv.name),
-      });
+    if (includeAll) {
+      const matchedSavedViews = (savedViews.data ?? [])
+        .filter(
+          (sv) =>
+            !q ||
+            sv.name.toLowerCase().includes(q) ||
+            sv.queryText.toLowerCase().includes(q),
+        )
+        .slice(0, 6);
+      for (const sv of matchedSavedViews) {
+        out.push({
+          id: `saved-view-${sv.id}`,
+          group: "savedView",
+          icon: "sparkle",
+          label: sv.name,
+          hint: sv.queryText,
+          run: () =>
+            useUi
+              .getState()
+              .select({ kind: "savedView", value: sv.id }, sv.name),
+        });
+      }
+
+      const matchedFeeds = (feeds.data ?? [])
+        .filter(
+          (f) =>
+            !q ||
+            f.title.toLowerCase().includes(q) ||
+            feedHost(f).toLowerCase().includes(q),
+        )
+        .slice(0, 6);
+      for (const f of matchedFeeds) {
+        out.push({
+          id: `feed-${f.id}`,
+          group: "feed",
+          icon: null,
+          feed: f,
+          label: f.title,
+          hint: feedHost(f),
+          run: () => onNavigateFeed(f),
+        });
+      }
     }
 
-    const matchedFeeds = (feeds.data ?? [])
-      .filter(
-        (f) =>
-          !q ||
-          f.title.toLowerCase().includes(q) ||
-          feedHost(f).toLowerCase().includes(q),
-      )
-      .slice(0, 6);
-    for (const f of matchedFeeds) {
-      out.push({
-        id: `feed-${f.id}`,
-        group: "feed",
-        icon: null,
-        feed: f,
-        label: f.title,
-        hint: feedHost(f),
-        run: () => onNavigateFeed(f),
-      });
-    }
-
-    if (q && q === debouncedLower) {
+    if ((includeAll || category === "article") && q && q === debouncedLower) {
       if (isDslQuery && !isIncompleteDsl) {
         for (const a of dslResults.data ?? []) {
           out.push({
@@ -552,11 +618,86 @@ export default function CommandPalette({
       }
     }
 
+    if (includeAll || category === "highlight") {
+      const matchedHighlights = filterHighlights(
+        highlightsQuery.data ?? [],
+        q,
+        knowledgeLimit,
+      );
+      for (const hl of matchedHighlights) {
+        out.push({
+          id: `highlight-${hl.id}`,
+          group: "highlight",
+          icon: "highlighter",
+          label: formatHighlightLabel(hl),
+          hint: hl.articleTitle || relTime(hl.createdAt),
+          run: () => useUi.getState().openHighlight(hl.articleId, hl.id),
+        });
+      }
+    }
+
+    if (includeAll || category === "topic") {
+      const matchedTopics = filterTopics(
+        topicsQuery.data ?? [],
+        q,
+        knowledgeLimit,
+      );
+      for (const topic of matchedTopics) {
+        out.push({
+          id: `topic-${topic.id}`,
+          group: "topic",
+          icon: "layers",
+          label: topic.name,
+          hint: kCopy.unreadCount(topic.unreadCount, topic.articleCount),
+          run: () =>
+            useUi
+              .getState()
+              .select({ kind: "topic", value: topic.id }, topic.name),
+        });
+      }
+    }
+
+    if (includeAll || category === "tag") {
+      const matchedTags = filterTags(tagsQuery.data ?? [], q, knowledgeLimit);
+      for (const tag of matchedTags) {
+        out.push({
+          id: `tag-${tag.id}`,
+          group: "tag",
+          icon: "tag",
+          label: `#${tag.name}`,
+          hint: kCopy.articleCount(tag.articleCount),
+          run: () =>
+            useUi.getState().select({ kind: "tag", value: tag.id }, tag.name),
+        });
+      }
+    }
+
+    if (includeAll || category === "briefing") {
+      const matchedBriefings = filterBriefingsForPalette(
+        briefingsQuery.data ?? [],
+        q,
+        knowledgeLimit,
+      );
+      for (const b of matchedBriefings) {
+        out.push({
+          id: `briefing-${b.id}`,
+          group: "briefing",
+          icon: "sparkle",
+          label: b.title,
+          hint: [b.scopeLabel, relTime(b.createdAt)]
+            .filter(Boolean)
+            .join(" · "),
+          run: () => useUi.getState().openBriefing(b.id),
+        });
+      }
+    }
+
     return out;
   }, [
     query,
     liveQuery,
     debouncedLower,
+    category,
     isDslQuery,
     isIncompleteDsl,
     hasArticle,
@@ -568,9 +709,14 @@ export default function CommandPalette({
     feeds.data,
     articleResults.data,
     dslResults.data,
+    highlightsQuery.data,
+    topicsQuery.data,
+    tagsQuery.data,
+    briefingsQuery.data,
     onAction,
     onNavigateFeed,
     onNavigateArticle,
+    kCopy,
     t,
   ]);
 
@@ -581,11 +727,11 @@ export default function CommandPalette({
   // A new query reselects the first row — reset `active` and scroll the list
   // back to the top so that row is visible (the `keyboardNav`-gated effect
   // below deliberately ignores this non-keyboard `active` reset).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional liveQuery reset trigger
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional liveQuery/category reset trigger
   useEffect(() => {
     setActive(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [liveQuery]);
+  }, [liveQuery, category]);
 
   // Keep the keyboard-selected row visible when arrowing past the fold.
   // Skipped for mouse-driven selection changes — see `keyboardNav`.
@@ -594,7 +740,7 @@ export default function CommandPalette({
     keyboardNav.current = false;
     listRef.current
       ?.querySelector<HTMLElement>(`[data-cp-index="${active}"]`)
-      ?.scrollIntoView({ block: "nearest" });
+      ?.scrollIntoView?.({ block: "nearest" });
   }, [active]);
 
   // Hooks must run on every render — this component early-returns while
@@ -649,6 +795,53 @@ export default function CommandPalette({
       e.preventDefault();
       onClose();
     }
+  };
+
+  const failedKnowledgeSources: Array<{
+    key: KnowledgeSourceKey;
+    label: string;
+    refetch: () => Promise<unknown>;
+  }> = [];
+  if (
+    (category === "all" || category === "highlight") &&
+    highlightsQuery.isError
+  ) {
+    failedKnowledgeSources.push({
+      key: "highlights",
+      label: kCopy.sources.highlights,
+      refetch: () => highlightsQuery.refetch(),
+    });
+  }
+  if ((category === "all" || category === "topic") && topicsQuery.isError) {
+    failedKnowledgeSources.push({
+      key: "topics",
+      label: kCopy.sources.topics,
+      refetch: () => topicsQuery.refetch(),
+    });
+  }
+  if ((category === "all" || category === "tag") && tagsQuery.isError) {
+    failedKnowledgeSources.push({
+      key: "tags",
+      label: kCopy.sources.tags,
+      refetch: () => tagsQuery.refetch(),
+    });
+  }
+  if (
+    (category === "all" || category === "briefing") &&
+    briefingsQuery.isError
+  ) {
+    failedKnowledgeSources.push({
+      key: "briefings",
+      label: kCopy.sources.briefings,
+      refetch: () => briefingsQuery.refetch(),
+    });
+  }
+
+  const retryFailedKnowledgeSources = () => {
+    for (const src of failedKnowledgeSources) {
+      void src.refetch();
+    }
+    inputRef.current?.focus();
   };
 
   let flat = -1;
@@ -791,6 +984,48 @@ export default function CommandPalette({
           </div>
           <span className="cp-esc">ESC</span>
         </div>
+        <div className="cp-category-bar">
+          {/* biome-ignore lint/a11y/useSemanticElements: segmented filter pills follow CommandPalette mode-tabs pattern */}
+          <div
+            className="cp-category-pills"
+            role="group"
+            aria-label={kCopy.filterGroupLabel}
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+              const buttons = Array.from(
+                e.currentTarget.querySelectorAll<HTMLButtonElement>(
+                  "button.cp-category-pill",
+                ),
+              );
+              const currentIdx = buttons.indexOf(
+                document.activeElement as HTMLButtonElement,
+              );
+              if (currentIdx === -1 || buttons.length === 0) return;
+              e.preventDefault();
+              const delta = e.key === "ArrowRight" ? 1 : -1;
+              const nextIdx =
+                (currentIdx + delta + buttons.length) % buttons.length;
+              buttons[nextIdx]?.focus();
+              const nextCat = KNOWLEDGE_CATEGORIES[nextIdx];
+              if (nextCat) setCategory(nextCat);
+            }}
+          >
+            {KNOWLEDGE_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                className={`cp-category-pill ${category === cat ? "on" : ""}`}
+                aria-pressed={category === cat}
+                onClick={() => {
+                  setCategory(cat);
+                  inputRef.current?.focus();
+                }}
+              >
+                {kCopy.categories[cat]}
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="cp-list" ref={listRef}>
           <div
             id="cp-listbox"
@@ -803,6 +1038,10 @@ export default function CommandPalette({
                 {renderGroup("savedView", t("savedViews.sectionTitle"))}
                 {renderGroup("feed", t("commandPalette.groupFeeds"))}
                 {renderGroup("article", t("commandPalette.groupArticles"))}
+                {renderGroup("highlight", kCopy.groups.highlight)}
+                {renderGroup("topic", kCopy.groups.topic)}
+                {renderGroup("tag", kCopy.groups.tag)}
+                {renderGroup("briefing", kCopy.groups.briefing)}
               </>
             )}
           </div>
@@ -885,6 +1124,22 @@ export default function CommandPalette({
                 </div>
               )}
             </>
+          )}
+          {failedKnowledgeSources.length > 0 && (
+            <div className="cp-notice cp-source-error">
+              <Icon name="alert" size={13} />
+              <span role="status" aria-live="polite">
+                {kCopy.partialErrorPrefix}
+                {failedKnowledgeSources.map((s) => s.label).join(", ")}
+              </span>
+              <button
+                type="button"
+                className="s-btn"
+                onClick={retryFailedKnowledgeSources}
+              >
+                {kCopy.retry}
+              </button>
+            </div>
           )}
         </div>
         {indexStatus.data && (

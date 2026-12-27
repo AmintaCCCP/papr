@@ -1,0 +1,95 @@
+/* SavedViewDialog enhancements: one-click scene templates and categorized
+ * operator chip rows, isolated from src/styles.css to prevent merge conflicts. */
+
+.sv-templates {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 6px 0 0;
+  border: none;
+}
+
+.sv-templates-label {
+  flex-shrink: 0;
+  width: 68px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.sv-templates-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sv-template-pill {
+  padding: 4px 11px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.sv-template-pill:hover {
+  background: var(--panel);
+  color: var(--ink);
+  border-color: var(--hair-strong);
+}
+
+.sv-template-pill.is-active {
+  border-color: var(--success);
+  color: var(--success);
+  background: var(--panel);
+}
+
+.sv-template-pill:focus-visible,
+.sv-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sv-chip-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 0 0;
+  border: none;
+}
+
+.sv-chip-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.sv-chip-group-label {
+  flex-shrink: 0;
+  width: 68px;
+  padding-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.sv-chip-group-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}

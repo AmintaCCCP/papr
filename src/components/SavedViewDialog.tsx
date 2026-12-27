@@ -17,6 +17,7 @@ import { useUi } from "../store";
 import type { SavedView, SavedViewPreview } from "../types";
 import Icon, { type IconName } from "./Icon";
 import { Toggle } from "./SettingsControls";
+import "./SavedViewDialogEnhancements.css";
 
 interface Props {
   view?: SavedView | null;
@@ -65,16 +66,74 @@ const SAVED_VIEW_ICON_FALLBACK_LABELS: Record<
   },
 };
 
-const OPERATOR_CHIPS: readonly string[] = [
-  "state:unread",
-  "tag:",
-  "-tag:",
-  "feed:",
-  "folder:",
-  "has:highlights",
-  "has:notes",
-  "saved:7d..",
+interface SavedViewTemplate {
+  id: string;
+  label: { zh: string; en: string };
+  query: string;
+}
+
+const SAVED_VIEW_TEMPLATES: readonly SavedViewTemplate[] = [
+  {
+    id: "ai-must-read",
+    label: { zh: "今日 AI 必读", en: "Today's AI Must-Reads" },
+    query: "state:unread triage:must_read score:>=80 saved:7d..",
+  },
+  {
+    id: "top-podcasts",
+    label: { zh: "高分播客", en: "Top Podcasts" },
+    query: "type:podcast score:>=85 state:unread",
+  },
+  {
+    id: "translated-longreads",
+    label: { zh: "已翻译长文", en: "Translated Longreads" },
+    query: "has:translated has:fulltext saved:30d..",
+  },
 ];
+
+interface OperatorChipGroup {
+  id: string;
+  label: { zh: string; en: string };
+  chips: readonly string[];
+}
+
+const OPERATOR_CHIP_GROUPS: readonly OperatorChipGroup[] = [
+  {
+    id: "basics",
+    label: { zh: "基础状态", en: "Basics" },
+    chips: ["state:unread", "saved:7d..", "tag:", "feed:", "folder:"],
+  },
+  {
+    id: "triage",
+    label: { zh: "AI 分诊", en: "AI Triage" },
+    chips: ["triage:must_read", "score:>=80", "has:summary"],
+  },
+  {
+    id: "format",
+    label: { zh: "内容形态", en: "Format" },
+    chips: [
+      "type:podcast",
+      "type:newsletter",
+      "type:youtube",
+      "has:audio",
+      "has:fulltext",
+      "has:translated",
+    ],
+  },
+  {
+    id: "author-site",
+    label: { zh: "作者与站点", en: "Author & Site" },
+    chips: ["author:", "site:", "has:highlights", "has:notes"],
+  },
+];
+
+const DIALOG_ENHANCEMENT_COPY = {
+  zh: {
+    templatesLabel: "一键模板",
+  },
+  en: {
+    templatesLabel: "Templates",
+  },
+} as const;
 
 const PREVIEW_DEBOUNCE_MS = 220;
 
@@ -195,10 +254,13 @@ export default function SavedViewDialog({
     [],
   );
 
+  const lang: "zh" | "en" = (i18n.language ?? "en")
+    .toLowerCase()
+    .startsWith("zh")
+    ? "zh"
+    : "en";
+
   const getIconLabel = (choice: SavedViewIcon): string => {
-    const lang = (i18n.language ?? "en").toLowerCase().startsWith("zh")
-      ? "zh"
-      : "en";
     return t(`savedViews.icons.${choice}`, {
       defaultValue: SAVED_VIEW_ICON_FALLBACK_LABELS[lang][choice],
     });
@@ -252,6 +314,14 @@ export default function SavedViewDialog({
       const trimmed = prev.trim();
       return trimmed ? `${trimmed} ${op}` : op;
     });
+    if (submitError) setSubmitError(null);
+    queryInputRef.current?.focus();
+  };
+
+  const applyTemplate = (tpl: SavedViewTemplate) => {
+    setQueryText(tpl.query);
+    setName((prev) => (prev.trim() ? prev : tpl.label[lang]));
+    if (submitError) setSubmitError(null);
     queryInputRef.current?.focus();
   };
 
@@ -465,18 +535,56 @@ export default function SavedViewDialog({
             </div>
 
             <fieldset
-              className="sv-chips"
+              className="sv-templates"
+              aria-label={DIALOG_ENHANCEMENT_COPY[lang].templatesLabel}
+            >
+              <span className="sv-templates-label" aria-hidden="true">
+                {DIALOG_ENHANCEMENT_COPY[lang].templatesLabel}
+              </span>
+              <div className="sv-templates-list">
+                {SAVED_VIEW_TEMPLATES.map((tpl) => {
+                  const active = trimmedQuery === tpl.query;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className={`sv-template-pill ${active ? "is-active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => applyTemplate(tpl)}
+                    >
+                      {tpl.label[lang]}
+                    </button>
+                  );
+                })}
+              </div>
+            </fieldset>
+
+            <fieldset
+              className="sv-chip-groups"
               aria-label={t("savedViews.operatorsLabel")}
             >
-              {OPERATOR_CHIPS.map((op) => (
-                <button
-                  key={op}
-                  type="button"
-                  className="sv-chip"
-                  onClick={() => appendOperator(op)}
+              {OPERATOR_CHIP_GROUPS.map((group) => (
+                <fieldset
+                  key={group.id}
+                  className="sv-chip-group"
+                  aria-label={group.label[lang]}
                 >
-                  {op}
-                </button>
+                  <span className="sv-chip-group-label" aria-hidden="true">
+                    {group.label[lang]}
+                  </span>
+                  <div className="sv-chip-group-items">
+                    {group.chips.map((op) => (
+                      <button
+                        key={op}
+                        type="button"
+                        className="sv-chip"
+                        onClick={() => appendOperator(op)}
+                      >
+                        {op}
+                      </button>
+                    ))}
+                  </div>
+                </fieldset>
               ))}
             </fieldset>
           </div>

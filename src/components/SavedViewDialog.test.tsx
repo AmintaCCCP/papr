@@ -257,4 +257,47 @@ describe("SavedViewDialog", () => {
       expect(statusRow?.textContent).toContain("Unknown operator: bad:");
     });
   });
+
+  it("applies one-click scene templates without overwriting a user-typed name and supports grouped operator chips", async () => {
+    render(<SavedViewDialog onSaved={vi.fn()} onClose={vi.fn()} />);
+
+    const nameInput = screen.getByLabelText("Name") as HTMLInputElement;
+    const queryInput = screen.getByLabelText("Query") as HTMLInputElement;
+
+    // Clicking a template when Name is empty fills both Name and Query and triggers live preview
+    const aiTemplateBtn = screen.getByRole("button", {
+      name: "Today's AI Must-Reads",
+    });
+    fireEvent.click(aiTemplateBtn);
+    expect(nameInput.value).toBe("Today's AI Must-Reads");
+    expect(queryInput.value).toBe(
+      "state:unread triage:must_read score:>=80 saved:7d..",
+    );
+    expect(aiTemplateBtn.getAttribute("aria-pressed")).toBe("true");
+
+    await waitFor(() => {
+      expect(apiMock.previewSavedView).toHaveBeenCalledWith(
+        "state:unread triage:must_read score:>=80 saved:7d..",
+      );
+      expect(screen.getByText("42 matching articles")).toBeTruthy();
+    });
+
+    // When the user has typed a custom name, clicking another template preserves their name
+    fireEvent.change(nameInput, { target: { value: "My Commute Queue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Top Podcasts" }));
+    expect(nameInput.value).toBe("My Commute Queue");
+    expect(queryInput.value).toBe("type:podcast score:>=85 state:unread");
+
+    // Clicking grouped new operator chips appends them and restores focus to query input
+    fireEvent.click(screen.getByRole("button", { name: "has:audio" }));
+    expect(queryInput.value).toBe(
+      "type:podcast score:>=85 state:unread has:audio",
+    );
+    expect(document.activeElement).toBe(queryInput);
+
+    fireEvent.click(screen.getByRole("button", { name: "author:" }));
+    expect(queryInput.value).toBe(
+      "type:podcast score:>=85 state:unread has:audio author:",
+    );
+  });
 });

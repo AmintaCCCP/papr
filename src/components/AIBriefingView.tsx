@@ -4,15 +4,29 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useArticleActions } from "../hooks/articleActions";
 import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
+import {
+  BRIEFING_HISTORY_FILTERS,
+  type BriefingHistoryFilter,
+  buildBriefingExportFilename,
+  buildBriefingExportMarkdown,
+  extractBriefingArticleIds,
+  filterBriefings,
+  getBriefingActionsCopy,
+} from "../lib/briefingActions";
 import {
   BRIEFING_DAY_OPTIONS,
   resolveBriefingScope,
 } from "../lib/briefingScope";
+import { pushMarkReadUndoToast } from "../lib/bulkUndo";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { errorCode, errorText, persistedErrorText } from "../lib/errors";
+import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { renderMarkdown } from "../lib/markdown";
 import { isMac } from "../lib/platform";
 import { isSafeExternalUrl } from "../lib/safeUrl";
+import { saveTextFile } from "../lib/save";
 import {
   dispatchOpenSettings,
   requestSettingsScrollTarget,
@@ -111,8 +125,14 @@ function handleBriefingLinkClick(
 
 export default function AIBriefingView() {
   const { t, i18n } = useTranslation();
+  const actionsCopy = getBriefingActionsCopy(i18n.language);
   const qc = useQueryClient();
+  const { refreshAfterBulk } = useArticleActions();
   const askAiAboutBriefing = useUi((s) => s.askAiAboutBriefing);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyFilter, setHistoryFilter] =
+    useState<BriefingHistoryFilter>("all");
+  const [markingRead, setMarkingRead] = useState(false);
   const selectedBriefingId = useUi((s) => s.selectedBriefingId);
   const playerTrack = usePlayer((s) => s.track);
   const playerPlaying = usePlayer((s) => s.playing);
@@ -211,12 +231,72 @@ export default function AIBriefingView() {
   const closeSchedules = useCallback(() => setSchedulesOpen(false), []);
 
   const list = briefings.data ?? [];
+  const filteredList = useMemo(
+    () => filterBriefings(list, historyQuery, historyFilter),
+    [list, historyQuery, historyFilter],
+  );
+  const isHistoryFiltering =
+    historyQuery.trim().length > 0 || historyFilter !== "all";
   const activeBriefing: AiBriefing | null = useMemo(() => {
     if (selectedId != null) {
       return list.find((b) => b.id === selectedId) ?? list[0] ?? null;
     }
     return list[0] ?? null;
   }, [list, selectedId]);
+  const coveredArticleIds = useMemo(
+    () =>
+      activeBriefing ? extractBriefingArticleIds(activeBriefing.content) : [],
+    [activeBriefing],
+  );
+
+  const handleCopyMarkdown = async () => {
+    if (!activeBriefing) return;
+    const md = buildBriefingExportMarkdown(activeBriefing);
+    const ok = await copyTextToClipboard(md);
+    if (ok) {
+      toast.show(actionsCopy.copiedToast);
+    } else {
+      toast.error(actionsCopy.copyFailedToast);
+    }
+  };
+
+  const handleExportMarkdown = async () => {
+    if (!activeBriefing) return;
+    try {
+      const md = buildBriefingExportMarkdown(activeBriefing);
+      const filename = buildBriefingExportFilename(activeBriefing);
+      const saved = await saveTextFile(md, filename, "Markdown", ["md"]);
+      if (saved) {
+        toast.show(actionsCopy.exportedToast);
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleMarkCoveredRead = async () => {
+    if (!activeBriefing || coveredArticleIds.length === 0 || markingRead) {
+      return;
+    }
+    setMarkingRead(true);
+    try {
+      const changedIds = await api.markArticlesReadIds(coveredArticleIds, true);
+      if (changedIds.length > 0) {
+        refreshAfterBulk();
+        pushMarkReadUndoToast({
+          text: actionsCopy.markedReadToast(changedIds.length),
+          changedIds,
+          onAfterRestore: refreshAfterBulk,
+        });
+      } else {
+        toast.show(actionsCopy.alreadyReadToast);
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setMarkingRead(false);
+    }
+  };
 
   const scheduleList = schedules.data ?? [];
   const enabledSchedules = useMemo(
@@ -753,7 +833,64 @@ export default function AIBriefingView() {
 
       <div className="briefing-body">
         <aside className="briefing-history" aria-label={t("briefing.history")}>
-          <div className="briefing-history-head">{t("briefing.history")}</div>
+          <div className="briefing-history-head">
+            <span>{t("briefing.history")}</span>
+            {isHistoryFiltering && list.length > 0 && (
+              <span className="briefing-history-count">
+                {filteredList.length} / {list.length}
+              </span>
+            )}
+          </div>
+          {!briefings.isLoading && !briefings.isError && list.length > 0 && (
+            <div className="briefing-history-controls">
+              <div className="briefing-history-search">
+                <Icon name="search" size={13} />
+                <input
+                  type="text"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && historyQuery) {
+                      e.preventDefault();
+                      setHistoryQuery("");
+                    }
+                  }}
+                  placeholder={actionsCopy.searchPlaceholder}
+                  aria-label={actionsCopy.searchLabel}
+                  {...NO_AUTOCORRECT}
+                />
+                {historyQuery && (
+                  <button
+                    type="button"
+                    className="briefing-history-clear"
+                    aria-label={actionsCopy.clearSearch}
+                    title={actionsCopy.clearSearch}
+                    onClick={() => setHistoryQuery("")}
+                  >
+                    <Icon name="x" size={12} />
+                  </button>
+                )}
+              </div>
+              {/* biome-ignore lint/a11y/useSemanticElements: segmented filter matches Papr editorial filter pattern */}
+              <div
+                className="briefing-history-filter"
+                role="group"
+                aria-label={actionsCopy.filterGroupLabel}
+              >
+                {BRIEFING_HISTORY_FILTERS.map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`briefing-history-filter-btn ${historyFilter === mode ? "on" : ""}`}
+                    aria-pressed={historyFilter === mode}
+                    onClick={() => setHistoryFilter(mode)}
+                  >
+                    {actionsCopy.filters[mode]}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {briefings.isLoading ? (
             <ListSkeleton rows={5} variant="compact" />
           ) : briefings.isError ? (
@@ -819,52 +956,71 @@ export default function AIBriefingView() {
                   </div>
                 );
               })}
-              {list.map((b) => {
-                const isSel = !streaming && activeBriefing?.id === b.id;
-                return (
-                  <div
-                    key={b.id}
-                    className={`briefing-history-item ${isSel ? "active" : ""}`}
+              {filteredList.length === 0 && isHistoryFiltering ? (
+                <div className="briefing-history-filter-empty">
+                  <span>{actionsCopy.noFilteredResults}</span>
+                  <button
+                    type="button"
+                    className="s-btn"
+                    onClick={() => {
+                      setHistoryQuery("");
+                      setHistoryFilter("all");
+                    }}
                   >
-                    <button
-                      type="button"
-                      className="briefing-history-select"
-                      disabled={streaming}
-                      aria-disabled={streaming}
-                      onClick={() => selectBriefing(b.id)}
+                    {actionsCopy.resetFilters}
+                  </button>
+                </div>
+              ) : (
+                filteredList.map((b) => {
+                  const isSel = !streaming && activeBriefing?.id === b.id;
+                  return (
+                    <div
+                      key={b.id}
+                      className={`briefing-history-item ${isSel ? "active" : ""}`}
                     >
-                      <span className="briefing-history-title" title={b.title}>
-                        {b.title}
-                      </span>
-                      <span className="briefing-history-meta">
-                        <span>{b.createdAt.slice(0, 16)}</span>
-                        <span>·</span>
-                        <span>
-                          {t("briefing.articleCount", {
-                            count: b.articleCount,
-                          })}
+                      <button
+                        type="button"
+                        className="briefing-history-select"
+                        disabled={streaming}
+                        aria-disabled={streaming}
+                        onClick={() => selectBriefing(b.id)}
+                      >
+                        <span
+                          className="briefing-history-title"
+                          title={b.title}
+                        >
+                          {b.title}
                         </span>
-                        {b.scheduledDate && (
-                          <>
-                            <span>·</span>
-                            <span>{t("briefing.schedule.autoTag")}</span>
-                          </>
-                        )}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="briefing-history-del icon-btn-sm"
-                      title={t("common.delete")}
-                      aria-label={t("common.delete")}
-                      disabled={pendingDeleteIds.has(b.id)}
-                      onClick={() => remove(b.id)}
-                    >
-                      <Icon name="trash" size={12} />
-                    </button>
-                  </div>
-                );
-              })}
+                        <span className="briefing-history-meta">
+                          <span>{b.createdAt.slice(0, 16)}</span>
+                          <span>·</span>
+                          <span>
+                            {t("briefing.articleCount", {
+                              count: b.articleCount,
+                            })}
+                          </span>
+                          {b.scheduledDate && (
+                            <>
+                              <span>·</span>
+                              <span>{t("briefing.schedule.autoTag")}</span>
+                            </>
+                          )}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="briefing-history-del icon-btn-sm"
+                        title={t("common.delete")}
+                        aria-label={t("common.delete")}
+                        disabled={pendingDeleteIds.has(b.id)}
+                        onClick={() => remove(b.id)}
+                      >
+                        <Icon name="trash" size={12} />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
           )}
         </aside>
@@ -990,6 +1146,40 @@ export default function AIBriefingView() {
                     >
                       <Icon name="chat" size={13} />
                       {t("briefing.askFollowUp")}
+                    </button>
+                  </div>
+                  <div className="briefing-article-utility-actions">
+                    <button
+                      type="button"
+                      className="s-btn"
+                      onClick={() => void handleCopyMarkdown()}
+                    >
+                      <Icon name="copy" size={13} />
+                      {actionsCopy.copyMarkdown}
+                    </button>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      onClick={() => void handleExportMarkdown()}
+                    >
+                      <Icon name="download" size={13} />
+                      {actionsCopy.exportMarkdown}
+                    </button>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      disabled={coveredArticleIds.length === 0 || markingRead}
+                      title={
+                        coveredArticleIds.length === 0
+                          ? actionsCopy.markReadDisabledHint
+                          : undefined
+                      }
+                      onClick={() => void handleMarkCoveredRead()}
+                    >
+                      <Icon name="check-all" size={13} />
+                      {markingRead
+                        ? actionsCopy.markingRead
+                        : actionsCopy.markReadLabel(coveredArticleIds.length)}
                     </button>
                   </div>
                 </div>
