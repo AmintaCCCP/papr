@@ -34,8 +34,8 @@
   gap: 8px;
   max-width: min(calc(100vw - 48px), 780px);
   padding: 6px 10px;
-  border-radius: 12px;
-  background: rgba(0, 0, 0, 0.62);
+  border-radius: var(--radius-lg);
+  background: var(--lightbox-filmstrip-bg);
   backdrop-filter: blur(8px);
   overflow-x: auto;
   overflow-y: hidden;
@@ -51,8 +51,8 @@
   height: 64px;
   padding: 0;
   border: 2px solid transparent;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius-md);
+  background: var(--lightbox-thumb-bg);
   overflow: hidden;
   cursor: pointer;
   opacity: 0.68;

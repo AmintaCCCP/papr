@@ -240,12 +240,7 @@ export function ExplorePanel({
                   title={r.title}
                   faviconUrl={faviconFor(r.siteUrl)}
                   seed={r.feedUrl}
-                  style={{
-                    width: 34,
-                    height: 34,
-                    borderRadius: 9,
-                    fontSize: 14,
-                  }}
+                  className="feed-avatar--explore"
                 />
                 <div className="explore-card-meta">
                   <span className="explore-card-title">{r.title}</span>

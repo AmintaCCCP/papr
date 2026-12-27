@@ -64,7 +64,7 @@ export default function PromptDialog({
       >
         <h2 id="prompt-dialog-title">{title}</h2>
         <input
-          className="modal-input"
+          className="modal-input u-mt-2"
           ref={inputRef}
           // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
           autoFocus
@@ -78,7 +78,6 @@ export default function PromptDialog({
             // otherwise it submits the dialog with a half-composed name.
             if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
           }}
-          style={{ marginTop: 8 }}
         />
         <div className="modal-actions">
           <button type="button" className="s-btn" onClick={onClose}>

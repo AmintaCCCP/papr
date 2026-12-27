@@ -211,7 +211,7 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
         type="file"
         accept=".opml,.xml"
         aria-label={t("settings.subscriptions.importOpml")}
-        style={{ display: "none" }}
+        className="u-hidden-input"
         onChange={(e) => void handleOpmlChange(e)}
       />
 
@@ -328,8 +328,7 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
                 <span>{t("explore.error")}</span>
                 <button
                   type="button"
-                  className="welcome-subscribe"
-                  style={{ marginLeft: 10 }}
+                  className="welcome-subscribe welcome-retry-btn"
                   disabled={directory.isFetching}
                   onClick={() => void directory.refetch()}
                 >

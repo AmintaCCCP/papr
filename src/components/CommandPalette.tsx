@@ -1184,7 +1184,7 @@ export default function CommandPalette({
           <span>
             <kbd>esc</kbd> {t("commandPalette.footerClose")}
           </span>
-          <div style={{ flex: 1 }} />
+          <div className="u-flex-1" />
           <span>{t("commandPalette.footerHint")}</span>
         </div>
       </div>

@@ -109,7 +109,7 @@
 }
 
 [data-palette="ink-workbench"] .sb-item {
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
 }
 
 [data-palette="ink-workbench"] .sb-item.active {
@@ -132,7 +132,7 @@
 [data-palette="ink-workbench"] .art {
   background: var(--wb-card);
   border: 1px solid var(--wb-card-border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   margin-bottom: 8px;
   padding: var(--row-py) 14px;
   box-shadow: var(--shadow-raise);
@@ -164,7 +164,7 @@
 [data-palette="ink-workbench"] .article {
   background: var(--wb-sheet);
   border: 1px solid var(--wb-card-border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   box-shadow: var(--wb-sheet-shadow);
   padding: 36px 52px 72px;
   max-width: calc(var(--reader-width, 680px) + 104px);
@@ -181,7 +181,7 @@
 [data-palette="ink-workbench"] .article-body pre {
   background: var(--panel);
   border: 1px solid var(--hair);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
 }
 
 /* ============================================================================
@@ -291,7 +291,7 @@
 [data-palette="frosted-bento"] .briefing-view,
 [data-palette="frosted-bento"] .highlights-pane,
 [data-palette="frosted-bento"] .welcome-canvas {
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   border: 1px solid var(--bento-border);
   box-shadow: var(--bento-shadow);
   overflow: hidden;
@@ -304,7 +304,7 @@
 }
 
 [data-palette="frosted-bento"] .sb-item {
-  border-radius: 9px;
+  border-radius: var(--radius-md);
 }
 
 [data-palette="frosted-bento"] .sb-item.active {
@@ -323,7 +323,7 @@
 }
 
 [data-palette="frosted-bento"] .art {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   margin-bottom: 2px;
   padding: var(--row-py) 14px;
 }
@@ -336,7 +336,7 @@
 }
 
 [data-palette="frosted-bento"] .topic-timeline-item {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 [data-palette="frosted-bento"] .topic-timeline-item.active {
@@ -616,7 +616,7 @@
 }
 
 [data-palette="botanical-study"] .sb-item {
-  border-radius: 9px;
+  border-radius: var(--radius-md);
 }
 
 [data-palette="botanical-study"] .sb-item.active {
@@ -634,7 +634,7 @@
 }
 
 [data-palette="botanical-study"] .art {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   margin-bottom: 3px;
   padding: calc(var(--row-py) + 1px) 14px;
 }
@@ -653,14 +653,14 @@
   background: var(--botanical-quote-bg);
   border: 1px solid var(--botanical-quote-border);
   border-left: 3px solid var(--accent);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 14px 18px;
   font-style: normal;
   color: var(--ink-2);
 }
 
 [data-palette="botanical-study"] .article-body pre {
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 /* ============================================================================
@@ -756,7 +756,7 @@
 }
 
 [data-palette="obsidian-nocturne"] .sb-item {
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
 }
 
 [data-palette="obsidian-nocturne"] .sb-item.active {
@@ -780,7 +780,7 @@
 [data-palette="obsidian-nocturne"] .art {
   background: var(--nocturne-card);
   border: 1px solid var(--hair);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   margin-bottom: 7px;
   padding: var(--row-py) 14px;
   box-shadow:
@@ -829,7 +829,7 @@
   background: var(--nocturne-quote-bg);
   border: 1px solid var(--hair);
   border-left: 3px solid var(--accent);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 14px 18px;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.22);
   color: var(--ink-2);
@@ -877,7 +877,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 9px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink);
@@ -908,7 +908,7 @@
 
 .theme-preview-mini {
   height: 58px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--hair);
   display: grid;
   grid-template-columns: 22% 30% 1fr;
@@ -922,7 +922,7 @@
 }
 
 .theme-preview-mini[data-layout="bento"] .theme-preview-pane {
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   border-right: 0;
 }
 
@@ -998,7 +998,7 @@
   font-size: 10px;
   font-weight: 600;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-ink);
   white-space: nowrap;
@@ -1028,7 +1028,7 @@
   align-items: center;
   gap: 7px;
   padding: 5px 8px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
@@ -1063,7 +1063,7 @@
 .reader-typo-theme-swatch {
   width: 16px;
   height: 16px;
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   flex-shrink: 0;
   border: 1px solid var(--hair-strong);
   display: inline-flex;
@@ -1074,7 +1074,7 @@
 .reader-typo-theme-dot {
   width: 6px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
 
 .reader-typo-theme-label {

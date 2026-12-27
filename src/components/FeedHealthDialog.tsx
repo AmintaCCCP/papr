@@ -490,12 +490,7 @@ export default function FeedHealthDialog({
               id={panelId}
               role="tabpanel"
               aria-labelledby={tabId(tab)}
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-                minWidth: 0,
-              }}
+              className="feed-health-panel-body"
             >
               {tab === "dormant" && (
                 <div className="feed-health-window-row">
@@ -703,7 +698,7 @@ export default function FeedHealthDialog({
                               title={item.title}
                               faviconUrl={item.faviconUrl}
                               seed={item.id}
-                              style={{ width: 22, height: 22, borderRadius: 5 }}
+                              className="feed-avatar--sm"
                             />
                             <div className="feed-health-row-main">
                               <div className="feed-health-row-head">

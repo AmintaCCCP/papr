@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  type CSSProperties,
   type ReactNode,
   useCallback,
   useEffect,
@@ -18,6 +17,7 @@ import { registerOverlayEscape } from "../lib/overlay";
 import { reportError, useToasts } from "../toast";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
+import "./TriageCriteriaDialog.css";
 
 const MAX_READER_PROFILE_CHARS = 2000;
 export const MAX_SCOPE_OVERRIDE_CHARS = 800;
@@ -186,22 +186,6 @@ function criteriaConfigsEqual(
   );
 }
 
-const textareaStyle: CSSProperties = {
-  width: "100%",
-  flex: 1,
-  minHeight: "200px",
-  resize: "none",
-  borderRadius: "8px",
-  border: "1px solid var(--control-border)",
-  background: "var(--paper)",
-  color: "var(--ink)",
-  padding: "14px 16px 32px",
-  fontFamily: "var(--ui)",
-  fontSize: "14px",
-  lineHeight: 1.65,
-  boxSizing: "border-box",
-};
-
 interface ScopeOverrideOption {
   id: number;
   label: string;
@@ -277,91 +261,31 @@ function ScopeOverrideTab({
   return (
     <>
       <div>
-        <h3
-          style={{
-            margin: 0,
-            fontFamily: "var(--serif)",
-            fontSize: "17px",
-            fontWeight: 600,
-          }}
-        >
-          {heading}
-        </h3>
-        <p
-          style={{
-            margin: "4px 0 0",
-            fontSize: "12.5px",
-            color: "var(--muted)",
-          }}
-        >
-          {description}
-        </p>
+        <h3 className="tc-heading">{heading}</h3>
+        <p className="tc-desc">{description}</p>
       </div>
 
       {isLoading ? (
-        <div
-          style={{
-            padding: "20px",
-            borderRadius: "8px",
-            border: "1px solid var(--hair)",
-            background: "var(--panel)",
-            fontSize: "13px",
-            color: "var(--muted)",
-          }}
-        >
-          {loadingText}
-        </div>
+        <div className="tc-state-box">{loadingText}</div>
       ) : isError ? (
-        <div
-          role="alert"
-          style={{
-            padding: "20px",
-            borderRadius: "8px",
-            border: "1px solid var(--hair-strong)",
-            background: "var(--panel)",
-            fontSize: "13px",
-            color: "var(--ink)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "12px",
-          }}
-        >
+        <div role="alert" className="tc-state-box tc-state-box--error">
           <span>{errorText}</span>
           <button type="button" className="s-btn" onClick={onRetry}>
             {retryLabel}
           </button>
         </div>
       ) : isEmpty ? (
-        <div
-          style={{
-            padding: "20px",
-            borderRadius: "8px",
-            border: "1px solid var(--hair)",
-            background: "var(--panel)",
-            fontSize: "13px",
-            color: "var(--muted)",
-          }}
-        >
-          {emptyText}
-        </div>
+        <div className="tc-state-box">{emptyText}</div>
       ) : (
         <>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "10px",
-            }}
-          >
+          <div className="tc-scope-row">
             {searchSlot}
             <select
-              className="s-select"
+              className="s-select tc-scope-select"
               aria-label={selectAriaLabel}
               disabled={selectDisabled}
               value={selectValue}
               onChange={(e) => onSelectChange(Number(e.target.value))}
-              style={{ flex: 1 }}
             >
               {options.map((opt) => (
                 <option key={opt.id} value={opt.id}>
@@ -370,93 +294,37 @@ function ScopeOverrideTab({
               ))}
             </select>
             {canEditSelected && activeRule && (
-              <button
-                type="button"
-                className="s-btn"
-                style={{ flexShrink: 0 }}
-                onClick={onClearOverride}
-              >
+              <button type="button" className="s-btn" onClick={onClearOverride}>
                 {clearOverrideLabel}
               </button>
             )}
           </div>
 
           {showNoMatch ? (
-            <div
-              style={{
-                padding: "20px",
-                borderRadius: "8px",
-                border: "1px solid var(--hair)",
-                background: "var(--panel)",
-                fontSize: "13px",
-                color: "var(--muted)",
-              }}
-            >
-              {noMatchText}
-            </div>
+            <div className="tc-state-box">{noMatchText}</div>
           ) : (
             canEditSelected && (
-              <div
-                style={{
-                  position: "relative",
-                  flex: 1,
-                  display: "flex",
-                  flexDirection: "column",
-                  minHeight: "190px",
-                }}
-              >
+              <div className="tc-editor-wrap">
                 <textarea
                   aria-label={editorAriaLabel}
-                  style={textareaStyle}
+                  className="tc-textarea"
                   value={activeRule}
                   maxLength={MAX_SCOPE_OVERRIDE_CHARS}
                   placeholder={editorPlaceholder}
                   onChange={(e) => onChangeRule(e.target.value)}
                 />
-                <div
-                  style={{
-                    position: "absolute",
-                    bottom: "10px",
-                    right: "14px",
-                    fontSize: "11px",
-                    fontFamily: "var(--mono)",
-                    color: "var(--muted)",
-                    pointerEvents: "none",
-                  }}
-                >
-                  {charCountText}
-                </div>
+                <div className="tc-char-count">{charCountText}</div>
               </div>
             )
           )}
 
-          <div
-            style={{
-              padding: "10px 14px",
-              borderRadius: "8px",
-              background: "var(--panel)",
-              border: "1px solid var(--hair)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <span style={{ fontSize: "12px", color: "var(--muted)" }}>
-              {layersSummaryText}
-            </span>
+          <div className="tc-preview-strip">
+            <span className="tc-muted-sm">{layersSummaryText}</span>
             <button
               type="button"
+              className="tc-link-btn"
               disabled={previewDisabled}
               onClick={onPreview}
-              style={{
-                border: "none",
-                background: "transparent",
-                color: "var(--accent)",
-                fontSize: "12px",
-                fontWeight: 500,
-                cursor: previewDisabled ? "default" : "pointer",
-                opacity: previewDisabled ? 0.45 : 1,
-              }}
             >
               {previewBtnLabel}
             </button>
@@ -779,79 +647,11 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
     });
   };
 
-  const modalShellStyle: CSSProperties = {
-    width: "min(920px, 94vw)",
-    height: "min(640px, 86vh)",
-    background: "var(--panel-2)",
-    border: "1px solid var(--hair-strong)",
-    borderRadius: "12px",
-    boxShadow: "var(--shadow-modal)",
-    display: "flex",
-    flexDirection: "column",
-    overflow: "hidden",
-    color: "var(--ink)",
-    fontFamily: "var(--ui)",
-  };
-
-  const switchTrackStyle = (checked: boolean): CSSProperties => ({
-    position: "relative",
-    display: "inline-flex",
-    alignItems: "center",
-    width: "36px",
-    height: "20px",
-    borderRadius: "999px",
-    border: "1px solid var(--control-border)",
-    background: checked ? "var(--accent)" : "var(--selected)",
-    cursor: "pointer",
-    flexShrink: 0,
-    padding: 0,
-    transition: "background 150ms ease",
-  });
-
-  const switchThumbStyle = (checked: boolean): CSSProperties => ({
-    display: "inline-block",
-    width: "14px",
-    height: "14px",
-    borderRadius: "999px",
-    background: checked ? "var(--on-accent)" : "var(--panel-2)",
-    transform: checked ? "translateX(18px)" : "translateX(2px)",
-    transition: "transform 150ms ease",
-  });
-
-  const scrollPaneStyle: CSSProperties = {
-    flex: 1,
-    overflowY: "auto",
-    padding: "24px 32px",
-    display: "flex",
-    flexDirection: "column",
-    gap: "18px",
-    scrollbarWidth: "thin",
-    scrollbarColor: "var(--scrollbar-thumb) transparent",
-  };
-
   const renderPreviewPanel = () => {
     if (!previewOpen) return null;
     return (
-      <div
-        style={{
-          borderRadius: "8px",
-          border: "1px solid var(--hair-strong)",
-          background: "var(--paper)",
-          padding: "12px 14px",
-          display: "flex",
-          flexDirection: "column",
-          gap: "8px",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            fontSize: "11.5px",
-            color: "var(--muted)",
-          }}
-        >
+      <div className="tc-preview-panel">
+        <div className="tc-preview-head">
           <span>
             {t("triage.criteria.previewHeader")}
             {previewData
@@ -864,37 +664,18 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
           </span>
           <button
             type="button"
+            className="tc-preview-collapse"
             onClick={clearPreview}
-            style={{
-              border: "none",
-              background: "transparent",
-              color: "var(--muted)",
-              cursor: "pointer",
-              fontSize: "11.5px",
-            }}
           >
             {t("triage.criteria.previewCollapse")}
           </button>
         </div>
         {previewLoading ? (
-          <div style={{ fontSize: "12px", color: "var(--muted)" }}>
+          <div className="tc-muted-sm">
             {t("triage.criteria.previewLoading")}
           </div>
         ) : (
-          <pre
-            style={{
-              margin: 0,
-              maxHeight: "150px",
-              overflowY: "auto",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-              fontFamily: "var(--mono)",
-              fontSize: "11.5px",
-              lineHeight: 1.55,
-              color: "var(--ink-2)",
-              scrollbarWidth: "thin",
-            }}
-          >
+          <pre className="tc-preview-pre">
             {previewData?.systemPrompt ?? ""}
           </pre>
         )}
@@ -905,69 +686,41 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
   return createPortal(
     <>
       <div
-        className="modal-backdrop"
+        className="modal-backdrop tc-backdrop"
         data-papr-overlay="modal"
         aria-hidden={confirmOpen || undefined}
         inert={confirmOpen || undefined}
+        style={{ zIndex: 160 }}
         {...backdropProps}
-        style={{ padding: "24px", zIndex: 160 }}
       >
         <div
           ref={dialogRef}
           role="dialog"
           aria-modal="true"
           aria-labelledby="triage-criteria-dialog-title"
-          style={modalShellStyle}
+          className="tc-dialog"
         >
           {/* Top Header */}
-          <header
-            style={{
-              padding: "16px 24px",
-              borderBottom: "1px solid var(--hair)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexShrink: 0,
-              background: "var(--panel-2)",
-            }}
-          >
-            <h2
-              id="triage-criteria-dialog-title"
-              style={{
-                margin: 0,
-                fontFamily: "var(--serif)",
-                fontSize: "18px",
-                fontWeight: 600,
-                color: "var(--ink)",
-              }}
-            >
+          <header className="tc-header">
+            <h2 id="triage-criteria-dialog-title" className="tc-title">
               {t("triage.criteria.dialogTitle")}
             </h2>
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn modal-close"
               aria-label={t("triage.criteria.close")}
               onClick={requestClose}
             >
-              <Icon name="x" size={18} />
+              <Icon name="x" size={16} />
             </button>
           </header>
 
           {/* Two-Column Body */}
-          <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
+          <div className="tc-body">
             {/* Left Navigation Sidebar */}
             <aside
               aria-label={t("triage.criteria.scopeAria")}
-              style={{
-                width: "208px",
-                flexShrink: 0,
-                background: "var(--panel)",
-                borderRight: "1px solid var(--hair)",
-                padding: "16px",
-                display: "flex",
-                flexDirection: "column",
-                gap: "4px",
-              }}
+              className="tc-sidebar"
             >
               <button
                 type="button"
@@ -1006,46 +759,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
             </aside>
 
             {/* Right Main Editor Pane */}
-            <section
-              style={{
-                flex: 1,
-                display: "flex",
-                flexDirection: "column",
-                minWidth: 0,
-                background: "var(--panel-2)",
-              }}
-            >
-              <div style={scrollPaneStyle}>
+            <section className="tc-main">
+              <div className="tc-scroll">
                 {!hydrated && configQuery.isLoading && (
-                  <div
-                    style={{
-                      padding: "24px",
-                      borderRadius: "8px",
-                      border: "1px solid var(--hair)",
-                      background: "var(--panel)",
-                      fontSize: "13px",
-                      color: "var(--muted)",
-                    }}
-                  >
+                  <div className="tc-state-box tc-state-box--lg">
                     {t("triage.criteria.loading")}
                   </div>
                 )}
 
                 {!hydrated && configQuery.isError && (
-                  <div
-                    style={{
-                      padding: "24px",
-                      borderRadius: "8px",
-                      border: "1px solid var(--hair-strong)",
-                      background: "var(--panel)",
-                      fontSize: "13px",
-                      color: "var(--ink)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "12px",
-                    }}
-                  >
+                  <div className="tc-state-box tc-state-box--lg tc-state-box--error">
                     <span>{t("triage.criteria.loadError")}</span>
                     <button
                       type="button"
@@ -1058,56 +781,25 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 )}
 
                 {hydrated && draftNote && (
-                  <div
-                    role="status"
-                    style={{
-                      fontSize: "12px",
-                      color: "var(--accent-ink)",
-                      background: "var(--accent-soft)",
-                      padding: "7px 12px",
-                      borderRadius: "6px",
-                    }}
-                  >
+                  <div role="status" className="tc-draft-note">
                     {draftNote}
                   </div>
                 )}
 
                 {hydrated && tab === "profile" && (
                   <>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "flex-start",
-                        justifyContent: "space-between",
-                        gap: "16px",
-                      }}
-                    >
+                    <div className="tc-section-head">
                       <div>
-                        <h3
-                          style={{
-                            margin: 0,
-                            fontFamily: "var(--serif)",
-                            fontSize: "17px",
-                            fontWeight: 600,
-                            color: "var(--ink)",
-                          }}
-                        >
+                        <h3 className="tc-heading">
                           {t("triage.criteria.profileHeading")}
                         </h3>
-                        <p
-                          style={{
-                            margin: "4px 0 0",
-                            fontSize: "12.5px",
-                            color: "var(--muted)",
-                          }}
-                        >
+                        <p className="tc-desc">
                           {t("triage.criteria.profileDesc")}
                         </p>
                       </div>
                       <button
                         type="button"
                         className="s-btn"
-                        style={{ flexShrink: 0 }}
                         disabled={generating}
                         aria-busy={generating}
                         onClick={() => void handleGenerateDraft()}
@@ -1118,18 +810,10 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                       </button>
                     </div>
 
-                    <div
-                      style={{
-                        position: "relative",
-                        flex: 1,
-                        display: "flex",
-                        flexDirection: "column",
-                        minHeight: "200px",
-                      }}
-                    >
+                    <div className="tc-editor-wrap tc-editor-wrap--profile">
                       <textarea
                         aria-label={t("triage.criteria.profileEditorAria")}
-                        style={textareaStyle}
+                        className="tc-textarea"
                         value={draft.readerProfile}
                         maxLength={MAX_READER_PROFILE_CHARS}
                         placeholder={t("triage.criteria.profilePlaceholder")}
@@ -1145,17 +829,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           }));
                         }}
                       />
-                      <div
-                        style={{
-                          position: "absolute",
-                          bottom: "10px",
-                          right: "14px",
-                          fontSize: "11px",
-                          fontFamily: "var(--mono)",
-                          color: "var(--muted)",
-                          pointerEvents: "none",
-                        }}
-                      >
+                      <div className="tc-char-count">
                         {t("triage.criteria.charCount", {
                           count: countChars(draft.readerProfile),
                           max: MAX_READER_PROFILE_CHARS,
@@ -1164,33 +838,14 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     </div>
 
                     {/* Compact Quiet Preview Strip */}
-                    <div
-                      style={{
-                        padding: "10px 14px",
-                        borderRadius: "8px",
-                        background: "var(--panel)",
-                        border: "1px solid var(--hair)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "12px",
-                      }}
-                    >
-                      <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+                    <div className="tc-preview-strip">
+                      <span className="tc-muted-sm">
                         {t("triage.criteria.layersSummaryProfile")}
                       </span>
                       <button
                         type="button"
+                        className="tc-link-btn"
                         onClick={() => void loadPreview(null, null)}
-                        style={{
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--accent)",
-                          fontSize: "12px",
-                          fontWeight: 500,
-                          cursor: "pointer",
-                          flexShrink: 0,
-                        }}
                       >
                         {t("triage.criteria.previewBtn")}
                       </button>
@@ -1199,24 +854,16 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     {renderPreviewPanel()}
 
                     {/* Inline Adaptive Revote Summary Row */}
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "16px",
-                        padding: "2px 0",
-                      }}
-                    >
-                      <span style={{ fontSize: "13px", color: "var(--ink)" }}>
+                    <div className="tc-inline-row">
+                      <span className="tc-inline-label">
                         {t("triage.criteria.inlineRevoteLabel")}
                       </span>
                       <button
                         type="button"
                         role="switch"
+                        className="tc-switch"
                         aria-checked={draft.revote.enabled}
                         aria-label={t("triage.criteria.inlineRevoteAria")}
-                        style={switchTrackStyle(draft.revote.enabled)}
                         onClick={() => {
                           clearPreview();
                           setDraft((prev) => ({
@@ -1228,7 +875,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                           }));
                         }}
                       >
-                        <span style={switchThumbStyle(draft.revote.enabled)} />
+                        <span className="tc-switch-thumb" />
                       </button>
                     </div>
                   </>
@@ -1237,66 +884,30 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 {hydrated && tab === "revote" && (
                   <>
                     <div>
-                      <h3
-                        style={{
-                          margin: 0,
-                          fontFamily: "var(--serif)",
-                          fontSize: "17px",
-                          fontWeight: 600,
-                        }}
-                      >
+                      <h3 className="tc-heading">
                         {t("triage.criteria.revoteHeading")}
                       </h3>
-                      <p
-                        style={{
-                          margin: "4px 0 0",
-                          fontSize: "12.5px",
-                          color: "var(--muted)",
-                        }}
-                      >
+                      <p className="tc-desc">
                         {t("triage.criteria.revoteDesc")}
                       </p>
                     </div>
 
-                    <div
-                      style={{
-                        padding: "16px",
-                        borderRadius: "8px",
-                        border: "1px solid var(--hair)",
-                        background: "var(--panel)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "16px",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: "16px",
-                        }}
-                      >
+                    <div className="tc-revote-card">
+                      <div className="tc-revote-row">
                         <div>
-                          <div style={{ fontSize: "13.5px", fontWeight: 600 }}>
+                          <div className="tc-revote-title">
                             {t("triage.criteria.revoteToggleTitle")}
                           </div>
-                          <div
-                            style={{
-                              fontSize: "12px",
-                              color: "var(--muted)",
-                              marginTop: "2px",
-                            }}
-                          >
+                          <div className="tc-revote-desc">
                             {t("triage.criteria.revoteToggleDesc")}
                           </div>
                         </div>
                         <button
                           type="button"
                           role="switch"
+                          className="tc-switch"
                           aria-checked={draft.revote.enabled}
                           aria-label={t("triage.criteria.revoteToggleAria")}
-                          style={switchTrackStyle(draft.revote.enabled)}
                           onClick={() => {
                             clearPreview();
                             setDraft((prev) => ({
@@ -1308,48 +919,25 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                             }));
                           }}
                         >
-                          <span
-                            style={switchThumbStyle(draft.revote.enabled)}
-                          />
+                          <span className="tc-switch-thumb" />
                         </button>
                       </div>
 
-                      <div
-                        style={{
-                          borderTop: "1px solid var(--hair)",
-                          paddingTop: "14px",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: "16px",
-                        }}
-                      >
+                      <div className="tc-revote-row tc-revote-row--divided">
                         <div>
                           <label
                             htmlFor="revote-boundary-margin"
-                            style={{ fontSize: "13px", fontWeight: 500 }}
+                            className="tc-revote-label"
                           >
                             {t("triage.criteria.marginLabel")}
                           </label>
-                          <div
-                            style={{
-                              fontSize: "12px",
-                              color: "var(--muted)",
-                              marginTop: "2px",
-                            }}
-                          >
+                          <div className="tc-revote-desc">
                             {t("triage.criteria.marginDesc", {
                               margin: draft.revote.boundaryMargin.toFixed(1),
                             })}
                           </div>
                         </div>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "10px",
-                          }}
-                        >
+                        <div className="tc-range-wrap">
                           <input
                             id="revote-boundary-margin"
                             type="range"
@@ -1369,43 +957,21 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                               }));
                             }}
                           />
-                          <span
-                            style={{
-                              fontFamily: "var(--mono)",
-                              fontSize: "12px",
-                              minWidth: "34px",
-                              textAlign: "right",
-                            }}
-                          >
+                          <span className="tc-range-value">
                             +{draft.revote.boundaryMargin.toFixed(1)}
                           </span>
                         </div>
                       </div>
 
-                      <div
-                        style={{
-                          borderTop: "1px solid var(--hair)",
-                          paddingTop: "14px",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: "16px",
-                        }}
-                      >
+                      <div className="tc-revote-row tc-revote-row--divided">
                         <div>
                           <label
                             htmlFor="revote-max-extra"
-                            style={{ fontSize: "13px", fontWeight: 500 }}
+                            className="tc-revote-label"
                           >
                             {t("triage.criteria.maxExtraLabel")}
                           </label>
-                          <div
-                            style={{
-                              fontSize: "12px",
-                              color: "var(--muted)",
-                              marginTop: "2px",
-                            }}
-                          >
+                          <div className="tc-revote-desc">
                             {t("triage.criteria.maxExtraDesc", {
                               total: 1 + draft.revote.maxExtraVotes,
                             })}
@@ -1521,14 +1087,13 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                     searchSlot={
                       <input
                         type="search"
-                        className="s-text-input"
+                        className="s-text-input tc-scope-search"
                         aria-label={t("triage.criteria.filterFeedsAria")}
                         placeholder={t(
                           "triage.criteria.filterFeedsPlaceholder",
                         )}
                         value={feedSearch}
                         onChange={(e) => setFeedSearch(e.target.value)}
-                        style={{ width: "180px" }}
                       />
                     }
                     selectAriaLabel={t("triage.criteria.selectFeedAria")}
@@ -1590,17 +1155,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
               </div>
 
               {/* Footer Bar */}
-              <footer
-                style={{
-                  padding: "14px 32px",
-                  borderTop: "1px solid var(--hair)",
-                  background: "var(--panel-2)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexShrink: 0,
-                }}
-              >
+              <footer className="tc-footer">
                 <button
                   type="button"
                   className="s-btn ghost"
@@ -1609,9 +1164,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
                 >
                   {t("triage.criteria.resetDefaults")}
                 </button>
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: "10px" }}
-                >
+                <div className="tc-footer-actions">
                   <button
                     type="button"
                     className="s-btn"
@@ -1642,7 +1195,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
         </div>
       </div>
       {confirmDiscard && (
-        <div style={{ position: "relative", zIndex: 170 }}>
+        <div className="tc-confirm-layer">
           <ConfirmDialog
             title={pickLocaleCopy(i18n.language, {
               en: "Discard unsaved changes?",
@@ -1668,7 +1221,7 @@ export default function TriageCriteriaDialog({ onClose }: Props) {
         </div>
       )}
       {confirmReset && (
-        <div style={{ position: "relative", zIndex: 170 }}>
+        <div className="tc-confirm-layer">
           <ConfirmDialog
             title={t("triage.criteria.resetDefaults")}
             message={pickLocaleCopy(i18n.language, {

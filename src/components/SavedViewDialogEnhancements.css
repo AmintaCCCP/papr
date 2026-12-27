@@ -28,7 +28,7 @@
 .sv-template-pill {
   padding: 4px 11px;
   border: 1px solid var(--control-border);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--panel-2);
   color: var(--ink-2);
   font-family: var(--ui);

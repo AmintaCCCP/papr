@@ -78,14 +78,7 @@ export default function EmergingTrendsSection({ onOpenArticle }: Props) {
   return (
     <section className="trends-section" aria-label={t("trends.sectionTitle")}>
       <div className="trends-header">
-        <h3
-          style={{
-            margin: 0,
-            fontSize: "inherit",
-            fontWeight: "inherit",
-            lineHeight: "inherit",
-          }}
-        >
+        <h3 className="trend-heading-reset">
           <button
             type="button"
             className="trends-toggle"
@@ -147,9 +140,7 @@ export default function EmergingTrendsSection({ onOpenArticle }: Props) {
                   <article key={candidate.id} className="trend-card">
                     <div className="trend-card-top">
                       <div className="trend-card-heading">
-                        <h4 className="trend-card-label" style={{ margin: 0 }}>
-                          {candidate.label}
-                        </h4>
+                        <h4 className="trend-card-label">{candidate.label}</h4>
                         <span
                           className={`trend-state-badge is-${candidate.state}`}
                         >
