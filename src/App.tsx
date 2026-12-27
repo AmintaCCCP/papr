@@ -30,7 +30,6 @@ import { initEinkMode } from "./einkMode";
 import { useArticleActions } from "./hooks/articleActions";
 import { initReflectiveLcd } from "./reflectiveLcd";
 import "./einkMode.css";
-import "./reflectiveLcd.css";
 import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";

@@ -207,5 +207,13 @@ describe("EinkControlPopover & EinkOverlay", () => {
     expect(
       screen.getByTestId("lcd-overlay").getAttribute("data-lcd-panel"),
     ).toBe("silver-fstn");
+    expect(
+      screen.getByRole("dialog", { name: en.lcd.sectionTitle }),
+    ).toBeTruthy();
+    const lcdTrigger = screen.getByRole("button", {
+      name: en.lcd.sectionTitle,
+    });
+    expect(lcdTrigger.getAttribute("title")).toBe(en.lcd.sectionTitle);
+    expect(screen.getByText(en.lcd.sectionSubtitle)).toBeTruthy();
   });
 });

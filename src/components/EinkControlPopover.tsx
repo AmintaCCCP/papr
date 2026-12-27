@@ -34,6 +34,13 @@ export default function EinkControlPopover() {
   const activateLcdPanel = useReflectiveLcd((s) => s.activatePanel);
 
   const anyActive = enabled || lcdEnabled;
+  const modeTitle = lcdEnabled ? t("lcd.sectionTitle") : t("eink.popoverTitle");
+  const modeSubtitle = lcdEnabled
+    ? t("lcd.sectionSubtitle")
+    : t("eink.popoverSubtitle");
+  const triggerLabel = lcdEnabled
+    ? t("lcd.sectionTitle")
+    : t("eink.toolbarButton");
 
   const pos = useAnchoredPopover({
     open,
@@ -103,8 +110,8 @@ export default function EinkControlPopover() {
         ref={anchorRef}
         type="button"
         className={`tb-btn tb-eink ${open || anyActive ? "on" : ""} ${anyActive ? "has-mode-badge" : ""}`}
-        title={t("eink.toolbarButton")}
-        aria-label={t("eink.toolbarButton")}
+        title={triggerLabel}
+        aria-label={triggerLabel}
         aria-haspopup="dialog"
         aria-expanded={open}
         data-eink-active={enabled ? "true" : "false"}
@@ -145,15 +152,13 @@ export default function EinkControlPopover() {
           className="eink-pop"
           data-papr-overlay="popover"
           role="dialog"
-          aria-label={t("eink.popoverTitle")}
+          aria-label={modeTitle}
           style={{ left: pos.left, top: pos.top }}
         >
           <div className="eink-pop-head">
             <div className="eink-pop-title-wrap">
-              <span className="eink-pop-title">{t("eink.popoverTitle")}</span>
-              <span className="eink-pop-subtitle">
-                {t("eink.popoverSubtitle")}
-              </span>
+              <span className="eink-pop-title">{modeTitle}</span>
+              <span className="eink-pop-subtitle">{modeSubtitle}</span>
             </div>
             <button type="button" className="eink-pop-reset" onClick={reset}>
               {t("eink.reset")}

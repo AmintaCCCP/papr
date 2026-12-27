@@ -41,13 +41,13 @@
 
   /* Classic Olive STN default */
   --lcd-paper: #98a488;
-  --lcd-panel: #8f9b7f;
+  --lcd-panel: #96a287;
   --lcd-panel-2: #a1ad91;
   --lcd-reader: #98a488;
   --lcd-ink: #1d2419;
-  --lcd-ink-2: #222a1e;
-  --lcd-muted: #283123;
-  --lcd-muted-2: #283123;
+  --lcd-ink-2: #1e2519;
+  --lcd-muted: #222a1d;
+  --lcd-muted-2: #232b1e;
   --lcd-on-accent: #b0bc9f;
   --lcd-hair: rgba(29, 36, 25, 0.28);
   --lcd-hair-strong: rgba(29, 36, 25, 0.56);
@@ -61,10 +61,10 @@
   --lcd-parallax-shadow: 1px 1px 0 var(--lcd-parallax-color);
   --lcd-parallax-drop: drop-shadow(1px 1px 0 var(--lcd-parallax-color));
   --lcd-matrix-line: rgba(29, 36, 25, 0.1);
-  --lcd-matrix-opacity: 0.72;
-  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.22);
+  --lcd-matrix-opacity: 0.32;
+  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.14);
   --lcd-polarizer-edge: rgba(29, 36, 25, 0.1);
-  --lcd-polarizer-opacity: 0.78;
+  --lcd-polarizer-opacity: 0.3;
   --lcd-pop-shadow: 2px 2px 0 rgba(29, 36, 25, 0.34);
   --lcd-modal-shadow: 3px 3px 0 rgba(29, 36, 25, 0.38);
 
@@ -164,13 +164,13 @@
 :root[data-palette="botanical-study"][data-lcd="on"][data-lcd-panel="olive-stn"],
 :root[data-palette="obsidian-nocturne"][data-lcd="on"][data-lcd-panel="olive-stn"] {
   --lcd-paper: #98a488;
-  --lcd-panel: #8f9b7f;
+  --lcd-panel: #96a287;
   --lcd-panel-2: #a1ad91;
   --lcd-reader: #98a488;
   --lcd-ink: #1d2419;
-  --lcd-ink-2: #222a1e;
-  --lcd-muted: #283123;
-  --lcd-muted-2: #283123;
+  --lcd-ink-2: #1e2519;
+  --lcd-muted: #222a1d;
+  --lcd-muted-2: #232b1e;
   --lcd-on-accent: #b0bc9f;
   --lcd-hair: rgba(29, 36, 25, 0.28);
   --lcd-hair-strong: rgba(29, 36, 25, 0.56);
@@ -180,7 +180,7 @@
   --lcd-accent-soft: rgba(29, 36, 25, 0.14);
   --lcd-parallax-color: rgba(29, 36, 25, 0.22);
   --lcd-matrix-line: rgba(29, 36, 25, 0.1);
-  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.22);
+  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.14);
   --lcd-polarizer-edge: rgba(29, 36, 25, 0.1);
   --lcd-pop-shadow: 2px 2px 0 rgba(29, 36, 25, 0.34);
   --lcd-modal-shadow: 3px 3px 0 rgba(29, 36, 25, 0.38);
@@ -200,9 +200,9 @@
   --lcd-panel-2: #c8cdc4;
   --lcd-reader: #bfc4bb;
   --lcd-ink: #181b17;
-  --lcd-ink-2: #222621;
-  --lcd-muted: #333831;
-  --lcd-muted-2: #3a4038;
+  --lcd-ink-2: #20241e;
+  --lcd-muted: #30352e;
+  --lcd-muted-2: #363b34;
   --lcd-on-accent: #d2d7ce;
   --lcd-hair: rgba(24, 27, 23, 0.24);
   --lcd-hair-strong: rgba(24, 27, 23, 0.5);
@@ -212,7 +212,7 @@
   --lcd-accent-soft: rgba(24, 27, 23, 0.12);
   --lcd-parallax-color: rgba(24, 27, 23, 0.2);
   --lcd-matrix-line: rgba(24, 27, 23, 0.09);
-  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.28);
+  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.18);
   --lcd-polarizer-edge: rgba(24, 27, 23, 0.09);
   --lcd-pop-shadow: 2px 2px 0 rgba(24, 27, 23, 0.3);
   --lcd-modal-shadow: 3px 3px 0 rgba(24, 27, 23, 0.34);
@@ -239,9 +239,9 @@
   --lcd-panel-2: #68ccc0;
   --lcd-reader: #5cc2b6;
   --lcd-ink: #0a2622;
-  --lcd-ink-2: #0e312c;
-  --lcd-muted: #133f39;
-  --lcd-muted-2: #133f39;
+  --lcd-ink-2: #0d2d29;
+  --lcd-muted: #0e3430;
+  --lcd-muted-2: #0f3631;
   --lcd-on-accent: #7addd1;
   --lcd-hair: rgba(10, 38, 34, 0.28);
   --lcd-hair-strong: rgba(10, 38, 34, 0.56);
@@ -251,7 +251,7 @@
   --lcd-accent-soft: rgba(10, 38, 34, 0.15);
   --lcd-parallax-color: rgba(10, 38, 34, 0.24);
   --lcd-matrix-line: rgba(10, 38, 34, 0.11);
-  --lcd-polarizer-highlight: rgba(210, 255, 248, 0.26);
+  --lcd-polarizer-highlight: rgba(210, 255, 248, 0.16);
   --lcd-polarizer-edge: rgba(10, 38, 34, 0.14);
   --lcd-pop-shadow: 2px 2px 0 rgba(10, 38, 34, 0.38);
   --lcd-modal-shadow: 3px 3px 0 rgba(10, 38, 34, 0.42);
@@ -360,6 +360,7 @@
   color: var(--lcd-on-accent);
   border-color: var(--lcd-ink);
   text-shadow: none;
+  box-shadow: none;
 }
 
 :root[data-lcd="on"] .sb-item.active .sb-ico,
@@ -561,23 +562,16 @@
   opacity: var(--lcd-matrix-opacity);
 }
 
-/* Subtle diagonal polarizer specular highlight & edge vignette */
+/* Subtle diagonal polarizer specular highlight & edge vignette.
+   A single diagonal gradient avoids stacking two highlights in the corners. */
 .lcd-layer-polarizer {
-  background:
-    linear-gradient(
-      128deg,
-      var(--lcd-polarizer-highlight) 0%,
-      transparent 36%,
-      transparent 66%,
-      var(--lcd-polarizer-edge) 100%
-    ),
-    linear-gradient(
-      180deg,
-      var(--lcd-polarizer-highlight) 0%,
-      transparent 8%,
-      transparent 92%,
-      var(--lcd-polarizer-edge) 100%
-    );
+  background: linear-gradient(
+    128deg,
+    var(--lcd-polarizer-highlight) 0%,
+    transparent 36%,
+    transparent 66%,
+    var(--lcd-polarizer-edge) 100%
+  );
   opacity: var(--lcd-polarizer-opacity);
 }
 

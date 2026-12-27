@@ -23,13 +23,15 @@ import {
   contrastRatio,
   parseColor,
   parseCustomProps,
+  type Rgba,
+  stripCssComments,
 } from "./test/cssContrast";
 
 const lcdCss = readFileSync("src/reflectiveLcd.css", "utf8");
 const themePresetsCss = readFileSync("src/themePresets.css", "utf8");
 
 function extractLcdBlock(panel?: ReflectiveLcdPanel): string {
-  const clean = lcdCss.replace(/\/\*[\s\S]*?\*\//g, "");
+  const clean = stripCssComments(lcdCss);
   const selectorNeedle = panel
     ? `:root[data-palette="paper"][data-lcd="on"][data-lcd-panel="${panel}"]`
     : ':root[data-palette="paper"][data-lcd="on"]';
@@ -40,6 +42,10 @@ function extractLcdBlock(panel?: ReflectiveLcdPanel): string {
   const closeBrace = clean.indexOf("}", openBrace);
   if (closeBrace < 0) return "";
   return clean.slice(openBrace + 1, closeBrace);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 describe("reflectiveLcd state, persistence, mutual exclusion, contrast, and tokens", () => {
@@ -184,6 +190,116 @@ describe("reflectiveLcd state, persistence, mutual exclusion, contrast, and toke
         invertedRatio,
         `${panel} --lcd-on-accent on --lcd-ink: ${invertedRatio.toFixed(2)}:1 < 4.5:1`,
       ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("keeps WCAG 2.2 AA contrast under the worst-case composited LCD overlays", () => {
+    const baseTokens = parseCustomProps(extractLcdBlock());
+    const matrixOpacity = Number(baseTokens["--lcd-matrix-opacity"]);
+    const polarizerOpacity = Number(baseTokens["--lcd-polarizer-opacity"]);
+    expect(Number.isFinite(matrixOpacity)).toBe(true);
+    expect(Number.isFinite(polarizerOpacity)).toBe(true);
+
+    for (const panel of REFLECTIVE_LCD_PANELS) {
+      const tokens = {
+        ...baseTokens,
+        ...parseCustomProps(extractLcdBlock(panel)),
+      };
+      const matrixLine = parseColor(tokens["--lcd-matrix-line"]);
+      const matrixAlpha = (1 - (1 - matrixLine.a) ** 2) * matrixOpacity;
+      const highlight = parseColor(tokens["--lcd-polarizer-highlight"]);
+      const edge = parseColor(tokens["--lcd-polarizer-edge"]);
+      const polarizerLayers: Array<{ name: string; color: Rgba }> = [
+        {
+          name: "highlight",
+          color: { ...highlight, a: highlight.a * polarizerOpacity },
+        },
+        { name: "edge", color: { ...edge, a: edge.a * polarizerOpacity } },
+      ];
+      const compositeOverlays = (base: Rgba, polarizer: Rgba): Rgba => {
+        const withMatrix = compositeOver(
+          { ...matrixLine, a: matrixAlpha },
+          base,
+        );
+        return compositeOver(polarizer, withMatrix);
+      };
+
+      const surfaces = ["--lcd-paper", "--lcd-panel", "--lcd-panel-2"] as const;
+      const textTokens = [
+        "--lcd-ink",
+        "--lcd-ink-2",
+        "--lcd-muted",
+        "--lcd-muted-2",
+      ] as const;
+
+      for (const { name, color } of polarizerLayers) {
+        for (const surface of surfaces) {
+          const bg = compositeOverlays(parseColor(tokens[surface]), color);
+          for (const fg of textTokens) {
+            const compositedFg = compositeOverlays(
+              parseColor(tokens[fg]),
+              color,
+            );
+            const ratio = contrastRatio(compositedFg, bg);
+            expect(
+              ratio,
+              `${panel} ${fg} on ${surface} under ${name}: ${ratio.toFixed(2)}:1 < 4.5:1`,
+            ).toBeGreaterThanOrEqual(4.5);
+          }
+          const border = compositeOverlays(
+            compositeOver(
+              parseColor(tokens["--lcd-control-border"]),
+              parseColor(tokens[surface]),
+            ),
+            color,
+          );
+          const borderRatio = contrastRatio(border, bg);
+          expect(
+            borderRatio,
+            `${panel} --lcd-control-border on ${surface} under ${name}: ${borderRatio.toFixed(2)}:1 < 3.0:1`,
+          ).toBeGreaterThanOrEqual(3.0);
+        }
+
+        const invertedBg = compositeOverlays(
+          parseColor(tokens["--lcd-ink"]),
+          color,
+        );
+        const invertedFg = compositeOverlays(
+          parseColor(tokens["--lcd-on-accent"]),
+          color,
+        );
+        const invertedRatio = contrastRatio(invertedFg, invertedBg);
+        expect(
+          invertedRatio,
+          `${panel} --lcd-on-accent on --lcd-ink under ${name}: ${invertedRatio.toFixed(2)}:1 < 4.5:1`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it("applies the base and all 3 LCD panel token rules to every palette preset", () => {
+    const clean = stripCssComments(lcdCss);
+    const palettes = [
+      "paper",
+      "frost",
+      "contrast",
+      "ink-workbench",
+      "frosted-bento",
+      "broadsheet-print",
+      "botanical-study",
+      "obsidian-nocturne",
+    ];
+    for (const palette of palettes) {
+      const baseSelector = `:root[data-palette="${palette}"][data-lcd="on"]`;
+      expect(clean).toMatch(
+        new RegExp(`${escapeRegExp(baseSelector)}\\s*[,{]`),
+      );
+      for (const panel of REFLECTIVE_LCD_PANELS) {
+        const panelSelector = `${baseSelector}[data-lcd-panel="${panel}"]`;
+        expect(clean).toMatch(
+          new RegExp(`${escapeRegExp(panelSelector)}\\s*[,{]`),
+        );
+      }
     }
   });
 
