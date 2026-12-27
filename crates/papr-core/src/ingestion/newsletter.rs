@@ -300,15 +300,29 @@ fn collect_cid_inline_images(msg: &mail_parser::Message<'_>) -> HashMap<String, 
     images
 }
 
+/// Strip an ASCII suffix case-insensitively without slicing through a
+/// multi-byte UTF-8 character.
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let suffix_bytes = suffix.as_bytes();
+    if bytes.len() >= suffix_bytes.len()
+        && bytes[bytes.len() - suffix_bytes.len()..].eq_ignore_ascii_case(suffix_bytes)
+    {
+        Some(&s[..bytes.len() - suffix_bytes.len()])
+    } else {
+        None
+    }
+}
+
 /// Parse a numeric pixel dimension such as `"0"`, `"1"`, `"0px"`, `"1px"`.
 /// Rejects percentages and non-numeric values like `"auto"`.
 fn parse_px_dimension(raw: &str) -> Option<f32> {
     let mut s = raw.trim();
-    if s.len() >= 10 && s[s.len() - 10..].eq_ignore_ascii_case("!important") {
-        s = s[..s.len() - 10].trim();
+    if let Some(stripped) = strip_ascii_suffix_ci(s, "!important") {
+        s = stripped.trim();
     }
-    if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
-        s = s[..s.len() - 2].trim();
+    if let Some(stripped) = strip_ascii_suffix_ci(s, "px") {
+        s = stripped.trim();
     }
     s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
 }
@@ -329,8 +343,8 @@ fn has_hidden_inline_style(style: &str) -> bool {
         };
         let prop = prop_raw.trim().to_ascii_lowercase();
         let mut val = val_raw.trim();
-        if val.len() >= 10 && val[val.len() - 10..].eq_ignore_ascii_case("!important") {
-            val = val[..val.len() - 10].trim();
+        if let Some(stripped) = strip_ascii_suffix_ci(val, "!important") {
+            val = stripped.trim();
         }
         match prop.as_str() {
             "display" if val.eq_ignore_ascii_case("none") => return true,
@@ -396,7 +410,8 @@ fn preprocess_newsletter_html(
 
             if let Some(src_val) = src.as_deref() {
                 let trimmed = src_val.trim();
-                if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cid:") {
+                let bytes = trimmed.as_bytes();
+                if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"cid:") {
                     let target = &trimmed[4..];
                     let norm = normalize_cid(target);
                     let resolved = cid_map.get(&norm).map(|u| (norm, u)).or_else(|| {
@@ -1095,5 +1110,28 @@ Content-Type: text/html; charset=utf-8\r\n\
         // 4. Plain email without headers or links yields None.
         let p4 = email_to_article(PLAIN).expect("parse plain");
         assert_eq!(p4.article.url, None);
+    }
+
+    #[test]
+    fn non_ascii_image_attributes_do_not_panic() {
+        assert_eq!(parse_px_dimension("a€€€é"), None);
+        assert_eq!(parse_px_dimension("1px"), Some(1.0));
+        assert_eq!(parse_px_dimension("0PX !important"), Some(0.0));
+        assert!(!has_hidden_inline_style("width: a€€€é"));
+        assert!(has_hidden_inline_style("width: 1px !important"));
+
+        let raw = "From: News <n@example.com>\r\n\
+Subject: Unicode attrs\r\n\
+Message-ID: <unicode-attrs@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body>\
+<img src=\"€é€é\" width=\"a€€€é\" alt=\"unicode-src\">\
+<img src=\"cid:€é€é\" alt=\"unicode-cid\">\
+</body></html>\r\n";
+        let parsed = email_to_article(raw.as_bytes()).expect("should parse");
+        let html = parsed.article.content_html.as_deref().unwrap();
+        assert!(!html.contains("unicode-cid"));
     }
 }

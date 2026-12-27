@@ -877,13 +877,15 @@ fn redact_encoded_matches(
         }
         let val_start = m.end();
         let after = &input[val_start..];
-        let token_start = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("bearer%20") {
-            val_start + 9
-        } else if after.len() >= 8 && after[..8].eq_ignore_ascii_case("basic%20") {
-            val_start + 8
-        } else {
-            val_start
-        };
+        let after_bytes = after.as_bytes();
+        let token_start =
+            if after_bytes.len() >= 9 && after_bytes[..9].eq_ignore_ascii_case(b"bearer%20") {
+                val_start + 9
+            } else if after_bytes.len() >= 8 && after_bytes[..8].eq_ignore_ascii_case(b"basic%20") {
+                val_start + 8
+            } else {
+                val_start
+            };
         let val_end = find_encoded_value_end(input, token_start);
         if val_end == val_start {
             continue;
