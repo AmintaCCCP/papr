@@ -14,7 +14,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useEinkMode } from "../einkMode";
+import { type EinkAmbientPreset, useEinkMode } from "../einkMode";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -102,6 +102,7 @@ import {
 import { checkForUpdates } from "../lib/updater";
 import { usePlayer } from "../player";
 import { usePodcastAsr } from "../podcastAsr";
+import { type ReflectiveLcdPanel, useReflectiveLcd } from "../reflectiveLcd";
 import {
   CUSTOM_CSS_MAX_BYTES,
   type OpenMode,
@@ -940,7 +941,13 @@ function AppearanceSection() {
   const resetCustomCss = useUi((s) => s.resetCustomCss);
   const resolvedMode = resolveMode(mode);
   const einkEnabled = useEinkMode((s) => s.enabled);
+  const einkAmbient = useEinkMode((s) => s.ambient);
   const setEinkEnabled = useEinkMode((s) => s.setEnabled);
+  const setEinkAmbient = useEinkMode((s) => s.setAmbient);
+  const lcdEnabled = useReflectiveLcd((s) => s.enabled);
+  const lcdPanel = useReflectiveLcd((s) => s.panel);
+  const setLcdEnabled = useReflectiveLcd((s) => s.setEnabled);
+  const activateLcdPanel = useReflectiveLcd((s) => s.activatePanel);
 
   const cssTextareaId = useId();
   const cssFileInputRef = useRef<HTMLInputElement>(null);
@@ -1058,6 +1065,190 @@ function AppearanceSection() {
             </button>
           </div>
         )}
+        {!einkEnabled && lcdEnabled && (
+          <div
+            role="status"
+            data-lcd-override-banner="true"
+            className="eink-override-banner eink-override-banner--settings"
+          >
+            <span>{t("lcd.overrideBannerSettings")}</span>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => setLcdEnabled(false)}
+            >
+              {t("lcd.turnOff")}
+            </button>
+          </div>
+        )}
+        <div className="theme-group-block" data-testid="settings-display-modes">
+          <h4 className="theme-group-heading">
+            {t("lcd.displayModesHeading")}
+          </h4>
+          <div className="display-modes-grid">
+            <div
+              className={`display-mode-card ${einkEnabled ? "is-active" : ""}`}
+            >
+              <div className="display-mode-head">
+                <div className="display-mode-title-wrap">
+                  <div className="display-mode-title-row">
+                    <span className="display-mode-title">
+                      {t("eink.popoverTitle")}
+                    </span>
+                    <span
+                      className={`display-mode-badge ${einkEnabled ? "is-on" : ""}`}
+                    >
+                      {einkEnabled ? t("eink.statusOn") : t("eink.statusOff")}
+                    </span>
+                  </div>
+                  <span className="display-mode-desc">
+                    {t("eink.popoverSubtitle")}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={einkEnabled}
+                  aria-label={t("eink.enableLabel")}
+                  className="eink-switch"
+                  onClick={() => setEinkEnabled(!einkEnabled)}
+                >
+                  <span className="eink-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="eink-presets">
+                {(
+                  [
+                    {
+                      value: "window",
+                      label: t("eink.ambientWindow"),
+                      hint: t("eink.ambientWindowHint"),
+                    },
+                    {
+                      value: "sunlight",
+                      label: t("eink.ambientSunlight"),
+                      hint: t("eink.ambientSunlightHint"),
+                    },
+                    {
+                      value: "lamp",
+                      label: t("eink.ambientLamp"),
+                      hint: t("eink.ambientLampHint"),
+                    },
+                  ] as Array<{
+                    value: EinkAmbientPreset;
+                    label: string;
+                    hint: string;
+                  }>
+                ).map((opt) => {
+                  const active = einkEnabled && einkAmbient === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      title={opt.hint}
+                      className={`eink-preset-btn ${active ? "on" : ""}`}
+                      onClick={() => {
+                        if (!einkEnabled) setEinkEnabled(true);
+                        setEinkAmbient(opt.value);
+                      }}
+                    >
+                      <span
+                        className="eink-preset-swatch"
+                        data-swatch={opt.value}
+                        aria-hidden="true"
+                      />
+                      <span>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div
+              className={`display-mode-card ${lcdEnabled ? "is-active" : ""}`}
+            >
+              <div className="display-mode-head">
+                <div className="display-mode-title-wrap">
+                  <div className="display-mode-title-row">
+                    <span className="display-mode-title">
+                      {t("lcd.sectionTitle")}
+                    </span>
+                    <span
+                      className={`display-mode-badge ${lcdEnabled ? "is-on" : ""}`}
+                    >
+                      {lcdEnabled ? t("eink.statusOn") : t("eink.statusOff")}
+                    </span>
+                  </div>
+                  <span className="display-mode-desc">
+                    {t("lcd.sectionSubtitle")}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={lcdEnabled}
+                  aria-label={t("lcd.enableLabel")}
+                  className="eink-switch"
+                  onClick={() => setLcdEnabled(!lcdEnabled)}
+                >
+                  <span className="eink-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="lcd-panel-grid">
+                {(
+                  [
+                    {
+                      value: "olive-stn",
+                      label: t("lcd.panelOlive"),
+                      code: "STN",
+                      hint: t("lcd.panelOliveHint"),
+                    },
+                    {
+                      value: "silver-fstn",
+                      label: t("lcd.panelSilver"),
+                      code: "FSTN",
+                      hint: t("lcd.panelSilverHint"),
+                    },
+                    {
+                      value: "el-backlit",
+                      label: t("lcd.panelEl"),
+                      code: "EL",
+                      hint: t("lcd.panelElHint"),
+                    },
+                  ] as Array<{
+                    value: ReflectiveLcdPanel;
+                    label: string;
+                    code: string;
+                    hint: string;
+                  }>
+                ).map((opt) => {
+                  const active = lcdEnabled && lcdPanel === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      title={opt.hint}
+                      className={`lcd-panel-btn ${active ? "on" : ""}`}
+                      onClick={() => activateLcdPanel(opt.value)}
+                    >
+                      <span
+                        className="lcd-panel-swatch"
+                        data-lcd-swatch={opt.value}
+                        aria-hidden="true"
+                      >
+                        <span className="lcd-panel-swatch-dot" />
+                      </span>
+                      <span>{opt.label}</span>
+                      <span className="lcd-panel-code">{opt.code}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
         <p className="theme-gallery-desc">
           {t("settings.appearance.paletteDesc")}
         </p>

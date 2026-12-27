@@ -2697,7 +2697,10 @@
     "warmthCool": "Cool white",
     "warmthWarm": "Warm amber",
     "monoImagesLabel": "Matte monochrome images",
-    "monoImagesHint": "Render photos and thumbnails in crisp grayscale"
+    "monoImagesHint": "Render photos and thumbnails in crisp grayscale",
+    "badgeShort": "E-Ink",
+    "statusOn": "On",
+    "statusOff": "Off"
   },
   "savedViews": {
     "sectionTitle": "Smart Views",
@@ -2878,5 +2881,24 @@
     "savedToast": "Saved \"{{title}}\" to Read Later",
     "updatedToast": "Updated \"{{title}}\" in Read Later",
     "savedBookmarkToast": "Saved \"{{title}}\" as a bookmark"
+  },
+  "lcd": {
+    "badgeShort": "LCD",
+    "displayModesHeading": "Display modes",
+    "sectionTitle": "Reflective LCD",
+    "sectionSubtitle": "Dot-matrix pixel grid & 1px optical parallax",
+    "enableLabel": "Enable Reflective LCD",
+    "enableHint": "Classic monochrome reflective liquid-crystal look",
+    "panelLabel": "LCD panel",
+    "panelOlive": "Classic Olive",
+    "panelOliveHint": "Classic olive-green reflective STN substrate (#98A488 / #1D2419)",
+    "panelSilver": "Cool Silver",
+    "panelSilverHint": "Cool silver-gray compensated FSTN substrate (#BFC4BB / #181B17)",
+    "panelEl": "EL Backlit",
+    "panelElHint": "Electroluminescent cyan-green backlit panel (#5CC2B6 / #0A2622)",
+    "overrideBannerShort": "Reflective LCD is active and overriding theme colors.",
+    "overrideBannerSettings": "Reflective LCD is currently enabled and overrides theme colors and light/dark appearance. Your selections are still saved for when Reflective LCD is turned off.",
+    "turnOff": "Turn off LCD",
+    "commandToggle": "Toggle Reflective LCD mode"
   }
 }

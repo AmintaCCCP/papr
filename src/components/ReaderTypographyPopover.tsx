@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useReflectiveLcd } from "../reflectiveLcd";
 import {
   READER_BOUNDS,
   type ReaderAlign,
@@ -36,6 +37,8 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
 
   const einkEnabled = useEinkMode((s) => s.enabled);
   const setEinkEnabled = useEinkMode((s) => s.setEnabled);
+  const lcdEnabled = useReflectiveLcd((s) => s.enabled);
+  const setLcdEnabled = useReflectiveLcd((s) => s.setEnabled);
 
   const palette = useUi((s) => s.palette);
   const mode = useUi((s) => s.mode);
@@ -131,6 +134,22 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
                 zh: "关闭墨水屏",
                 ja: "E-Ink をオフ",
               })}
+            </button>
+          </div>
+        )}
+        {!einkEnabled && lcdEnabled && (
+          <div
+            role="status"
+            data-lcd-override-banner="true"
+            className="eink-override-banner"
+          >
+            <span>{t("lcd.overrideBannerShort")}</span>
+            <button
+              type="button"
+              className="s-btn sm"
+              onClick={() => setLcdEnabled(false)}
+            >
+              {t("lcd.turnOff")}
             </button>
           </div>
         )}

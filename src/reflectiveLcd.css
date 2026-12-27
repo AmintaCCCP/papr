@@ -1,0 +1,665 @@
+/* ===== Reflective LCD Display Style (STN / FSTN / EL Backlit) =====
+   Authentic monochrome reflective liquid-crystal display mode layered cleanly
+   over any underlying theme preset without mutating user theme preferences.
+   Features:
+   - 3 classic panels: Classic Olive STN, Cool Silver FSTN, EL Backlit
+   - 3px x 3px dot-matrix pixel grid overlay (pointer-events: none)
+   - 1px x 1px liquid-crystal parallax shadow toward the reflective substrate
+   - Subtle diagonal polarizer specular reflection layer
+   - Crisp unblurred 1px borders and solid inverted capsule active states
+   - Monospace / instrument-style metadata typography */
+
+/* ============================================================================
+   0. Unconditional LCD Panel Preview Swatches
+   Available even when `data-lcd="on"` is not active so Settings and the reader
+   display-mode popover always render crisp panel swatches.
+   ============================================================================ */
+:root {
+  --lcd-swatch-olive-stn: linear-gradient(135deg, #a4b094 0%, #8b977b 100%);
+  --lcd-swatch-silver-fstn: linear-gradient(135deg, #c9cec5 0%, #b1b6ad 100%);
+  --lcd-swatch-el-backlit: linear-gradient(135deg, #6bcfc3 0%, #4cb3a7 100%);
+  --lcd-swatch-olive-ink: #1d2419;
+  --lcd-swatch-silver-ink: #181b17;
+  --lcd-swatch-el-ink: #0a2622;
+}
+
+/* ============================================================================
+   1. Base Reflective LCD Surface, Ink, Parallax & Optical Tokens
+   Default panel: Classic Olive STN (#98A488 substrate / #1D2419 LCD ink).
+   Higher selector specificity ensures Reflective LCD cleanly overrides both
+   light and dark palette presets while active.
+   ============================================================================ */
+:root[data-palette="paper"][data-lcd="on"],
+:root[data-palette="frost"][data-lcd="on"],
+:root[data-palette="contrast"][data-lcd="on"],
+:root[data-palette="ink-workbench"][data-lcd="on"],
+:root[data-palette="frosted-bento"][data-lcd="on"],
+:root[data-palette="broadsheet-print"][data-lcd="on"],
+:root[data-palette="botanical-study"][data-lcd="on"],
+:root[data-palette="obsidian-nocturne"][data-lcd="on"] {
+  color-scheme: light;
+
+  /* Classic Olive STN default */
+  --lcd-paper: #98a488;
+  --lcd-panel: #8f9b7f;
+  --lcd-panel-2: #a1ad91;
+  --lcd-reader: #98a488;
+  --lcd-ink: #1d2419;
+  --lcd-ink-2: #222a1e;
+  --lcd-muted: #283123;
+  --lcd-muted-2: #283123;
+  --lcd-on-accent: #b0bc9f;
+  --lcd-hair: rgba(29, 36, 25, 0.28);
+  --lcd-hair-strong: rgba(29, 36, 25, 0.56);
+  --lcd-control-border: rgba(29, 36, 25, 0.72);
+  --lcd-hover: rgba(29, 36, 25, 0.09);
+  --lcd-selected: rgba(29, 36, 25, 0.16);
+  --lcd-accent-soft: rgba(29, 36, 25, 0.14);
+
+  /* Optical physics tokens */
+  --lcd-parallax-color: rgba(29, 36, 25, 0.22);
+  --lcd-parallax-shadow: 1px 1px 0 var(--lcd-parallax-color);
+  --lcd-parallax-drop: drop-shadow(1px 1px 0 var(--lcd-parallax-color));
+  --lcd-matrix-line: rgba(29, 36, 25, 0.1);
+  --lcd-matrix-opacity: 0.72;
+  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.22);
+  --lcd-polarizer-edge: rgba(29, 36, 25, 0.1);
+  --lcd-polarizer-opacity: 0.78;
+  --lcd-pop-shadow: 2px 2px 0 rgba(29, 36, 25, 0.34);
+  --lcd-modal-shadow: 3px 3px 0 rgba(29, 36, 25, 0.38);
+
+  /* Map onto shared Papr semantic design tokens */
+  --paper: var(--lcd-paper);
+  --panel: var(--lcd-panel);
+  --panel-2: var(--lcd-panel-2);
+  --reader: var(--lcd-reader);
+  --resize-backing: var(--lcd-reader);
+
+  /* Override curated preset private surface tokens so every preset flattens */
+  --wb-card: var(--lcd-panel-2);
+  --wb-sheet: var(--lcd-reader);
+  --wb-card-border: var(--lcd-hair-strong);
+  --wb-card-border-active: var(--lcd-ink);
+  --wb-card-active-bg: var(--lcd-panel);
+  --wb-sheet-shadow: none;
+  --bento-glass: var(--lcd-panel);
+  --bento-border: var(--lcd-hair-strong);
+  --bento-shadow: none;
+  --bento-card-glow: none;
+  --bento-quote-bg: var(--lcd-panel);
+  --nocturne-card: var(--lcd-panel-2);
+  --nocturne-specular: transparent;
+  --nocturne-quote-bg: var(--lcd-hover);
+  --botanical-quote-bg: var(--lcd-hover);
+  --botanical-quote-border: var(--lcd-hair-strong);
+
+  --ink: var(--lcd-ink);
+  --ink-2: var(--lcd-ink-2);
+  --muted: var(--lcd-muted);
+  --muted-2: var(--lcd-muted-2);
+
+  --hair: var(--lcd-hair);
+  --hair-strong: var(--lcd-hair-strong);
+  --control-border: var(--lcd-control-border);
+  --scrollbar-thumb: rgba(29, 36, 25, 0.32);
+  --scrollbar-thumb-hover: rgba(29, 36, 25, 0.56);
+  --hover: var(--lcd-hover);
+  --selected: var(--lcd-selected);
+
+  --on-accent: var(--lcd-on-accent);
+  --on-solid: var(--lcd-on-accent);
+  --favicon-surface: var(--lcd-panel-2);
+
+  /* Monochrome LCD semantic status tokens */
+  --danger: var(--lcd-ink);
+  --danger-soft: var(--lcd-hover);
+  --danger-line: var(--lcd-hair-strong);
+  --danger-solid: var(--lcd-ink);
+  --success: var(--lcd-ink);
+  --success-soft: var(--lcd-hover);
+  --warn: var(--lcd-ink-2);
+  --toast-alert: var(--lcd-panel-2);
+
+  --hl-yellow-bg: rgba(29, 36, 25, 0.16);
+  --hl-green-bg: rgba(29, 36, 25, 0.14);
+  --hl-blue-bg: rgba(29, 36, 25, 0.18);
+  --hl-pink-bg: rgba(29, 36, 25, 0.15);
+  --hl-purple-bg: rgba(29, 36, 25, 0.19);
+
+  /* Zero blurred shadows — only crisp 0-blur pixel offset shadows */
+  --shadow-raise: none;
+  --shadow-pop: var(--lcd-pop-shadow);
+  --shadow-modal: var(--lcd-modal-shadow);
+  --shadow-ring: 0 0 0 1px var(--lcd-ink);
+  --seg-bg: var(--lcd-panel);
+  --seg-active-bg: var(--lcd-ink);
+  --seg-active-shadow: none;
+
+  /* Crisp monochrome LCD syntax highlighting */
+  --hljs-comment: var(--lcd-muted);
+  --hljs-keyword: var(--lcd-ink);
+  --hljs-string: var(--lcd-ink-2);
+  --hljs-number: var(--lcd-ink);
+  --hljs-title: var(--lcd-ink);
+  --hljs-attr: var(--lcd-ink-2);
+  --hljs-builtin: var(--lcd-ink);
+  --hljs-meta: var(--lcd-muted);
+  --hljs-addition: var(--lcd-ink);
+  --hljs-addition-bg: var(--lcd-hover);
+  --hljs-deletion: var(--lcd-ink);
+  --hljs-deletion-bg: var(--lcd-selected);
+}
+
+/* ============================================================================
+   2. Three Classic Reflective LCD Panel Presets
+   ============================================================================ */
+
+/* Panel 1: Classic Olive STN (#98A488 / #1D2419) */
+:root[data-palette="paper"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="frost"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="contrast"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="ink-workbench"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="frosted-bento"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="broadsheet-print"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="botanical-study"][data-lcd="on"][data-lcd-panel="olive-stn"],
+:root[data-palette="obsidian-nocturne"][data-lcd="on"][data-lcd-panel="olive-stn"] {
+  --lcd-paper: #98a488;
+  --lcd-panel: #8f9b7f;
+  --lcd-panel-2: #a1ad91;
+  --lcd-reader: #98a488;
+  --lcd-ink: #1d2419;
+  --lcd-ink-2: #222a1e;
+  --lcd-muted: #283123;
+  --lcd-muted-2: #283123;
+  --lcd-on-accent: #b0bc9f;
+  --lcd-hair: rgba(29, 36, 25, 0.28);
+  --lcd-hair-strong: rgba(29, 36, 25, 0.56);
+  --lcd-control-border: rgba(29, 36, 25, 0.72);
+  --lcd-hover: rgba(29, 36, 25, 0.09);
+  --lcd-selected: rgba(29, 36, 25, 0.16);
+  --lcd-accent-soft: rgba(29, 36, 25, 0.14);
+  --lcd-parallax-color: rgba(29, 36, 25, 0.22);
+  --lcd-matrix-line: rgba(29, 36, 25, 0.1);
+  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.22);
+  --lcd-polarizer-edge: rgba(29, 36, 25, 0.1);
+  --lcd-pop-shadow: 2px 2px 0 rgba(29, 36, 25, 0.34);
+  --lcd-modal-shadow: 3px 3px 0 rgba(29, 36, 25, 0.38);
+}
+
+/* Panel 2: Cool Silver FSTN (#BFC4BB / #181B17) */
+:root[data-palette="paper"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="frost"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="contrast"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="ink-workbench"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="frosted-bento"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="broadsheet-print"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="botanical-study"][data-lcd="on"][data-lcd-panel="silver-fstn"],
+:root[data-palette="obsidian-nocturne"][data-lcd="on"][data-lcd-panel="silver-fstn"] {
+  --lcd-paper: #bfc4bb;
+  --lcd-panel: #b4b9b0;
+  --lcd-panel-2: #c8cdc4;
+  --lcd-reader: #bfc4bb;
+  --lcd-ink: #181b17;
+  --lcd-ink-2: #222621;
+  --lcd-muted: #333831;
+  --lcd-muted-2: #3a4038;
+  --lcd-on-accent: #d2d7ce;
+  --lcd-hair: rgba(24, 27, 23, 0.24);
+  --lcd-hair-strong: rgba(24, 27, 23, 0.5);
+  --lcd-control-border: rgba(24, 27, 23, 0.68);
+  --lcd-hover: rgba(24, 27, 23, 0.08);
+  --lcd-selected: rgba(24, 27, 23, 0.14);
+  --lcd-accent-soft: rgba(24, 27, 23, 0.12);
+  --lcd-parallax-color: rgba(24, 27, 23, 0.2);
+  --lcd-matrix-line: rgba(24, 27, 23, 0.09);
+  --lcd-polarizer-highlight: rgba(255, 255, 255, 0.28);
+  --lcd-polarizer-edge: rgba(24, 27, 23, 0.09);
+  --lcd-pop-shadow: 2px 2px 0 rgba(24, 27, 23, 0.3);
+  --lcd-modal-shadow: 3px 3px 0 rgba(24, 27, 23, 0.34);
+  --scrollbar-thumb: rgba(24, 27, 23, 0.3);
+  --scrollbar-thumb-hover: rgba(24, 27, 23, 0.52);
+  --hl-yellow-bg: rgba(24, 27, 23, 0.14);
+  --hl-green-bg: rgba(24, 27, 23, 0.12);
+  --hl-blue-bg: rgba(24, 27, 23, 0.16);
+  --hl-pink-bg: rgba(24, 27, 23, 0.13);
+  --hl-purple-bg: rgba(24, 27, 23, 0.17);
+}
+
+/* Panel 3: EL Backlit (#5CC2B6 / #0A2622) */
+:root[data-palette="paper"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="frost"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="contrast"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="ink-workbench"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="frosted-bento"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="broadsheet-print"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="botanical-study"][data-lcd="on"][data-lcd-panel="el-backlit"],
+:root[data-palette="obsidian-nocturne"][data-lcd="on"][data-lcd-panel="el-backlit"] {
+  --lcd-paper: #5cc2b6;
+  --lcd-panel: #51b7ab;
+  --lcd-panel-2: #68ccc0;
+  --lcd-reader: #5cc2b6;
+  --lcd-ink: #0a2622;
+  --lcd-ink-2: #0e312c;
+  --lcd-muted: #133f39;
+  --lcd-muted-2: #133f39;
+  --lcd-on-accent: #7addd1;
+  --lcd-hair: rgba(10, 38, 34, 0.28);
+  --lcd-hair-strong: rgba(10, 38, 34, 0.56);
+  --lcd-control-border: rgba(10, 38, 34, 0.72);
+  --lcd-hover: rgba(10, 38, 34, 0.1);
+  --lcd-selected: rgba(10, 38, 34, 0.18);
+  --lcd-accent-soft: rgba(10, 38, 34, 0.15);
+  --lcd-parallax-color: rgba(10, 38, 34, 0.24);
+  --lcd-matrix-line: rgba(10, 38, 34, 0.11);
+  --lcd-polarizer-highlight: rgba(210, 255, 248, 0.26);
+  --lcd-polarizer-edge: rgba(10, 38, 34, 0.14);
+  --lcd-pop-shadow: 2px 2px 0 rgba(10, 38, 34, 0.38);
+  --lcd-modal-shadow: 3px 3px 0 rgba(10, 38, 34, 0.42);
+  --scrollbar-thumb: rgba(10, 38, 34, 0.34);
+  --scrollbar-thumb-hover: rgba(10, 38, 34, 0.58);
+  --hl-yellow-bg: rgba(10, 38, 34, 0.16);
+  --hl-green-bg: rgba(10, 38, 34, 0.14);
+  --hl-blue-bg: rgba(10, 38, 34, 0.18);
+  --hl-pink-bg: rgba(10, 38, 34, 0.15);
+  --hl-purple-bg: rgba(10, 38, 34, 0.19);
+}
+
+/* ============================================================================
+   3. Reflective LCD Structural, Parallax & Crisp Capsule Overrides
+   ============================================================================ */
+:root[data-lcd="on"] body,
+:root[data-lcd="on"] .app {
+  --accent: var(--lcd-ink);
+  --accent-soft: var(--lcd-accent-soft);
+  --accent-ink: var(--lcd-ink);
+  background: var(--lcd-paper);
+  color: var(--lcd-ink);
+  text-shadow: var(--lcd-parallax-shadow);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Eliminate all frosted glass / blurred shadows */
+:root[data-lcd="on"] .sidebar,
+:root[data-lcd="on"] .list,
+:root[data-lcd="on"] .reader,
+:root[data-lcd="on"] .article,
+:root[data-lcd="on"] .art,
+:root[data-lcd="on"] .sb-item,
+:root[data-lcd="on"] .briefing-view,
+:root[data-lcd="on"] .highlights-pane,
+:root[data-lcd="on"] .welcome-canvas,
+:root[data-lcd="on"] .ai-chat,
+:root[data-lcd="on"] .reader-typo-pop,
+:root[data-lcd="on"] .eink-pop,
+:root[data-lcd="on"] .modal,
+:root[data-lcd="on"] .cp,
+:root[data-lcd="on"] .menu,
+:root[data-lcd="on"] .toast,
+:root[data-lcd="on"] .player-bar {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root[data-lcd="on"] .sidebar,
+:root[data-lcd="on"] .list,
+:root[data-lcd="on"] .reader,
+:root[data-lcd="on"] .article,
+:root[data-lcd="on"] .art,
+:root[data-lcd="on"] .sb-item,
+:root[data-lcd="on"] .briefing-view,
+:root[data-lcd="on"] .highlights-pane,
+:root[data-lcd="on"] .welcome-canvas,
+:root[data-lcd="on"] .ai-chat {
+  box-shadow: none;
+}
+
+/* Crisp 1px structural borders with 1px parallax highlight */
+:root[data-lcd="on"] .sidebar,
+:root[data-lcd="on"] .list {
+  border-right: 1px solid var(--lcd-hair-strong);
+}
+
+:root[data-lcd="on"] .reader-tb,
+:root[data-lcd="on"] .list-header {
+  border-bottom: 1px solid var(--lcd-hair-strong);
+}
+
+/* 1px x 1px LCD parallax shadow on icons */
+:root[data-lcd="on"] .tb-btn svg,
+:root[data-lcd="on"] .sb-ico svg,
+:root[data-lcd="on"] .icon-btn svg {
+  filter: var(--lcd-parallax-drop);
+}
+
+/* Hard-edged cards & solid inverted capsule active states */
+:root[data-lcd="on"] .art {
+  background: var(--lcd-paper);
+  border: 1px solid var(--lcd-hair);
+  border-radius: var(--radius-xs);
+}
+
+:root[data-lcd="on"] .art:hover {
+  background: var(--lcd-hover);
+  border-color: var(--lcd-hair-strong);
+}
+
+:root[data-lcd="on"] .sb-item {
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+}
+
+:root[data-lcd="on"] .sb-item:hover {
+  background: var(--lcd-hover);
+  border-color: var(--lcd-hair);
+}
+
+/* High-contrast solid inverted capsule selection state */
+:root[data-lcd="on"] .sb-item.active,
+:root[data-lcd="on"] .art.active {
+  background: var(--lcd-ink);
+  color: var(--lcd-on-accent);
+  border-color: var(--lcd-ink);
+  text-shadow: none;
+}
+
+:root[data-lcd="on"] .sb-item.active .sb-ico,
+:root[data-lcd="on"] .sb-item.active .sb-count,
+:root[data-lcd="on"] .sb-item.active .sb-label,
+:root[data-lcd="on"] .art.active,
+:root[data-lcd="on"] .art.active .art-title,
+:root[data-lcd="on"] .art.active .art-meta,
+:root[data-lcd="on"] .art.active .art-feed,
+:root[data-lcd="on"] .art.active .art-time,
+:root[data-lcd="on"] .art.active .art-snip,
+:root[data-lcd="on"] .art.active .art-snippet,
+:root[data-lcd="on"] .art.active .art-excerpt,
+:root[data-lcd="on"] .art.active .art-star,
+:root[data-lcd="on"] .art.active svg {
+  color: var(--lcd-on-accent);
+  text-shadow: none;
+}
+
+:root[data-lcd="on"] .sb-item.active .sb-ico svg,
+:root[data-lcd="on"] .art.active svg {
+  filter: none;
+}
+
+:root[data-lcd="on"] .tb-btn {
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+}
+
+:root[data-lcd="on"] .tb-btn:hover {
+  border-color: var(--lcd-hair-strong);
+  background: var(--lcd-hover);
+}
+
+:root[data-lcd="on"] .tb-btn.on {
+  background: var(--lcd-ink);
+  color: var(--lcd-on-accent);
+  border-color: var(--lcd-ink);
+  text-shadow: none;
+}
+
+:root[data-lcd="on"] .tb-btn.on svg {
+  filter: none;
+}
+
+/* Inverted capsule active items in segmented controls */
+:root[data-lcd="on"] .s-seg button.on,
+:root[data-lcd="on"] .seg-btn.active,
+:root[data-lcd="on"] .tr-seg button.on,
+:root[data-lcd="on"] .podcast-view-seg button.on,
+:root[data-lcd="on"] .briefing-pill.active,
+:root[data-lcd="on"] .cp-mode-tab.on,
+:root[data-lcd="on"] .eink-preset-btn.on,
+:root[data-lcd="on"] .lcd-panel-btn.on {
+  background: var(--lcd-ink);
+  color: var(--lcd-on-accent);
+  border-color: var(--lcd-ink);
+  text-shadow: none;
+}
+
+/* Crisp popovers, menus, modals with 0-blur pixel offset shadow */
+:root[data-lcd="on"] .reader-typo-pop,
+:root[data-lcd="on"] .eink-pop,
+:root[data-lcd="on"] .menu,
+:root[data-lcd="on"] .toast {
+  background: var(--lcd-panel-2);
+  border: 1px solid var(--lcd-ink);
+  border-radius: var(--radius-xs);
+  box-shadow: var(--lcd-pop-shadow);
+}
+
+:root[data-lcd="on"] .modal,
+:root[data-lcd="on"] .cp,
+:root[data-lcd="on"] .settings-window {
+  background: var(--lcd-panel-2);
+  border: 1px solid var(--lcd-ink);
+  border-radius: var(--radius-xs);
+  box-shadow: var(--lcd-modal-shadow);
+}
+
+/* Reader body & semantic elements */
+:root[data-lcd="on"] .article-title,
+:root[data-lcd="on"] .article-body {
+  color: var(--lcd-ink);
+  text-shadow: var(--lcd-parallax-shadow);
+}
+
+:root[data-lcd="on"] .article-body a {
+  color: var(--lcd-ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+:root[data-lcd="on"] .article-body blockquote {
+  border-left: 2px solid var(--lcd-ink);
+  background: var(--lcd-hover);
+  color: var(--lcd-ink-2);
+  box-shadow: none;
+}
+
+:root[data-lcd="on"] .article-body pre,
+:root[data-lcd="on"] .article-body code {
+  background: var(--lcd-panel);
+  border: 1px solid var(--lcd-hair-strong);
+  border-radius: var(--radius-xs);
+  color: var(--lcd-ink);
+}
+
+:root[data-lcd="on"] .article-body pre code {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+}
+
+/* Monochrome LCD tone for images & thumbnails */
+:root[data-lcd="on"] .article-body img,
+:root[data-lcd="on"] .article-body video,
+:root[data-lcd="on"] .art-thumb,
+:root[data-lcd="on"] .art-thumb img,
+:root[data-lcd="on"] .feed-avatar img {
+  filter: grayscale(100%) contrast(1.12);
+  mix-blend-mode: multiply;
+}
+
+:root[data-lcd="on"] .article-body img {
+  border: 1px solid var(--lcd-hair-strong);
+}
+
+:root[data-lcd="on"] button:focus-visible,
+:root[data-lcd="on"] input:focus-visible,
+:root[data-lcd="on"] [tabindex]:focus-visible {
+  outline: 2px solid var(--lcd-ink);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   4. Monospace / Instrument-Style Metadata Typography
+   Dates, sources, counts, badges, status indicators use crisp tabular mono
+   while keeping article prose comfortable and legible.
+   ============================================================================ */
+:root[data-lcd="on"] .sb-count,
+:root[data-lcd="on"] .sb-section-label,
+:root[data-lcd="on"] .list-count,
+:root[data-lcd="on"] .art-meta,
+:root[data-lcd="on"] .art-feed,
+:root[data-lcd="on"] .art-time,
+:root[data-lcd="on"] .article-meta,
+:root[data-lcd="on"] .article-byline,
+:root[data-lcd="on"] .tb-eink-badge,
+:root[data-lcd="on"] .display-mode-badge,
+:root[data-lcd="on"] .lcd-panel-code,
+:root[data-lcd="on"] .eink-val,
+:root[data-lcd="on"] .eink-pop-subtitle {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+/* ============================================================================
+   5. Global Non-Interactive Reflective LCD Optical Overlay
+   - 3px x 3px dot-matrix pixel grid
+   - Subtle diagonal polarizer specular reflection
+   ============================================================================ */
+.lcd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+
+.lcd-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* 3px x 3px dot-matrix pixel grid */
+.lcd-layer-matrix {
+  background-image:
+    repeating-linear-gradient(
+      to right,
+      var(--lcd-matrix-line) 0,
+      var(--lcd-matrix-line) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    repeating-linear-gradient(
+      to bottom,
+      var(--lcd-matrix-line) 0,
+      var(--lcd-matrix-line) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+  background-size: 3px 3px;
+  opacity: var(--lcd-matrix-opacity);
+}
+
+/* Subtle diagonal polarizer specular highlight & edge vignette */
+.lcd-layer-polarizer {
+  background:
+    linear-gradient(
+      128deg,
+      var(--lcd-polarizer-highlight) 0%,
+      transparent 36%,
+      transparent 66%,
+      var(--lcd-polarizer-edge) 100%
+    ),
+    linear-gradient(
+      180deg,
+      var(--lcd-polarizer-highlight) 0%,
+      transparent 8%,
+      transparent 92%,
+      var(--lcd-polarizer-edge) 100%
+    );
+  opacity: var(--lcd-polarizer-opacity);
+}
+
+/* ============================================================================
+   6. Reflective LCD Panel Selector Buttons (Popover & Settings)
+   ============================================================================ */
+.lcd-panel-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.lcd-panel-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: center;
+  transition:
+    border-color 0.12s ease,
+    background 0.12s ease;
+}
+
+.lcd-panel-btn:hover {
+  border-color: var(--ink);
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.lcd-panel-btn.on {
+  border-color: var(--ink);
+  background: var(--selected);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.lcd-panel-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.lcd-panel-swatch {
+  width: 32px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--hair-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--lcd-swatch-bg);
+}
+
+.lcd-panel-swatch-dot {
+  width: 10px;
+  height: 4px;
+  border-radius: 1px;
+  background: var(--lcd-swatch-ink);
+}
+
+.lcd-panel-swatch[data-lcd-swatch="olive-stn"] {
+  --lcd-swatch-bg: var(--lcd-swatch-olive-stn);
+  --lcd-swatch-ink: var(--lcd-swatch-olive-ink);
+}
+
+.lcd-panel-swatch[data-lcd-swatch="silver-fstn"] {
+  --lcd-swatch-bg: var(--lcd-swatch-silver-fstn);
+  --lcd-swatch-ink: var(--lcd-swatch-silver-ink);
+}
+
+.lcd-panel-swatch[data-lcd-swatch="el-backlit"] {
+  --lcd-swatch-bg: var(--lcd-swatch-el-backlit);
+  --lcd-swatch-ink: var(--lcd-swatch-el-ink);
+}
+
+.lcd-panel-code {
+  font-size: 10px;
+  opacity: 0.82;
+}

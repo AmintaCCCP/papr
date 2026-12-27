@@ -100,13 +100,16 @@ export function computeEinkOpticalVars(state: EinkState): EinkOpticalVars {
   const coolOpacity = Number((coolRatio * 0.085 * brightnessFactor).toFixed(3));
   const warmOpacity = Number((warmRatio * 0.22 * brightnessFactor).toFixed(3));
 
-  // Subtle electrophoretic microcapsule paper grain intensity per ambient preset.
+  // Tactile electrophoretic microcapsule paper grain intensity per ambient preset.
+  // Calibrated with the SVG feComponentTransfer contrast curve so fine paper
+  // texture is distinctly perceptible on 1440x900+ displays while preserving
+  // razor-sharp carbon ink text and WCAG AA contrast.
   const baseGrain =
     state.ambient === "sunlight"
-      ? 0.048
+      ? 0.115
       : state.ambient === "lamp"
-        ? 0.056
-        : 0.052;
+        ? 0.14
+        : 0.125;
 
   return {
     "--eink-frontlight-brightness": `${brightness}%`,
@@ -199,8 +202,28 @@ function extractState(s: EinkState): EinkState {
   };
 }
 
+type BeforeEnableListener = () => void;
+const beforeEnableListeners = new Set<BeforeEnableListener>();
+
+/**
+ * Register a callback invoked right before E-Ink mode is enabled.
+ * Used by sibling display modes (e.g. Reflective LCD) to ensure clean mutual
+ * exclusion without circular imports.
+ */
+export function registerBeforeEinkEnable(cb: BeforeEnableListener): () => void {
+  beforeEnableListeners.add(cb);
+  return () => {
+    beforeEnableListeners.delete(cb);
+  };
+}
+
 function commitState(next: EinkState): EinkState {
   const normalized = normalizeEinkState(next);
+  if (normalized.enabled) {
+    for (const cb of beforeEnableListeners) {
+      cb();
+    }
+  }
   saveEinkState(normalized);
   applyEinkToDom(normalized);
   return normalized;

@@ -2697,7 +2697,10 @@
     "warmthCool": "クールホワイト",
     "warmthWarm": "ウォームアンバー",
     "monoImagesLabel": "マット白黒画像",
-    "monoImagesHint": "本文画像とサムネイルを高コントラスト白黒で表示"
+    "monoImagesHint": "本文画像とサムネイルを高コントラスト白黒で表示",
+    "badgeShort": "E-Ink",
+    "statusOn": "オン",
+    "statusOff": "オフ"
   },
   "savedViews": {
     "sectionTitle": "スマートビュー",
@@ -2878,5 +2881,24 @@
     "savedToast": "「{{title}}」をあとで読むに保存しました",
     "updatedToast": "あとで読むの「{{title}}」を更新しました",
     "savedBookmarkToast": "「{{title}}」をブックマークとして保存しました"
+  },
+  "lcd": {
+    "badgeShort": "LCD",
+    "displayModesHeading": "表示モード",
+    "sectionTitle": "反射型 LCD",
+    "sectionSubtitle": "3px ドットマトリクスと 1px 視差シャドウ",
+    "enableLabel": "反射型 LCD を有効化",
+    "enableHint": "クラシックなモノクロ反射型液晶の質感",
+    "panelLabel": "液晶パネル",
+    "panelOlive": "クラシックオリーブ",
+    "panelOliveHint": "クラシックなオリーブグリーン反射型 STN 基板（#98A488 / #1D2419）",
+    "panelSilver": "クールシルバー",
+    "panelSilverHint": "クールシルバー補償膜 FSTN 基板（#BFC4BB / #181B17）",
+    "panelEl": "EL バックライト",
+    "panelElHint": "EL シアングリーン発光パネル（#5CC2B6 / #0A2622）",
+    "overrideBannerShort": "反射型 LCD が有効なため、テーマ配色を上書きしています。",
+    "overrideBannerSettings": "現在 反射型 LCD が有効なため、テーマ配色とライト/ダーク外観を上書きしています。変更は保存され、オフにすると反映されます。",
+    "turnOff": "LCD をオフ",
+    "commandToggle": "反射型 LCD モードを切り替え"
   }
 }

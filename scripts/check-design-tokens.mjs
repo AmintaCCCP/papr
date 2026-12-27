@@ -351,7 +351,7 @@ function stripTsComments(source) {
  *  tokens (`[data-mode="dark"]`, `[data-palette="paper"]`, the E-Ink overlay's
  *  `[data-eink-ambient="sunlight"]`, …). Anything else outside these roots must
  *  go through `var(--token)`. */
-const THEME_ROOT_ATTRS = "mode|palette|density|eink|eink-ambient";
+const THEME_ROOT_ATTRS = "mode|palette|density|eink|eink-ambient|lcd|lcd-panel";
 
 /** Return true if a CSS selector targets only theme/mode/palette/density/eink
  *  token roots. */

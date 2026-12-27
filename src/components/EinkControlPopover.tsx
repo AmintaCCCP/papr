@@ -2,8 +2,9 @@ import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EINK_BOUNDS, type EinkAmbientPreset, useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
+import { type ReflectiveLcdPanel, useReflectiveLcd } from "../reflectiveLcd";
 
-const POPOVER_WIDTH = 312;
+const POPOVER_WIDTH = 316;
 
 export default function EinkControlPopover() {
   const { t } = useTranslation();
@@ -27,13 +28,20 @@ export default function EinkControlPopover() {
   const setMonoImages = useEinkMode((s) => s.setMonoImages);
   const reset = useEinkMode((s) => s.reset);
 
+  const lcdEnabled = useReflectiveLcd((s) => s.enabled);
+  const lcdPanel = useReflectiveLcd((s) => s.panel);
+  const toggleLcdEnabled = useReflectiveLcd((s) => s.toggleEnabled);
+  const activateLcdPanel = useReflectiveLcd((s) => s.activatePanel);
+
+  const anyActive = enabled || lcdEnabled;
+
   const pos = useAnchoredPopover({
     open,
     anchorRef,
     popoverRef: popRef,
     onClose: () => setOpen(false),
     fallbackWidth: POPOVER_WIDTH,
-    fallbackHeight: 360,
+    fallbackHeight: 480,
   });
 
   const ambientOptions: Array<{
@@ -58,6 +66,32 @@ export default function EinkControlPopover() {
     },
   ];
 
+  const lcdPanelOptions: Array<{
+    value: ReflectiveLcdPanel;
+    label: string;
+    code: string;
+    hint: string;
+  }> = [
+    {
+      value: "olive-stn",
+      label: t("lcd.panelOlive"),
+      code: "STN",
+      hint: t("lcd.panelOliveHint"),
+    },
+    {
+      value: "silver-fstn",
+      label: t("lcd.panelSilver"),
+      code: "FSTN",
+      hint: t("lcd.panelSilverHint"),
+    },
+    {
+      value: "el-backlit",
+      label: t("lcd.panelEl"),
+      code: "EL",
+      hint: t("lcd.panelElHint"),
+    },
+  ];
+
   const handleSelectAmbient = (preset: EinkAmbientPreset) => {
     if (!enabled) setEnabled(true);
     setAmbient(preset);
@@ -68,12 +102,13 @@ export default function EinkControlPopover() {
       <button
         ref={anchorRef}
         type="button"
-        className={`tb-btn tb-eink ${open || enabled ? "on" : ""}`}
+        className={`tb-btn tb-eink ${open || anyActive ? "on" : ""} ${anyActive ? "has-mode-badge" : ""}`}
         title={t("eink.toolbarButton")}
         aria-label={t("eink.toolbarButton")}
         aria-haspopup="dialog"
         aria-expanded={open}
         data-eink-active={enabled ? "true" : "false"}
+        data-lcd-active={lcdEnabled ? "true" : "false"}
         onClick={() => setOpen((v) => !v)}
       >
         <svg
@@ -92,7 +127,16 @@ export default function EinkControlPopover() {
           <line x1="8" y1="12" x2="16" y2="12" />
           <line x1="8" y1="16" x2="13" y2="16" />
         </svg>
-        {enabled && <span className="eink-btn-dot" aria-hidden="true" />}
+        {enabled && (
+          <span className="tb-eink-badge" data-testid="toolbar-eink-badge">
+            {t("eink.badgeShort")}
+          </span>
+        )}
+        {!enabled && lcdEnabled && (
+          <span className="tb-eink-badge" data-testid="toolbar-lcd-badge">
+            {t("lcd.badgeShort")}
+          </span>
+        )}
       </button>
 
       {open && (
@@ -230,6 +274,57 @@ export default function EinkControlPopover() {
             >
               <span className="eink-switch-thumb" aria-hidden="true" />
             </button>
+          </div>
+
+          <div className="eink-pop-divider" aria-hidden="true" />
+
+          <div className="eink-switch-row">
+            <div className="eink-switch-copy">
+              <span className="eink-switch-label">{t("lcd.enableLabel")}</span>
+              <span className="eink-switch-hint">{t("lcd.enableHint")}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={lcdEnabled}
+              aria-label={t("lcd.enableLabel")}
+              className="eink-switch"
+              onClick={toggleLcdEnabled}
+            >
+              <span className="eink-switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className={`eink-section ${lcdEnabled ? "" : "is-muted"}`}>
+            <div className="eink-label-row">
+              <span>{t("lcd.panelLabel")}</span>
+            </div>
+            <div className="lcd-panel-grid">
+              {lcdPanelOptions.map((opt) => {
+                const active = lcdEnabled && lcdPanel === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    data-lcd-panel-btn={opt.value}
+                    aria-pressed={active}
+                    title={opt.hint}
+                    className={`lcd-panel-btn ${active ? "on" : ""}`}
+                    onClick={() => activateLcdPanel(opt.value)}
+                  >
+                    <span
+                      className="lcd-panel-swatch"
+                      data-lcd-swatch={opt.value}
+                      aria-hidden="true"
+                    >
+                      <span className="lcd-panel-swatch-dot" />
+                    </span>
+                    <span>{opt.label}</span>
+                    <span className="lcd-panel-code">{opt.code}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}
