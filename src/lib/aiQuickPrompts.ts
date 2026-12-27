@@ -1,4 +1,4 @@
-export const AI_QUICK_PROMPTS_STORAGE_KEY = "papr-ai-quick-prompts-v1";
+const AI_QUICK_PROMPTS_STORAGE_KEY = "papr-ai-quick-prompts-v1";
 export const MAX_QUICK_PROMPT_LENGTH = 500;
 export const MAX_QUICK_PROMPT_LABEL_LENGTH = 80;
 export const MAX_QUICK_PROMPTS = 20;
@@ -177,7 +177,7 @@ export function removeAiQuickPrompt(
 }
 
 /** Extract the slash command query if the composer starts with `/` on a single line. */
-export function extractSlashQuery(draft: string): string | null {
+function extractSlashQuery(draft: string): string | null {
   if (!draft.startsWith("/") || draft.includes("\n")) {
     return null;
   }

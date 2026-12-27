@@ -10,6 +10,7 @@
 // - Offline QR code in footer safe zone (>= 44px bottom margin) + toggleable
 //   Papr brand attribution footer.
 
+import { canvasToPngBlob } from "./canvasExport";
 import { drawQrToCanvas, renderQrSvg } from "./offlineQrCode";
 
 export type ArticleInfoCardAspect = "1:1" | "3:4" | "5:2";
@@ -1131,15 +1132,7 @@ export async function renderArticleInfoCardPngBlob(
   options: ArticleInfoCardRenderOptions = {},
 ): Promise<Blob> {
   const canvas = renderArticleInfoCardToCanvas(data, options);
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
-      } else {
-        reject(new Error("Failed to encode Article Info Card PNG blob"));
-      }
-    }, "image/png");
-  });
+  return canvasToPngBlob(canvas, "Failed to encode Article Info Card PNG blob");
 }
 
 // ─────────────────────────── Standalone HTML exporter ───────────────────────────

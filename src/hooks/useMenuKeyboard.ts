@@ -55,7 +55,6 @@ export function useMenuKeyboard(
     return () => {
       if (!preserveRef.current) trigger?.focus?.();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Focus the first enabled menu item once the items are on screen.

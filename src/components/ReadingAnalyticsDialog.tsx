@@ -19,7 +19,7 @@ type WindowChoice = 7 | 30 | 90 | null;
 
 const WINDOW_CHOICES: readonly WindowChoice[] = [7, 30, 90, null];
 
-export function formatDurationCompact(totalSecs: number): string {
+function formatDurationCompact(totalSecs: number): string {
   const secs = Math.max(0, Math.round(totalSecs));
   if (secs < 60) return `${secs}s`;
   const totalMins = Math.floor(secs / 60);

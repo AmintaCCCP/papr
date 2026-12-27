@@ -1275,7 +1275,6 @@ function Reader({ onToast }: Props) {
     // Scroll is NOT reset here — the layout effect below owns it in one place,
     // so a "return to previous article" restore (booked as
     // pendingRestoreScrollTop) can't be raced back to 0 after paint.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
   // Scroll management in one pre-paint pass: returning from a cited article
@@ -1544,7 +1543,6 @@ function Reader({ onToast }: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (a && !a.isRead && markReadOnOpen) actions.setRead(a.id, true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [a?.id]);
 
   // The extracted article id travels as the mutation variable, not via the
@@ -1709,7 +1707,6 @@ function Reader({ onToast }: Props) {
     if (autoSummarizedRef.current === a.id) return;
     autoSummarizedRef.current = a.id;
     setAiOpen(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     a?.id,
     autoSummarizeNow,
@@ -2673,7 +2670,6 @@ function Reader({ onToast }: Props) {
       // original so the view isn't stuck on an empty "translating…" state.
       setTranslationMode("original");
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, job?.status, jobForTarget?.status, cachedValid]);
 
   // With an "extracted" open mode in effect, a summary-only feed item is
@@ -2702,7 +2698,6 @@ function Reader({ onToast }: Props) {
     // without the dep, that earlier settle wouldn't re-run the effect and
     // this article would never be extracted (nor un-block translate /
     // summarize, which wait on `extractionBlocking`).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     a?.id,
     a?.extractedHtml,
@@ -6577,7 +6572,6 @@ function AISummary({ article }: { article: ArticleDetail }) {
       // permanently freezing on — a truncated half-summary.
       if (!settled) setText(article.aiSummary);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, article.id, retry, busy]);
 
   // Copy the raw markdown text — the summary's structured shape (TL;DR +
