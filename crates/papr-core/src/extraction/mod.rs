@@ -208,14 +208,6 @@ pub struct ClippedPage {
     pub is_fallback_bookmark: bool,
 }
 
-fn escape_html_text(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 /// Extract structured article fields (`title`, `byline`, sanitized `content_html`,
 /// `body_text`, `lead_image`) for web clipping via `dom_smoothie::Readability`.
 ///
@@ -276,12 +268,12 @@ pub fn extract_for_clip(html: &str, url: &str) -> ClippedPage {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                parts.push(format!("<p>{}</p>", escape_html_text(desc)));
+                parts.push(format!("<p>{}</p>", sanitize::escape_html(desc)));
             }
             parts.push(format!(
                 "<p><a href=\"{}\">{}</a></p>",
-                escape_html_text(url),
-                escape_html_text(url)
+                sanitize::escape_html(url),
+                sanitize::escape_html(url)
             ));
             let content_html = sanitize::sanitize(&parts.join("\n"), Some(url));
             let body_text = sanitize::html_to_text(&content_html);

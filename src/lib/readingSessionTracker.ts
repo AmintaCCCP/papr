@@ -4,9 +4,6 @@ import type { ReadingMediaMode } from "../types";
 /** Minimum active duration (seconds) before a session is flushed to SQLite. */
 export const MIN_SESSION_FLUSH_SECS = 3;
 
-/** Inactivity window (ms) after which foreground reading pauses until the user interacts again. */
-export const READING_IDLE_TIMEOUT_MS = 90_000;
-
 const PAUSED_STORAGE_KEY = "readingAnalyticsPaused";
 let trackingPausedOverride: boolean | null = null;
 const pauseListeners = new Set<(paused: boolean) => void>();

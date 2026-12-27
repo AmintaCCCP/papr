@@ -285,7 +285,7 @@
 
           const onUpdated = (updatedTabId, changeInfo, updatedTab) => {
             if (settled || updatedTabId !== tabId) return;
-            if (!changeInfo || changeInfo.status !== "complete") return;
+            if (changeInfo?.status !== "complete") return;
             settled = true;
             clearReloadWatcher();
             const targetTab =
@@ -320,7 +320,7 @@
           try {
             chrome.tabs.reload(tabId, {}, () => {
               if (settled) return;
-              if (chrome.runtime && chrome.runtime.lastError) {
+              if (chrome.runtime?.lastError) {
                 settled = true;
                 clearReloadWatcher();
                 restoreAfterFailure();
@@ -394,7 +394,7 @@
         : t(
             "popupFeedsMany",
             [String(feeds.length)],
-            feeds.length + " feeds on this page",
+            `${feeds.length} feeds on this page`,
           );
 
     const subscribeLabel = t("subscribeButton", undefined, "Subscribe in Papr");
@@ -532,7 +532,7 @@
     chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, (resp) => {
       // No content script on this tab: distinguish reloadable http(s) pages
       // from restricted browser/store pages.
-      if ((chrome.runtime && chrome.runtime.lastError) || !resp) {
+      if (chrome.runtime?.lastError || !resp) {
         if (remaining > 0) {
           rescanRetryTimer = setTimeout(() => {
             rescanRetryTimer = 0;
@@ -586,7 +586,7 @@
         globalThis.PaprDetect &&
         typeof globalThis.PaprDetect.buildClipLink === "function"
           ? globalThis.PaprDetect.buildClipLink(pageUrl)
-          : "papr://clip?url=" + encodeURIComponent(pageUrl);
+          : `papr://clip?url=${encodeURIComponent(pageUrl)}`;
       launchProtocolUrl(link);
       clearTimeout(resetTimer);
       clipBtn.setAttribute("aria-disabled", "true");
@@ -622,8 +622,8 @@
       return;
     }
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs && tabs[0];
-      if (!tab || !tab.id) {
+      const tab = tabs?.[0];
+      if (!tab?.id) {
         setupClipButton(null);
         renderEmptyState("restricted");
         return;

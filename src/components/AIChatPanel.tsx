@@ -285,7 +285,6 @@ function AIChatPanel({
     // typed the next question while the reply was streaming.
     if (pending)
       sendQuestion(pending.text, pending.contexts, { clearDraft: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, busy, loadingSession, aiPendingPrompt]);
 
   useEffect(() => {

@@ -213,7 +213,6 @@ export default function HighlightLayer({
     reload(articleId);
     setEditing(null);
     setExportOpen(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [articleId]);
 
   // Stay in sync when HighlightsView edits, recolours, or deletes a highlight.
@@ -221,7 +220,6 @@ export default function HighlightLayer({
   useEffect(() => {
     if (highlightsRevision === 0) return;
     reload(articleId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightsRevision]);
 
   // Dismiss per-article export menu on outside click or Escape.
@@ -283,7 +281,6 @@ export default function HighlightLayer({
     obs = new MutationObserver(apply);
     apply();
     return () => obs?.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visibleHighlights, bodyVersion, bodyMountVersion]);
 
   // Scroll to and pulse a highlight mark when opened from the Highlights view.

@@ -791,32 +791,48 @@ fn is_encoded_delim_before(s: &str, pos: usize) -> bool {
     )
 }
 
+const SENSITIVE_HEADER_NAMES_PATTERN: &str = "Authorization|Proxy-Authorization|Set-Cookie|Cookie|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Anthropic-Api-Key|X-Amz-Security-Token|Private-Token|Api-Key";
+
+const SENSITIVE_KV_KEYS_PATTERN: &str = r#"[A-Za-z0-9_-]*(?:api[_-]?key|apikey|token|secret|password|passwd|pwd|cookie|private[_-]?key|credentials?|session[_-]?id|web[_-]?session|sapisid|apisid|sidcc|1psid|3psid|1papisid|3papisid|login[_-]?info|visitor[_-]?info1[_-]?live|access[_-]?key)|key|auth|authorization|proxy[_-]authorization|set[_-]cookie|x[_-]api[_-]key|x[_-]auth[_-]token|sid|pass|session|sig|signature|a1|webid|hsid|ssid|ysc"#;
+
+const URL_SCHEMES_PATTERN: &str =
+    "https?|socks5h?|socks4a?|ftp|imaps?|smtps?|postgres(?:ql)?|redis(?:s)?";
+
+fn is_unquoted_value_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b','
+            | b'&'
+            | b';'
+            | b'}'
+            | b']'
+            | b'"'
+            | b'\''
+            | b'<'
+            | b'>'
+            | b')'
+    )
+}
+
+/// Consume an existing `[REDACTED]` placeholder whole so re-running redaction
+/// never splits its closing `]` and produces `[REDACTED]]`.
+fn skip_redacted_placeholder(s: &str, start: usize) -> usize {
+    if s[start..].starts_with(REDACTED_PLACEHOLDER) {
+        start + REDACTED_PLACEHOLDER.len()
+    } else {
+        start
+    }
+}
+
 fn find_encoded_value_end(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
-    let mut i = start;
-    // Consume an existing `[REDACTED]` placeholder whole so re-running redaction
-    // never splits its closing `]` and produces `[REDACTED]]`.
-    if s[start..].starts_with(REDACTED_PLACEHOLDER) {
-        i += REDACTED_PLACEHOLDER.len();
-    }
+    let mut i = skip_redacted_placeholder(s, start);
     while i < bytes.len() {
         let b = bytes[i];
-        if matches!(
-            b,
-            b' ' | b'\t'
-                | b'\r'
-                | b'\n'
-                | b','
-                | b'&'
-                | b';'
-                | b'}'
-                | b']'
-                | b'"'
-                | b'\''
-                | b'<'
-                | b'>'
-                | b')'
-        ) {
+        if is_unquoted_value_delim(b) {
             break;
         }
         if b == b'%' && i + 2 < bytes.len() {
@@ -845,29 +861,31 @@ fn find_encoded_value_end(s: &str, start: usize) -> usize {
     i
 }
 
-fn redact_encoded_headers(input: &str) -> String {
-    static ENC_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-    let re = ENC_HEADER_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Anthropic-Api-Key|X-Amz-Security-Token|Private-Token|Api-Key)(%3[Aa])(?:%20|\s)*",
-        )
-        .expect("valid encoded header regex")
-    });
+fn redact_encoded_matches(
+    input: &str,
+    re: &Regex,
+    should_redact: impl Fn(&str, usize) -> bool,
+) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     for m in re.find_iter(input) {
         if m.start() < cursor {
             continue;
         }
+        if !should_redact(input, m.start()) {
+            continue;
+        }
         let val_start = m.end();
         let after = &input[val_start..];
-        let token_start = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("bearer%20") {
-            val_start + 9
-        } else if after.len() >= 8 && after[..8].eq_ignore_ascii_case("basic%20") {
-            val_start + 8
-        } else {
-            val_start
-        };
+        let after_bytes = after.as_bytes();
+        let token_start =
+            if after_bytes.len() >= 9 && after_bytes[..9].eq_ignore_ascii_case(b"bearer%20") {
+                val_start + 9
+            } else if after_bytes.len() >= 8 && after_bytes[..8].eq_ignore_ascii_case(b"basic%20") {
+                val_start + 8
+            } else {
+                val_start
+            };
         let val_end = find_encoded_value_end(input, token_start);
         if val_end == val_start {
             continue;
@@ -878,6 +896,17 @@ fn redact_encoded_headers(input: &str) -> String {
     }
     out.push_str(&input[cursor..]);
     out
+}
+
+fn redact_encoded_headers(input: &str) -> String {
+    static ENC_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ENC_HEADER_RE.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?i)\b({SENSITIVE_HEADER_NAMES_PATTERN})(%3[Aa])(?:%20|\s)*"
+        ))
+        .expect("valid encoded header regex")
+    });
+    redact_encoded_matches(input, re, |_, _| true)
 }
 
 fn find_ci_subslice(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
@@ -902,9 +931,9 @@ fn rfind_ci_subslice(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
 fn redact_encoded_urls(input: &str) -> String {
     static ENC_URL_RE: OnceLock<Regex> = OnceLock::new();
     let re = ENC_URL_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\b((?:https?|socks5h?|socks4a?|ftp|imaps?|smtps?|postgres(?:ql)?|redis(?:s)?)%3A%2F%2F)((?:\[redacted-host\]|\[REDACTED\]|[^\s"'<>)\]])+)"#,
-        )
+        Regex::new(&format!(
+            r#"(?i)\b((?:{URL_SCHEMES_PATTERN})%3A%2F%2F)((?:\[redacted-host\]|\[REDACTED\]|[^\s"'<>)\]])+)"#,
+        ))
         .expect("valid encoded url regex")
     });
     re.replace_all(input, |caps: &regex::Captures<'_>| {
@@ -964,29 +993,9 @@ fn scan_quoted_value_end(s: &str, start: usize, quote_char: u8, open_bs: usize) 
 
 fn scan_unquoted_value_end(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
-    let mut i = start;
-    // Consume an existing `[REDACTED]` placeholder whole so re-running redaction
-    // never stops before its closing `]` and produces `[REDACTED]]`.
-    if s[start..].starts_with(REDACTED_PLACEHOLDER) {
-        i += REDACTED_PLACEHOLDER.len();
-    }
+    let mut i = skip_redacted_placeholder(s, start);
     while i < bytes.len() {
-        if matches!(
-            bytes[i],
-            b' ' | b'\t'
-                | b'\r'
-                | b'\n'
-                | b','
-                | b'&'
-                | b';'
-                | b'}'
-                | b']'
-                | b'"'
-                | b'\''
-                | b'<'
-                | b'>'
-                | b')'
-        ) {
+        if is_unquoted_value_delim(bytes[i]) {
             break;
         }
         i += 1;
@@ -997,9 +1006,9 @@ fn scan_unquoted_value_end(s: &str, start: usize) -> usize {
 fn redact_kv_secrets(input: &str) -> String {
     static KV_KEY_RE: OnceLock<Regex> = OnceLock::new();
     let re = KV_KEY_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)(?P<oq>\\+["']|["'])?(?P<k>[A-Za-z0-9_-]*(?:api[_-]?key|apikey|token|secret|password|passwd|pwd|cookie|private[_-]?key|credentials?|session[_-]?id|web[_-]?session|sapisid|apisid|sidcc|1psid|3psid|1papisid|3papisid|login[_-]?info|visitor[_-]?info1[_-]?live|access[_-]?key)|key|auth|authorization|proxy[_-]authorization|set[_-]cookie|x[_-]api[_-]key|x[_-]auth[_-]token|sid|pass|session|sig|signature|a1|webid|hsid|ssid|ysc)(?P<cq>\\+["']|["'])?(?P<sep>\s*[=:]\s*)"#,
-        )
+        Regex::new(&format!(
+            r#"(?i)(?P<oq>\\+["']|["'])?(?P<k>{SENSITIVE_KV_KEYS_PATTERN})(?P<cq>\\+["']|["'])?(?P<sep>\s*[=:]\s*)"#,
+        ))
         .expect("valid kv secret key regex")
     });
 
@@ -1062,42 +1071,15 @@ fn redact_kv_secrets(input: &str) -> String {
 fn redact_encoded_kv_secrets(input: &str) -> String {
     static ENC_KV_RE: OnceLock<Regex> = OnceLock::new();
     let re = ENC_KV_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)(?P<k>[A-Za-z0-9_-]*(?:api[_-]?key|apikey|token|secret|password|passwd|pwd|cookie|private[_-]?key|credentials?|session[_-]?id|web[_-]?session|sapisid|apisid|sidcc|1psid|3psid|1papisid|3papisid|login[_-]?info|visitor[_-]?info1[_-]?live|access[_-]?key)|key|auth|authorization|proxy[_-]authorization|set[_-]cookie|x[_-]api[_-]key|x[_-]auth[_-]token|sid|pass|session|sig|signature|a1|webid|hsid|ssid|ysc)(?:%3[Dd]|%3[Aa])"#,
-        )
+        Regex::new(&format!(
+            r#"(?i)(?P<k>{SENSITIVE_KV_KEYS_PATTERN})(?:%3[Dd]|%3[Aa])"#,
+        ))
         .expect("valid encoded kv secret regex")
     });
 
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-
-    for m in re.find_iter(input) {
-        if m.start() < cursor {
-            continue;
-        }
-        if is_ascii_alnum_before(input, m.start()) && !is_encoded_delim_before(input, m.start()) {
-            continue;
-        }
-        let val_start = m.end();
-        let after = &input[val_start..];
-        let token_start = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("bearer%20") {
-            val_start + 9
-        } else if after.len() >= 8 && after[..8].eq_ignore_ascii_case("basic%20") {
-            val_start + 8
-        } else {
-            val_start
-        };
-        let val_end = find_encoded_value_end(input, token_start);
-        if val_end == val_start {
-            continue;
-        }
-        out.push_str(&input[cursor..val_start]);
-        out.push_str(REDACTED_PLACEHOLDER);
-        cursor = val_end;
-    }
-
-    out.push_str(&input[cursor..]);
-    out
+    redact_encoded_matches(input, re, |s, start| {
+        !is_ascii_alnum_before(s, start) || is_encoded_delim_before(s, start)
+    })
 }
 
 /// Thoroughly redact all sensitive tokens, API keys, credentials, headers,
@@ -1113,9 +1095,9 @@ pub fn redact_text(input: &str) -> String {
     // 1. Sensitive HTTP headers (line-oriented).
     static HEADER_RE: OnceLock<Regex> = OnceLock::new();
     let header_re = HEADER_RE.get_or_init(|| {
-        Regex::new(
-            r"(?im)\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Anthropic-Api-Key|X-Amz-Security-Token|Private-Token|Api-Key)\s*:\s*[^\r\n]+",
-        )
+        Regex::new(&format!(
+            r"(?im)\b({SENSITIVE_HEADER_NAMES_PATTERN})\s*:\s*[^\r\n]+"
+        ))
         .expect("valid header regex")
     });
     let step1 = header_re.replace_all(input, "$1: [REDACTED]");
@@ -1126,9 +1108,9 @@ pub fn redact_text(input: &str) -> String {
     // 3. Embedded URLs (HTTP, HTTPS, SOCKS4/5, FTP, IMAP, SMTP, Postgres, Redis).
     static URL_RE: OnceLock<Regex> = OnceLock::new();
     let url_re = URL_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\b(https?|socks5h?|socks4a?|ftp|imaps?|smtps?|postgres(?:ql)?|redis(?:s)?)://(?:\[redacted-host\]|\[REDACTED\]|[^\s"'<>)\]])+"#,
-        )
+        Regex::new(&format!(
+            r#"(?i)\b({URL_SCHEMES_PATTERN})://(?:\[redacted-host\]|\[REDACTED\]|[^\s"'<>)\]])+"#,
+        ))
         .expect("valid url regex")
     });
     let step3 = url_re.replace_all(&step2, |caps: &regex::Captures<'_>| {
