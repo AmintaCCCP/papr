@@ -111,6 +111,8 @@ DEFAULT_EINK_STATE = {
 
 - **自定义 CSS 实时注入（PR #236）**：在「设置 → 外观」中可编写或导入 `.css` 文件，持久化于 `customCss` / `customCssEnabled` 键下，并通过 `<style id="papr-custom-css">` 动态注入页面。输入受 **`CUSTOM_CSS_MAX_BYTES = 262_144`（256 KiB UTF-8）** 体积上限与 `sanitizeCustomCss` NUL 字符（`\0`）净化保护；若误写样式导致界面异常，可在 URL 附加 **`?safeCss=1`** 绕过注入恢复设置。完整规则与排障见 [`docs/guides/shortcuts-and-translation.md`](shortcuts-and-translation.md)。
 - **系统字体选择器与无障碍门禁（PR #238 / PR #241）**：桌面端本机系统字体选择器 `CustomFontPicker` 补全了完整的 ARIA `combobox` / `listbox` 语义属性与键盘上下导航、回车选择及 Esc 关闭交互；同时前端 CI 已强制接入 `pnpm check:tokens` 与 `pnpm check:a11y-labels` 门禁，确保主题色板对比度、表单控件可访问名称与键盘可访问灯箱查看器持续合规。
+- **UI 设计令牌统一与回归测试门禁（PR #281，`src/lib/uiStyleConsistency.test.ts`）**：统一全应用圆角令牌（`--radius-xs`、`--radius-sm`、`--radius-md`、`--radius-lg`、`--radius-xl`、`--radius-pill`）与分段控制器令牌（`--seg-bg`、`--seg-active-bg`、`--seg-active-shadow`），并为 8 个核心滚动列表容器（`.list-scroll`、`.sidebar-scroll`、`.highlights-scroll`、`.briefing-history-list`、`.topic-timeline-scroll`、`.reader-outline-list`、`.cp-list`、`.settings-nav-list`）强制启用对称滚动条槽位（`scrollbar-gutter: stable both-edges`）以消除仅右侧留白的不对称视觉偏移；同时对齐 **WCAG 1.4.11 非文本控件边框对比度**并由 `uiStyleConsistency.test.ts` 在 CI 中持续守护。
+- **浅色主题对比度、墨水屏弱化样式与 24px 最小触控目标校准（PR #268，`9a77cae`）**：系统校准浅色主题下的次要文字与分割线对比度、微调墨水屏模式下的弱化（muted）元素可读性，并将紧凑交互控件统一校准至满足 WCAG 2.2 SC 2.5.8 要求的 **`24px` 最小目标尺寸**，兼顾信息密度与点击/触控准确性。
 
 ---
 

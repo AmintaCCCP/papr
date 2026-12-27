@@ -105,8 +105,8 @@ flowchart TD
 
 | 同步域 | 包含数据 | 刻意不同步的数据 |
 | --- | --- | --- |
-| `subscriptions` | `folders`（含层级路径 `path: Option<Vec<String>>`）、`feeds`（含层级归属 `folder_path: Option<Vec<String>>`、自定义标题、刷新间隔、自动翻译、打开模式、排序与删除标记） | `newsletter_sources`（含 IMAP 凭据）、`ai_dedup` 虚拟合并源 |
-| `article_state` | 按 `(feedUrl, articleKey)` 标识的 `isRead`、`isStarred`、`readLater` 及各自 LWW 时间戳 | 文章 HTML 正文、提取正文、FTS5 索引、本地向量 BLOB、媒体缓存 |
+| `subscriptions` | `folders`（含层级路径 `path: Option<Vec<String>>`）、`feeds`（含层级归属 `folder_path: Option<Vec<String>>`、自定义标题、刷新间隔、自动翻译、打开模式、单源视图模式 **`feeds.view_mode`**、排序与删除标记） | `newsletter_sources`（含 IMAP 凭据）、`ai_dedup` 虚拟合并源、**`web_clip`（网页剪藏）与 `local_document`（本地文档导入）**（在云同步拉取、应用与 SQLite v54 触发器中严格排除） |
+| `article_state` | 按 `(feedUrl, articleKey)` 标识的 `isRead`、`isStarred`、`readLater` 及各自 LWW 时间戳 | 文章 HTML 正文、提取正文、FTS5 索引、本地向量 BLOB、媒体缓存，以及归属于 `web_clip` / `local_document` 的本地文章状态 |
 | `highlights` | 按 `syncKey` 标识的划线文本、颜色、批注与删除标记 | — |
 | `tags` | `tags`（按 `name`）与 `article_tags`（按 `syncKey`） | — |
 | `rules` | `rules`（按 `syncKey`，含 `conditions`、`rewrites`、`expires_at`、`action_config`） | — |

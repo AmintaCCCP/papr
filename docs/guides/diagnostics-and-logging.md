@@ -1,6 +1,6 @@
 # 诊断日志采集、严格脱敏与一键导出指南（Diagnostics & Logging）
 
-本指南覆盖 Papr 的诊断日志与隐私脱敏导出子系统（合入于 PR #253 / PR #257，基准提交 `70c7ada`）：
+本指南覆盖 Papr 的诊断日志与隐私脱敏导出子系统（合入于 PR #253 / PR #257，基准提交 `cde1ce3`）：
 1. **无 UI 诊断缓冲与严格脱敏引擎**（`crates/papr-core/src/diagnostics.rs`）
 2. **桌面端日志捕获、报告组装与安全导出**（`src-tauri/src/diagnostics.rs`、`src-tauri/src/commands.rs`）
 3. **前端双入口一键导出体验**（`src/lib/diagnostics.ts`、`src/components/DiagnosticExportSection.tsx`、`src/components/FeedHealthDialog.tsx`）

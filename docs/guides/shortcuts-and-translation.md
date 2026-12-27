@@ -1,6 +1,6 @@
 # 自定义快捷键、自定义 CSS 安全模式与免费翻译降级链指南（Shortcuts & Translation）
 
-本指南覆盖 Papr 桌面端的人机交互定制与翻译高可用子系统（合入于 PR #236 与 PR #237，基准提交 `61f1d24`）：
+本指南覆盖 Papr 桌面端的人机交互定制与翻译高可用子系统（合入于 PR #236 与 PR #237，基准提交 `cde1ce3`）：
 1. **桌面端自定义键盘快捷键与 WCAG 2.1.4 三档无障碍模式**（`src/lib/shortcuts.ts`、`src/store.ts`、`src/components/SettingsDialog.tsx`、`src/components/ShortcutsOverlay.tsx`）
 2. **自定义 CSS 实时注入、256 KiB 体积护栏与 `?safeCss=1` 安全恢复模式**（`src/store.ts`、`src/App.tsx`）
 3. **四端点免密钥免费翻译自动降级链与每端点冷却熔断器**（`src-tauri/src/translate.rs`）

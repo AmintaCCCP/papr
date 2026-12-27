@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph Delivery["事务外异步外发（briefing_delivery.rs）"]
         SAVE --> WH["自定义 Webhook<br/>并发上限 4 · 超时 15s<br/>9 个模板占位符替换"]
-        SAVE --> SMTP["内置 SMTP 邮件（briefing_smtp）<br/>rustls TLS + AUTH PLAIN · 15s 超时<br/>严格脱敏错误日志"]
+        SAVE --> SMTP["内置 SMTP 邮件（briefing_smtp）<br/>rustls TLS + AUTH PLAIN · 15s 超时<br/>RFC 2046 multipart/alternative（text/plain + text/html）<br/>RFC 2047 UTF-8 Base64 主题编码 · 严格脱敏错误日志"]
     end
 
     subgraph Audio["纯 Rust 语音简报与实时朗读（briefing_audio.rs）"]
@@ -87,6 +87,14 @@ flowchart TB
 4. **两阶段头中尾采样（`SamplingConfig`）**：
    - 粗览/溢出阶段使用紧凑摘要（`coarse_snippet_chars = 160`），精选与单篇深度阶段（`featured_max_chars = 900`、`deep_article_max_chars = 6000`）对超长文章按 **45% 开头（`head_ratio_pct`） / 30% 中段（`middle_ratio_pct`） / 25% 结尾（`tail_ratio_pct`）** 比例分配上下文预算，段间以 `\n[...]\n` 标记衔接，避免传统头部截断丢失文章结论与关键数据。
 
+### 3.3 简报历史筛选、YAML Frontmatter 导出与批量已读（`src/lib/briefingActions.ts`，PR #279）
+
+桌面端 AI 简报视图（`src/components/AIBriefingView.tsx`）提供以下历史管理与快捷操作能力：
+
+- **历史列表筛选（`filterBriefings`）**：支持按生成来源在 **`all`（全部）**、**`scheduled`（定时生成）** 与 **`manual`（手动生成）** 三档之间快速切换，并可叠加不区分大小写的关键词检索（同时匹配标题、范围标签与正文）。
+- **带 YAML Frontmatter 的 Markdown 复制与 `.md` 导出**：`buildBriefingExportMarkdown` 自动组装标准 YAML Frontmatter（含 `title`、`created_at`、`scope`、`days`、`article_count` 以及定时简报专属 `scheduled_date`）与正文 Markdown；`buildBriefingExportFilename` 生成以日期为前缀的安全默认文件名（如 `2026-04-12-<title>.md`），便于一键复制到剪贴板或保存至 Obsidian / Notion 等本地知识库。
+- **引用文章批量标为已读**：前端解析当前简报正文中的所有 `papr://article/<id>` 内部引用链接并去重提取文章 ID，支持一键将简报涉及的全部引用原文批量标记为已读，快速清空当日未读队列。
+
 ---
 
 ## 4. 外发投递：Webhook 与 SMTP 邮件
@@ -115,6 +123,9 @@ flowchart TB
 
 - **配置存储**：完整 JSON 序列化保存在设置键 **`briefing_smtp`**（通过 `briefing_get_smtp_config` / `briefing_save_smtp_config` 读写）。
 - **传输安全**：内置纯 Rust SMTP 客户端，使用 **`tokio-rustls`**（加载操作系统原生信任根证书）加密连接，采用 **`AUTH PLAIN`** 认证，并通过 `sanitize_header_value` 剥离邮件头中的 CR/LF 以防范邮件头注入。
+- **RFC 2046 HTML 富文本双格式与 RFC 2047 主题编码（PR #278）**：
+  - 邮件体遵循 **RFC 2046 `multipart/alternative`** 结构，同时封装 Base64 编码的 UTF-8 **`text/plain`** 纯文本回退部分与 **`text/html`** 富文本渲染部分（保留标题层级、列表、引用与安全链接排版），兼容现代桌面/移动端邮件客户端及纯文本客户端；
+  - 当邮件主题包含非 ASCII 字符（如中文、日文或标点符号）时，`encode_rfc2047_subject` 自动将其编码为符合 **RFC 2047 75 字符单行上限**的 UTF-8 Base64 `=?UTF-8?B?...?=` 编码词，防止乱码或长主题折行破坏邮件头。
 - **多收件人解析**：支持逗号 `,`、分号 `;` 或换行分隔多个邮箱地址（`parse_recipients`）。
 - **测试发信**：`briefing_test_smtp` 在 `15s` 超时内向指定的测试邮箱（缺省时为配置中的 `from` 或 `username`）发送测试邮件，验证连通性与认证配置。
 

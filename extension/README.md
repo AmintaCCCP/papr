@@ -1,8 +1,9 @@
 # Papr — Feed Finder (browser extension)
 
 A dependency-free Manifest V3 extension that detects RSS / Atom / JSON feeds on
-the page you are viewing and subscribes to them in the **Papr** desktop app
-with one click.
+the page you are viewing, subscribes to them in the **Papr** desktop app with
+one click, and clips any HTTP/HTTPS page directly to Read Later via
+`papr://clip`.
 
 ## What it does
 
@@ -45,13 +46,35 @@ with one click.
     one-click **Reload page** auto-rescan recovery flow.
   - `restricted`: browser-internal or restricted pages (`chrome://`,
     `about:`, extension stores) where content scripts cannot run.
-- **Popup accessibility** — `#subtitle` and `#handoff-hint` expose
-  `role="status"` and `aria-live="polite"` so screen readers announce scan
-  results, reload progress, and handoff guidance cleanly.
+- **One-click Web Clipper (`papr://clip`)** — renders a `#clip-bar` / `#clip-btn`
+  action at the top of the popup on any HTTP/HTTPS page via `setupClipButton()`,
+  building a `papr://clip?url=...` deep link with `PaprDetect.buildClipLink()`
+  to save the current page straight to Papr's Read Later queue.
+- **Popup accessibility (PR #269)** — wraps popup content in a `<main>`
+  landmark, exposes `#subtitle`, `#handoff-hint`, and a visually hidden
+  `.sr-only` `#copy-status` (`role="status"`, `aria-live="polite"`,
+  `aria-atomic="true"`) live region so screen readers announce scan results,
+  reload progress, clipboard status, and handoff guidance cleanly; assigns
+  per-feed `aria-label` attributes to action buttons and uses
+  `aria-disabled="true"` (instead of native `disabled`) during the sent cooldown
+  so keyboard focus is preserved.
 
-## How "Subscribe in Papr" & "Copy URL" work
+## How "Save page to Read Later", "Subscribe in Papr" & "Copy URL" work
 
-Each detected feed in the popup offers two actions:
+- **Save page to Read Later (`#clip-bar` / `#clip-btn`)** — on any HTTP/HTTPS
+  tab, `setupClipButton()` wires `#clip-btn` to build a deep link via
+  `PaprDetect.buildClipLink(pageUrl)`:
+
+  ```
+  papr://clip?url=<url-encoded page URL>
+  ```
+
+  Clicking the button triggers `launchProtocolUrl()` via the same hidden
+  `<iframe>` handoff, switches the button to an `aria-disabled="true"` **Saved
+  to Papr** (`clipPageSent`) confirmation state with a checkmark icon for
+  `2500ms`, and reveals `#handoff-hint`.
+
+Each detected feed in the popup also offers two actions:
 
 - **Subscribe in Papr** — builds a custom-scheme deep link:
 
@@ -61,8 +84,9 @@ Each detected feed in the popup offers two actions:
 
   `launchProtocolUrl()` triggers the deep link via a hidden `<iframe>` (removed
   automatically after `1000ms`), so it never leaves an orphaned blank tab behind
-  or navigates the popup itself. The button switches to a disabled **Sent**
-  confirmation state with a checkmark icon for `2500ms` before resetting.
+  or navigates the popup itself. The button switches to an
+  `aria-disabled="true"` **Sent** confirmation state with a checkmark icon for
+  `2500ms` before resetting.
   The Papr desktop app registers `papr://`; opening the link focuses Papr and
   prefills its **Add feed** dialog (Papr must be installed and launched at least
   once for the OS to register the scheme). After triggering a handoff, the
@@ -82,10 +106,11 @@ Each detected feed in the popup offers two actions:
 - `manifest.json` sets `"default_locale": "en"` and uses MV3 message
   placeholders (`__MSG_extName__`, `__MSG_extDescription__`,
   `__MSG_actionDefaultTitle__`).
-- `_locales/{en,zh_CN,ja}/messages.json` provide complete 27-key translations
-  for English, Simplified Chinese, and Japanese (covering toolbar tooltips,
-  popup actions, `#handoff-hint`, `copyUrlFailed`, all four graded empty
-  states, and YouTube `youtubeChannelTitle` / `youtubePlaylistTitle` labels).
+- `_locales/{en,zh_CN,ja}/messages.json` provide complete **29-key**
+  translations for English, Simplified Chinese, and Japanese (covering toolbar
+  tooltips, popup actions, `clipPageButton` / `clipPageSent` web clipper labels,
+  `#handoff-hint`, `copyUrlFailed`, all four graded empty states, and YouTube
+  `youtubeChannelTitle` / `youtubePlaylistTitle` labels).
 - `popup.js` runs `localizeDocument()` to localize static `[data-i18n]` elements
   and dynamic strings via `chrome.i18n.getMessage` with English fallbacks, and
   synchronizes `document.documentElement.lang` via `resolveUiLanguage()` and
@@ -101,8 +126,13 @@ are both absent/empty in `manifest.json`). Feed detection runs in a declared
 content script (`src/detect.js` + `src/content.js`, injected at `document_idle`
 on `http://*/*` and `https://*/*`), and `browser_specific_settings.gecko` sets
 the Firefox add-on ID (`papr-feed-finder@papr.app`) with
-`strict_min_version: "121.0"`. Because the extension never reads `tab.url` or
-`tab.title` (only `tab.id`), browsers show no install-time permission warning.
+`strict_min_version: "121.0"`. Because `manifest.json` declares zero
+permissions, browsers show no install-time permission warning; when the browser
+exposes `tab.url` on the active tab, `popup.js` passes it to `setupClipButton()`
+solely to construct the local `papr://clip?url=...` handoff link (falling back
+cleanly with `#clip-bar` hidden when unavailable). All extension scripts use
+modern ES2020 syntax (PR #277) while keeping `src/detect.js` a classic browser /
+CommonJS dual-mode script with no ES module `import`/`export`.
 
 - **Memoized detection & SPA invalidation (`src/content.js`)**: results are
   cached per `location.href`. On YouTube hosts, `detect()` calls
@@ -136,7 +166,7 @@ sequenceDiagram
   Note over B: tabs.onUpdated(status="loading") unconditionally calls setBadge(tabId, 0)
   P->>C: chrome.tabs.sendMessage(tabId, { type: "get-feeds" })
   C-->>P: { feeds, pageUrl }
-  P->>D: Hidden iframe triggers papr://subscribe?url=... (removed after 1000ms)
+  P->>D: Hidden iframe triggers papr://subscribe?url=... or papr://clip?url=... (removed after 1000ms)
 ```
 
 ## Install for development (load unpacked)
@@ -164,9 +194,9 @@ extension/
   package.json             Marks plain .js scripts as CommonJS for Node/Vitest (ignored by browsers)
   popup.html / popup.js    Toolbar popup UI (light/dark theme, reload auto-rescan, hidden-iframe handoff, Copy URL, a11y & BCP 47 i18n)
   _locales/
-    en/messages.json       English UI strings (27 keys)
-    zh_CN/messages.json    Simplified Chinese UI strings (27 keys)
-    ja/messages.json       Japanese UI strings (27 keys)
+    en/messages.json       English UI strings (29 keys)
+    zh_CN/messages.json    Simplified Chinese UI strings (29 keys)
+    ja/messages.json       Japanese UI strings (29 keys)
   src/
     detect.js              Pure feed-detection logic (MIME parameter stripping, live YouTube ID priority, classic + CommonJS dual-mode)
     content.js             DOM scanning, live YouTube channel lookup, cold-load-only outerHTML fallback, per-URL cache & SPA invalidation
@@ -194,15 +224,17 @@ Vitest configuration (`vitest.config.ts`, pattern `extension/test/**/*.test.{js,
   YouTube/Reddit/Mastodon discovery rules.
 - `extension/test/extension.test.ts` — `@vitest-environment jsdom` integration
   tests covering the `manifest.json` zero-permission and `default_locale`
-  guardrails, `_locales/{en,zh_CN,ja}` 27-key parity, `background.js` badge
+  guardrails, `_locales/{en,zh_CN,ja}` 29-key parity, `background.js` badge
   reset and localized tooltips, `content.js` live YouTube DOM channel ID
   extraction, SPA no-`outerHTML` fallback, SPA invalidation, and Mastodon signal
-  forwarding, and `popup.js` hidden-iframe handoff, `#handoff-hint` guidance,
-  `2500ms` button reset, `Copy URL` fallback & `.is-error` / `copyUrlFailed`
-  feedback, all four graded empty states (`empty`, `reload`, `unknown`,
-  `restricted`), reload-and-rescan recovery (`8000ms` timeout, `4` retries at
-  `250ms`, `unload` cleanup), `#subtitle` `role="status" aria-live="polite"`
-  accessibility attributes, and BCP 47 `<html lang>` synchronization.
+  forwarding, and `popup.js` hidden-iframe handoff (`papr://subscribe` and
+  `papr://clip`), `#clip-bar` / `#clip-btn` web clipper visibility and cooldown,
+  `#handoff-hint` guidance, `2500ms` `aria-disabled="true"` button reset,
+  `Copy URL` fallback & `.is-error` / `copyUrlFailed` feedback, all four graded
+  empty states (`empty`, `reload`, `unknown`, `restricted`), reload-and-rescan
+  recovery (`8000ms` timeout, `4` retries at `250ms`, `unload` cleanup), `<main>`
+  landmark, per-feed `aria-label`, `.sr-only` `#copy-status` and `#subtitle`
+  live-region accessibility attributes, and BCP 47 `<html lang>` synchronization.
 
 ```sh
 pnpm test                             # run the full repository test suite

@@ -35,7 +35,8 @@ flowchart TB
         REVIEW -.->|"暂停开关"| SUSP["set_highlight_review_suspended<br/>移出每日复习队列与重温"]
     end
 
-    subgraph Connectors["原生外部连接器（integrations.rs）"]
+    subgraph Connectors["原生外部连接器与本地知识库编译（integrations.rs / wiki_compile.rs）"]
+        HL --> WIKI["本地 Vault Wiki 编译（WikiCompileDialog）<br/>hl-wiki-compile-btn 入口 · 逐字引文校验<br/>Diff 预览 · .drafts/.backups 备份 · 原子落盘"]
         HL --> NOTION["Notion（API 2022-06-28）<br/>NotionFieldMapping 映射<br/>单段 1900 字 · 每批 100 blocks · 429 重试 2 次"]
         HL --> SIYUAN["思源笔记 SiYuan（127.0.0.1:6806）<br/>Authorization: Token · 校验 code == 0<br/>笔记本列表 + /folder/stem 文档路径"]
         HL --> ANKI["AnkiConnect（127.0.0.1:8765）<br/>probe_ankiconnect 连通与牌组/模板探测<br/>canAddNotesWithErrorDetail → addNotes v6"]
@@ -79,6 +80,7 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 - **暂停复习**：通过 `set_highlight_review_suspended(id, true)` 可将单条划线移出每日到期复习队列（`list_due_highlights`，默认拉取 `100` 条、支持 `1..=500`）与重温列表。
 - **随机漫步（Random Walk）**：在 `HighlightsView` 未激活筛选条件时，顶部自动展示随机漫步卡片，支持一键换一批（`shuffleWalk`）或点击直达原文章定位。
 - **批注保存竞态保护与快捷键联动（PR #232 / PR #236）**：在 `HighlightsView` 编辑划线批注并提交保存期间，界面会锁定当前条目防止保存尚未完成时重新打开触发写覆盖竞态（PR #232）；同时高亮库与阅读器操作全面接入桌面端自定义快捷键体系与 WCAG 2.1.4 模式（PR #236）。
+- **划线页直连本地 Obsidian Vault Wiki 编译（PR #273）**：在 `HighlightsView.tsx` 顶部工具栏集成了 **`hl-wiki-compile-btn`** 入口按钮与 **`WikiCompileDialog`** 审批弹窗；用户在配置本地 Obsidian Vault 目录后，可直接勾选或按筛选范围从划线页触发局部知识库编译，经由逐字引文防幻觉校验、合并 Diff 预览与 `.drafts/.backups/` 覆盖前备份安全落盘。完整架构与安全护栏请参阅专题指南 [`docs/guides/vault-wiki.md`](vault-wiki.md)。
 
 ---
 
