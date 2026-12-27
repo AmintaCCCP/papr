@@ -2,24 +2,19 @@
 //!
 //! Hooks into the `log` facade at startup to mirror `WARN`/`ERROR` (and key
 //! `INFO` events from Papr crates) into `papr_core::diagnostics::global_buffer`
-//! while preserving stderr output, assembles full redacted [`DiagnosticReport`]
-//! bundles from [`AppState`] and SQLite, and validates optional disk export
-//! paths before writing.
+//! while preserving stderr output, and assembles full redacted
+//! [`DiagnosticReport`] bundles from [`AppState`] and SQLite.
 
 use crate::state::AppState;
 use papr_core::diagnostics::{
     self, DiagnosticAppInfo, DiagnosticCategory, DiagnosticExportFormat, DiagnosticExportResult,
     DiagnosticLevel, DiagnosticReport, DiagnosticSummary,
 };
-use papr_core::error::{AppError, AppResult};
+use papr_core::error::AppResult;
 use std::cell::Cell;
-use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 
 static DIAGNOSTIC_LOGGER: DiagnosticLogger = DiagnosticLogger;
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static IN_DIAGNOSTIC_LOG: Cell<bool> = const { Cell::new(false) };
@@ -166,213 +161,6 @@ pub async fn build_diagnostic_summary(state: &AppState) -> AppResult<DiagnosticS
     Ok(report.to_summary())
 }
 
-fn is_windows_reserved_name(file_name: &str) -> bool {
-    let stem = file_name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches([' ', '.'])
-        .to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn has_invalid_filename_chars(file_name: &str) -> bool {
-    file_name.ends_with([' ', '.'])
-        || file_name.chars().any(|c| {
-            matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\') || c.is_control()
-        })
-}
-
-fn reject_symlink_or_dir(path: &Path) -> AppResult<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(AppError::other(
-                    "Diagnostic export path must not be a symlink",
-                ));
-            }
-            if meta.is_dir() {
-                return Err(AppError::other(
-                    "Diagnostic export path points to a directory",
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(AppError::other(format!(
-            "inspect diagnostic export path {}: {e}",
-            path.display()
-        ))),
-    }
-}
-
-/// Validate a trusted Rust-side export path before writing to disk.
-///
-/// Rejects empty strings, NUL bytes, relative paths, parent traversal (`..`),
-/// Windows reserved device names / invalid filename characters, symlinks,
-/// directories, missing parent directories, and extensions that do not match
-/// the requested [`DiagnosticExportFormat`].
-#[allow(dead_code)]
-pub fn validate_export_path(raw: &str, format: DiagnosticExportFormat) -> AppResult<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::other("Diagnostic export path must not be empty"));
-    }
-    if trimmed.contains('\0') {
-        return Err(AppError::other(
-            "Diagnostic export path contains invalid NUL byte",
-        ));
-    }
-
-    let path = PathBuf::from(trimmed);
-    if !path.is_absolute() {
-        return Err(AppError::other("Diagnostic export path must be absolute"));
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(AppError::other(
-            "Diagnostic export path must not contain parent directory traversal ('..')",
-        ));
-    }
-
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-        return Err(AppError::other(
-            "Diagnostic export path must include a valid UTF-8 filename",
-        ));
-    };
-    if has_invalid_filename_chars(file_name) {
-        return Err(AppError::other(
-            "Diagnostic export filename contains invalid characters",
-        ));
-    }
-    if is_windows_reserved_name(file_name) {
-        return Err(AppError::other(format!(
-            "Diagnostic export filename uses a reserved Windows device name: {file_name}"
-        )));
-    }
-
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    let valid_ext = match format {
-        DiagnosticExportFormat::Json => ext == "json",
-        DiagnosticExportFormat::Txt => ext == "txt" || ext == "log",
-    };
-    if !valid_ext {
-        return Err(AppError::other(format!(
-            "Diagnostic export path extension '.{ext}' does not match format '{}'",
-            format.as_str()
-        )));
-    }
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            return Err(AppError::other(format!(
-                "Diagnostic export parent directory does not exist: {}",
-                parent.display()
-            )));
-        }
-    }
-
-    reject_symlink_or_dir(&path)?;
-
-    Ok(path)
-}
-
-/// Write a diagnostic report atomically to `path` with owner-only `0o600`
-/// permissions on Unix and symlink rejection.
-#[allow(dead_code)]
-pub(crate) async fn write_report_file(path: PathBuf, bytes: Vec<u8>) -> AppResult<String> {
-    let display = path.display().to_string();
-    let display_err = display.clone();
-    tokio::task::spawn_blocking(move || write_report_file_sync(&path, &bytes))
-        .await
-        .map_err(|e| AppError::other(format!("write diagnostic report {display_err}: {e}")))??;
-    Ok(display)
-}
-
-fn write_report_file_sync(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    reject_symlink_or_dir(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| AppError::other("Diagnostic export path must have a parent directory"))?;
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".papr-diag-{}-{seq}.tmp", std::process::id(),);
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = opts.open(&tmp_path).map_err(|e| {
-        AppError::other(format!(
-            "create temp diagnostic report {}: {e}",
-            tmp_path.display()
-        ))
-    })?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    drop(file);
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::other(format!(
-            "write temp diagnostic report {}: {e}",
-            tmp_path.display()
-        )));
-    }
-
-    if let Err(e) = reject_symlink_or_dir(path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::other(format!(
-            "rename diagnostic report to {}: {e}",
-            path.display()
-        )));
-    }
-
-    Ok(())
-}
-
 /// Render a redacted diagnostic report in `"json"` or `"txt"` format,
 /// returning the redacted content and a suggested filename.
 ///
@@ -396,12 +184,6 @@ pub async fn export_diagnostic_report(
         byte_len,
         written_path: None,
     })
-}
-
-/// Helper to check whether `path` has a valid extension for `format` (used in tests).
-#[cfg(test)]
-fn has_file_content(path: &std::path::Path) -> String {
-    std::fs::read_to_string(path).expect("read exported diagnostic file")
 }
 
 #[cfg(test)]
@@ -498,120 +280,9 @@ mod tests {
         assert!(ReentrancyGuard::try_enter().is_some());
     }
 
-    #[test]
-    fn validate_export_path_enforces_security_rules() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let dir = tmp.path();
-        let ok_json = dir.join("papr-diag.json");
-        assert!(
-            validate_export_path(ok_json.to_str().unwrap(), DiagnosticExportFormat::Json).is_ok()
-        );
-
-        let ok_txt = dir.join("papr-diag.txt");
-        assert!(
-            validate_export_path(ok_txt.to_str().unwrap(), DiagnosticExportFormat::Txt).is_ok()
-        );
-
-        let ok_log = dir.join("papr-diag.log");
-        assert!(
-            validate_export_path(ok_log.to_str().unwrap(), DiagnosticExportFormat::Txt).is_ok()
-        );
-
-        // Empty & NUL
-        assert!(validate_export_path("   ", DiagnosticExportFormat::Json).is_err());
-        assert!(validate_export_path("/tmp/a\0b.json", DiagnosticExportFormat::Json).is_err());
-        // Relative paths rejected
-        assert!(validate_export_path("report.json", DiagnosticExportFormat::Json).is_err());
-        assert!(validate_export_path("./report.json", DiagnosticExportFormat::Json).is_err());
-        // Parent traversal rejected
-        assert!(validate_export_path("/tmp/../evil.json", DiagnosticExportFormat::Json).is_err());
-        // Windows reserved device names rejected
-        for reserved in [
-            "CON.json",
-            "NUL.json",
-            "PRN.json",
-            "AUX.json",
-            "COM1.json",
-            "LPT9.json",
-        ] {
-            let p = dir.join(reserved);
-            assert!(
-                validate_export_path(p.to_str().unwrap(), DiagnosticExportFormat::Json).is_err(),
-                "expected reserved name `{reserved}` to be rejected"
-            );
-        }
-        // Invalid filename chars rejected
-        for bad in [
-            "a<b.json", "a>b.json", "a:b.json", "a*b.json", "a?b.json", "a|b.json",
-        ] {
-            let p = dir.join(bad);
-            assert!(
-                validate_export_path(p.to_str().unwrap(), DiagnosticExportFormat::Json).is_err(),
-                "expected invalid name `{bad}` to be rejected"
-            );
-        }
-        // Mismatched extension
-        assert!(
-            validate_export_path(ok_txt.to_str().unwrap(), DiagnosticExportFormat::Json).is_err()
-        );
-        assert!(
-            validate_export_path(ok_json.to_str().unwrap(), DiagnosticExportFormat::Txt).is_err()
-        );
-        // Non-existent parent directory
-        assert!(validate_export_path(
-            "/nonexistent-papr-dir-xyz/out.json",
-            DiagnosticExportFormat::Json
-        )
-        .is_err());
-
-        // Symlink target rejected
-        #[cfg(unix)]
-        {
-            let real_target = dir.join("real.json");
-            std::fs::write(&real_target, b"{}").unwrap();
-            let link = dir.join("link.json");
-            std::os::unix::fs::symlink(&real_target, &link).unwrap();
-            assert!(
-                validate_export_path(link.to_str().unwrap(), DiagnosticExportFormat::Json).is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn write_report_file_is_atomic_rejects_symlinks_and_uses_owner_only_mode() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let dir = tmp.path();
-        let target = dir.join("diag.json");
-
-        let written = write_report_file(target.clone(), b"{\"ok\":true}".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(written, target.to_str().unwrap());
-        assert_eq!(has_file_content(&target), "{\"ok\":true}");
-
-        // No leftover temp files in directory
-        let entries: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["diag.json".to_string()]);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:#o}");
-
-            let link = dir.join("symlink-diag.json");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(write_report_file(link, b"evil".to_vec()).await.is_err());
-            assert_eq!(has_file_content(&target), "{\"ok\":true}");
-        }
-    }
-
     #[tokio::test]
     async fn export_diagnostic_report_returns_redacted_json_and_txt() {
-        let (state, tmp) = make_test_state();
+        let (state, _tmp) = make_test_state();
         state
             .db
             .write(|conn| {
@@ -646,12 +317,6 @@ mod tests {
         assert!(!json_res.content.contains("pass99"));
         assert!(!json_res.content.contains("feedkey777"));
         assert!(!json_res.content.contains("secretjwt456"));
-
-        let json_path = tmp.path().join("report.json");
-        write_report_file(json_path.clone(), json_res.content.as_bytes().to_vec())
-            .await
-            .unwrap();
-        assert_eq!(has_file_content(&json_path), json_res.content);
 
         let txt_res = export_diagnostic_report(&state, "txt").await.unwrap();
         assert_eq!(txt_res.format, "txt");

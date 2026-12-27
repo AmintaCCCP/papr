@@ -470,36 +470,6 @@ pub(crate) fn build_briefing_prompts_with_context(
     (system, user)
 }
 
-/// Build the system and user prompts for [`run_briefing`]. Preserves the
-/// existing signature for backward compatibility while delegating to the
-/// enhanced balanced-quota, profile-aware, cache-optimized prompt builder.
-#[allow(dead_code)]
-pub(crate) fn build_briefing_prompts(
-    scope_label: &str,
-    days: i64,
-    articles: &[crate::models::ToolArticleHit],
-    resurface_highlights: &[HighlightWithArticle],
-    lang: &str,
-) -> (String, String) {
-    let cfg = ai::BriefingEngineConfig::default();
-    let inputs: Vec<ai::BriefingArticleInput> = articles
-        .iter()
-        .map(|a| tool_hit_to_briefing_input(a, None))
-        .collect();
-    let plan = ai::partition_briefing_articles(inputs, &cfg.quota);
-    let profile = ai::resolve_processing_profile(scope_label, &plan.featured, &cfg);
-    build_briefing_prompts_with_context(
-        scope_label,
-        days,
-        &plan,
-        profile,
-        &[],
-        resurface_highlights,
-        &cfg.sampling,
-        lang,
-    )
-}
-
 pub(crate) async fn run_briefing(
     app: &AppHandle,
     req: BriefingRequest,
@@ -1591,7 +1561,7 @@ mod tests {
 
     #[test]
     fn briefing_prompts_skip_resurface_when_no_highlights() {
-        let articles = vec![crate::models::ToolArticleHit {
+        let articles = [crate::models::ToolArticleHit {
             id: 42,
             feed_id: 1,
             title: "Rust 2026".into(),
@@ -1603,14 +1573,30 @@ mod tests {
             url: Some("https://example.com/rust".into()),
             snippet: "Summary snippet".into(),
         }];
-        let (system, user) = build_briefing_prompts("All", 1, &articles, &[], "");
+        let cfg = ai::BriefingEngineConfig::default();
+        let inputs: Vec<ai::BriefingArticleInput> = articles
+            .iter()
+            .map(|a| tool_hit_to_briefing_input(a, None))
+            .collect();
+        let plan = ai::partition_briefing_articles(inputs, &cfg.quota);
+        let profile = ai::resolve_processing_profile("All", &plan.featured, &cfg);
+        let (system, user) = build_briefing_prompts_with_context(
+            "All",
+            1,
+            &plan,
+            profile,
+            &[],
+            &[],
+            &cfg.sampling,
+            "",
+        );
         assert!(!system.contains("Old Knowledge Resurface"));
         assert!(!user.contains("papr://highlight/"));
     }
 
     #[test]
     fn briefing_prompts_include_and_cap_resurface_highlights_at_three() {
-        let articles = vec![crate::models::ToolArticleHit {
+        let articles = [crate::models::ToolArticleHit {
             id: 42,
             feed_id: 1,
             title: "Rust 2026".into(),
@@ -1649,7 +1635,24 @@ mod tests {
             published_at: None,
         };
         let highlights = vec![make_hl(1), make_hl(2), make_hl(3), make_hl(4)];
-        let (system, user) = build_briefing_prompts("All", 1, &articles, &highlights, "");
+        let cfg = ai::BriefingEngineConfig::default();
+        let inputs: Vec<ai::BriefingArticleInput> = articles
+            .iter()
+            .map(|a| tool_hit_to_briefing_input(a, None))
+            .collect();
+        let plan = ai::partition_briefing_articles(inputs, &cfg.quota);
+        let profile = ai::resolve_processing_profile("All", &plan.featured, &cfg);
+
+        let (system, user) = build_briefing_prompts_with_context(
+            "All",
+            1,
+            &plan,
+            profile,
+            &[],
+            &highlights,
+            &cfg.sampling,
+            "",
+        );
         assert!(system.contains("## Old Knowledge Resurface"));
         assert!(system.contains("papr://highlight/<article_id>/<highlight_id>"));
         assert!(user.contains("[article_id=101 highlight_id=1]"));
@@ -1657,21 +1660,27 @@ mod tests {
         assert!(user.contains("[article_id=103 highlight_id=3]"));
         assert!(!user.contains("[article_id=104 highlight_id=4]"));
 
-        let (zh_system, _) = build_briefing_prompts(
+        let (zh_system, _) = build_briefing_prompts_with_context(
             "All",
             1,
-            &articles,
+            &plan,
+            profile,
+            &[],
             &highlights,
+            &cfg.sampling,
             "\n\nAlways write your response in Simplified Chinese.",
         );
         assert!(zh_system.contains("## 旧知重现"));
         assert!(!zh_system.contains("## Old Knowledge Resurface"));
 
-        let (ja_system, _) = build_briefing_prompts(
+        let (ja_system, _) = build_briefing_prompts_with_context(
             "All",
             1,
-            &articles,
+            &plan,
+            profile,
+            &[],
             &highlights,
+            &cfg.sampling,
             "\n\nAlways write your response in Japanese.",
         );
         assert!(ja_system.contains("## 過去の記憶"));
