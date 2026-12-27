@@ -128,6 +128,9 @@ jobs:
       - name: Check GitHub Actions SHA pinning
         run: python3 scripts/check-workflow-pinning.py
 
+      - name: Check Tauri Rust/JS version parity
+        run: python3 scripts/check-tauri-version-parity.py
+
       - name: Run Python script unit tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
@@ -181,6 +184,9 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check Tauri Rust/JS version parity
+        run: python3 scripts/check-tauri-version-parity.py
 
       - name: Install system dependencies
         run: |
