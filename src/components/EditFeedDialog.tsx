@@ -436,7 +436,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
 
         {!isCustomScript && (
           <>
-            <p className="modal-hint" style={{ marginBottom: 6 }}>
+            <p className="modal-hint u-mb-2">
               {isHtmlSelector
                 ? t("editFeed.htmlRecipeHint")
                 : urlEditable
@@ -486,16 +486,10 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
 
         {isCustomScript && (
           <div className="edit-html-section">
-            <p className="modal-hint" style={{ marginBottom: 8 }}>
-              {t("editFeed.scriptHint")}
-            </p>
+            <p className="modal-hint u-mb-2">{t("editFeed.scriptHint")}</p>
 
             {scriptsDisabled && (
-              <div
-                className="modal-error"
-                role="alert"
-                style={{ marginBottom: 10 }}
-              >
+              <div className="modal-error u-mb-3" role="alert">
                 {t("editFeed.scriptDisabledBanner")}
               </div>
             )}
@@ -715,15 +709,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
 
         {/* Per-feed auto-translate — same setting the Subscriptions panel's
             toggle drives, surfaced here so one dialog covers a feed's setup. */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            marginTop: 10,
-          }}
-        >
+        <div className="edit-feed-option-row">
           <label htmlFor="editfeed-autotranslate">
             {t("editFeed.autoTranslate")}
           </label>
@@ -736,21 +722,13 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
             onChange={(e) => setAutoTranslate(e.target.checked)}
           />
         </div>
-        <p className="modal-hint" style={{ marginTop: 2 }}>
+        <p className="modal-hint u-mt-1">
           {t("settings.subscriptions.autoTranslateDesc")}
         </p>
 
         {/* Folder assignment — shows full hierarchical path for nested folders. */}
         {flatFolders.length > 0 && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              marginTop: 10,
-            }}
-          >
+          <div className="edit-feed-option-row">
             <label htmlFor="editfeed-folder">{t("editFeed.folderLabel")}</label>
             <select
               id="editfeed-folder"
@@ -772,15 +750,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
         )}
 
         {/* Per-feed open mode: how this feed's articles open in the reader. */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            marginTop: 10,
-          }}
-        >
+        <div className="edit-feed-option-row">
           <label htmlFor="editfeed-openmode">{t("editFeed.openMode")}</label>
           <select
             id="editfeed-openmode"
@@ -798,15 +768,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
         </div>
 
         {/* Per-feed list layout override: Default, List, Card, or Gallery. */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            marginTop: 10,
-          }}
-        >
+        <div className="edit-feed-option-row">
           <label htmlFor="editfeed-viewmode">{t("editFeed.viewMode")}</label>
           <select
             id="editfeed-viewmode"

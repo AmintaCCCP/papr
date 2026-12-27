@@ -141,18 +141,19 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: var(--close-btn-size);
+  height: var(--close-btn-size);
   min-width: var(--target-min);
   min-height: var(--target-min);
+  padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--close-btn-radius);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   transition:
-    background 0.15s ease,
-    color 0.15s ease;
+    background var(--transition-fast),
+    color var(--transition-fast);
 }
 
 .wiki-compile-close-btn:hover {

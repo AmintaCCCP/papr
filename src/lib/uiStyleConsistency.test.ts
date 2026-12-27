@@ -9,6 +9,26 @@ const themePresetsCss = readFileSync(
   new URL("../themePresets.css", import.meta.url),
   "utf8",
 );
+const articleInfoCardCss = readFileSync(
+  new URL("../articleInfoCard.css", import.meta.url),
+  "utf8",
+);
+const aiChatPanelCss = readFileSync(
+  new URL("../components/AIChatPanel.css", import.meta.url),
+  "utf8",
+);
+const readingAnalyticsCss = readFileSync(
+  new URL("../components/ReadingAnalyticsDialog.css", import.meta.url),
+  "utf8",
+);
+const wikiCompileCss = readFileSync(
+  new URL("../components/WikiCompileDialog.css", import.meta.url),
+  "utf8",
+);
+const lightboxCss = readFileSync(
+  new URL("../components/Lightbox.css", import.meta.url),
+  "utf8",
+);
 
 /** Top-level CSS rules (skips @media/@supports blocks) with comments stripped.
  *  A plain regex lookup would silently pick the first duplicate selector, even
@@ -259,6 +279,99 @@ describe("UI style consistency & list selection symmetry", () => {
         focusBody,
         `${sel}:focus-visible should define a focus ring`,
       ).toMatch(/outline:\s*2px\s+solid\s+var\(--accent\)/);
+    }
+  });
+
+  it("unifies all modal, drawer, and popover close buttons onto shared sizing, radius, hover, and focus-visible tokens", () => {
+    const standardCloseButtons: [string, string][] = [
+      [".modal-close", stylesCss],
+      [".settings-close", stylesCss],
+      [".explore-close", stylesCss],
+      [".shortcuts-close", stylesCss],
+      [".aic-close-btn", articleInfoCardCss],
+      [".wiki-compile-close-btn", wikiCompileCss],
+    ];
+    for (const [sel, sheet] of standardCloseButtons) {
+      const body = getRuleBody(sel, sheet);
+      expect(body, `${sel} should exist`).not.toBe("");
+      expect(body, `${sel} width`).toContain("var(--close-btn-size)");
+      expect(body, `${sel} height`).toContain("var(--close-btn-size)");
+      expect(body, `${sel} radius`).toContain("var(--close-btn-radius)");
+
+      const hoverBody = getRuleBody(`${sel}:hover`, sheet);
+      expect(hoverBody, `${sel}:hover bg`).toContain("var(--hover)");
+      expect(hoverBody, `${sel}:hover color`).toContain("var(--ink)");
+
+      const focusBody = getRuleBody(`${sel}:focus-visible`, sheet);
+      expect(focusBody, `${sel}:focus-visible outline`).toMatch(
+        /outline:\s*(?:var\(--focus-ring-width\)|2px)\s+solid\s+var\(--(?:focus-ring|accent)\)/,
+      );
+    }
+
+    const compactCloseButtons: [string, string][] = [
+      [".mute-popover-close", stylesCss],
+      [".ai-prompts-close", aiChatPanelCss],
+    ];
+    for (const [sel, sheet] of compactCloseButtons) {
+      const body = getRuleBody(sel, sheet);
+      expect(body, `${sel} should exist`).not.toBe("");
+      expect(body, `${sel} width`).toContain("var(--close-btn-size-sm)");
+      expect(body, `${sel} height`).toContain("var(--close-btn-size-sm)");
+      expect(body, `${sel} min-width`).toContain("var(--target-min)");
+      expect(body, `${sel} min-height`).toContain("var(--target-min)");
+
+      const focusBody = getRuleBody(`${sel}:focus-visible`, sheet);
+      expect(focusBody, `${sel}:focus-visible outline`).toMatch(
+        /outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring\)/,
+      );
+    }
+  });
+
+  it("unifies ReadingAnalytics segmented window buttons and compact .s-btn.sm / .tb-btn focus states", () => {
+    const activeBtn = getRuleBody(
+      ".reading-analytics-window-btn.is-active",
+      readingAnalyticsCss,
+    );
+    expect(activeBtn).toContain("var(--seg-active-bg)");
+    expect(activeBtn).toContain("var(--seg-active-shadow)");
+    expect(activeBtn).toMatch(/font-weight:\s*600/);
+
+    const focusBtn = getRuleBody(
+      ".reading-analytics-window-btn:focus-visible",
+      readingAnalyticsCss,
+    );
+    expect(focusBtn).toMatch(
+      /outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring\)/,
+    );
+
+    const smBtn = getRuleBody(".s-btn.sm", stylesCss);
+    expect(smBtn).toContain("var(--radius-sm)");
+
+    const tbFocus = getRuleBody(".tb-btn:focus-visible", stylesCss);
+    expect(tbFocus).toMatch(
+      /outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring\)/,
+    );
+  });
+
+  it("keeps non-theme CSS rules free of hardcoded rgba/rgb/oklch literals in styles.css and Lightbox.css", () => {
+    const isThemeSel = (sel: string) =>
+      sel.startsWith(":root") ||
+      sel.startsWith("[data-mode") ||
+      sel.startsWith("[data-palette") ||
+      sel.startsWith("@media");
+
+    for (const [name, sheet] of [
+      ["src/styles.css", stylesCss],
+      ["src/components/Lightbox.css", lightboxCss],
+    ] as const) {
+      const offenders = topLevelRules(sheet)
+        .filter((r) => !isThemeSel(r.selector))
+        .filter((r) => /(?:rgba?|hsla?|oklch)\s*\(/i.test(r.body))
+        .map((r) => r.selector);
+      expect(
+        offenders,
+        `${name} should use tokens instead of raw colors`,
+      ).toEqual([]);
     }
   });
 });

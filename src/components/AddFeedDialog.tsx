@@ -747,13 +747,13 @@ export default function AddFeedDialog({
 
         {/* Eight-tab segmented bar: Feed / URL, Explore, RSSHub, Newsletter, Import, Web Page, Script, Podcasts */}
         <div
-          className="add-source-tabs"
+          className="add-source-tabs u-scroll-x"
           style={{ overflowX: "auto", maxWidth: "100%" }}
         >
           <div
-            className="seg add-source-seg"
+            className="seg add-source-seg u-scroll-x"
             role="tablist"
-            style={{ maxWidth: "100%", overflowX: "auto" }}
+            style={{ overflowX: "auto" }}
           >
             <button
               type="button"
@@ -1013,7 +1013,7 @@ export default function AddFeedDialog({
               )}
 
               {podcastAdd.isError && (
-                <div className="modal-error" style={{ marginTop: 8 }}>
+                <div className="modal-error u-mt-2">
                   {errorText(podcastAdd.error)}
                 </div>
               )}
@@ -1041,7 +1041,7 @@ export default function AddFeedDialog({
                   type="file"
                   accept=".opml,.xml"
                   aria-label={t("settings.subscriptions.importOpml")}
-                  style={{ display: "none" }}
+                  className="u-hidden-input"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f && !importOpml.isPending) importOpml.mutate(f);
@@ -1060,7 +1060,7 @@ export default function AddFeedDialog({
                     : t("addFeed.importOpmlChoose")}
                 </button>
                 {importOpml.isError && (
-                  <div className="modal-error" style={{ marginTop: 8 }}>
+                  <div className="modal-error u-mt-2">
                     {errorText(importOpml.error)}
                   </div>
                 )}
@@ -1613,8 +1613,8 @@ export default function AddFeedDialog({
                   onKeyDown={nlKeyDown}
                 />
               </label>
-              <div style={{ display: "flex", gap: 8 }}>
-                <label className="html-field" style={{ flex: 2 }}>
+              <div className="u-row">
+                <label className="html-field u-flex-2">
                   <span className="html-field-label">
                     {t("addFeed.nlHostLabel")}
                   </span>
@@ -1629,7 +1629,7 @@ export default function AddFeedDialog({
                     onKeyDown={nlKeyDown}
                   />
                 </label>
-                <label className="html-field" style={{ flex: 1 }}>
+                <label className="html-field u-flex-1">
                   <span className="html-field-label">
                     {t("addFeed.nlPortLabel")}
                   </span>
@@ -1707,7 +1707,7 @@ export default function AddFeedDialog({
           <div className="add-source-form-body">
             <div className="add-source-form-inner">
               <p className="modal-hint">{t("localDocs.hint")}</p>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <div className="u-row">
                 <button
                   type="button"
                   className="s-btn primary"
@@ -1720,16 +1720,14 @@ export default function AddFeedDialog({
                     : t("localDocs.chooseFiles")}
                 </button>
               </div>
-              <p className="modal-hint" style={{ marginTop: 8 }}>
-                {t("localDocs.dropHint")}
-              </p>
+              <p className="modal-hint u-mt-2">{t("localDocs.dropHint")}</p>
               {importLocalDocs.isError && (
                 <div className="modal-error">
                   {errorText(importLocalDocs.error)}
                 </div>
               )}
               {localResults.length > 0 && (
-                <div className="discover-list" style={{ marginTop: 12 }}>
+                <div className="discover-list u-mt-3">
                   {localResults.map((item) => (
                     <div key={item.path} className="discover-row">
                       <div className="discover-text">
@@ -1774,7 +1772,7 @@ export default function AddFeedDialog({
                 <div className="modal-error">{errorText(clipPage.error)}</div>
               )}
               {clipResult && !clipPage.isPending && (
-                <div className="modal-hint" style={{ marginTop: 10 }}>
+                <div className="modal-hint u-mt-2">
                   {clipResult.isFallbackBookmark
                     ? t("clip.savedBookmarkToast", { title: clipResult.title })
                     : clipResult.alreadyExisted

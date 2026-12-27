@@ -58,20 +58,28 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: var(--close-btn-size);
+  height: var(--close-btn-size);
   padding: 0;
-  border: 1px solid var(--hair);
-  border-radius: var(--radius-sm);
+  border: 0;
+  border-radius: var(--close-btn-radius);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   flex-shrink: 0;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
 }
 
 .aic-close-btn:hover {
   background: var(--hover);
   color: var(--ink);
+}
+
+.aic-close-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .aic-toolbar {
@@ -103,7 +111,7 @@
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
   background: var(--panel-2);
   color: var(--ink-2);
@@ -111,11 +119,20 @@
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
 }
 
 .aic-aspect-btn:hover {
   background: var(--hover);
   color: var(--ink);
+}
+
+.aic-aspect-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .aic-aspect-btn.active {

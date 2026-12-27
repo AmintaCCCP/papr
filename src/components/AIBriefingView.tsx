@@ -1064,7 +1064,7 @@ export default function AIBriefingView() {
                 primary: true,
                 onClick: generate,
               }}
-              style={{ marginTop: 48 }}
+              className="briefing-empty-offset"
             />
           ) : (
             <article className="article reader-content briefing-article">
@@ -1187,7 +1187,7 @@ export default function AIBriefingView() {
                 <h1 className="sr-only">{t("briefing.title")}</h1>
               )}
               {streaming && !streamText && (
-                <div className="ai-loading" style={{ padding: "24px 0" }}>
+                <div className="ai-loading ai-loading--padded">
                   <span className="ai-dot" />
                   <span className="ai-dot" />
                   <span className="ai-dot" />

@@ -3950,7 +3950,7 @@ function Reader({ onToast }: Props) {
     return (
       <main className="reader" id="main-content" tabIndex={-1}>
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
-        <div className="empty" style={{ flex: 1 }}>
+        <div className="empty u-flex-1">
           <div className="glyph">
             <Icon name="rss" size={22} />
           </div>
@@ -3999,7 +3999,7 @@ function Reader({ onToast }: Props) {
               )}
             </div>
           )}
-          <div style={{ fontSize: 11.5, color: "var(--muted-2)" }}>
+          <div className="reader-empty-sub">
             {t("reader.emptyHintPrefix")} <kbd style={kbd}>J</kbd> /{" "}
             <kbd style={kbd}>K</kbd> {t("reader.emptyHintSuffix")}
           </div>
@@ -4017,7 +4017,7 @@ function Reader({ onToast }: Props) {
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         {backBar}
         {article.isError ? (
-          <div className="empty" style={{ flex: 1 }}>
+          <div className="empty u-flex-1">
             <div className="glyph">
               <Icon name="alert" size={22} />
             </div>
@@ -5047,7 +5047,7 @@ function Reader({ onToast }: Props) {
             )}
 
             {a.sourceType === "local_document" && a.url && (
-              <div className="article-meta" style={{ gap: 8, marginTop: 6 }}>
+              <div className="article-meta reader-meta-compact">
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -6644,9 +6644,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
             <span className="ai-dot" />
             <span className="ai-dot" />
             <span className="ai-dot" />
-            <span style={{ marginLeft: 4 }}>
-              {t("reader.aiReadingFullText")}
-            </span>
+            <span className="u-ml-2">{t("reader.aiReadingFullText")}</span>
           </div>
         )}
         {failed && !busy && (

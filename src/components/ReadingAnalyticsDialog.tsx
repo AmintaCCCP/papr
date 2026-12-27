@@ -195,7 +195,7 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                   <>
                     <button
                       type="button"
-                      className="btn-danger"
+                      className="s-btn sm danger"
                       disabled={clearing}
                       onClick={() => void handleClear()}
                     >
@@ -203,7 +203,7 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                     </button>
                     <button
                       type="button"
-                      className="btn-ghost"
+                      className="s-btn sm"
                       disabled={clearing}
                       onClick={() => setConfirmClear(false)}
                     >
@@ -213,7 +213,7 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                 ) : (
                   <button
                     type="button"
-                    className="btn-ghost"
+                    className="s-btn sm"
                     disabled={clearing || (data?.sessionCount ?? 0) === 0}
                     onClick={() => setConfirmClear(true)}
                   >
@@ -235,7 +235,7 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                 </p>
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="s-btn sm"
                   onClick={() => void analyticsQuery.refetch()}
                 >
                   {t("analytics.retry")}

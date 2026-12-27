@@ -214,12 +214,7 @@ export default function TriageDrawer({
         <span className="triage-drawer-actions">
           <button
             type="button"
-            className="triage-dismiss-btn"
-            style={{
-              background: "var(--accent-soft)",
-              color: "var(--accent-ink)",
-              borderColor: "var(--control-border)",
-            }}
+            className="triage-dismiss-btn triage-drawer-criteria-btn"
             onClick={() =>
               window.dispatchEvent(new CustomEvent("papr:open-triage-criteria"))
             }

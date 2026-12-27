@@ -864,13 +864,12 @@ export default function WikiCompileDialog({
                       {activeDraft.mode === "merge" &&
                         existingPages.length > 0 && (
                           <select
-                            className="wiki-compile-select"
+                            className="wiki-compile-select wiki-compile-target-select"
                             aria-label="选择要并入的已有页面"
                             value={currentRelPath}
                             onChange={(e) =>
                               handleSelectMergeTarget(e.target.value)
                             }
-                            style={{ width: "auto", maxWidth: 220 }}
                           >
                             {existingPages.map((p) => (
                               <option

@@ -1036,19 +1036,7 @@ function AppearanceSection() {
           <div
             role="status"
             data-eink-override-banner="true"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "12px",
-              padding: "10px 12px",
-              marginBottom: "12px",
-              borderRadius: "8px",
-              border: "1px solid var(--hair-strong)",
-              background: "var(--panel)",
-              fontSize: "12.5px",
-              color: "var(--ink-2)",
-            }}
+            className="eink-override-banner eink-override-banner--settings"
           >
             <span>
               {pickLocaleCopy(i18n.language, {
@@ -1060,7 +1048,6 @@ function AppearanceSection() {
             <button
               type="button"
               className="s-btn"
-              style={{ flexShrink: 0 }}
               onClick={() => setEinkEnabled(false)}
             >
               {pickLocaleCopy(i18n.language, {
@@ -2299,15 +2286,7 @@ function PodcastSection() {
                 </button>
               </div>
             </Row>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "10px",
-                flexWrap: "wrap",
-                marginTop: "8px",
-              }}
-            >
+            <div className="u-row-wrap u-mt-2">
               <button
                 type="button"
                 className="s-btn"
@@ -2320,10 +2299,7 @@ function PodcastSection() {
                 })}
               </button>
               {cloudKeySavedNotice && (
-                <span
-                  role="status"
-                  style={{ fontSize: "12px", color: "var(--success)" }}
-                >
+                <span role="status" className="u-text-success-sm">
                   {pickLocaleCopy(i18n.language, {
                     en: "API key saved",
                     zh: "API 密钥已保存",
@@ -2334,12 +2310,11 @@ function PodcastSection() {
               {cloudCheckResult && (
                 <span
                   role={cloudCheckResult.ok ? "status" : "alert"}
-                  style={{
-                    fontSize: "12px",
-                    color: cloudCheckResult.ok
-                      ? "var(--success)"
-                      : "var(--danger)",
-                  }}
+                  className={
+                    cloudCheckResult.ok
+                      ? "u-text-success-sm"
+                      : "u-text-danger-sm"
+                  }
                 >
                   {cloudCheckResult.message}
                 </span>
@@ -2348,22 +2323,7 @@ function PodcastSection() {
           </div>
         )}
         {asrSaveError && (
-          <div
-            role="alert"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "10px",
-              marginTop: "10px",
-              padding: "8px 12px",
-              borderRadius: "8px",
-              border: "1px solid var(--danger-line)",
-              background: "var(--danger-soft)",
-              color: "var(--danger)",
-              fontSize: "12.5px",
-            }}
-          >
+          <div role="alert" className="s-inline-alert">
             <span>{asrSaveError}</span>
             {lastFailedAsrPayload && (
               <button
@@ -2617,7 +2577,7 @@ function FoloTokenGroup({ onToast }: { onToast: (m: string) => void }) {
   };
 
   return (
-    <div className="settings-group" style={{ marginBottom: 18 }}>
+    <div className="settings-group u-mb-4">
       <h3 className="settings-group-title">
         {t("settings.subscriptions.foloTokenTitle")}
       </h3>
@@ -2787,27 +2747,16 @@ function SubscriptionsSection({
         type="file"
         accept=".opml,.xml"
         aria-label={t("settings.subscriptions.importOpml")}
-        style={{ display: "none" }}
+        className="u-hidden-input"
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) importOpml(f);
           e.target.value = "";
         }}
       />
-      <div className="settings-group" style={{ marginBottom: 18 }}>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <div
-            style={{
-              flex: 1,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              padding: "6px 10px",
-              borderRadius: 7,
-              border: "1px solid var(--hair-strong)",
-              background: "var(--panel)",
-            }}
-          >
+      <div className="settings-group u-mb-4">
+        <div className="u-row">
+          <div className="s-search-box">
             <Icon name="search" size={13} color="var(--muted)" />
             <input
               value={search}
@@ -2815,15 +2764,7 @@ function SubscriptionsSection({
               aria-label={t("settings.subscriptions.searchPlaceholder")}
               placeholder={t("settings.subscriptions.searchPlaceholder")}
               {...NO_AUTOCORRECT}
-              style={{
-                flex: 1,
-                border: 0,
-                outline: 0,
-                background: "transparent",
-                fontFamily: "inherit",
-                fontSize: 12.5,
-                color: "var(--ink)",
-              }}
+              className="s-search-input"
             />
           </div>
           {onOpenFeedHealth && (
@@ -2870,7 +2811,7 @@ function SubscriptionsSection({
                 title={f.title}
                 faviconUrl={f.faviconUrl}
                 seed={f.id}
-                style={{ width: 22, height: 22, borderRadius: 5 }}
+                className="feed-avatar--sm"
               />
               <span className="name">{f.title}</span>
               <span className="url">{feedHost(f)}</span>
@@ -3122,7 +3063,7 @@ function RsshubEngineGroup() {
   })();
 
   return (
-    <div className="settings-group" style={{ marginBottom: 18 }}>
+    <div className="settings-group u-mb-4">
       <h3 className="settings-group-title">
         {t("settings.rsshub.engineTitle")}
       </h3>
@@ -3150,7 +3091,7 @@ function RsshubEngineGroup() {
           {installed ? (
             <>
               {updateInfo && !updateInfo.updateAvailable && (
-                <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                <span className="u-text-muted-sm">
                   {t("settings.rsshub.engineUpToDate")}
                 </span>
               )}
@@ -3450,7 +3391,7 @@ function WebxtractEngineGroup() {
   })();
 
   return (
-    <div className="settings-group" style={{ marginBottom: 18 }}>
+    <div className="settings-group u-mb-4">
       <h3 className="settings-group-title">{t("settings.webxtract.title")}</h3>
       <p className="settings-group-desc">{t("settings.webxtract.desc")}</p>
       <Row
@@ -3486,7 +3427,7 @@ function WebxtractEngineGroup() {
           {installed ? (
             <>
               {updateInfo && !updateInfo.updateAvailable && (
-                <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                <span className="u-text-muted-sm">
                   {t("settings.webxtract.upToDate")}
                 </span>
               )}
@@ -3778,11 +3719,11 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       <h3 className="settings-group-title">
         {t("settings.sync.mobileWebTitle")}
       </h3>
-      <p className="settings-group-desc" style={{ marginBottom: 12 }}>
+      <p className="settings-group-desc u-mb-3">
         {t("settings.sync.mobileWebDesc")}
       </p>
 
-      <div className="s-service" style={{ marginBottom: 12 }}>
+      <div className="s-service u-mb-3">
         <div
           className="logo"
           style={{ background: running ? "var(--success)" : "var(--muted)" }}
@@ -3864,75 +3805,27 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       </div>
 
       {portError && (
-        <div
-          role="alert"
-          style={{
-            marginTop: 8,
-            fontSize: 12,
-            color: "var(--danger)",
-          }}
-        >
+        <div role="alert" className="u-mt-2 u-text-danger-sm">
           {portError}
         </div>
       )}
 
       {running && accessUrl && (
-        <div
-          style={{
-            marginTop: 14,
-            padding: 14,
-            borderRadius: 12,
-            background: "var(--panel-2)",
-            border: "1px solid var(--hair)",
-            display: "flex",
-            alignItems: "flex-start",
-            gap: 16,
-            flexWrap: "wrap",
-          }}
-        >
+        <div className="s-mobile-qr-card">
           {qrDataUrl && (
             <img
               src={qrDataUrl}
               alt="QR Code"
               width={156}
               height={156}
-              style={{
-                borderRadius: 10,
-                boxShadow: "0 2px 10px rgba(0,0,0,0.08)",
-                flexShrink: 0,
-                display: "block",
-                opacity: hasActivePairCode ? 1 : 0.45,
-                transition: "opacity 0.2s ease",
-              }}
+              className={`s-mobile-qr-img${hasActivePairCode ? "" : " is-inactive"}`}
             />
           )}
-          <div style={{ flex: 1, minWidth: 180 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                flexWrap: "wrap",
-                marginBottom: 8,
-              }}
-            >
+          <div className="s-mobile-qr-meta">
+            <div className="u-row-wrap u-mb-2">
               <span
                 data-testid="qr-expiry-status"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  padding: "3px 9px",
-                  borderRadius: 999,
-                  fontSize: 12,
-                  fontWeight: 600,
-                  fontVariantNumeric: "tabular-nums",
-                  background: hasActivePairCode
-                    ? "var(--success-soft)"
-                    : "var(--accent-soft)",
-                  color: hasActivePairCode
-                    ? "var(--success)"
-                    : "var(--accent-ink)",
-                }}
+                className={`s-mobile-badge${hasActivePairCode ? " is-active" : ""}`}
               >
                 {hasActivePairCode && pairCodeRemaining != null
                   ? t("settings.sync.mobileWebQrExpiresIn", {
@@ -3942,14 +3835,13 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
               </span>
             </div>
 
-            <div className="settings-row-desc" style={{ marginBottom: 4 }}>
+            <div className="settings-row-desc u-mb-1">
               {t("settings.sync.mobileWebUrl")}
             </div>
             {urls.length > 1 && (
               <select
-                className="modal-input"
+                className="modal-input u-mb-2"
                 aria-label={t("settings.sync.mobileWebUrl")}
-                style={{ marginBottom: 6 }}
                 value={selectedUrlIdx}
                 onChange={(e) => setSelectedUrlIdx(Number(e.target.value))}
               >
@@ -3960,17 +3852,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                 ))}
               </select>
             )}
-            <div
-              style={{
-                fontFamily: "var(--mono, monospace)",
-                fontSize: 13,
-                fontWeight: 600,
-                wordBreak: "break-all",
-                marginBottom: 8,
-              }}
-            >
-              {accessUrl}
-            </div>
+            <div className="s-mono-value">{accessUrl}</div>
             <div className="settings-row-desc">
               {hasActivePairCode
                 ? t("settings.sync.mobileWebScanHint")
@@ -3978,44 +3860,19 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             </div>
 
             {(token || stableUrl) && (
-              <details
-                style={{
-                  marginTop: 12,
-                  paddingTop: 10,
-                  borderTop: "1px solid var(--hair)",
-                }}
-              >
-                <summary
-                  style={{
-                    cursor: "pointer",
-                    fontSize: 13,
-                    fontWeight: 500,
-                    color: "var(--muted)",
-                    userSelect: "none",
-                  }}
-                >
+              <details className="s-details-divider">
+                <summary className="s-details-summary">
                   {t("settings.sync.mobileWebManualPairing")}
                 </summary>
 
                 {token && (
-                  <div style={{ marginTop: 10 }}>
-                    <div
-                      className="settings-row-desc"
-                      style={{ marginBottom: 4 }}
-                    >
+                  <div className="u-mt-2">
+                    <div className="settings-row-desc u-mb-1">
                       {t("settings.sync.mobileWebToken")}
                     </div>
-                    <div
-                      style={{ display: "flex", alignItems: "center", gap: 8 }}
-                    >
+                    <div className="u-row">
                       <input
-                        className="s-text-input"
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          width: "auto",
-                          wordBreak: "break-all",
-                        }}
+                        className="s-text-input s-mono-inline"
                         readOnly
                         value={token}
                         aria-label={t("settings.sync.mobileWebToken")}
@@ -4038,27 +3895,12 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                 )}
 
                 {stableUrl && (
-                  <div style={{ marginTop: 10 }}>
-                    <div
-                      className="settings-row-desc"
-                      style={{ marginBottom: 4 }}
-                    >
+                  <div className="u-mt-2">
+                    <div className="settings-row-desc u-mb-1">
                       {t("settings.sync.mobileWebStableLink")}
                     </div>
-                    <div
-                      style={{ display: "flex", alignItems: "center", gap: 8 }}
-                    >
-                      <div
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          fontFamily: "var(--mono, monospace)",
-                          fontSize: 13,
-                          wordBreak: "break-all",
-                        }}
-                      >
-                        {stableUrl}
-                      </div>
+                    <div className="u-row">
+                      <div className="s-mono-inline">{stableUrl}</div>
                       <button
                         type="button"
                         className="s-btn"
@@ -4072,7 +3914,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                         {t("settings.sync.mobileWebCopy")}
                       </button>
                     </div>
-                    <div className="settings-row-desc" style={{ marginTop: 4 }}>
+                    <div className="settings-row-desc u-mt-1">
                       {t("settings.sync.mobileWebStableHint")}
                     </div>
                   </div>
@@ -4397,18 +4239,12 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
           {activeError && (
             <p
               role="alert"
-              style={{
-                fontSize: 12,
-                color: "var(--danger)",
-                marginTop: 8,
-                marginBottom: 0,
-                lineHeight: 1.45,
-              }}
+              className="s-note-p s-note-p--tight s-note-p--danger"
             >
               {activeError}
             </p>
           )}
-          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+          <div className="u-row u-mt-3">
             <button
               type="button"
               className="s-btn primary"
@@ -4446,23 +4282,14 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
               onClose={() => setConfirmingDisconnect(false)}
             />
           )}
-          <p
-            style={{
-              fontSize: 12,
-              color: "var(--muted)",
-              marginTop: 12,
-              lineHeight: 1.5,
-            }}
-          >
-            {t("settings.sync.cloudHint")}
-          </p>
+          <p className="s-note-p">{t("settings.sync.cloudHint")}</p>
         </>
       ) : (
         <>
-          <p className="settings-group-desc" style={{ marginBottom: 12 }}>
+          <p className="settings-group-desc u-mb-3">
             {t("settings.sync.cloudDesc")}
           </p>
-          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+          <div className="u-row u-mb-3">
             <button
               type="button"
               className={`s-btn${mode === "folder" ? " primary" : ""}`}
@@ -4488,7 +4315,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
           </div>
 
           {mode === "folder" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="u-col">
               {(detected.data?.length ?? 0) > 0 && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   <span
@@ -4516,13 +4343,10 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   ))}
                 </div>
               )}
-              <label
-                htmlFor={folderPathId}
-                style={{ fontSize: 12, color: "var(--muted)" }}
-              >
+              <label htmlFor={folderPathId} className="u-text-muted-sm">
                 {t("settings.sync.cloudModeFolder")}
               </label>
-              <div style={{ display: "flex", gap: 8 }}>
+              <div className="u-row">
                 <input
                   id={folderPathId}
                   className="modal-input"
@@ -4547,17 +4371,13 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
               </div>
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <label
-                htmlFor={webdavUrlId}
-                style={{ fontSize: 12, color: "var(--muted)" }}
-              >
+            <div className="u-col">
+              <label htmlFor={webdavUrlId} className="u-text-muted-sm">
                 {t("settings.sync.mobileWebUrl")}
               </label>
               <input
                 id={webdavUrlId}
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 placeholder={t("settings.sync.cloudWebdavUrlPlaceholder")}
                 {...NO_AUTOCORRECT}
                 value={webdavUrl}
@@ -4567,16 +4387,12 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   setInlineError(null);
                 }}
               />
-              <label
-                htmlFor={webdavUserId}
-                style={{ fontSize: 12, color: "var(--muted)" }}
-              >
+              <label htmlFor={webdavUserId} className="u-text-muted-sm">
                 {t("settings.sync.userPlaceholder")}
               </label>
               <input
                 id={webdavUserId}
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 placeholder={t("settings.sync.cloudWebdavUserPlaceholder")}
                 {...NO_AUTOCORRECT}
                 value={webdavUser}
@@ -4586,16 +4402,12 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   setInlineError(null);
                 }}
               />
-              <label
-                htmlFor={webdavPassId}
-                style={{ fontSize: 12, color: "var(--muted)" }}
-              >
+              <label htmlFor={webdavPassId} className="u-text-muted-sm">
                 {t("settings.sync.passPlaceholder")}
               </label>
               <input
                 id={webdavPassId}
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 type="password"
                 placeholder={
                   hasPassword
@@ -4610,17 +4422,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
                   setInlineError(null);
                 }}
               />
-              <label
-                htmlFor={insecureId}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12,
-                  color: "var(--muted)",
-                  cursor: "pointer",
-                }}
-              >
+              <label htmlFor={insecureId} className="s-check-label">
                 <input
                   id={insecureId}
                   type="checkbox"
@@ -4639,12 +4441,11 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
           {testState && (
             <p
               role={testState.ok ? "status" : "alert"}
-              style={{
-                fontSize: 12,
-                color: testState.ok ? "var(--accent)" : "var(--danger)",
-                marginTop: 8,
-                marginBottom: 0,
-              }}
+              className={
+                testState.ok
+                  ? "s-note-p s-note-p--tight u-text-accent-sm"
+                  : "s-note-p s-note-p--tight s-note-p--danger"
+              }
             >
               {testState.message}
             </p>
@@ -4652,18 +4453,13 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
           {!testState && activeError && (
             <p
               role="alert"
-              style={{
-                fontSize: 12,
-                color: "var(--danger)",
-                marginTop: 8,
-                marginBottom: 0,
-              }}
+              className="s-note-p s-note-p--tight s-note-p--danger"
             >
               {activeError}
             </p>
           )}
 
-          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+          <div className="u-row u-mt-3">
             <button
               type="button"
               className="s-btn"
@@ -4697,16 +4493,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
               </button>
             )}
           </div>
-          <p
-            style={{
-              fontSize: 12,
-              color: "var(--muted)",
-              marginTop: 12,
-              lineHeight: 1.5,
-            }}
-          >
-            {t("settings.sync.cloudHint")}
-          </p>
+          <p className="s-note-p">{t("settings.sync.cloudHint")}</p>
         </>
       )}
     </div>
@@ -4817,7 +4604,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 {t("settings.sync.statusConnected")}
               </span>
             </div>
-            <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <div className="u-row u-mt-3">
               <button
                 type="button"
                 className="s-btn primary"
@@ -4836,26 +4623,16 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 {t("settings.sync.disconnect")}
               </button>
             </div>
-            <p
-              style={{
-                fontSize: 12,
-                color: "var(--muted)",
-                marginTop: 12,
-                lineHeight: 1.5,
-              }}
-            >
-              {t("settings.sync.syncHint")}
-            </p>
+            <p className="s-note-p">{t("settings.sync.syncHint")}</p>
           </>
         ) : (
           <>
-            <p className="settings-group-desc" style={{ marginBottom: 14 }}>
+            <p className="settings-group-desc u-mb-3">
               {t("settings.sync.connectHint")}
             </p>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="u-col">
               <select
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 value={provider}
                 onChange={(e) =>
                   setProvider(e.target.value as api.GReaderProvider)
@@ -4870,8 +4647,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 </option>
               </select>
               <input
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 aria-label={t("settings.sync.serverPlaceholder")}
                 placeholder={t("settings.sync.serverPlaceholder")}
                 {...NO_AUTOCORRECT}
@@ -4879,8 +4655,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 onChange={(e) => setUrl(e.target.value)}
               />
               <input
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 aria-label={`${t("settings.nav.sync")} · ${t("settings.sync.userPlaceholder")}`}
                 placeholder={t("settings.sync.userPlaceholder")}
                 {...NO_AUTOCORRECT}
@@ -4888,8 +4663,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 onChange={(e) => setUser(e.target.value)}
               />
               <input
-                className="modal-input"
-                style={{ margin: 0 }}
+                className="modal-input u-m-0"
                 type="password"
                 aria-label={
                   provider === "miniflux"
@@ -4939,7 +4713,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
           {t("settings.sync.otherServices")}
         </h3>
         {unavailable.map((s) => (
-          <div key={s.name} className="s-service" style={{ opacity: 0.6 }}>
+          <div key={s.name} className="s-service s-service--muted">
             <div className="logo" style={{ background: s.color }}>
               {s.initial}
             </div>
@@ -5280,9 +5054,7 @@ function IntegrationsSection() {
           />
         )}
         {settings.customs.length === 0 && editing !== "new" && (
-          <div
-            style={{ padding: "14px 4px", fontSize: 13, color: "var(--muted)" }}
-          >
+          <div className="u-empty-note">
             {t("settings.integrations.customEmpty")}
           </div>
         )}
@@ -5352,8 +5124,7 @@ function IntegrationsSection() {
         {editing !== "new" && (
           <button
             type="button"
-            className="s-btn primary"
-            style={{ marginTop: 12 }}
+            className="s-btn primary u-mt-3"
             onClick={() => setEditing("new")}
           >
             <Icon name="plus" size={12} />{" "}
@@ -7121,17 +6892,9 @@ function ParserSettingsModal({
         ))}
         <p className="integ-hint">{t(meta.cookieHintKey)}</p>
 
-        <div
-          style={{
-            display: "flex",
-            gap: 8,
-            alignItems: "center",
-            marginTop: 10,
-          }}
-        >
+        <div className="u-row u-mt-2">
           <input
-            className="s-text-input"
-            style={{ flex: 1 }}
+            className="s-text-input u-flex-1"
             placeholder={t(meta.testPlaceholderKey)}
             aria-label={t(meta.testPlaceholderKey)}
             {...NO_AUTOCORRECT}
@@ -7152,23 +6915,13 @@ function ParserSettingsModal({
         </div>
         {testResult && (
           <p
-            className="integ-hint"
-            style={{
-              color: testOk ? "var(--success)" : "var(--danger)",
-            }}
+            className={`integ-hint ${testOk ? "u-text-success-sm" : "u-text-danger-sm"}`}
           >
             {testResult}
           </p>
         )}
 
-        <div
-          style={{
-            display: "flex",
-            gap: 8,
-            justifyContent: "flex-end",
-            marginTop: 16,
-          }}
-        >
+        <div className="u-row-end u-mt-4">
           <button
             type="button"
             className="s-btn"
@@ -8478,14 +8231,13 @@ function FiltersSection({
 
   return (
     <>
-      <div className="settings-group" style={{ marginBottom: 18 }}>
+      <div className="settings-group u-mb-4">
         <h3 className="settings-group-title">{t("settings.filters.title")}</h3>
         <p className="settings-group-desc">{t("settings.filters.intro")}</p>
         {editing !== "new" && (
           <button
             type="button"
-            className="s-btn primary"
-            style={{ marginTop: 10 }}
+            className="s-btn primary u-mt-2"
             onClick={() => setEditing("new")}
           >
             <Icon name="plus" size={12} /> {t("settings.filters.newRule")}
@@ -8506,11 +8258,7 @@ function FiltersSection({
 
       <div className="settings-group">
         {list.length === 0 && editing !== "new" && (
-          <div
-            style={{ padding: "16px 4px", fontSize: 13, color: "var(--muted)" }}
-          >
-            {t("settings.filters.empty")}
-          </div>
+          <div className="u-empty-note">{t("settings.filters.empty")}</div>
         )}
         {list.map((r) => {
           if (

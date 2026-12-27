@@ -604,8 +604,7 @@ function RouteDetail({
           {t("settings.rsshub.unsupportedDesc")}
           <button
             type="button"
-            className="s-btn"
-            style={{ marginLeft: 8, verticalAlign: "middle" }}
+            className="s-btn u-inline-btn"
             onClick={onOpenEngineSettings}
           >
             {t("settings.rsshub.unsupportedAction")}
@@ -754,10 +753,7 @@ function RouteDetail({
       )}
       {testResult && (
         <p
-          className="rsshub-field-hint"
-          style={{
-            color: testOk ? "var(--success)" : "var(--danger)",
-          }}
+          className={`rsshub-field-hint ${testOk ? "u-text-success-sm" : "u-text-danger-sm"}`}
         >
           {testResult}
         </p>
@@ -1019,14 +1015,7 @@ function EnvEditorModal({
         >
           <Icon name="plus" size={12} /> {t("settings.rsshub.envAdd")}
         </button>
-        <div
-          style={{
-            display: "flex",
-            gap: 8,
-            justifyContent: "flex-end",
-            marginTop: 16,
-          }}
-        >
+        <div className="u-row-end u-mt-4">
           <button type="button" className="s-btn primary" onClick={save}>
             {t("common.save")}
           </button>

@@ -629,14 +629,7 @@ export default function TriageDedupSettingsSection({
         {digestStatsQ.isError && (
           <div
             role="alert"
-            className="settings-group-desc"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              marginTop: "6px",
-              color: "var(--danger)",
-            }}
+            className="settings-group-desc triage-dedup-error-row"
           >
             <span>{t("common.loadFailed")}</span>
             <button
@@ -653,14 +646,7 @@ export default function TriageDedupSettingsSection({
         {dedupCapLoaded && !dedupRetentionKnown && (
           <div
             role="alert"
-            className="settings-group-desc"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              marginTop: "6px",
-              color: "var(--danger)",
-            }}
+            className="settings-group-desc triage-dedup-error-row"
           >
             <span>
               {pickLocaleCopy(i18n.language, {

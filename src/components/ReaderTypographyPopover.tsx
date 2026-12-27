@@ -112,18 +112,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
           <div
             role="status"
             data-eink-override-banner="true"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-              padding: "8px 10px",
-              borderRadius: "8px",
-              border: "1px solid var(--hair-strong)",
-              background: "var(--panel)",
-              fontSize: "11.5px",
-              color: "var(--ink-2)",
-            }}
+            className="eink-override-banner"
           >
             <span>
               {pickLocaleCopy(i18n.language, {
@@ -134,8 +123,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
             </span>
             <button
               type="button"
-              className="s-btn"
-              style={{ flexShrink: 0, fontSize: "11.5px", padding: "3px 8px" }}
+              className="s-btn sm"
               onClick={() => setEinkEnabled(false)}
             >
               {pickLocaleCopy(i18n.language, {

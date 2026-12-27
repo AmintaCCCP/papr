@@ -7,6 +7,8 @@ interface Props {
   faviconUrl?: string | null;
   /** Hash seed for the fallback colour — normally the feed id. */
   seed: string | number;
+  /** Optional class names merged onto the avatar container. */
+  className?: string;
   /** Extra inline styles (size, border-radius) merged onto the avatar. */
   style?: React.CSSProperties;
 }
@@ -16,7 +18,13 @@ interface Props {
  * back to the coloured letter avatar when there is no icon — or when the
  * icon fails to load.
  */
-export default function FeedAvatar({ title, faviconUrl, seed, style }: Props) {
+export default function FeedAvatar({
+  title,
+  faviconUrl,
+  seed,
+  className,
+  style,
+}: Props) {
   const [broken, setBroken] = useState(false);
 
   // The same component instance is reused across list rows as feeds change,
@@ -28,7 +36,7 @@ export default function FeedAvatar({ title, faviconUrl, seed, style }: Props) {
 
   return (
     <span
-      className={`sb-feed-avatar ${showIcon ? "has-icon" : ""}`}
+      className={`sb-feed-avatar${showIcon ? " has-icon" : ""}${className ? ` ${className}` : ""}`}
       style={{ background: showIcon ? undefined : feedColor(seed), ...style }}
     >
       {showIcon ? (
