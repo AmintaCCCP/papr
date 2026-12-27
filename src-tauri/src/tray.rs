@@ -218,8 +218,7 @@ fn handle_event(app: &AppHandle, event: MenuEvent) {
 pub fn build(app: &AppHandle, lang: &str, unread: i64, last: Option<&str>) -> tauri::Result<()> {
     let menu = build_menu(app, lang, unread, last)?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(Image::from_bytes(ICON)?)
-        .icon_as_template(true)
+        .icon_templated(Image::from_bytes(ICON)?)
         .tooltip("Papr")
         .menu(&menu)
         // macOS menu-bar extras open their menu on left click; on Windows and
