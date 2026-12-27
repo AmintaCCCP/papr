@@ -112,7 +112,17 @@ flowchart TB
   - 手动配置过单源间隔、从未抓取或处于失败退避（`consecutive_failures > 0`）的源直接透传，保留既有退避与自动暂停规则；SQLite v51 新增覆盖索引加速候选文章时间采样。
 - **周期维护协调（`MAINTENANCE_LAST_RUN_KEY`）**：`src-tauri/src/scheduler.rs` 在每轮有效刷新后写入设置键 **`MAINTENANCE_LAST_RUN_KEY`** 时间戳，使空闲心跳周期在达到一个完整全局间隔前直接短路跳过重型尾部维护任务，降低空闲 I/O 与唤醒开销。
 
-### 5.4 抓取协议与子进程安全边界（PR #226 / PR #228 / PR #249）
+### 5.4 IMAP Newsletter 安全净化、本地文档导入与网页剪藏概述（PR #274 / PR #276）
+
+- **IMAP Newsletter 安全净化管线（`crates/papr-core/src/ingestion/newsletter.rs`，PR #276）**：
+  - **`cid:` 内联图白名单还原与体积上限**：解析邮件附件中的内联图片并在 `sanitize::sanitize` 之后安全还原为 `data:image/...;base64,...`；严格执行单图体积上限 **`MAX_INLINE_IMAGE_BYTES = 2 MiB`** 与单封邮件累计上限 **`MAX_TOTAL_INLINE_IMAGES_BYTES = 8 MiB`**，并显式拒绝 **`image/svg+xml`** 等高风险格式，防止 SVG 脚本注入与超大邮件内存膨胀。
+  - **基于 `lol_html` 的追踪像素与信标剥离**：在流式 HTML 重写阶段自动识别并移除 `1×1` 隐藏追踪像素与常见邮件打开率信标图片，保护阅读隐私。
+  - **网页版链接与退订链接识别**：自动提取邮件头部与正文中的「浏览器查看网页版（View in browser）」链接与一键退订（`List-Unsubscribe`）链接，便于用户在阅读器中跳转原版页面或清理低价值通讯。
+- **本地文档导入与网页剪藏概述（`crates/papr-core/src/ingestion/local_doc.rs`，PR #274）**：
+  - 支持直接导入本地 **`.md` / `.markdown` / `.txt` / `.epub` / `.pdf`** 文档进入专属「本地库（Local Library）」虚拟源（单文件上限 `50 MiB`、EPUB 防解压炸弹护栏与 SHA-256 `content_hash` 去重），并经过同一 `sanitize::sanitize` 清洗后纳入 FTS5 全文搜索与 AI 总结；
+  - 支持通过桌面端「添加源 → 网页剪藏」或浏览器扩展触发 `papr://clip?url=...` 深链一键剪藏任意网页至稍后阅读，详情请参阅专题指南 [`docs/guides/reading-analytics-and-local-library.md`](reading-analytics-and-local-library.md)。
+
+### 5.5 抓取协议与子进程安全边界（PR #226 / PR #228 / PR #249）
 
 - **HTTP 重定向状态码边界（PR #249）**：`fetch.rs` 仅对标准重定向状态码 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 跳转，避免将 `304 Not Modified` 或其他非重定向 `3xx` 响应误报为 `Redirect missing Location header`。
 - **HTTP(S) 链接白名单、规则二次清洗与 RSSHub 危险环境变量过滤（PR #226 / PR #228）**：全摄取与打开链路仅允许 `http://` / `https://` 协议；规则改写 HTML 后强制重新经过 `sanitize` 二次清洗；本地 RSSHub 子进程通过**危险环境变量前缀与敏感键黑名单**（`DISALLOWED_ENV_KEY_PREFIXES`：`LD_`、`DYLD_`、`BUN_`、`PLAYWRIGHT_`、`OPENSSL_` 以及 `DISALLOWED_ENV_KEYS` 如 `NODE_OPTIONS`/`NODE_TLS_REJECT_UNAUTHORIZED`/`PATH`/`PORT` 等）拒绝高危系统、运行时与代理键注入。

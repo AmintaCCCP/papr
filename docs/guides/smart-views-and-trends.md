@@ -1,15 +1,15 @@
 # 智能视图查询 DSL、零 LLM 本地新兴趋势与精选订阅包指南（Smart Views & Trends）
 
-本指南覆盖 Papr 的三大内容发现与组织子系统（合入于 PR #250，同步基准提交 `70c7ada`）：
+本指南覆盖 Papr 的三大内容发现与组织子系统（合入于 PR #250 / PR #279，同步基准提交 `cde1ce3`）：
 1. **智能视图查询 DSL 与参数化 SQL 编译**（`crates/papr-core/src/saved_views.rs`）
 2. **零 LLM 本地新兴趋势发现与生命周期演进**（`crates/papr-core/src/trends.rs`）
-3. **多语言精选订阅包一键幂等订阅**（`crates/papr-core/resources/starter-packs.json`）
+3. **多语言精选订阅包一键幂等订阅与命令面板跨库知识检索**（`crates/papr-core/resources/starter-packs.json`、`src/lib/commandPaletteKnowledge.ts`）
 
 ---
 
 ## 1. 概述与设计理念
 
-- **可组合、参数化、零注入风险的智能视图**：智能视图（Saved Views）在基础筛选之外引入了可组合查询 DSL，支持 6 种结构化操作符、前缀 `-` 取反、引号短语与全文检索混合编排，并可固定至侧边栏实时展示未读/匹配计数。所有用户输入值均严格通过 `rusqlite::types::Value` 参数绑定，绝不拼接原始 SQL 字符串。
+- **可组合、参数化、零注入风险的智能视图**：智能视图（Saved Views）在基础筛选之外引入了可组合查询 DSL，支持 **11 种结构化操作符**、前缀 `-` 取反、引号短语与全文检索混合编排，并可固定至侧边栏实时展示未读/匹配计数。所有用户输入值均严格通过 `rusqlite::types::Value` 参数绑定，绝不拼接原始 SQL 字符串。
 - **100% 本地 SQLite 零外部 API 的趋势发现**：新兴趋势（Candidate Topics）完全基于本地数据库中的 `articles`、`article_embeddings`、`article_ai_tags` 与 `topic_articles` 运行，**不调用任何外部 LLM 或网络 API，也不写入 `ai_usage_logs`**。当未归类文章在多个独立订阅源中连续出现聚集信号时，自动进入候选观察列表，达到阈值后可一键晋升为正式「关注话题（Topic）」。
 - **多语言精选订阅包开箱即用**：内置 10 套覆盖英文、简体中文与日文的精选订阅包，按主题自动创建或复用对应文件夹并幂等添加订阅源，降低新用户冷启动门槛。
 
@@ -25,7 +25,7 @@ flowchart LR
     GUARD -->|"超限"| ERR["返回 ParseError<br/>（含非法词元与修复建议）"]
     GUARD -->|"通过"| LEX["词法切分<br/>支持引号短语与前缀 '-' 取反"]
     LEX --> CLASS{"词元分类"}
-    CLASS -->|"state: / tag: / feed:<br/>folder: / has: / saved:"| STRUCT["解析为 StructuredTerm<br/>校验枚举值与相对日期区间顺序"]
+    CLASS -->|"state: / tag: / feed: / folder: / has: / saved:<br/>triage: / score: / type: / author: / site:(domain:)"| STRUCT["解析为 StructuredTerm<br/>校验枚举值、分数区间与相对日期区间顺序"]
     CLASS -->|"普通词项 / 引号短语"| FREE["归入 free_text 列表"]
     STRUCT -->|"语法或值非法"| ERR
     STRUCT --> COMP["参数化 SQL 编译器<br/>所有值绑定为 rusqlite::types::Value<br/>folder: 展开为 WITH RECURSIVE matched(id) 递归 CTE"]
@@ -68,9 +68,9 @@ flowchart TB
 
 ## 3. 智能视图查询 DSL（`crates/papr-core/src/saved_views.rs`）
 
-### 3.1 六种结构化操作符速查表
+### 3.1 十一种结构化操作符速查表
 
-所有结构化操作符均支持在前面添加 `-` 进行**逻辑取反**（如 `-state:read`、`-tag:sponsor`），且可使用英文双引号包裹含空格的短语（如 `folder:"AI & Engineering"`、`"distributed systems"`）。多个条件之间默认以 **AND** 组合。
+所有结构化操作符均支持在前面添加 `-` 进行**逻辑取反**（如 `-state:read`、`-tag:sponsor`、`-type:podcast`），且可使用英文双引号包裹含空格的短语（如 `folder:"AI & Engineering"`、`author:"Simon Willison"`、`"distributed systems"`）。多个条件之间默认以 **AND** 组合。
 
 | 操作符 | 支持取值与匹配规则 | 示例 |
 | --- | --- | --- |
@@ -78,10 +78,15 @@ flowchart TB
 | **`tag:`** | 大小写不敏感匹配用户标签（`tags`）与 AI 自动标签（`article_ai_tags`） | `tag:rust -tag:newsletter` |
 | **`feed:`** | 大小写不敏感子串匹配订阅源标题（`feeds.title`），或直接传入纯数字 `feed_id` | `feed:"Cloudflare" feed:42` |
 | **`folder:`** | 大小写不敏感子串匹配文件夹名称（`folders.name`），并通过 `WITH RECURSIVE matched(id)` CTE **自动递归匹配命中的所有后代子文件夹**（依据 `folders.parent_id`） | `folder:"AI & Engineering"` |
-| **`has:`** | 枚举值：`highlights`（存在划线）、`notes`（存在非空批注） | `has:highlights has:notes` |
+| **`has:`** | 6 个枚举值：`highlights`（存在划线）、`notes`（存在非空批注）、`summary`（已有 AI 摘要）、`fulltext`（已提取全文）、`translated` / `translation`（已有译文）、`audio`（含播客/音频附件） | `has:highlights has:summary -has:audio` |
 | **`saved:`** | 基于 `datetime(COALESCE(a.published_at, a.fetched_at))` 的相对时间区间，支持单位 `m`（分钟）、`h`（小时）、`d`（天） | `saved:7d..`（近 7 天内）、`saved:..24h`（早于 24 小时前）、`saved:30d..7d`（30 天前至 7 天前） |
+| **`triage:`** | AI 分诊状态与档位枚举：`must_read`、`worth_reading`、`skippable`、`archived`、`high`、`normal`、`low`、`rescued`、`failed`、`untriaged` | `triage:must_read -triage:archived` |
+| **`score:`** | 数值比较阈值（支持 `>=`、`>`、`<=`、`<`、`=`），同时兼容 `0–10` 原生分制与 `0–100` 百分制 | `score:>=8`、`score:>=80` |
+| **`type:`** | 订阅源类型别名：`rss`、`youtube`、`podcast`、`newsletter`、`social`、`web`、`local`，并兼容精确 `SourceType` 枚举值 | `type:newsletter`、`-type:podcast` |
+| **`author:`** | 大小写不敏感子串匹配文章作者（`articles.author`） | `author:"Simon Willison"` |
+| **`site:` / `domain:`** | 按主机边界匹配 `articles.url` 与 `feeds.site_url`（支持精确域名与子域名匹配） | `site:cloudflare.com`、`domain:github.com` |
 
-除上述 6 种操作符外，查询中其余未被识别为操作符的词项与引号短语会自动归入 `free_text`，通过 `search::build_lexical_where_clause` 编译为 FTS5 / trigram / `LIKE` 词法检索条件，实现结构化过滤与全文检索的无缝混用。
+除上述 11 种操作符外，查询中其余未被识别为操作符的词项与引号短语会自动归入 `free_text`，通过 `search::build_lexical_where_clause` 编译为 FTS5 / trigram / `LIKE` 词法检索条件，实现结构化过滤与全文检索的无缝混用。
 
 ### 3.2 查询护栏与安全不变量
 
@@ -91,6 +96,21 @@ flowchart TB
 | **`MAX_QUERY_TOKENS`** | `32` 个 | 限制结构化操作符与自由文本词项的总词元数，保障 SQL 编译与执行延迟可控 |
 | **参数化 SQL 安全不变量** | 100% `rusqlite::types::Value` 绑定 | 解析器产出强类型 `ParsedQuery`，所有用户输入均作为绑定参数传入 SQLite，杜绝 SQL 注入 |
 | **可操作错误提示（`ParseError`）** | `message` + `invalid_token` + `suggestion` | 语法错误（如未知操作符、非法 `state:`/`has:` 枚举值或倒置的 `saved:` 区间）会精确定位出错词元并给出修正建议 |
+
+### 3.3 命令面板 6 类跨库知识检索（`src/lib/commandPaletteKnowledge.ts`，PR #279）
+
+桌面端命令面板（`Mod+K`，`src/components/CommandPalette.tsx`）在文章检索之上扩展为统一的**跨库知识检索**入口，提供 **6 个检索分类**（`KNOWLEDGE_CATEGORIES`）：
+
+| 分类 ID（`KnowledgeCategory`） | 检索范围 | 交互与降级说明 |
+| --- | --- | --- |
+| **`all`** | 聚合全部知识来源（文章 + 高亮 + 话题 + 标签 + 简报） | 按类别分组展示命中条目，支持键盘上下选择直达对应视图 |
+| **`article`** | 本地文章库（支持普通关键词与智能视图 DSL 检索） | 直接复用本地 FTS5 / 语义检索与 DSL 过滤 |
+| **`highlight`** | 划线与批注库（`highlights`） | 匹配划线正文与用户批注，点击直接跳转至原文章对应高亮 |
+| **`topic`** | 关注话题（`topics`） | 匹配话题名称与关键词，展示关联文章计数 |
+| **`tag`** | 用户标签与 AI 标签（`tags`） | 匹配标签名并展示未读/总计数量，选中即切入对应标签视图 |
+| **`briefing`** | 历史 AI 简报（`briefings`） | 匹配简报标题、范围标签与正文内容，选中直接打开对应简报 |
+
+- **部分失败容错与重试**：四个辅助知识源（`highlights`、`topics`、`tags`、`briefings`）独立并发加载；若其中某一项加载失败，其余分类结果仍正常展示，并在顶部提示具体失败来源与一键重试按钮，不阻塞用户检索。
 
 ---
 
@@ -175,7 +195,7 @@ Papr 在编译期内置了 **10 套精选订阅包**，覆盖英文（4 套）�
 | --- | --- | --- |
 | DSL 校验失败提示查询超长或词元过多 | 输入超过 `MAX_QUERY_LEN`（`1024` 字节）或 `MAX_QUERY_TOKENS`（`32` 个词元） | 精简冗余关键词，优先使用 `folder:` / `tag:` 分组过滤代替逐一罗列大量 `feed:` 条件 |
 | `saved:` 时间区间报解析错误 | 区间上下界倒置（例如写成 `saved:7d..30d`）或使用了不支持的单位 | 相对时间区间应遵循「较早..较近」顺序，如 `saved:30d..7d`、`saved:7d..`（近 7 天）或 `saved:..24h`（早于 24 小时），仅支持 `m`/`h`/`d` 单位 |
-| `state:` 或 `has:` 条件不生效或报错 | 取值拼写不在合法枚举集合内 | `state:` 仅接受 `unread`、`read`、`starred`、`read_later`；`has:` 仅接受 `highlights`、`notes` |
+| `state:`、`has:` 或 `triage:` 条件不生效或报错 | 取值拼写不在合法枚举集合内 | `state:` 仅接受 `unread`、`read`、`starred`、`read_later`；`has:` 接受 `highlights`、`notes`、`summary`、`fulltext`、`translated`（`translation`）、`audio`；`triage:` 接受 `must_read`、`worth_reading`、`skippable`、`archived`、`high`、`normal`、`low`、`rescued`、`failed`、`untriaged` |
 | 执行 `scan_candidate_topics` 后没有任何新兴趋势产出 | 订阅源数量少于 2 个、近期文章均已归入现有 Topic，或宽泛标签被 `BROAD_TAG_DF = 0.10` 过滤 | 确保至少有 2 个不同订阅源在近 14 天内报道了同一未归类主题；启用本地向量模型（ONNX / Ollama）可显著提升跨词跨语种的聚类召回 |
 | 候选趋势一直停留在 `observing` 未变为 `promotable` | 累计跨日命中 `hit_count` 尚未达到 `DEFAULT_UPGRADE_THRESHOLD = 3` | 同日多次扫描为幂等操作不会叠加 `hit_count`，需待该主题在至少 3 个不同 UTC 自然日持续命中后自动升级 |
 | 重复点击精选订阅包担心出现重复订阅 | 误以为会重复创建文件夹或订阅项 | `subscribe_starter_pack` 具备完整幂等性，已存在的文件夹与 Feed URL 会自动复用和跳过 |

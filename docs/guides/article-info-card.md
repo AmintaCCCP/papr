@@ -1,6 +1,6 @@
 # 文章 AI 信息卡片指南（Article AI Info Card）
 
-本指南覆盖 Papr 的文章 AI 信息卡片子系统（合入于 PR #251 / PR #254，基准提交 `70c7ada`）：
+本指南覆盖 Papr 的文章 AI 信息卡片子系统（合入于 PR #251 / PR #254，基准提交 `cde1ce3`）：
 1. **后端结构化 AI 抽取与分级路由管线**（`crates/papr-core/src/ai.rs`、`src-tauri/src/ai_pipelines.rs`、`src-tauri/src/lib.rs`）
 2. **Teenage Engineering（TE）风格确定性渲染与双格式导出**（`src/lib/articleInfoCard.ts`、`src/components/ArticleInfoCardModal.tsx`）
 3. **零外部依赖离线二维码编码引擎**（`src/lib/offlineQrCode.ts`）

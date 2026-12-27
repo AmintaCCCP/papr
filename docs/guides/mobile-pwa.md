@@ -1,0 +1,123 @@
+# 局域网移动 PWA、离线媒体播放与手势分诊指南（Mobile PWA）
+
+本指南覆盖 Papr 的内嵌局域网移动 Web/PWA 服务、回环离线媒体播放与移动端手势分诊子系统（含 PR #277 手势分诊升级，同步基准提交 `cde1ce3`）：
+1. **编译期内嵌局域网 HTTP 服务与一次性配对码鉴权**（`src-tauri/src/web_server.rs`、`src-tauri/src/server_lifecycle.rs`）
+2. **基于 `mobile-sync` 的桌面/移动实时双向同步与 `LocalMediaServerHandle` HTTP Range 音频服务**（`src-tauri/src/web_server.rs`）
+3. **无构建移动端 PWA 前端、列表滑动分诊与无障碍降级**（`src-tauri/mobile-web/app.js`、`src-tauri/mobile-web/styles.css`、`src-tauri/mobile-web/index.html`）
+
+---
+
+## 1. 概述与局域网前置条件
+
+Papr 桌面端内置一套轻量级局域网移动 Web + PWA 服务，让手机或平板无需安装独立 App、无需公网服务器或第三方云账号，即可在同一局域网内直连桌面端本地 SQLite 数据库（`papr.db`），完整体验双语阅读、划线批注、播客精读、AI 简报、滑动分诊与离线音频播放。
+
+### 编译期内嵌与前置条件
+
+- **零构建编译期内嵌**：`src-tauri/mobile-web/` 下的 `index.html`、`styles.css`、`app.js`、`manifest.webmanifest` 与应用图标全部在编译期通过 Rust `include_str!` / `include_bytes!` 直接嵌入桌面端二进制文件，运行时不依赖外部静态目录或前端构建产物。
+- **默认端口与并发上限**：服务基于 `hyper 1` + `tokio` 默认监听 **`0.0.0.0:14320`**（常量 `DEFAULT_PORT = 14320`，可在设置键 `web_server_port` 调整为 `>= 1024` 的任意端口），最大并发连接上限 **`MAX_CONNECTIONS = 64`**，由 `server_lifecycle.rs` 统一托管启停并在退出时自动回收。
+- **网络前置条件**：手机与运行 Papr 的桌面电脑需处于同一局域网（Wi-Fi / 热点），且桌面端操作系统防火墙放行对应监听端口（默认 TCP `14320`）。
+
+---
+
+## 2. 架构、鉴权、Range 媒体与手势交互图（Mermaid）
+
+### 图 1：局域网配对鉴权、双向同步与 HTTP Range 媒体服务架构
+
+```mermaid
+sequenceDiagram
+    participant Phone as 手机浏览器 / PWA
+    participant WebSrv as web_server.rs (:14320)
+    participant State as 桌面 AppState & DbPool
+    participant Desktop as 桌面 Webview (React)
+    participant MediaSrv as LocalMediaServerHandle (回环)
+
+    Note over WebSrv: 开启服务生成一次性配对码（PAIR_CODE_TTL = 600s）
+    Phone->>WebSrv: 1. 扫码访问 http://<LAN-IP>:14320/?pair=<code>
+    WebSrv-->>Phone: 校验未过期且未使用 → 签发持久 web_server_token（Cookie / Bearer）
+    Note over WebSrv: 常规 /api/* 路由拒绝 URL Query 携带凭据
+
+    Phone->>WebSrv: 2. /api/* 发起状态变更（标已读 / 星标 / 稍后阅读 / 划线 / 播客进度）
+    WebSrv->>State: 经 DbPool::write 原子写入本地 papr.db
+    WebSrv->>Desktop: app.emit("mobile-sync", ())
+    Desktop-->>Desktop: 实时刷新文章列表、未读计数与播客播放进度
+
+    Desktop->>MediaSrv: 3. 桌面 PlayerBar 请求本地离线播客音频（Range: bytes=...）
+    MediaSrv-->>Desktop: 返回 200 OK / 206 Partial Content（Accept-Ranges + Content-Range）/ 416
+```
+
+### 图 2：移动端文章列表手势分诊与下拉刷新状态机（`mobile-web/app.js`）
+
+```mermaid
+flowchart TD
+    START["手指按下（pointer/touch start）"] --> EDGE{"起点距屏幕边缘 < 20px？"}
+    EDGE -->|"是（边缘防误触）"| SYSTEM["放行系统返回/侧边手势"]
+    EDGE -->|"否"| MOVE["监听位移 (dx, dy)"]
+    MOVE --> DEAD{"位移超过死区 10px？"}
+    DEAD -->|"否"| WAIT["保持静止，视为普通点击"]
+    DEAD -->|"是"| AXIS{"判定主方向"}
+
+    AXIS -->|"纵向向下且列表已在顶部"| PTR["下拉刷新（Pull-to-Refresh）<br/>最大下拉 96px · 刷新占位高度 44px"]
+    PTR --> PTRREL{"释放时下拉距离 ≥ 64px？"}
+    PTRREL -->|"是"| REFRESH["触发列表刷新请求"]
+    PTRREL -->|"否"| RESET["回弹复位"]
+
+    AXIS -->|"横向向右滑动"| RIGHT["右滑标已读 / 未读<br/>最大行程 128px"]
+    RIGHT --> RREL{"释放时右滑距离 ≥ 76px？"}
+    RREL -->|"是"| TOGGLEREAD["切换文章已读状态 + emit mobile-sync"]
+    RREL -->|"否"| RESET
+
+    AXIS -->|"横向向左滑动"| LEFT["左滑展开快捷操作区<br/>最大行程 184px"]
+    LEFT --> LREL{"释放时左滑距离 ≥ 56px？"}
+    LREL -->|"是"| OPEN["吸附展开 160px 操作区<br/>（星标 / 稍后阅读，同步开启 tabindex）"]
+    LREL -->|"否"| CLOSE["收起操作区（按钮设为 tabindex=-1）"]
+```
+
+---
+
+## 3. 鉴权、双向同步与离线音频 Range 服务机制
+
+### 3.1 一次性配对码与会话令牌安全模型
+
+- **10 分钟一次性配对码**：桌面端开启局域网服务并展示二维码时，生成有效期为 **`PAIR_CODE_TTL = 600s`（10 分钟）** 的一次性配对码；手机扫码访问 `/?pair=<code>` 后，服务端校验配对码有效并签发持久会话令牌（`web_server_token`），配对码随即失效，避免局域网长期暴露静态链接。
+- **严格凭据通道**：认证建立后，移动端常规 `/api/*` 请求统一使用 `Authorization: Bearer <token>` 或会话 Cookie 传递凭据，服务端明确拒绝在普通 `/api/*` 的 URL 查询参数中携带令牌，降低日志或浏览器历史泄露风险。
+- **连接与请求体护栏**：最大并发连接数 `MAX_CONNECTIONS = 64`，请求头读取超时 `15s`、请求体超时 `30s`、JSON 请求体上限 `64 KiB`。
+
+### 3.2 `mobile-sync` 双向状态同步
+
+- 移动端与桌面端共享同一个 `AppState` 与 `DbPool`（单写 4 读 SQLite WAL 连接池）。
+- 每当移动端触发已读/未读切换、星标、稍后阅读、划线创建/更新/删除或播客播放进度更新时，`web_server.rs` 在数据库提交完成后立即向桌面 Webview 派发 **`mobile-sync`** 事件，桌面端随即刷新未读计数、列表状态与播客进度，无需手动刷新。
+
+### 3.3 `LocalMediaServerHandle` 离线音频 HTTP Range 服务
+
+- 即使局域网移动 Web 服务处于关闭状态，桌面端仍通过独立的本地回环媒体服务 **`LocalMediaServerHandle`** 为已缓存的离线播客音频（`podcast-cache/`）提供标准 HTTP 字节范围请求支持：
+  - 无 `Range` 头：返回 **`200 OK`** 与完整音频流（附带 `Accept-Ranges: bytes`）；
+  - 合法 `Range: bytes=<start>-<end>`：返回 **`206 Partial Content`**、`Content-Range` 与精确 `Content-Length`，支持 `PlayerBar` 与移动浏览器秒级拖拽进度条；
+  - 越界或不可满足范围：规范返回 **`416 Range Not Satisfiable`**。
+
+---
+
+## 4. 移动端手势参数与无障碍降级表（`src-tauri/mobile-web/app.js`）
+
+PR #277 为移动端文章列表新增原生级滑动分诊与下拉刷新手势，同时保留完整的键盘与辅助技术无障碍降级方案：
+
+| 交互机制 | 源码常量 | 像素阈值 / 规则 | 行为说明 |
+| --- | --- | --- | --- |
+| **手势启动死区** | 死区阈值 | **`10px`** | 位移小于 `10px` 时不锁定手势，避免轻触点击文章被误判为滑动 |
+| **屏幕边缘防误触** | 边缘保护区 | **`20px`** | 触摸起点距离左右屏幕边缘 `< 20px` 时直接放行，避免与 iOS/Android 系统边缘返回手势冲突 |
+| **右滑切换已读** | 触发阈值 / `SWIPE_READ_MAX_PX` | 触发 **`76px`**（最大行程 `128px`） | 右滑超过 `76px` 释放即切换该文章的已读/未读状态并同步至桌面端 |
+| **左滑快捷操作区** | `SWIPE_LEFT_OPEN_WIDTH_PX` / `SWIPE_LEFT_SNAP_THRESHOLD_PX` / `SWIPE_LEFT_MAX_PX` | 展开宽 **`160px`** · 吸附阈值 `56px` · 最大 `184px` | 左滑超过 `56px` 自动吸附展开 `160px` 操作区，露出「星标」与「稍后阅读」快捷按钮（同一时间仅保持单行展开） |
+| **下拉刷新** | `PTR_THRESHOLD_PX` / `PTR_MAX_PULL_PX` / `PTR_REFRESHING_HEIGHT_PX` | 触发 **`64px`** · 最大 `96px` · 刷新占位 `44px` | 列表滚动至顶部时下拉超过 `64px` 释放即刷新最新文章流 |
+| **无障碍点击降级** | `tabindex` + `aria-label` | 展开时可聚焦，收起时隔离焦点 | 左滑操作区中的「星标」与「稍后阅读」均为语义化 `<button>`，动态维护 `tabindex` 与本地化 `aria-label`（同时在文章阅读页底栏提供直接点击入口），确保屏幕阅读器与键盘/开关控制用户无需依赖滑动手势即可完成全部分诊操作 |
+
+---
+
+## 5. 常见局域网连接与媒体播放排错指引
+
+| 现象 / 报错 | 原因分析 | 排查与解决方法 |
+| --- | --- | --- |
+| 手机扫码后页面无法打开或一直转圈 | 手机与电脑不在同一局域网、路由器开启了 AP 隔离，或桌面防火墙拦截了 TCP `14320` 端口 | 确认两台设备连接同一 Wi-Fi（关闭访客网络/AP 隔离）；在 macOS/Windows/Linux 防火墙中放行 Papr 或所配端口（默认 `14320`） |
+| 扫码提示配对码无效或已过期 | 一次性配对码已超过 **`600s`（10 分钟）** 有效期或已被使用过一次 | 在桌面端「设置 → 移动端服务」重新刷新配对二维码并重新扫码 |
+| 端口 `14320` 已被其他程序占用 | 本机其他服务占用了默认端口 | 在桌面端设置中修改 `web_server_port` 为其他 `>= 1024` 的空闲端口并重启服务 |
+| 手机端标记已读或划线后，桌面端未立刻变化 | 局域网连接中断导致请求未提交，或桌面端正处于离线挂起状态 | 确认手机端操作无网络报错；成功提交后 `web_server.rs` 会立即广播 `mobile-sync` 触发桌面端刷新 |
+| 播客音频无法拖拽进度条或报 `416` | 缓存文件尚未下载完成、被 LRU 淘汰或请求范围越界 | 等待单集下载完成或重新点击缓存；正常离线文件由 `LocalMediaServerHandle` 提供标准 `206 Partial Content` 分片响应 |
+| iOS Safari 添加到主屏幕（PWA）后无法滑动返回 | 边缘手势需从最左侧 `< 20px` 触发 | 从屏幕最左边缘 `20px` 内向右滑动即可触发系统返回，文章行内 `20px` 以外右滑才会触发已读分诊 |
