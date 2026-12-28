@@ -135,9 +135,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const applyPreset = (preset: ReaderTypographyPreset) => {
     const v = preset.values;
     setReaderFont(v.readerFont);
-    if (v.readerFont === "custom") {
-      setReaderCustomFont(v.readerCustomFont);
-    }
+    setReaderCustomFont(v.readerCustomFont);
     setReaderAlign(v.readerAlign);
     setReader({
       readerSize: v.readerSize,

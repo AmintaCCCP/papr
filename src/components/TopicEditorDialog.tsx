@@ -335,7 +335,9 @@ export default function TopicEditorDialog({
     if (!display) return;
     const norm = display.toLowerCase();
     setTagDisplay((prev) => ({ ...prev, [norm]: display }));
-    if (mutedTags.some((x) => sameTag(x, norm))) {
+    const alreadySeed = seedTags.some((x) => sameTag(x, norm));
+    const canBecomeSeed = alreadySeed || seedTags.length < MAX_SEED_TAGS;
+    if (canBecomeSeed && mutedTags.some((x) => sameTag(x, norm))) {
       setMutedTags((prev) => prev.filter((x) => !sameTag(x, norm)));
       setTagConflictNotice(mutedCopy.conflictMovedToSeed(display));
     } else {
@@ -353,7 +355,9 @@ export default function TopicEditorDialog({
 
   const toggleSeedTag = (norm: string) => {
     const isCurrentlySelected = seedTags.some((tag) => sameTag(tag, norm));
-    if (!isCurrentlySelected && mutedTags.some((tag) => sameTag(tag, norm))) {
+    const canBecomeSeed =
+      !isCurrentlySelected && seedTags.length < MAX_SEED_TAGS;
+    if (canBecomeSeed && mutedTags.some((tag) => sameTag(tag, norm))) {
       setMutedTags((prev) => prev.filter((tag) => !sameTag(tag, norm)));
       setTagConflictNotice(
         mutedCopy.conflictMovedToSeed(tagDisplay[norm] ?? norm),

@@ -374,4 +374,31 @@ describe("TopicEditorDialog", () => {
       container.querySelector('[data-testid="topic-muted-preview-badge"]'),
     ).not.toBeNull();
   });
+
+  it("keeps a muted tag when the seed list is already at the limit", async () => {
+    vi.useFakeTimers();
+    const seedTags = Array.from({ length: 20 }, (_, i) => `seed-${i}`);
+    const { container } = render(
+      <TopicEditorDialog
+        topic={makeTopic(seedTags, ["promo"])}
+        onSaved={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    const tagSearch = container.querySelector<HTMLInputElement>(
+      ".topic-tag-search input",
+    )!;
+    fireEvent.change(tagSearch, { target: { value: "promo" } });
+    fireEvent.keyDown(tagSearch, { key: "Enter" });
+
+    // Seed list was full, so "promo" must stay in muted tags rather than vanish.
+    expect(container.querySelector('[data-muted-tag="promo"]')).not.toBeNull();
+    const seedTexts = Array.from(
+      container.querySelectorAll(".topic-dialog-tags .tag"),
+    ).map((el) => el.textContent);
+    expect(seedTexts.some((t) => t?.includes("#promo"))).toBe(false);
+    expect(seedTexts).toHaveLength(20);
+  });
 });

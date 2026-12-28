@@ -361,9 +361,14 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     expect(techDocsBtn).toBeTruthy();
     expect(compactBtn).toBeTruthy();
 
+    // A stale custom font must be cleared when a built-in preset applies.
+    useUi.getState().setReaderFont("custom");
+    useUi.getState().setReaderCustomFont("Stale Custom Font");
+
     // Apply Long Read preset
     fireEvent.click(longReadBtn);
     expect(useUi.getState().readerFont).toBe("serif");
+    expect(useUi.getState().readerCustomFont).toBe("");
     expect(useUi.getState().readerSize).toBe(18);
     expect(useUi.getState().readerLeading).toBe(180);
     expect(useUi.getState().readerWidth).toBe(680);

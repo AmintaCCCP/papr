@@ -196,13 +196,15 @@ export function loadCustomTypographyPresets(): ReaderTypographyPreset[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const out: ReaderTypographyPreset[] = [];
+    const seenIds = new Set<string>();
     for (const item of parsed) {
       if (!item || typeof item !== "object") continue;
       const rec = item as Record<string, unknown>;
       const id = typeof rec.id === "string" ? rec.id.trim() : "";
       const name = typeof rec.name === "string" ? rec.name.trim() : "";
       const values = sanitizeValues(rec.values);
-      if (!id || !name || !values) continue;
+      if (!id || !name || !values || seenIds.has(id)) continue;
+      seenIds.add(id);
       out.push({ id, name: name.slice(0, 24), values });
       if (out.length >= MAX_CUSTOM_TYPOGRAPHY_PRESETS) break;
     }
