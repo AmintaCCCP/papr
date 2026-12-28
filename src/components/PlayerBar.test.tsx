@@ -14,6 +14,7 @@ import PlayerBar from "./PlayerBar";
 class MockUtterance {
   text: string;
   rate = 1;
+  volume = 1;
   lang = "";
   voice: SpeechSynthesisVoice | null = null;
   onend: (() => void) | null = null;
@@ -52,6 +53,8 @@ describe("PlayerBar Web Speech TTS", () => {
     localStorage.clear();
     usePlayer.getState().close();
     usePlayer.getState().setRate(1);
+    usePlayer.getState().setVolume(1);
+    usePlayer.getState().setMuted(false);
     usePlayer.getState().setVoiceUri("");
     usePlayer.getState().setAutoScroll(true);
 
@@ -136,8 +139,9 @@ describe("PlayerBar Web Speech TTS", () => {
     expect(spoken[1].text).toBe("Sentence two.");
     expect(screen.getByText("2 / 3")).toBeTruthy();
 
-    // Change playback speed -> immediately re-speaks current sentence at new rate.
+    // Change playback speed via speed popover -> immediately re-speaks current sentence at new rate.
     fireEvent.click(screen.getByRole("button", { name: /Playback speed/i }));
+    fireEvent.click(screen.getByRole("button", { name: "1.25×" }));
     expect(spoken.length).toBe(3);
     expect(spoken[2].text).toBe("Sentence two.");
     expect(spoken[2].rate).toBe(1.25);
@@ -327,5 +331,164 @@ describe("PlayerBar Web Speech TTS", () => {
     expect(speakMock).toHaveBeenCalledTimes(1);
     expect(cancelMock).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("syncs podcast <audio> volume and mute state and persists to localStorage", () => {
+    usePlayer.getState().play({
+      kind: "audio",
+      articleId: 42,
+      title: "Podcast Episode",
+      feedTitle: "Podcast Show",
+      src: "https://example.com/ep42.mp3",
+    });
+
+    const { container } = render(<PlayerBar />);
+    const audioEl = container.querySelector("audio") as HTMLAudioElement;
+    expect(audioEl).toBeTruthy();
+    expect(audioEl.volume).toBe(1);
+    expect(audioEl.muted).toBe(false);
+
+    const slider = screen.getByRole("slider", { name: /Volume|音量/i });
+    fireEvent.change(slider, { target: { value: "0.45" } });
+    expect(usePlayer.getState().volume).toBeCloseTo(0.45, 2);
+    expect(audioEl.volume).toBeCloseTo(0.45, 2);
+    expect(localStorage.getItem("player.volume")).toBe("0.45");
+
+    const muteBtn = screen.getByRole("button", { name: /Mute|静音|ミュート/i });
+    fireEvent.click(muteBtn);
+    expect(usePlayer.getState().muted).toBe(true);
+    expect(audioEl.muted).toBe(true);
+    expect(localStorage.getItem("player.muted")).toBe("true");
+
+    const unmuteBtn = screen.getByRole("button", {
+      name: /Unmute|取消静音|ミュート解除/i,
+    });
+    fireEvent.click(unmuteBtn);
+    expect(usePlayer.getState().muted).toBe(false);
+    expect(audioEl.muted).toBe(false);
+    expect(localStorage.getItem("player.muted")).toBe("false");
+  });
+
+  it("applies volume and mute state to OS Web Speech utterances", () => {
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 7,
+      title: "TTS Article",
+      feedTitle: "Blog",
+      sentences: ["First sentence.", "Second sentence."],
+      bodyVersion: "v1",
+    });
+
+    render(<PlayerBar />);
+    expect(spoken.length).toBe(1);
+    expect(spoken[0].volume).toBe(1);
+
+    // Muting applies immediately (volume = 0)
+    fireEvent.click(
+      screen.getByRole("button", { name: /Mute|静音|ミュート/i }),
+    );
+    expect(spoken.length).toBe(2);
+    expect(spoken[1].volume).toBe(0);
+
+    // Unmuting restores volume immediately
+    fireEvent.click(
+      screen.getByRole("button", { name: /Unmute|取消静音|ミュート解除/i }),
+    );
+    expect(spoken.length).toBe(3);
+    expect(spoken[2].volume).toBe(1);
+
+    // Adjusting slider + pointerUp commits new volume immediately
+    const slider = screen.getByRole("slider", { name: /Volume|音量/i });
+    fireEvent.change(slider, { target: { value: "0.35" } });
+    fireEvent.mouseUp(slider);
+    expect(spoken[spoken.length - 1].volume).toBeCloseTo(0.35, 2);
+  });
+
+  it("supports speed popover presets, 0.05x steppers, 1x reset, and Escape close", () => {
+    usePlayer.getState().play({
+      kind: "audio",
+      articleId: 55,
+      title: "Speed Test Episode",
+      feedTitle: "Podcast",
+      src: "https://example.com/speed.mp3",
+    });
+
+    render(<PlayerBar />);
+    const trigger = screen.getByRole("button", { name: /Playback speed/i });
+    fireEvent.click(trigger);
+
+    expect(
+      screen.getByRole("dialog", { name: /Playback speed|播放倍速|再生速度/i }),
+    ).toBeTruthy();
+
+    // Select 2.5x preset
+    fireEvent.click(screen.getByRole("button", { name: "2.5×" }));
+    expect(usePlayer.getState().rate).toBe(2.5);
+
+    // Step down by 0.05x -> 2.45x
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Decrease speed by 0\.05x|降低 0\.05 倍速|0\.05倍速下げる/i,
+      }),
+    );
+    expect(usePlayer.getState().rate).toBe(2.45);
+
+    // Step up by 0.05x -> 2.5x
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Increase speed by 0\.05x|提高 0\.05 倍速|0\.05倍速上げる/i,
+      }),
+    );
+    expect(usePlayer.getState().rate).toBe(2.5);
+
+    // Reset to 1x
+    fireEvent.click(
+      screen.getByRole("button", { name: /Reset 1×|重置 1×|1×にリセット/i }),
+    );
+    expect(usePlayer.getState().rate).toBe(1);
+
+    // Close via Escape
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", {
+        name: /Playback speed|播放倍速|再生速度/i,
+      }),
+    ).toBeNull();
+  });
+
+  it("enables countdown sleep timer in article and briefing TTS modes without End of episode", async () => {
+    vi.useFakeTimers();
+    try {
+      usePlayer.getState().play({
+        kind: "tts",
+        briefingId: 9,
+        title: "Daily AI Briefing",
+        feedTitle: "Briefing",
+        sentences: ["Morning summary line one."],
+        bodyVersion: "b9",
+      });
+
+      render(<PlayerBar />);
+      const sleepBtn = screen.getByRole("button", { name: /Sleep timer/i });
+      expect(sleepBtn).toBeTruthy();
+
+      fireEvent.click(sleepBtn);
+      expect(screen.getByRole("menuitem", { name: /15 min/i })).toBeTruthy();
+      expect(
+        screen.queryByRole("menuitem", { name: /End of episode/i }),
+      ).toBeNull();
+
+      fireEvent.click(screen.getByRole("menuitem", { name: /15 min/i }));
+      expect(usePlayer.getState().sleepTimer?.mode).toBe("countdown");
+      expect(usePlayer.getState().playing).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(15 * 60 * 1000 + 1500);
+      });
+      expect(usePlayer.getState().playing).toBe(false);
+      expect(usePlayer.getState().sleepTimer).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -96,6 +96,67 @@ describe("renderMarkdown", () => {
     expect(html).toContain("<br>");
     expect(marked.defaults.breaks).toBe(false);
   });
+
+  it("folds paired <think> blocks into collapsed details cards when foldThink is enabled", () => {
+    const md = "<think>\nFirst step\n- Bullet\n</think>\n\nFinal **answer**.";
+    const html = renderMarkdown(md, {
+      foldThink: true,
+      thinkLabel: "思考过程",
+      thinkingLabel: "正在思考…",
+    });
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const details = doc.querySelector("details.ai-think-card");
+    expect(details).toBeTruthy();
+    expect(details?.hasAttribute("open")).toBe(false);
+    expect(details?.querySelector("summary")?.textContent).toBe("思考过程");
+    expect(details?.querySelector(".ai-think-body")?.textContent).toContain(
+      "First step",
+    );
+    expect(doc.querySelector("strong")?.textContent).toBe("answer");
+  });
+
+  it("renders unclosed streaming <think> blocks as open thinking cards", () => {
+    const md = "<think>\nAnalyzing trade-offs...";
+    const html = renderMarkdown(md, {
+      foldThink: true,
+      thinkLabel: "Thinking process",
+      thinkingLabel: "Thinking…",
+    });
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const details = doc.querySelector("details.ai-think-card");
+    expect(details).toBeTruthy();
+    expect(details?.hasAttribute("open")).toBe(true);
+    expect(details?.querySelector("summary")?.textContent).toBe("Thinking…");
+    expect(details?.querySelector(".ai-think-body")?.textContent).toContain(
+      "Analyzing trade-offs...",
+    );
+  });
+
+  it("does not fold <think> literals inside fenced code blocks and still strips XSS inside <think>", () => {
+    const md = [
+      "<think>",
+      "<script>alert(1)</script>",
+      '<a href="javascript:alert(2)" onclick="alert(3)">evil</a>',
+      '<div class="evil-class">safe text</div>',
+      "</think>",
+      "",
+      "```xml",
+      "<think>literal code</think>",
+      "```",
+    ].join("\n");
+    const html = renderMarkdown(md, { foldThink: true });
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    expect(doc.querySelector("script")).toBeNull();
+    expect(html.toLowerCase()).not.toContain("javascript:");
+    expect(html.toLowerCase()).not.toContain("onclick");
+    expect(html).not.toContain("evil-class");
+    expect(doc.querySelector("details.ai-think-card")?.textContent).toContain(
+      "safe text",
+    );
+    expect(doc.querySelector("pre code")?.textContent).toContain(
+      "<think>literal code</think>",
+    );
+  });
 });
 
 describe("renderRsshubMarkdown", () => {
