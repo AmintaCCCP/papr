@@ -8654,14 +8654,163 @@ pub fn apply_rule_to_existing_with_config(
                 "DROP TABLE rule_html_changed; DROP TABLE rule_changed; DROP TABLE rule_hits;",
             )?;
             tx.commit()?;
-            for id in rewritten {
-                let _ = crate::topics::match_single_article_all_topics(conn, id);
-                let _ = crate::triage::recompute_article_triage_score(conn, id);
+            if !rewritten.is_empty() {
+                // Keep post-processing in a separate transaction so any error
+                // never rolls back the already-committed article rewrites.
+                if let Err(e) = reconcile_rewritten_articles(conn, &rewritten) {
+                    log::warn!("rewrite backfill post-processing failed: {e}");
+                }
             }
             Ok(changed as usize)
         }
         _ => Ok(0),
     }
+}
+
+/// Chunked lookup of unread non-failed `article_triage` rows restricted to the
+/// given article IDs, batch-loading their AI tags in one pass.
+fn triaged_unread_rows_by_ids(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<Vec<TriagedUnreadRow>> {
+    const CHUNK_SIZE: usize = 500;
+    if article_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::with_capacity(article_ids.len());
+    let unique_ids: Vec<i64> = article_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    let mut base_rows = Vec::new();
+    for chunk in unique_ids.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id,
+                    t.interest_delta, t.final_score, t.status
+               FROM article_triage t
+               JOIN articles a ON a.id = t.article_id
+              WHERE t.article_id IN ({placeholders})
+                AND a.is_read = 0
+                AND t.status != 'failed'"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        base_rows.extend(rows);
+    }
+
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let found_ids: Vec<i64> = base_rows.iter().map(|r| r.0).collect();
+    let mut tags_by_article = article_ai_tags_by_ids(conn, &found_ids)?;
+
+    let mut out = Vec::with_capacity(base_rows.len());
+    for (article_id, base_score, user_rescued, feed_id, interest_delta, final_score, status) in
+        base_rows
+    {
+        out.push(TriagedUnreadRow {
+            article_id,
+            base_score,
+            ai_tags: tags_by_article.remove(&article_id).unwrap_or_default(),
+            user_rescued,
+            feed_id,
+            interest_delta,
+            final_score,
+            status,
+        });
+    }
+    Ok(out)
+}
+
+/// Re-run topic matching and unread triage score recomputation for the subset
+/// of articles touched by a rewrite backfill using a single loaded
+/// `TopicBatchMatcher` and a single post-processing transaction.
+fn reconcile_rewritten_articles(conn: &Connection, rewritten: &[i64]) -> AppResult<()> {
+    let matcher = crate::topics::TopicBatchMatcher::load(conn)?;
+    let post_tx = conn.unchecked_transaction()?;
+
+    for &id in rewritten {
+        let _ = matcher.match_article(&post_tx, id);
+    }
+
+    let rows = triaged_unread_rows_by_ids(&post_tx, rewritten)?;
+    if !rows.is_empty() {
+        let (high_th, low_th) = crate::triage::triage_thresholds(&post_tx);
+        let signals = interest_signal_map(&post_tx)?;
+        let pinned_topic_articles =
+            pinned_topic_article_ids(&post_tx, crate::topics::REMATCH_WINDOW_DAYS)?;
+        let mut feed_bonus_cache: HashMap<i64, f64> = HashMap::new();
+        let mut updates: Vec<(i64, f64, f64, String)> = Vec::new();
+
+        for row in rows {
+            let bonus = match feed_bonus_cache.entry(row.feed_id) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    *e.insert(feed_star_bonus(&post_tx, row.feed_id)?)
+                }
+            };
+            let tags_display: Vec<String> = row.ai_tags.into_iter().map(|(_, d)| d).collect();
+            let topic_bonus = if pinned_topic_articles.contains(&row.article_id) {
+                1.0
+            } else {
+                0.0
+            };
+            let (interest_delta, final_score) = crate::triage::compute_final_score(
+                row.base_score,
+                &tags_display,
+                &signals,
+                bonus,
+                topic_bonus,
+            );
+            let final_score = if row.user_rescued {
+                final_score.max(high_th)
+            } else {
+                final_score
+            };
+            let status = crate::triage::resolve_triage_status(
+                final_score,
+                row.user_rescued,
+                high_th,
+                low_th,
+            );
+            let unchanged = row.status == status
+                && (row.interest_delta - interest_delta).abs() < 1e-9
+                && row
+                    .final_score
+                    .is_some_and(|prev| (prev - final_score).abs() < 1e-9);
+            if !unchanged {
+                updates.push((
+                    row.article_id,
+                    interest_delta,
+                    final_score,
+                    status.to_string(),
+                ));
+            }
+        }
+
+        update_triage_scores_batch(&post_tx, &updates)?;
+    }
+
+    post_tx.commit()?;
+    Ok(())
 }
 
 /// (total unread, starred, read-later, ai-merged, highlights) counts for the sidebar smart folders.
@@ -26827,5 +26976,180 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved_body, long_body);
+    }
+
+    #[test]
+    fn rewrite_rule_backfill_batches_topic_rematch_and_subset_triage_rescore() {
+        let (conn, _) = test_db();
+        let feed_a = insert_feed(
+            &conn,
+            "https://a.example.com/rss",
+            Some("https://a.example.com"),
+            "Feed A",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://b.example.com/rss",
+            Some("https://b.example.com"),
+            "Feed B",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        // Create a pinned topic matching "rustlang".
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Rust",
+                description: "",
+                color: "#cc5500",
+                seed_tags: &["rustlang".to_string()],
+                muted_tags: &[],
+                threshold: 0.5,
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let insert_art = |feed_id: i64, guid: &str, title: &str| -> i64 {
+            let art = NewArticle {
+                guid: guid.into(),
+                title: title.into(),
+                url: Some(format!("https://example.com/{guid}")),
+                author: None,
+                published_at: None,
+                summary: Some("summary".into()),
+                content_html: Some("<p>body</p>".into()),
+                body_text: "body".into(),
+                image_url: None,
+                enclosures: Vec::new(),
+                ..Default::default()
+            };
+            upsert_article(&conn, feed_id, &art, false, &[]).unwrap();
+            conn.query_row(
+                "SELECT id FROM articles WHERE guid = ?1",
+                params![guid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // Two articles across two feeds whose titles will be rewritten to contain "rustlang".
+        let art_a = insert_art(feed_a, "rw-a", "OLD_TOKEN compiler update");
+        let art_b = insert_art(feed_b, "rw-b", "OLD_TOKEN rescued note");
+        // Unrelated article that should NOT be touched by the rule.
+        let art_other = insert_art(feed_a, "rw-other", "Unrelated gardening post");
+
+        // Give art_a and art_b unread triage rows; rescue art_b with a low base score.
+        let mut matcher = crate::topics::TopicBatchMatcher::load(&conn).unwrap();
+        upsert_article_triage_with_matcher(
+            &conn,
+            art_a,
+            &NewArticleTriage {
+                status: "normal",
+                base_score: Some(6.5),
+                interest_delta: 0.0,
+                final_score: Some(6.5),
+                ai_tags: vec!["systems".to_string()],
+                reason: "ok",
+                model_used: "test",
+            },
+            &[("systems".to_string(), "systems".to_string())],
+            &mut matcher,
+        )
+        .unwrap();
+        upsert_article_triage_with_matcher(
+            &conn,
+            art_b,
+            &NewArticleTriage {
+                status: "low",
+                base_score: Some(2.0),
+                interest_delta: 0.0,
+                final_score: Some(2.0),
+                ai_tags: vec![],
+                reason: "low",
+                model_used: "test",
+            },
+            &[],
+            &mut matcher,
+        )
+        .unwrap();
+        // Mark art_b as user_rescued so its floor (>= high_th) must be preserved.
+        conn.execute(
+            "UPDATE article_triage SET user_rescued = 1, status = 'high', final_score = 7.0 WHERE article_id = ?1",
+            params![art_b],
+        )
+        .unwrap();
+
+        let conditions = vec![vec![crate::models::RuleCondition {
+            field: "title".to_string(),
+            operator: "contains".to_string(),
+            value: "OLD_TOKEN".to_string(),
+        }]];
+        let rewrites = vec![crate::models::RuleRewrite {
+            from: "OLD_TOKEN".to_string(),
+            to: "rustlang".to_string(),
+        }];
+
+        let changed =
+            apply_rule_to_existing(&conn, None, &conditions, "rewrite", &rewrites).unwrap();
+        assert_eq!(changed, 2);
+
+        // Both rewritten articles must now be matched to the pinned "Rust" topic.
+        let matched_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id = ?1 AND article_id IN (?2, ?3)",
+                params![topic_id, art_a, art_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched_count, 2);
+
+        // art_a gained +1.0 pinned topic bonus (6.5 -> 7.5, status high).
+        let (a_score, a_status): (f64, String) = conn
+            .query_row(
+                "SELECT final_score, status FROM article_triage WHERE article_id = ?1",
+                params![art_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!((a_score - 7.5).abs() < 1e-6, "expected 7.5, got {a_score}");
+        assert_eq!(a_status, "high");
+
+        // art_b kept its user_rescued floor (>= high_th) and high status despite base_score 2.0.
+        let (high_th, _) = crate::triage::triage_thresholds(&conn);
+        let (b_score, b_status): (f64, String) = conn
+            .query_row(
+                "SELECT final_score, status FROM article_triage WHERE article_id = ?1",
+                params![art_b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            b_score >= high_th,
+            "rescued floor lost: {b_score} < {high_th}"
+        );
+        assert_eq!(b_status, "rescued");
+
+        // Applying the same rule again matches 0 rows (empty rewritten fast-path).
+        let changed_again =
+            apply_rule_to_existing(&conn, None, &conditions, "rewrite", &rewrites).unwrap();
+        assert_eq!(changed_again, 0);
+
+        // Unrelated article remains untouched.
+        let other_title: String = conn
+            .query_row(
+                "SELECT title FROM articles WHERE id = ?1",
+                params![art_other],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_title, "Unrelated gardening post");
     }
 }

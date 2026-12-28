@@ -20,6 +20,7 @@
 pub mod academic;
 pub mod discussions;
 pub mod metadata;
+pub mod site_rules;
 pub mod streaming_ssr;
 pub mod webxtract;
 
@@ -85,9 +86,22 @@ pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArtic
     }
 
     // 4. Preserve academic math formulas and capture footnotes before
-    //    `dom_smoothie` runs.
+    //    site-specific rules or `dom_smoothie` run.
     let footnotes = academic::extract_footnotes(&reconstructed);
     let math_normalized = academic::normalize_math_html(&reconstructed);
+
+    // 4a. Try built-in site-specific extraction & denoising rules first.
+    if let Some(site_html) = site_rules::try_extract_with_site_rule(&math_normalized, url) {
+        let with_footnotes = academic::reattach_missing_footnotes(&site_html, &footnotes);
+        let sanitized = sanitize::sanitize(&with_footnotes, Some(url));
+        if sanitize::html_to_text(&sanitized).chars().count() >= MIN_NATIVE_TEXT_CHARS {
+            return Ok(ExtractedArticle {
+                html: sanitized,
+                metadata,
+                used_fallback: false,
+            });
+        }
+    }
 
     let mut readability = Readability::new(math_normalized.as_str(), Some(url), None)
         .map_err(|e| AppError::other(format!("readability init: {e}")))?;
@@ -445,5 +459,47 @@ mod tests {
             .body_text
             .contains("Client-rendered bookmark summary"));
         assert!(fallback.content_html.contains("https://example.com/spa"));
+    }
+
+    #[test]
+    fn extract_article_native_uses_site_rule_and_sanitizes() {
+        let html = r#"<!doctype html>
+<html><head><title>Cloudflare Post</title></head>
+<body>
+  <section class="post-content">
+    <p>Cloudflare engineers rebuilt the edge routing pipeline to reduce tail latency across global data centers while preserving strict memory safety guarantees and predictable throughput under peak load.</p>
+    <p>The rollout spanned hundreds of points of presence and demonstrated measurable latency reductions across both HTTP/2 and HTTP/3 traffic.</p>
+    <div class="newsletter-signup">Subscribe to our newsletter now!</div>
+    <div class="related-posts">Read these related posts</div>
+  </section>
+</body></html>"#;
+
+        let extracted = extract_article_native(html, "https://blog.cloudflare.com/edge-routing/")
+            .expect("native extraction should succeed via site rule");
+        assert!(!extracted.used_fallback);
+        assert!(extracted.html.contains("edge routing pipeline"));
+        assert!(!extracted.html.contains("Subscribe to our newsletter"));
+        assert!(!extracted.html.contains("Read these related posts"));
+    }
+
+    #[test]
+    fn extract_article_native_falls_back_to_readability_when_site_rule_too_short() {
+        let html = r#"<!doctype html>
+<html><head><title>Fallback Story</title></head>
+<body>
+  <div id="js_content"><p>Tiny stub.</p></div>
+  <main><article>
+    <h1>Fallback Story</h1>
+    <p>When a site changes its markup and the built-in container only matches a tiny placeholder stub, the native extraction pipeline must seamlessly fall back to dom_smoothie Readability so the real article body is still recovered cleanly.</p>
+    <p>This second paragraph ensures Readability has ample prose signal to extract the complete article without failing.</p>
+  </article></main>
+</body></html>"#;
+
+        let extracted = extract_article_native(html, "https://mp.weixin.qq.com/s/redesigned")
+            .expect("should fall back to readability");
+        assert!(!extracted.used_fallback);
+        assert!(extracted
+            .html
+            .contains("seamlessly fall back to dom_smoothie Readability"));
     }
 }
