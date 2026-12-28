@@ -1,0 +1,506 @@
+/* ===== Unified OPML Selective Import / Export Modal =====
+ * Single-column flex-column layout matching the approved Stitch mockup
+ * while using Papr Editorial Quiet design tokens (zero raw hex literals).
+ */
+
+.opml-transfer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--scrim);
+  backdrop-filter: blur(2px);
+}
+
+/* Explicit single-column override in case .settings-window is also applied */
+.settings-window.opml-transfer-window,
+.opml-transfer-window {
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+  background: var(--panel-2);
+  color: var(--ink);
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  font-family: var(--ui);
+}
+
+.settings-window.opml-transfer-window .settings-content {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* 1. Header */
+.opml-transfer-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 24px 16px;
+  background: var(--panel-2);
+}
+
+.opml-transfer-heading {
+  min-width: 0;
+}
+
+.opml-transfer-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.opml-transfer-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.opml-transfer-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -2px -4px 0 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.opml-transfer-close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.opml-transfer-close:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 2. Slim Filter Bar */
+.opml-transfer-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  background: var(--panel);
+}
+
+.opml-transfer-search {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+}
+
+.opml-transfer-search-icon {
+  position: absolute;
+  left: 10px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.opml-transfer-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 6px 12px 6px 32px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 13px;
+  line-height: 1.3;
+  transition: border-color 0.15s ease;
+}
+
+.opml-transfer-search-input::placeholder {
+  color: var(--muted-2);
+}
+
+.opml-transfer-search-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.opml-transfer-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.opml-transfer-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.opml-transfer-ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.opml-transfer-ghost-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.opml-transfer-ghost-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* 3. Scrollable Folder -> Feed Tree */
+.opml-transfer-body {
+  flex: 1 1 auto;
+  min-height: 160px;
+  overflow-y: auto;
+  padding: 14px 24px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.opml-transfer-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.opml-transfer-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.opml-transfer-body::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+
+.opml-transfer-body::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+.opml-folder-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.opml-folder-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  margin: 0 -8px;
+  border-radius: var(--radius-md);
+  transition: background 0.12s ease;
+}
+
+.opml-folder-header:hover {
+  background: var(--hover);
+}
+
+.opml-folder-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.opml-folder-toggle:hover {
+  color: var(--ink);
+}
+
+.opml-folder-toggle:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.opml-checkbox {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+.opml-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.opml-checkbox:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.opml-folder-title-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.opml-folder-title-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+.opml-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.opml-folder-count {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.opml-folder-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 11px;
+  padding-left: 22px;
+  border-left: 1px solid var(--hair-strong);
+}
+
+.opml-feed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.opml-feed-row:hover {
+  background: var(--hover);
+}
+
+.opml-feed-row--disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.opml-feed-row--disabled:hover {
+  background: transparent;
+}
+
+.opml-feed-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.opml-feed-monogram {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  background: var(--selected);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.opml-feed-text {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.opml-feed-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.opml-feed-row--disabled .opml-feed-title {
+  color: var(--muted);
+}
+
+.opml-feed-url {
+  flex: 1 1 80px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.opml-subscribed-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--selected);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.opml-transfer-empty {
+  padding: 36px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* 4. Sticky Footer */
+.opml-transfer-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 24px;
+  border-top: 1px solid var(--hair);
+  background: var(--panel-2);
+}
+
+.opml-transfer-summary {
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.opml-transfer-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.opml-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 7px 16px;
+  border-radius: var(--radius-md);
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.opml-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.opml-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.opml-btn--secondary {
+  border: 1px solid var(--hair-strong);
+  background: transparent;
+  color: var(--ink);
+}
+
+.opml-btn--secondary:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.opml-btn--primary {
+  border: 1px solid transparent;
+  background: var(--ink);
+  color: var(--panel-2);
+}
+
+.opml-btn--primary:hover:not(:disabled) {
+  opacity: 0.88;
+}

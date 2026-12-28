@@ -47,7 +47,12 @@ import {
   WEBHOOK_METHODS,
 } from "../lib/integrations";
 import { renderQrSvgDataUrl } from "../lib/offlineQrCode";
-import { importOpmlFile } from "../lib/opml";
+import {
+  exportSelectedOpmlXml,
+  importOpmlFile,
+  importSelectedOpmlFeeds,
+  previewOpmlContent,
+} from "../lib/opml";
 import { registerOverlayEscape } from "../lib/overlay";
 import {
   clampXhsMaxDetails,
@@ -121,6 +126,9 @@ import {
 import { reportError, toast } from "../toast";
 import type {
   Feed,
+  Folder,
+  OpmlImportSelection,
+  OpmlPreview,
   PlatformAuthStatus,
   PodcastAsrConfig,
   RsshubEngineUpdateInfo,
@@ -148,6 +156,7 @@ import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import McpClientsGroup from "./McpClientsGroup";
+import OpmlTransferModal from "./OpmlTransferModal";
 import SemanticSettingsSection from "./SemanticSettingsSection";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
@@ -219,6 +228,10 @@ export default function SettingsDialog({
   );
   const [filter, setFilter] = useState("");
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
+  const folders = useQuery({
+    queryKey: ["folders"],
+    queryFn: () => api.listFolders().catch(() => [] as Folder[]),
+  });
   const windowRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
   const tabRefs = useRef<Map<SettingsSectionId, HTMLButtonElement>>(new Map());
@@ -510,6 +523,7 @@ export default function SettingsDialog({
             {section === "subscriptions" && (
               <SubscriptionsSection
                 feeds={feeds.data ?? []}
+                folders={folders.data ?? []}
                 onToast={onToast}
                 onAddFeed={onAddFeed}
                 onOpenFeedHealth={onOpenFeedHealth}
@@ -2802,11 +2816,13 @@ function FoloTokenGroup({ onToast }: { onToast: (m: string) => void }) {
 
 function SubscriptionsSection({
   feeds,
+  folders,
   onToast,
   onAddFeed,
   onOpenFeedHealth,
 }: {
   feeds: Feed[];
+  folders: Folder[];
   onToast: (m: string) => void;
   onAddFeed: () => void;
   onOpenFeedHealth?: () => void;
@@ -2886,10 +2902,15 @@ function SubscriptionsSection({
 
   const [importingOpml, setImportingOpml] = useState(false);
   const [exportingOpml, setExportingOpml] = useState(false);
+  const [opmlModal, setOpmlModal] = useState<
+    | { mode: "import"; fileName: string; preview: OpmlPreview }
+    | { mode: "export" }
+    | null
+  >(null);
   const importingOpmlRef = useRef(false);
   const exportingOpmlRef = useRef(false);
 
-  const exportOpml = async () => {
+  const exportOpmlDirect = async () => {
     if (exportingOpmlRef.current || importingOpmlRef.current) return;
     exportingOpmlRef.current = true;
     setExportingOpml(true);
@@ -2908,12 +2929,65 @@ function SubscriptionsSection({
     }
   };
 
+  const openExportOpml = () => {
+    if (exportingOpmlRef.current || importingOpmlRef.current) return;
+    const hasExportable = feeds.some((f) => f.feedUrl.trim().length > 0);
+    if (!hasExportable) {
+      void exportOpmlDirect();
+      return;
+    }
+    setOpmlModal({ mode: "export" });
+  };
+
+  const confirmExportOpml = async (feedIds: number[]) => {
+    if (exportingOpmlRef.current || importingOpmlRef.current) return;
+    exportingOpmlRef.current = true;
+    setExportingOpml(true);
+    try {
+      const xml = await exportSelectedOpmlXml(folders, feeds, feedIds);
+      const saved = await saveTextFile(xml, "subscriptions.opml", "OPML", [
+        "opml",
+        "xml",
+      ]);
+      if (saved) onToast(t("settings.subscriptions.opmlExported"));
+      setOpmlModal(null);
+    } catch (e) {
+      reportError(e);
+    } finally {
+      exportingOpmlRef.current = false;
+      setExportingOpml(false);
+    }
+  };
+
   const importOpml = async (file: File) => {
+    if (importingOpmlRef.current || exportingOpmlRef.current) return;
+    try {
+      const content = await file.text();
+      const preview = await previewOpmlContent(content, feeds);
+      if (preview.totalFeeds === 0) {
+        importingOpmlRef.current = true;
+        setImportingOpml(true);
+        try {
+          await importOpmlFile(file, qc, t, onToast);
+        } finally {
+          importingOpmlRef.current = false;
+          setImportingOpml(false);
+        }
+        return;
+      }
+      setOpmlModal({ mode: "import", fileName: file.name, preview });
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const confirmImportOpml = async (items: OpmlImportSelection[]) => {
     if (importingOpmlRef.current || exportingOpmlRef.current) return;
     importingOpmlRef.current = true;
     setImportingOpml(true);
     try {
-      await importOpmlFile(file, qc, t, onToast);
+      await importSelectedOpmlFeeds(items, qc, t, onToast);
+      setOpmlModal(null);
     } finally {
       importingOpmlRef.current = false;
       setImportingOpml(false);
@@ -2978,7 +3052,7 @@ function SubscriptionsSection({
             type="button"
             className="s-btn"
             disabled={exportingOpml || importingOpml}
-            onClick={() => void exportOpml()}
+            onClick={() => openExportOpml()}
           >
             <Icon name="arrow-up" size={12} />{" "}
             {exportingOpml
@@ -3068,6 +3142,21 @@ function SubscriptionsSection({
           confirmLabel={t("settings.subscriptions.unsubscribe")}
           onConfirm={() => void unsubscribe(confirmUnsubscribe)}
           onClose={() => setConfirmUnsubscribe(null)}
+        />
+      )}
+      {opmlModal && (
+        <OpmlTransferModal
+          mode={opmlModal.mode}
+          fileName={
+            opmlModal.mode === "import" ? opmlModal.fileName : undefined
+          }
+          preview={opmlModal.mode === "import" ? opmlModal.preview : undefined}
+          feeds={feeds}
+          folders={folders}
+          busy={importingOpml || exportingOpml}
+          onClose={() => setOpmlModal(null)}
+          onConfirmImport={(items) => void confirmImportOpml(items)}
+          onConfirmExport={(ids) => void confirmExportOpml(ids)}
         />
       )}
     </>
