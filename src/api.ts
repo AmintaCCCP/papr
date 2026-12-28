@@ -17,6 +17,7 @@ import type {
   ArticleQuery,
   ArticleSummary,
   BriefingGap,
+  BriefingImChannel,
   BriefingRun,
   BriefingSchedule,
   BriefingScheduleInput,
@@ -47,6 +48,7 @@ import type {
   HtmlPreviewResponse,
   HtmlSelectorRecipe,
   HybridSearchHit,
+  ImChannelTestResult,
   InterestSignal,
   LocalDocImportItem,
   MarkDirection,
@@ -862,6 +864,12 @@ export const briefingTestSmtp = (
     config,
     testTo: testTo ?? null,
   });
+export const briefingListImChannels = () =>
+  invoke<BriefingImChannel[]>("briefing_list_im_channels");
+export const briefingSaveImChannels = (channels: BriefingImChannel[]) =>
+  invoke<BriefingImChannel[]>("briefing_save_im_channels", { channels });
+export const briefingTestImChannel = (channel: BriefingImChannel) =>
+  invoke<ImChannelTestResult>("briefing_test_im_channel", { channel });
 export interface TtsEngineStatus {
   useCloud: boolean;
   mode: "auto" | "cloud" | "os";

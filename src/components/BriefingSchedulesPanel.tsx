@@ -22,6 +22,9 @@ import type {
   BriefingScheduleInput,
   BriefingSmtpConfig,
 } from "../types";
+import BriefingChannelsPanel, {
+  imPlatformLabel,
+} from "./BriefingChannelsPanel";
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
 
@@ -108,7 +111,8 @@ export default function BriefingSchedulesPanel({
   onClose,
   hideHeader = false,
 }: BriefingSchedulesPanelProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = i18n.language.toLowerCase().startsWith("zh");
   const qc = useQueryClient();
 
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
@@ -121,11 +125,29 @@ export default function BriefingSchedulesPanel({
     queryKey: ["setting", "integrations"],
     queryFn: () => api.getSetting("integrations"),
   });
+  const imChannelsQuery = useQuery({
+    queryKey: ["briefing-im-channels"],
+    queryFn: async () => {
+      try {
+        const res = await api.briefingListImChannels();
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    },
+  });
   const smtpQuery = useQuery({
     queryKey: ["briefing-smtp"],
     queryFn: api.briefingGetSmtpConfig,
   });
   const smtpBoxRef = useRef<HTMLDivElement>(null);
+  const [showImManager, setShowImManager] = useState(false);
+
+  const imChannels = imChannelsQuery.data ?? [];
+  const enabledImChannels = useMemo(
+    () => imChannels.filter((c) => c.enabled),
+    [imChannels],
+  );
 
   const customWebhooks = useMemo(() => {
     const parsed = parseIntegrations(integrationsRaw.data ?? null);
@@ -548,6 +570,68 @@ export default function BriefingSchedulesPanel({
 
           <div className="briefing-delivery-fields">
             <div className="briefing-field">
+              <span>{isZh ? "原生推送渠道" : "Native Push Channels"}</span>
+              {enabledImChannels.length > 0 ? (
+                <div className="briefing-im-chips">
+                  {enabledImChannels.map((ch) => {
+                    const targetId = `im:${ch.id}`;
+                    const active = webhookIds.includes(targetId);
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        aria-pressed={active}
+                        className={`briefing-im-chip ${active ? "active" : ""}`}
+                        onClick={() => toggleWebhook(targetId)}
+                      >
+                        {active && <Icon name="check" size={12} />}
+                        {imPlatformLabel(ch.kind, isZh)} · {ch.name || ch.id}
+                      </button>
+                    );
+                  })}
+                  {!showSmtp && (
+                    <button
+                      type="button"
+                      className="briefing-im-chip"
+                      onClick={() => setShowImManager((prev) => !prev)}
+                    >
+                      {showImManager
+                        ? isZh
+                          ? "收起渠道管理"
+                          : "Hide Manager"
+                        : isZh
+                          ? "+ 管理渠道"
+                          : "+ Manage Channels"}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="briefing-delivery-hint">
+                  <span className="briefing-delivery-hint-text">
+                    {isZh
+                      ? "尚未配置原生 IM 渠道（支持 Telegram、飞书、钉钉、Discord、Slack、Bark）。"
+                      : "No native IM channels configured yet (Telegram, Feishu, DingTalk, Discord, Slack, Bark)."}
+                  </span>
+                  {!showSmtp && (
+                    <button
+                      type="button"
+                      className="s-btn"
+                      onClick={() => setShowImManager((prev) => !prev)}
+                    >
+                      {showImManager
+                        ? isZh
+                          ? "收起渠道配置"
+                          : "Hide Channels"
+                        : isZh
+                          ? "配置原生渠道"
+                          : "Configure Channels"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="briefing-field">
               <span>{t("briefing.delivery.webhooks")}</span>
               {customWebhooks.length > 0 ? (
                 <div className="briefing-webhook-chips">
@@ -696,16 +780,36 @@ export default function BriefingSchedulesPanel({
                   </span>
                   <span>·</span>
                   <span>{computeNextRunLabel(s, t)}</span>
-                  {s.webhookIds.length > 0 && (
-                    <>
-                      <span>·</span>
-                      <span>
-                        {t("briefing.delivery.webhookCount", {
-                          count: s.webhookIds.length,
-                        })}
-                      </span>
-                    </>
-                  )}
+                  {(() => {
+                    const imCount = s.webhookIds.filter((id) =>
+                      id.startsWith("im:"),
+                    ).length;
+                    const customCount = s.webhookIds.length - imCount;
+                    return (
+                      <>
+                        {imCount > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              {isZh
+                                ? `${imCount} 个原生渠道`
+                                : `${imCount} IM ${imCount === 1 ? "channel" : "channels"}`}
+                            </span>
+                          </>
+                        )}
+                        {customCount > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              {t("briefing.delivery.webhookCount", {
+                                count: customCount,
+                              })}
+                            </span>
+                          </>
+                        )}
+                      </>
+                    );
+                  })()}
                   {s.emailTo.trim() && (
                     <>
                       <span>·</span>
@@ -751,6 +855,8 @@ export default function BriefingSchedulesPanel({
           ))}
         </div>
       )}
+
+      {(showSmtp || showImManager) && <BriefingChannelsPanel />}
 
       {showSmtp && (
         <div

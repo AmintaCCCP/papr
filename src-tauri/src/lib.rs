@@ -69,6 +69,8 @@ pub mod models {
 
 mod ai_pipelines;
 mod backing;
+mod briefing_channel_commands;
+mod briefing_channels;
 mod briefing_delivery;
 mod briefing_scheduler;
 mod commands;
@@ -603,6 +605,9 @@ pub fn run() {
             commands::briefing_get_smtp_config,
             commands::briefing_save_smtp_config,
             commands::briefing_test_smtp,
+            briefing_channel_commands::briefing_list_im_channels,
+            briefing_channel_commands::briefing_save_im_channels,
+            briefing_channel_commands::briefing_test_im_channel,
             commands::get_tts_engine_status,
             commands::synthesize_tts_speech,
             commands::export_briefing_audio,
