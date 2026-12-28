@@ -872,13 +872,13 @@ async fn cancel_persisted_dedup_run(
     sink.on_empty_done(state, run_id, candidate_count, true);
 }
 
-struct Stage1BatchContext<'a> {
-    app: &'a AppHandle,
-    state: &'a AppState,
-    http: &'a reqwest::Client,
+#[derive(Clone)]
+struct Stage1BatchContext {
+    app: AppHandle,
+    http: reqwest::Client,
     bypass_budget_once: bool,
-    cancel: &'a CancelSignal,
-    rate_limiter: &'a DedupRateLimitCoordinator,
+    cancel: Arc<CancelSignal>,
+    rate_limiter: Arc<DedupRateLimitCoordinator>,
 }
 
 fn collect_stage1_batch_sources(
@@ -897,7 +897,7 @@ fn collect_stage1_batch_sources(
 }
 
 async fn run_stage1_batch_step(
-    ctx: &Stage1BatchContext<'_>,
+    ctx: &Stage1BatchContext,
     batch: &dedup::Stage1Batch,
     candidates_by_id: &HashMap<i64, db::DedupStage1Candidate>,
     first_resolved: &mut Option<crate::commands::ResolvedAiCall>,
@@ -909,19 +909,191 @@ async fn run_stage1_batch_step(
     else {
         return Ok(None);
     };
+    let state = ctx.app.state::<AppState>();
     verify_stage1_batch_with_recovery(
-        ctx.app,
-        ctx.state,
-        ctx.http,
+        &ctx.app,
+        &state,
+        &ctx.http,
         &batch_sources,
         batch.lead_chars,
         ctx.bypass_budget_once,
-        ctx.cancel,
-        ctx.rate_limiter,
+        ctx.cancel.as_ref(),
+        ctx.rate_limiter.as_ref(),
         first_resolved,
     )
     .await
     .map(Some)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage1WaveMode {
+    /// Stage 1 primary batches: batch 0 BudgetExceeded fails the run; later
+    /// batch BudgetExceeded stops dispatching new batches while keeping
+    /// completed clusters; fatal errors abort remaining tasks and fail the run.
+    Primary,
+    /// Stage 1.5 cross-batch reconciliation: best-effort; BudgetExceeded or
+    /// rate-limiter breaker trip stops dispatching and aborts remaining tasks
+    /// while preserving completed reconciliation clusters.
+    Reconciliation,
+}
+
+enum Stage1WaveResult {
+    Completed {
+        ordered_batches: Vec<Vec<dedup::ValidatedCluster>>,
+        succeeded_batches: usize,
+        last_parse_err: Option<AppError>,
+    },
+    Cancelled,
+    Failed(AppError),
+}
+
+/// Schedule Stage 1 or Stage 1.5 batches concurrently via a bounded `JoinSet`,
+/// `Semaphore` (`dedup::STAGE2_CONCURRENCY`), and shared `DedupRateLimitCoordinator`,
+/// collecting results into original `batch_idx` slots for deterministic merging.
+async fn run_stage1_batches_concurrent<F, Fut>(
+    batch_count: usize,
+    concurrency: usize,
+    cancel: Arc<CancelSignal>,
+    rate_limiter: Arc<DedupRateLimitCoordinator>,
+    mode: Stage1WaveMode,
+    mut make_batch_fut: F,
+) -> Stage1WaveResult
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Option<Stage1BatchOutcome>>> + Send + 'static,
+{
+    let bound = concurrency.max(1);
+    let sem = Arc::new(tokio::sync::Semaphore::new(bound));
+    let mut tasks: tokio::task::JoinSet<(usize, AppResult<Option<Stage1BatchOutcome>>)> =
+        tokio::task::JoinSet::new();
+    let mut slots: Vec<Option<Vec<dedup::ValidatedCluster>>> = vec![None; batch_count];
+    let mut succeeded_batches = 0usize;
+    let mut last_parse_err: Option<AppError> = None;
+    let mut next_idx = 0usize;
+    let mut stop_dispatch = false;
+
+    while (!stop_dispatch && next_idx < batch_count) || !tasks.is_empty() {
+        while !stop_dispatch && next_idx < batch_count && tasks.len() < bound {
+            if cancel.is_cancelled() {
+                tasks.abort_all();
+                return Stage1WaveResult::Cancelled;
+            }
+            if let Some(reason) = rate_limiter.breaker_error() {
+                tasks.abort_all();
+                return match mode {
+                    Stage1WaveMode::Primary => Stage1WaveResult::Failed(AppError::other(reason)),
+                    Stage1WaveMode::Reconciliation => Stage1WaveResult::Completed {
+                        ordered_batches: slots.into_iter().flatten().collect(),
+                        succeeded_batches,
+                        last_parse_err,
+                    },
+                };
+            }
+            let batch_idx = next_idx;
+            next_idx += 1;
+            let fut = make_batch_fut(batch_idx);
+            let sem_task = Arc::clone(&sem);
+            let cancel_task = Arc::clone(&cancel);
+            let rate_limiter_task = Arc::clone(&rate_limiter);
+            tasks.spawn(async move {
+                let permit = match rate_limiter_task
+                    .acquire_stage2_admission(&sem_task, cancel_task.as_ref())
+                    .await
+                {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return (batch_idx, Ok(Some(Stage1BatchOutcome::Cancelled))),
+                    Err(e) => return (batch_idx, Err(e)),
+                };
+                let res = fut.await;
+                drop(permit);
+                (batch_idx, res)
+            });
+        }
+
+        let joined = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tasks.abort_all();
+                return Stage1WaveResult::Cancelled;
+            }
+            res = tasks.join_next() => match res {
+                Some(j) => j,
+                None => break,
+            }
+        };
+
+        let (batch_idx, outcome) = match joined {
+            Ok(pair) => pair,
+            Err(join_err) if join_err.is_cancelled() => continue,
+            Err(join_err) => {
+                tasks.abort_all();
+                return match mode {
+                    Stage1WaveMode::Primary => Stage1WaveResult::Failed(AppError::other(format!(
+                        "dedup stage1 batch task failed: {join_err}"
+                    ))),
+                    Stage1WaveMode::Reconciliation => Stage1WaveResult::Completed {
+                        ordered_batches: slots.into_iter().flatten().collect(),
+                        succeeded_batches,
+                        last_parse_err,
+                    },
+                };
+            }
+        };
+
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(Stage1BatchOutcome::Clusters(parsed))) => {
+                succeeded_batches += 1;
+                slots[batch_idx] = Some(parsed);
+            }
+            Ok(Some(Stage1BatchOutcome::Cancelled)) => {
+                tasks.abort_all();
+                return Stage1WaveResult::Cancelled;
+            }
+            Ok(Some(Stage1BatchOutcome::BudgetExceeded(err))) => match mode {
+                Stage1WaveMode::Primary => {
+                    if batch_idx == 0 {
+                        tasks.abort_all();
+                        return Stage1WaveResult::Failed(err);
+                    }
+                    stop_dispatch = true;
+                }
+                Stage1WaveMode::Reconciliation => {
+                    stop_dispatch = true;
+                    tasks.abort_all();
+                }
+            },
+            Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(e))) => match mode {
+                Stage1WaveMode::Primary => {
+                    last_parse_err = Some(e);
+                }
+                Stage1WaveMode::Reconciliation => {
+                    if rate_limiter.is_tripped() {
+                        stop_dispatch = true;
+                        tasks.abort_all();
+                    }
+                }
+            },
+            Err(e) => match mode {
+                Stage1WaveMode::Primary => {
+                    tasks.abort_all();
+                    return Stage1WaveResult::Failed(e);
+                }
+                Stage1WaveMode::Reconciliation => {
+                    if rate_limiter.is_tripped() {
+                        stop_dispatch = true;
+                        tasks.abort_all();
+                    }
+                }
+            },
+        }
+    }
+
+    Stage1WaveResult::Completed {
+        ordered_batches: slots.into_iter().flatten().collect(),
+        succeeded_batches,
+        last_parse_err,
+    }
 }
 
 struct MergedClusterOutcome {
@@ -1383,56 +1555,61 @@ pub(crate) async fn run_dedup_job(
     // `DedupStage1Candidate` projection (bounded 512-char lead, scan-time
     // identity) and drop the full rows; Stage 2 re-hydrates just the
     // shortlisted cluster ids afterwards.
-    let stage1_by_id: HashMap<i64, db::DedupStage1Candidate> = candidates
-        .iter()
-        .map(|c| {
-            let projected = db::DedupStage1Candidate::from(c);
-            (projected.id, projected)
-        })
-        .collect();
+    let stage1_by_id: Arc<HashMap<i64, db::DedupStage1Candidate>> = Arc::new(
+        candidates
+            .iter()
+            .map(|c| {
+                let projected = db::DedupStage1Candidate::from(c);
+                (projected.id, projected)
+            })
+            .collect(),
+    );
     drop(candidates);
     let rate_limiter = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy::default()));
     let stage1_ctx = Stage1BatchContext {
-        app: &app,
-        state: &state,
-        http: &http,
+        app: app.clone(),
+        http: http.clone(),
         bypass_budget_once,
-        cancel: cancel.as_ref(),
-        rate_limiter: rate_limiter.as_ref(),
+        cancel: Arc::clone(&cancel),
+        rate_limiter: Arc::clone(&rate_limiter),
     };
-    let mut batch_clusters: Vec<Vec<dedup::ValidatedCluster>> =
-        Vec::with_capacity(plan.batches.len());
     let mut first_resolved = Some(first_stage1_resolved);
-    let mut succeeded_batches = 0usize;
-    let mut last_parse_err: Option<AppError> = None;
-
-    for (batch_idx, batch) in plan.batches.iter().enumerate() {
-        match run_stage1_batch_step(&stage1_ctx, batch, &stage1_by_id, &mut first_resolved).await {
-            Ok(None) => continue,
-            Ok(Some(Stage1BatchOutcome::Clusters(parsed))) => {
-                succeeded_batches += 1;
-                batch_clusters.push(parsed);
+    let (batch_clusters, succeeded_batches, last_parse_err) = match run_stage1_batches_concurrent(
+        plan.batches.len(),
+        dedup::STAGE2_CONCURRENCY,
+        Arc::clone(&cancel),
+        Arc::clone(&rate_limiter),
+        Stage1WaveMode::Primary,
+        |batch_idx| {
+            let ctx_task = stage1_ctx.clone();
+            let batch_task = plan.batches[batch_idx].clone();
+            let by_id_task = Arc::clone(&stage1_by_id);
+            let mut resolved_task = if batch_idx == 0 {
+                first_resolved.take()
+            } else {
+                None
+            };
+            async move {
+                run_stage1_batch_step(&ctx_task, &batch_task, &by_id_task, &mut resolved_task).await
             }
-            Ok(Some(Stage1BatchOutcome::Cancelled)) => {
-                cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
-                return Ok(());
-            }
-            Ok(Some(Stage1BatchOutcome::BudgetExceeded(err))) => {
-                if batch_idx > 0 {
-                    break;
-                }
-                finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
-                return Err(err);
-            }
-            Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(e))) => {
-                last_parse_err = Some(e);
-            }
-            Err(e) => {
-                finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
-                return Err(e);
-            }
+        },
+    )
+    .await
+    {
+        Stage1WaveResult::Completed {
+            ordered_batches,
+            succeeded_batches,
+            last_parse_err,
+        } => (ordered_batches, succeeded_batches, last_parse_err),
+        Stage1WaveResult::Cancelled => {
+            cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
+            return Ok(());
         }
-    }
+        Stage1WaveResult::Failed(e) => {
+            finish_dedup_run_best_effort(&state, &run_id, "failed", 0, 0).await;
+            return Err(e);
+        }
+    };
 
     if succeeded_batches == 0 {
         let err = last_parse_err.unwrap_or_else(|| AppError::code("aiDedupParseError"));
@@ -1450,33 +1627,49 @@ pub(crate) async fn run_dedup_job(
             &initial_clusters,
             &precluster_cfg,
         );
-        let mut recon_clusters: Vec<dedup::ValidatedCluster> = Vec::new();
-        for batch in &recon_plan.batches {
-            match run_stage1_batch_step(&stage1_ctx, batch, &recon_plan.candidates, &mut None).await
-            {
-                Ok(None) => continue,
-                Ok(Some(Stage1BatchOutcome::Clusters(c))) => recon_clusters.extend(c),
-                Ok(Some(Stage1BatchOutcome::Cancelled)) => {
-                    cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
-                    return Ok(());
+        let recon_candidates = Arc::new(recon_plan.candidates);
+        let recon_batches = recon_plan.batches;
+        match run_stage1_batches_concurrent(
+            recon_batches.len(),
+            dedup::STAGE2_CONCURRENCY,
+            Arc::clone(&cancel),
+            Arc::clone(&rate_limiter),
+            Stage1WaveMode::Reconciliation,
+            |batch_idx| {
+                let ctx_task = stage1_ctx.clone();
+                let batch_task = recon_batches[batch_idx].clone();
+                let by_id_task = Arc::clone(&recon_candidates);
+                async move {
+                    run_stage1_batch_step(&ctx_task, &batch_task, &by_id_task, &mut None).await
                 }
-                Ok(Some(Stage1BatchOutcome::BudgetExceeded(_))) => break,
-                Ok(Some(Stage1BatchOutcome::ParseOrIncomplete(_))) | Err(_) => {
-                    // Best-effort reconciliation: keep all Stage 1 clusters intact.
-                    if rate_limiter.is_tripped() {
-                        break;
-                    }
-                }
+            },
+        )
+        .await
+        {
+            Stage1WaveResult::Completed {
+                ordered_batches, ..
+            } => {
+                let recon_clusters: Vec<dedup::ValidatedCluster> =
+                    ordered_batches.into_iter().flatten().collect();
+                dedup::apply_cross_batch_reconciliation(initial_clusters, recon_clusters)
             }
+            Stage1WaveResult::Cancelled => {
+                cancel_persisted_dedup_run(&state, &sink, &run_id, candidate_count).await;
+                return Ok(());
+            }
+            Stage1WaveResult::Failed(_) => initial_clusters,
         }
-        dedup::apply_cross_batch_reconciliation(initial_clusters, recon_clusters)
     } else {
         initial_clusters
     };
     // Stage 1 is over: retain only the shortlisted scan-time identities and
     // drop the lightweight projection before Stage 2 hydration.
+    let stage1_values: Vec<db::DedupStage1Candidate> = match Arc::try_unwrap(stage1_by_id) {
+        Ok(map) => map.into_values().collect(),
+        Err(arc) => arc.values().cloned().collect(),
+    };
     let (shortlisted_ids, stage1_identities) =
-        dedup::collect_shortlisted_identities(stage1_by_id.into_values().collect(), &clusters);
+        dedup::collect_shortlisted_identities(stage1_values, &clusters);
     let total = clusters.len();
     let total_sources: usize = clusters.iter().map(|c| c.article_ids.len()).sum();
     sink.on_clusters_found(&state, &run_id, total, total_sources);
@@ -2327,5 +2520,233 @@ mod tests {
         let resolved = collect_stage1_batch_sources(&[3, 99, 1], &by_id).expect("two sources");
         let resolved_ids: Vec<i64> = resolved.into_iter().map(|c| c.id).collect();
         assert_eq!(resolved_ids, vec![3, 1]);
+    }
+
+    #[tokio::test]
+    async fn stage1_concurrent_scheduler_reaches_concurrency_2_and_preserves_batch_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(CancelSignal::new());
+        let rl = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy::default()));
+
+        let res = run_stage1_batches_concurrent(
+            4,
+            dedup::STAGE2_CONCURRENCY,
+            cancel,
+            rl,
+            Stage1WaveMode::Primary,
+            |batch_idx| {
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak_in_flight);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    // Make earlier batches slower so completion order is reversed relative to batch_idx.
+                    let delay_ms = match batch_idx {
+                        0 => 60,
+                        1 => 15,
+                        2 => 50,
+                        _ => 10,
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(Some(Stage1BatchOutcome::Clusters(vec![
+                        dedup::ValidatedCluster {
+                            topic: format!("batch-{batch_idx}"),
+                            article_ids: vec![
+                                (batch_idx as i64) * 10 + 1,
+                                (batch_idx as i64) * 10 + 2,
+                            ],
+                            reason: String::new(),
+                        },
+                    ])))
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            peak_in_flight.load(Ordering::SeqCst),
+            dedup::STAGE2_CONCURRENCY,
+            "expected bounded concurrency of {}",
+            dedup::STAGE2_CONCURRENCY
+        );
+        match res {
+            Stage1WaveResult::Completed {
+                ordered_batches,
+                succeeded_batches,
+                ..
+            } => {
+                assert_eq!(succeeded_batches, 4);
+                let topics: Vec<String> = ordered_batches
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c.topic)
+                    .collect();
+                assert_eq!(topics, vec!["batch-0", "batch-1", "batch-2", "batch-3"]);
+            }
+            _ => panic!("expected Completed wave result"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stage1_concurrent_scheduler_degrades_on_429_and_trips_breaker() {
+        let cancel = Arc::new(CancelSignal::new());
+        let rl = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy {
+            initial_concurrency: 2,
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            max_jitter: Duration::ZERO,
+            degraded_pacing: Duration::ZERO,
+            max_consecutive_rate_limits: 4,
+            max_retries_per_item: 1,
+        }));
+
+        // Batch 0 hits transient 429 -> degrades to serial; batch 1 hits hard quota -> trips breaker.
+        let rl_for_spawn = Arc::clone(&rl);
+        let cancel_for_spawn = Arc::clone(&cancel);
+        let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatched_for_spawn = Arc::clone(&dispatched);
+
+        let res = run_stage1_batches_concurrent(
+            6,
+            dedup::STAGE2_CONCURRENCY,
+            Arc::clone(&cancel),
+            Arc::clone(&rl),
+            Stage1WaveMode::Primary,
+            move |batch_idx| {
+                let rl = Arc::clone(&rl_for_spawn);
+                let cancel = Arc::clone(&cancel_for_spawn);
+                let dispatched = Arc::clone(&dispatched_for_spawn);
+                async move {
+                    dispatched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(_slot) = rl.before_request(&cancel).await? else {
+                        return Ok(Some(Stage1BatchOutcome::Cancelled));
+                    };
+                    if batch_idx == 0 {
+                        let transient = AppError::other("AI API error 429 Too Many Requests: RPM");
+                        let info = ai::parse_ai_rate_limit(&transient).unwrap();
+                        assert_eq!(
+                            rl.record_rate_limit(info, &transient),
+                            RateLimitDecision::RetryAfterCooldown
+                        );
+                        assert!(rl.is_degraded_to_serial());
+                        return Ok(Some(Stage1BatchOutcome::Clusters(vec![])));
+                    }
+                    let quota = AppError::other(
+                        "AI API error 429 Too Many Requests: You exceeded your current quota",
+                    );
+                    let info = ai::parse_ai_rate_limit(&quota).unwrap();
+                    match rl.record_rate_limit(info, &quota) {
+                        RateLimitDecision::CircuitTripped(msg) => Err(AppError::other(msg)),
+                        RateLimitDecision::RetryAfterCooldown => {
+                            panic!("hard quota must trip circuit breaker immediately")
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(rl.is_tripped(), "breaker must be tripped");
+        assert!(matches!(res, Stage1WaveResult::Failed(_)));
+        assert!(
+            dispatched.load(std::sync::atomic::Ordering::SeqCst) < 6,
+            "breaker must stop dispatching remaining batches"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_concurrent_scheduler_aborts_on_cancel_and_batch0_budget_exceeded() {
+        // 1. Cancellation aborts long-running in-flight tasks immediately.
+        let cancel = Arc::new(CancelSignal::new());
+        let rl = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy::default()));
+        let cancel_trigger = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel_trigger.cancel();
+        });
+        let started = tokio::time::Instant::now();
+        let cancel_res = run_stage1_batches_concurrent(
+            4,
+            dedup::STAGE2_CONCURRENCY,
+            cancel,
+            rl,
+            Stage1WaveMode::Primary,
+            |_| async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(Some(Stage1BatchOutcome::Clusters(vec![])))
+            },
+        )
+        .await;
+        assert!(matches!(cancel_res, Stage1WaveResult::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Batch 0 BudgetExceeded fails immediately and aborts other in-flight tasks.
+        let cancel2 = Arc::new(CancelSignal::new());
+        let rl2 = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy::default()));
+        let budget0_res = run_stage1_batches_concurrent(
+            4,
+            dedup::STAGE2_CONCURRENCY,
+            cancel2,
+            rl2,
+            Stage1WaveMode::Primary,
+            |batch_idx| async move {
+                if batch_idx == 0 {
+                    Ok(Some(Stage1BatchOutcome::BudgetExceeded(AppError::code(
+                        "aiBudgetExceeded",
+                    ))))
+                } else {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(Some(Stage1BatchOutcome::Clusters(vec![])))
+                }
+            },
+        )
+        .await;
+        match budget0_res {
+            Stage1WaveResult::Failed(e) => assert_eq!(e.code_str(), "aiBudgetExceeded"),
+            _ => panic!("expected Failed on batch 0 BudgetExceeded"),
+        }
+
+        // 3. Batch > 0 BudgetExceeded stops dispatching new batches and keeps completed results.
+        let cancel3 = Arc::new(CancelSignal::new());
+        let rl3 = Arc::new(DedupRateLimitCoordinator::new(RateLimitPolicy::default()));
+        let budget_later = run_stage1_batches_concurrent(
+            5,
+            dedup::STAGE2_CONCURRENCY,
+            cancel3,
+            rl3,
+            Stage1WaveMode::Primary,
+            |batch_idx| async move {
+                if batch_idx == 0 {
+                    Ok(Some(Stage1BatchOutcome::Clusters(vec![
+                        dedup::ValidatedCluster {
+                            topic: "kept".to_string(),
+                            article_ids: vec![1, 2],
+                            reason: String::new(),
+                        },
+                    ])))
+                } else {
+                    Ok(Some(Stage1BatchOutcome::BudgetExceeded(AppError::code(
+                        "aiBudgetExceeded",
+                    ))))
+                }
+            },
+        )
+        .await;
+        match budget_later {
+            Stage1WaveResult::Completed {
+                ordered_batches,
+                succeeded_batches,
+                ..
+            } => {
+                assert_eq!(succeeded_batches, 1);
+                assert_eq!(ordered_batches.len(), 1);
+                assert_eq!(ordered_batches[0][0].topic, "kept");
+            }
+            _ => panic!("expected Completed preserving batch 0 on later BudgetExceeded"),
+        }
     }
 }
