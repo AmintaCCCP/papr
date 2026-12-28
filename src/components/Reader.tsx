@@ -976,7 +976,6 @@ function Reader({ onToast }: Props) {
   const playerTrack = usePlayer((s) => s.track);
   const playerPlaying = usePlayer((s) => s.playing);
   const playerQueue = usePlayer((s) => s.queue);
-  const ttsSentenceIndex = usePlayer((s) => s.sentenceIndex);
   const ttsAutoScroll = usePlayer((s) => s.autoScroll);
   const jumpToSentence = usePlayer((s) => s.jumpToSentence);
   const playingSrc =
@@ -2051,7 +2050,16 @@ function Reader({ onToast }: Props) {
       onToast(errorText(err));
     },
   });
-  const prefs = useUi((s) => s.prefs);
+  const podcastDefaultTab = useUi((s) => s.prefs.podcastDefaultTab);
+  const podcastStudyTabsEnabled = useUi((s) => s.prefs.podcastStudyTabsEnabled);
+  const podcastSubtitleMode = useUi((s) => s.prefs.podcastSubtitleMode);
+  const podcastAutoTranslate = useUi((s) => s.prefs.podcastAutoTranslate);
+  const podcastAsrMode = useUi((s) => s.prefs.podcastAsrMode);
+  const podcastAsrCloudProvider = useUi((s) => s.prefs.podcastAsrCloudProvider);
+  const podcastShowInlineTimestamps = useUi(
+    (s) => s.prefs.podcastShowInlineTimestamps,
+  );
+  const podcastAutoFollow = useUi((s) => s.prefs.podcastAutoFollow);
   const [podcastView, setPodcastView] = useState<PodcastTab>("shownotes");
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const chaptersWrapRef = useRef<HTMLDivElement>(null);
@@ -2066,8 +2074,8 @@ function Reader({ onToast }: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: id intentionally triggers per-article reset
   useEffect(() => {
     setChaptersOpen(false);
-    const preferred = prefs.podcastDefaultTab;
-    const studyEnabled = prefs.podcastStudyTabsEnabled;
+    const preferred = podcastDefaultTab;
+    const studyEnabled = podcastStudyTabsEnabled;
     if (asrRunningForId) {
       setPodcastView("transcript");
     } else if (
@@ -2087,8 +2095,8 @@ function Reader({ onToast }: Props) {
     id,
     hasPodcastTranscript,
     primaryAudioTrack,
-    prefs.podcastDefaultTab,
-    prefs.podcastStudyTabsEnabled,
+    podcastDefaultTab,
+    podcastStudyTabsEnabled,
     // asrRunningForId is intentionally read but not in deps: a job
     // starting/finishing for the same article is handled by the effect below,
     // so cancel/error does not reset the sub-view the user is on.
@@ -2107,12 +2115,12 @@ function Reader({ onToast }: Props) {
     if (!a || !hasPodcastTranscript) return;
     if (podcastSubtitleInitRef.current !== a.id) {
       podcastSubtitleInitRef.current = a.id;
-      if (prefs.podcastSubtitleMode !== "original" && hasTranslation) {
-        setTranslationMode(prefs.podcastSubtitleMode);
+      if (podcastSubtitleMode !== "original" && hasTranslation) {
+        setTranslationMode(podcastSubtitleMode);
       }
     }
     if (
-      prefs.podcastAutoTranslate &&
+      podcastAutoTranslate &&
       podcastAutoTranslatedRef.current !== a.id &&
       !hasTranslation &&
       !translating &&
@@ -2121,9 +2129,7 @@ function Reader({ onToast }: Props) {
       podcastAutoTranslatedRef.current = a.id;
       startTranslate(a.id, targetLang, engine, false);
       setTranslationMode(
-        prefs.podcastSubtitleMode === "original"
-          ? "bilingual"
-          : prefs.podcastSubtitleMode,
+        podcastSubtitleMode === "original" ? "bilingual" : podcastSubtitleMode,
       );
     }
   }, [
@@ -2132,8 +2138,8 @@ function Reader({ onToast }: Props) {
     hasTranslation,
     translating,
     extractionBlocking,
-    prefs.podcastSubtitleMode,
-    prefs.podcastAutoTranslate,
+    podcastSubtitleMode,
+    podcastAutoTranslate,
     targetLang,
     engine,
     startTranslate,
@@ -2211,9 +2217,9 @@ function Reader({ onToast }: Props) {
     a?.id != null ? (s.transcriptions[a.id] ?? null) : null,
   );
   const asrRunningForThis = asrJob?.status === "running";
-  const effectiveAsrMode = podcastAsrConfig?.mode ?? prefs.podcastAsrMode;
+  const effectiveAsrMode = podcastAsrConfig?.mode ?? podcastAsrMode;
   const effectiveAsrCloudProvider =
-    podcastAsrConfig?.cloudProvider ?? prefs.podcastAsrCloudProvider;
+    podcastAsrConfig?.cloudProvider ?? podcastAsrCloudProvider;
   const asrEngineLabel = useMemo(
     () =>
       formatAsrEngineSummary(effectiveAsrMode, effectiveAsrCloudProvider, t),
@@ -2456,6 +2462,8 @@ function Reader({ onToast }: Props) {
 
   // Highlight the active sentence non-destructively (CSS Custom Highlight API
   // with coordinate-overlay fallback) and smoothly auto-scroll it into view.
+  // Subscribe imperatively to `sentenceIndex` so advancing TTS sentences does
+  // not re-render the entire Reader component tree.
   // biome-ignore lint/correctness/useExhaustiveDependencies: ttsDomVersion re-syncs ranges after HighlightLayer DOM mutations
   useEffect(() => {
     if (!isTtsForArticle || readerView !== "reader") {
@@ -2463,89 +2471,98 @@ function Reader({ onToast }: Props) {
       clearTtsOverlay();
       return;
     }
-    const el = bodyRef.current;
-    if (!el) return;
 
-    let sentences = ttsSentencesRef.current;
-    const candidate = sentences[ttsSentenceIndex];
-    if (
-      !candidate ||
-      !candidate.startNode.isConnected ||
-      !candidate.endNode.isConnected
-    ) {
-      sentences = extractSentencesFromElement(
-        el,
-        ttsLangHint,
-        ttsExtractOptions,
-      );
-      ttsSentencesRef.current = sentences;
-    }
-    const active = sentences[ttsSentenceIndex];
-    if (!active) {
-      clearTtsHighlight();
-      clearTtsOverlay();
-      return;
-    }
+    const syncSentenceHighlight = (sentenceIndex: number) => {
+      const el = bodyRef.current;
+      if (!el) return;
 
-    let range: Range;
-    try {
-      range = active.toRange();
-    } catch {
-      clearTtsHighlight();
-      clearTtsOverlay();
-      return;
-    }
+      let sentences = ttsSentencesRef.current;
+      const candidate = sentences[sentenceIndex];
+      if (
+        !candidate ||
+        !candidate.startNode.isConnected ||
+        !candidate.endNode.isConnected
+      ) {
+        sentences = extractSentencesFromElement(
+          el,
+          ttsLangHint,
+          ttsExtractOptions,
+        );
+        ttsSentencesRef.current = sentences;
+      }
+      const active = sentences[sentenceIndex];
+      if (!active) {
+        clearTtsHighlight();
+        clearTtsOverlay();
+        return;
+      }
 
-    const usedNative = applyTtsHighlight(range);
-    if (usedNative) {
-      clearTtsOverlay();
-    } else if (
-      scrollRef.current &&
-      typeof range.getClientRects === "function"
-    ) {
-      const scroller = scrollRef.current;
-      const scrollerRect = scroller.getBoundingClientRect();
-      const rects = Array.from(range.getClientRects())
-        .filter((r) => r.width > 0 && r.height > 0)
-        .map((r) => ({
-          top: r.top - scrollerRect.top + scroller.scrollTop,
-          left: r.left - scrollerRect.left + scroller.scrollLeft,
-          width: r.width,
-          height: r.height,
-        }));
-      setTtsOverlayRects(rects);
-    }
+      let range: Range;
+      try {
+        range = active.toRange();
+      } catch {
+        clearTtsHighlight();
+        clearTtsOverlay();
+        return;
+      }
 
-    if (
-      ttsAutoScroll &&
-      playerPlaying &&
-      scrollRef.current &&
-      typeof range.getBoundingClientRect === "function"
-    ) {
-      const scroller = scrollRef.current;
-      const rect = range.getBoundingClientRect();
-      const sRect = scroller.getBoundingClientRect();
-      if (rect.height > 0 || rect.width > 0) {
-        const margin = 56;
-        if (
-          rect.top < sRect.top + margin ||
-          rect.bottom > sRect.bottom - margin
-        ) {
-          const targetTop =
-            scroller.scrollTop +
-            (rect.top - sRect.top) -
-            Math.max(48, sRect.height * 0.3);
-          scroller.scrollTo({
-            top: Math.max(0, targetTop),
-            behavior: "smooth",
-          });
+      const usedNative = applyTtsHighlight(range);
+      if (usedNative) {
+        clearTtsOverlay();
+      } else if (
+        scrollRef.current &&
+        typeof range.getClientRects === "function"
+      ) {
+        const scroller = scrollRef.current;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const rects = Array.from(range.getClientRects())
+          .filter((r) => r.width > 0 && r.height > 0)
+          .map((r) => ({
+            top: r.top - scrollerRect.top + scroller.scrollTop,
+            left: r.left - scrollerRect.left + scroller.scrollLeft,
+            width: r.width,
+            height: r.height,
+          }));
+        setTtsOverlayRects(rects);
+      }
+
+      if (
+        ttsAutoScroll &&
+        playerPlaying &&
+        scrollRef.current &&
+        typeof range.getBoundingClientRect === "function"
+      ) {
+        const scroller = scrollRef.current;
+        const rect = range.getBoundingClientRect();
+        const sRect = scroller.getBoundingClientRect();
+        if (rect.height > 0 || rect.width > 0) {
+          const margin = 56;
+          if (
+            rect.top < sRect.top + margin ||
+            rect.bottom > sRect.bottom - margin
+          ) {
+            const targetTop =
+              scroller.scrollTop +
+              (rect.top - sRect.top) -
+              Math.max(48, sRect.height * 0.3);
+            scroller.scrollTo({
+              top: Math.max(0, targetTop),
+              behavior: "smooth",
+            });
+          }
         }
       }
-    }
+    };
+
+    syncSentenceHighlight(usePlayer.getState().sentenceIndex);
+    return usePlayer.subscribe((state, prev) => {
+      if (state.sentenceIndex !== prev.sentenceIndex) {
+        syncSentenceHighlight(state.sentenceIndex);
+      }
+    });
   }, [
     isTtsForArticle,
     readerView,
-    ttsSentenceIndex,
     ttsAutoScroll,
     playerPlaying,
     ttsDomVersion,
@@ -3644,6 +3661,10 @@ function Reader({ onToast }: Props) {
   // Keep the docked mini-player pinned to the bottom-right corner of the reader
   // pane (even when AI chat or the audio player bar resizes the layout) and
   // disable floating docking on narrow viewports where it would cover prose.
+  const ytDockAllowedRef = useRef(ytDockAllowed);
+  ytDockAllowedRef.current = ytDockAllowed;
+  const ytMiniPosRef = useRef(ytMiniPos);
+  ytMiniPosRef.current = ytMiniPos;
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure when reader layout or docking state changes
   useEffect(() => {
     if (!ytId || readerView === "web") return;
@@ -3653,11 +3674,14 @@ function Reader({ onToast }: Props) {
       const allowed =
         window.innerWidth >= 900 &&
         (scrollerWidth === 0 || scrollerWidth >= 520);
-      setYtDockAllowed(allowed);
+      if (ytDockAllowedRef.current !== allowed) {
+        setYtDockAllowed(allowed);
+      }
+      if (!ytDocked) return;
       if (scroller) {
         const rect = scroller.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          setYtMiniPos({
+          const next = {
             right: Math.max(
               20,
               Math.round(window.innerWidth - rect.right + 20),
@@ -3666,9 +3690,17 @@ function Reader({ onToast }: Props) {
               20,
               Math.round(window.innerHeight - rect.bottom + 20),
             ),
-          });
-        } else {
-          setYtMiniPos(null);
+          };
+          const cur = ytMiniPosRef.current;
+          if (!cur || cur.right !== next.right || cur.bottom !== next.bottom) {
+            setYtMiniPos((prev) =>
+              prev && prev.right === next.right && prev.bottom === next.bottom
+                ? prev
+                : next,
+            );
+          }
+        } else if (ytMiniPosRef.current !== null) {
+          setYtMiniPos((prev) => (prev === null ? prev : null));
         }
       }
     };
@@ -5775,7 +5807,7 @@ function Reader({ onToast }: Props) {
                         >
                           {t("reader.podcastTranscript")}
                         </button>
-                        {prefs.podcastStudyTabsEnabled && (
+                        {podcastStudyTabsEnabled && (
                           <>
                             <button
                               type="button"
@@ -5903,7 +5935,7 @@ function Reader({ onToast }: Props) {
               )}
 
             {primaryAudioTrack &&
-            prefs.podcastStudyTabsEnabled &&
+            podcastStudyTabsEnabled &&
             (podcastView === "guide" || podcastView === "deepread") ? (
               <div className="article-body podcast-study-body-wrap">
                 <Suspense fallback={null}>
@@ -5912,7 +5944,7 @@ function Reader({ onToast }: Props) {
                     kind={podcastView}
                     article={a}
                     audioTrack={primaryAudioTrack}
-                    showInlineTimestamps={prefs.podcastShowInlineTimestamps}
+                    showInlineTimestamps={podcastShowInlineTimestamps}
                   />
                 </Suspense>
               </div>
@@ -5935,7 +5967,7 @@ function Reader({ onToast }: Props) {
                         : null
                     }
                     onSelectTranslationMode={selectPodcastSubtitleMode}
-                    autoFollowDefault={prefs.podcastAutoFollow}
+                    autoFollowDefault={podcastAutoFollow}
                     scrollContainerRef={scrollRef}
                     hasOfficialTranscript={Boolean(a.transcriptUrl)}
                     onLoadOfficialTranscript={() =>

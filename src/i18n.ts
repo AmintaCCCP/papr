@@ -8,7 +8,6 @@
 import i18n, { type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
 import * as api from "./api";
-import en from "./locales/en.json";
 
 export type Language = "zh" | "en" | "ja";
 
@@ -23,9 +22,10 @@ const STORAGE_KEY = "language";
 const SUPPORTED: Language[] = LANGUAGES.map((l) => l.code);
 
 const LOCALE_LOADERS: Record<
-  Exclude<Language, "en">,
+  Language,
   () => Promise<{ default: Record<string, unknown> }>
 > = {
+  en: () => import("./locales/en.json"),
   zh: () => import("./locales/zh.json"),
   ja: () => import("./locales/ja.json"),
 };
@@ -34,15 +34,7 @@ const localeBackend: BackendModule = {
   type: "backend",
   init() {},
   read(language, _namespace, callback) {
-    if (language === "en") {
-      callback(null, en);
-      return;
-    }
-    const loader = LOCALE_LOADERS[language as Exclude<Language, "en">];
-    if (!loader) {
-      callback(null, en);
-      return;
-    }
+    const loader = LOCALE_LOADERS[language as Language] ?? LOCALE_LOADERS.en;
     loader()
       .then((mod) => callback(null, mod.default))
       .catch((err) =>
@@ -84,10 +76,6 @@ export const i18nReady = i18n
   .use(localeBackend)
   .use(initReactI18next)
   .init({
-    resources: {
-      en: { translation: en },
-    },
-    partialBundledLanguages: true,
     lng: startupLang,
     fallbackLng: "en",
     interpolation: { escapeValue: false },

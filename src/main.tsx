@@ -3,7 +3,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { i18nReady, startupLang } from "./i18n";
+import { i18nReady } from "./i18n";
 import { isMac } from "./lib/platform";
 import { initScrollActivity } from "./lib/scrollActivity";
 // Bundle the UI / reader fonts so Windows and Linux render with the
@@ -68,8 +68,4 @@ const renderApp = () => {
   );
 };
 
-if (startupLang === "en") {
-  renderApp();
-} else {
-  void i18nReady.finally(renderApp);
-}
+void i18nReady.finally(renderApp);

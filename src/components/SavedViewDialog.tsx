@@ -13,6 +13,11 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
+import {
+  isSavedViewIcon,
+  SAVED_VIEW_ICONS,
+  type SavedViewIcon,
+} from "../lib/savedViewIcons";
 import { useUi } from "../store";
 import type { SavedView, SavedViewPreview } from "../types";
 import Icon, { type IconName } from "./Icon";
@@ -26,19 +31,6 @@ interface Props {
   onSaved: (view: SavedView) => void;
   onClose: () => void;
 }
-
-const SAVED_VIEW_ICONS = [
-  "sparkle",
-  "layers",
-  "book-open",
-  "flask",
-  "bookmark",
-  "star",
-  "tag",
-  "search",
-] as const satisfies readonly IconName[];
-
-type SavedViewIcon = (typeof SAVED_VIEW_ICONS)[number];
 
 const SAVED_VIEW_ICON_FALLBACK_LABELS: Record<
   "en" | "zh",
@@ -136,10 +128,6 @@ const DIALOG_ENHANCEMENT_COPY = {
 } as const;
 
 const PREVIEW_DEBOUNCE_MS = 220;
-
-export function isSavedViewIcon(name: string): name is IconName {
-  return (SAVED_VIEW_ICONS as readonly string[]).includes(name);
-}
 
 export default function SavedViewDialog({
   view,
