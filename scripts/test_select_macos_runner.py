@@ -1518,5 +1518,276 @@ class TestFreshReuseAndCoalescing(unittest.TestCase):
         self.assertTrue(any("::warning::" in line for line in logs))
 
 
+class TestLocalMacosRunnerMode(unittest.TestCase):
+    def test_parse_bool_flag_and_normalize_label(self) -> None:
+        self.assertTrue(selector.parse_bool_flag("true"))
+        self.assertTrue(selector.parse_bool_flag("TRUE"))
+        self.assertTrue(selector.parse_bool_flag("  True \n"))
+        self.assertFalse(selector.parse_bool_flag("false"))
+        self.assertFalse(selector.parse_bool_flag(""))
+        self.assertFalse(selector.parse_bool_flag("   "))
+        self.assertFalse(selector.parse_bool_flag(None))
+        self.assertFalse(selector.parse_bool_flag("1"))
+        self.assertFalse(selector.parse_bool_flag("yes"))
+
+        self.assertEqual(
+            selector.normalize_local_runner_label("  my-mac-studio  "),
+            "my-mac-studio",
+        )
+        self.assertEqual(
+            selector.normalize_local_runner_label(""),
+            "local-mac-runner",
+        )
+        self.assertEqual(
+            selector.normalize_local_runner_label("   \t\n "),
+            "local-mac-runner",
+        )
+        self.assertEqual(
+            selector.normalize_local_runner_label(None),
+            "local-mac-runner",
+        )
+
+    def test_use_local_skips_all_cloud_probing_and_preserves_metadata(self) -> None:
+        specs = selector.parse_target_specs(
+            json.dumps(
+                [
+                    {
+                        "target": "aarch64-apple-darwin",
+                        "candidates": ["macos-15", "macos-26", "xcode-27"],
+                    },
+                    {
+                        "target": "x86_64-apple-darwin",
+                        "candidates": ["macos-15-intel", "macos-26-intel"],
+                        "os": "macos",
+                        "args": "--target x86_64-apple-darwin",
+                        "cli_target": "x86_64-apple-darwin",
+                    },
+                ]
+            )
+        )
+        client = FakeActionsClient(
+            dispatch_errors={"*": AssertionError("dispatch_probe must not be called")},
+            poll_snapshots=[AssertionError("list_probe_runs must not be called")],
+        )
+        logs: list[str] = []
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            use_local=True,
+            log=logs.append,
+        )
+
+        self.assertEqual(
+            result,
+            [
+                {
+                    "platform": ["self-hosted", "macOS", "local-mac-runner"],
+                    "target": "aarch64-apple-darwin",
+                },
+                {
+                    "platform": ["self-hosted", "macOS", "local-mac-runner"],
+                    "target": "x86_64-apple-darwin",
+                    "os": "macos",
+                    "args": "--target x86_64-apple-darwin",
+                    "cli_target": "x86_64-apple-darwin",
+                },
+            ],
+        )
+        self.assertEqual(client.poll_count, 0)
+        self.assertEqual(client.dispatched, [])
+        self.assertEqual(client.cancelled, [])
+        self.assertEqual(len(logs), 2)
+        self.assertTrue(all("local Mac runner" in line for line in logs))
+
+    def test_custom_local_runner_label_and_blank_fallback(self) -> None:
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26"]}]'
+        )
+        client = FakeActionsClient()
+
+        custom = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            use_local=True,
+            local_runner_label="  m4-max-builder  ",
+            log=lambda _m: None,
+        )
+        self.assertEqual(
+            custom,
+            [
+                {
+                    "platform": ["self-hosted", "macOS", "m4-max-builder"],
+                    "target": "aarch64-apple-darwin",
+                }
+            ],
+        )
+
+        blank = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            use_local=True,
+            local_runner_label="   ",
+            log=lambda _m: None,
+        )
+        self.assertEqual(
+            blank,
+            [
+                {
+                    "platform": ["self-hosted", "macOS", "local-mac-runner"],
+                    "target": "aarch64-apple-darwin",
+                }
+            ],
+        )
+        self.assertEqual(client.poll_count, 0)
+        self.assertEqual(client.dispatched, [])
+
+    def test_use_local_false_preserves_cloud_racing(self) -> None:
+        req_id = "build-200-1-aarch64-apple-darwin-c10d"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26"]}]'
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [],
+                [
+                    make_run(4101, "macos-15", req_id, status="queued"),
+                    make_run(4102, "macos-26", req_id, status="in_progress"),
+                ],
+            ]
+        )
+        clock = FakeClock()
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-200-1",
+            use_local=False,
+            local_runner_label="custom-ignored",
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            nonce_factory=lambda: "c10d",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(
+            result,
+            [{"platform": "macos-26", "target": "aarch64-apple-darwin"}],
+        )
+        self.assertEqual(len(client.dispatched), 2)
+        self.assertEqual(client.cancelled, [4101])
+
+    def test_main_cli_local_mode_writes_single_line_github_output(self) -> None:
+        targets_json = json.dumps(
+            [
+                {
+                    "target": "aarch64-apple-darwin",
+                    "candidates": ["macos-15", "macos-26", "xcode-27"],
+                    "os": "macos",
+                    "args": "--target aarch64-apple-darwin",
+                    "cli_target": "aarch64-apple-darwin",
+                },
+                {
+                    "target": "x86_64-apple-darwin",
+                    "candidates": ["macos-15-intel", "macos-26-intel"],
+                    "os": "macos",
+                    "args": "--target x86_64-apple-darwin",
+                    "cli_target": "x86_64-apple-darwin",
+                },
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "github_output"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch.dict(selector.os.environ, {}, clear=True),
+                mock.patch.object(
+                    selector,
+                    "GitHubActionsClient",
+                    side_effect=AssertionError("GitHubActionsClient must not be created in local mode"),
+                ),
+                mock.patch.object(sys, "stdout", stdout),
+                mock.patch.object(sys, "stderr", stderr),
+            ):
+                rc = selector.main(
+                    [
+                        "--targets",
+                        targets_json,
+                        "--use-local",
+                        " TRUE ",
+                        "--local-runner-label",
+                        "  local-mac-studio  ",
+                        "--github-output",
+                        str(out_path),
+                        "--output-name",
+                        "macos",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            raw_output = out_path.read_text(encoding="utf-8")
+            lines = raw_output.splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("macos="))
+            payload_str = lines[0].removeprefix("macos=")
+            self.assertEqual(stdout.getvalue().strip(), payload_str)
+            parsed = json.loads(payload_str)
+            self.assertEqual(
+                parsed,
+                [
+                    {
+                        "target": "aarch64-apple-darwin",
+                        "os": "macos",
+                        "args": "--target aarch64-apple-darwin",
+                        "cli_target": "aarch64-apple-darwin",
+                        "platform": ["self-hosted", "macOS", "local-mac-studio"],
+                    },
+                    {
+                        "target": "x86_64-apple-darwin",
+                        "os": "macos",
+                        "args": "--target x86_64-apple-darwin",
+                        "cli_target": "x86_64-apple-darwin",
+                        "platform": ["self-hosted", "macOS", "local-mac-studio"],
+                    },
+                ],
+            )
+
+    def test_main_cli_use_local_false_uses_cloud_path(self) -> None:
+        targets_json = '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26"]}]'
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(
+                selector.os.environ,
+                {"GITHUB_RUN_NUMBER": "1", "GITHUB_RUN_ATTEMPT": "1"},
+                clear=True,
+            ),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            rc = selector.main(
+                [
+                    "--targets",
+                    targets_json,
+                    "--use-local",
+                    "false",
+                    "--local-runner-label",
+                    "local-mac-runner",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(stdout.getvalue().strip())
+        self.assertEqual(
+            parsed,
+            [{"target": "aarch64-apple-darwin", "platform": "macos-26"}],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
