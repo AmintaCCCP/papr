@@ -25,12 +25,12 @@ flowchart TB
         CFG --> SCORE
         SCORE --> CHECK{"score <= low_threshold + margin？<br/>（默认 margin = 1.0）"}
         CHECK -->|"是（低分/边界）"| REVOTE["自适应复投（Adaptive Revote）<br/>最多追加 max_extra_votes (1..2) 次<br/>总投票 ≤ 3 · MIN_VOTES_FOR_LOW = 2"]
-        CHECK -->|"否"| WRITE["写入 triage_score / triage_tier / reason"]
+        CHECK -->|"否"| WRITE["BEGIN IMMEDIATE 批量事务写入（triage.rs / db.rs）<br/>写入 triage_score / triage_tier / reason"]
         REVOTE --> WRITE
     end
 
     subgraph Dedup["AI 两阶段去重（dedup.rs + dedup_runner.rs）"]
-        WIN["筛选候选文章<br/>窗口默认 72h · 候选 10..1000（默认 100）"] --> S1["Stage 1：批量聚类<br/>每批 ≤ 24 篇 · 摘要前缀 240/480 字<br/>单簇上限 MAX_CLUSTER_SIZE = 8"]
+        WIN["筛选候选文章<br/>窗口默认 72h · 候选 10..1000（默认 100）"] --> S1["Stage 1 / 1.5：有界并发批量聚类<br/>run_stage1_batches_concurrent（JoinSet + Semaphore(2)）<br/>每批 ≤ 24 篇 · 摘要前缀 240/480 字 · 单簇上限 8<br/>共享 DedupRateLimitCoordinator · 按原批次序确定性归并"]
         S1 --> S2["Stage 2：并发摘要生成<br/>STAGE2_CONCURRENCY = 2<br/>单簇输入 ≤ 28,000 字 · 图片 ≤ 16"]
         S2 --> ERR{"输出状态检查"}
         ERR -->|"completed == false<br/>(aiDedupIncomplete)"| COMPACT["紧凑提示词重试 1 次<br/>STAGE2_COMPACT_RETRY_SUFFIX"]
@@ -59,7 +59,7 @@ flowchart TB
 | **Layer 3：文件夹覆盖（`folders`）** | 为特定订阅分组定制加权或降权规则，单条上限 **`MAX_SCOPE_OVERRIDE_CHARS = 800`** 字符 | 命中该文件夹的文章 |
 | **Layer 4：单源覆盖（`feeds`）** | 为特定订阅源定制细粒度过滤规则，单条上限 **`MAX_SCOPE_OVERRIDE_CHARS = 800`** 字符；文件夹与单源覆盖总条目上限 **`MAX_OVERRIDE_ENTRIES = 500`** | 命中该订阅源的文章 |
 
-> 批处理边界：每批送审 **`TRIAGE_BATCH_SIZE = 12`** 篇；后台刷新自动触发上限 **`REFRESH_TRIAGE_LIMIT = 36`** 篇，手动触发上限 **`MAX_TRIAGE_LIMIT = 120`** 篇。当 AI 每日/月度预算耗尽时，流水线会立即暂停并返回 `budget_paused = true` 与剩余未评文章数 `remaining`，确保已评结果完整落盘。
+> 批处理与事务写回边界：每批送审 **`TRIAGE_BATCH_SIZE = 12`** 篇；后台刷新自动触发上限 **`REFRESH_TRIAGE_LIMIT = 36`** 篇，手动触发上限 **`MAX_TRIAGE_LIMIT = 120`** 篇。当 AI 每日/月度预算耗尽时，流水线会立即暂停并返回 `budget_paused = true` 与剩余未评文章数 `remaining`，确保已评结果完整落盘。在数据库落盘阶段（PR #288），分拣批结果写回（`crates/papr-core/src/triage.rs` 中的 `apply_triage_results_with_extras`，配合 `PREFETCH_CHUNK_SIZE = 500` 批量预取文章元信息）以及规则改写回填后的话题重配与重算（`crates/papr-core/src/db.rs` 中的 `reconcile_rewritten_articles`）均统一采用 **`TransactionBehavior::Immediate`（`BEGIN IMMEDIATE`）** 批量事务，消除逐条自动提交开销与并发写锁升级冲突。
 >
 > 设置表单护栏（PR #231）：`TriageCriteriaDialog.tsx` 与 `TriageDedupSettingsSection.tsx` 对各配置项采用独立读取结算（单项加载失败不会伪造默认值覆盖破坏性清理操作），在字符上限、复投边界、候选上限与去重摘要清理等表单动作中提供互斥锁与二次确认弹窗。
 
@@ -98,7 +98,7 @@ flowchart TB
 去重算法评测基准与背景参见 [`docs/dedup-benchmark.md`](../dedup-benchmark.md)。在生产实现（`crates/papr-core/src/dedup.rs`）中，两阶段管线受以下硬边界约束：
 
 - **候选窗口与规模**：时间窗口默认 **`DEFAULT_WINDOW_HOURS = 72`** 小时；候选文章数默认 **`MAX_CANDIDATES = 100`**，允许配置范围 **`MIN_CANDIDATES = 10`** 至 **`MAX_CANDIDATES_LIMIT = 1000`**。
-- **Stage 1（高密度聚类）**：每批最多 **`STAGE1_MAX_BATCH_SIZE = 24`** 篇；常规文章提取 **`STAGE1_LEAD_CHARS = 240`** 字符导语，标题/摘要歧义文章放宽至 **`STAGE1_AMBIGUOUS_LEAD_CHARS = 480`** 字符；单个去重簇最多容纳 **`MAX_CLUSTER_SIZE = 8`** 篇文章。
+- **Stage 1 / Stage 1.5（有界并发高密度聚类，PR #289）**：每批最多 **`STAGE1_MAX_BATCH_SIZE = 24`** 篇；常规文章提取 **`STAGE1_LEAD_CHARS = 240`** 字符导语，标题/摘要歧义文章放宽至 **`STAGE1_AMBIGUOUS_LEAD_CHARS = 480`** 字符；单个去重簇最多容纳 **`MAX_CLUSTER_SIZE = 8`** 篇文章。`src-tauri/src/dedup_runner.rs` 中的 **`run_stage1_batches_concurrent`** 通过 **`tokio::task::JoinSet`** 与 **`tokio::sync::Semaphore(STAGE2_CONCURRENCY = 2)`** 并发调度 Stage 1 主波次（`Stage1WaveMode::Primary`）与 Stage 1.5 跨批对账波次（`Stage1WaveMode::Reconciliation`），全程共享同一个 **`DedupRateLimitCoordinator`**（触发 429 时立即同步降级为串行并执行熔断），并将各批结果写回原始 **`batch_idx`** 槽位以保证最终合并顺序完全确定。
 - **Stage 2（并行摘要生成）**：通过有界并发 **`STAGE2_CONCURRENCY = 2`** 为每个事件簇合成结构化中文/英文摘要，单簇合并正文上限 **`STAGE2_CLUSTER_TOTAL_CHARS = 28000`** 字符，最多保留 **`MAX_IMAGES_PER_CLUSTER = 16`** 张代表配图。
 
 ### 4.2 Stage 1 / Stage 2 限流协调器、恢复重试与错误脱敏（`dedup_runner.rs`、`ai.rs`）

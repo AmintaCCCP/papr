@@ -1,10 +1,11 @@
-# 精选阅读主题与 E-Ink 墨水屏模式指南（Themes & E-Ink）
+# 精选阅读主题、E-Ink 墨水屏与反射式液晶模式指南（Themes, E-Ink & Reflective LCD）
 
-本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制、300 PPI Carta 墨水屏阅读模式、自定义 CSS 与排版无障碍能力：
+本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制、300 PPI Carta 墨水屏阅读模式、反射式液晶模式（Reflective LCD）、自定义 CSS 与排版无障碍能力：
 1. **三套经典主题与五套精选阅读主题（Curated Themes）**（`src/themes.ts`、`src/themePresets.css`）
 2. **macOS 原生窗口背板同步（`set_native_backing`）**（`src-tauri/src/backing.rs`）
 3. **E-Ink 墨水屏光学仿真模式与悬浮控制面板**（`src/einkMode.ts`、`src/einkMode.css`、`src/components/EinkControlPopover.tsx`）
-4. **自定义 CSS 安全注入与字体选择器无障碍加固**（`src/store.ts`、`src/App.tsx`、`src/components/CustomFontPicker.tsx`）
+4. **反射式液晶模式（Reflective LCD）与双模式双向互斥**（`src/reflectiveLcd.ts`、`src/components/ReflectiveLcdOverlay.tsx`、`src/components/CommandPalette.tsx`）
+5. **自定义 CSS 安全注入与字体选择器无障碍加固**（`src/store.ts`、`src/App.tsx`、`src/components/CustomFontPicker.tsx`）
 
 ---
 
@@ -15,7 +16,7 @@
 
 ---
 
-## 2. 主题切换与 E-Ink 光学渲染链路
+## 2. 主题切换与 E-Ink / 反射式液晶光学渲染链路
 
 ```mermaid
 flowchart LR
@@ -28,9 +29,16 @@ flowchart LR
 
     subgraph EinkFlow["E-Ink 光学模型（einkMode.ts + EinkControlPopover.tsx）"]
         STATE["持久化状态 papr-eink-mode-v1<br/>enabled / ambient / brightness(0..100)<br/>warmth(0..100) / monoImages"] --> CALC["computeEinkOpticalVars()"]
-        CALC --> CSS["注入 7 个光学 CSS 变量<br/>--eink-frontlight-brightness / warmth<br/>--eink-dim-opacity / --eink-boost-opacity<br/>--eink-warm-opacity / --eink-cool-opacity<br/>--eink-grain-opacity"]
+        CALC --> CSS["注入 7 个光学 CSS 变量<br/>--eink-frontlight-brightness / warmth<br/>--eink-dim-opacity / --eink-boost-opacity<br/>--eink-warm-opacity / --eink-cool-opacity<br/>--eink-grain-opacity (0.125 / 0.115 / 0.14)"]
         CALC --> ATTRS["同步根元素属性<br/>data-eink='on'<br/>data-eink-ambient='window|sunlight|lamp'<br/>data-eink-mono-images"]
     end
+
+    subgraph LcdFlow["反射式液晶模式（reflectiveLcd.ts + ReflectiveLcdOverlay.tsx）"]
+        LCDSTATE["持久化状态 papr-reflective-lcd-v1<br/>enabled / panel<br/>olive-stn | silver-fstn | el-backlit"] --> LCDDOM["applyReflectiveLcdToDom()<br/>同步 data-lcd='on' 与 data-lcd-panel"]
+        LCDDOM --> LCDOV["ReflectiveLcdOverlay.tsx<br/>3px×3px 点阵像素网格 + 对角偏振反光层"]
+    end
+
+    STATE <-->|"双向互斥：registerBeforeEinkEnable ↔ commitState<br/>开启任一模式自动关闭另一模式"| LCDSTATE
 ```
 
 ---
@@ -76,11 +84,11 @@ DEFAULT_EINK_STATE = {
 
 三种环境光预设对应不同的纸纹颗粒强度（`--eink-grain-opacity`），且对应的预览色板变量（`--eink-swatch-window`、`--eink-swatch-sunlight`、`--eink-swatch-lamp`）已无条件提升至 `:root`（PR #231），即使当前尚未开启 `data-eink="on"` 也能在控制面板中清晰渲染色板预览：
 
-| 预设值（`ambient`） | 纸纹颗粒不透明度（`grain`） | 视觉观感 |
+| 预设值（`ambient`） | 纸纹颗粒不透明度（`baseGrain`） | 视觉观感 |
 | --- | --- | --- |
-| **`window`**（自然窗光，默认） | `0.052` | 柔和日光散射，均衡纸感与清晰度 |
-| **`sunlight`**（强日光） | `0.048` | 高对比度清晰文字，更轻的颗粒叠加 |
-| **`lamp`**（夜间台灯） | `0.056` | 偏暖护眼纸面质感，适合暗光环境 |
+| **`window`**（自然窗光，默认） | `0.125` | 柔和日光散射，配合 SVG `feComponentTransfer` 对比度曲线呈现细腻纸纹与清晰碳墨文字 |
+| **`sunlight`**（强日光） | `0.115` | 高对比度清晰文字，更轻的微颗粒叠加 |
+| **`lamp`**（夜间台灯） | `0.14` | 偏暖护眼纸面质感，适合暗光环境 |
 
 ### 4.2 光学变量数学模型（`computeEinkOpticalVars`）
 
@@ -107,7 +115,38 @@ DEFAULT_EINK_STATE = {
 
 ---
 
-## 5. 自定义 CSS 注入与排版无障碍加固
+## 5. 反射式液晶模式（Reflective LCD，`src/reflectiveLcd.ts`）
+
+除 300 PPI Carta 墨水屏模式外，Papr 提供独立的**反射式液晶模式（Reflective LCD）**，致敬经典便携电子设备（如 Palm / 电子词典 / STN 点阵掌机）的低眩光、无背光或柔和 EL 背光反射式阅读质感。
+
+### 5.1 三种面板预设与持久化状态
+
+反射式液晶配置保存在 `localStorage` 的 **`REFLECTIVE_LCD_STORAGE_KEY = "papr-reflective-lcd-v1"`** 键下，默认状态为 `{ enabled: false, panel: "olive-stn" }`。`REFLECTIVE_LCD_PANELS` 定义了 3 套面板：
+
+| 面板 ID（`panel`） | 代号 | 视觉特征 |
+| --- | --- | --- |
+| **`olive-stn`**（默认） | `STN` | 经典橄榄绿反射式 STN 液晶底色与高反差深色像素 |
+| **`silver-fstn`** | `FSTN` | 中性银灰补偿膜 FSTN 液晶，对比度更锐利 |
+| **`el-backlit`** | `EL` | 经典冷青电致发光（EL）夜间背光质感 |
+
+### 5.2 DOM 属性、光学叠加层与入口集成
+
+- **DOM 根属性（`applyReflectiveLcdToDom`）**：开启后在 `document.documentElement` 写入 **`data-lcd="on"`** 与 **`data-lcd-panel="<panel>"`**；关闭时同步移除这两个属性。
+- **全局光学叠加层（`src/components/ReflectiveLcdOverlay.tsx`）**：仅在 `enabled === true` 时渲染非交互覆盖层（`.lcd-overlay`、`aria-hidden="true"`），由 **3px × 3px 点阵像素网格**（`.lcd-layer-matrix`）与**微妙对角偏振片镜面反光层**（`.lcd-layer-polarizer`）组成；未开启时返回 `null`，零 DOM 渲染开销。
+- **双模式控制面板与命令面板入口**：
+  - 顶部工具栏的 **`EinkControlPopover.tsx`** 已升级为 E-Ink 与反射式液晶双模式统一入口（工具栏按钮分别暴露 `data-eink-active` 与 `data-lcd-active` 状态），支持直接开关反射式液晶或点选任意面板（`activatePanel` 会自动开启模式并切换面板）；
+  - 命令面板（`src/components/CommandPalette.tsx`）注册了专属动作 **`act-toggle-lcd`**，输入 `lcd`、`stn`、`fstn`、`reflective` 或 `液晶` 即可快速切换。
+
+### 5.3 与 E-Ink 模式的双向互斥机制
+
+为防止两套光学覆盖层与 CSS Token 层发生冲突，E-Ink 与反射式液晶在状态层实现严格的**双向互斥**：
+
+1. **开启反射式液晶自动关闭 E-Ink**：`src/reflectiveLcd.ts` 中的 `commitState`（以及初始化 `initReflectiveLcd` / `hydrateFromStorage`）在检测到 `normalized.enabled === true` 且 `useEinkMode.getState().enabled === true` 时，自动调用 `useEinkMode.getState().setEnabled(false)`；
+2. **开启 E-Ink 自动关闭反射式液晶**：`src/reflectiveLcd.ts` 模块加载时通过 **`registerBeforeEinkEnable`** 向 `src/einkMode.ts` 注册前置钩子，每当 E-Ink 即将开启时自动关闭已激活的反射式液晶模式。
+
+---
+
+## 6. 自定义 CSS 注入与排版无障碍加固
 
 - **自定义 CSS 实时注入（PR #236）**：在「设置 → 外观」中可编写或导入 `.css` 文件，持久化于 `customCss` / `customCssEnabled` 键下，并通过 `<style id="papr-custom-css">` 动态注入页面。输入受 **`CUSTOM_CSS_MAX_BYTES = 262_144`（256 KiB UTF-8）** 体积上限与 `sanitizeCustomCss` NUL 字符（`\0`）净化保护；若误写样式导致界面异常，可在 URL 附加 **`?safeCss=1`** 绕过注入恢复设置。完整规则与排障见 [`docs/guides/shortcuts-and-translation.md`](shortcuts-and-translation.md)。
 - **系统字体选择器与无障碍门禁（PR #238 / PR #241）**：桌面端本机系统字体选择器 `CustomFontPicker` 补全了完整的 ARIA `combobox` / `listbox` 语义属性与键盘上下导航、回车选择及 Esc 关闭交互；同时前端 CI 已强制接入 `pnpm check:tokens` 与 `pnpm check:a11y-labels` 门禁，确保主题色板对比度、表单控件可访问名称与键盘可访问灯箱查看器持续合规。
@@ -116,12 +155,13 @@ DEFAULT_EINK_STATE = {
 
 ---
 
-## 6. 常见故障排查
+## 7. 常见故障排查
 
 | 症状 | 常见原因 | 排查与解决方法 |
 | --- | --- | --- |
 | 开启 E-Ink 模式后文章插图变成黑白，想临时看原图颜色 | 默认开启了 `monoImages: true`（哑光单色配图） | 打开顶部工具栏的 E-Ink 控制面板，关闭「哑光单色配图」开关即可恢复彩色插图 |
 | E-Ink 模式下画面过暗或偏黄 | 亮度滑块低于 `75%`（压暗层生效）或色温高于 `30%`（暖光层生效） | 在 `EinkControlPopover` 中将亮度回调至 `80`、色温回调至 `25`，或直接点击 **Reset** 恢复默认值 |
+| 开启反射式液晶模式后 E-Ink 自动关闭（或反之） | 两套光学叠加层通过 `registerBeforeEinkEnable` 与 `commitState` 实现了双向互斥 | 属预期保护设计，避免两套光学滤镜和 Token 层叠加冲突；可随时在 `EinkControlPopover` 或命令面板（`act-toggle-lcd`）中一键切换 |
 | 切换到 `obsidian-nocturne` 后感觉整体变暗 | 该精选主题声明了 `darkFirst: true`（深色优先设计） | 属于预期设计；如需浅色衬线印刷体验，可切换至 `broadsheet-print` 或 `botanical-study` |
 | macOS 拖拽窗口边缘时短暂看到旧底色 | 系统主题切换刚完成尚未重绘 | 正常情况下 `set_native_backing` 会在切换瞬间同步 `WKWebView` 与 `NSWindow` 底色；若系统刚从休眠恢复，重新切换一次主题即可强制刷新原生背板 |
-| 重启应用后 E-Ink 自定义设置未保留 | 浏览器/WebView 本地存储被清理 | 检查 `localStorage` 中 `papr-eink-mode-v1` 键是否可正常读写 |
+| 重启应用后 E-Ink 或反射式液晶设置未保留 | 浏览器/WebView 本地存储被清理 | 检查 `localStorage` 中 `papr-eink-mode-v1` 与 `papr-reflective-lcd-v1` 键是否可正常读写 |

@@ -1,10 +1,11 @@
 # 划线间隔复习、外部笔记连接器与离线导出指南（Highlights & Export）
 
 本指南完整介绍 Papr 的知识沉淀与导出闭环：
-1. **纯 Rust FSRS-4.5 划线间隔复习与随机漫步**（`crates/papr-core/src/fsrs.rs`、`src/components/HighlightsView.tsx`）
-2. **三大原生外部笔记连接器：Notion、思源笔记（SiYuan）、AnkiConnect**（`src-tauri/src/integrations.rs`）
-3. **离线金句海报工作室（Quote Poster Studio）**（`src/components/QuotePosterModal.tsx`、`src/lib/quotePosterCanvas.ts`）
-4. **文档 A4 PDF / Markdown 导出与文章图片复制/保存**（`src/lib/exportDocument.ts`、`src/lib/imageActions.ts`）
+1. **纯 Rust FSRS-4.5 划线间隔复习、随机漫步与虚拟化高亮库**（`crates/papr-core/src/fsrs.rs`、`src/components/HighlightsView.tsx`）
+2. **AI 聊天笔记策展、`<think>` 推理块折叠与 Obsidian / Markdown 导出**（`src/lib/aiChatActions.ts`、`src/components/AIChatPanel.tsx`）
+3. **三大原生外部笔记连接器：Notion、思源笔记（SiYuan）、AnkiConnect**（`src-tauri/src/integrations.rs`）
+4. **离线金句海报工作室（Quote Poster Studio）**（`src/components/QuotePosterModal.tsx`、`src/lib/quotePosterCanvas.ts`）
+5. **文档 A4 PDF / Markdown 导出与文章图片复制/保存**（`src/lib/exportDocument.ts`、`src/lib/imageActions.ts`）
 
 ---
 
@@ -42,8 +43,9 @@ flowchart TB
         HL --> ANKI["AnkiConnect（127.0.0.1:8765）<br/>probe_ankiconnect 连通与牌组/模板探测<br/>canAddNotesWithErrorDetail → addNotes v6"]
     end
 
-    subgraph OfflineExport["离线视觉与文档导出"]
+    subgraph OfflineExport["离线视觉、AI 笔记策展与文档导出"]
         HL --> POSTER["金句海报工作室（QuotePosterModal）<br/>2x Canvas 2D · document.fonts 就绪等待<br/>16 套模板 · 3:4 / 1:1 / 16:9 · 多语言日期/标签"]
+        CHAT["AI 伴读对话（AIChatPanel + aiChatActions.ts）<br/>&lt;think&gt; 推理块折叠 · 单条/多选合并或逐条存笔记"] --> OBS["导出到 Obsidian Vault<br/>（未配置 Vault 自动降级保存本地 Markdown）"]
         ART["文章 / 学习指南 / 播客转写 / AI 对话"] --> DOC["A4 PDF 打印与 Markdown 导出<br/>exportDocument.ts（多语言元信息 + 排版加固）"]
         ART --> IMG["文章图片复制 PNG / 本地保存<br/>imageActions.ts（Tauri 原生 SOCKS5 + WebView/25 MiB 回退）"]
     end
@@ -81,6 +83,17 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 - **随机漫步（Random Walk）**：在 `HighlightsView` 未激活筛选条件时，顶部自动展示随机漫步卡片，支持一键换一批（`shuffleWalk`）或点击直达原文章定位。
 - **批注保存竞态保护与快捷键联动（PR #232 / PR #236）**：在 `HighlightsView` 编辑划线批注并提交保存期间，界面会锁定当前条目防止保存尚未完成时重新打开触发写覆盖竞态（PR #232）；同时高亮库与阅读器操作全面接入桌面端自定义快捷键体系与 WCAG 2.1.4 模式（PR #236）。
 - **划线页直连本地 Obsidian Vault Wiki 编译（PR #273）**：在 `HighlightsView.tsx` 顶部工具栏集成了 **`hl-wiki-compile-btn`** 入口按钮与 **`WikiCompileDialog`** 审批弹窗；用户在配置本地 Obsidian Vault 目录后，可直接勾选或按筛选范围从划线页触发局部知识库编译，经由逐字引文防幻觉校验、合并 Diff 预览与 `.drafts/.backups/` 覆盖前备份安全落盘。完整架构与安全护栏请参阅专题指南 [`docs/guides/vault-wiki.md`](vault-wiki.md)。
+- **高亮库虚拟化列表渲染优化（PR #286，`src/components/HighlightsView.tsx`）**：面对数千条历史划线与批注，`HighlightsView` 已全面接入 **`@tanstack/react-virtual`** 的 **`useVirtualizer`**，将「按文章分组标题行（`group-head`，预估高度 `48px`）」与「划线条目行（`item`，预估高度 `148px`）」统一展平为虚拟行列表，配置 **`overscan: 6`** 与基于 `getBoundingClientRect()` 的动态高度测量（`measureElement`），在大规模高亮库中保持恒定 DOM 节点数与流畅滚动。
+
+### 3.3 AI 聊天笔记策展与 `<think>` 推理块折叠（PR #287，`src/lib/aiChatActions.ts`、`src/components/AIChatPanel.tsx`）
+
+在文章伴读 AI 对话面板中，用户可直接将高价值问答沉淀为结构化笔记或导出至知识库：
+
+- **单条与多选存笔记**：
+  - 单条回答支持一键「**存笔记**」写入当前关联文章笔记；
+  - 进入「**多选**」模式后可勾选多组问答，选择「**合并存为笔记**」（整合为一篇带标题的精选伴读笔记）或「**逐条存笔记**」（按问答分别保存）；若当前会话未关联具体文章，界面会提示改用 Obsidian 导出或顶栏 Markdown 导出。
+- **一键导出到 Obsidian 与无 Vault 自动降级**：点击「**导出到 Obsidian**」时由 `formatObsidianQaMarkdown` 生成结构化 Markdown 并调用 `exportHighlightsObsidian` 写入已配置的 Obsidian Vault；若尚未在「设置 → 集成 → Obsidian」中配置仓库路径，则自动降级触发本地 `.md` 文件保存并弹出清晰提示，避免策展成果丢失。
+- **`<think>` 推理过程块折叠**：针对推理型大模型（如 DeepSeek-R1、QwQ 等）输出的 `<think>...</think>` 思考过程，`AIChatPanel` 渲染层默认启用 **`foldThink: true`** 将思考内容折叠为可展开的「思考过程 / 正在思考…」摘要块；执行复制、存笔记或导出时由 **`stripThinkBlocks`** 自动剥离推理过程，确保沉淀内容干净聚焦最终结论。
 
 ---
 

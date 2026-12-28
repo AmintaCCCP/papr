@@ -2,18 +2,18 @@
 
 本指南覆盖 Papr 的四个紧密协同的子系统：
 1. **定时 AI 简报与漏跑补跑调度**（`src-tauri/src/briefing_scheduler.rs`）
-2. **自定义 Webhook 与内置 rustls SMTP 邮件外发**（`src-tauri/src/briefing_delivery.rs`、`src-tauri/src/integrations.rs`）
-3. **纯 Rust 语音简报 WAV 合成与章节标记**（`crates/papr-core/src/briefing_audio.rs`）
-4. **播客单集离线下载与 LRU 配额缓存管理**（`crates/papr-core/src/podcast_downloads.rs`）
+2. **自定义 Webhook、6 平台原生 IM 推送渠道与内置 rustls SMTP 邮件外发**（`src-tauri/src/briefing_delivery.rs`、`src-tauri/src/briefing_channels.rs`、`src-tauri/src/briefing_channel_commands.rs`、`src/components/BriefingChannelsPanel.tsx`、`src-tauri/src/integrations.rs`）
+3. **纯 Rust 分段并发语音简报 WAV 合成与章节标记**（`crates/papr-core/src/briefing_audio.rs`）
+4. **播客单集离线下载、64 KiB 流式 HTTP Range 服务与 `PlayerBar` 倍速/音量控制**（`crates/papr-core/src/podcast_downloads.rs`、`src-tauri/src/web_server.rs`、`src/player.ts`、`src/components/PlayerBar.tsx`）
 
 ---
 
 ## 1. 概述与前置条件
 
 - **AI 简报与外发**：需先在设置中配置可用的 AI 模型（OpenAI 兼容接口、Anthropic 或本地 Ollama）。定时简报复用 Papr 的 AI 分级路由与每日/月度预算护栏。
-- **邮件外发（SMTP）**：需拥有支持 TLS（rustls 原生根证书）与 `AUTH PLAIN` 的 SMTP 服务器及应用密码，并在设置中开启 `briefing_smtp`。
-- **语音播报 WAV 导出与实时逐句朗读**：无外部 FFmpeg 依赖。选择云端模式（`cloud`）支持标准 OpenAI 兼容 `/audio/speech` 接口以及 **Fish Audio 原生 `/v1/tts` 协议**（当 Base URL 主机为 `api.fish.audio` 时自动适配）；选择系统模式（`os`）或自动回退模式（`auto`）会调用宿主 OS 语音引擎（macOS `say`、Linux `espeak-ng`/`espeak`/`pico2wave`、Windows PowerShell `System.Speech`）。
-- **播客离线缓存与云端 ASR**：音频保存在 `app_cache_dir/podcast-cache/`，通过桌面端独立回环媒体服务（`LocalMediaServerHandle`）提供 HTTP Range 拖拽播放支持；云端 ASR 切片上传受 `MAX_CLOUD_CHUNK_BYTES`（`20 MiB`）与有界并发信号量（`tokio::sync::Semaphore`）护栏保护。
+- **原生 IM 推送与邮件外发（SMTP）**：原生 IM 渠道支持 Telegram、飞书（Feishu）、钉钉（DingTalk）、Discord、Slack 与 Bark 共 6 个平台，按平台填写 Bot Token / Webhook URL / Device Key 即可开箱使用（无需手写 JSON 模板）；邮件外发需拥有支持 TLS（rustls 原生根证书）与 `AUTH PLAIN` 的 SMTP 服务器及应用密码，并在设置中开启 `briefing_smtp`。
+- **语音播报 WAV 导出与实时逐句朗读**：无外部 FFmpeg 依赖，支持分段并发合成（云端 `CLOUD_TTS_CONCURRENCY = 4` / 系统 `OS_TTS_CONCURRENCY = 2`）。选择云端模式（`cloud`）支持标准 OpenAI 兼容 `/audio/speech` 接口以及 **Fish Audio 原生 `/v1/tts` 协议**（当 Base URL 主机为 `api.fish.audio` 时自动适配）；选择系统模式（`os`）或自动回退模式（`auto`）会调用宿主 OS 语音引擎（macOS `say`、Linux `espeak-ng`/`espeak`/`pico2wave`、Windows PowerShell `System.Speech`）。
+- **播客离线缓存、64 KiB 流式 Range 与云端 ASR**：音频保存在 `app_cache_dir/podcast-cache/`，通过桌面端独立回环媒体服务（`LocalMediaServerHandle` + `AsyncFileRangeBody` 64 KiB 异步流式分块）提供 O(1) 堆内存的 HTTP Range 拖拽播放支持；桌面 `PlayerBar` 支持音量/静音持久化与 `0.5x`–`2.5x` 播放倍速控制；云端 ASR 切片上传受 `MAX_CLOUD_CHUNK_BYTES`（`20 MiB`）与有界并发信号量（`tokio::sync::Semaphore`）护栏保护。
 
 ---
 
@@ -31,25 +31,26 @@ flowchart TB
         GEN -->|"失败"| FAIL["标记 failed + 本地化错误通知<br/>aiIncompleteResponse / aiEmptyResponse"]
     end
 
-    subgraph Delivery["事务外异步外发（briefing_delivery.rs）"]
+    subgraph Delivery["事务外异步外发（briefing_delivery.rs + briefing_channels.rs）"]
         SAVE --> WH["自定义 Webhook<br/>并发上限 4 · 超时 15s<br/>9 个模板占位符替换"]
+        SAVE --> IM["6 平台原生 IM 推送（briefing_im_channels_json）<br/>Telegram / 飞书 / 钉钉 / Discord / Slack / Bark<br/>纯 Rust HMAC-SHA256 签名 · 自动分片 · 密钥脱敏"]
         SAVE --> SMTP["内置 SMTP 邮件（briefing_smtp）<br/>rustls TLS + AUTH PLAIN · 15s 超时<br/>RFC 2046 multipart/alternative（text/plain + text/html）<br/>RFC 2047 UTF-8 Base64 主题编码 · 严格脱敏错误日志"]
     end
 
-    subgraph Audio["纯 Rust 语音简报与实时朗读（briefing_audio.rs）"]
+    subgraph Audio["纯 Rust 分段并发语音简报与实时朗读（briefing_audio.rs）"]
         MD["已保存简报 / 文章逐句片段"] --> PARSE["parse_briefing_sections / synthesize_tts_speech<br/>清理 Markdown 语法为自然口语段落"]
-        PARSE --> TTS{"tts_mode 路由<br/>Auto / Cloud / Os"}
-        TTS -->|"Cloud / Auto(有 Key)"| CTTS["OpenAI /audio/speech 或<br/>Fish Audio 原生 /v1/tts<br/>错误脱敏截断（200 字）与重试恢复"]
-        TTS -->|"Os / Auto(无 Key)"| OSTTS["宿主 OS 语音合成"]
-        CTTS --> STITCH["重采样至 22050 Hz 单声道 16-bit PCM<br/>节间停顿 850 ms · 标题停顿 350 ms"]
+        PARSE --> TTS{"tts_mode 路由 + JoinSet/Semaphore 并发<br/>Auto / Cloud / Os"}
+        TTS -->|"Cloud / Auto(有 Key)"| CTTS["CLOUD_TTS_CONCURRENCY = 4<br/>OpenAI /audio/speech 或 Fish Audio /v1/tts<br/>错误脱敏截断（200 字）与重试恢复"]
+        TTS -->|"Os / Auto(无 Key)"| OSTTS["OS_TTS_CONCURRENCY = 2<br/>宿主 OS 语音子进程并行合成"]
+        CTTS --> STITCH["按原始段落顺序重采样至 22050 Hz 单声道 16-bit PCM<br/>节间停顿 850 ms · 标题停顿 350 ms"]
         OSTTS --> STITCH
         STITCH --> WAV["输出 RIFF WAVE（含 LIST/INFO + cue/labl）<br/>或逐句音频缓冲直推前端朗读"]
     end
 
-    subgraph PodcastCache["播客离线缓存与云端 ASR（podcast_downloads.rs / podcast_asr.rs）"]
+    subgraph PodcastCache["播客离线缓存、流式 Range 与播放器（podcast_downloads.rs / web_server.rs / PlayerBar）"]
         DL["下载单集（episode-{id}.{ext}）<br/>白名单扩展名 · 路径穿越校验<br/>仅跟随 301/302/303/307/308 重定向"] --> QUOTA{"总占用 > podcast_cache_quota_mb？<br/>（默认 2048 MiB）"}
         QUOTA -->|"是"| LRU["LRU 自动淘汰<br/>优先已听/已读，其次按 last_accessed_at"]
-        QUOTA -->|"否"| READY["就绪 · 本地 Range 播放"]
+        QUOTA -->|"否"| READY["AsyncFileRangeBody 64 KiB 流式 Range<br/>→ PlayerBar（0.5x-2.5x 倍速 + 音量/静音持久化）"]
         LRU --> READY
         READY -.->|"无官方字幕时按需转写"| ASR["云端 ASR 分片上传（仅跟随 301/302/303/307/308）<br/>单片 ≤ MAX_CLOUD_CHUNK_BYTES (20 MiB)<br/>tokio::sync::Semaphore 有界并发"]
     end
@@ -97,11 +98,33 @@ flowchart TB
 
 ---
 
-## 4. 外发投递：Webhook 与 SMTP 邮件
+## 4. 外发投递：自定义 Webhook、6 平台原生 IM 推送与 SMTP 邮件
 
 所有外发网络请求均严格运行在 SQLite 写事务之外，并将结果写入该次运行的 `delivery_logs`（严格脱敏，绝不记录密码、Token 或含凭据的 URL）。
 
-### 4.1 自定义 Webhook 外发
+### 4.1 6 平台原生 IM 推送渠道（PR #289，`briefing_channels.rs`）
+
+针对日常简报推送到个人或团队聊天工具的场景，Papr 内置了 **6 个开箱即用的原生 IM / 移动端推送渠道**（后端位于 `src-tauri/src/briefing_channels.rs` 与 `src-tauri/src/briefing_channel_commands.rs`，前端配置面板为 `src/components/BriefingChannelsPanel.tsx`）：
+
+- **存储与路由**：所有渠道列表以 JSON 持久化在 SQLite `settings` 表的 **`briefing_im_channels_json`** 键（常量 `BRIEFING_IM_CHANNELS_SETTING_KEY`，无需数据库 Schema 迁移）；在简报计划的投递目标列表（`webhook_ids`）中，原生 IM 渠道 ID 统一携带 **`im:`** 前缀（`IM_CHANNEL_ID_PREFIX`），由 `briefing_delivery.rs` 自动分流至 `dispatch_briefing_im_channels`。
+- **3 个 Tauri IPC 命令**（`src-tauri/src/briefing_channel_commands.rs`）：
+  - `briefing_list_im_channels`：读取全部已保存的原生 IM 推送渠道；
+  - `briefing_save_im_channels`：规范化并保存渠道配置列表；
+  - `briefing_test_im_channel`：使用共享 HTTP 客户端对单个渠道（含尚未保存的草稿配置）发送短测试简报，返回 `{ ok, latencyMs, statusCode, message, error }`。
+- **6 个支持平台、签名算法与分片护栏**：
+
+| 平台（`ImChannelKind`） | 关键配置字段 | 签名 / 格式与分片限制 |
+| --- | --- | --- |
+| **Telegram**（`telegram`） | `botToken`、`chatId`、可选 `apiBaseUrl`（默认 `https://api.telegram.org`）、`parseMode` | 单条上限 **`TELEGRAM_MAX_CHARS = 4096`** 字符自动分段 |
+| **飞书 / Feishu**（`feishu`） | `webhookUrl`、可选 `secret`、`useCard`（交互式卡片 / 纯文本） | 配置 `secret` 时由**纯 Rust RFC 2104 HMAC-SHA256**（`compute_feishu_sign`：`Base64(HMAC-SHA256(key="{ts_secs}\n{secret}", msg=""))`，零新增 crate）自动签名 |
+| **钉钉 / DingTalk**（`dingtalk`） | `webhookUrl`、可选 `secret` | 配置 `secret` 时由**纯 Rust HMAC-SHA256**（`compute_dingtalk_sign`：`URL_ENCODE(Base64(HMAC-SHA256(key="{secret}", msg="{ts_ms}\n{secret}")))`）自动附加 `timestamp` 与 `sign` 参数 |
+| **Discord**（`discord`） | `webhookUrl`、`useEmbed`（Embed 卡片 / 分段纯文本） | 单条上限 **`DISCORD_MAX_CHARS = 2000`** 字符自动分段 |
+| **Slack**（`slack`） | `webhookUrl` | Block Kit 单块上限 **`SLACK_BLOCK_MAX_CHARS = 2900`** 字符分块组装 |
+| **Bark**（`bark`） | `barkServerUrl`（默认 `https://api.day.app`，支持自建）、`barkDeviceKey`、可选 `barkGroup` / `barkIcon` | 正文上限 **`BARK_MAX_BODY_CHARS = 3500`** 字符截断保护 |
+
+- **超时与密钥严格脱敏**：单次外发受 `RULE_WEBHOOK_TIMEOUT_SECS = 15s` 超时约束；所有日志与返回错误均经 **`redact_channel_secrets`** 清洗，自动将 Bot Token、签名 Secret、Bark Device Key 以及 Webhook URL 路径/查询中的敏感令牌脱敏，避免凭据泄露到诊断日志或前端提示中。
+
+### 4.2 自定义 Webhook 外发
 
 - **并发与超时**：由 `RULE_WEBHOOK_CONCURRENCY = 4` 限制最大并发数，单请求超时 **`RULE_WEBHOOK_TIMEOUT_SECS = 15s`**。
 - **默认 JSON 负载**：当 `POST`/`PUT`/`PATCH` 未配置自定义 Body 模板时，默认发送包含 `title`、`scope`、`days`、`article_count`、`content_markdown`、`created_at` 的 JSON。
@@ -119,7 +142,7 @@ flowchart TB
 | `[published_at]` | 简报创建时间 |
 | `[url]` | 固定深链 `papr://briefing` |
 
-### 4.2 内置 SMTP 邮件外发
+### 4.3 内置 SMTP 邮件外发
 
 - **配置存储**：完整 JSON 序列化保存在设置键 **`briefing_smtp`**（通过 `briefing_get_smtp_config` / `briefing_save_smtp_config` 读写）。
 - **传输安全**：内置纯 Rust SMTP 客户端，使用 **`tokio-rustls`**（加载操作系统原生信任根证书）加密连接，采用 **`AUTH PLAIN`** 认证，并通过 `sanitize_header_value` 剥离邮件头中的 CR/LF 以防范邮件头注入。
@@ -153,6 +176,9 @@ flowchart TB
 | 音色 / 参考声线 | JSON Body 字段 `voice`（默认 `alloy`） | JSON Body 字段 `reference_id`（非空时附带） |
 | 文本与输出格式 | `input` + `response_format` | `text` + `format` |
 
+- **分段并发 TTS 合成（PR #288）**：导出完整简报 WAV 时，`briefing_audio.rs` 通过 `tokio::task::JoinSet` 与 `tokio::sync::Semaphore` 并行合成各个口语段落并按原章节索引有序拼接，大幅缩短长简报导出耗时：
+  - 云端 TTS 并发上限：**`CLOUD_TTS_CONCURRENCY = 4`**；
+  - 宿主 OS 语音子进程并发上限：**`OS_TTS_CONCURRENCY = 2`**。
 - **实时逐句朗读 IPC 命令**：阅读器文章朗读（Cloud TTS）通过两项 Tauri 命令与后端协同：
   - `get_tts_engine_status`：查询当前解析后的 TTS 模式、云端是否已就绪及可用状态；
   - `synthesize_tts_speech`：按句子/段落请求云端合成单段音频并返回字节流供前端顺序排队播放。
@@ -169,7 +195,7 @@ flowchart TB
 
 ---
 
-## 6. 播客离线缓存与 LRU 配额管理
+## 6. 播客离线缓存、64 KiB 流式 Range 与播放器控制
 
 - **缓存目录与命名**：单集音频下载到 `app_cache_dir/podcast-cache/`，文件名为确定性格式 `episode-<article_id>.<ext>`。
 - **扩展名白名单与重定向状态码边界**：仅允许 `mp3`、`m4a`、`ogg`、`opus`、`wav`、`aac`、`flac`、`mp4`（优先依据 MIME 类型推断，其次 URL 后缀，默认回退 `mp3`）。播客离线下载（`podcast_downloads.rs`）与云端 ASR 音频拉取（`podcast_asr.rs`）均遵循严格的 HTTP 重定向边界（PR #249）：仅对 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 重定向，不再将 `304 Not Modified` 或其他非重定向 `3xx` 状态码误判为缺失 `Location` 头的重定向错误。
@@ -178,6 +204,10 @@ flowchart TB
   - 配置键：**`podcast_cache_quota_mb`**，默认 **`2048 MiB`**（`DEFAULT_PODCAST_CACHE_QUOTA_MB = 2048`，即 `2 GiB`），最小生效值 `64 MiB`（低于 `64` 时回退默认）。
   - 每次下载完成后检查已完成缓存总大小；若超出配额，`evict_podcast_cache_if_needed` 自动淘汰旧单集（**优先淘汰已听完/已读的单集，其次按 `last_accessed_at` 最久未使用顺序淘汰**），同时保护当前正在操作的目标单集不被误删。
 - **进度与取消**：下载过程每 `200 ms` 节流回报进度，支持随时取消并清理 `.part` 残片。
+- **64 KiB 异步流式 HTTP Range 响应（PR #289，`src-tauri/src/web_server.rs`）**：无论是桌面端独立回环媒体服务（`LocalMediaServerHandle`）还是局域网移动 PWA 服务，读取本地缓存播客文件均采用自定义 `hyper::body::Body` 实现 **`AsyncFileRangeBody`**（`RespBody::FileStream`），以固定 **`AUDIO_STREAM_CHUNK_BYTES = 64 * 1024`（64 KiB）** 分块从已定位的 `tokio::fs::File` 流式输出。无论播客文件体积多大或客户端发起开放式 `Range: bytes=0-` 请求，服务端堆内存占用恒定为 **O(1)**，连接断开丢弃 Body 时立即释放文件句柄与 64 KiB 缓冲区。
+- **`PlayerBar` 倍速与音量/静音持久化控制（PR #287，`src/player.ts`、`src/components/PlayerBar.tsx`）**：
+  - **播放倍速（`0.5x`–`2.5x`）**：支持预设档位 `PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5]` 以及 `0.05` 步进微调（`MIN_PLAYBACK_RATE = 0.5`、`MAX_PLAYBACK_RATE = 2.5`、`PLAYBACK_RATE_STEP = 0.05`），持久化至 `localStorage` 键 **`player.rate`**；
+  - **音量调节与静音切换**：输出音量范围 `[0, 1]`（默认 `1`，静音恢复兜底 `FALLBACK_UNMUTE_VOLUME = 0.7`），分别持久化于 **`player.volume`** 与 **`player.muted`**，且在播客 `<audio>` 与云端 TTS 音频元素之间实时保持同步（切换音轨或加载新音频源时自动重新应用 `defaultPlaybackRate`、`playbackRate`、`volume` 与 `muted`）。
 - **播客云端 ASR 有界并发分片上传（`crates/papr-core/src/podcast_asr.rs`）**：当长播客使用云端 ASR（豆包、硅基流动、Groq、OpenAI 等）转写时，音频先按单分片上限 **`MAX_CLOUD_CHUNK_BYTES = 20 * 1024 * 1024`（20 MiB）** 切分校验，再通过 **`tokio::sync::Semaphore`** 限制最大并发上传槽位数，既加速长单集转写，又防止瞬间打满上游速率限制或触发单文件体积超限错误。
 
 ---
