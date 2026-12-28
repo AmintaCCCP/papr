@@ -1649,6 +1649,38 @@ export interface ClipUrlResult {
   isFallbackBookmark: boolean;
 }
 
+// ── OPML Selective Import / Export ───────────────────────────────────────
+
+export interface OpmlPreviewItem {
+  title: string;
+  xmlUrl: string;
+  htmlUrl: string | null;
+  groupName: string | null;
+  folderPath: string[];
+  normalizedUrl: string;
+  alreadySubscribed: boolean;
+}
+
+export interface OpmlPreviewGroup {
+  name: string | null;
+  items: OpmlPreviewItem[];
+}
+
+export interface OpmlPreview {
+  groups: OpmlPreviewGroup[];
+  totalFeeds: number;
+  alreadySubscribedCount: number;
+  newFeedsCount: number;
+  groupCount: number;
+}
+
+export interface OpmlImportSelection {
+  xmlUrl: string;
+  title: string;
+  htmlUrl?: string | null;
+  folderPath: string[];
+}
+
 export type {
   ArticleInfoCardAspect,
   ArticleInfoCardColumn,

@@ -58,6 +58,8 @@ import type {
   McpSetupStatus,
   NewsletterInput,
   OllamaModelInfo,
+  OpmlImportSelection,
+  OpmlPreview,
   ParserTestResult,
   PlatformAuthStatus,
   PlatformId,
@@ -676,6 +678,12 @@ export const extractFulltext = (articleId: number) =>
 export const importOpml = (content: string) =>
   invoke<number>("import_opml", { content });
 export const exportOpml = () => invoke<string>("export_opml");
+export const previewOpml = (content: string) =>
+  invoke<OpmlPreview>("preview_opml", { content });
+export const importOpmlSelected = (items: OpmlImportSelection[]) =>
+  invoke<number>("import_opml_selected", { items });
+export const exportOpmlSelected = (feedIds: number[]) =>
+  invoke<string>("export_opml_selected", { feedIds });
 
 // ── Folo lists ──
 /** Fetch a Folo shared list for the import tab's preview. `mapTwitter`

@@ -4,7 +4,9 @@
 use crate::error::{AppError, AppResult};
 use crate::models::Folder;
 use opml::{Head, Outline, OPML};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use url::Url;
 
 /// A subscription parsed out of an OPML file.
 pub struct ImportedFeed {
@@ -418,6 +420,240 @@ pub fn build_nested(
     doc.to_string().map_err(|e| AppError::Opml(e.to_string()))
 }
 
+/// A single candidate subscription parsed from an OPML document for preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpmlPreviewItem {
+    pub title: String,
+    pub xml_url: String,
+    pub html_url: Option<String>,
+    /// Display group name (folder path joined by `" / "`, or `None` when ungrouped).
+    pub group_name: Option<String>,
+    /// Full hierarchy of ancestor folder names from outermost to innermost.
+    pub folder_path: Vec<String>,
+    /// Normalized feed URL used for deduplication comparisons.
+    pub normalized_url: String,
+    /// `true` when this feed's normalized URL matches an existing subscription.
+    pub already_subscribed: bool,
+}
+
+/// A folder group of previewed OPML subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpmlPreviewGroup {
+    /// `None` represents top-level ungrouped feeds.
+    pub name: Option<String>,
+    pub items: Vec<OpmlPreviewItem>,
+}
+
+/// Side-effect-free preview summary of an OPML document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpmlPreview {
+    pub groups: Vec<OpmlPreviewGroup>,
+    pub total_feeds: usize,
+    pub already_subscribed_count: usize,
+    pub new_feeds_count: usize,
+    pub group_count: usize,
+}
+
+/// Normalize a feed URL for reliable duplicate detection across OPML imports
+/// and existing subscriptions:
+/// - trims surrounding whitespace
+/// - lowercases scheme and host
+/// - strips default ports (`:80` for `http`, `:443` for `https`)
+/// - removes `#fragment`
+/// - removes trailing `/` from non-empty paths (and root `/`)
+pub fn normalize_feed_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        parsed.set_fragment(None);
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().map(|h| h.to_ascii_lowercase());
+        if let Some(host_str) = host {
+            let port_part = match (scheme.as_str(), parsed.port()) {
+                ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
+                (_, Some(p)) => format!(":{p}"),
+            };
+            let path = parsed.path().trim_end_matches('/');
+            let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
+            return format!("{scheme}://{host_str}{port_part}{path}{query}");
+        }
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Pure, side-effect-free OPML preview parser.
+///
+/// Parses an OPML document into grouped candidate feeds, deduplicates repeated
+/// URLs within the document by [`normalize_feed_url`], and marks each item's
+/// `already_subscribed` flag against `existing_urls`.
+pub fn parse_opml_preview(content: &str, existing_urls: &[String]) -> AppResult<OpmlPreview> {
+    let doc = OPML::from_str(&tidy(content)).map_err(|e| AppError::Opml(e.to_string()))?;
+
+    let existing_set: HashSet<String> = existing_urls
+        .iter()
+        .map(|u| normalize_feed_url(u))
+        .filter(|u| !u.is_empty())
+        .collect();
+
+    let mut raw_items: Vec<(String, String, Option<String>, Vec<String>)> = Vec::new();
+    for outline in &doc.body.outlines {
+        collect_preview(outline, &mut raw_items);
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut group_order: Vec<Option<String>> = Vec::new();
+    let mut grouped: HashMap<Option<String>, Vec<OpmlPreviewItem>> = HashMap::new();
+    let mut total_feeds = 0usize;
+    let mut already_subscribed_count = 0usize;
+
+    for (xml_url, title, html_url, folder_path) in raw_items {
+        let trimmed_url = xml_url.trim();
+        if trimmed_url.is_empty() {
+            continue;
+        }
+        // Match `parse()`: never surface local/internal/metadata or non-HTTP
+        // URLs that the importer would refuse to store or fetch.
+        if crate::net_guard::validate_public_url(trimmed_url).is_err() {
+            continue;
+        }
+        let normalized_url = normalize_feed_url(trimmed_url);
+        if normalized_url.is_empty() || !seen.insert(normalized_url.clone()) {
+            continue;
+        }
+        let already_subscribed = existing_set.contains(&normalized_url);
+        if already_subscribed {
+            already_subscribed_count += 1;
+        }
+        total_feeds += 1;
+
+        let group_name = if folder_path.is_empty() {
+            None
+        } else {
+            Some(folder_path.join(" / "))
+        };
+        if !grouped.contains_key(&group_name) {
+            group_order.push(group_name.clone());
+        }
+        grouped
+            .entry(group_name.clone())
+            .or_default()
+            .push(OpmlPreviewItem {
+                title,
+                xml_url: trimmed_url.to_string(),
+                html_url,
+                group_name,
+                folder_path,
+                normalized_url,
+                already_subscribed,
+            });
+    }
+
+    // Place named groups first in encounter order, ungrouped (`None`) last.
+    let mut groups = Vec::with_capacity(group_order.len());
+    let mut ungrouped_group: Option<OpmlPreviewGroup> = None;
+    for key in group_order {
+        if let Some(items) = grouped.remove(&key) {
+            let group = OpmlPreviewGroup {
+                name: key.clone(),
+                items,
+            };
+            if key.is_none() {
+                ungrouped_group = Some(group);
+            } else {
+                groups.push(group);
+            }
+        }
+    }
+    if let Some(ug) = ungrouped_group {
+        groups.push(ug);
+    }
+
+    let group_count = groups.len();
+    let new_feeds_count = total_feeds.saturating_sub(already_subscribed_count);
+    Ok(OpmlPreview {
+        groups,
+        total_feeds,
+        already_subscribed_count,
+        new_feeds_count,
+        group_count,
+    })
+}
+
+fn collect_preview(root: &Outline, out: &mut Vec<(String, String, Option<String>, Vec<String>)>) {
+    let max_depth = crate::db::MAX_FOLDER_DEPTH;
+    enum Frame<'a> {
+        Enter(&'a Outline),
+        Exit,
+    }
+    let mut path: Vec<String> = Vec::new();
+    let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(root)];
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit => {
+                path.pop();
+            }
+            Frame::Enter(outline) => {
+                if let Some(url) = &outline.xml_url {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        let title = outline_label(outline).unwrap_or(trimmed).to_string();
+                        let html_url = outline
+                            .html_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        out.push((trimmed.to_string(), title, html_url, path.clone()));
+                    }
+                }
+                if outline.outlines.is_empty() {
+                    continue;
+                }
+                let pushed = if outline.xml_url.is_none() && path.len() < max_depth {
+                    if let Some(label) = outline_label(outline) {
+                        path.push(label.trim().to_string());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if pushed {
+                    stack.push(Frame::Exit);
+                }
+                for child in outline.outlines.iter().rev() {
+                    stack.push(Frame::Enter(child));
+                }
+            }
+        }
+    }
+}
+
+/// Build a nested OPML 2.0 document containing only the feeds whose IDs are in
+/// `selected_feed_ids`, preserving the folder `<outline>` hierarchy and
+/// omitting folders that have no selected feeds.
+pub fn export_opml_filtered(
+    folders: &[Folder],
+    feeds: &[(i64, String, String, Option<i64>)],
+    selected_feed_ids: &[i64],
+) -> AppResult<String> {
+    let selected: HashSet<i64> = selected_feed_ids.iter().copied().collect();
+    let filtered: Vec<(String, String, Option<i64>)> = feeds
+        .iter()
+        .filter(|(id, _, _, _)| selected.contains(id))
+        .map(|(_, title, url, folder_id)| (title.clone(), url.clone(), *folder_id))
+        .collect();
+    build_nested(folders, &filtered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{build, parse};
@@ -822,5 +1058,135 @@ mod tests {
             reparsed[0].folder_path,
             vec!["技术 & 阅读", "AI <ML> & Notes"]
         );
+    }
+
+    #[test]
+    fn normalize_feed_url_canonicalizes_case_ports_trailing_slash_and_fragment() {
+        use super::normalize_feed_url;
+
+        assert_eq!(
+            normalize_feed_url("  HTTPS://Example.COM:443/feed/  "),
+            "https://example.com/feed"
+        );
+        assert_eq!(
+            normalize_feed_url("http://example.com:80/rss?a=1#section"),
+            "http://example.com/rss?a=1"
+        );
+        assert_eq!(
+            normalize_feed_url("https://example.com/"),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_feed_url("https://example.com:8443/feed/"),
+            "https://example.com:8443/feed"
+        );
+    }
+
+    #[test]
+    fn parse_opml_preview_groups_deduplicates_and_marks_existing() {
+        use super::parse_opml_preview;
+
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline text="AI 前沿">
+                <outline text="Latent Space" xmlUrl="https://latent.space/feed/" htmlUrl="https://latent.space"/>
+                <outline text="OpenAI News" xmlUrl="https://openai.com/news/rss.xml"/>
+                <outline text="Latent Space Dup" xmlUrl="HTTPS://LATENT.SPACE:443/feed"/>
+            </outline>
+            <outline text="独立博客">
+                <outline text="Simon Willison" xmlUrl="https://simonwillison.net/atom/everything/"/>
+            </outline>
+            <outline text="Loose Feed" xmlUrl="https://loose.example/rss"/>
+        </body></opml>"#;
+
+        let existing = vec!["https://OPENAI.COM/news/rss.xml/".to_string()];
+        let preview = parse_opml_preview(xml, &existing).expect("preview");
+
+        assert_eq!(preview.total_feeds, 4);
+        assert_eq!(preview.already_subscribed_count, 1);
+        assert_eq!(preview.new_feeds_count, 3);
+        assert_eq!(preview.group_count, 3);
+        assert_eq!(preview.groups[0].name.as_deref(), Some("AI 前沿"));
+        assert_eq!(preview.groups[0].items.len(), 2);
+        assert_eq!(
+            preview.groups[0].items[0].html_url.as_deref(),
+            Some("https://latent.space")
+        );
+        assert!(!preview.groups[0].items[0].already_subscribed);
+        assert!(preview.groups[0].items[1].already_subscribed);
+        assert_eq!(preview.groups[1].name.as_deref(), Some("独立博客"));
+        assert!(preview.groups[2].name.is_none());
+    }
+
+    #[test]
+    fn parse_opml_preview_filters_non_public_and_unsupported_urls() {
+        use super::parse_opml_preview;
+
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline text="Local" xmlUrl="http://localhost:8080/feed"/>
+            <outline text="Private" xmlUrl="http://192.168.1.10/rss"/>
+            <outline text="File" xmlUrl="file:///etc/passwd"/>
+            <outline text="Public" xmlUrl="https://public.example/feed"/>
+        </body></opml>"#;
+
+        let preview = parse_opml_preview(xml, &[]).expect("preview");
+        assert_eq!(preview.total_feeds, 1);
+        assert_eq!(preview.groups.len(), 1);
+        assert_eq!(
+            preview.groups[0].items[0].xml_url,
+            "https://public.example/feed"
+        );
+    }
+
+    #[test]
+    fn export_opml_filtered_only_includes_selected_feeds_and_non_empty_folders() {
+        use super::export_opml_filtered;
+        use crate::models::Folder;
+
+        let folders = vec![
+            Folder {
+                id: 1,
+                name: "AI 前沿".into(),
+                position: 1,
+                parent_id: None,
+                unread_count: 0,
+            },
+            Folder {
+                id: 2,
+                name: "私密订阅".into(),
+                position: 2,
+                parent_id: None,
+                unread_count: 0,
+            },
+        ];
+        let feeds = vec![
+            (
+                10,
+                "Latent Space".into(),
+                "https://latent.space/feed".into(),
+                Some(1),
+            ),
+            (
+                11,
+                "Secret Feed".into(),
+                "https://secret.example/rss".into(),
+                Some(2),
+            ),
+            (
+                12,
+                "Loose Feed".into(),
+                "https://loose.example/rss".into(),
+                None,
+            ),
+        ];
+
+        let xml = export_opml_filtered(&folders, &feeds, &[10, 12]).expect("filtered export");
+        assert!(xml.contains("AI 前沿"));
+        assert!(xml.contains("https://latent.space/feed"));
+        assert!(xml.contains("https://loose.example/rss"));
+        assert!(!xml.contains("私密订阅"));
+        assert!(!xml.contains("https://secret.example/rss"));
+
+        let reparsed = parse(&xml).expect("reparse filtered export");
+        assert_eq!(reparsed.len(), 2);
     }
 }
