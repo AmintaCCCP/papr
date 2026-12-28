@@ -185,6 +185,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -253,6 +254,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -376,40 +378,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.cli_target }}/release/papr"
-
-          # tauri-action tears down its own keychain after its step, so stand up
-          # a fresh one to sign the bare CLI binary with the Developer ID cert.
-          KEYCHAIN="$RUNNER_TEMP/papr-cli.keychain-db"
-          CERT_PATH="$RUNNER_TEMP/cert.p12"
-          # Scrub the decoded cert + temp keychain on any exit path.
-          cleanup() {
-            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
-            rm -f "$CERT_PATH" "$RUNNER_TEMP/papr-cli.zip"
-          }
-          trap cleanup EXIT
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
-          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" \
-            -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
-          security list-keychains -d user -s "$KEYCHAIN" login.keychain
-
-          # Hardened runtime + secure timestamp, same posture as the app bundle.
-          codesign --force --options runtime --timestamp \
-            --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
-          codesign --verify --strict --verbose=2 "$BIN"
-
-          # Notarize. A bare executable can't be stapled (stapling needs an
-          # app/dmg/pkg container), so we submit a zip of the binary; the ticket
-          # binds to the code signature's cdhash and Gatekeeper checks it online.
-          ditto -c -k "$BIN" "$RUNNER_TEMP/papr-cli.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/papr-cli.zip" \
-            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" --wait
+          python3 scripts/sign-macos-cli.py --binary "target/${{ matrix.cli_target }}/release/papr"
 
       - name: Package CLI (Unix)
         if: matrix.os != 'windows'
@@ -546,6 +515,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Setup Node
         if: steps.signing.outputs.signing_enabled == 'true'

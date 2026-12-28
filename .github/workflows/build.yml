@@ -40,9 +40,11 @@ on:
       - "scripts/check-workflow-pinning.py"
       - "scripts/finalize-updater.py"
       - "scripts/prune-actions-caches.py"
+      - "scripts/sign-macos-cli.py"
       - "scripts/test_check_tauri_version_parity.py"
       - "scripts/test_prune_actions_caches.py"
       - "scripts/test_select_macos_runner.py"
+      - "scripts/test_sign_macos_cli.py"
       - "scripts/gen-tray-icon.mjs"
       - "scripts/update-rsshub-catalog.mjs"
       - "biome.json"
@@ -145,6 +147,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -277,6 +280,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
+          dest: ${{ runner.temp }}/setup-pnpm
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
