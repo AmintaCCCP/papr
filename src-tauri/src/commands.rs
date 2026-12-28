@@ -4302,6 +4302,131 @@ pub async fn export_opml(state: State<'_, AppState>) -> AppResult<String> {
     opml::build_nested(&folders, &feeds)
 }
 
+/// One user-selected feed submitted from the OPML import preview modal.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpmlImportSelection {
+    pub xml_url: String,
+    pub title: String,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub folder_path: Vec<String>,
+}
+
+/// Parse an OPML document without database side effects and mark feeds that
+/// already exist in the local subscription list via normalized URL matching.
+#[tauri::command]
+pub async fn preview_opml(
+    state: State<'_, AppState>,
+    content: String,
+) -> AppResult<opml::OpmlPreview> {
+    let existing_urls = state
+        .db
+        .read(|conn| {
+            let feeds = db::list_feeds(conn)?;
+            Ok::<Vec<String>, AppError>(feeds.into_iter().map(|f| f.feed_url).collect())
+        })
+        .await?;
+    opml::parse_opml_preview(&content, &existing_urls)
+}
+
+/// Import only the user-selected OPML items inside a single transaction,
+/// skipping any feed whose normalized URL is already subscribed.
+#[tauri::command]
+pub async fn import_opml_selected(
+    app: AppHandle,
+    items: Vec<OpmlImportSelection>,
+) -> AppResult<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let count = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let mut existing: std::collections::HashSet<String> = db::list_feeds(&tx)?
+                    .into_iter()
+                    .map(|f| opml::normalize_feed_url(&f.feed_url))
+                    .filter(|u| !u.is_empty())
+                    .collect();
+                let mut added = 0;
+                for item in items {
+                    let url = item.xml_url.trim();
+                    if url.is_empty() {
+                        continue;
+                    }
+                    // Re-validate every selected URL at the command boundary:
+                    // preview data comes from the frontend and must not bypass
+                    // the same SSRF guard applied by `import_opml`.
+                    if papr_core::net_guard::validate_public_url(url).is_err() {
+                        continue;
+                    }
+                    let norm = opml::normalize_feed_url(url);
+                    if norm.is_empty() || !existing.insert(norm) {
+                        continue;
+                    }
+                    if db::find_feed_by_url(&tx, url)?.is_some() {
+                        continue;
+                    }
+                    let clean_path: Vec<String> = item
+                        .folder_path
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .take(papr_core::db::MAX_FOLDER_DEPTH)
+                        .collect();
+                    let folder_id = db::folder_id_by_path(&tx, &clean_path)?;
+                    let source_type = parse::detect_source_type(url);
+                    let title = if item.title.trim().is_empty() {
+                        url
+                    } else {
+                        item.title.trim()
+                    };
+                    let site_url = item
+                        .html_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    db::insert_feed(&tx, url, site_url, title, None, source_type, folder_id)?;
+                    added += 1;
+                }
+                tx.commit()?;
+                Ok::<usize, AppError>(added)
+            })
+            .await?
+    };
+    if count > 0 {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = scheduler::refresh_all(&app2, None, true, scheduler::RefreshScope::All).await;
+        });
+    }
+    Ok(count)
+}
+
+/// Export only the selected `feed_ids` into a valid nested OPML 2.0 document.
+#[tauri::command]
+pub async fn export_opml_selected(
+    state: State<'_, AppState>,
+    feed_ids: Vec<i64>,
+) -> AppResult<String> {
+    let (folders, feeds) = state
+        .db
+        .read(|conn| {
+            let folders = db::list_folders(conn)?;
+            let feeds: Vec<db::NestedExportFeedRow> = db::feeds_for_nested_export_with_ids(conn)?
+                .into_iter()
+                .filter(|(_, _, url, _)| !url.trim().is_empty())
+                .collect();
+            AppResult::Ok((folders, feeds))
+        })
+        .await?;
+    opml::export_opml_filtered(&folders, &feeds, &feed_ids)
+}
+
 // ─────────────────────────── Folo lists ───────────────────────────
 
 /// One feed of a Folo list, as the import tab's preview renders it.

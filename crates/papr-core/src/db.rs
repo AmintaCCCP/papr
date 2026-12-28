@@ -3353,6 +3353,26 @@ pub fn feeds_for_nested_export(conn: &Connection) -> AppResult<Vec<(String, Stri
     Ok(rows)
 }
 
+/// One selective OPML export row: `(id, title, feed_url, folder_id)`.
+pub type NestedExportFeedRow = (i64, String, String, Option<i64>);
+
+/// Feeds for selective nested OPML export, applying the same
+/// `NON_HTTP_SOURCE_TYPES` exclusion as [`feeds_for_nested_export`].
+pub fn feeds_for_nested_export_with_ids(conn: &Connection) -> AppResult<Vec<NestedExportFeedRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.id, f.title, f.feed_url, f.folder_id
+         FROM feeds f
+         WHERE f.source_type NOT IN {NON_HTTP_SOURCE_TYPES}
+         ORDER BY f.title"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Option<i64>>(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Feed URLs the sync layer should mirror onto the server. Excludes
 /// `newsletter`, parser and rsshub sources (those have no upstream feed URL
 /// the server could subscribe to), matching the OPML-export filter.
