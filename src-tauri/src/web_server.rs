@@ -29,7 +29,7 @@ use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body as HyperBody, Frame, Incoming, SizeHint};
 use papr_core::http_server::{serve_http1, Http1ServerConfig};
 use papr_core::ingestion::image::fetch_public_image_bytes_with_client;
 use papr_core::models::{AiBriefing, ArticleQuery};
@@ -538,7 +538,137 @@ fn consume_pair_code(app: &AppHandle, code: &str) -> bool {
 
 // ─────────────────────────── HTTP routing ───────────────────────────
 
-type Resp = Response<Full<Bytes>>;
+/// Fixed chunk size (64 KiB) for streaming cached audio ranges so peak heap
+/// memory stays O(1) regardless of podcast file size or open-ended `Range`.
+const AUDIO_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Bounded async reader that streams at most `remaining` bytes from an
+/// already-seeked `tokio::fs::File` in fixed `AUDIO_STREAM_CHUNK_BYTES` frames.
+/// Dropping this body immediately releases the file handle and 64 KiB buffer.
+pub(crate) struct AsyncFileRangeBody {
+    file: tokio::fs::File,
+    remaining: u64,
+    buf: Vec<u8>,
+}
+
+impl AsyncFileRangeBody {
+    fn new(file: tokio::fs::File, content_len: u64) -> Self {
+        let cap = (content_len as usize).min(AUDIO_STREAM_CHUNK_BYTES);
+        Self {
+            file,
+            remaining: content_len,
+            buf: vec![0u8; cap],
+        }
+    }
+}
+
+impl HyperBody for AsyncFileRangeBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        let to_read = (this.remaining as usize).min(this.buf.len());
+        let mut read_buf = ReadBuf::new(&mut this.buf[..to_read]);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(e)) => {
+                this.remaining = 0;
+                std::task::Poll::Ready(Some(Err(e)))
+            }
+            std::task::Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    this.remaining = 0;
+                    return std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "cached audio file truncated during streaming",
+                    ))));
+                }
+                this.remaining = this.remaining.saturating_sub(n as u64);
+                let chunk = Bytes::copy_from_slice(&this.buf[..n]);
+                std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// Unified HTTP response body supporting both small in-memory payloads and
+/// fixed-chunk async file streams with zero extra crate dependencies.
+pub(crate) enum RespBody {
+    Full(Full<Bytes>),
+    FileStream(AsyncFileRangeBody),
+}
+
+impl RespBody {
+    fn full(bytes: impl Into<Bytes>) -> Self {
+        Self::Full(Full::new(bytes.into()))
+    }
+
+    fn empty() -> Self {
+        Self::Full(Full::new(Bytes::new()))
+    }
+
+    fn file_range(file: tokio::fs::File, content_len: u64) -> Self {
+        if content_len == 0 {
+            Self::empty()
+        } else {
+            Self::FileStream(AsyncFileRangeBody::new(file, content_len))
+        }
+    }
+}
+
+impl HyperBody for RespBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(inner) => match std::pin::Pin::new(inner).poll_frame(cx) {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame))),
+                std::task::Poll::Ready(Some(Err(infallible))) => match infallible {},
+            },
+            Self::FileStream(inner) => std::pin::Pin::new(inner).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(inner) => inner.is_end_stream(),
+            Self::FileStream(inner) => inner.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(inner) => inner.size_hint(),
+            Self::FileStream(inner) => inner.size_hint(),
+        }
+    }
+}
+
+type Resp = Response<RespBody>;
 
 fn text_resp(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> Resp {
     Response::builder()
@@ -548,7 +678,7 @@ fn text_resp(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> 
         // The page is served over plain HTTP on a LAN; keep the full URL (which
         // older `?token=` stable links still carry) out of any Referer header.
         .header("Referrer-Policy", "no-referrer")
-        .body(Full::new(body.into()))
+        .body(RespBody::full(body))
         .unwrap()
 }
 
@@ -557,7 +687,7 @@ fn asset_resp(content_type: &str, body: impl Into<Bytes>, cache: &str) -> Resp {
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache)
-        .body(Full::new(body.into()))
+        .body(RespBody::full(body))
         .unwrap()
 }
 
@@ -567,7 +697,7 @@ fn json_resp<T: Serialize>(status: StatusCode, value: &T) -> Resp {
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Full::new(Bytes::from(bytes)))
+        .body(RespBody::full(bytes))
         .unwrap()
 }
 
@@ -578,7 +708,7 @@ fn json_resp_with_etag<T: Serialize>(status: StatusCode, value: &T, etag: &str) 
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::ETAG, etag)
-        .body(Full::new(Bytes::from(bytes)))
+        .body(RespBody::full(bytes))
         .unwrap()
 }
 
@@ -587,7 +717,7 @@ fn not_modified_resp(etag: &str) -> Resp {
         .status(StatusCode::NOT_MODIFIED)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::ETAG, etag)
-        .body(Full::new(Bytes::new()))
+        .body(RespBody::empty())
         .unwrap()
 }
 
@@ -1281,9 +1411,9 @@ async fn handle_request(
                     header::SET_COOKIE,
                     format!("papr_token={expected_token}; Path=/; HttpOnly; SameSite=Lax"),
                 )
-                .body(Full::new(Bytes::from(
+                .body(RespBody::full(
                     serde_json::to_vec(&json!({ "token": expected_token })).unwrap(),
-                )))
+                ))
                 .unwrap(),
             Ok(_) => json_resp(
                 StatusCode::UNAUTHORIZED,
@@ -1310,7 +1440,7 @@ async fn handle_request(
                 header::SET_COOKIE,
                 format!("papr_token={expected_token}; Path=/; HttpOnly; SameSite=Lax"),
             )
-            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+            .body(RespBody::full(Bytes::from_static(b"{\"ok\":true}")))
             .unwrap(),
 
         // ── Bootstrap ──
@@ -1371,7 +1501,7 @@ async fn handle_request(
                             header::CONTENT_SECURITY_POLICY,
                             "default-src 'none'; sandbox",
                         )
-                        .body(Full::new(Bytes::from(bytes)))
+                        .body(RespBody::full(bytes))
                         .unwrap()
                 }
                 Err(_) => text_resp(StatusCode::BAD_GATEWAY, "text/plain", "Image fetch failed"),
@@ -1750,16 +1880,17 @@ pub(crate) fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64,
     Some((start, end))
 }
 
-/// Read the requested byte range (or full file) from disk and build an HTTP
-/// response with `Accept-Ranges: bytes`, `Content-Range` (for 206), `Content-Length`,
-/// and CORS headers so Tauri's webview `<audio>` element can seek freely.
+/// Stream the requested byte range (or full file) from disk in fixed 64 KiB
+/// async chunks and build an HTTP response with `Accept-Ranges: bytes`,
+/// `Content-Range` (for 206), `Content-Length`, and CORS headers so Tauri's
+/// webview and mobile PWA `<audio>` elements can seek freely in O(1) memory.
 pub(crate) async fn serve_cached_audio_file(
     path: &std::path::Path,
     mime_type: &str,
     range_header: Option<&str>,
     head_only: bool,
 ) -> Resp {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use tokio::io::AsyncSeekExt;
 
     let meta = match tokio::fs::metadata(path).await {
         Ok(m) if m.is_file() => m,
@@ -1783,7 +1914,7 @@ pub(crate) async fn serve_cached_audio_file(
                         header::CONTENT_SECURITY_POLICY,
                         "default-src 'none'; sandbox",
                     )
-                    .body(Full::new(Bytes::new()))
+                    .body(RespBody::empty())
                     .unwrap_or_else(|_| {
                         text_resp(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1806,7 +1937,7 @@ pub(crate) async fn serve_cached_audio_file(
                         header::CONTENT_SECURITY_POLICY,
                         "default-src 'none'; sandbox",
                     )
-                    .body(Full::new(Bytes::new()))
+                    .body(RespBody::empty())
                     .unwrap_or_else(|_| {
                         text_resp(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1820,8 +1951,8 @@ pub(crate) async fn serve_cached_audio_file(
     };
 
     let content_len = end - start + 1;
-    let body_bytes = if head_only {
-        Bytes::new()
+    let body = if head_only || content_len == 0 {
+        RespBody::empty()
     } else {
         let mut file = match tokio::fs::File::open(path).await {
             Ok(f) => f,
@@ -1840,15 +1971,7 @@ pub(crate) async fn serve_cached_audio_file(
                 "Failed to seek cached audio",
             );
         }
-        let mut buf = vec![0u8; content_len as usize];
-        if file.read_exact(&mut buf).await.is_err() {
-            return text_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "text/plain",
-                "Failed to read cached audio",
-            );
-        }
-        Bytes::from(buf)
+        RespBody::file_range(file, content_len)
     };
 
     let mut builder = Response::builder()
@@ -1871,7 +1994,7 @@ pub(crate) async fn serve_cached_audio_file(
         );
     }
 
-    builder.body(Full::new(body_bytes)).unwrap_or_else(|_| {
+    builder.body(body).unwrap_or_else(|_| {
         text_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "text/plain",
@@ -1993,7 +2116,7 @@ async fn handle_local_media_request(
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
-            .body(Full::new(Bytes::new()))
+            .body(RespBody::empty())
             .unwrap());
     }
     if method != Method::GET && method != Method::HEAD {
@@ -2899,6 +3022,115 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn cached_audio_streaming_handles_large_ranges_head_zero_len_and_early_drop() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "papr-stream-audio-{}-{nanos}.mp3",
+            std::process::id()
+        ));
+        // > 3x AUDIO_STREAM_CHUNK_BYTES (200 KiB) with deterministic byte pattern.
+        let total_size = AUDIO_STREAM_CHUNK_BYTES * 3 + 12345;
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        // 1. Open-ended range starting inside file streams multiple fixed-size frames accurately.
+        let open_start = 70_000usize;
+        let open_resp = serve_cached_audio_file(
+            &path,
+            "audio/mpeg",
+            Some(&format!("bytes={open_start}-")),
+            false,
+        )
+        .await;
+        assert_eq!(open_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            open_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &(total_size - open_start).to_string()
+        );
+        assert_eq!(
+            open_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes {open_start}-{}/{total_size}", total_size - 1)
+        );
+        let mut body = open_resp.into_body();
+        let mut frame_count = 0usize;
+        let mut max_frame_len = 0usize;
+        let mut collected = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let data = frame_res.unwrap().into_data().unwrap();
+            frame_count += 1;
+            max_frame_len = max_frame_len.max(data.len());
+            collected.extend_from_slice(&data);
+        }
+        assert!(
+            frame_count >= 2,
+            "expected multi-chunk stream, got {frame_count}"
+        );
+        assert!(
+            max_frame_len <= AUDIO_STREAM_CHUNK_BYTES,
+            "chunk exceeded 64 KiB cap: {max_frame_len}"
+        );
+        assert_eq!(collected.as_slice(), &payload[open_start..]);
+
+        // 2. Suffix range bytes=-50000
+        let suffix_resp =
+            serve_cached_audio_file(&path, "audio/mpeg", Some("bytes=-50000"), false).await;
+        assert_eq!(suffix_resp.status(), StatusCode::PARTIAL_CONTENT);
+        let suffix_bytes = suffix_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(suffix_bytes.as_ref(), &payload[total_size - 50000..]);
+
+        // 3. HEAD returns headers with exact Content-Length and empty body
+        let head_resp = serve_cached_audio_file(&path, "audio/mpeg", Some("bytes=0-"), true).await;
+        assert_eq!(head_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            head_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &total_size.to_string()
+        );
+        let head_bytes = head_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(head_bytes.is_empty());
+
+        // 4. Early client disconnect / body drop cleanly releases file handle after 1 frame
+        let early_resp =
+            serve_cached_audio_file(&path, "audio/mpeg", Some("bytes=0-"), false).await;
+        let mut early_body = early_resp.into_body();
+        let first_frame = early_body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(first_frame.len(), AUDIO_STREAM_CHUNK_BYTES);
+        assert_eq!(first_frame.as_ref(), &payload[..AUDIO_STREAM_CHUNK_BYTES]);
+        drop(early_body);
+
+        // 5. Zero-length file returns 200 OK with Content-Length: 0 and empty body
+        let empty_path = std::env::temp_dir().join(format!(
+            "papr-empty-audio-{}-{nanos}.mp3",
+            std::process::id()
+        ));
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty_resp = serve_cached_audio_file(&empty_path, "audio/mpeg", None, false).await;
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        assert_eq!(
+            empty_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "0"
+        );
+        assert!(empty_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&empty_path);
     }
 
     #[tokio::test]

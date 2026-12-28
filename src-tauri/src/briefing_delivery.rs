@@ -830,14 +830,44 @@ pub(crate) async fn test_briefing_smtp(
     .map_err(|_| AppError::coded_detail("smtpTimeout", format!("{RULE_WEBHOOK_TIMEOUT_SECS}s")))?
 }
 
+/// Partition `schedule.webhook_ids` into custom webhook IDs (no `im:` prefix)
+/// and native IM channel IDs (`im:<channel_id>`, with the prefix stripped).
+pub(crate) fn split_delivery_targets(webhook_ids: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut custom_webhook_ids = Vec::new();
+    let mut im_channel_ids = Vec::new();
+    for raw in webhook_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(im_id) = trimmed.strip_prefix(crate::briefing_channels::IM_CHANNEL_ID_PREFIX) {
+            let im_id = im_id.trim();
+            if !im_id.is_empty() {
+                im_channel_ids.push(im_id.to_string());
+            }
+        } else {
+            custom_webhook_ids.push(trimmed.to_string());
+        }
+    }
+    (custom_webhook_ids, im_channel_ids)
+}
+
 /// Dispatch a generated briefing to all configured outbound channels (custom
-/// webhooks + optional SMTP email) outside any SQLite write transaction.
+/// webhooks + native IM channels + optional SMTP email) outside any SQLite
+/// write transaction.
 pub(crate) async fn dispatch_briefing_deliveries(
     app: &AppHandle,
     schedule: &BriefingSchedule,
     briefing: &AiBriefing,
 ) -> Vec<BriefingDeliveryLog> {
-    let mut logs = dispatch_briefing_webhooks(app, briefing, &schedule.webhook_ids).await;
+    let (custom_webhook_ids, im_channel_ids) = split_delivery_targets(&schedule.webhook_ids);
+    let mut logs = dispatch_briefing_webhooks(app, briefing, &custom_webhook_ids).await;
+    if !im_channel_ids.is_empty() {
+        let im_logs =
+            crate::briefing_channels::dispatch_briefing_im_channels(app, briefing, &im_channel_ids)
+                .await;
+        logs.extend(im_logs);
+    }
 
     let recipients = parse_recipients(&schedule.email_to);
     if !recipients.is_empty() {
@@ -1240,5 +1270,20 @@ mod tests {
                 .expect("valid base64 body");
             assert_eq!(String::from_utf8(decoded).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn split_delivery_targets_separates_im_and_custom_webhooks() {
+        let targets = vec![
+            "wh-1".to_string(),
+            "im:feishu-team".to_string(),
+            "  ".to_string(),
+            "im:".to_string(),
+            "im:tg-personal".to_string(),
+            "wh-2".to_string(),
+        ];
+        let (custom, im) = split_delivery_targets(&targets);
+        assert_eq!(custom, vec!["wh-1", "wh-2"]);
+        assert_eq!(im, vec!["feishu-team", "tg-personal"]);
     }
 }

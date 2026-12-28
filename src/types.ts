@@ -1042,6 +1042,36 @@ export interface BriefingSmtpConfig {
   starttls: boolean;
 }
 
+export type ImChannelKind =
+  "telegram" | "feishu" | "dingtalk" | "discord" | "slack" | "bark";
+
+export interface BriefingImChannel {
+  id: string;
+  name: string;
+  kind: ImChannelKind;
+  enabled: boolean;
+  webhookUrl: string;
+  secret: string;
+  botToken: string;
+  chatId: string;
+  apiBaseUrl: string;
+  parseMode: string;
+  useCard: boolean;
+  useEmbed: boolean;
+  barkServerUrl: string;
+  barkDeviceKey: string;
+  barkGroup: string;
+  barkIcon: string;
+}
+
+export interface ImChannelTestResult {
+  ok: boolean;
+  latencyMs: number;
+  statusCode: number | null;
+  message: string;
+  error: string | null;
+}
+
 /** Batch-level translation progress (mirrors commands::TranslateEvent). */
 export type TranslateEvent =
   | { type: "start"; data: { total: number } }

@@ -1,0 +1,309 @@
+.briefing-im-panel {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.briefing-im-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.briefing-im-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0;
+}
+
+.briefing-im-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.briefing-im-tabs {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair);
+  background: var(--seg-bg);
+}
+
+.briefing-im-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px var(--space-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.briefing-im-tab:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.briefing-im-tab.active {
+  background: var(--seg-active-bg);
+  color: var(--ink);
+  font-weight: 600;
+  border-color: var(--hair);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.briefing-im-tab:focus-visible,
+.briefing-im-switch:focus-visible,
+.briefing-im-chip:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.briefing-im-form {
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.briefing-im-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.briefing-im-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.briefing-im-field.full {
+  grid-column: 1 / -1;
+}
+
+.briefing-im-field .s-text-input,
+.briefing-im-field .s-select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.briefing-im-input-mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.briefing-im-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-top: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.briefing-im-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+
+.briefing-im-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.briefing-im-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 10px var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.briefing-im-banner.ok {
+  background: var(--success-soft);
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.briefing-im-banner.error {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.briefing-im-list {
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.briefing-im-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 10px var(--space-3);
+}
+
+.briefing-im-row + .briefing-im-row {
+  border-top: 1px solid var(--hair);
+}
+
+.briefing-im-row.disabled .briefing-im-row-name {
+  color: var(--muted);
+}
+
+.briefing-im-row-info {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.briefing-im-row-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.briefing-im-row-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.briefing-im-row-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.briefing-im-switch {
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--control-border);
+  background: var(--hair-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.briefing-im-switch.on {
+  background: var(--ink);
+  border-color: var(--ink);
+  justify-content: flex-end;
+}
+
+.briefing-im-switch-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--panel-2);
+}
+
+.briefing-im-empty {
+  font-size: 12.5px;
+  color: var(--muted);
+  padding: var(--space-3);
+  text-align: center;
+  border: 1px dashed var(--hair-strong);
+  border-radius: var(--radius-md);
+}
+
+/* Native IM channel multi-select chips in BriefingSchedulesPanel */
+.briefing-im-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.briefing-im-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.briefing-im-chip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.briefing-im-chip.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--panel-2);
+}
+
+.briefing-im-chip.active:hover {
+  background: var(--ink-2);
+  color: var(--panel-2);
+}
+
+@media (max-width: 640px) {
+  .briefing-im-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .briefing-im-grid {
+    grid-template-columns: 1fr;
+  }
+}
