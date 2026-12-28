@@ -13,6 +13,14 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText, fetchErrorText } from "../lib/errors";
+import {
+  classifyFeedError,
+  countErrorCategories,
+  FEED_ERROR_CATEGORY_ORDER,
+  type FeedErrorCategory,
+  getFeedErrorDiagnostic,
+  getFeedHealthDiagnosticsCopy,
+} from "../lib/feedHealthDiagnostics";
 import { feedHost } from "../lib/feedMeta";
 import { flattenFoldersWithPath } from "../lib/folderTree";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -29,6 +37,7 @@ import { DiagnosticQuickExportButton } from "./DiagnosticExportSection";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
 import { ListSkeleton } from "./StateView";
+import "./FeedHealthDiagnostics.css";
 
 interface Props {
   onClose: () => void;
@@ -72,7 +81,7 @@ export default function FeedHealthDialog({
   onEditFeed,
   onOpenFeed,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions();
   const tabsIdPrefix = useId();
@@ -88,6 +97,12 @@ export default function FeedHealthDialog({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [moveTarget, setMoveTarget] = useState<string>("");
+  const [errorCategoryFilter, setErrorCategoryFilter] = useState<
+    FeedErrorCategory | "all"
+  >("all");
+  const [expandedRawErrors, setExpandedRawErrors] = useState<Set<number>>(
+    () => new Set(),
+  );
 
   const summaryQuery = useQuery({
     queryKey: ["feed-health", dormantDays],
@@ -130,10 +145,51 @@ export default function FeedHealthDialog({
   // `registerOverlayEscape` skips IME composition cancels in capture phase.
   useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
-  const visibleItems: FeedHealthItem[] = useMemo(() => {
+  const tabItems: FeedHealthItem[] = useMemo(() => {
     if (!data) return [];
     return data.items.filter((item) => item.categories.includes(tab));
   }, [data, tab]);
+
+  const diagCopy = useMemo(
+    () => getFeedHealthDiagnosticsCopy(i18n.language),
+    [i18n.language],
+  );
+
+  const failingCategoryCounts = useMemo(
+    () =>
+      tab === "failing"
+        ? countErrorCategories(tabItems)
+        : countErrorCategories([]),
+    [tab, tabItems],
+  );
+
+  useEffect(() => {
+    if (
+      tab === "failing" &&
+      errorCategoryFilter !== "all" &&
+      failingCategoryCounts[errorCategoryFilter] === 0
+    ) {
+      setErrorCategoryFilter("all");
+    }
+  }, [tab, errorCategoryFilter, failingCategoryCounts]);
+
+  const visibleItems: FeedHealthItem[] = useMemo(() => {
+    if (tab !== "failing" || errorCategoryFilter === "all") return tabItems;
+    return tabItems.filter(
+      (item) =>
+        classifyFeedError(item.fetchError, item.lastErrorClass) ===
+        errorCategoryFilter,
+    );
+  }, [tab, tabItems, errorCategoryFilter]);
+
+  const toggleRawError = (id: number) => {
+    setExpandedRawErrors((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   // Prune selection when switching tabs or after items change.
   const visibleIdSet = useMemo(
@@ -390,6 +446,7 @@ export default function FeedHealthDialog({
   const selectTab = (next: FeedHealthCategory) => {
     setUserPickedTab(true);
     setTab(next);
+    setErrorCategoryFilter("all");
     setSelectedIds(new Set());
   };
 
@@ -549,6 +606,55 @@ export default function FeedHealthDialog({
 
               {data && !summaryQuery.isError && (
                 <>
+                  {tab === "failing" && tabItems.length > 0 && (
+                    // biome-ignore lint/a11y/useSemanticElements: compact error category filter chip bar matches dialog segmented controls
+                    <div
+                      className="feed-health-filter-chips"
+                      role="group"
+                      aria-label={diagCopy.filterGroupAria}
+                    >
+                      <button
+                        type="button"
+                        data-error-filter="all"
+                        aria-pressed={errorCategoryFilter === "all"}
+                        className={`feed-health-filter-chip ${errorCategoryFilter === "all" ? "active" : ""}`}
+                        onClick={() => {
+                          setErrorCategoryFilter("all");
+                          setSelectedIds(new Set());
+                        }}
+                      >
+                        <span>{diagCopy.allLabel}</span>
+                        <span className="feed-health-filter-chip-count">
+                          ({tabItems.length})
+                        </span>
+                      </button>
+                      {FEED_ERROR_CATEGORY_ORDER.map((cat) => {
+                        const count = failingCategoryCounts[cat];
+                        if (count === 0) return null;
+                        const diag = getFeedErrorDiagnostic(cat, i18n.language);
+                        const active = errorCategoryFilter === cat;
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            data-error-filter={cat}
+                            aria-pressed={active}
+                            className={`feed-health-filter-chip ${active ? "active" : ""}`}
+                            onClick={() => {
+                              setErrorCategoryFilter(cat);
+                              setSelectedIds(new Set());
+                            }}
+                          >
+                            <span>{diag.chipLabel}</span>
+                            <span className="feed-health-filter-chip-count">
+                              ({count})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {visibleItems.length > 0 && (
                     <div className="feed-health-toolbar">
                       <label className="feed-health-select-all">
@@ -682,6 +788,17 @@ export default function FeedHealthDialog({
                         const errClassText = errorClassLabel(
                           item.lastErrorClass,
                         );
+                        const errorCategory =
+                          tab === "failing"
+                            ? classifyFeedError(
+                                item.fetchError,
+                                item.lastErrorClass,
+                              )
+                            : null;
+                        const diagnostic = errorCategory
+                          ? getFeedErrorDiagnostic(errorCategory, i18n.language)
+                          : null;
+                        const rawExpanded = expandedRawErrors.has(item.id);
                         return (
                           <li
                             key={item.id}
@@ -727,6 +844,14 @@ export default function FeedHealthDialog({
                                 {!item.autoPausedAt && item.isPaused && (
                                   <span className="feed-health-chip">
                                     {t("feedHealth.paused")}
+                                  </span>
+                                )}
+                                {diagnostic && (
+                                  <span
+                                    className={`feed-health-diag-badge is-${diagnostic.severity}`}
+                                    data-error-category={diagnostic.category}
+                                  >
+                                    {diagnostic.label}
                                   </span>
                                 )}
                                 {errClassText && (
@@ -784,11 +909,39 @@ export default function FeedHealthDialog({
                                 )}
                               </div>
 
-                              {item.fetchError && (
-                                <div className="feed-health-error-detail">
-                                  {fetchErrorText(item.fetchError, t)}
+                              {diagnostic && (
+                                <div className="feed-health-advice">
+                                  <span className="feed-health-advice-prefix">
+                                    {diagCopy.advicePrefix}
+                                  </span>
+                                  <span>{diagnostic.advice}</span>
                                 </div>
                               )}
+
+                              {item.fetchError &&
+                                (tab === "failing" ? (
+                                  <div className="feed-health-raw-wrap">
+                                    <button
+                                      type="button"
+                                      className="feed-health-raw-toggle"
+                                      aria-expanded={rawExpanded}
+                                      onClick={() => toggleRawError(item.id)}
+                                    >
+                                      {rawExpanded
+                                        ? diagCopy.hideRawError
+                                        : diagCopy.showRawError}
+                                    </button>
+                                    {rawExpanded && (
+                                      <div className="feed-health-raw-detail">
+                                        {fetchErrorText(item.fetchError, t)}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="feed-health-error-detail">
+                                    {fetchErrorText(item.fetchError, t)}
+                                  </div>
+                                ))}
                             </div>
                             {(onOpenFeed || onEditFeed) && (
                               <div className="feed-health-row-actions">

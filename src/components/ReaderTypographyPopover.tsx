@@ -1,8 +1,26 @@
-import { type RefObject, useRef } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import {
+  createCustomTypographyPreset,
+  findActivePresetId,
+  getBuiltinTypographyPresets,
+  getTypographyPresetCopy,
+  loadCustomTypographyPresets,
+  MAX_CUSTOM_TYPOGRAPHY_PRESETS,
+  type ReaderTypographyPreset,
+  type ReaderTypographyValues,
+  saveCustomTypographyPresets,
+} from "../lib/readerTypographyPresets";
 import { useReflectiveLcd } from "../reflectiveLcd";
 import {
   READER_BOUNDS,
@@ -13,6 +31,7 @@ import {
 } from "../store";
 import { THEME_PRESETS } from "../themes";
 import CustomFontPicker from "./CustomFontPicker";
+import "./ReaderTypographyPresets.css";
 
 interface Props {
   anchorRef: RefObject<HTMLButtonElement | null>;
@@ -58,6 +77,106 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const setReader = useUi((s) => s.setReader);
   const resetReaderTypography = useUi((s) => s.resetReaderTypography);
   const resolvedMode = resolveMode(mode);
+
+  const [customPresets, setCustomPresets] = useState<ReaderTypographyPreset[]>(
+    () => loadCustomTypographyPresets(),
+  );
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [presetNameDraft, setPresetNameDraft] = useState("");
+  const presetInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (savingPreset) {
+      presetInputRef.current?.focus();
+    }
+  }, [savingPreset]);
+
+  const presetCopy = useMemo(
+    () => getTypographyPresetCopy(i18n.language),
+    [i18n.language],
+  );
+  const builtinPresets = useMemo(
+    () => getBuiltinTypographyPresets(i18n.language),
+    [i18n.language],
+  );
+  const allPresets = useMemo(
+    () => [...builtinPresets, ...customPresets],
+    [builtinPresets, customPresets],
+  );
+
+  const currentValues: ReaderTypographyValues = useMemo(
+    () => ({
+      readerFont,
+      readerCustomFont,
+      readerSize,
+      readerLeading,
+      readerWidth,
+      readerParagraphGap,
+      readerLetterSpacing,
+      readerAlign,
+    }),
+    [
+      readerFont,
+      readerCustomFont,
+      readerSize,
+      readerLeading,
+      readerWidth,
+      readerParagraphGap,
+      readerLetterSpacing,
+      readerAlign,
+    ],
+  );
+
+  const activePresetId = useMemo(
+    () => findActivePresetId(currentValues, allPresets),
+    [currentValues, allPresets],
+  );
+
+  const applyPreset = (preset: ReaderTypographyPreset) => {
+    const v = preset.values;
+    setReaderFont(v.readerFont);
+    if (v.readerFont === "custom") {
+      setReaderCustomFont(v.readerCustomFont);
+    }
+    setReaderAlign(v.readerAlign);
+    setReader({
+      readerSize: v.readerSize,
+      readerLeading: v.readerLeading,
+      readerWidth: v.readerWidth,
+      readerParagraphGap: v.readerParagraphGap,
+      readerLetterSpacing: v.readerLetterSpacing,
+    });
+  };
+
+  const commitSavePreset = () => {
+    const clean = presetNameDraft.trim();
+    if (!clean || customPresets.length >= MAX_CUSTOM_TYPOGRAPHY_PRESETS) return;
+    const created = createCustomTypographyPreset(clean, currentValues);
+    const next = [...customPresets, created];
+    setCustomPresets(next);
+    saveCustomTypographyPresets(next);
+    setPresetNameDraft("");
+    setSavingPreset(false);
+  };
+
+  const deleteCustomPreset = (id: string) => {
+    const next = customPresets.filter((p) => p.id !== id);
+    setCustomPresets(next);
+    saveCustomTypographyPresets(next);
+  };
+
+  const handlePresetNameKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitSavePreset();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setSavingPreset(false);
+      setPresetNameDraft("");
+    }
+  };
 
   const pos = useAnchoredPopover({
     open: true,
@@ -105,6 +224,126 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
         >
           {t("settings.reading.resetTypography")}
         </button>
+      </div>
+
+      <div
+        className="reader-typo-presets"
+        data-testid="reader-typography-presets"
+      >
+        <div className="reader-typo-label-row">
+          <span>{presetCopy.sectionTitle}</span>
+        </div>
+        {/* biome-ignore lint/a11y/useSemanticElements: compact preset card grid matches popover button groups */}
+        <div
+          className="reader-typo-presets-grid"
+          role="group"
+          aria-label={presetCopy.presetsGroupAria}
+        >
+          {builtinPresets.map((preset) => {
+            const active = activePresetId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                data-typography-preset={preset.id}
+                aria-pressed={active}
+                className={`reader-typo-preset-card ${active ? "on" : ""}`}
+                onClick={() => applyPreset(preset)}
+              >
+                <span className="reader-typo-preset-name">{preset.name}</span>
+                {preset.subtitle && (
+                  <span className="reader-typo-preset-sub">
+                    {preset.subtitle}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* biome-ignore lint/a11y/useSemanticElements: compact custom preset pill strip matches popover layout */}
+        <div
+          className="reader-typo-custom-row"
+          role="group"
+          aria-label={presetCopy.customRowAria}
+        >
+          {customPresets.map((preset) => {
+            const active = activePresetId === preset.id;
+            return (
+              <span
+                key={preset.id}
+                data-custom-preset={preset.id}
+                className={`reader-typo-custom-pill ${active ? "on" : ""}`}
+              >
+                <button
+                  type="button"
+                  className="reader-typo-custom-apply"
+                  aria-pressed={active}
+                  onClick={() => applyPreset(preset)}
+                >
+                  {preset.name}
+                </button>
+                <button
+                  type="button"
+                  className="reader-typo-custom-del"
+                  aria-label={presetCopy.deletePresetAria(preset.name)}
+                  title={presetCopy.deletePresetAria(preset.name)}
+                  onClick={() => deleteCustomPreset(preset.id)}
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
+
+          {savingPreset ? (
+            <div className="reader-typo-save-form">
+              <input
+                ref={presetInputRef}
+                type="text"
+                className="reader-typo-save-input"
+                aria-label={presetCopy.nameAriaLabel}
+                placeholder={presetCopy.namePlaceholder}
+                value={presetNameDraft}
+                maxLength={24}
+                onChange={(e) => setPresetNameDraft(e.target.value)}
+                onKeyDown={handlePresetNameKeyDown}
+              />
+              <button
+                type="button"
+                className="reader-typo-save-btn primary"
+                disabled={!presetNameDraft.trim()}
+                onClick={commitSavePreset}
+              >
+                {presetCopy.saveConfirm}
+              </button>
+              <button
+                type="button"
+                className="reader-typo-save-btn"
+                onClick={() => {
+                  setSavingPreset(false);
+                  setPresetNameDraft("");
+                }}
+              >
+                {presetCopy.cancel}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="reader-typo-save-trigger"
+              disabled={customPresets.length >= MAX_CUSTOM_TYPOGRAPHY_PRESETS}
+              title={
+                customPresets.length >= MAX_CUSTOM_TYPOGRAPHY_PRESETS
+                  ? presetCopy.maxReached
+                  : presetCopy.saveCurrent
+              }
+              onClick={() => setSavingPreset(true)}
+            >
+              {presetCopy.saveCurrent}
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="reader-typo-section">

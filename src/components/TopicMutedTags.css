@@ -1,0 +1,113 @@
+.topic-muted-section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 6px;
+  width: 100%;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.topic-muted-section > .topic-muted-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.topic-muted-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.topic-muted-section .topic-muted-chip,
+.topic-muted-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.topic-muted-chip-remove {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 1px;
+  cursor: pointer;
+  opacity: 0.78;
+}
+
+.topic-muted-chip-remove:hover {
+  opacity: 1;
+}
+
+.topic-muted-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.topic-muted-suggestions-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.topic-muted-suggestion {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--danger-line);
+  background: transparent;
+  color: var(--danger);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.topic-muted-suggestion:hover {
+  background: var(--danger-soft);
+  border-style: solid;
+}
+
+.topic-muted-conflict {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warn);
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--hair);
+}
+
+.topic-muted-preview-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-line);
+  font-size: 11px;
+  line-height: 1.4;
+  font-weight: 500;
+}

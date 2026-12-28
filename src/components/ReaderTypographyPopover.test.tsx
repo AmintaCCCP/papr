@@ -335,4 +335,137 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
       useReflectiveLcd.setState({ ...DEFAULT_REFLECTIVE_LCD_STATE });
     }
   });
+
+  it("applies built-in scene presets, updates active highlight, and clears active state on manual tweaks or reset", async () => {
+    const { container } = renderReader();
+
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
+    fireEvent.click(aaBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    const longReadBtn = dialog.querySelector(
+      '[data-typography-preset="builtin-long-read"]',
+    ) as HTMLButtonElement;
+    const techDocsBtn = dialog.querySelector(
+      '[data-typography-preset="builtin-tech-docs"]',
+    ) as HTMLButtonElement;
+    const compactBtn = dialog.querySelector(
+      '[data-typography-preset="builtin-compact-scan"]',
+    ) as HTMLButtonElement;
+
+    expect(longReadBtn).toBeTruthy();
+    expect(techDocsBtn).toBeTruthy();
+    expect(compactBtn).toBeTruthy();
+
+    // Apply Long Read preset
+    fireEvent.click(longReadBtn);
+    expect(useUi.getState().readerFont).toBe("serif");
+    expect(useUi.getState().readerSize).toBe(18);
+    expect(useUi.getState().readerLeading).toBe(180);
+    expect(useUi.getState().readerWidth).toBe(680);
+    expect(useUi.getState().readerParagraphGap).toBe(135);
+    expect(useUi.getState().readerAlign).toBe("left");
+    expect(longReadBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(techDocsBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Switch to Tech Docs preset
+    fireEvent.click(techDocsBtn);
+    expect(useUi.getState().readerFont).toBe("sans");
+    expect(useUi.getState().readerSize).toBe(16);
+    expect(useUi.getState().readerWidth).toBe(760);
+    expect(techDocsBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(longReadBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Manual slider tweak deviates from preset -> active state clears
+    const ranges = dialog.querySelectorAll('input[type="range"]');
+    fireEvent.change(ranges[0], { target: { value: "20" } });
+    expect(techDocsBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(longReadBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(compactBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Apply Compact Scan and then click Reset -> restores defaults and clears active state
+    fireEvent.click(compactBtn);
+    expect(useUi.getState().readerSize).toBe(15);
+    expect(compactBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const resetBtn = dialog.querySelector(
+      ".reader-typo-reset",
+    ) as HTMLButtonElement;
+    fireEvent.click(resetBtn);
+    expect(useUi.getState().readerSize).toBe(READER_DEFAULTS.readerSize);
+    expect(compactBtn.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("saves, persists across reopen, applies, and deletes custom typography presets", async () => {
+    const { container } = renderReader();
+
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
+    fireEvent.click(aaBtn);
+    const dialog = await screen.findByRole("dialog");
+
+    // Configure a custom combination
+    useUi.getState().setReaderFont("mono");
+    useUi.getState().setReader({
+      readerSize: 19,
+      readerLeading: 175,
+      readerWidth: 720,
+      readerParagraphGap: 120,
+      readerLetterSpacing: 10,
+    });
+    useUi.getState().setReaderAlign("justify");
+
+    // Click "+ Save current" and enter a name
+    const saveTrigger = dialog.querySelector(
+      ".reader-typo-save-trigger",
+    ) as HTMLButtonElement;
+    fireEvent.click(saveTrigger);
+
+    const nameInput = dialog.querySelector(
+      ".reader-typo-save-input",
+    ) as HTMLInputElement;
+    expect(nameInput).toBeTruthy();
+    fireEvent.change(nameInput, { target: { value: "Night Column" } });
+    fireEvent.keyDown(nameInput, { key: "Enter" });
+
+    // Custom preset pill appears, is active, and is persisted in localStorage
+    const savedBtn = screen.getByRole("button", { name: "Night Column" });
+    expect(savedBtn.getAttribute("aria-pressed")).toBe("true");
+    const raw = localStorage.getItem("papr:reader-typography-presets:v1");
+    expect(raw).toContain("Night Column");
+
+    // Close popover, switch away to another preset, reopen, and verify custom preset persists
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    useUi.getState().resetReaderTypography();
+    fireEvent.click(aaBtn);
+    const reopened = await screen.findByRole("dialog");
+    const persistedBtn = screen.getByRole("button", { name: "Night Column" });
+    expect(persistedBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Apply custom preset
+    fireEvent.click(persistedBtn);
+    expect(useUi.getState().readerFont).toBe("mono");
+    expect(useUi.getState().readerSize).toBe(19);
+    expect(useUi.getState().readerAlign).toBe("justify");
+    expect(persistedBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Delete custom preset
+    const deleteBtn = reopened.querySelector(
+      ".reader-typo-custom-del",
+    ) as HTMLButtonElement;
+    fireEvent.click(deleteBtn);
+    expect(screen.queryByRole("button", { name: "Night Column" })).toBeNull();
+    expect(localStorage.getItem("papr:reader-typography-presets:v1")).toBe(
+      "[]",
+    );
+  });
 });

@@ -6,6 +6,7 @@ const h = vi.hoisted(() => ({
   preview: vi.fn(),
   suggest: vi.fn(),
   createTopic: vi.fn(),
+  updateTopic: vi.fn(),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -15,6 +16,7 @@ vi.mock("../api", async (importOriginal) => {
     topicPreviewMatches: h.preview,
     topicSuggestTags: h.suggest,
     createTopic: h.createTopic,
+    updateTopic: h.updateTopic,
   };
 });
 
@@ -46,14 +48,14 @@ const suggestions = [
   },
 ];
 
-function makeTopic(seedTags: string[]): Topic {
+function makeTopic(seedTags: string[], mutedTags: string[] = []): Topic {
   return {
     id: 1,
     name: "Rust",
     description: "",
     color: "clay",
     seedTags,
-    mutedTags: [],
+    mutedTags,
     threshold: 0.6,
     pinned: true,
     position: 0,
@@ -260,5 +262,116 @@ describe("TopicEditorDialog", () => {
     const alert = await findByRole("alert");
     expect(alert.textContent).not.toContain("[object Object]");
     expect(alert.textContent).toContain("UNIQUE constraint failed");
+  });
+
+  it("hydrates existing mutedTags, supports adding/removing via Enter, comma, Backspace, and quick mute suggestions", async () => {
+    vi.useFakeTimers();
+    const existing = makeTopic(["rust"], ["Sponsored", "hiring"]);
+    h.updateTopic.mockResolvedValue({
+      ...existing,
+      mutedTags: ["sponsored", "promotion", "weekly-digest"],
+    });
+    const onSaved = vi.fn();
+
+    const { container } = render(
+      <TopicEditorDialog
+        topic={existing}
+        onSaved={onSaved}
+        onClose={() => {}}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Existing muted tags are hydrated and normalized
+    const initialChips = container.querySelectorAll(".topic-muted-chip");
+    expect(initialChips).toHaveLength(2);
+    expect(initialChips[0].getAttribute("data-muted-tag")).toBe("sponsored");
+    expect(initialChips[1].getAttribute("data-muted-tag")).toBe("hiring");
+
+    const mutedInput =
+      container.querySelector<HTMLInputElement>(".topic-muted-input")!;
+
+    // Backspace on empty input removes last muted tag ("hiring")
+    fireEvent.keyDown(mutedInput, { key: "Backspace" });
+    expect(container.querySelectorAll(".topic-muted-chip")).toHaveLength(1);
+
+    // Add via Enter and via comma
+    fireEvent.change(mutedInput, { target: { value: " #Promotion " } });
+    fireEvent.keyDown(mutedInput, { key: "Enter" });
+    expect(
+      container.querySelector('[data-muted-tag="promotion"]'),
+    ).not.toBeNull();
+
+    // Quick mute suggestion adds tag and hides itself once added
+    const quickBtn = container.querySelector<HTMLButtonElement>(
+      '[data-muted-suggestion="weekly-digest"]',
+    )!;
+    expect(quickBtn).not.toBeNull();
+    fireEvent.click(quickBtn);
+    expect(
+      container.querySelector('[data-muted-tag="weekly-digest"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-muted-suggestion="weekly-digest"]'),
+    ).toBeNull();
+
+    // Debounced preview receives updated mutedTags
+    await act(() => vi.advanceTimersByTimeAsync(450));
+    expect(h.preview).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mutedTags: ["sponsored", "promotion", "weekly-digest"],
+      }),
+    );
+
+    // Saving passes normalized deduplicated mutedTags to updateTopic
+    await act(async () => {
+      fireEvent.click(
+        container.querySelector<HTMLButtonElement>(".s-btn.primary")!,
+      );
+    });
+    expect(h.updateTopic).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        seedTags: ["rust"],
+        mutedTags: ["sponsored", "promotion", "weekly-digest"],
+      }),
+    );
+  });
+
+  it("prevents seed/muted tag conflicts by moving the conflicting tag and showing a status notice", async () => {
+    vi.useFakeTimers();
+    const { container } = render(
+      <TopicEditorDialog
+        topic={makeTopic(["rust", "ai"], [])}
+        onSaved={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Adding "ai" as a muted tag removes it from seedTags and shows a notice
+    const mutedInput =
+      container.querySelector<HTMLInputElement>(".topic-muted-input")!;
+    fireEvent.change(mutedInput, { target: { value: "AI," } });
+
+    expect(container.querySelector('[data-muted-tag="ai"]')).not.toBeNull();
+    const seedTexts = Array.from(
+      container.querySelectorAll(".topic-dialog-tags .tag"),
+    ).map((el) => el.textContent);
+    expect(seedTexts.some((t) => t?.includes("#ai"))).toBe(false);
+    expect(container.querySelector(".topic-muted-conflict")).not.toBeNull();
+
+    // Preview shows excluded delta when baseline count drops
+    h.preview.mockResolvedValueOnce({
+      totalMatches: 8,
+      tagMatches: 8,
+      vectorOnlyMatches: 0,
+      hasVectorEngine: true,
+      sampleTitles: [],
+    });
+    await act(() => vi.advanceTimersByTimeAsync(450));
+    expect(
+      container.querySelector('[data-testid="topic-muted-preview-badge"]'),
+    ).not.toBeNull();
   });
 });
