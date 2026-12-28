@@ -28,6 +28,7 @@ import {
 } from "../lib/folderTree";
 import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
+import { isSavedViewIcon } from "../lib/savedViewIcons";
 import { TAG_PALETTE, tagColor } from "../lib/tagColors";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
@@ -42,7 +43,6 @@ import type {
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
-import { isSavedViewIcon } from "./SavedViewDialog";
 
 const PromptDialog = lazy(() => import("./PromptDialog"));
 const SavedViewDialog = lazy(() => import("./SavedViewDialog"));

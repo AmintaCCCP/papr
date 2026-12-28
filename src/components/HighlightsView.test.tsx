@@ -944,4 +944,114 @@ describe("HighlightsView", () => {
     );
     expect(exportedMd).not.toContain("SQLite");
   });
+
+  it("virtualizes large highlight lists in both recent and article modes", async () => {
+    const manyHighlights: HighlightWithArticle[] = Array.from(
+      { length: 500 },
+      (_, idx) => ({
+        id: idx + 1,
+        articleId: Math.floor(idx / 5) + 1,
+        quote: `Virtualized quote number ${idx + 1} with enough prose to measure.`,
+        prefix: "",
+        suffix: "",
+        textOffset: idx * 20,
+        color: idx % 2 === 0 ? "yellow" : "blue",
+        note: idx % 10 === 0 ? `Note ${idx + 1}` : "",
+        createdAt: `2026-12-${String((idx % 28) + 1).padStart(2, "0")}T10:00:00Z`,
+        articleTitle: `Article Group ${Math.floor(idx / 5) + 1}`,
+        articleUrl: `https://example.com/a/${Math.floor(idx / 5) + 1}`,
+        feedId: 100,
+        feedTitle: "Bulk Feed",
+        publishedAt: "2026-12-01T08:00:00Z",
+      }),
+    );
+    h.listAllHighlights.mockResolvedValue(manyHighlights);
+
+    const { container } = renderView();
+    await waitFor(() =>
+      expect(container.querySelectorAll(".hl-lib-item").length).toBeGreaterThan(
+        0,
+      ),
+    );
+
+    const recentRendered = container.querySelectorAll(".hl-lib-item").length;
+    expect(recentRendered).toBeLessThan(40);
+    expect(container.querySelector(".hl-lib-count")?.textContent).toBe("500");
+
+    // Switch to By Article mode: renders group headers + cards, still virtualized.
+    fireEvent.click(screen.getByRole("button", { name: "By article" }));
+    await waitFor(() =>
+      expect(
+        container.querySelectorAll(".hl-lib-group-head").length,
+      ).toBeGreaterThan(0),
+    );
+    const articleRendered = container.querySelectorAll(".hl-lib-item").length;
+    expect(articleRendered).toBeLessThan(40);
+
+    // Clicking a group header opens the first highlight of that article.
+    const firstHead = container.querySelector(
+      ".hl-lib-group-head",
+    ) as HTMLButtonElement;
+    fireEvent.click(firstHead);
+    expect(useUi.getState().selectedArticleId).toBe(1);
+    expect(useUi.getState().pendingHighlightScroll?.highlightId).toBe(1);
+
+    // Select-all selects all 500 filtered highlights even though only a window is mounted.
+    const firstCheck = container.querySelector(
+      ".hl-lib-check",
+    ) as HTMLInputElement;
+    fireEvent.click(firstCheck);
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByText("500 selected")).toBeTruthy();
+  });
+
+  it("skips dueHighlights Date.parse sorting outside review mode and sorts accurately in review mode", async () => {
+    const items: HighlightWithArticle[] = [
+      {
+        ...SAMPLE_HIGHLIGHTS[0],
+        id: 10,
+        quote: "Later due card",
+        dueAt: "2026-01-10T00:00:00Z",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        ...SAMPLE_HIGHLIGHTS[1],
+        id: 11,
+        quote: "Earliest due card",
+        dueAt: "2026-01-02T00:00:00Z",
+        createdAt: "2026-01-02T00:00:00Z",
+      },
+      {
+        ...SAMPLE_HIGHLIGHTS[0],
+        id: 12,
+        quote: "No due date card",
+        dueAt: null,
+        createdAt: "2026-01-03T00:00:00Z",
+      },
+    ];
+    h.listAllHighlights.mockResolvedValue(items);
+
+    const parseSpy = vi.spyOn(Date, "parse");
+    renderView();
+    await waitFor(() =>
+      expect(screen.getByText("Later due card")).toBeTruthy(),
+    );
+
+    // Changing search in recent mode must not re-run dueHighlights Date.parse sorting.
+    parseSpy.mockClear();
+    const search = screen.getByPlaceholderText(
+      "Filter highlights, notes, articles…",
+    );
+    fireEvent.change(search, { target: { value: "Earliest" } });
+    expect(screen.getByText("Earliest due card")).toBeTruthy();
+    expect(parseSpy).not.toHaveBeenCalled();
+
+    // Switching to review mode sorts due highlights: earliest dueAt first.
+    fireEvent.click(screen.getByRole("button", { name: /Review/ }));
+    await waitFor(() =>
+      expect(document.querySelector(".hl-review-quote")?.textContent).toBe(
+        "Earliest due card",
+      ),
+    );
+  });
 });

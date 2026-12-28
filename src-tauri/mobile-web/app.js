@@ -4059,7 +4059,9 @@
     });
     let n = walker.nextNode();
     while (n) {
-      spans.push({ node: n, start: text.length });
+      const start = text.length;
+      const len = n.data.length;
+      spans.push({ node: n, start, end: start + len });
       text += n.data;
       n = walker.nextNode();
     }
@@ -4076,18 +4078,86 @@
     });
   }
 
+  function findFirstCoveringSpan(spans, start) {
+    let lo = 0;
+    let hi = spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].end <= start) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  function subtractOccupiedIntervals(start, end, occupied) {
+    const result = [];
+    let cursor = start;
+    // Binary search for the first occupied interval with occ.end > start.
+    let lo = 0;
+    let hi = occupied.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (occupied[mid].end <= start) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (let i = lo; i < occupied.length; i += 1) {
+      const occ = occupied[i];
+      if (occ.start >= end) break;
+      if (occ.start > cursor) {
+        result.push({ start: cursor, end: Math.min(occ.start, end) });
+      }
+      if (occ.end > cursor) cursor = occ.end;
+      if (cursor >= end) break;
+    }
+    if (cursor < end) {
+      result.push({ start: cursor, end });
+    }
+    return result;
+  }
+
+  function insertOccupiedInterval(occupied, seg) {
+    let lo = 0;
+    let hi = occupied.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (occupied[mid].start < seg.start) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    occupied.splice(lo, 0, seg);
+  }
+
   function wrapHighlightRange(spans, start, end, group) {
+    const firstIdx = findFirstCoveringSpan(spans, start);
+    if (firstIdx >= spans.length || spans[firstIdx].start >= end) {
+      return [];
+    }
+    let lastIdx = firstIdx;
+    while (lastIdx + 1 < spans.length && spans[lastIdx + 1].start < end) {
+      lastIdx += 1;
+    }
+
     const primary = group[0];
     const ids = group.map((h) => h.id);
     const color = normalizeHighlightColor(primary.color);
     const hasNote = group.some((h) => h.note && h.note.trim());
     const marks = [];
-    for (const span of spans) {
-      const nodeEnd = span.start + span.node.data.length;
-      if (nodeEnd <= start || span.start >= end) continue;
 
+    // Iterate covered text nodes in reverse order so splitting a text node at
+    // higher offsets never invalidates the prefix text node or lower offsets.
+    for (let i = lastIdx; i >= firstIdx; i -= 1) {
+      const span = spans[i];
+      const nodeLen = span.node.data.length;
       const localStart = Math.max(0, start - span.start);
-      const localEnd = Math.min(span.node.data.length, end - span.start);
+      const localEnd = Math.min(nodeLen, end - span.start);
       if (localEnd <= localStart) continue;
 
       const range = document.createRange();
@@ -4117,6 +4187,7 @@
         // Ignore partial non-text boundary errors rather than breaking rendering.
       }
     }
+    marks.reverse();
     return marks;
   }
 
@@ -4125,67 +4196,61 @@
     clearInlineHighlights(root);
     if (!Array.isArray(highlights) || highlights.length === 0) return;
 
-    const { text: initialText } = collectTextSpans(root);
-    const initialLen = new Map();
+    const { spans, text: initialText } = collectTextSpans(root);
+    if (spans.length === 0 || !initialText) return;
+
     const groups = new Map();
     for (const hl of highlights) {
       const range = findHighlightAnchor(initialText, hl);
-      if (!range) continue;
+      if (!range || range.end <= range.start) continue;
       const key = `${range.start}:${range.end}`;
-      initialLen.set(hl.id, range.end - range.start);
-      const group = groups.get(key);
-      if (group) group.push(hl);
-      else groups.set(key, [hl]);
+      const existing = groups.get(key);
+      if (existing) {
+        existing.members.push(hl);
+        const off = hl.textOffset ?? 0;
+        if (off < existing.minOffset) existing.minOffset = off;
+      } else {
+        groups.set(key, {
+          start: range.start,
+          end: range.end,
+          minOffset: hl.textOffset ?? 0,
+          members: [hl],
+        });
+      }
     }
+    if (groups.size === 0) return;
 
-    const orderedKeys = [...groups.keys()].sort((x, y) => {
-      const gx = groups.get(x);
-      const gy = groups.get(y);
-      const dx = initialLen.get(gx[0].id) ?? Number.POSITIVE_INFINITY;
-      const dy = initialLen.get(gy[0].id) ?? Number.POSITIVE_INFINITY;
-      if (dx !== dy) return dx - dy;
-      return (
-        Math.min(...gx.map((h) => h.textOffset ?? 0)) -
-        Math.min(...gy.map((h) => h.textOffset ?? 0))
-      );
+    // Shorter highlights take priority on overlaps; ties break by textOffset then start.
+    const orderedGroups = [...groups.values()].sort((a, b) => {
+      const lenDiff = a.end - a.start - (b.end - b.start);
+      if (lenDiff !== 0) return lenDiff;
+      if (a.minOffset !== b.minOffset) return a.minOffset - b.minOffset;
+      return a.start - b.start;
     });
 
-    for (const key of orderedKeys) {
-      const group = groups.get(key);
-      const { spans, text } = collectTextSpans(root);
-      const resolvedByRange = new Map();
-      for (const hl of group) {
-        const range = findHighlightAnchor(text, hl);
-        if (!range) continue;
-        const rKey = `${range.start}:${range.end}`;
-        const bucket = resolvedByRange.get(rKey);
-        if (bucket) bucket.members.push(hl);
-        else
-          resolvedByRange.set(rKey, {
-            start: range.start,
-            end: range.end,
-            members: [hl],
-          });
-      }
-      const buckets = [...resolvedByRange.values()].sort(
-        (a, b) => a.end - a.start - (b.end - b.start),
+    const occupied = [];
+    const segments = [];
+    for (const group of orderedGroups) {
+      const uncovered = subtractOccupiedIntervals(
+        group.start,
+        group.end,
+        occupied,
       );
-      for (const bucket of buckets) {
-        const fresh =
-          buckets.length > 1 ? collectTextSpans(root) : { spans, text };
-        const range =
-          buckets.length > 1
-            ? findHighlightAnchor(fresh.text, bucket.members[0])
-            : bucket;
-        if (range) {
-          wrapHighlightRange(
-            fresh.spans,
-            range.start,
-            range.end,
-            bucket.members,
-          );
-        }
+      for (const seg of uncovered) {
+        insertOccupiedInterval(occupied, seg);
+        segments.push({
+          start: seg.start,
+          end: seg.end,
+          members: group.members,
+        });
       }
+    }
+
+    // Wrap disjoint segments from highest offset to lowest so earlier text node
+    // references and starting offsets stay valid across DOM splits.
+    segments.sort((a, b) => b.start - a.start);
+    for (const seg of segments) {
+      wrapHighlightRange(spans, seg.start, seg.end, seg.members);
     }
   }
 

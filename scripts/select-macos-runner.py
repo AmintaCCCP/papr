@@ -40,6 +40,7 @@ from typing import Any, Callable
 
 DEFAULT_PROBE_WORKFLOW = "macos-runner-probe.yml"
 DEFAULT_PROBE_REF = "main"
+DEFAULT_LOCAL_RUNNER_LABEL = "local-mac-runner"
 DEFAULT_TIMEOUT_SECONDS = 240.0
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_CLEANUP_SWEEP_ATTEMPTS = 2
@@ -608,6 +609,44 @@ def _dispatch_probes_for_race(
     return workflow_unavailable, unavailable_detail
 
 
+def parse_bool_flag(value: str | None) -> bool:
+    """Return True only when `value` is 'true' (ignoring surrounding whitespace and case)."""
+    if value is None:
+        return False
+    return value.strip().lower() == "true"
+
+
+def normalize_local_runner_label(value: str | None) -> str:
+    """Normalize the custom local runner label, falling back to DEFAULT_LOCAL_RUNNER_LABEL."""
+    if value is None:
+        return DEFAULT_LOCAL_RUNNER_LABEL
+    cleaned = value.strip()
+    return cleaned if cleaned else DEFAULT_LOCAL_RUNNER_LABEL
+
+
+def resolve_local_macos_runners(
+    specs: list[TargetSpec],
+    *,
+    local_runner_label: str = DEFAULT_LOCAL_RUNNER_LABEL,
+    log: Callable[[str], None] = lambda msg: print(msg, file=sys.stderr),
+) -> list[dict[str, Any]]:
+    """Resolve all targets to the local self-hosted macOS runner without cloud probing."""
+    label = normalize_local_runner_label(local_runner_label)
+    platform = ["self-hosted", "macOS", label]
+    resolved: list[dict[str, Any]] = []
+    for spec in specs:
+        entry = dict(spec.extra)
+        entry["platform"] = list(platform)
+        if "target" not in entry:
+            entry["target"] = spec.target
+        resolved.append(entry)
+        log(
+            f"Target {spec.target}: selected local Mac runner {platform}; "
+            "skipped cloud macOS runner pool probing."
+        )
+    return resolved
+
+
 def select_macos_runners(
     specs: list[TargetSpec],
     *,
@@ -623,6 +662,8 @@ def select_macos_runners(
     fresh_win_window_seconds: float = DEFAULT_FRESH_WIN_WINDOW_SECONDS,
     coalesce_window_seconds: float = DEFAULT_COALESCE_WINDOW_SECONDS,
     fallback_seed: int | None = None,
+    use_local: bool = False,
+    local_runner_label: str = DEFAULT_LOCAL_RUNNER_LABEL,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     now_utc: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -632,6 +673,13 @@ def select_macos_runners(
     """Race candidate macOS runner pools for each target spec and return resolved entries."""
     if not specs:
         return []
+
+    if use_local:
+        return resolve_local_macos_runners(
+            specs,
+            local_runner_label=local_runner_label,
+            log=log,
+        )
 
     resolved_fallback_seed = (
         fallback_seed
@@ -1043,6 +1091,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional integer seed for rotating fallback runner selection.",
     )
+    parser.add_argument(
+        "--use-local",
+        default="",
+        help="Set to 'true' (case-insensitive) to route macOS builds to the local self-hosted runner and skip cloud probing.",
+    )
+    parser.add_argument(
+        "--local-runner-label",
+        default=DEFAULT_LOCAL_RUNNER_LABEL,
+        help=f"Custom label for the local self-hosted macOS runner (default: {DEFAULT_LOCAL_RUNNER_LABEL}).",
+    )
     args = parser.parse_args(argv)
 
     specs = parse_target_specs(args.targets)
@@ -1053,45 +1111,51 @@ def main(argv: list[str] | None = None) -> int:
             write_github_output(args.github_output, args.output_name, compact)
         return 0
 
-    fallback_seed = (
-        args.fallback_seed
-        if args.fallback_seed is not None
-        else derive_fallback_seed(request_prefix=args.request_prefix, env=os.environ)
-    )
-
-    if not args.repo:
-        print(
-            "::warning::Missing repository (--repo or GITHUB_REPOSITORY); "
-            "falling back to rotated macOS runner pools.",
-            file=sys.stderr,
+    if parse_bool_flag(args.use_local):
+        resolved = resolve_local_macos_runners(
+            specs,
+            local_runner_label=args.local_runner_label,
         )
-        resolved = [
-            TargetRace(
-                spec=spec,
-                request_id="fallback",
-                fallback_seed=fallback_seed,
-            ).resolved_entry()
-            for spec in specs
-        ]
     else:
-        _install_signal_handlers()
-        client = GitHubActionsClient()
-        try:
-            resolved = select_macos_runners(
-                specs,
-                repo=args.repo,
-                client=client,
-                probe_workflow=args.probe_workflow,
-                probe_ref=args.probe_ref,
-                request_prefix=args.request_prefix,
-                timeout_seconds=args.timeout_seconds,
-                poll_interval_seconds=args.poll_interval_seconds,
-                fresh_win_window_seconds=args.fresh_win_window_seconds,
-                coalesce_window_seconds=args.coalesce_window_seconds,
-                fallback_seed=fallback_seed,
+        fallback_seed = (
+            args.fallback_seed
+            if args.fallback_seed is not None
+            else derive_fallback_seed(request_prefix=args.request_prefix, env=os.environ)
+        )
+
+        if not args.repo:
+            print(
+                "::warning::Missing repository (--repo or GITHUB_REPOSITORY); "
+                "falling back to rotated macOS runner pools.",
+                file=sys.stderr,
             )
-        except ProbeInterrupted:
-            return 130
+            resolved = [
+                TargetRace(
+                    spec=spec,
+                    request_id="fallback",
+                    fallback_seed=fallback_seed,
+                ).resolved_entry()
+                for spec in specs
+            ]
+        else:
+            _install_signal_handlers()
+            client = GitHubActionsClient()
+            try:
+                resolved = select_macos_runners(
+                    specs,
+                    repo=args.repo,
+                    client=client,
+                    probe_workflow=args.probe_workflow,
+                    probe_ref=args.probe_ref,
+                    request_prefix=args.request_prefix,
+                    timeout_seconds=args.timeout_seconds,
+                    poll_interval_seconds=args.poll_interval_seconds,
+                    fresh_win_window_seconds=args.fresh_win_window_seconds,
+                    coalesce_window_seconds=args.coalesce_window_seconds,
+                    fallback_seed=fallback_seed,
+                )
+            except ProbeInterrupted:
+                return 130
 
     compact = json.dumps(resolved, separators=(",", ":"))
     print(compact)

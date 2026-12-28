@@ -28,8 +28,9 @@ use crate::ingestion::refresh;
 use crate::models::{AiBriefing, ArticleQuery, TriageFilter};
 use crate::search::{self, SearchMode};
 use crate::topics;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -1480,15 +1481,22 @@ fn get_stats_from_conn(conn: &Connection) -> Result<Value, ToolErr> {
 // ───────────────────────────── write tools ─────────────────────────────
 
 async fn tool_mark_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
+    const MARK_CHUNK_SIZE: usize = 500;
+
     let target_state = req_str(args, "state")?.to_string();
-    if !matches!(
-        target_state.as_str(),
-        "read" | "unread" | "star" | "unstar" | "later" | "unlater"
-    ) {
-        return Err(ToolErr::InvalidParams(format!(
-            "Invalid state `{target_state}` (expected read|unread|star|unstar|later|unlater)"
-        )));
-    }
+    let (col_name, target_val): (&'static str, bool) = match target_state.as_str() {
+        "read" => ("is_read", true),
+        "unread" => ("is_read", false),
+        "star" => ("is_starred", true),
+        "unstar" => ("is_starred", false),
+        "later" => ("read_later", true),
+        "unlater" => ("read_later", false),
+        _ => {
+            return Err(ToolErr::InvalidParams(format!(
+                "Invalid state `{target_state}` (expected read|unread|star|unstar|later|unlater)"
+            )));
+        }
+    };
     let ids = opt_i64_array(args, "ids")?
         .ok_or_else(|| ToolErr::InvalidParams("Missing required array parameter `ids`".into()))?;
     if ids.is_empty() {
@@ -1497,30 +1505,69 @@ async fn tool_mark_articles(state: &McpState, args: &Value) -> Result<Value, Too
 
     state
         .write_db(move |conn| {
-            let mut results = Vec::with_capacity(ids.len());
-            for id in ids {
-                let current = match db::get_article(conn, id) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        results.push(json!({ "id": id, "status": "not_found" }));
-                        continue;
-                    }
-                };
-                let (already, res) = match target_state.as_str() {
-                    "read" => (current.is_read, db::set_read(conn, id, true)),
-                    "unread" => (!current.is_read, db::set_read(conn, id, false)),
-                    "star" => (current.is_starred, db::set_starred(conn, id, true)),
-                    "unstar" => (!current.is_starred, db::set_starred(conn, id, false)),
-                    "later" => (current.read_later, db::set_read_later(conn, id, true)),
-                    "unlater" => (!current.read_later, db::set_read_later(conn, id, false)),
-                    _ => unreachable!(),
-                };
-                res.map_err(db_err)?;
-                results.push(json!({
-                    "id": id,
-                    "status": if already { "unchanged" } else { target_state.as_str() },
-                }));
+            let sql_err = |e: rusqlite::Error| db_err(AppError::from(e));
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(sql_err)?;
+
+            let mut seen = HashSet::with_capacity(ids.len());
+            let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+
+            let mut current_state: HashMap<i64, bool> = HashMap::with_capacity(unique_ids.len());
+            for chunk in unique_ids.chunks(MARK_CHUNK_SIZE) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql =
+                    format!("SELECT id, {col_name} FROM articles WHERE id IN ({placeholders})");
+                let mut stmt = tx.prepare(&sql).map_err(sql_err)?;
+                let mut rows = stmt
+                    .query(params_from_iter(chunk.iter()))
+                    .map_err(sql_err)?;
+                while let Some(row) = rows.next().map_err(sql_err)? {
+                    let id: i64 = row.get(0).map_err(sql_err)?;
+                    let val: i64 = row.get(1).map_err(sql_err)?;
+                    current_state.insert(id, val != 0);
+                }
             }
+
+            let mut results = Vec::with_capacity(ids.len());
+            let mut to_update: Vec<i64> = Vec::new();
+            for id in ids {
+                match current_state.get_mut(&id) {
+                    None => {
+                        results.push(json!({ "id": id, "status": "not_found" }));
+                    }
+                    Some(cur) if *cur == target_val => {
+                        results.push(json!({ "id": id, "status": "unchanged" }));
+                    }
+                    Some(cur) => {
+                        *cur = target_val;
+                        to_update.push(id);
+                        results.push(json!({ "id": id, "status": target_state.as_str() }));
+                    }
+                }
+            }
+
+            if !to_update.is_empty() {
+                let target_int: i64 = i64::from(target_val);
+                for chunk in to_update.chunks(MARK_CHUNK_SIZE) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql =
+                        format!("UPDATE articles SET {col_name} = ?1 WHERE id IN ({placeholders})");
+                    let mut binds: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(chunk.len() + 1);
+                    binds.push(rusqlite::types::Value::Integer(target_int));
+                    binds.extend(chunk.iter().copied().map(rusqlite::types::Value::Integer));
+                    tx.execute(&sql, params_from_iter(binds)).map_err(sql_err)?;
+                }
+            }
+
+            tx.commit().map_err(sql_err)?;
 
             Ok(json!({
                 "state": target_state,
@@ -2665,5 +2712,124 @@ mod tests {
             })
             .await;
         assert_eq!(query_only, 1);
+    }
+
+    #[tokio::test]
+    async fn mark_articles_handles_all_six_states_duplicates_missing_unchanged_and_large_chunks() {
+        let dir = TempDir::new("mcp-mark-batch");
+        let db_path = dir.path.join("batch.db");
+        let mut inserted_ids = Vec::with_capacity(605);
+        {
+            let conn = db::open(&db_path).unwrap();
+            let feed_id = db::insert_feed(
+                &conn,
+                "https://example.com/feed.xml",
+                Some("https://example.com"),
+                "Batch Feed",
+                None,
+                crate::models::SourceType::Rss,
+                None,
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..605 {
+                let art = db::NewArticle {
+                    guid: format!("guid-{i}"),
+                    title: format!("Article {i}"),
+                    url: Some(format!("https://example.com/{i}")),
+                    author: None,
+                    published_at: Some("2026-04-10T10:00:00Z".into()),
+                    summary: Some("summary".into()),
+                    content_html: Some("<p>body</p>".into()),
+                    body_text: "body".into(),
+                    image_url: None,
+                    enclosures: Vec::new(),
+                    ..Default::default()
+                };
+                db::upsert_article(&tx, feed_id, &art, false, &[]).unwrap();
+                let id: i64 = tx
+                    .query_row(
+                        "SELECT id FROM articles WHERE guid = ?1",
+                        params![format!("guid-{i}")],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                inserted_ids.push(id);
+            }
+            tx.commit().unwrap();
+        }
+
+        let state = McpState::new(McpConfig {
+            db_path: db_path.clone(),
+            models_dir: dir.path.join("models"),
+            read_only: false,
+        });
+
+        let a0 = inserted_ids[0];
+        let a1 = inserted_ids[1];
+        let missing = 999_999_999i64;
+
+        // 1. All 6 states + duplicate + missing + unchanged semantics on small set.
+        for (st, expected_first, expected_second) in [
+            ("read", "read", "unchanged"),
+            ("unread", "unread", "unchanged"),
+            ("star", "star", "unchanged"),
+            ("unstar", "unstar", "unchanged"),
+            ("later", "later", "unchanged"),
+            ("unlater", "unlater", "unchanged"),
+        ] {
+            let out = tool_mark_articles(
+                &state,
+                &json!({ "state": st, "ids": [a0, missing, a0, a1] }),
+            )
+            .await
+            .unwrap();
+            let results = out["results"].as_array().unwrap();
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0], json!({ "id": a0, "status": expected_first }));
+            assert_eq!(results[1], json!({ "id": missing, "status": "not_found" }));
+            assert_eq!(results[2], json!({ "id": a0, "status": expected_second }));
+            assert_eq!(results[3], json!({ "id": a1, "status": expected_first }));
+        }
+
+        // 2. Chunked batch exceeding 500 IDs (605 existing + missing + duplicate).
+        let mut large_ids = inserted_ids.clone();
+        large_ids.push(missing);
+        large_ids.push(a0);
+        let out = tool_mark_articles(&state, &json!({ "state": "read", "ids": large_ids }))
+            .await
+            .unwrap();
+        let results = out["results"].as_array().unwrap();
+        assert_eq!(results.len(), 607);
+        assert_eq!(results[0], json!({ "id": a0, "status": "read" }));
+        assert_eq!(
+            results[604],
+            json!({ "id": inserted_ids[604], "status": "read" })
+        );
+        assert_eq!(
+            results[605],
+            json!({ "id": missing, "status": "not_found" })
+        );
+        assert_eq!(results[606], json!({ "id": a0, "status": "unchanged" }));
+
+        // 3. Re-marking all as read returns unchanged for every existing ID (no-op update path).
+        let out_again =
+            tool_mark_articles(&state, &json!({ "state": "read", "ids": inserted_ids }))
+                .await
+                .unwrap();
+        assert!(out_again["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "unchanged"));
+
+        // Verify DB state directly.
+        let conn = db::open(&db_path).unwrap();
+        let read_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles WHERE is_read = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(read_count, 605);
     }
 }
