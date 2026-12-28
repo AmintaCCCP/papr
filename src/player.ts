@@ -53,12 +53,18 @@ export type Track = AudioTrack | TtsTrack;
 export type SleepTimerState =
   null | { mode: "countdown"; endsAt: number } | { mode: "end_of_episode" };
 
-/** Selectable playback speeds, slowest to fastest. The single source of
- *  truth for what counts as a valid rate — PlayerBar cycles through these. */
-export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
+/** Selectable playback speed presets, slowest to fastest. */
+export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5] as const;
+export const MIN_PLAYBACK_RATE = 0.5;
+export const MAX_PLAYBACK_RATE = 2.5;
+export const PLAYBACK_RATE_STEP = 0.05;
 
 const DEFAULT_RATE = 1;
+const DEFAULT_VOLUME = 1;
+const FALLBACK_UNMUTE_VOLUME = 0.7;
 const RATE_KEY = "player.rate";
+const VOLUME_KEY = "player.volume";
+const MUTED_KEY = "player.muted";
 const VOICE_URI_KEY = "player.ttsVoiceUri";
 const AUTO_SCROLL_KEY = "player.ttsAutoScroll";
 const POSITIONS_KEY = "player.positions";
@@ -80,6 +86,10 @@ interface PlayerState {
   playing: boolean;
   /** Playback speed multiplier, persisted across sessions and shared across audio & TTS. */
   rate: number;
+  /** Output volume in [0, 1], persisted across sessions and shared across audio & TTS. */
+  volume: number;
+  /** Whether output is muted, persisted across sessions. */
+  muted: boolean;
   /** Shared audio playback clock in seconds (mirrored from <audio> by PlayerBar). */
   currentTime: number;
   /** Shared audio duration in seconds (mirrored from <audio> by PlayerBar). */
@@ -108,6 +118,9 @@ interface PlayerState {
   setPlaying: (v: boolean) => void;
   toggle: () => void;
   setRate: (r: number) => void;
+  setVolume: (v: number) => void;
+  setMuted: (m: boolean) => void;
+  toggleMuted: () => void;
   setCurrentTime: (time: number) => void;
   setDuration: (duration: number) => void;
   seekTo: (seconds: number) => void;
@@ -141,15 +154,43 @@ interface PlayerState {
   close: () => void;
 }
 
+function normalizeRate(raw: number): number | null {
+  if (!Number.isFinite(raw)) return null;
+  if (raw < MIN_PLAYBACK_RATE || raw > MAX_PLAYBACK_RATE) return null;
+  const steps = Math.round(raw / PLAYBACK_RATE_STEP);
+  const rounded = Number((steps * PLAYBACK_RATE_STEP).toFixed(2));
+  return Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rounded));
+}
+
 // localStorage is webview-writable and may hold a stale or corrupt value
 // (an out-of-range, negative, or non-numeric rate). An invalid playbackRate
-// throws on assignment or plays garbled audio, so only accept a known rate.
+// throws on assignment or plays garbled audio, so clamp & quantize to 0.05.
 function loadRate(): number {
-  const stored = Number(localStorage.getItem(RATE_KEY));
-  return (PLAYBACK_RATES as readonly number[]).includes(stored)
-    ? stored
-    : DEFAULT_RATE;
+  const raw = localStorage.getItem(RATE_KEY);
+  if (raw === null || raw.trim() === "") return DEFAULT_RATE;
+  const parsed = Number(raw);
+  return normalizeRate(parsed) ?? DEFAULT_RATE;
 }
+
+function normalizeVolume(raw: number): number | null {
+  if (!Number.isFinite(raw)) return null;
+  if (raw < 0 || raw > 1) return null;
+  return Number(raw.toFixed(2));
+}
+
+function loadVolume(): number {
+  const raw = localStorage.getItem(VOLUME_KEY);
+  if (raw === null || raw.trim() === "") return DEFAULT_VOLUME;
+  const parsed = Number(raw);
+  return normalizeVolume(parsed) ?? DEFAULT_VOLUME;
+}
+
+function loadMuted(): boolean {
+  const raw = localStorage.getItem(MUTED_KEY);
+  return raw === "true";
+}
+
+let lastNonZeroVolume = FALLBACK_UNMUTE_VOLUME;
 
 function loadVoiceUri(): string {
   return localStorage.getItem(VOICE_URI_KEY) ?? "";
@@ -277,6 +318,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   track: null,
   playing: false,
   rate: loadRate(),
+  volume: loadVolume(),
+  muted: loadMuted(),
   currentTime: 0,
   duration: 0,
   seekTarget: null,
@@ -353,12 +396,45 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   setPlaying: (playing) => set({ playing }),
   toggle: () => set((s) => ({ playing: s.track ? !s.playing : false })),
   setRate: (rate) => {
-    // Guard the element's playbackRate: ignore anything off the known list.
-    const next = (PLAYBACK_RATES as readonly number[]).includes(rate)
-      ? rate
+    const clamped = Number.isFinite(rate)
+      ? Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate))
       : DEFAULT_RATE;
+    const next = normalizeRate(clamped) ?? DEFAULT_RATE;
     localStorage.setItem(RATE_KEY, String(next));
     set({ rate: next });
+  },
+  setVolume: (v) => {
+    const clamped = Number.isFinite(v)
+      ? Math.min(1, Math.max(0, v))
+      : DEFAULT_VOLUME;
+    const next = normalizeVolume(clamped) ?? DEFAULT_VOLUME;
+    if (next > 0) {
+      lastNonZeroVolume = next;
+    }
+    const nextMuted = next === 0 ? get().muted : false;
+    localStorage.setItem(VOLUME_KEY, String(next));
+    localStorage.setItem(MUTED_KEY, String(nextMuted));
+    set({ volume: next, muted: nextMuted });
+  },
+  setMuted: (m) => {
+    const nextMuted = Boolean(m);
+    const curVol = get().volume;
+    if (!nextMuted && curVol <= 0) {
+      const restored =
+        lastNonZeroVolume >= 0.5 ? lastNonZeroVolume : FALLBACK_UNMUTE_VOLUME;
+      localStorage.setItem(VOLUME_KEY, String(restored));
+      localStorage.setItem(MUTED_KEY, "false");
+      set({ muted: false, volume: restored });
+      return;
+    }
+    if (nextMuted && curVol > 0) {
+      lastNonZeroVolume = curVol;
+    }
+    localStorage.setItem(MUTED_KEY, String(nextMuted));
+    set({ muted: nextMuted });
+  },
+  toggleMuted: () => {
+    get().setMuted(!get().muted);
   },
   setCurrentTime: (currentTime) =>
     set({

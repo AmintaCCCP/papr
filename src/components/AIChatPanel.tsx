@@ -14,6 +14,15 @@ import type { ChatTurn } from "../api";
 import * as api from "../api";
 import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
 import {
+  formatMergedQaNote,
+  formatObsidianQaMarkdown,
+  formatQaForHighlight,
+  pickLocaleCopy,
+  type QaPair,
+  resolveTargetArticleId,
+  stripThinkBlocks,
+} from "../lib/aiChatActions";
+import {
   type AiQuickPrompt,
   addAiQuickPrompt,
   filterSlashPrompts,
@@ -34,6 +43,7 @@ import {
   safeFileStem,
 } from "../lib/exportDocument";
 import { isComposingKey } from "../lib/ime";
+import { parseIntegrations } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
 import { isSafeExternalUrl } from "../lib/safeUrl";
 import { saveTextFile } from "../lib/save";
@@ -51,6 +61,8 @@ interface ChatMessage {
   content: string;
   contexts?: AiContextRef[];
   tools?: AiToolTrace[];
+  aborted?: boolean;
+  failed?: boolean;
 }
 
 /** Click handler for links inside an assistant reply:
@@ -74,10 +86,22 @@ function chatLinkClick(e: React.MouseEvent) {
 
 const AssistantMarkdown = memo(function AssistantMarkdown({
   content,
+  thinkLabel,
+  thinkingLabel,
 }: {
   content: string;
+  thinkLabel: string;
+  thinkingLabel: string;
 }) {
-  const html = useMemo(() => renderMarkdown(content), [content]);
+  const html = useMemo(
+    () =>
+      renderMarkdown(content, {
+        foldThink: true,
+        thinkLabel,
+        thinkingLabel,
+      }),
+    [content, thinkLabel, thinkingLabel],
+  );
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
     // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
@@ -149,6 +173,7 @@ function AIChatPanel({
 }) {
   const { t, i18n } = useTranslation();
   const qpCopy = getAiQuickPromptCopy(i18n.language);
+  const actionCopy = pickLocaleCopy(i18n.language);
   const qc = useQueryClient();
 
   const selectedArticleId = useUi((s) => s.selectedArticleId);
@@ -214,10 +239,20 @@ function AIChatPanel({
     () => new Set(),
   );
   const pendingDeleteRef = useRef<Set<string>>(new Set());
+  const [streamingIdx, setStreamingIdx] = useState<number | null>(null);
+  const streamingIdxRef = useRef<number | null>(null);
+  const [multiSelect, setMultiSelect] = useState(false);
+  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [savingAction, setSavingAction] = useState(false);
 
   const runRef = useRef(0);
   const sessionLoadRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
+  const activeDeltaFlushRef = useRef<(() => void) | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const deltaBatcher = useStreamDeltaBatcher();
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -290,6 +325,10 @@ function AIChatPanel({
   useEffect(() => {
     return () => {
       runRef.current = 0;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
       if (activeRunIdRef.current) {
         api.aiChatAbort(activeRunIdRef.current).catch(() => {});
         activeRunIdRef.current = null;
@@ -310,18 +349,27 @@ function AIChatPanel({
       el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   };
 
+  const clearMultiSelect = useCallback(() => {
+    setMultiSelect(false);
+    setSelectedIndices(new Set());
+  }, []);
+
   const abortActiveRun = () => {
+    activeDeltaFlushRef.current = null;
     deltaBatcher.cancel();
     if (activeRunIdRef.current) {
       api.aiChatAbort(activeRunIdRef.current).catch(() => {});
       activeRunIdRef.current = null;
     }
     runRef.current += 1;
+    streamingIdxRef.current = null;
+    setStreamingIdx(null);
     setBusy(false);
   };
 
   const loadSession = async (sessionId: string) => {
     abortActiveRun();
+    clearMultiSelect();
     const loadId = ++sessionLoadRef.current;
     setLoadingSession(true);
     try {
@@ -347,6 +395,7 @@ function AIChatPanel({
 
   const startNewChat = () => {
     abortActiveRun();
+    clearMultiSelect();
     sessionLoadRef.current += 1;
     setLoadingSession(false);
     setFailed(false);
@@ -412,25 +461,35 @@ function AIChatPanel({
     question: string,
     contexts: AiContextRef[],
     sessionId: string,
+    targetAssistantIdx?: number,
   ) => {
     setBusy(true);
     setFailed(false);
     const runId = ++runRef.current;
     const wireRunId = `chat-${Date.now()}-${runId}`;
     activeRunIdRef.current = wireRunId;
+    streamingIdxRef.current = targetAssistantIdx ?? null;
+    setStreamingIdx(targetAssistantIdx ?? null);
     let sawErrorEvent = false;
 
-    const patchLast = (patch: (m: ChatMessage) => ChatMessage) =>
+    const patchTarget = (patch: (m: ChatMessage) => ChatMessage) =>
       setMessages((m) => {
         if (m.length === 0) return m;
+        const idx =
+          targetAssistantIdx !== undefined &&
+          targetAssistantIdx >= 0 &&
+          targetAssistantIdx < m.length
+            ? targetAssistantIdx
+            : m.length - 1;
         const next = [...m];
-        next[next.length - 1] = patch(next[next.length - 1]);
+        next[idx] = patch(next[idx]);
         return next;
       });
 
     const deltaRun = deltaBatcher.begin((chunk) =>
-      patchLast((m) => ({ ...m, content: m.content + chunk })),
+      patchTarget((m) => ({ ...m, content: m.content + chunk })),
     );
+    activeDeltaFlushRef.current = () => deltaRun.flush();
 
     api
       .aiGlobalChat(
@@ -446,7 +505,7 @@ function AIChatPanel({
             deltaRun.push(ev.data);
           } else if (ev.type === "toolCall") {
             deltaRun.flush();
-            patchLast((m) => ({
+            patchTarget((m) => ({
               ...m,
               tools: [
                 ...(m.tools ?? []),
@@ -455,7 +514,7 @@ function AIChatPanel({
             }));
           } else if (ev.type === "toolResult") {
             deltaRun.flush();
-            patchLast((m) => ({
+            patchTarget((m) => ({
               ...m,
               tools: (m.tools ?? []).map((tr) =>
                 tr.id === ev.data.id ? { ...tr, summary: ev.data.summary } : tr,
@@ -467,6 +526,7 @@ function AIChatPanel({
             deltaRun.flush();
             sawErrorEvent = true;
             setFailed(true);
+            patchTarget((m) => ({ ...m, failed: true }));
             toast.error(persistedErrorText(ev.data));
           }
         },
@@ -478,12 +538,16 @@ function AIChatPanel({
         deltaRun.flush();
         if (sawErrorEvent) return;
         setFailed(true);
+        patchTarget((m) => ({ ...m, failed: true }));
         reportError(e);
       })
       .finally(() => {
         if (runRef.current === runId) {
           deltaRun.flush();
+          activeDeltaFlushRef.current = null;
           activeRunIdRef.current = null;
+          streamingIdxRef.current = null;
+          setStreamingIdx(null);
           setBusy(false);
           qc.invalidateQueries({ queryKey: ["ai-sessions"] });
         }
@@ -531,42 +595,363 @@ function AIChatPanel({
       if (idx >= 0) removeAiContext(idx);
     }
 
+    const nextAssistantIdx = messages.length + 1;
     setMessages((m) => [
       ...m,
       { role: "user", content: question, contexts: ctxSnapshot },
       { role: "assistant", content: "", tools: [] },
     ]);
-    run(history, question, ctxSnapshot, sid);
+    run(history, question, ctxSnapshot, sid, nextAssistantIdx);
   };
 
   const send = () => sendQuestion(draft);
 
   const stop = () => {
+    activeDeltaFlushRef.current?.();
+    activeDeltaFlushRef.current = null;
     if (activeRunIdRef.current) {
       api.aiChatAbort(activeRunIdRef.current).catch(() => {});
+      activeRunIdRef.current = null;
     }
+    runRef.current += 1;
+    const stoppedIdx = streamingIdxRef.current;
+    streamingIdxRef.current = null;
+    setStreamingIdx(null);
+    setBusy(false);
+    setMessages((m) => {
+      if (m.length === 0) return m;
+      const idx =
+        stoppedIdx !== null && stoppedIdx >= 0 && stoppedIdx < m.length
+          ? stoppedIdx
+          : m.length - 1;
+      if (m[idx]?.role !== "assistant") return m;
+      const next = [...m];
+      next[idx] = { ...next[idx], aborted: true };
+      return next;
+    });
   };
 
-  const retry = () => {
+  const findPrecedingUserIndex = (
+    list: ChatMessage[],
+    assistantIdx: number,
+  ): number => {
+    for (let j = assistantIdx - 1; j >= 0; j -= 1) {
+      if (list[j]?.role === "user") return j;
+    }
+    return -1;
+  };
+
+  const retryAt = (assistantIndex: number) => {
     if (busy || loadingSession) return;
+    if (
+      assistantIndex < 0 ||
+      assistantIndex >= messages.length ||
+      messages[assistantIndex]?.role !== "assistant"
+    ) {
+      return;
+    }
+    const userIdx = findPrecedingUserIndex(messages, assistantIndex);
+    if (userIdx < 0) return;
     sessionLoadRef.current += 1;
-    const lastUserIdx = messages.map((m) => m.role).lastIndexOf("user");
-    if (lastUserIdx < 0) return;
     const sid = activeSessionId ?? newSessionId();
     if (!activeSessionId) setActiveSessionId(sid);
     const history: ChatTurn[] = messages
-      .slice(0, lastUserIdx)
+      .slice(0, userIdx)
       .filter((m) => m.content.trim().length > 0)
       .map((m) => ({ role: m.role, content: m.content }));
-    const lastUser = messages[lastUserIdx];
+    const userMsg = messages[userIdx];
     setMessages((m) => {
+      if (assistantIndex >= m.length) return m;
       const next = [...m];
-      if (next.length > 0 && next[next.length - 1].role === "assistant") {
-        next[next.length - 1] = { role: "assistant", content: "", tools: [] };
+      next[assistantIndex] = {
+        role: "assistant",
+        content: "",
+        tools: [],
+        aborted: false,
+        failed: false,
+      };
+      return next;
+    });
+    run(
+      history,
+      userMsg.content,
+      userMsg.contexts ?? effectiveContexts,
+      sid,
+      assistantIndex,
+    );
+  };
+
+  const retry = () => {
+    const lastAssistantIdx = messages
+      .map((m) => m.role)
+      .lastIndexOf("assistant");
+    if (lastAssistantIdx >= 0) {
+      retryAt(lastAssistantIdx);
+    }
+  };
+
+  const reeditQuestion = (question: string) => {
+    setDraft(question);
+    setSlashDismissed(true);
+    window.setTimeout(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(question.length, question.length);
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "nearest" });
+      }
+    }, 0);
+  };
+
+  const handleCopyMessage = async (idx: number, content: string) => {
+    const cleaned = stripThinkBlocks(content);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cleaned);
+      } else {
+        throw new Error("Clipboard unavailable");
+      }
+      setCopiedIdx(idx);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedIdx(null);
+        copiedTimerRef.current = null;
+      }, 1800);
+      toast.show(actionCopy.copied);
+    } catch {
+      toast.error(actionCopy.copyFailedToast);
+    }
+  };
+
+  const refreshHighlightCaches = () => {
+    useUi.getState().bumpHighlights();
+    void qc.invalidateQueries({ queryKey: ["all-highlights"] });
+    void qc.invalidateQueries({ queryKey: ["counts"] });
+  };
+
+  const handleSaveSingleNote = async (assistantIdx: number) => {
+    if (savingAction) return;
+    const msg = messages[assistantIdx];
+    if (!msg || msg.role !== "assistant" || !msg.content.trim()) return;
+    const userIdx = findPrecedingUserIndex(messages, assistantIdx);
+    const userMsg = userIdx >= 0 ? messages[userIdx] : undefined;
+    const articleId = resolveTargetArticleId(
+      selectedArticleId,
+      userMsg?.contexts ?? effectiveContexts,
+    );
+    if (articleId == null) {
+      toast.show(actionCopy.noArticleToast);
+      return;
+    }
+    setSavingAction(true);
+    try {
+      const { quote, note } = formatQaForHighlight(
+        userMsg?.content ?? activeSessionTitle,
+        msg.content,
+      );
+      await api.createHighlight({
+        articleId,
+        quote,
+        prefix: "",
+        suffix: "",
+        textOffset: 0,
+        color: "blue",
+        note,
+      });
+      refreshHighlightCaches();
+      toast.show(actionCopy.noteSavedToast);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingAction(false);
+    }
+  };
+
+  const toggleSelectMessage = (assistantIdx: number) => {
+    setSelectedIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(assistantIdx)) {
+        next.delete(assistantIdx);
+      } else {
+        next.add(assistantIdx);
       }
       return next;
     });
-    run(history, lastUser.content, lastUser.contexts ?? effectiveContexts, sid);
+  };
+
+  const enterMultiSelect = (assistantIdx: number) => {
+    if (multiSelect) {
+      toggleSelectMessage(assistantIdx);
+      return;
+    }
+    setMultiSelect(true);
+    setSelectedIndices(new Set([assistantIdx]));
+  };
+
+  const collectSelectedEntries = (): Array<{
+    assistantIdx: number;
+    pair: QaPair;
+    contexts?: AiContextRef[];
+  }> => {
+    const sorted = Array.from(selectedIndices).sort((a, b) => a - b);
+    const entries: Array<{
+      assistantIdx: number;
+      pair: QaPair;
+      contexts?: AiContextRef[];
+    }> = [];
+    for (const idx of sorted) {
+      const msg = messages[idx];
+      if (!msg || msg.role !== "assistant" || !msg.content.trim()) continue;
+      const userIdx = findPrecedingUserIndex(messages, idx);
+      const userMsg = userIdx >= 0 ? messages[userIdx] : undefined;
+      entries.push({
+        assistantIdx: idx,
+        pair: {
+          question: userMsg?.content ?? "",
+          answer: msg.content,
+        },
+        contexts: userMsg?.contexts,
+      });
+    }
+    return entries;
+  };
+
+  const handleSaveMergedNotes = async () => {
+    if (savingAction) return;
+    const entries = collectSelectedEntries();
+    if (entries.length === 0) {
+      toast.show(actionCopy.selectAtLeastOneToast);
+      return;
+    }
+    const articleId =
+      resolveTargetArticleId(selectedArticleId, entries[0]?.contexts) ??
+      resolveTargetArticleId(null, effectiveContexts);
+    if (articleId == null) {
+      toast.show(actionCopy.noArticleToast);
+      return;
+    }
+    setSavingAction(true);
+    try {
+      const noteTitle = `${actionCopy.mergedNoteTitlePrefix}: ${currentArticle.data?.title || activeSessionTitle}`;
+      const { quote, note } = formatMergedQaNote(
+        entries.map((e) => e.pair),
+        noteTitle,
+      );
+      await api.createHighlight({
+        articleId,
+        quote,
+        prefix: "",
+        suffix: "",
+        textOffset: 0,
+        color: "blue",
+        note,
+      });
+      refreshHighlightCaches();
+      clearMultiSelect();
+      toast.show(actionCopy.mergedNoteSavedToast);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingAction(false);
+    }
+  };
+
+  const handleSaveEachNote = async () => {
+    if (savingAction) return;
+    const entries = collectSelectedEntries();
+    if (entries.length === 0) {
+      toast.show(actionCopy.selectAtLeastOneToast);
+      return;
+    }
+    const fallbackArticleId = resolveTargetArticleId(
+      selectedArticleId,
+      effectiveContexts,
+    );
+    const targets = entries
+      .map((entry) => ({
+        entry,
+        articleId:
+          resolveTargetArticleId(selectedArticleId, entry.contexts) ??
+          fallbackArticleId,
+      }))
+      .filter(
+        (
+          item,
+        ): item is { entry: (typeof entries)[number]; articleId: number } =>
+          item.articleId != null,
+      );
+    if (targets.length === 0) {
+      toast.show(actionCopy.noArticleToast);
+      return;
+    }
+    setSavingAction(true);
+    try {
+      for (const { entry, articleId } of targets) {
+        const { quote, note } = formatQaForHighlight(
+          entry.pair.question || activeSessionTitle,
+          entry.pair.answer,
+        );
+        await api.createHighlight({
+          articleId,
+          quote,
+          prefix: "",
+          suffix: "",
+          textOffset: 0,
+          color: "blue",
+          note,
+        });
+      }
+      refreshHighlightCaches();
+      clearMultiSelect();
+      toast.show(actionCopy.notesSavedToast(targets.length));
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingAction(false);
+    }
+  };
+
+  const handleExportSelectedObsidian = async () => {
+    if (savingAction) return;
+    const entries = collectSelectedEntries();
+    if (entries.length === 0) {
+      toast.show(actionCopy.selectAtLeastOneToast);
+      return;
+    }
+    setSavingAction(true);
+    try {
+      const title = currentArticle.data?.title || activeSessionTitle;
+      const md = formatObsidianQaMarkdown(
+        entries.map((e) => e.pair),
+        title,
+        currentArticle.data?.url ?? null,
+      );
+      const stem = safeFileStem(title, "ai-reading-notes");
+      const rawIntegrations = await api.getSetting("integrations");
+      const parsed = parseIntegrations(rawIntegrations);
+      const vaultPath = parsed.builtins.obsidian.vaultPath?.trim() ?? "";
+
+      if (vaultPath) {
+        await api.exportHighlightsObsidian(vaultPath, `${stem}.md`, md);
+        clearMultiSelect();
+        toast.show(actionCopy.obsidianSavedToast);
+      } else {
+        const saved = await saveTextFile(md, `${stem}.md`, "Markdown", ["md"]);
+        if (saved) {
+          clearMultiSelect();
+          toast.show(actionCopy.obsidianMissingVaultFallbackToast);
+        } else {
+          toast.show(actionCopy.obsidianMissingVaultHintToast);
+        }
+      }
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingAction(false);
+    }
   };
 
   // Starter prompt suggestions (adapt to whether an article is open).
@@ -966,60 +1351,194 @@ function AIChatPanel({
         ) : null}
 
         {!loadingSession &&
-          messages.map((m, i) =>
-            m.role === "user" ? (
-              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-              <div className="ai-chat-msg user" key={i}>
-                {m.contexts && m.contexts.length > 0 && (
-                  <div className="ai-msg-contexts">
-                    {m.contexts.map((c, ci) => (
-                      // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                      <span className="ai-msg-ctx-tag" key={ci}>
-                        {contextLabel(c, t)}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <div>{m.content}</div>
-              </div>
-            ) : (
-              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-              <div className="ai-chat-msg assistant" key={i}>
-                {m.tools && m.tools.length > 0 && (
-                  <div className="ai-tool-traces">
-                    {m.tools.map((tr) => (
-                      <div
-                        key={tr.id}
-                        className={`ai-tool-pill ${tr.summary ? "done" : "running"}`}
-                      >
-                        <Icon name="search" size={11} />
-                        <span className="ai-tool-name">
-                          {toolDisplayName(tr.name, t)}
+          messages.map((m, i) => {
+            if (m.role === "user") {
+              return (
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                <div className="ai-chat-msg user" key={i}>
+                  {m.contexts && m.contexts.length > 0 && (
+                    <div className="ai-msg-contexts">
+                      {m.contexts.map((c, ci) => (
+                        // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                        <span className="ai-msg-ctx-tag" key={ci}>
+                          {contextLabel(c, t)}
                         </span>
-                        {tr.summary ? (
-                          <span className="ai-tool-summary">{tr.summary}</span>
-                        ) : (
-                          <span className="ai-tool-summary">…</span>
+                      ))}
+                    </div>
+                  )}
+                  <div>{m.content}</div>
+                </div>
+              );
+            }
+
+            const isStreamingThis =
+              busy &&
+              (streamingIdx !== null
+                ? i === streamingIdx
+                : i === messages.length - 1);
+            const hasContent = m.content.trim().length > 0;
+            const isFailedThis =
+              Boolean(m.failed) ||
+              (failed && !busy && i === messages.length - 1);
+            const showActions =
+              !isStreamingThis && (hasContent || m.aborted || isFailedThis);
+            const userIdx = findPrecedingUserIndex(messages, i);
+            const precedingQuestion =
+              userIdx >= 0 ? (messages[userIdx]?.content ?? "") : "";
+            const isSelected = selectedIndices.has(i);
+            const canSelect = multiSelect && !isStreamingThis && hasContent;
+
+            return (
+              <div
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                key={i}
+                className={`ai-chat-msg assistant${isSelected ? " is-selected" : ""}${multiSelect ? " is-selectable" : ""}`}
+              >
+                <div className="ai-msg-row">
+                  {canSelect && (
+                    <input
+                      type="checkbox"
+                      className="ai-msg-checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelectMessage(i)}
+                      aria-label={actionCopy.selectMessageAria(i)}
+                    />
+                  )}
+                  <div className="ai-msg-body">
+                    {m.tools && m.tools.length > 0 && (
+                      <div className="ai-tool-traces">
+                        {m.tools.map((tr) => (
+                          <div
+                            key={tr.id}
+                            className={`ai-tool-pill ${tr.summary ? "done" : "running"}`}
+                          >
+                            <Icon name="search" size={11} />
+                            <span className="ai-tool-name">
+                              {toolDisplayName(tr.name, t)}
+                            </span>
+                            {tr.summary ? (
+                              <span className="ai-tool-summary">
+                                {tr.summary}
+                              </span>
+                            ) : (
+                              <span className="ai-tool-summary">…</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {m.content ? (
+                      <AssistantMarkdown
+                        content={m.content}
+                        thinkLabel={actionCopy.thinkSummary}
+                        thinkingLabel={actionCopy.thinkingSummary}
+                      />
+                    ) : (
+                      isStreamingThis && (
+                        <div className="ai-loading">
+                          <span className="ai-dot" />
+                          <span className="ai-dot" />
+                          <span className="ai-dot" />
+                        </div>
+                      )
+                    )}
+                    {m.aborted && !isStreamingThis && (
+                      <div className="ai-msg-stopped-badge">
+                        <Icon name="alert" size={11} />
+                        <span>{actionCopy.stoppedBadge}</span>
+                      </div>
+                    )}
+                    {showActions && (
+                      <div className="ai-msg-actions">
+                        {hasContent && (
+                          <>
+                            <button
+                              type="button"
+                              className="ai-msg-action-btn"
+                              disabled={savingAction}
+                              onClick={() => void handleSaveSingleNote(i)}
+                              title={actionCopy.saveNote}
+                              aria-label={actionCopy.saveNote}
+                            >
+                              <Icon name="bookmark" size={12} />
+                              <span>{actionCopy.saveNote}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className={`ai-msg-action-btn${multiSelect && isSelected ? " is-active" : ""}`}
+                              disabled={savingAction}
+                              onClick={() => enterMultiSelect(i)}
+                              title={
+                                multiSelect
+                                  ? actionCopy.exitMultiSelect
+                                  : actionCopy.multiSelect
+                              }
+                              aria-label={actionCopy.multiSelect}
+                              aria-pressed={multiSelect && isSelected}
+                            >
+                              <Icon name="check-square" size={12} />
+                              <span>{actionCopy.multiSelect}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ai-msg-action-btn"
+                              onClick={() =>
+                                void handleCopyMessage(i, m.content)
+                              }
+                              title={
+                                copiedIdx === i
+                                  ? actionCopy.copied
+                                  : actionCopy.copy
+                              }
+                              aria-label={
+                                copiedIdx === i
+                                  ? actionCopy.copied
+                                  : actionCopy.copy
+                              }
+                            >
+                              <Icon
+                                name={copiedIdx === i ? "check" : "copy"}
+                                size={12}
+                              />
+                              <span>
+                                {copiedIdx === i
+                                  ? actionCopy.copied
+                                  : actionCopy.copy}
+                              </span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className={`ai-msg-action-btn${m.aborted || isFailedThis ? " is-accent" : ""}`}
+                          disabled={busy || loadingSession}
+                          onClick={() => retryAt(i)}
+                          title={actionCopy.retry}
+                          aria-label={actionCopy.retry}
+                        >
+                          <Icon name="refresh" size={12} />
+                          <span>{actionCopy.retry}</span>
+                        </button>
+                        {(m.aborted || isFailedThis) && precedingQuestion && (
+                          <button
+                            type="button"
+                            className="ai-msg-action-btn is-accent"
+                            disabled={busy || loadingSession}
+                            onClick={() => reeditQuestion(precedingQuestion)}
+                            title={actionCopy.reedit}
+                            aria-label={actionCopy.reedit}
+                          >
+                            <Icon name="text" size={12} />
+                            <span>{actionCopy.reedit}</span>
+                          </button>
                         )}
                       </div>
-                    ))}
+                    )}
                   </div>
-                )}
-                {m.content ? (
-                  <AssistantMarkdown content={m.content} />
-                ) : (
-                  busy &&
-                  i === messages.length - 1 && (
-                    <div className="ai-loading">
-                      <span className="ai-dot" />
-                      <span className="ai-dot" />
-                      <span className="ai-dot" />
-                    </div>
-                  )
-                )}
+                </div>
               </div>
-            ),
-          )}
+            );
+          })}
 
         {failed && !busy && (
           <div className="ai-chat-failed">
@@ -1032,6 +1551,59 @@ function AIChatPanel({
           </div>
         )}
       </div>
+
+      {multiSelect && (
+        <div
+          className="ai-multiselect-bar"
+          role="toolbar"
+          aria-label={actionCopy.multiSelect}
+        >
+          <span className="ai-multiselect-count">
+            {actionCopy.selectedCount(selectedIndices.size)}
+          </span>
+          <div className="ai-multiselect-actions">
+            <button
+              type="button"
+              className="ai-multiselect-btn primary"
+              disabled={savingAction || selectedIndices.size === 0}
+              onClick={() => void handleSaveMergedNotes()}
+              title={actionCopy.mergeSaveNote}
+              aria-label={actionCopy.mergeSaveNote}
+            >
+              {actionCopy.mergeSaveNote}
+            </button>
+            <button
+              type="button"
+              className="ai-multiselect-btn"
+              disabled={savingAction || selectedIndices.size === 0}
+              onClick={() => void handleSaveEachNote()}
+              title={actionCopy.saveEachNote}
+              aria-label={actionCopy.saveEachNote}
+            >
+              {actionCopy.saveEachNote}
+            </button>
+            <button
+              type="button"
+              className="ai-multiselect-btn"
+              disabled={savingAction || selectedIndices.size === 0}
+              onClick={() => void handleExportSelectedObsidian()}
+              title={actionCopy.exportObsidian}
+              aria-label={actionCopy.exportObsidian}
+            >
+              {actionCopy.exportObsidian}
+            </button>
+            <button
+              type="button"
+              className="ai-multiselect-cancel"
+              onClick={clearMultiSelect}
+              title={actionCopy.cancel}
+              aria-label={actionCopy.cancel}
+            >
+              {actionCopy.cancel}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Context chips bar + `@` context picker */}
       <div className="ai-context-bar">

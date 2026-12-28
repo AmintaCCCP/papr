@@ -51,6 +51,19 @@ const h = vi.hoisted(() => {
     listFeeds: vi.fn(async () => []),
     listFolders: vi.fn(async () => []),
     listTags: vi.fn(async () => []),
+    createHighlight: vi.fn(
+      async (_input: {
+        articleId: number;
+        quote: string;
+        note?: string | null;
+        color?: string;
+      }) => 101,
+    ),
+    getSetting: vi.fn(async (_key: string): Promise<string | null> => null),
+    exportHighlightsObsidian: vi.fn(
+      async (_vaultPath: string, _articleId?: number) => "/vault/notes.md",
+    ),
+    saveTextFile: vi.fn(async (..._args: unknown[]) => true),
     toastError: vi.fn(),
     reportError: vi.fn(),
   };
@@ -69,6 +82,17 @@ vi.mock("../api", async (importOriginal) => {
     listFeeds: h.listFeeds,
     listFolders: h.listFolders,
     listTags: h.listTags,
+    createHighlight: h.createHighlight,
+    getSetting: h.getSetting,
+    exportHighlightsObsidian: h.exportHighlightsObsidian,
+  };
+});
+
+vi.mock("../lib/save", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/save")>();
+  return {
+    ...actual,
+    saveTextFile: (...args: unknown[]) => h.saveTextFile(...args),
   };
 });
 
@@ -111,6 +135,10 @@ describe("AIChatPanel (Global)", () => {
     h.aiChatAbort.mockReset().mockResolvedValue(undefined);
     h.aiChatListSessions.mockReset().mockResolvedValue([]);
     h.getArticle.mockReset().mockResolvedValue(h.article);
+    h.createHighlight.mockReset().mockResolvedValue(101);
+    h.getSetting.mockReset().mockResolvedValue(null);
+    h.exportHighlightsObsidian.mockReset().mockResolvedValue("/vault/notes.md");
+    h.saveTextFile.mockReset().mockResolvedValue(true);
     h.toastError.mockReset();
     h.reportError.mockReset();
     useUi.setState({
@@ -1500,6 +1528,223 @@ describe("AIChatPanel (Global)", () => {
       ) as HTMLButtonElement;
       expect(promptDel.getAttribute("aria-label")).toContain("Alpha Summary");
       expect(promptDel.getAttribute("title")).toContain("Alpha Summary");
+    });
+  });
+
+  describe("message actions, multi-select curation, stop recovery & <think> folding", () => {
+    it("folds <think> reasoning and saves single Q&A note without <think> text", async () => {
+      h.aiGlobalChat.mockImplementation(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          onToken({
+            type: "delta",
+            data: "<think>secret chain of thought</think>\nCRDT avoids central conflicts.",
+          });
+          onToken({ type: "done" });
+          return Promise.resolve();
+        },
+      );
+
+      const prevRev = useUi.getState().highlightsRevision;
+      const { container } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("What is CRDT?", container);
+
+      await waitFor(() =>
+        expect(container.querySelector("details.ai-think-card")).not.toBeNull(),
+      );
+      expect(container.textContent).toContain("CRDT avoids central conflicts.");
+
+      const saveBtn = container.querySelector(
+        '.ai-msg-action-btn[aria-label="Save note"], .ai-msg-action-btn[aria-label="存笔记"], .ai-msg-action-btn[aria-label="ノート保存"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).not.toBeNull();
+      await act(async () => {
+        fireEvent.click(saveBtn);
+      });
+
+      await waitFor(() => expect(h.createHighlight).toHaveBeenCalledTimes(1));
+      const payload = h.createHighlight.mock.calls[0][0];
+      expect(payload.articleId).toBe(7);
+      expect(payload.quote).toContain("What is CRDT?");
+      expect(payload.note).toContain("CRDT avoids central conflicts.");
+      expect(payload.note).not.toContain("secret chain of thought");
+      expect(useUi.getState().highlightsRevision).toBe(prevRev + 1);
+    });
+
+    it("supports multi-select merge save, save each, and Obsidian export with fallback", async () => {
+      let turn = 0;
+      h.aiGlobalChat.mockImplementation(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          turn += 1;
+          onToken({ type: "delta", data: `Answer ${turn}` });
+          onToken({ type: "done" });
+          return Promise.resolve();
+        },
+      );
+
+      const { container } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("Question 1", container);
+      await waitFor(() => expect(container.textContent).toContain("Answer 1"));
+      await ask("Question 2", container);
+      await waitFor(() => expect(container.textContent).toContain("Answer 2"));
+
+      // Enter multi-select via first assistant message
+      const selectBtns = container.querySelectorAll<HTMLButtonElement>(
+        '.ai-msg-action-btn[aria-label="Select"], .ai-msg-action-btn[aria-label="多选"], .ai-msg-action-btn[aria-label="複数選択"]',
+      );
+      expect(selectBtns.length).toBe(2);
+      fireEvent.click(selectBtns[0]);
+
+      const checkboxes =
+        container.querySelectorAll<HTMLInputElement>(".ai-msg-checkbox");
+      expect(checkboxes.length).toBe(2);
+      expect(checkboxes[0].checked).toBe(true);
+      expect(checkboxes[1].checked).toBe(false);
+      fireEvent.click(checkboxes[1]);
+      expect(checkboxes[1].checked).toBe(true);
+
+      // Merge save -> 1 highlight containing both turns
+      const mergeBtn = container.querySelector(
+        ".ai-multiselect-btn.primary",
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(mergeBtn);
+      });
+      await waitFor(() => expect(h.createHighlight).toHaveBeenCalledTimes(1));
+      expect(h.createHighlight.mock.calls[0][0].note).toContain("Question 1");
+      expect(h.createHighlight.mock.calls[0][0].note).toContain("Question 2");
+
+      // Re-enter multi-select, select both, and save each -> 2 highlights
+      h.createHighlight.mockClear();
+      fireEvent.click(selectBtns[0]);
+      const boxes2 =
+        container.querySelectorAll<HTMLInputElement>(".ai-msg-checkbox");
+      fireEvent.click(boxes2[1]);
+      const eachBtn = container.querySelectorAll<HTMLButtonElement>(
+        ".ai-multiselect-btn",
+      )[1];
+      await act(async () => {
+        fireEvent.click(eachBtn);
+      });
+      await waitFor(() => expect(h.createHighlight).toHaveBeenCalledTimes(2));
+
+      // Re-enter multi-select and export to Obsidian (configured vault)
+      h.getSetting.mockResolvedValueOnce(
+        JSON.stringify({
+          builtins: { obsidian: { vaultPath: "/Users/me/Vault" } },
+        }),
+      );
+      fireEvent.click(selectBtns[0]);
+      const obsBtn = container.querySelectorAll<HTMLButtonElement>(
+        ".ai-multiselect-btn",
+      )[2];
+      await act(async () => {
+        fireEvent.click(obsBtn);
+      });
+      await waitFor(() =>
+        expect(h.exportHighlightsObsidian).toHaveBeenCalledTimes(1),
+      );
+      expect(h.exportHighlightsObsidian.mock.calls[0][0]).toBe(
+        "/Users/me/Vault",
+      );
+
+      // Without configured vault, falls back to saveTextFile without crashing
+      h.getSetting.mockResolvedValueOnce(null);
+      fireEvent.click(selectBtns[0]);
+      const obsBtn2 = container.querySelectorAll<HTMLButtonElement>(
+        ".ai-multiselect-btn",
+      )[2];
+      await act(async () => {
+        fireEvent.click(obsBtn2);
+      });
+      await waitFor(() => expect(h.saveTextFile).toHaveBeenCalledTimes(1));
+    });
+
+    it("preserves partial text on stop, offers re-edit and per-message retry", async () => {
+      let resolveStream!: () => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          onToken({ type: "delta", data: "Partial streamed text" });
+          return new Promise<void>((res) => {
+            resolveStream = res;
+          });
+        },
+      );
+
+      const { container } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("How does SQLite sync?", container);
+
+      const stopBtn = container.querySelector(
+        ".tb-btn.send.stop",
+      ) as HTMLButtonElement;
+      expect(stopBtn).not.toBeNull();
+      await act(async () => {
+        fireEvent.click(stopBtn);
+      });
+      resolveStream();
+
+      await waitFor(() =>
+        expect(container.querySelector(".ai-msg-stopped-badge")).not.toBeNull(),
+      );
+      expect(container.textContent).toContain("Partial streamed text");
+
+      // Re-edit fills draft textarea
+      const reeditBtn = container.querySelector(
+        '.ai-msg-action-btn[aria-label="Edit prompt"], .ai-msg-action-btn[aria-label="放回编辑"], .ai-msg-action-btn[aria-label="再編集"]',
+      ) as HTMLButtonElement;
+      expect(reeditBtn).not.toBeNull();
+      fireEvent.click(reeditBtn);
+      const box = container.querySelector("textarea") as HTMLTextAreaElement;
+      expect(box.value).toBe("How does SQLite sync?");
+
+      // Message-level retry re-runs that turn
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          onToken({ type: "delta", data: "Fresh retried answer" });
+          onToken({ type: "done" });
+          return Promise.resolve();
+        },
+      );
+      const retryBtn = container.querySelector(
+        '.ai-msg-action-btn[aria-label="Retry"], .ai-msg-action-btn[aria-label="重新回答"], .ai-msg-action-btn[aria-label="再回答"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(retryBtn);
+      });
+      await waitFor(() =>
+        expect(container.textContent).toContain("Fresh retried answer"),
+      );
+      expect(container.querySelector(".ai-msg-stopped-badge")).toBeNull();
     });
   });
 });

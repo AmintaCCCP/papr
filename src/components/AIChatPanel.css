@@ -347,3 +347,268 @@
   border-color: var(--accent);
   color: var(--accent-ink);
 }
+
+/* Message-level note curation, multi-select, stopped indicator, and <think> card */
+
+.ai-chat-msg.assistant.is-selectable {
+  border-radius: var(--radius-md);
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ai-chat-msg.assistant.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.ai-msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ai-msg-checkbox {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ai-msg-checkbox:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ai-msg-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-msg-stopped-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--chip-bg);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ai-msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 4px;
+}
+
+.ai-msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--target-min);
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ai-msg-action-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.ai-msg-action-btn.is-active,
+.ai-msg-action-btn.is-accent {
+  color: var(--accent-ink);
+}
+
+.ai-msg-action-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.ai-msg-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ai-msg-action-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.ai-multiselect-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--hair);
+  background: var(--panel-2);
+  flex-shrink: 0;
+}
+
+.ai-multiselect-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-multiselect-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.ai-multiselect-btn {
+  min-height: var(--target-min);
+  padding: 3px 9px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ai-multiselect-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.ai-multiselect-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.ai-multiselect-btn.primary:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.ai-multiselect-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ai-multiselect-btn:focus-visible,
+.ai-multiselect-cancel:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.ai-multiselect-cancel {
+  min-height: var(--target-min);
+  padding: 3px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ai-multiselect-cancel:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+/* Collapsible <think> reasoning card */
+.ai-prose .ai-think-card {
+  margin: 0 0 10px;
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.ai-prose .ai-think-card > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ai-prose .ai-think-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ai-prose .ai-think-card > summary::after {
+  content: "▸";
+  font-size: 11px;
+  color: var(--muted-2);
+  transition: transform var(--transition-fast);
+}
+
+.ai-prose .ai-think-card[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.ai-prose .ai-think-card > summary:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.ai-prose .ai-think-card > summary:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.ai-prose .ai-think-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--hair);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.ai-prose .ai-think-body > :first-child {
+  margin-top: 0;
+}
+
+.ai-prose .ai-think-body > :last-child {
+  margin-bottom: 0;
+}

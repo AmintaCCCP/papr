@@ -5,15 +5,24 @@ import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
+import { getPlayerControlsCopy } from "../lib/playerControlsI18n";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
 import {
   dispatchOpenSettings,
   requestSettingsScrollTarget,
 } from "../lib/settingsNav";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
-import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
+import {
+  type AudioTrack,
+  MAX_PLAYBACK_RATE,
+  MIN_PLAYBACK_RATE,
+  PLAYBACK_RATE_STEP,
+  PLAYBACK_RATES,
+  usePlayer,
+} from "../player";
 import { useUi } from "../store";
 import Icon from "./Icon";
+import "./PlayerBarControls.css";
 
 /** m:ss for a seconds value, or h:mm:ss past an hour (podcasts run long);
  *  "–:––" while the duration is unknown. */
@@ -41,10 +50,13 @@ function isTauriRuntime(): boolean {
  * other articles. Renders nothing until a track is loaded.
  */
 export default function PlayerBar() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const ctrlCopy = getPlayerControlsCopy(i18n.language);
   const track = usePlayer((s) => s.track);
   const playing = usePlayer((s) => s.playing);
   const rate = usePlayer((s) => s.rate);
+  const volume = usePlayer((s) => s.volume);
+  const muted = usePlayer((s) => s.muted);
   const seekTarget = usePlayer((s) => s.seekTarget);
   const seekRevision = usePlayer((s) => s.seekRevision);
   const queue = usePlayer((s) => s.queue);
@@ -56,6 +68,8 @@ export default function PlayerBar() {
   const setPlaying = usePlayer((s) => s.setPlaying);
   const toggle = usePlayer((s) => s.toggle);
   const setRate = usePlayer((s) => s.setRate);
+  const setVolume = usePlayer((s) => s.setVolume);
+  const toggleMuted = usePlayer((s) => s.toggleMuted);
   const setCurrentTime = usePlayer((s) => s.setCurrentTime);
   const setStoreDuration = usePlayer((s) => s.setDuration);
   const clearSeekTarget = usePlayer((s) => s.clearSeekTarget);
@@ -91,7 +105,7 @@ export default function PlayerBar() {
   const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
   const [openMenu, setOpenMenu] = useState<
-    "queue" | "sleep" | "chapters" | null
+    "queue" | "sleep" | "chapters" | "speed" | null
   >(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
     null,
@@ -307,8 +321,11 @@ export default function PlayerBar() {
       loadingRef.current = true;
       el.src = resolvedUrl;
       el.load();
-      el.defaultPlaybackRate = usePlayer.getState().rate;
-      el.playbackRate = usePlayer.getState().rate;
+      const playerState = usePlayer.getState();
+      el.defaultPlaybackRate = playerState.rate;
+      el.playbackRate = playerState.rate;
+      el.volume = playerState.volume;
+      el.muted = playerState.muted;
       if (notifyEffect) {
         setSourceReadyRev((r) => r + 1);
       }
@@ -430,6 +447,61 @@ export default function PlayerBar() {
       cloudEl.playbackRate = rate;
     }
   }, [rate, audioSrc]);
+
+  // Keep podcast and Cloud TTS <audio> elements' volume & muted state in sync.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc re-applies volume/muted whenever a new audio src loads
+  useEffect(() => {
+    const el = audioRef.current;
+    if (el) {
+      el.volume = volume;
+      el.muted = muted;
+    }
+    const cloudEl = cloudAudioRef.current;
+    if (cloudEl) {
+      cloudEl.volume = volume;
+      cloudEl.muted = muted;
+    }
+  }, [volume, muted, audioSrc]);
+
+  // Debounce volume changes during active OS Web Speech slider drags (~150ms)
+  // while applying mute toggles and non-speaking updates immediately.
+  const [ttsVolume, setTtsVolume] = useState(() => (muted ? 0 : volume));
+  const ttsVolumeTimerRef = useRef<number | null>(null);
+  const prevMutedRef = useRef(muted);
+  useEffect(() => {
+    if (ttsVolumeTimerRef.current !== null) {
+      window.clearTimeout(ttsVolumeTimerRef.current);
+      ttsVolumeTimerRef.current = null;
+    }
+    const next = muted ? 0 : volume;
+    if (
+      prevMutedRef.current !== muted ||
+      !(isTts && ttsEngine === "os" && playing)
+    ) {
+      prevMutedRef.current = muted;
+      setTtsVolume(next);
+      return;
+    }
+    ttsVolumeTimerRef.current = window.setTimeout(() => {
+      ttsVolumeTimerRef.current = null;
+      setTtsVolume(next);
+    }, 150);
+    return () => {
+      if (ttsVolumeTimerRef.current !== null) {
+        window.clearTimeout(ttsVolumeTimerRef.current);
+        ttsVolumeTimerRef.current = null;
+      }
+    };
+  }, [volume, muted, isTts, ttsEngine, playing]);
+
+  const flushTtsVolume = useCallback(() => {
+    if (ttsVolumeTimerRef.current !== null) {
+      window.clearTimeout(ttsVolumeTimerRef.current);
+      ttsVolumeTimerRef.current = null;
+    }
+    const state = usePlayer.getState();
+    setTtsVolume(state.muted ? 0 : state.volume);
+  }, []);
 
   // Sleep timer countdown ticker.
   useEffect(() => {
@@ -621,9 +693,11 @@ export default function PlayerBar() {
         }
         cloudBlobUrlRef.current = blobUrl;
         el.src = blobUrl;
-        const curRate = usePlayer.getState().rate;
-        el.defaultPlaybackRate = curRate;
-        el.playbackRate = curRate;
+        const playerState = usePlayer.getState();
+        el.defaultPlaybackRate = playerState.rate;
+        el.playbackRate = playerState.rate;
+        el.volume = playerState.volume;
+        el.muted = playerState.muted;
 
         // Prefetch the next sentence in the background while the current one plays.
         const nextSentence = track.sentences[sentenceIndex + 1];
@@ -716,6 +790,7 @@ export default function PlayerBar() {
 
     const utterance = new SpeechSynthesisUtterance(sentence);
     utterance.rate = rate;
+    utterance.volume = ttsVolume;
     const voice = resolveVoice(voices, voiceUri, track.lang);
     if (voice) {
       utterance.voice = voice;
@@ -778,6 +853,7 @@ export default function PlayerBar() {
     sentenceIndex,
     ttsRevision,
     rate,
+    ttsVolume,
     voiceUri,
     voices,
     voicesReady,
@@ -810,9 +886,8 @@ export default function PlayerBar() {
     seek(
       Math.min(seekMax || Number.POSITIVE_INFINITY, Math.max(0, time + delta)),
     );
-  const cycleRate = () => {
-    const i = PLAYBACK_RATES.indexOf(rate as (typeof PLAYBACK_RATES)[number]);
-    setRate(PLAYBACK_RATES[(i + 1) % PLAYBACK_RATES.length]);
+  const stepRate = (delta: number) => {
+    setRate(rate + delta);
   };
 
   const totalSentences = isTts ? track.sentences.length : 0;
@@ -910,6 +985,8 @@ export default function PlayerBar() {
           setDuration(dur);
           setStoreDuration(dur);
           e.currentTarget.playbackRate = rate;
+          e.currentTarget.volume = volume;
+          e.currentTarget.muted = muted;
 
           if (isAudio && track) {
             const pendingSeek = usePlayer.getState().seekTarget;
@@ -1098,8 +1175,11 @@ export default function PlayerBar() {
             setFailed(false);
             el.src = audioSrc;
             el.load();
-            el.defaultPlaybackRate = usePlayer.getState().rate;
-            el.playbackRate = usePlayer.getState().rate;
+            const playerState = usePlayer.getState();
+            el.defaultPlaybackRate = playerState.rate;
+            el.playbackRate = playerState.rate;
+            el.volume = playerState.volume;
+            el.muted = playerState.muted;
             setSourceReadyRev((r) => r + 1);
             return;
           }
@@ -1391,50 +1471,48 @@ export default function PlayerBar() {
         </div>
       )}
 
-      {isAudio && (
-        <div className="player-popover-wrap">
-          <button
-            type="button"
-            className={`player-btn player-pill-btn${sleepTimer ? " active" : ""}`}
-            onClick={() =>
-              setOpenMenu((prev) => (prev === "sleep" ? null : "sleep"))
-            }
-            title={t("player.sleepTimer")}
+      <div className="player-popover-wrap">
+        <button
+          type="button"
+          className={`player-btn player-pill-btn${sleepTimer ? " active" : ""}`}
+          onClick={() =>
+            setOpenMenu((prev) => (prev === "sleep" ? null : "sleep"))
+          }
+          title={t("player.sleepTimer")}
+          aria-label={t("player.sleepTimer")}
+          aria-expanded={openMenu === "sleep"}
+        >
+          <Icon name="clock" size={14} />
+          {sleepLabel && <span className="player-pill-text">{sleepLabel}</span>}
+        </button>
+        {openMenu === "sleep" && (
+          <div
+            ref={popoverRef}
+            className="player-popover player-sleep-popover"
+            role="menu"
             aria-label={t("player.sleepTimer")}
-            aria-expanded={openMenu === "sleep"}
+            tabIndex={-1}
+            data-papr-overlay="popover"
           >
-            <Icon name="clock" size={14} />
-            {sleepLabel && (
-              <span className="player-pill-text">{sleepLabel}</span>
-            )}
-          </button>
-          {openMenu === "sleep" && (
-            <div
-              ref={popoverRef}
-              className="player-popover player-sleep-popover"
-              role="menu"
-              aria-label={t("player.sleepTimer")}
-              tabIndex={-1}
-              data-papr-overlay="popover"
-            >
-              <div className="player-popover-header">
-                <span>{t("player.sleepTimer")}</span>
-              </div>
-              <div className="player-sleep-options">
-                {SLEEP_PRESETS_MIN.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    role="menuitem"
-                    className="player-sleep-option"
-                    onClick={() => {
-                      setSleepTimerMinutes(m);
-                      setOpenMenu(null);
-                    }}
-                  >
-                    {t("player.sleepMinutes", { minutes: m })}
-                  </button>
-                ))}
+            <div className="player-popover-header">
+              <span>{t("player.sleepTimer")}</span>
+            </div>
+            <div className="player-sleep-options">
+              {SLEEP_PRESETS_MIN.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="menuitem"
+                  className="player-sleep-option"
+                  onClick={() => {
+                    setSleepTimerMinutes(m);
+                    setOpenMenu(null);
+                  }}
+                >
+                  {t("player.sleepMinutes", { minutes: m })}
+                </button>
+              ))}
+              {isAudio && (
                 <button
                   type="button"
                   role="menuitem"
@@ -1446,24 +1524,24 @@ export default function PlayerBar() {
                 >
                   {t("player.sleepEndOfEpisode")}
                 </button>
-                {sleepTimer && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="player-sleep-option danger"
-                    onClick={() => {
-                      clearSleepTimer();
-                      setOpenMenu(null);
-                    }}
-                  >
-                    {t("player.sleepCancel")}
-                  </button>
-                )}
-              </div>
+              )}
+              {sleepTimer && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="player-sleep-option danger"
+                  onClick={() => {
+                    clearSleepTimer();
+                    setOpenMenu(null);
+                  }}
+                >
+                  {t("player.sleepCancel")}
+                </button>
+              )}
             </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
+      </div>
 
       {isAudio && (
         <div className="player-popover-wrap">
@@ -1565,15 +1643,133 @@ export default function PlayerBar() {
         </div>
       )}
 
-      <button
-        type="button"
-        className="player-btn rate"
-        onClick={cycleRate}
-        title={t("player.speed")}
-        aria-label={t("player.speedValue", { rate })}
-      >
-        {rate}×
-      </button>
+      <div className="player-volume-group">
+        <button
+          type="button"
+          className={`player-btn player-volume-btn${muted || volume === 0 ? " is-muted" : ""}`}
+          onClick={toggleMuted}
+          title={muted ? ctrlCopy.unmute : ctrlCopy.mute}
+          aria-label={muted ? ctrlCopy.unmute : ctrlCopy.mute}
+          aria-pressed={muted}
+        >
+          <Icon name={muted || volume === 0 ? "mute" : "volume"} size={14} />
+        </button>
+        <input
+          type="range"
+          className="player-volume-slider"
+          min={0}
+          max={1}
+          step={0.01}
+          value={muted ? 0 : volume}
+          onChange={(e) => {
+            const next = Number.parseFloat(e.currentTarget.value);
+            if (Number.isFinite(next)) {
+              setVolume(next);
+            }
+          }}
+          onPointerUp={flushTtsVolume}
+          onMouseUp={flushTtsVolume}
+          onKeyUp={flushTtsVolume}
+          onBlur={flushTtsVolume}
+          aria-label={ctrlCopy.volumeSlider}
+          aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
+        />
+      </div>
+
+      <div className="player-popover-wrap">
+        <button
+          type="button"
+          className={`player-btn rate${openMenu === "speed" ? " active" : ""}`}
+          onClick={() =>
+            setOpenMenu((prev) => (prev === "speed" ? null : "speed"))
+          }
+          title={t("player.speed")}
+          aria-label={t("player.speedValue", { rate })}
+          aria-expanded={openMenu === "speed"}
+        >
+          {rate}×
+        </button>
+        {openMenu === "speed" && (
+          <div
+            ref={popoverRef}
+            className="player-popover player-speed-popover"
+            role="dialog"
+            aria-label={ctrlCopy.speedTitle}
+            tabIndex={-1}
+            data-papr-overlay="popover"
+          >
+            <div className="player-popover-header">
+              <span>{ctrlCopy.speedTitle}</span>
+              <button
+                type="button"
+                className="player-speed-header-reset"
+                disabled={rate === 1}
+                onClick={() => setRate(1)}
+                title={ctrlCopy.speedReset}
+                aria-label={ctrlCopy.speedReset}
+              >
+                {ctrlCopy.speedReset}
+              </button>
+            </div>
+            <div className="player-speed-grid">
+              {PLAYBACK_RATES.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`player-speed-preset${rate === preset ? " active" : ""}`}
+                  aria-pressed={rate === preset}
+                  onClick={() => setRate(preset)}
+                  title={`${preset}×`}
+                  aria-label={`${preset}×`}
+                >
+                  {preset}×
+                </button>
+              ))}
+            </div>
+            <div className="player-speed-fine">
+              <div className="player-speed-stepper">
+                <button
+                  type="button"
+                  className="player-speed-step-btn"
+                  disabled={rate <= MIN_PLAYBACK_RATE}
+                  onClick={() => stepRate(-PLAYBACK_RATE_STEP)}
+                  title={ctrlCopy.speedDecrease}
+                  aria-label={ctrlCopy.speedDecrease}
+                >
+                  -0.05×
+                </button>
+                <span className="player-speed-readout">{rate}×</span>
+                <button
+                  type="button"
+                  className="player-speed-step-btn"
+                  disabled={rate >= MAX_PLAYBACK_RATE}
+                  onClick={() => stepRate(PLAYBACK_RATE_STEP)}
+                  title={ctrlCopy.speedIncrease}
+                  aria-label={ctrlCopy.speedIncrease}
+                >
+                  +0.05×
+                </button>
+              </div>
+              <input
+                type="range"
+                className="player-speed-slider"
+                min={MIN_PLAYBACK_RATE}
+                max={MAX_PLAYBACK_RATE}
+                step={PLAYBACK_RATE_STEP}
+                value={rate}
+                onChange={(e) => {
+                  const next = Number.parseFloat(e.currentTarget.value);
+                  if (Number.isFinite(next)) {
+                    setRate(next);
+                  }
+                }}
+                aria-label={ctrlCopy.speedSlider}
+                aria-valuetext={`${rate}×`}
+              />
+            </div>
+          </div>
+        )}
+      </div>
       <button
         type="button"
         className="player-btn"
