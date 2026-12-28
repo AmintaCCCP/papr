@@ -13,6 +13,99 @@ import type {
 
 const MAX_OPML_FOLDER_DEPTH = 16;
 
+/** Source types excluded from OPML export, mirroring `db::NON_HTTP_SOURCE_TYPES`. */
+const NON_EXPORTABLE_SOURCE_TYPES = new Set<Feed["sourceType"]>([
+  "newsletter",
+  "x",
+  "xiaohongshu",
+  "kuaishou",
+  "rsshub",
+  "html_selector",
+  "custom_script",
+  "ai_dedup",
+  "local_document",
+  "web_clip",
+]);
+
+/** True when a feed is a plain HTTP(S) subscription that OPML export includes. */
+export function isExportableFeed(
+  feed: Pick<Feed, "sourceType" | "feedUrl">,
+): boolean {
+  return (
+    !NON_EXPORTABLE_SOURCE_TYPES.has(feed.sourceType) &&
+    feed.feedUrl.trim().length > 0
+  );
+}
+
+/** Mirrors `net_guard::validate_public_url` for the Web preview fallback. */
+export function isPublicFeedUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || !host.includes(".")) return false;
+  if (
+    host === "localhost" ||
+    host === "localhost6" ||
+    host === "ip6-localhost" ||
+    host === "ip6-loopback" ||
+    host === "metadata" ||
+    host === "metadata.goog" ||
+    host === "instance-data" ||
+    [
+      ".localhost",
+      ".localhost6",
+      ".local",
+      ".internal",
+      ".localdomain",
+      ".home.arpa",
+      ".metadata",
+      ".metadata.goog",
+      ".instance-data",
+      ".svc",
+    ].some((suffix) => host.endsWith(suffix))
+  ) {
+    return false;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const octets = ipv4.slice(1).map(Number);
+    if (octets.some((o) => o > 255)) return false;
+    const [a, b] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      a >= 224
+    ) {
+      return false;
+    }
+  }
+  if (host.startsWith("[")) {
+    if (
+      host === "[::1]" ||
+      host === "[::]" ||
+      host.startsWith("[fc") ||
+      host.startsWith("[fd") ||
+      host.startsWith("[fe80")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function hasTauriRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -109,6 +202,11 @@ export function parseOpmlPreviewClient(
 
       if (rawXmlUrl) {
         const normalizedUrl = normalizeFeedUrl(rawXmlUrl);
+        if (!isPublicFeedUrl(rawXmlUrl)) {
+          // Feed outlines never extend the folder path: keep walking children.
+          if (child.children.length > 0) walk(child, folderPath);
+          continue;
+        }
         if (normalizedUrl && !seen.has(normalizedUrl)) {
           seen.add(normalizedUrl);
           const alreadySubscribed = existingSet.has(normalizedUrl);
@@ -202,7 +300,7 @@ export function buildOpmlClient(
 
   const feedsByFolder = new Map<number | null, Feed[]>();
   for (const feed of feeds) {
-    if (!selected.has(feed.id)) continue;
+    if (!selected.has(feed.id) || !isExportableFeed(feed)) continue;
     const url = feed.feedUrl.trim();
     if (!url) continue;
     const folderKey =

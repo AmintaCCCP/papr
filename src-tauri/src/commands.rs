@@ -4358,6 +4358,12 @@ pub async fn import_opml_selected(
                     if url.is_empty() {
                         continue;
                     }
+                    // Re-validate every selected URL at the command boundary:
+                    // preview data comes from the frontend and must not bypass
+                    // the same SSRF guard applied by `import_opml`.
+                    if papr_core::net_guard::validate_public_url(url).is_err() {
+                        continue;
+                    }
                     let norm = opml::normalize_feed_url(url);
                     if norm.is_empty() || !existing.insert(norm) {
                         continue;
@@ -4370,6 +4376,7 @@ pub async fn import_opml_selected(
                         .into_iter()
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
+                        .take(papr_core::db::MAX_FOLDER_DEPTH)
                         .collect();
                     let folder_id = db::folder_id_by_path(&tx, &clean_path)?;
                     let source_type = parse::detect_source_type(url);
@@ -4410,10 +4417,9 @@ pub async fn export_opml_selected(
         .db
         .read(|conn| {
             let folders = db::list_folders(conn)?;
-            let feeds: Vec<(i64, String, String, Option<i64>)> = db::list_feeds(conn)?
+            let feeds: Vec<db::NestedExportFeedRow> = db::feeds_for_nested_export_with_ids(conn)?
                 .into_iter()
-                .filter(|f| !f.feed_url.trim().is_empty())
-                .map(|f| (f.id, f.title, f.feed_url, f.folder_id))
+                .filter(|(_, _, url, _)| !url.trim().is_empty())
                 .collect();
             AppResult::Ok((folders, feeds))
         })

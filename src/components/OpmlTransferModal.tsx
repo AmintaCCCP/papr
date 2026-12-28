@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { isExportableFeed } from "../lib/opml";
 import { registerOverlayEscape } from "../lib/overlay";
 import type { Feed, Folder, OpmlImportSelection, OpmlPreview } from "../types";
 import Icon from "./Icon";
@@ -213,7 +214,7 @@ export default function OpmlTransferModal({
       }
     }
 
-    const exportableFeeds = feeds.filter((f) => f.feedUrl.trim().length > 0);
+    const exportableFeeds = feeds.filter((f) => isExportableFeed(f));
     for (const feed of exportableFeeds) {
       const label = buildFolderPathLabel(feed.folderId, folderById);
       if (!grouped.has(label)) {
@@ -498,8 +499,8 @@ export default function OpmlTransferModal({
                 normalizedQuery.length > 0 || expandedGroups.has(group.key);
               const countText =
                 mode === "import"
-                  ? copy.folderNewCount(checkedInGroup, group.items.length)
-                  : copy.folderExportCount(checkedInGroup, group.items.length);
+                  ? copy.folderNewCount(checkedInGroup, selectable.length)
+                  : copy.folderExportCount(checkedInGroup, selectable.length);
 
               return (
                 <div key={group.key} className="opml-folder-group">

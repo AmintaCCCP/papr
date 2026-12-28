@@ -517,6 +517,11 @@ pub fn parse_opml_preview(content: &str, existing_urls: &[String]) -> AppResult<
         if trimmed_url.is_empty() {
             continue;
         }
+        // Match `parse()`: never surface local/internal/metadata or non-HTTP
+        // URLs that the importer would refuse to store or fetch.
+        if crate::net_guard::validate_public_url(trimmed_url).is_err() {
+            continue;
+        }
         let normalized_url = normalize_feed_url(trimmed_url);
         if normalized_url.is_empty() || !seen.insert(normalized_url.clone()) {
             continue;
@@ -1110,6 +1115,26 @@ mod tests {
         assert!(preview.groups[0].items[1].already_subscribed);
         assert_eq!(preview.groups[1].name.as_deref(), Some("独立博客"));
         assert!(preview.groups[2].name.is_none());
+    }
+
+    #[test]
+    fn parse_opml_preview_filters_non_public_and_unsupported_urls() {
+        use super::parse_opml_preview;
+
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline text="Local" xmlUrl="http://localhost:8080/feed"/>
+            <outline text="Private" xmlUrl="http://192.168.1.10/rss"/>
+            <outline text="File" xmlUrl="file:///etc/passwd"/>
+            <outline text="Public" xmlUrl="https://public.example/feed"/>
+        </body></opml>"#;
+
+        let preview = parse_opml_preview(xml, &[]).expect("preview");
+        assert_eq!(preview.total_feeds, 1);
+        assert_eq!(preview.groups.len(), 1);
+        assert_eq!(
+            preview.groups[0].items[0].xml_url,
+            "https://public.example/feed"
+        );
     }
 
     #[test]

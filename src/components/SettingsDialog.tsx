@@ -51,6 +51,7 @@ import {
   exportSelectedOpmlXml,
   importOpmlFile,
   importSelectedOpmlFeeds,
+  isExportableFeed,
   previewOpmlContent,
 } from "../lib/opml";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -2931,7 +2932,7 @@ function SubscriptionsSection({
 
   const openExportOpml = () => {
     if (exportingOpmlRef.current || importingOpmlRef.current) return;
-    const hasExportable = feeds.some((f) => f.feedUrl.trim().length > 0);
+    const hasExportable = feeds.some((f) => isExportableFeed(f));
     if (!hasExportable) {
       void exportOpmlDirect();
       return;

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import {
   buildOpmlClient,
+  isExportableFeed,
+  isPublicFeedUrl,
   normalizeFeedUrl,
   parseOpmlPreviewClient,
 } from "../lib/opml";
@@ -262,5 +264,28 @@ describe("OpmlTransferModal", () => {
     expect(preview.totalFeeds).toBe(2);
     expect(preview.alreadySubscribedCount).toBe(1);
     expect(preview.newFeedsCount).toBe(1);
+
+    // Web fallback filters the same unsafe URLs as the Rust importer.
+    expect(isPublicFeedUrl("http://localhost:8080/feed")).toBe(false);
+    expect(isPublicFeedUrl("http://192.168.1.10/rss")).toBe(false);
+    expect(isPublicFeedUrl("file:///etc/passwd")).toBe(false);
+    expect(isPublicFeedUrl("https://public.example/feed")).toBe(true);
+    const filtered = parseOpmlPreviewClient(
+      `<opml version="2.0"><head/><body>
+        <outline text="Local" xmlUrl="http://127.0.0.1/rss"/>
+        <outline text="Public" xmlUrl="https://public.example/feed"/>
+      </body></opml>`,
+    );
+    expect(filtered.totalFeeds).toBe(1);
+
+    // Non-HTTP sources stay out of export and the export picker.
+    const localDoc = {
+      ...makeFeed(99, "Local Doc", "papr-internal://local-library/doc", null),
+      sourceType: "local_document" as const,
+    };
+    expect(isExportableFeed(localDoc)).toBe(false);
+    expect(
+      buildOpmlClient(SAMPLE_FOLDERS, [...SAMPLE_FEEDS, localDoc], [10, 99]),
+    ).not.toContain("papr-internal://local-library/doc");
   });
 });
