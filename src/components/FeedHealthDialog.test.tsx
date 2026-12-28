@@ -10,6 +10,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
+import {
+  classifyFeedError,
+  countErrorCategories,
+  getFeedErrorDiagnostic,
+} from "../lib/feedHealthDiagnostics";
 import { useToasts } from "../toast";
 import type { FeedHealthItem, FeedHealthSummary, Folder } from "../types";
 
@@ -571,5 +576,154 @@ describe("FeedHealthDialog", () => {
     fireEvent.click(btn60);
     expect(btn30.getAttribute("aria-pressed")).toBe("false");
     expect(btn60.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("classifies all 6 feed error categories accurately and returns bilingual diagnostics", () => {
+    expect(classifyFeedError("HTTP 404 Not Found")).toBe("not_found");
+    expect(classifyFeedError("HTTP 410 Gone")).toBe("not_found");
+    expect(classifyFeedError("HTTP 429 Too Many Requests")).toBe(
+      "rate_limited",
+    );
+    expect(classifyFeedError("403 Forbidden by Cloudflare")).toBe(
+      "rate_limited",
+    );
+    expect(classifyFeedError("request timed out")).toBe("timeout_network");
+    expect(classifyFeedError("dns error: failed to lookup address")).toBe(
+      "timeout_network",
+    );
+    expect(classifyFeedError("connection reset by peer")).toBe(
+      "timeout_network",
+    );
+    expect(classifyFeedError("XML parse error: unexpected token")).toBe(
+      "parse_error",
+    );
+    expect(classifyFeedError("error decoding response body")).toBe(
+      "parse_error",
+    );
+    expect(classifyFeedError("TLS handshake failed: expired certificate")).toBe(
+      "tls_ssl",
+    );
+    expect(classifyFeedError("HTTP 502 Bad Gateway")).toBe("other");
+    expect(classifyFeedError(null, "tls_error")).toBe("tls_ssl");
+
+    const counts = countErrorCategories([
+      { fetchError: "HTTP 404" },
+      { fetchError: "HTTP 429" },
+      { fetchError: "dns error" },
+      { fetchError: "XML parse error" },
+      { fetchError: "SSL certificate expired" },
+      { fetchError: "unknown error" },
+    ]);
+    expect(counts).toEqual({
+      not_found: 1,
+      rate_limited: 1,
+      timeout_network: 1,
+      parse_error: 1,
+      tls_ssl: 1,
+      other: 1,
+    });
+
+    const zhNotFound = getFeedErrorDiagnostic("not_found", "zh-CN");
+    expect(zhNotFound.severity).toBe("permanent");
+    expect(zhNotFound.advice).toContain("取消订阅");
+
+    const enRateLimited = getFeedErrorDiagnostic("rate_limited", "en");
+    expect(enRateLimited.severity).toBe("transient");
+    expect(enRateLimited.advice).toMatch(/retry/i);
+  });
+
+  it("renders error category filter chips, plain-language advice, collapsible raw errors, and scopes bulk unsubscribe to filtered items", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    h.bulkDeleteFeeds.mockResolvedValue(1);
+    const items: FeedHealthItem[] = [
+      makeItem({
+        id: 101,
+        title: "Dead Feed 404",
+        lastErrorClass: "not_found",
+        fetchError: "HTTP 404 Not Found",
+        categories: ["failing"],
+      }),
+      makeItem({
+        id: 102,
+        title: "Throttled Feed 429",
+        lastErrorClass: "rate_limited",
+        fetchError: "HTTP 429 Too Many Requests",
+        categories: ["failing"],
+      }),
+      makeItem({
+        id: 103,
+        title: "Malformed XML Feed",
+        lastErrorClass: "parse_error",
+        fetchError: "XML parse error: invalid root",
+        categories: ["failing"],
+      }),
+    ];
+    h.getFeedHealthSummary.mockResolvedValue(
+      makeSummary({
+        totalFeeds: 3,
+        counts: {
+          failing: 3,
+          lagging: 0,
+          dormant: 0,
+          highNoise: 0,
+          autoPaused: 0,
+        },
+        items,
+      }),
+    );
+
+    const { container, findByText, queryByText, getByLabelText, getByRole } =
+      renderDialog();
+    await findByText("Dead Feed 404");
+
+    // Only present categories + All chip are rendered
+    expect(
+      container.querySelector('[data-error-filter="all"]')?.textContent,
+    ).toContain("(3)");
+    expect(
+      container.querySelector('[data-error-filter="not_found"]')?.textContent,
+    ).toContain("(1)");
+    expect(
+      container.querySelector('[data-error-filter="rate_limited"]')
+        ?.textContent,
+    ).toContain("(1)");
+    expect(
+      container.querySelector('[data-error-filter="parse_error"]')?.textContent,
+    ).toContain("(1)");
+    expect(container.querySelector('[data-error-filter="tls_ssl"]')).toBeNull();
+
+    // Plain-language advice is visible; raw error is collapsed by default
+    expect(container.querySelector(".feed-health-advice")).toBeTruthy();
+    expect(container.querySelector(".feed-health-raw-detail")).toBeNull();
+
+    // Expand raw error for the first row
+    const rawToggles = container.querySelectorAll<HTMLButtonElement>(
+      ".feed-health-raw-toggle",
+    );
+    expect(rawToggles.length).toBe(3);
+    fireEvent.click(rawToggles[0]);
+    expect(rawToggles[0].getAttribute("aria-expanded")).toBe("true");
+    expect(
+      container.querySelector(".feed-health-raw-detail")?.textContent,
+    ).toContain("404");
+
+    // Filter to Broken 404/410 only
+    const notFoundChip = container.querySelector<HTMLButtonElement>(
+      '[data-error-filter="not_found"]',
+    )!;
+    fireEvent.click(notFoundChip);
+    expect(notFoundChip.getAttribute("aria-pressed")).toBe("true");
+    expect(queryByText("Dead Feed 404")).toBeTruthy();
+    expect(queryByText("Throttled Feed 429")).toBeNull();
+    expect(queryByText("Malformed XML Feed")).toBeNull();
+
+    // Select all within filtered view and bulk unsubscribe -> only deletes feed 101, preserving 429 & parse_error feeds
+    fireEvent.click(getByLabelText("Select all"));
+    fireEvent.click(getByRole("button", { name: /Unsubscribe/i }));
+
+    await act(async () => {
+      vi.advanceTimersByTime(6500);
+    });
+    await waitFor(() => expect(h.bulkDeleteFeeds).toHaveBeenCalledWith([101]));
   });
 });

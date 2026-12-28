@@ -29,6 +29,10 @@ import {
 import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
 import { isSavedViewIcon } from "../lib/savedViewIcons";
+import {
+  filterSidebarFoldersAndFeeds,
+  getSidebarFilterCopy,
+} from "../lib/sidebarFilterI18n";
 import { TAG_PALETTE, tagColor } from "../lib/tagColors";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
@@ -43,6 +47,7 @@ import type {
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
+import "./SidebarFilterControls.css";
 
 const PromptDialog = lazy(() => import("./PromptDialog"));
 const SavedViewDialog = lazy(() => import("./SavedViewDialog"));
@@ -141,7 +146,7 @@ function Sidebar({
   refreshing,
   onToast,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions();
   const query = useUi((s) => s.query);
@@ -215,6 +220,19 @@ function Sidebar({
   useEffect(() => {
     localStorage.setItem("collapsedFolders", JSON.stringify(collapsed));
   }, [collapsed]);
+
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [feedQuery, setFeedQuery] = useState("");
+  const filterInputRef = useRef<HTMLInputElement>(null);
+  const filterCopy = useMemo(
+    () => getSidebarFilterCopy(i18n.language),
+    [i18n.language],
+  );
+  useEffect(() => {
+    if (filterOpen) {
+      filterInputRef.current?.focus();
+    }
+  }, [filterOpen]);
 
   const [menu, setMenu] = useState<Menu | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
@@ -372,10 +390,49 @@ function Sidebar({
     !briefingOpen && !highlightsOpen && query.kind === "folder"
       ? query.value
       : null;
-  const visibleFeeds = useMemo(() => {
+  const unreadFilteredFeeds = useMemo(() => {
     if (!unreadOnly || isDraggingAny) return allFeeds;
     return allFeeds.filter((f) => f.unreadCount > 0 || f.id === activeFeedId);
   }, [allFeeds, unreadOnly, isDraggingAny, activeFeedId]);
+
+  const sidebarFilter = useMemo(
+    () =>
+      filterSidebarFoldersAndFeeds(
+        allFolders,
+        folderTree,
+        unreadFilteredFeeds,
+        feedQuery,
+      ),
+    [allFolders, folderTree, unreadFilteredFeeds, feedQuery],
+  );
+  const isFeedFilterActive = sidebarFilter.active;
+  const visibleFeeds = sidebarFilter.filteredFeeds;
+  const visibleFolderIds = sidebarFilter.visibleFolderIds;
+
+  const allGroupsCollapsed =
+    allFolders.length > 0 && allFolders.every((f) => Boolean(collapsed[f.id]));
+
+  const toggleAllGroups = () => {
+    if (allFolders.length === 0) return;
+    if (allGroupsCollapsed) {
+      setCollapsed({});
+    } else {
+      const next: Record<number, boolean> = {};
+      for (const folder of allFolders) {
+        next[folder.id] = true;
+      }
+      setCollapsed(next);
+    }
+  };
+
+  const toggleFilterOpen = () => {
+    setFilterOpen((open) => {
+      if (open) {
+        setFeedQuery("");
+      }
+      return !open;
+    });
+  };
   const { ungrouped, feedsByFolder } = useMemo(() => {
     const ungroupedList: Feed[] = [];
     const byFolder = new Map<number, Feed[]>();
@@ -1553,6 +1610,63 @@ function Sidebar({
               })()}
               <button
                 type="button"
+                className={
+                  filterOpen || isFeedFilterActive
+                    ? "icon-btn-sm active"
+                    : "icon-btn-sm"
+                }
+                data-testid="sb-quick-filter-toggle"
+                onClick={toggleFilterOpen}
+                title={filterCopy.toggleFilterTooltip}
+                aria-label={filterCopy.toggleFilterTooltip}
+                aria-pressed={filterOpen}
+              >
+                <Icon name="search" size={12} />
+              </button>
+              {allFolders.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  data-testid="sb-toggle-all-folders"
+                  onClick={toggleAllGroups}
+                  title={
+                    allGroupsCollapsed
+                      ? filterCopy.expandAllTooltip
+                      : filterCopy.collapseAllTooltip
+                  }
+                  aria-label={
+                    allGroupsCollapsed
+                      ? filterCopy.expandAllTooltip
+                      : filterCopy.collapseAllTooltip
+                  }
+                >
+                  <svg
+                    width={12}
+                    height={12}
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={1.75}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    {allGroupsCollapsed ? (
+                      <>
+                        <path d="m7 6 5 5 5-5" />
+                        <path d="m7 13 5 5 5-5" />
+                      </>
+                    ) : (
+                      <>
+                        <path d="m17 11-5-5-5 5" />
+                        <path d="m17 18-5-5-5 5" />
+                      </>
+                    )}
+                  </svg>
+                </button>
+              )}
+              <button
+                type="button"
                 className={unreadOnly ? "icon-btn-sm active" : "icon-btn-sm"}
                 onClick={() => setPref({ sidebarUnreadOnly: !unreadOnly })}
                 title={t("sidebar.unreadOnly")}
@@ -1582,6 +1696,71 @@ function Sidebar({
             </span>
           )}
         </div>
+
+        {filterOpen && !(feeds.isSuccess && allFeeds.length === 0) && (
+          <div className="sb-quick-filter-wrap">
+            <div className="sb-quick-filter-box">
+              <span className="sb-quick-filter-icon" aria-hidden="true">
+                <Icon name="search" size={12} />
+              </span>
+              <input
+                ref={filterInputRef}
+                type="text"
+                className="sb-quick-filter-input"
+                aria-label={filterCopy.filterAriaLabel}
+                placeholder={filterCopy.filterPlaceholder}
+                value={feedQuery}
+                onChange={(e) => setFeedQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isComposingKey(e.nativeEvent)) return;
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setFeedQuery("");
+                    setFilterOpen(false);
+                  }
+                }}
+              />
+              {feedQuery.length > 0 && (
+                <button
+                  type="button"
+                  className="sb-quick-filter-clear"
+                  aria-label={filterCopy.clearFilterAriaLabel}
+                  title={filterCopy.clearFilterAriaLabel}
+                  onClick={() => {
+                    setFeedQuery("");
+                    filterInputRef.current?.focus();
+                  }}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              )}
+            </div>
+            {isFeedFilterActive && (
+              <div className="sb-quick-filter-meta" role="status">
+                {filterCopy.matchCount(sidebarFilter.matchedFeedCount)}
+              </div>
+            )}
+          </div>
+        )}
+
+        {isFeedFilterActive &&
+          sidebarFilter.matchedFeedCount === 0 &&
+          visibleFolderIds.size === 0 && (
+            <div className="sb-quick-filter-empty">
+              <span>{filterCopy.noMatches}</span>
+              <button
+                type="button"
+                className="sb-quick-filter-empty-btn"
+                onClick={() => {
+                  setFeedQuery("");
+                  filterInputRef.current?.focus();
+                }}
+              >
+                {filterCopy.clearFilterAction}
+              </button>
+            </div>
+          )}
 
         {feeds.isError && (
           <div>
@@ -1620,6 +1799,7 @@ function Sidebar({
             visible below (its `unreadCount` sees the hidden ai_dedup sources)
             even when every visible feed is read. */}
         {allFeeds.length > 0 &&
+          !isFeedFilterActive &&
           unreadOnly &&
           visibleFeeds.length === 0 &&
           allFolders.every((f) => (f.unreadCount ?? 0) === 0) && (
@@ -1701,9 +1881,14 @@ function Sidebar({
             const childFolders =
               folderTree.childrenByParent.get(folder.id) ?? EMPTY_FOLDERS;
 
+            if (isFeedFilterActive && !visibleFolderIds.has(folder.id)) {
+              return null;
+            }
+
             if (
               unreadOnly &&
               !isDraggingAny &&
+              !isFeedFilterActive &&
               !folderHasVisibleContent(
                 folder.id,
                 folderTree,
@@ -1714,7 +1899,9 @@ function Sidebar({
               return null;
             }
 
-            const isCollapsed = collapsed[folder.id];
+            const isCollapsed = isFeedFilterActive
+              ? false
+              : collapsed[folder.id];
             const folderActive = isActive({ kind: "folder", value: folder.id });
             const folderUnread =
               folder.unreadCount ??

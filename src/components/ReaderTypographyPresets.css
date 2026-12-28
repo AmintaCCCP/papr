@@ -1,0 +1,207 @@
+.reader-typo-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hair);
+}
+
+.reader-typo-presets-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.reader-typo-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+  min-width: 0;
+}
+
+.reader-typo-preset-card:hover {
+  background: var(--hover);
+  border-color: var(--control-border);
+}
+
+.reader-typo-preset-card.on {
+  border-color: var(--ink);
+  box-shadow: inset 0 0 0 0.5px var(--ink);
+  background: var(--panel-2);
+}
+
+.reader-typo-preset-name {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.reader-typo-preset-card.on .reader-typo-preset-name {
+  font-weight: 600;
+}
+
+.reader-typo-preset-sub {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.reader-typo-custom-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.reader-typo-custom-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.2;
+  overflow: hidden;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.reader-typo-custom-pill.on {
+  border-color: var(--ink);
+  background: var(--panel-2);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.reader-typo-custom-apply {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 4px 6px 4px 9px;
+  cursor: pointer;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-typo-custom-apply:hover {
+  color: var(--ink);
+}
+
+.reader-typo-custom-del {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 4px 7px 4px 2px;
+  cursor: pointer;
+}
+
+.reader-typo-custom-del:hover {
+  color: var(--danger);
+}
+
+.reader-typo-save-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--hair-strong);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.reader-typo-save-trigger:hover:not(:disabled) {
+  border-color: var(--control-border);
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.reader-typo-save-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.reader-typo-save-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+}
+
+.reader-typo-save-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  font-family: var(--ui);
+}
+
+.reader-typo-save-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.reader-typo-save-btn {
+  appearance: none;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.reader-typo-save-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.reader-typo-save-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

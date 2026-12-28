@@ -16,6 +16,12 @@ import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { TAG_PALETTE } from "../lib/tagColors";
+import {
+  getTopicMutedTagsCopy,
+  normalizeMutedTagsList,
+  normalizeTopicTagToken,
+  pickMutedTagSuggestions,
+} from "../lib/topicMutedTagsI18n";
 import { useUi } from "../store";
 import { reportError } from "../toast";
 import type {
@@ -27,6 +33,7 @@ import type {
 } from "../types";
 import Icon from "./Icon";
 import { Segmented, Toggle } from "./SettingsControls";
+import "./TopicMutedTags.css";
 
 interface Props {
   topic?: Topic | null;
@@ -93,7 +100,7 @@ export default function TopicEditorDialog({
   onSaved,
   onClose,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const pinnedId = useId();
   const pushTopicModal = useUi((s) => s.pushTopicModal);
   const popTopicModal = useUi((s) => s.popTopicModal);
@@ -108,6 +115,14 @@ export default function TopicEditorDialog({
   const [seedTags, setSeedTags] = useState<string[]>(
     topic?.seedTags ?? (initialSeedTag ? [initialSeedTag] : []),
   );
+  const [mutedTags, setMutedTags] = useState<string[]>(() =>
+    normalizeMutedTagsList(topic?.mutedTags ?? []),
+  );
+  const [mutedInput, setMutedInput] = useState("");
+  const [tagConflictNotice, setTagConflictNotice] = useState<string | null>(
+    null,
+  );
+  const baselineMatchesRef = useRef<number | null>(null);
   const [tagSearch, setTagSearch] = useState("");
   // Settled search text: what the visible suggestion list was ranked for.
   const [tagQuery, setTagQuery] = useState("");
@@ -160,17 +175,35 @@ export default function TopicEditorDialog({
   // `registerOverlayEscape` skips IME composition cancels in capture phase.
   useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
+  const mutedCopy = useMemo(
+    () => getTopicMutedTagsCopy(i18n.language),
+    [i18n.language],
+  );
+
+  const normalizedMutedTags = useMemo(
+    () => normalizeMutedTagsList(mutedTags),
+    [mutedTags],
+  );
+
   const input = useMemo<TopicInput>(
     () => ({
       name,
       description,
       color,
       seedTags,
-      mutedTags: topic?.mutedTags ?? [],
+      mutedTags: normalizedMutedTags,
       threshold,
       pinned,
     }),
-    [name, description, color, seedTags, threshold, pinned, topic],
+    [
+      name,
+      description,
+      color,
+      seedTags,
+      normalizedMutedTags,
+      threshold,
+      pinned,
+    ],
   );
 
   // Preview pipeline state: latest payload for the debounced fire, one request
@@ -182,6 +215,7 @@ export default function TopicEditorDialog({
   const previewBusy = useRef(false);
   const previewQueued = useRef<TopicInput | null>(null);
   const seedTagsKey = seedTags.join("\u0000");
+  const mutedTagsKey = normalizedMutedTags.join("\u0000");
 
   const enqueuePreview = useCallback(function run(next: TopicInput) {
     if (previewBusy.current) {
@@ -193,7 +227,12 @@ export default function TopicEditorDialog({
     api
       .topicPreviewMatches(next)
       .then((result) => {
-        if (seq === previewSeq.current) setPreview(result);
+        if (seq === previewSeq.current) {
+          if (next.mutedTags.length === 0) {
+            baselineMatchesRef.current = result.totalMatches;
+          }
+          setPreview(result);
+        }
       })
       .catch(() => {
         if (seq === previewSeq.current) setPreview(null);
@@ -232,7 +271,7 @@ export default function TopicEditorDialog({
       enqueuePreview(latestInputRef.current);
     }, PREVIEW_DEBOUNCE_MS);
     return () => window.clearTimeout(handle);
-  }, [name, description, seedTagsKey, threshold]);
+  }, [name, description, seedTagsKey, mutedTagsKey, threshold]);
 
   // Tag suggestions: typing is debounced, and the picked tags are part of the
   // query because they decide which tags co-occur. The previous rows stay on
@@ -296,6 +335,14 @@ export default function TopicEditorDialog({
     if (!display) return;
     const norm = display.toLowerCase();
     setTagDisplay((prev) => ({ ...prev, [norm]: display }));
+    const alreadySeed = seedTags.some((x) => sameTag(x, norm));
+    const canBecomeSeed = alreadySeed || seedTags.length < MAX_SEED_TAGS;
+    if (canBecomeSeed && mutedTags.some((x) => sameTag(x, norm))) {
+      setMutedTags((prev) => prev.filter((x) => !sameTag(x, norm)));
+      setTagConflictNotice(mutedCopy.conflictMovedToSeed(display));
+    } else {
+      setTagConflictNotice(null);
+    }
     setSeedTags((prev) =>
       prev.length >= MAX_SEED_TAGS || prev.some((x) => sameTag(x, norm))
         ? prev
@@ -307,6 +354,17 @@ export default function TopicEditorDialog({
     setSeedTags((prev) => prev.filter((tag) => !sameTag(tag, norm)));
 
   const toggleSeedTag = (norm: string) => {
+    const isCurrentlySelected = seedTags.some((tag) => sameTag(tag, norm));
+    const canBecomeSeed =
+      !isCurrentlySelected && seedTags.length < MAX_SEED_TAGS;
+    if (canBecomeSeed && mutedTags.some((tag) => sameTag(tag, norm))) {
+      setMutedTags((prev) => prev.filter((tag) => !sameTag(tag, norm)));
+      setTagConflictNotice(
+        mutedCopy.conflictMovedToSeed(tagDisplay[norm] ?? norm),
+      );
+    } else {
+      setTagConflictNotice(null);
+    }
     setSeedTags((prev) => {
       if (prev.some((tag) => sameTag(tag, norm))) {
         return prev.filter((tag) => !sameTag(tag, norm));
@@ -315,6 +373,75 @@ export default function TopicEditorDialog({
       return [...prev, norm];
     });
   };
+
+  const addMutedTagsFromRaw = (raw: string) => {
+    const parts = raw
+      .split(/[,，]/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+
+    let movedTag: string | null = null;
+    const nextNorms: string[] = [];
+    for (const part of parts) {
+      const display = part.replace(/^#+/, "").trim();
+      const norm = normalizeTopicTagToken(display);
+      if (!norm) continue;
+      setTagDisplay((prev) => ({ ...prev, [norm]: prev[norm] ?? display }));
+      if (seedTags.some((x) => sameTag(x, norm))) {
+        movedTag = display;
+      }
+      nextNorms.push(norm);
+    }
+    if (nextNorms.length === 0) return;
+
+    if (movedTag) {
+      const movedSet = new Set(nextNorms);
+      setSeedTags((prev) =>
+        prev.filter((tag) => !movedSet.has(tag.toLowerCase())),
+      );
+      setTagConflictNotice(mutedCopy.conflictMovedToMuted(movedTag));
+    } else {
+      setTagConflictNotice(null);
+    }
+
+    setMutedTags((prev) => normalizeMutedTagsList([...prev, ...nextNorms]));
+  };
+
+  const removeMutedTag = (norm: string) => {
+    setMutedTags((prev) => prev.filter((tag) => !sameTag(tag, norm)));
+    setTagConflictNotice(null);
+  };
+
+  const onMutedInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter" || e.key === "," || e.key === "，") {
+      e.preventDefault();
+      if (mutedInput.trim()) {
+        addMutedTagsFromRaw(mutedInput);
+        setMutedInput("");
+      }
+    } else if (
+      e.key === "Backspace" &&
+      mutedInput === "" &&
+      normalizedMutedTags.length > 0
+    ) {
+      e.preventDefault();
+      removeMutedTag(normalizedMutedTags[normalizedMutedTags.length - 1]);
+    }
+  };
+
+  const quickMuteSuggestions = useMemo(
+    () =>
+      pickMutedTagSuggestions(
+        suggestions ?? [],
+        seedTags,
+        normalizedMutedTags,
+        i18n.language,
+        4,
+      ),
+    [suggestions, seedTags, normalizedMutedTags, i18n.language],
+  );
 
   const addCustomTag = () => {
     addTag(tagSearch);
@@ -603,6 +730,84 @@ export default function TopicEditorDialog({
               </div>
             </div>
 
+            <div
+              className="integ-field topic-muted-section"
+              data-testid="topic-muted-tags-section"
+            >
+              <span>{mutedCopy.label}</span>
+              <p className="integ-hint">{mutedCopy.hint}</p>
+
+              {normalizedMutedTags.length > 0 && (
+                <div className="topic-muted-chips">
+                  {normalizedMutedTags.map((tag) => {
+                    const label = tagDisplay[tag] ?? tag;
+                    return (
+                      <span
+                        key={tag}
+                        className="topic-muted-chip"
+                        data-muted-tag={tag}
+                      >
+                        <span>#{label}</span>
+                        <button
+                          type="button"
+                          className="topic-muted-chip-remove"
+                          aria-label={mutedCopy.removeAriaLabel(label)}
+                          title={mutedCopy.removeAriaLabel(label)}
+                          onClick={() => removeMutedTag(tag)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              <input
+                type="text"
+                className="s-text-input topic-muted-input"
+                aria-label={mutedCopy.inputAriaLabel}
+                placeholder={mutedCopy.placeholder}
+                value={mutedInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val.includes(",") || val.includes("，")) {
+                    addMutedTagsFromRaw(val);
+                    setMutedInput("");
+                  } else {
+                    setMutedInput(val);
+                  }
+                }}
+                onKeyDown={onMutedInputKeyDown}
+                {...NO_AUTOCORRECT}
+              />
+
+              {quickMuteSuggestions.length > 0 && (
+                <div className="topic-muted-suggestions">
+                  <span className="topic-muted-suggestions-label">
+                    {mutedCopy.quickLabel}
+                  </span>
+                  {quickMuteSuggestions.map((item) => (
+                    <button
+                      key={item.tagNorm}
+                      type="button"
+                      className="topic-muted-suggestion"
+                      data-muted-suggestion={item.tagNorm}
+                      onClick={() => addMutedTagsFromRaw(item.tagDisplay)}
+                    >
+                      + {item.tagDisplay}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {tagConflictNotice && (
+                <div className="topic-muted-conflict" role="status">
+                  {tagConflictNotice}
+                </div>
+              )}
+            </div>
+
             <label className="integ-field">
               <span>{t("topics.descriptionLabel")}</span>
               <textarea
@@ -658,6 +863,22 @@ export default function TopicEditorDialog({
                         vector: preview.vectorOnlyMatches,
                       })
                     : t("topics.previewHint")}
+                  {normalizedMutedTags.length > 0 && (
+                    <span
+                      className="topic-muted-preview-badge"
+                      data-testid="topic-muted-preview-badge"
+                    >
+                      {preview &&
+                      baselineMatchesRef.current != null &&
+                      baselineMatchesRef.current > preview.totalMatches
+                        ? mutedCopy.excludedCountNote(
+                            baselineMatchesRef.current - preview.totalMatches,
+                          )
+                        : mutedCopy.activeMutedBadge(
+                            normalizedMutedTags.length,
+                          )}
+                    </span>
+                  )}
                 </span>
                 {previewLoading && (
                   <span className="topic-preview-status">
