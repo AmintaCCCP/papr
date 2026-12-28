@@ -8745,7 +8745,8 @@ fn triaged_unread_rows_by_ids(
 /// `TopicBatchMatcher` and a single post-processing transaction.
 fn reconcile_rewritten_articles(conn: &Connection, rewritten: &[i64]) -> AppResult<()> {
     let matcher = crate::topics::TopicBatchMatcher::load(conn)?;
-    let post_tx = conn.unchecked_transaction()?;
+    let post_tx =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
 
     for &id in rewritten {
         let _ = matcher.match_article(&post_tx, id);

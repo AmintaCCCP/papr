@@ -1506,7 +1506,11 @@ async fn tool_mark_articles(state: &McpState, args: &Value) -> Result<Value, Too
     state
         .write_db(move |conn| {
             let sql_err = |e: rusqlite::Error| db_err(AppError::from(e));
-            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(sql_err)?;
 
             let mut seen = HashSet::with_capacity(ids.len());
             let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();

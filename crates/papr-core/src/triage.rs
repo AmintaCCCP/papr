@@ -1005,7 +1005,7 @@ pub fn apply_triage_results_with_extras(
     if expected.is_empty() {
         return Ok(TriageBatchStats::default());
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let signals = db::interest_signal_map(&tx)?;
     let mut matcher = crate::topics::TopicBatchMatcher::load(&tx)?;
 
