@@ -15,9 +15,13 @@ use crate::podcast_asr::{
 };
 use reqwest::Client;
 use serde_json::json;
+use std::future::Future;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// Target sample rate for stitched mono 16-bit PCM WAV output.
 pub const EXPORT_SAMPLE_RATE: u32 = 22_050;
@@ -25,6 +29,10 @@ pub const EXPORT_SAMPLE_RATE: u32 = 22_050;
 pub const SECTION_PAUSE_MS: u32 = 850;
 /// Shorter pause between a section heading and its body (milliseconds).
 pub const HEADING_PAUSE_MS: u32 = 350;
+/// Maximum concurrent in-flight cloud TTS HTTP requests.
+const CLOUD_TTS_CONCURRENCY: usize = 4;
+/// Maximum concurrent OS speech synthesizer subprocesses.
+const OS_TTS_CONCURRENCY: usize = 2;
 
 /// One logical spoken section parsed from a briefing's Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,6 +717,118 @@ pub async fn synthesize_briefing_wav(
     synthesize_briefing_wav_with_progress(client, title, markdown, tts_cfg, |_, _| {}).await
 }
 
+/// Synthesize all non-empty heading/body parts across `sections` with bounded
+/// concurrency, reassembling PCM segments in strict `(section_idx, part_idx)`
+/// order and invoking `on_progress(completed_sections, total_sections)` on the
+/// main task as each section completes.
+async fn synthesize_sections_concurrent<F, SynthFn, Fut>(
+    sections: &[BriefingSection],
+    concurrency: usize,
+    synth_part: SynthFn,
+    mut on_progress: F,
+) -> AppResult<Vec<PcmSegment>>
+where
+    F: FnMut(usize, usize),
+    SynthFn: Fn(usize, usize, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = AppResult<Vec<i16>>> + Send + 'static,
+{
+    let total_sections = sections.len();
+    let heading_pause_samples =
+        ((EXPORT_SAMPLE_RATE as u64 * HEADING_PAUSE_MS as u64) / 1000) as usize;
+
+    let mut section_slots: Vec<Vec<Option<Vec<i16>>>> = Vec::with_capacity(total_sections);
+    let mut remaining_parts: Vec<usize> = Vec::with_capacity(total_sections);
+    let mut tasks: Vec<(usize, usize, String)> = Vec::new();
+    let mut completed_sections: usize = 0;
+
+    for (s_idx, sec) in sections.iter().enumerate() {
+        let parts: Vec<String> = [sec.heading.as_deref(), Some(sec.body.as_str())]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let part_count = parts.len();
+        section_slots.push(vec![None; part_count]);
+        remaining_parts.push(part_count);
+        if part_count == 0 {
+            completed_sections += 1;
+            on_progress(completed_sections, total_sections);
+        } else {
+            for (p_idx, text) in parts.into_iter().enumerate() {
+                tasks.push((s_idx, p_idx, text));
+            }
+        }
+    }
+
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let synth_part = Arc::new(synth_part);
+    let mut join_set: JoinSet<AppResult<(usize, usize, Vec<i16>)>> = JoinSet::new();
+
+    for (section_idx, part_idx, text) in tasks {
+        let sem = Arc::clone(&semaphore);
+        let synth = Arc::clone(&synth_part);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|e| AppError::other(format!("TTS semaphore closed: {e}")))?;
+            let samples = synth(section_idx, part_idx, text).await?;
+            Ok((section_idx, part_idx, samples))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((section_idx, part_idx, samples))) => {
+                section_slots[section_idx][part_idx] = Some(samples);
+                remaining_parts[section_idx] -= 1;
+                if remaining_parts[section_idx] == 0 {
+                    completed_sections += 1;
+                    on_progress(completed_sections, total_sections);
+                }
+            }
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                return Err(err);
+            }
+            Err(join_err) => {
+                join_set.abort_all();
+                return Err(AppError::other(format!(
+                    "TTS worker task failed: {join_err}"
+                )));
+            }
+        }
+    }
+
+    let mut segments: Vec<PcmSegment> = Vec::with_capacity(total_sections);
+    for (idx, (sec, slots)) in sections.iter().zip(section_slots).enumerate() {
+        let label = sec
+            .heading
+            .clone()
+            .unwrap_or_else(|| format!("Section {}", idx + 1));
+        let mut seg_samples: Vec<i16> = Vec::new();
+        for (p_idx, maybe_samples) in slots.into_iter().enumerate() {
+            if p_idx > 0 && heading_pause_samples > 0 {
+                seg_samples.resize(seg_samples.len() + heading_pause_samples, 0);
+            }
+            if let Some(samples) = maybe_samples {
+                seg_samples.extend(samples);
+            }
+        }
+        if !seg_samples.is_empty() {
+            segments.push(PcmSegment {
+                label,
+                sample_rate: EXPORT_SAMPLE_RATE,
+                samples: seg_samples,
+            });
+        }
+    }
+
+    Ok(segments)
+}
+
 /// Synthesize a complete AI briefing into a stitched RIFF WAVE byte buffer,
 /// reporting `(current_section, total_sections)` (1-based) as each section is
 /// processed.
@@ -717,7 +837,7 @@ pub async fn synthesize_briefing_wav_with_progress<F>(
     title: &str,
     markdown: &str,
     tts_cfg: Option<&BriefingTtsConfig>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> AppResult<Vec<u8>>
 where
     F: FnMut(usize, usize),
@@ -726,12 +846,6 @@ where
     if sections.is_empty() {
         return Err(AppError::other("briefing has no spoken content to export"));
     }
-
-    let temp_dir = std::env::temp_dir();
-    let total_sections = sections.len();
-    let mut segments: Vec<PcmSegment> = Vec::with_capacity(total_sections);
-    let heading_pause_samples =
-        ((EXPORT_SAMPLE_RATE as u64 * HEADING_PAUSE_MS as u64) / 1000) as usize;
 
     let mode = tts_cfg.map(|c| c.mode).unwrap_or_default();
     let has_cloud_key = tts_cfg
@@ -749,43 +863,35 @@ where
         BriefingTtsMode::Auto => has_cloud_key,
     };
 
-    for (idx, sec) in sections.iter().enumerate() {
-        on_progress(idx + 1, total_sections);
-        let label = sec
-            .heading
-            .clone()
-            .unwrap_or_else(|| format!("Section {}", idx + 1));
-
-        let mut seg_samples: Vec<i16> = Vec::new();
-        let parts: Vec<&str> = [sec.heading.as_deref(), Some(sec.body.as_str())]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        for (p_idx, chunk) in parts.iter().enumerate() {
-            if p_idx > 0 && heading_pause_samples > 0 {
-                seg_samples.resize(seg_samples.len() + heading_pause_samples, 0);
-            }
-            let synthesized = if use_cloud_tts {
-                // Fail cleanly on cloud TTS errors instead of silently mixing
-                // cloud and OS speech voices inside the same exported WAV.
-                synthesize_openai_tts(client, tts_cfg.unwrap(), chunk).await?
-            } else {
-                synthesize_os_tts(chunk, &temp_dir, idx * 10 + p_idx).await?
-            };
-            seg_samples.extend(synthesized);
-        }
-
-        if !seg_samples.is_empty() {
-            segments.push(PcmSegment {
-                label,
-                sample_rate: EXPORT_SAMPLE_RATE,
-                samples: seg_samples,
-            });
-        }
-    }
+    let segments = if use_cloud_tts {
+        // Fail cleanly on cloud TTS errors instead of silently mixing
+        // cloud and OS speech voices inside the same exported WAV.
+        let client_owned = client.clone();
+        let cfg_owned = Arc::new(tts_cfg.expect("cloud TTS requires config").clone());
+        synthesize_sections_concurrent(
+            &sections,
+            CLOUD_TTS_CONCURRENCY,
+            move |_section_idx, _part_idx, chunk| {
+                let client = client_owned.clone();
+                let cfg = Arc::clone(&cfg_owned);
+                async move { synthesize_openai_tts(&client, &cfg, &chunk).await }
+            },
+            on_progress,
+        )
+        .await?
+    } else {
+        let temp_dir = Arc::new(std::env::temp_dir());
+        synthesize_sections_concurrent(
+            &sections,
+            OS_TTS_CONCURRENCY,
+            move |section_idx, part_idx, chunk| {
+                let dir = Arc::clone(&temp_dir);
+                async move { synthesize_os_tts(&chunk, &dir, section_idx * 10 + part_idx).await }
+            },
+            on_progress,
+        )
+        .await?
+    };
 
     stitch_wav_with_pauses_and_markers(title, &segments, EXPORT_SAMPLE_RATE, SECTION_PAUSE_MS)
 }
@@ -956,7 +1062,13 @@ mod tests {
         server.await.unwrap();
         assert_eq!(err.code_str(), "ttsCloudFailed");
         assert!(err.to_string().contains("500"));
-        assert_eq!(progress, vec![(1, 2), (2, 2)]);
+        // With bounded concurrent synthesis, progress reports completed sections
+        // (1-based) only after all parts of a section finish; because the 3rd
+        // request fails, at most one section can complete before abort_all().
+        assert!(
+            progress.is_empty() || progress == vec![(1, 2)],
+            "unexpected progress before cloud failure: {progress:?}"
+        );
     }
 
     #[test]
@@ -1128,5 +1240,186 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("HTTP 401 Unauthorized: Invalid API key"));
         assert!(!msg.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn concurrent_synthesis_respects_concurrency_limit_and_reassembles_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let sections = vec![
+            BriefingSection {
+                heading: Some("Chapter One".to_string()),
+                body: "Body one".to_string(),
+            },
+            BriefingSection {
+                heading: Some("Chapter Two".to_string()),
+                body: "Body two".to_string(),
+            },
+            BriefingSection {
+                heading: Some("Chapter Three".to_string()),
+                body: "Body three".to_string(),
+            },
+            BriefingSection {
+                heading: Some("Chapter Four".to_string()),
+                body: "Body four".to_string(),
+            },
+        ];
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let active_c = Arc::clone(&active);
+        let max_seen_c = Arc::clone(&max_seen);
+
+        let mut progress_events: Vec<(usize, usize)> = Vec::new();
+        let segments = synthesize_sections_concurrent(
+            &sections,
+            CLOUD_TTS_CONCURRENCY,
+            move |s_idx, p_idx, _text| {
+                let active = Arc::clone(&active_c);
+                let max_seen = Arc::clone(&max_seen_c);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    // Reverse delays so later sections/parts complete before earlier ones.
+                    let delay_ms = ((4 - s_idx) * 15 + (2 - p_idx) * 10) as u64;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let marker = ((s_idx as i16 + 1) * 100) + (p_idx as i16 + 1);
+                    Ok(vec![marker; 8])
+                }
+            },
+            |done, total| progress_events.push((done, total)),
+        )
+        .await
+        .expect("concurrent synthesis should succeed");
+
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(
+            (2..=CLOUD_TTS_CONCURRENCY).contains(&peak),
+            "expected concurrency in 2..={CLOUD_TTS_CONCURRENCY}, got {peak}"
+        );
+        assert_eq!(progress_events, vec![(1, 4), (2, 4), (3, 4), (4, 4)]);
+
+        let heading_pause_samples =
+            ((EXPORT_SAMPLE_RATE as u64 * HEADING_PAUSE_MS as u64) / 1000) as usize;
+        assert_eq!(segments.len(), 4);
+        for (s_idx, seg) in segments.iter().enumerate() {
+            assert_eq!(seg.label, sections[s_idx].heading.as_deref().unwrap());
+            let mut expected = vec![((s_idx as i16 + 1) * 100) + 1; 8];
+            expected.resize(expected.len() + heading_pause_samples, 0);
+            expected.extend(vec![((s_idx as i16 + 1) * 100) + 2; 8]);
+            assert_eq!(seg.samples, expected);
+        }
+
+        // Verify stitched WAV matches serial assembly byte-for-byte.
+        let wav_concurrent = stitch_wav_with_pauses_and_markers(
+            "Daily Briefing",
+            &segments,
+            EXPORT_SAMPLE_RATE,
+            SECTION_PAUSE_MS,
+        )
+        .unwrap();
+        let serial_segments = synthesize_sections_concurrent(
+            &sections,
+            1,
+            |s_idx, p_idx, _text| async move {
+                let marker = ((s_idx as i16 + 1) * 100) + (p_idx as i16 + 1);
+                Ok(vec![marker; 8])
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let wav_serial = stitch_wav_with_pauses_and_markers(
+            "Daily Briefing",
+            &serial_segments,
+            EXPORT_SAMPLE_RATE,
+            SECTION_PAUSE_MS,
+        )
+        .unwrap();
+        assert_eq!(wav_concurrent, wav_serial);
+    }
+
+    #[tokio::test]
+    async fn concurrent_synthesis_respects_os_concurrency_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let sections: Vec<BriefingSection> = (0..4)
+            .map(|i| BriefingSection {
+                heading: Some(format!("Sec {i}")),
+                body: format!("Body {i}"),
+            })
+            .collect();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let active_c = Arc::clone(&active);
+        let max_seen_c = Arc::clone(&max_seen);
+
+        let _ = synthesize_sections_concurrent(
+            &sections,
+            OS_TTS_CONCURRENCY,
+            move |_, _, _| {
+                let active = Arc::clone(&active_c);
+                let max_seen = Arc::clone(&max_seen_c);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vec![1i16; 4])
+                }
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(
+            peak <= OS_TTS_CONCURRENCY,
+            "OS TTS concurrency exceeded bound {OS_TTS_CONCURRENCY}: {peak}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_synthesis_aborts_remaining_tasks_on_first_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let sections: Vec<BriefingSection> = (0..4)
+            .map(|i| BriefingSection {
+                heading: Some(format!("Section {i}")),
+                body: format!("Body {i}"),
+            })
+            .collect();
+
+        let finished = Arc::new(AtomicUsize::new(0));
+        let finished_c = Arc::clone(&finished);
+
+        let err = synthesize_sections_concurrent(
+            &sections,
+            CLOUD_TTS_CONCURRENCY,
+            move |s_idx, p_idx, _| {
+                let finished = Arc::clone(&finished_c);
+                async move {
+                    if s_idx == 1 && p_idx == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        return Err(AppError::coded_detail("ttsCloudFailed", "HTTP 500"));
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![42i16; 4])
+                }
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code_str(), "ttsCloudFailed");
+        assert_eq!(finished.load(Ordering::SeqCst), 0);
     }
 }

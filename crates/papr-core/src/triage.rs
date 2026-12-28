@@ -1005,9 +1005,90 @@ pub fn apply_triage_results_with_extras(
     if expected.is_empty() {
         return Ok(TriageBatchStats::default());
     }
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let signals = db::interest_signal_map(&tx)?;
     let mut matcher = crate::topics::TopicBatchMatcher::load(&tx)?;
+
+    const PREFETCH_CHUNK_SIZE: usize = 500;
+
+    // 1. Batch-prefetch (title, feed_id, user_rescued) for all unique expected
+    //    article IDs so the per-article loop performs zero SELECTs for title
+    //    validation, feed resolution, or rescue stickiness.
+    let mut seen_ids = HashSet::with_capacity(expected.len());
+    let unique_article_ids: Vec<i64> = expected
+        .iter()
+        .map(|a| a.id)
+        .filter(|id| seen_ids.insert(*id))
+        .collect();
+    let mut article_meta_map: HashMap<i64, (String, i64, bool)> =
+        HashMap::with_capacity(unique_article_ids.len());
+    for chunk in unique_article_ids.chunks(PREFETCH_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT a.id, a.title, a.feed_id, COALESCE(t.user_rescued, 0)
+               FROM articles a
+               LEFT JOIN article_triage t ON t.article_id = a.id
+              WHERE a.id IN ({placeholders})"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let title: String = r.get(1)?;
+            let feed_id: i64 = r.get(2)?;
+            let user_rescued: bool = r.get::<_, i64>(3)? != 0;
+            article_meta_map.insert(id, (title, feed_id, user_rescued));
+        }
+    }
+
+    // 2. Batch-compute 30-day feed star bonuses for distinct feed_ids belonging
+    //    to valid (title-matched + parsed) articles in a single grouped query.
+    //    Must stay in sync with `db::feed_star_bonus` (total >= 5 && starred/total >= 0.2 -> 0.5).
+    let mut seen_feeds = HashSet::new();
+    let valid_feed_ids: Vec<i64> = expected
+        .iter()
+        .filter_map(|article| {
+            if !parsed.contains_key(&article.id) {
+                return None;
+            }
+            let (db_title, feed_id, _) = article_meta_map.get(&article.id)?;
+            if db_title == &article.title && seen_feeds.insert(*feed_id) {
+                Some(*feed_id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut feed_bonus_map: HashMap<i64, f64> = HashMap::with_capacity(valid_feed_ids.len());
+    for chunk in valid_feed_ids.chunks(PREFETCH_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT feed_id, COUNT(*), COALESCE(SUM(is_starred), 0)
+               FROM articles
+              WHERE feed_id IN ({placeholders})
+                AND fetched_at >= datetime('now', '-30 days')
+              GROUP BY feed_id"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let feed_id: i64 = r.get(0)?;
+            let total: i64 = r.get(1)?;
+            let starred: i64 = r.get(2)?;
+            // Keep threshold synchronized with `crates/papr-core/src/db.rs::feed_star_bonus`.
+            let bonus = if total >= 5 && (starred as f64) / (total as f64) >= 0.2 {
+                0.5
+            } else {
+                0.0
+            };
+            feed_bonus_map.insert(feed_id, bonus);
+        }
+    }
+
     let mut stats = TriageBatchStats::default();
     for article in expected {
         let step = (|| -> AppResult<()> {
@@ -1015,14 +1096,11 @@ pub fn apply_triage_results_with_extras(
             // model request was in flight. Check this before any write, including
             // the `failed` marker: a dangling FK insert would abort the batch, and
             // a reused rowid would label the new article failed.
-            let still_same: Option<i64> = tx
-                .query_row(
-                    "SELECT title = ?2 FROM articles WHERE id = ?1",
-                    rusqlite::params![article.id, article.title],
-                    |r| r.get(0),
-                )
-                .ok();
-            if still_same != Some(1) {
+            let Some((db_title, feed_id, rescued)) = article_meta_map.get(&article.id) else {
+                stats.failed += 1;
+                return Ok(());
+            };
+            if db_title != &article.title {
                 stats.failed += 1;
                 return Ok(());
             }
@@ -1031,8 +1109,7 @@ pub fn apply_triage_results_with_extras(
                 stats.failed += 1;
                 return Ok(());
             };
-            // The input row carries no feed id, so resolve it from the article.
-            let feed_bonus = db::feed_star_bonus_for_article(&tx, article.id).unwrap_or(0.0);
+            let feed_bonus = feed_bonus_map.get(feed_id).copied().unwrap_or(0.0);
             // Topic bonus must use the tags we are about to write, not the stale
             // rows: otherwise a freshly extracted seed tag only earns its +1.0 on
             // the next recompute. Normalize the same way `article_ai_tags` does.
@@ -1061,10 +1138,7 @@ pub fn apply_triage_results_with_extras(
                 }
             }
             // A user rescue is sticky: never let a retry relabel it `low`.
-            let rescued = db::article_triage_meta(&tx, article.id)?
-                .map(|m| m.user_rescued)
-                .unwrap_or(false);
-            let status = resolve_triage_status(final_score, rescued, high_th, low_th);
+            let status = resolve_triage_status(final_score, *rescued, high_th, low_th);
             let article_model = extras
                 .model_overrides
                 .get(&article.id)
@@ -2772,5 +2846,156 @@ mod tests {
         let parsed = parse_json_array(with_unclosed).expect("should recover after unclosed [");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0]["id"], 2);
+    }
+
+    #[test]
+    fn apply_triage_results_batch_prefetch_matches_star_bonus_rescue_and_skip_semantics() {
+        let conn = test_conn();
+        let starred_feed = db::insert_feed(
+            &conn,
+            "https://starred.example/rss",
+            None,
+            "Starred Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let normal_feed = db::insert_feed(
+            &conn,
+            "https://normal.example/rss",
+            None,
+            "Normal Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        // Populate starred_feed with 5 recent articles and 2 starred (40% >= 20% -> +0.5 bonus).
+        let mut starred_ids = Vec::new();
+        for i in 0..5 {
+            let id = add_article(
+                &conn,
+                starred_feed,
+                &format!("sf-{i}"),
+                &format!("Starred {i}"),
+            );
+            if i < 2 {
+                db::set_starred(&conn, id, true).unwrap();
+            }
+            starred_ids.push(id);
+        }
+
+        // Populate normal_feed with 5 recent articles and 0 starred (0% -> 0.0 bonus).
+        let mut normal_ids = Vec::new();
+        for i in 0..5 {
+            normal_ids.push(add_article(
+                &conn,
+                normal_feed,
+                &format!("nf-{i}"),
+                &format!("Normal {i}"),
+            ));
+        }
+
+        // Mark normal_ids[1] as previously user_rescued so a low score stays rescued.
+        let mut matcher = crate::topics::TopicBatchMatcher::load(&conn).unwrap();
+        db::upsert_article_triage_with_matcher(
+            &conn,
+            normal_ids[1],
+            &db::NewArticleTriage {
+                status: "high",
+                base_score: Some(2.0),
+                interest_delta: 0.0,
+                final_score: Some(7.0),
+                ai_tags: vec![],
+                reason: "prev",
+                model_used: "test",
+            },
+            &[],
+            &mut matcher,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE article_triage SET user_rescued = 1 WHERE article_id = ?1",
+            [normal_ids[1]],
+        )
+        .unwrap();
+
+        let expected = vec![
+            input(starred_ids[0], "Starred 0"),
+            input(starred_ids[1], "Starred 1"),
+            input(normal_ids[0], "Normal 0"),
+            input(normal_ids[1], "Normal 1"),
+            input(normal_ids[2], "Normal 2"), // missing from parsed -> failed
+            input(normal_ids[3], "Changed Title"), // title mismatch -> skipped/failed
+            input(999_999_999, "Deleted Article"), // missing in DB -> skipped/failed
+        ];
+
+        let mut parsed_map = HashMap::new();
+        parsed_map.insert(starred_ids[0], parsed(6.5, "rust"));
+        parsed_map.insert(starred_ids[1], parsed(5.0, "rust"));
+        parsed_map.insert(normal_ids[0], parsed(6.5, "rust"));
+        parsed_map.insert(normal_ids[1], parsed(1.5, "rust"));
+        parsed_map.insert(normal_ids[3], parsed(8.0, "rust"));
+        parsed_map.insert(999_999_999, parsed(8.0, "rust"));
+
+        let stats =
+            apply_triage_results(&conn, &expected, &parsed_map, "test-model", 7.0, 4.0).unwrap();
+        assert_eq!(stats.done, 4);
+        assert_eq!(stats.failed, 3);
+        // starred_ids[0] gets 6.5 + 0.5 = 7.0 -> high; normal_ids[0] gets 6.5 + 0.0 = 6.5 -> normal.
+        assert_eq!(stats.high, 1);
+        assert_eq!(stats.low, 0);
+
+        let (sf0_score, sf0_status): (f64, String) = conn
+            .query_row(
+                "SELECT final_score, status FROM article_triage WHERE article_id = ?1",
+                [starred_ids[0]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!((sf0_score - 7.0).abs() < 1e-6);
+        assert_eq!(sf0_status, "high");
+
+        let (nf0_score, nf0_status): (f64, String) = conn
+            .query_row(
+                "SELECT final_score, status FROM article_triage WHERE article_id = ?1",
+                [normal_ids[0]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!((nf0_score - 6.5).abs() < 1e-6);
+        assert_eq!(nf0_status, "normal");
+
+        // Rescued article must NOT be downgraded to `low`.
+        let nf1_status: String = conn
+            .query_row(
+                "SELECT status FROM article_triage WHERE article_id = ?1",
+                [normal_ids[1]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(nf1_status, "low");
+
+        // Missing from parsed -> marked failed.
+        let nf2_status: String = conn
+            .query_row(
+                "SELECT status FROM article_triage WHERE article_id = ?1",
+                [normal_ids[2]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nf2_status, "failed");
+
+        // Title-changed article must NOT have a triage row written.
+        let nf3_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM article_triage WHERE article_id = ?1",
+                [normal_ids[3]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nf3_count, 0);
     }
 }

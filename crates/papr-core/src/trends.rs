@@ -229,27 +229,55 @@ pub fn list_promotable_candidates(conn: &Connection) -> AppResult<CandidateTopic
     })?;
     let mut candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut sample_stmt = conn.prepare(
-        "SELECT a.id, a.title, f.title, COALESCE(a.published_at, a.fetched_at)
-           FROM candidate_topic_articles cta
-           JOIN articles a ON a.id = cta.article_id
-           JOIN feeds f ON f.id = a.feed_id
-          WHERE cta.candidate_id = ?1
-          ORDER BY cta.score DESC, datetime(COALESCE(a.published_at, a.fetched_at)) DESC
-          LIMIT 3",
-    )?;
-    for cand in &mut candidates {
-        let samples = sample_stmt
-            .query_map([cand.id], |r| {
-                Ok(CandidateSampleArticle {
-                    article_id: r.get(0)?,
-                    title: r.get(1)?,
-                    feed_title: r.get(2)?,
-                    published_at: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        cand.sample_articles = samples;
+    if !candidates.is_empty() {
+        let candidate_ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
+        let mut samples_by_candidate: HashMap<i64, Vec<CandidateSampleArticle>> =
+            HashMap::with_capacity(candidates.len());
+
+        for chunk in candidate_ids.chunks(ID_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT candidate_id, article_id, title, feed_title, published_at
+                   FROM (
+                     SELECT cta.candidate_id,
+                            a.id AS article_id,
+                            a.title,
+                            f.title AS feed_title,
+                            COALESCE(a.published_at, a.fetched_at) AS published_at,
+                            ROW_NUMBER() OVER (
+                              PARTITION BY cta.candidate_id
+                              ORDER BY cta.score DESC, datetime(COALESCE(a.published_at, a.fetched_at)) DESC
+                            ) AS rn
+                       FROM candidate_topic_articles cta
+                       JOIN articles a ON a.id = cta.article_id
+                       JOIN feeds f ON f.id = a.feed_id
+                      WHERE cta.candidate_id IN ({placeholders})
+                   )
+                  WHERE rn <= 3
+                  ORDER BY candidate_id ASC, rn ASC"
+            );
+            let mut sample_stmt = conn.prepare(&sql)?;
+            let mut rows = sample_stmt.query(params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                let candidate_id: i64 = r.get(0)?;
+                samples_by_candidate.entry(candidate_id).or_default().push(
+                    CandidateSampleArticle {
+                        article_id: r.get(1)?,
+                        title: r.get(2)?,
+                        feed_title: r.get(3)?,
+                        published_at: r.get(4)?,
+                    },
+                );
+            }
+        }
+
+        for cand in &mut candidates {
+            if let Some(samples) = samples_by_candidate.remove(&cand.id) {
+                cand.sample_articles = samples;
+            }
+        }
     }
 
     Ok(CandidateTopicsResponse {
@@ -363,6 +391,16 @@ pub fn promote_candidate_topic(conn: &Connection, candidate_id: i64) -> AppResul
     Ok(topic)
 }
 
+const UNMATCHED_ARTICLES_SQL: &str = "SELECT a.id, a.feed_id, a.title,
+        strftime('%Y-%m-%d', COALESCE(a.published_at, a.fetched_at))
+   FROM articles a
+  WHERE a.article_kind <> 'ai_merged'
+    AND NOT EXISTS (SELECT 1 FROM topic_articles ta WHERE ta.article_id = a.id)
+    AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime(?1, ?2)
+    AND datetime(COALESCE(a.published_at, a.fetched_at)) < datetime(?1, '+1 day')
+  ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
+  LIMIT 1500";
+
 fn load_unmatched_articles(
     conn: &Connection,
     today: &str,
@@ -394,17 +432,7 @@ fn load_unmatched_articles(
     }
 
     let modifier = format!("-{} days", window_days.max(1));
-    let mut art_stmt = conn.prepare(
-        "SELECT a.id, a.feed_id, a.title,
-                strftime('%Y-%m-%d', COALESCE(a.published_at, a.fetched_at))
-           FROM articles a
-          WHERE a.article_kind <> 'ai_merged'
-            AND a.id NOT IN (SELECT article_id FROM topic_articles)
-            AND date(COALESCE(a.published_at, a.fetched_at)) >= date(?1, ?2)
-            AND date(COALESCE(a.published_at, a.fetched_at)) <= date(?1)
-          ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
-          LIMIT 1500",
-    )?;
+    let mut art_stmt = conn.prepare(UNMATCHED_ARTICLES_SQL)?;
     let raw_articles = art_stmt
         .query_map(params![today, modifier], |r| {
             Ok((
@@ -1435,5 +1463,180 @@ mod tests {
                     .any(|d| d.contains("SCAN article_embeddings")),
             "unexpected embedding query plan: {emb_plan:?}"
         );
+    }
+
+    #[test]
+    fn load_unmatched_articles_uses_idx_articles_sort_range_search_and_exact_day_boundaries() {
+        let conn = test_conn();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {UNMATCHED_ARTICLES_SQL}"))
+            .unwrap()
+            .query_map(params!["2026-04-15", "-14 days"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("SEARCH a USING INDEX idx_articles_sort")),
+            "expected SEARCH on idx_articles_sort, got: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("SCAN a")),
+            "must not full-scan articles table, got: {plan:?}"
+        );
+
+        let f1 = db::insert_feed(
+            &conn,
+            "https://bounds.example/rss",
+            None,
+            "Bounds Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let insert_ts = |guid: &str, title: &str, published_at: Option<&str>, fetched_at: &str| {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, url, body_text, published_at, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, 'body', ?5, ?6)",
+                params![f1, guid, title, format!("https://bounds.example/{guid}"), published_at, fetched_at],
+            )
+            .unwrap();
+        };
+
+        // 14-day window ending on 2026-04-15 spans [2026-04-01 00:00:00, 2026-04-16 00:00:00).
+        insert_ts(
+            "before-1s-rfc",
+            "Before 1s RFC",
+            Some("2026-03-31T23:59:59Z"),
+            "2026-03-31 23:59:59",
+        );
+        insert_ts(
+            "before-1s-sql",
+            "Before 1s SQL",
+            None,
+            "2026-03-31 23:59:59",
+        );
+        insert_ts(
+            "start-exact",
+            "Start Exact",
+            Some("2026-04-01T00:00:00Z"),
+            "2026-04-01 00:00:00",
+        );
+        insert_ts(
+            "today-end-rfc",
+            "Today End RFC",
+            Some("2026-04-15T23:59:59Z"),
+            "2026-04-15 23:59:59",
+        );
+        insert_ts(
+            "today-end-sql",
+            "Today End SQL",
+            None,
+            "2026-04-15 23:59:58",
+        );
+        insert_ts(
+            "next-day",
+            "Next Day",
+            Some("2026-04-16T00:00:00Z"),
+            "2026-04-16 00:00:00",
+        );
+
+        let (_, articles) = load_unmatched_articles(&conn, "2026-04-15", 14, None).unwrap();
+        let titles: Vec<&str> = articles.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Today End RFC", "Today End SQL", "Start Exact"]
+        );
+    }
+
+    #[test]
+    fn list_promotable_candidates_batches_top_3_samples_per_candidate_in_order() {
+        let conn = test_conn();
+        let f1 = db::insert_feed(
+            &conn,
+            "https://cand.example/rss",
+            None,
+            "Cand Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let mut art_ids = Vec::new();
+        for (i, ts) in [
+            "2026-04-10T10:00:00Z",
+            "2026-04-11T10:00:00Z",
+            "2026-04-12T10:00:00Z",
+            "2026-04-13T10:00:00Z",
+            "2026-04-14T10:00:00Z",
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, url, body_text, published_at, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, 'body', ?5, ?5)",
+                params![f1, format!("a-{i}"), format!("Art {i}"), format!("https://cand.example/{i}"), ts],
+            )
+            .unwrap();
+            art_ids.push(conn.last_insert_rowid());
+        }
+
+        // Create 2 promotable candidates.
+        conn.execute(
+            "INSERT INTO candidate_topics(label, normalized_label, seed_tags_json, hit_count, consecutive_days, feed_count, state, status, first_seen_date, last_seen_date)
+             VALUES ('Cand A', 'cand a', '[]', 5, 3, 2, 'emerging', 'promotable', '2026-04-10', '2026-04-14')",
+            [],
+        )
+        .unwrap();
+        let c1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO candidate_topics(label, normalized_label, seed_tags_json, hit_count, consecutive_days, feed_count, state, status, first_seen_date, last_seen_date)
+             VALUES ('Cand B', 'cand b', '[]', 4, 2, 2, 'emerging', 'promotable', '2026-04-10', '2026-04-14')",
+            [],
+        )
+        .unwrap();
+        let c2 = conn.last_insert_rowid();
+
+        // Candidate 1: 5 articles with ties on score broken by published_at DESC.
+        for (idx, score) in [(0, 0.5), (1, 0.9), (2, 0.9), (3, 0.7), (4, 0.8)] {
+            conn.execute(
+                "INSERT INTO candidate_topic_articles(candidate_id, article_id, score) VALUES (?1, ?2, ?3)",
+                params![c1, art_ids[idx], score],
+            )
+            .unwrap();
+        }
+        // Candidate 2: 4 articles.
+        for (idx, score) in [(0, 1.0), (1, 0.4), (2, 0.6), (3, 0.8)] {
+            conn.execute(
+                "INSERT INTO candidate_topic_articles(candidate_id, article_id, score) VALUES (?1, ?2, ?3)",
+                params![c2, art_ids[idx], score],
+            )
+            .unwrap();
+        }
+
+        let resp = list_promotable_candidates(&conn).unwrap();
+        assert_eq!(resp.candidates.len(), 2);
+
+        let cand_a = resp.candidates.iter().find(|c| c.id == c1).unwrap();
+        let a_titles: Vec<&str> = cand_a
+            .sample_articles
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect();
+        // Top 3 for c1: Art 2 (0.9, 04-12), Art 1 (0.9, 04-11), Art 4 (0.8, 04-14).
+        assert_eq!(a_titles, vec!["Art 2", "Art 1", "Art 4"]);
+
+        let cand_b = resp.candidates.iter().find(|c| c.id == c2).unwrap();
+        let b_titles: Vec<&str> = cand_b
+            .sample_articles
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect();
+        // Top 3 for c2: Art 0 (1.0), Art 3 (0.8), Art 2 (0.6).
+        assert_eq!(b_titles, vec!["Art 0", "Art 3", "Art 2"]);
     }
 }
