@@ -552,7 +552,7 @@ function ArticleList({ onToast }: Props) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const listboxRef = useRef<HTMLDivElement>(null);
-  const [listWidthPx, setListWidthPx] = useState(380);
+  const [galleryColumnsState, setGalleryColumnsState] = useState(1);
 
   const activeFeed = query.kind === "feed" ? feedById[query.value] : undefined;
   const effectiveViewMode = resolveEffectiveViewMode(
@@ -563,20 +563,29 @@ function ArticleList({ onToast }: Props) {
   const isGallery = effectiveViewMode === "gallery";
 
   useEffect(() => {
+    if (!isGallery) {
+      setGalleryColumnsState(1);
+      return;
+    }
     const el = scrollRef.current;
     if (!el) return;
     const update = () => {
       const w = el.clientWidth;
-      if (w > 0) setListWidthPx(w);
+      if (w > 0) {
+        const nextCols = computeGalleryColumns(w);
+        if (galleryColumnsRef.current !== nextCols) {
+          setGalleryColumnsState(nextCols);
+        }
+      }
     };
     update();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [isGallery]);
 
-  const galleryColumns = isGallery ? computeGalleryColumns(listWidthPx) : 1;
+  const galleryColumns = isGallery ? galleryColumnsState : 1;
   const galleryColumnsRef = useRef(galleryColumns);
   galleryColumnsRef.current = galleryColumns;
   const virtualRowCount = isGallery
