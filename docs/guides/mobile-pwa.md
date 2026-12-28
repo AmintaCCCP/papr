@@ -1,6 +1,6 @@
 # 局域网移动 PWA、离线媒体播放与手势分诊指南（Mobile PWA）
 
-本指南覆盖 Papr 的内嵌局域网移动 Web/PWA 服务、回环离线媒体播放与移动端手势分诊子系统（含 PR #277 手势分诊升级，同步基准提交 `cde1ce3`）：
+本指南覆盖 Papr 的内嵌局域网移动 Web/PWA 服务、回环离线媒体播放与移动端手势分诊子系统（含 PR #277 手势分诊、PR #286 二分高亮包裹优化与 PR #289 64 KiB 流式音频 Range，同步基准提交 `954cf2c`）：
 1. **编译期内嵌局域网 HTTP 服务与一次性配对码鉴权**（`src-tauri/src/web_server.rs`、`src-tauri/src/server_lifecycle.rs`）
 2. **基于 `mobile-sync` 的桌面/移动实时双向同步与 `LocalMediaServerHandle` HTTP Range 音频服务**（`src-tauri/src/web_server.rs`）
 3. **无构建移动端 PWA 前端、列表滑动分诊与无障碍降级**（`src-tauri/mobile-web/app.js`、`src-tauri/mobile-web/styles.css`、`src-tauri/mobile-web/index.html`）
@@ -42,7 +42,7 @@ sequenceDiagram
     Desktop-->>Desktop: 实时刷新文章列表、未读计数与播客播放进度
 
     Desktop->>MediaSrv: 3. 桌面 PlayerBar 请求本地离线播客音频（Range: bytes=...）
-    MediaSrv-->>Desktop: 返回 200 OK / 206 Partial Content（Accept-Ranges + Content-Range）/ 416
+    MediaSrv-->>Desktop: AsyncFileRangeBody 64 KiB 分块流式返回 200 OK / 206 Partial Content / 416（O(1) 内存）
 ```
 
 ### 图 2：移动端文章列表手势分诊与下拉刷新状态机（`mobile-web/app.js`）
@@ -87,12 +87,13 @@ flowchart TD
 - 移动端与桌面端共享同一个 `AppState` 与 `DbPool`（单写 4 读 SQLite WAL 连接池）。
 - 每当移动端触发已读/未读切换、星标、稍后阅读、划线创建/更新/删除或播客播放进度更新时，`web_server.rs` 在数据库提交完成后立即向桌面 Webview 派发 **`mobile-sync`** 事件，桌面端随即刷新未读计数、列表状态与播客进度，无需手动刷新。
 
-### 3.3 `LocalMediaServerHandle` 离线音频 HTTP Range 服务
+### 3.3 `LocalMediaServerHandle` 与 64 KiB `AsyncFileRangeBody` 流式音频 Range 服务（PR #289）
 
 - 即使局域网移动 Web 服务处于关闭状态，桌面端仍通过独立的本地回环媒体服务 **`LocalMediaServerHandle`** 为已缓存的离线播客音频（`podcast-cache/`）提供标准 HTTP 字节范围请求支持：
   - 无 `Range` 头：返回 **`200 OK`** 与完整音频流（附带 `Accept-Ranges: bytes`）；
   - 合法 `Range: bytes=<start>-<end>`：返回 **`206 Partial Content`**、`Content-Range` 与精确 `Content-Length`，支持 `PlayerBar` 与移动浏览器秒级拖拽进度条；
   - 越界或不可满足范围：规范返回 **`416 Range Not Satisfiable`**。
+- **64 KiB 分块异步流式传输（`AsyncFileRangeBody`）**：`src-tauri/src/web_server.rs` 实现了自定义 `hyper::body::Body` 流式响应体 **`AsyncFileRangeBody`**（`RespBody::FileStream`），按固定 **`AUDIO_STREAM_CHUNK_BYTES = 64 * 1024`（64 KiB）** 从已 `seek` 定位的 `tokio::fs::File` 按需异步读出帧数据，避免将整段播客文件读入堆内存；峰值堆内存恒定为 **O(1)**，且在客户端取消或拖动跳转丢弃连接时立即释放文件句柄与 64 KiB 缓冲区。
 
 ---
 
@@ -108,6 +109,12 @@ PR #277 为移动端文章列表新增原生级滑动分诊与下拉刷新手势
 | **左滑快捷操作区** | `SWIPE_LEFT_OPEN_WIDTH_PX` / `SWIPE_LEFT_SNAP_THRESHOLD_PX` / `SWIPE_LEFT_MAX_PX` | 展开宽 **`160px`** · 吸附阈值 `56px` · 最大 `184px` | 左滑超过 `56px` 自动吸附展开 `160px` 操作区，露出「星标」与「稍后阅读」快捷按钮（同一时间仅保持单行展开） |
 | **下拉刷新** | `PTR_THRESHOLD_PX` / `PTR_MAX_PULL_PX` / `PTR_REFRESHING_HEIGHT_PX` | 触发 **`64px`** · 最大 `96px` · 刷新占位 `44px` | 列表滚动至顶部时下拉超过 `64px` 释放即刷新最新文章流 |
 | **无障碍点击降级** | `tabindex` + `aria-label` | 展开时可聚焦，收起时隔离焦点 | 左滑操作区中的「星标」与「稍后阅读」均为语义化 `<button>`，动态维护 `tabindex` 与本地化 `aria-label`（同时在文章阅读页底栏提供直接点击入口），确保屏幕阅读器与键盘/开关控制用户无需依赖滑动手势即可完成全部分诊操作 |
+
+### 4.1 移动端二分查找高亮包裹优化（PR #286，`src-tauri/mobile-web/app.js`）
+
+在长文章包含大量内联划线与重叠批注时，`mobile-web/app.js` 摒弃了对全部文本节点跨度（`spans`）的线性扫描，改为基于有序区间与二分查找的高效渲染路径：
+- **`findFirstCoveringSpan(spans, start)`**：对文章文本节点跨度数组执行 `O(log N)` 二分查找，直接定位覆盖目标高亮起点 `start` 的首个文本节点；
+- **有序占用区间维护（`subtractOccupiedIntervals` / `insertOccupiedInterval`）**：通过二分插入维护已包裹高亮的有序占用区间数组，并在反向遍历目标文本节点时切分并包裹 `<mark class="papr-hl">`，显著降低移动端长文高亮渲染的主线程耗时与 DOM 抖动。
 
 ---
 

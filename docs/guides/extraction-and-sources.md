@@ -33,14 +33,17 @@ flowchart TB
         XHS["小红书低频抖动节流 + Patchright 回退 + PlatformAuthBanner<br/>XhsCircuitBreaker 持久熔断（15m-6h + 半开探针）<br/>StateScanner 线性扫描 + 有界序列化（64层 / 50000节点 / 10000数组 / WeakSet）"]
     end
 
-    subgraph Extraction["全文提取流水线（extraction/mod.rs + commands.rs）"]
+    subgraph Extraction["全文提取流水线（extraction/mod.rs + site_rules.rs + commands.rs）"]
         HTML["抓取原始网页 HTML"] --> S1["1. streaming_ssr::reconstruct_streaming_ssr<br/>还原 Next.js RSC / Nuxt / Astro 流式 SSR 碎片"]
         S1 --> S2["2. metadata::extract_metadata<br/>提取标题、作者、发布时间与主图"]
         S2 --> S3["3. discussions::try_extract_discussion<br/>识别社区/论坛讨论串结构"]
-        S3 --> S4["4. academic + dom_smoothie::Readability<br/>提取脚注 → 规范化公式 → Readability 正文抽取 → 回挂缺失脚注"]
-        S4 --> S5["5. sanitize::sanitize<br/>白名单 HTML 净化 · HTTP(S) 链接白名单<br/>安全内嵌 SVG 与 MathJax/KaTeX 公式（ID 命名空间隔离）"]
+        S3 --> S4PRE["4. academic 预处理<br/>extract_footnotes + normalize_math_html"]
+        S4PRE --> S4A{"4a. site_rules::try_extract_with_site_rule<br/>匹配 8 站点内置规则 + lol_html 去噪<br/>且净化文本 ≥ MIN_NATIVE_TEXT_CHARS (120)？"}
+        S4A -->|"是（命中且正文达标）"| DONE["返回干净 HTML 正文（已回挂脚注 + sanitize）"]
+        S4A -->|"否（无规则 / 文本过短）"| S4B["4b. dom_smoothie::Readability<br/>通用正文抽取 + 回挂缺失脚注"]
+        S4B --> S5["5. sanitize::sanitize<br/>白名单 HTML 净化 · HTTP(S) 链接白名单<br/>安全内嵌 SVG 与 MathJax/KaTeX 公式（ID 命名空间隔离）"]
         S5 --> GATE{"桌面端自动质量门控<br/>text < 120 字 且 raw_html ≥ 1024 B？"}
-        GATE -->|"否（正文完整）"| DONE["返回干净 HTML 正文"]
+        GATE -->|"否（正文完整）"| DONE
         GATE -->|"是（疑似 CSR/壳页面）"| WX["自动回退 webxtract<br/>（由 WebxtractEngineManager 托管）"]
         WX --> DONE
     end
@@ -57,10 +60,28 @@ flowchart TB
 | **Stage 1** | `streaming_ssr::reconstruct_streaming_ssr` | 针对采用 React Streaming SSR / Next.js Flight 等流式注水技术的现代站点，先在 HTML 层拼装被拆散的隐藏模板块，避免正文在 DOM 解析前丢失 |
 | **Stage 2** | `metadata::extract_metadata` | 从 OpenGraph、Twitter Card、JSON-LD 及语义标签中抽取结构化标题、作者、发布时间与封面图 |
 | **Stage 3** | `discussions::try_extract_discussion` | 专门识别论坛与技术讨论串（如楼层/评论树结构）；若命中则直接输出保真讨论排版，避免被传统文章算法误删回复 |
-| **Stage 4** | `academic` + `dom_smoothie::Readability` | 先执行 `academic::extract_footnotes` 与 `academic::normalize_math_html`（保护 KaTeX/MathML/LaTeX 公式），再经 `dom_smoothie::Readability` 提取主正文，最后通过 `academic::reattach_missing_footnotes` 回挂可能被裁掉的学术脚注 |
+| **Stage 4a** | `site_rules::try_extract_with_site_rule` | **站点专属提取与去噪层（PR #288）**：在 `academic` 预处理之后、通用 `Readability` 之前优先执行；针对 8 个主流中英文科技与新闻站点按优先级匹配正文容器并用 `lol_html` 确定性剥离广告位、订阅弹窗、二维码栏与推荐卡片，随后回挂缺失脚注并经 `sanitize::sanitize` 净化；若未命中规则、未匹配选择器或净化后纯文本长度 `< MIN_NATIVE_TEXT_CHARS`（`120` 字符），则无缝回退至 Stage 4b |
+| **Stage 4b** | `academic` + `dom_smoothie::Readability` | 在 `academic::extract_footnotes` 与 `academic::normalize_math_html`（保护 KaTeX/MathML/LaTeX 公式）的基础上，经通用 `dom_smoothie::Readability` 提取主正文，最后通过 `academic::reattach_missing_footnotes` 回挂可能被裁掉的学术脚注 |
 | **Stage 5** | `sanitize::sanitize` | 执行严格 HTML 白名单净化，剥离脚本、危险事件属性与跟踪像素，强制 HTTP(S) 链接白名单（PR #228）并对规则改写后的 HTML 执行二次净化（PR #226）；支持**安全内嵌 SVG 矢量图与 MathJax/KaTeX SVG 公式渲染**（PR #248）：通过 `SVG_TAGS` 白名单放行安全矢量标签、由 `EXTRA_CLEAN_CONTENT_TAGS` 整树剥离危险标签（如 `foreignObject`/`animate`/`handler`/`iframe`/`object`/`embed` 等），并经 `sanitize_svg_dom` 保留本地 `#id` 片段引用同时施加唯一命名空间前缀（`papr-svg-{n}-`） |
 
-### 3.1 桌面端自动回退与手动深度提取
+### 3.1 Stage 4a 内置 8 站点提取与去噪规则（`crates/papr-core/src/extraction/site_rules.rs`）
+
+`SITE_RULES` 为以下 **8 个高频中英文站点**提供声明式 `SiteRule`（包含精确/父域名后缀匹配的 `domains`、按优先级排列的 `content_selectors` 及交由 `lol_html` 流式移除的 `remove_selectors`；当多块正文分散在不同节点如 BBC `text-block` 时按文档顺序拼接）：
+
+| 序号 | 站点名称 | 匹配域名（`domains`） | 典型去噪目标（`lol_html`） |
+| --- | --- | --- | --- |
+| 1 | **微信公众号** | `mp.weixin.qq.com` | PC 二维码、工具栏、赞赏区、点赞评论区、公众号名片 iframe 与底部广告区 |
+| 2 | **知乎专栏** | `zhuanlan.zhihu.com` | 话题/审核信息、赞赏与推荐卡片、底部操作栏与链接卡片遮罩 |
+| 3 | **The Verge** | `theverge.com` | Newsletter 订阅框、Recirculation 推荐列表、广告容器与 `aside` |
+| 4 | **TechCrunch** | `techcrunch.com` | Newsletter 注册块、内联 CTA、相关文章、活动推广与广告单元 |
+| 5 | **Cloudflare Blog** | `blog.cloudflare.com` | 订阅框、相关文章、分享按钮、作者简介、标签栏与 CTA 横幅 |
+| 6 | **BBC** | `bbc.com`、`bbc.co.uk` | 链接块、标签/主题列表、广告槽位、Newsletter 注册框与 `aside`（正文自动拼接多个 `[data-component="text-block"]`） |
+| 7 | **Ars Technica** | `arstechnica.com` | Newsletter 订阅、相关报道、侧边栏、广告包装器与社交链接 |
+| 8 | **Wired** | `wired.com` | Newsletter 表单、热门回流推荐（`Recirc`）、营销组件与广告包装器 |
+
+> **安全回退保证**：Stage 4a 仅在命中站点规则、提取到正文容器、完成 `lol_html` 去噪与脚注回挂，且 `sanitize::sanitize` 后的纯文本字符数 **`>= MIN_NATIVE_TEXT_CHARS`（`120`）** 时直接返回；否则自动返回 `None` 并无缝落回 `dom_smoothie::Readability`，确保目标站点改版导致选择器失效时不会产出空白正文。
+
+### 3.2 桌面端自动回退与手动深度提取
 
 - **自动质量门控阈值**（`src-tauri/src/commands.rs`）：当原生提取结果满足 **纯文本长度 `< MIN_NATIVE_TEXT_CHARS`（`120` 字符）** 且 **原始网页体积 `>= MIN_RAW_HTML_FOR_FALLBACK_BYTES`（`1024` 字节）** 时，桌面端判定该页面可能依赖前端脚本渲染，自动调用内置 Bun 驱动的 `webxtract` 引擎补抓正文。
 - **手动深度提取（`extract_fulltext_deep`）**：用户可在阅读器工具栏手动触发深度提取，强制经过深度渲染链路重新抽取当前文章。

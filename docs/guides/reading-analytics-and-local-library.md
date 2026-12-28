@@ -1,9 +1,9 @@
 # 本地阅读统计、本地文档库、网页剪藏与画廊视图指南（Reading Analytics & Local Library）
 
-本指南覆盖 Papr 的本地阅读洞察与个人资料库扩展子系统（合入于 PR #274，同步基准提交 `cde1ce3`）：
-1. **本地阅读会话记录与多维阅读统计**（`crates/papr-core/src/db.rs`、`src-tauri/src/commands.rs`、`src/components/ReadingAnalyticsDialog.tsx`）
+本指南覆盖 Papr 的本地阅读洞察与个人资料库扩展子系统（合入于 PR #274，并同步 PR #286 / PR #287 能力至基准提交 `954cf2c`）：
+1. **本地阅读会话记录、多维阅读统计与订阅源信噪比高低双榜**（`crates/papr-core/src/db.rs`、`src-tauri/src/commands.rs`、`src/lib/feedSignalStats.ts`、`src/components/ReadingAnalyticsDialog.tsx`）
 2. **本地文档导入（MD / TXT / EPUB / PDF）与安全解析护栏**（`crates/papr-core/src/ingestion/local_doc.rs`）
-3. **一键网页剪藏（`papr://clip`）与单源画廊视图**（`src-tauri/src/lib.rs`、`src-tauri/src/commands.rs`、`src/components/ArticleGallery.css`、`src/lib/viewMode.ts`）
+3. **一键网页剪藏（`papr://clip`）与单源画廊视图（`ResizeObserver` 自适应列宽）**（`src-tauri/src/lib.rs`、`src-tauri/src/commands.rs`、`src/components/ArticleList.tsx`、`src/components/ArticleGallery.css`、`src/lib/viewMode.ts`）
 4. **SQLite v52–v54 迁移与云同步隔离边界**（`crates/papr-core/src/cloud_sync/mod.rs`）
 
 ---
@@ -47,10 +47,10 @@ flowchart TB
         CLIP --> CLIPDB[("Web Clips 虚拟源<br/>source_type = web_clip")]
     end
 
-    subgraph AnalyticsView["阶段 3：阅读统计与单源画廊视图"]
+    subgraph AnalyticsView["阶段 3：阅读统计、信噪比双榜与单源画廊视图"]
         READ["桌面阅读器阅读文章"] --> REC["record_reading_session<br/>写入 reading_sessions（v52）"]
-        REC --> AGG["get_reading_analytics<br/>ReadingAnalyticsDialog 可视化统计"]
-        VMODE["set_feed_view_mode(feed_id, mode)<br/>更新 feeds.view_mode（v53）"] --> GAL["ArticleGallery.css 卡片网格渲染"]
+        REC --> AGG["get_reading_analytics + getFeedHealthSummary<br/>ReadingAnalyticsDialog（阅读统计 + 信噪比高低双榜 + 一键暂停/降至每日）"]
+        VMODE["set_feed_view_mode(feed_id, mode)<br/>更新 feeds.view_mode（v53）"] --> GAL["ArticleList ResizeObserver 自适应列宽<br/>+ ArticleGallery.css 卡片网格渲染"]
     end
 
     subgraph SyncBoundary["阶段 4：云同步隔离边界（cloud_sync/mod.rs + SQLite v54 触发器）"]
@@ -113,10 +113,15 @@ flowchart TB
 | **网页剪藏（2 个）** | **`clip_url`** | 抓取目标 HTTP(S) 网页、执行五阶段正文提取并保存至「网页剪藏」虚拟源（自动加入稍后阅读） |
 | | **`take_pending_clip_link`** | 消费冷启动期间由 `handle_deep_links` 缓冲的 `papr://clip?url=...` 待处理剪藏链接 |
 
-### 5.2 前端交互组件
+### 5.2 前端交互组件与渲染优化
 
-- **本地阅读统计弹窗（`src/components/ReadingAnalyticsDialog.tsx`）**：展示总阅读时长、已读文章数、连续阅读天数（Streak）、按日阅读活跃热力/柱状图与高频阅读订阅源排行，并提供一键清空统计历史入口（调用 `clear_reading_sessions`）。
-- **单源画廊视图（`src/components/ArticleGallery.css`、`src/lib/viewMode.ts`）**：在订阅源列表顶部切换视图模式后，文章流无缝切换为响应式多列图文卡片网格（优先展示文章封面图、标题、来源与发布时间），兼容全部 8 套内置视觉主题与墨水屏模式。
+- **本地阅读统计弹窗与订阅源信噪比高低双榜（`src/components/ReadingAnalyticsDialog.tsx`、`src/lib/feedSignalStats.ts`，PR #287）**：
+  - 展示总阅读时长、已读文章数、连续阅读天数（Streak）、按日阅读活跃热力/柱状图与高频阅读订阅源排行，并提供一键清空统计历史入口（调用 `clear_reading_sessions`）与统计追踪暂停开关；
+  - **订阅源信噪比高低双榜（`buildFeedSignalRankings`）**：基于 `getFeedHealthSummary({ highNoiseDays })` 计算各源近期阅读率（`readRate`），在统计弹窗中并列展示两大榜单（默认每榜最多 `8` 条）：
+    1. **高噪声低阅读榜（`highNoise`）**：筛选已被标记为 `high_noise` 或近期发文 `>= 3` 篇（`HIGH_NOISE_MIN_RECENT = 3`）且阅读率 `< 20%`（`HIGH_NOISE_MAX_READ_RATE = 0.2`）的未暂停订阅源，按近期未读数降序排列；
+    2. **高价值深度阅读榜（`highValue`）**：筛选具备足够文章样本（近期有更新或总文章 `>= 3`，`HIGH_VALUE_MIN_TOTAL = 3`）且阅读率 `>= 60%`（`HIGH_VALUE_MIN_READ_RATE = 0.6`）的订阅源，按阅读率与有效阅读篇数降序排列；
+  - **一键降噪操作**：在高噪声榜的每条订阅源行内直接提供「**暂停 / 恢复（Pause / Resume）**」（通过 `keepNoiseIds` 在当前弹窗会话内原地保留行并切换为恢复按钮，防止误触后列表瞬间跳动）以及「**降至每日刷新**」（调用 `setFeedRefreshInterval(feed.id, DAILY_REFRESH_INTERVAL_MIN)` 将单源刷新间隔设为 **`1440` 分钟**）。
+- **单源画廊视图与 `ResizeObserver` 自适应列宽优化（`src/components/ArticleList.tsx`、`src/components/ArticleGallery.css`、`src/lib/viewMode.ts`，PR #286）**：在订阅源列表顶部切换视图模式后，文章流无缝切换为响应式多列图文卡片网格（优先展示文章封面图、标题、来源与发布时间），兼容全部 8 套内置视觉主题与墨水屏/反射式液晶模式。`ArticleList.tsx` 通过原生 **`ResizeObserver`** 监听滚动容器宽度变化并结合 `computeGalleryColumns` 动态计算列数与虚拟行数（`virtualRowCount = Math.ceil(items.length / galleryColumns)`），仅在列数实际变化时更新 React 状态，避免拖拽调整侧边栏或窗口尺寸时触发冗余重排与重渲染。
 
 ---
 
