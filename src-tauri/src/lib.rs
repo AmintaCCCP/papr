@@ -618,6 +618,7 @@ pub fn run() {
             briefing_channel_commands::briefing_test_im_channel,
             commands::get_tts_engine_status,
             commands::synthesize_tts_speech,
+            commands::fetch_cloud_tts_models,
             commands::export_briefing_audio,
             local_tts_commands::get_local_tts_status,
             local_tts_commands::get_local_tts_config,

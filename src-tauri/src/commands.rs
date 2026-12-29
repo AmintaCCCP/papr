@@ -7628,63 +7628,175 @@ pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResul
         .await
 }
 
+fn non_empty_setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
+    db::get_setting(conn, key)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn load_briefing_tts_config(
     conn: &rusqlite::Connection,
     models_dir: &std::path::Path,
 ) -> papr_core::briefing_audio::BriefingTtsConfig {
-    let provider = db::get_setting(conn, "ai_provider")
+    use papr_core::briefing_audio::{
+        is_legacy_fish_compat_url, is_openai_tts_model, is_openai_voice_preset, BriefingTtsConfig,
+        BriefingTtsMode, CloudTtsProvider,
+    };
+
+    let ai_provider = db::get_setting(conn, "ai_provider")
         .ok()
         .flatten()
         .unwrap_or_default();
-    let tts_api_key = db::get_setting(conn, "tts_api_key")
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if provider.eq_ignore_ascii_case("openai") {
-                db::get_setting(conn, "ai_api_key")
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            }
-        });
-    let tts_base_url = db::get_setting(conn, "tts_base_url")
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if provider.eq_ignore_ascii_case("openai") {
-                db::get_setting(conn, "ai_base_url")
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            }
-        });
-    let tts_mode = papr_core::briefing_audio::BriefingTtsMode::from_setting(
-        db::get_setting(conn, "tts_mode").ok().flatten().as_deref(),
+    let legacy_base_url = non_empty_setting(conn, "tts_base_url");
+    let explicit_provider = CloudTtsProvider::from_setting(
+        db::get_setting(conn, "tts_cloud_provider")
+            .ok()
+            .flatten()
+            .as_deref(),
     );
-    let tts_model = db::get_setting(conn, "tts_model")
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty());
-    let tts_voice = db::get_setting(conn, "tts_voice")
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty());
+    let legacy_migrated_fish = explicit_provider.is_none()
+        && CloudTtsProvider::infer_from_legacy_base_url(legacy_base_url.as_deref())
+            == CloudTtsProvider::FishAudio;
+    let cloud_provider = explicit_provider.unwrap_or(if legacy_migrated_fish {
+        CloudTtsProvider::FishAudio
+    } else {
+        CloudTtsProvider::OpenaiCompat
+    });
+
+    let (tts_api_key, tts_base_url, tts_model, tts_voice) = match cloud_provider {
+        CloudTtsProvider::FishAudio => {
+            let api_key = non_empty_setting(conn, "tts_fish_api_key").or_else(|| {
+                legacy_migrated_fish
+                    .then(|| non_empty_setting(conn, "tts_api_key"))
+                    .flatten()
+            });
+            let base_url = non_empty_setting(conn, "tts_fish_base_url").or_else(|| {
+                legacy_migrated_fish
+                    .then(|| legacy_base_url.clone())
+                    .flatten()
+                    .filter(|u| !is_legacy_fish_compat_url(u))
+            });
+            let model = non_empty_setting(conn, "tts_fish_model").or_else(|| {
+                legacy_migrated_fish
+                    .then(|| non_empty_setting(conn, "tts_model"))
+                    .flatten()
+                    .filter(|m| !is_openai_tts_model(m))
+            });
+            let reference_id = non_empty_setting(conn, "tts_fish_reference_id").or_else(|| {
+                legacy_migrated_fish
+                    .then(|| non_empty_setting(conn, "tts_voice"))
+                    .flatten()
+                    .filter(|v| !is_openai_voice_preset(v))
+            });
+            (api_key, base_url, model, reference_id)
+        }
+        CloudTtsProvider::OpenaiCompat => {
+            let api_key = non_empty_setting(conn, "tts_api_key").or_else(|| {
+                if ai_provider.eq_ignore_ascii_case("openai") {
+                    non_empty_setting(conn, "ai_api_key")
+                } else {
+                    None
+                }
+            });
+            let base_url = legacy_base_url.or_else(|| {
+                if ai_provider.eq_ignore_ascii_case("openai") {
+                    non_empty_setting(conn, "ai_base_url")
+                } else {
+                    None
+                }
+            });
+            let model = non_empty_setting(conn, "tts_model");
+            let voice = non_empty_setting(conn, "tts_voice");
+            (api_key, base_url, model, voice)
+        }
+    };
+
+    let tts_mode =
+        BriefingTtsMode::from_setting(db::get_setting(conn, "tts_mode").ok().flatten().as_deref());
     let local =
         Some(papr_core::briefing_audio::local_tts::load_local_tts_runtime_config(conn, models_dir));
-    papr_core::briefing_audio::BriefingTtsConfig {
+    BriefingTtsConfig {
         mode: tts_mode,
+        provider: cloud_provider,
         api_key: tts_api_key,
         base_url: tts_base_url,
         model: tts_model,
         voice: tts_voice,
         local,
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchCloudTtsModelsInput {
+    pub provider: Option<papr_core::briefing_audio::CloudTtsProvider>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+}
+
+/// Fetch available Cloud TTS models (OpenAI-compatible `GET {base}/models`) or
+/// Fish Audio built-in engine models + voice list (`GET {origin}/model`).
+#[tauri::command]
+pub async fn fetch_cloud_tts_models(
+    state: State<'_, AppState>,
+    input: Option<FetchCloudTtsModelsInput>,
+) -> AppResult<papr_core::briefing_audio::CloudTtsModelsResult> {
+    let models_dir = state.models_dir.clone();
+    let (mut cfg, ai_openai_key, ai_openai_base, http) = state
+        .db
+        .read(move |conn| {
+            let cfg = load_briefing_tts_config(conn, &models_dir);
+            let ai_provider = db::get_setting(conn, "ai_provider")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let ai_openai_key = if ai_provider.eq_ignore_ascii_case("openai") {
+                non_empty_setting(conn, "ai_api_key")
+            } else {
+                None
+            };
+            let ai_openai_base = if ai_provider.eq_ignore_ascii_case("openai") {
+                non_empty_setting(conn, "ai_base_url")
+            } else {
+                None
+            };
+            let http = papr_core::briefing_audio::build_cloud_tts_client_from_settings(
+                conn,
+                papr_core::briefing_audio::CLOUD_TTS_MODELS_TIMEOUT_SECS,
+            );
+            Ok::<_, AppError>((cfg, ai_openai_key, ai_openai_base, http))
+        })
+        .await?;
+
+    if let Some(inp) = input {
+        if let Some(provider) = inp.provider {
+            cfg.provider = provider;
+        }
+        if let Some(raw_key) = inp.api_key {
+            let trimmed = raw_key.trim();
+            cfg.api_key = if !trimmed.is_empty() {
+                Some(trimmed.to_string())
+            } else if cfg.provider == papr_core::briefing_audio::CloudTtsProvider::OpenaiCompat {
+                ai_openai_key
+            } else {
+                None
+            };
+        }
+        if let Some(raw_base) = inp.base_url {
+            let trimmed = raw_base.trim();
+            cfg.base_url = if !trimmed.is_empty() {
+                Some(trimmed.to_string())
+            } else if cfg.provider == papr_core::briefing_audio::CloudTtsProvider::OpenaiCompat {
+                ai_openai_base
+            } else {
+                None
+            };
+        }
+    }
+
+    papr_core::briefing_audio::fetch_cloud_tts_models(&http, &cfg).await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7767,9 +7879,16 @@ pub async fn synthesize_tts_speech(
 ) -> AppResult<SynthesizedTtsAudio> {
     use base64::Engine as _;
     let models_dir = state.models_dir.clone();
-    let cfg = state
+    let (cfg, http) = state
         .db
-        .read(move |conn| Ok::<_, AppError>(load_briefing_tts_config(conn, &models_dir)))
+        .read(move |conn| {
+            let cfg = load_briefing_tts_config(conn, &models_dir);
+            let http = papr_core::briefing_audio::build_cloud_tts_client_from_settings(
+                conn,
+                papr_core::briefing_audio::CLOUD_TTS_SYNTH_TIMEOUT_SECS,
+            );
+            Ok::<_, AppError>((cfg, http))
+        })
         .await?;
     let has_key = cfg
         .api_key
@@ -7799,12 +7918,10 @@ pub async fn synthesize_tts_speech(
                 .await?
         }
         papr_core::briefing_audio::BriefingTtsMode::Cloud => {
-            let http = state.http();
             papr_core::briefing_audio::synthesize_cloud_tts_bytes(&http, &cfg, &text, "mp3").await?
         }
         papr_core::briefing_audio::BriefingTtsMode::Auto => {
             if has_key {
-                let http = state.http();
                 papr_core::briefing_audio::synthesize_cloud_tts_bytes(&http, &cfg, &text, "mp3")
                     .await?
             } else if let Some(local_cfg) = cfg.local.as_ref().filter(|_| local_ready) {
@@ -7835,12 +7952,16 @@ pub async fn export_briefing_audio(
     briefing_id: i64,
 ) -> AppResult<Option<String>> {
     let models_dir = state.models_dir.clone();
-    let (briefing, tts_cfg) = state
+    let (briefing, tts_cfg, http) = state
         .db
         .read(move |conn| {
             let briefing = db::get_ai_briefing(conn, briefing_id)?;
             let cfg = load_briefing_tts_config(conn, &models_dir);
-            Ok::<_, AppError>((briefing, cfg))
+            let http = papr_core::briefing_audio::build_cloud_tts_client_from_settings(
+                conn,
+                papr_core::briefing_audio::CLOUD_TTS_SYNTH_TIMEOUT_SECS,
+            );
+            Ok::<_, AppError>((briefing, cfg, http))
         })
         .await?;
 
@@ -7877,7 +7998,6 @@ pub async fn export_briefing_audio(
         .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
     let saved_path = path.to_string_lossy().into_owned();
 
-    let http = state.http();
     let progress_app = app.clone();
     let wav_bytes = papr_core::briefing_audio::synthesize_briefing_wav_with_progress(
         &http,
@@ -12656,5 +12776,60 @@ mod tests {
         };
         let err = validate_and_normalize_http_fetch_options(bad_cookie).unwrap_err();
         assert!(!err.to_string().contains("secret_token"));
+    }
+
+    #[test]
+    fn load_briefing_tts_config_separates_providers_and_migrates_legacy_fish_audio() {
+        use papr_core::briefing_audio::CloudTtsProvider;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&dir.path().join("test.db")).unwrap();
+
+        // 1. Default (unset provider): OpenAI-compatible, inherits Primary OpenAI key/base
+        db::set_setting(&conn, "ai_provider", "openai").unwrap();
+        db::set_setting(&conn, "ai_api_key", "sk-primary").unwrap();
+        db::set_setting(&conn, "ai_base_url", "https://api.openai.com/v1").unwrap();
+        db::set_setting(&conn, "tts_mode", "cloud").unwrap();
+
+        let oai = load_briefing_tts_config(&conn, dir.path());
+        assert_eq!(oai.provider, CloudTtsProvider::OpenaiCompat);
+        assert_eq!(oai.api_key.as_deref(), Some("sk-primary"));
+        assert_eq!(oai.base_url.as_deref(), Some("https://api.openai.com/v1"));
+
+        // 2. Legacy migration: tts_cloud_provider unset + tts_base_url pointing at api.fish.audio/compat/v1
+        //    migrates cleanly to FishAudio native without carrying /compat/v1, tts-1, or alloy.
+        db::set_setting(&conn, "tts_api_key", "fish-legacy-key").unwrap();
+        db::set_setting(&conn, "tts_base_url", "https://api.fish.audio/compat/v1").unwrap();
+        db::set_setting(&conn, "tts_model", "tts-1").unwrap();
+        db::set_setting(&conn, "tts_voice", "alloy").unwrap();
+
+        let migrated = load_briefing_tts_config(&conn, dir.path());
+        assert_eq!(migrated.provider, CloudTtsProvider::FishAudio);
+        assert_eq!(migrated.api_key.as_deref(), Some("fish-legacy-key"));
+        assert_eq!(migrated.base_url, None); // defaults to https://api.fish.audio/v1
+        assert_eq!(migrated.model, None); // defaults to s1
+        assert_eq!(migrated.voice, None); // never carries OpenAI "alloy"
+
+        // 3. Explicit Fish Audio provider uses dedicated tts_fish_* keys and never inherits OpenAI
+        db::set_setting(&conn, "tts_cloud_provider", "fish_audio").unwrap();
+        db::set_setting(&conn, "tts_fish_api_key", "fish-dedicated-key").unwrap();
+        db::set_setting(&conn, "tts_fish_base_url", "https://proxy.example/fish/v1").unwrap();
+        db::set_setting(&conn, "tts_fish_model", "speech-1.6").unwrap();
+        db::set_setting(&conn, "tts_fish_reference_id", "ref-999").unwrap();
+
+        let fish = load_briefing_tts_config(&conn, dir.path());
+        assert_eq!(fish.provider, CloudTtsProvider::FishAudio);
+        assert_eq!(fish.api_key.as_deref(), Some("fish-dedicated-key"));
+        assert_eq!(
+            fish.base_url.as_deref(),
+            Some("https://proxy.example/fish/v1")
+        );
+        assert_eq!(fish.model.as_deref(), Some("speech-1.6"));
+        assert_eq!(fish.voice.as_deref(), Some("ref-999"));
+
+        // Clearing tts_fish_api_key while provider is fish_audio must NOT fall back to OpenAI key
+        db::set_setting(&conn, "tts_fish_api_key", "").unwrap();
+        let fish_no_key = load_briefing_tts_config(&conn, dir.path());
+        assert_eq!(fish_no_key.provider, CloudTtsProvider::FishAudio);
+        assert_eq!(fish_no_key.api_key, None);
     }
 }
