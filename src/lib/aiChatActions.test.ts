@@ -10,18 +10,38 @@ import {
 
 describe("aiChatActions", () => {
   it("picks localized copy for zh, ja, and en", () => {
-    expect(pickLocaleCopy("zh-CN").saveNote).toBe("存笔记");
-    expect(pickLocaleCopy("zh-CN").selectedCount(2)).toBe("已选 2 条");
-    expect(pickLocaleCopy("ja").saveNote).toBe("ノート保存");
-    expect(pickLocaleCopy("en-US").saveNote).toBe("Save note");
+    const zh = pickLocaleCopy("zh-CN");
+    const ja = pickLocaleCopy("ja");
+    const en = pickLocaleCopy("en-US");
+
+    expect(zh.saveNote).toBe("存笔记");
+    expect(zh.selectedCount(2)).toBe("已选 2 条");
+    expect(zh.selectMessageToggle).toBe("选择此消息");
+    expect(zh.deselectMessageToggle).toBe("取消选择此消息");
+    expect(zh.noteSavedToArticleToast("文章 A")).toContain("文章 A");
+    expect(zh.mergedNoteSavedToArticleToast("文章 A")).toContain("文章 A");
+    expect(zh.notesSavedToMultipleArticlesToast(2, 2)).toContain("2");
+
+    expect(ja.saveNote).toBe("ノート保存");
+    expect(ja.selectMessageToggle).toBe("このメッセージを選択");
+    expect(ja.deselectMessageToggle).toBe("このメッセージの選択を解除");
+    expect(ja.noteSavedToArticleToast("記事A")).toContain("記事A");
+
+    expect(en.saveNote).toBe("Save note");
+    expect(en.selectMessageToggle).toBe("Select message");
+    expect(en.deselectMessageToggle).toBe("Deselect message");
+    expect(en.noteSavedToArticleToast("Article A")).toContain("Article A");
     expect(pickLocaleCopy(undefined).exportObsidian).toBe("Export to Obsidian");
   });
 
-  it("resolves target article ID from selectedArticleId first, then contexts", () => {
+  it("resolves target article ID from contexts first, then falls back to selectedArticleId", () => {
     expect(
       resolveTargetArticleId(42, [
         { kind: "article", articleId: 9, title: "Old" },
       ]),
+    ).toBe(9);
+    expect(
+      resolveTargetArticleId(42, [{ kind: "feed", feedId: 1, title: "Feed" }]),
     ).toBe(42);
     expect(
       resolveTargetArticleId(null, [

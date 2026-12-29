@@ -147,6 +147,34 @@ const COPY_EN: BriefingActionsCopy = {
   alreadyReadToast: "All referenced articles are already read",
 };
 
+const COPY_JA: BriefingActionsCopy = {
+  searchPlaceholder: "過去のブリーフィングを検索…",
+  searchLabel: "過去のブリーフィングを検索",
+  clearSearch: "検索をクリア",
+  filterGroupLabel: "ソース種別で絞り込み",
+  filters: {
+    all: "すべて",
+    scheduled: "定期",
+    manual: "手動",
+  },
+  noFilteredResults: "一致するブリーフィングがありません",
+  resetFilters: "フィルターをリセット",
+  copyMarkdown: "Markdownをコピー",
+  exportMarkdown: ".mdをエクスポート",
+  markReadLabel: (count) =>
+    count > 0 ? `既読にする (${count})` : "既読にする",
+  markReadDisabledHint: "このブリーフィングには関連する記事リンクがありません",
+  markingRead: "処理中…",
+  copiedToast: "ブリーフィングのMarkdownをコピーしました",
+  copyFailedToast: "コピーに失敗しました。クリップボード権限を確認してください",
+  exportedToast: "ブリーフィングのMarkdownをエクスポートしました",
+  markedReadToast: (count) => `${count} 件の関連記事を既読にしました`,
+  alreadyReadToast: "関連する記事はすべて既読です",
+};
+
 export function getBriefingActionsCopy(language?: string): BriefingActionsCopy {
-  return (language ?? "en").toLowerCase().startsWith("zh") ? COPY_ZH : COPY_EN;
+  const lang = (language ?? "en").toLowerCase();
+  if (lang.startsWith("zh")) return COPY_ZH;
+  if (lang.startsWith("ja")) return COPY_JA;
+  return COPY_EN;
 }

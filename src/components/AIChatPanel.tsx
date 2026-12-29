@@ -14,6 +14,7 @@ import type { ChatTurn } from "../api";
 import * as api from "../api";
 import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
 import {
+  findArticleContext,
   formatMergedQaNote,
   formatObsidianQaMarkdown,
   formatQaForHighlight,
@@ -45,6 +46,7 @@ import {
 import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
+import { registerOverlayEscape } from "../lib/overlay";
 import { isSafeExternalUrl } from "../lib/safeUrl";
 import { saveTextFile } from "../lib/save";
 import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
@@ -353,6 +355,26 @@ function AIChatPanel({
     setMultiSelect(false);
     setSelectedIndices(new Set());
   }, []);
+
+  useEffect(() => {
+    if (!open || !multiSelect) return;
+    return registerOverlayEscape(clearMultiSelect);
+  }, [open, multiSelect, clearMultiSelect]);
+
+  useEffect(() => {
+    if (!open || !historyOpen) return;
+    return registerOverlayEscape(() => setHistoryOpen(false));
+  }, [open, historyOpen]);
+
+  useEffect(() => {
+    if (!open || !promptsOpen) return;
+    return registerOverlayEscape(() => setPromptsOpen(false));
+  }, [open, promptsOpen]);
+
+  useEffect(() => {
+    if (!open || !pickerOpen) return;
+    return registerOverlayEscape(() => setPickerOpen(false));
+  }, [open, pickerOpen]);
 
   const abortActiveRun = () => {
     activeDeltaFlushRef.current = null;
@@ -732,17 +754,35 @@ function AIChatPanel({
     void qc.invalidateQueries({ queryKey: ["counts"] });
   };
 
+  const resolveNoteTarget = (
+    turnContexts?: AiContextRef[],
+  ): { articleId: number; title: string | null } | null => {
+    const turnArticle = findArticleContext(turnContexts);
+    if (turnArticle) {
+      return { articleId: turnArticle.articleId, title: turnArticle.title };
+    }
+    const panelArticle = findArticleContext(effectiveContexts);
+    if (panelArticle) {
+      return { articleId: panelArticle.articleId, title: panelArticle.title };
+    }
+    const fallbackId = resolveTargetArticleId(selectedArticleId, undefined);
+    if (fallbackId != null) {
+      return {
+        articleId: fallbackId,
+        title: currentArticle.data?.title ?? null,
+      };
+    }
+    return null;
+  };
+
   const handleSaveSingleNote = async (assistantIdx: number) => {
     if (savingAction) return;
     const msg = messages[assistantIdx];
     if (!msg || msg.role !== "assistant" || !msg.content.trim()) return;
     const userIdx = findPrecedingUserIndex(messages, assistantIdx);
     const userMsg = userIdx >= 0 ? messages[userIdx] : undefined;
-    const articleId = resolveTargetArticleId(
-      selectedArticleId,
-      userMsg?.contexts ?? effectiveContexts,
-    );
-    if (articleId == null) {
+    const target = resolveNoteTarget(userMsg?.contexts);
+    if (!target) {
       toast.show(actionCopy.noArticleToast);
       return;
     }
@@ -753,7 +793,7 @@ function AIChatPanel({
         msg.content,
       );
       await api.createHighlight({
-        articleId,
+        articleId: target.articleId,
         quote,
         prefix: "",
         suffix: "",
@@ -762,7 +802,11 @@ function AIChatPanel({
         note,
       });
       refreshHighlightCaches();
-      toast.show(actionCopy.noteSavedToast);
+      toast.show(
+        target.articleId !== selectedArticleId && target.title
+          ? actionCopy.noteSavedToArticleToast(target.title)
+          : actionCopy.noteSavedToast,
+      );
     } catch (err) {
       reportError(err);
     } finally {
@@ -826,22 +870,32 @@ function AIChatPanel({
       toast.show(actionCopy.selectAtLeastOneToast);
       return;
     }
-    const articleId =
-      resolveTargetArticleId(selectedArticleId, entries[0]?.contexts) ??
-      resolveTargetArticleId(null, effectiveContexts);
-    if (articleId == null) {
+    const firstTurnArticle =
+      entries
+        .map((e) => findArticleContext(e.contexts))
+        .find((ctx): ctx is NonNullable<typeof ctx> => ctx !== null) ?? null;
+    const target = firstTurnArticle
+      ? { articleId: firstTurnArticle.articleId, title: firstTurnArticle.title }
+      : resolveNoteTarget(undefined);
+    if (!target) {
       toast.show(actionCopy.noArticleToast);
       return;
     }
     setSavingAction(true);
     try {
-      const noteTitle = `${actionCopy.mergedNoteTitlePrefix}: ${currentArticle.data?.title || activeSessionTitle}`;
+      const resolvedTitle =
+        target.title ||
+        (target.articleId === selectedArticleId
+          ? currentArticle.data?.title
+          : null) ||
+        activeSessionTitle;
+      const noteTitle = `${actionCopy.mergedNoteTitlePrefix}: ${resolvedTitle}`;
       const { quote, note } = formatMergedQaNote(
         entries.map((e) => e.pair),
         noteTitle,
       );
       await api.createHighlight({
-        articleId,
+        articleId: target.articleId,
         quote,
         prefix: "",
         suffix: "",
@@ -851,7 +905,11 @@ function AIChatPanel({
       });
       refreshHighlightCaches();
       clearMultiSelect();
-      toast.show(actionCopy.mergedNoteSavedToast);
+      toast.show(
+        target.articleId !== selectedArticleId && target.title
+          ? actionCopy.mergedNoteSavedToArticleToast(target.title)
+          : actionCopy.mergedNoteSavedToast,
+      );
     } catch (err) {
       reportError(err);
     } finally {
@@ -866,22 +924,21 @@ function AIChatPanel({
       toast.show(actionCopy.selectAtLeastOneToast);
       return;
     }
-    const fallbackArticleId = resolveTargetArticleId(
-      selectedArticleId,
-      effectiveContexts,
-    );
     const targets = entries
-      .map((entry) => ({
-        entry,
-        articleId:
-          resolveTargetArticleId(selectedArticleId, entry.contexts) ??
-          fallbackArticleId,
-      }))
+      .map((entry) => {
+        const target = resolveNoteTarget(entry.contexts);
+        return target
+          ? { entry, articleId: target.articleId, title: target.title }
+          : null;
+      })
       .filter(
         (
           item,
-        ): item is { entry: (typeof entries)[number]; articleId: number } =>
-          item.articleId != null,
+        ): item is {
+          entry: (typeof entries)[number];
+          articleId: number;
+          title: string | null;
+        } => item !== null,
       );
     if (targets.length === 0) {
       toast.show(actionCopy.noArticleToast);
@@ -906,7 +963,24 @@ function AIChatPanel({
       }
       refreshHighlightCaches();
       clearMultiSelect();
-      toast.show(actionCopy.notesSavedToast(targets.length));
+      const distinctArticleIds = new Set(targets.map((t) => t.articleId));
+      if (distinctArticleIds.size > 1) {
+        toast.show(
+          actionCopy.notesSavedToMultipleArticlesToast(
+            targets.length,
+            distinctArticleIds.size,
+          ),
+        );
+      } else if (
+        targets[0].articleId !== selectedArticleId &&
+        targets[0].title
+      ) {
+        toast.show(
+          actionCopy.notesSavedToArticleToast(targets.length, targets[0].title),
+        );
+      } else {
+        toast.show(actionCopy.notesSavedToast(targets.length));
+      }
     } catch (err) {
       reportError(err);
     } finally {
@@ -1470,10 +1544,18 @@ function AIChatPanel({
                               onClick={() => enterMultiSelect(i)}
                               title={
                                 multiSelect
-                                  ? actionCopy.exitMultiSelect
+                                  ? isSelected
+                                    ? actionCopy.deselectMessageToggle
+                                    : actionCopy.selectMessageToggle
                                   : actionCopy.multiSelect
                               }
-                              aria-label={actionCopy.multiSelect}
+                              aria-label={
+                                multiSelect
+                                  ? isSelected
+                                    ? actionCopy.deselectMessageToggle
+                                    : actionCopy.selectMessageToggle
+                                  : actionCopy.multiSelect
+                              }
                               aria-pressed={multiSelect && isSelected}
                             >
                               <Icon name="check-square" size={12} />

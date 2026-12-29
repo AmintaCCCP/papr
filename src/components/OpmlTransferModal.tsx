@@ -82,8 +82,8 @@ function buildFolderPathLabel(
 }
 
 function getCopy(lang: string) {
-  const isZh = lang.toLowerCase().startsWith("zh");
-  if (isZh) {
+  const lower = lang.toLowerCase();
+  if (lower.startsWith("zh")) {
     return {
       importTitle: "导入 OPML 预览",
       exportTitle: "选择导出 OPML",
@@ -97,6 +97,8 @@ function getCopy(lang: string) {
       selectAllNew: "全选新增",
       selectAll: "全选",
       deselectAll: "取消全选",
+      selectMatching: "全选筛选结果",
+      deselectMatching: "取消筛选结果",
       ungrouped: "未分组",
       subscribedBadge: "已订阅",
       folderNewCount: (selected: number, total: number) =>
@@ -116,6 +118,41 @@ function getCopy(lang: string) {
       selectFolder: (name: string) => `选择分组 ${name}`,
     };
   }
+  if (lower.startsWith("ja")) {
+    return {
+      importTitle: "OPML インポートプレビュー",
+      exportTitle: "OPML エクスポート",
+      importSummary: (groups: number, total: number, existing: number) =>
+        `${groups} 件のフォルダ、${total} 件のフィードが見つかりました（${existing} 件は購読済み）`,
+      exportSummary: (groups: number, total: number) =>
+        `${groups} 件のフォルダ、${total} 件のフィード — エクスポートする項目を選択してください`,
+      closeLabel: "閉じる",
+      searchPlaceholder: "フォルダまたはフィードを絞り込み...",
+      searchAriaLabel: "フォルダまたはフィードを絞り込み",
+      selectAllNew: "新規をすべて選択",
+      selectAll: "すべて選択",
+      deselectAll: "選択をすべて解除",
+      selectMatching: "一致する項目を全選択",
+      deselectMatching: "一致する項目を全解除",
+      ungrouped: "未分類",
+      subscribedBadge: "購読済み",
+      folderNewCount: (selected: number, total: number) =>
+        `(${selected}/${total} 新規)`,
+      folderExportCount: (selected: number, total: number) =>
+        `(${selected}/${total})`,
+      emptySearch: "一致するフォルダまたはフィードがありません",
+      emptyFeeds: "選択可能なフィードがありません",
+      selectedImportCount: (n: number) => `${n} 件の新規フィードを選択中`,
+      selectedExportCount: (n: number) => `${n} 件のフィードを選択中`,
+      cancel: "キャンセル",
+      confirmImport: (n: number, busy: boolean) =>
+        busy ? "インポート中..." : `選択をインポート (${n})`,
+      confirmExport: (n: number, busy: boolean) =>
+        busy ? "エクスポート中..." : `選択をエクスポート (${n})`,
+      toggleFolder: (name: string) => `フォルダ ${name} を展開または折りたたむ`,
+      selectFolder: (name: string) => `フォルダ ${name} を選択`,
+    };
+  }
   return {
     importTitle: "Import OPML Preview",
     exportTitle: "Export OPML",
@@ -129,6 +166,8 @@ function getCopy(lang: string) {
     selectAllNew: "Select all new",
     selectAll: "Select all",
     deselectAll: "Deselect all",
+    selectMatching: "Select matching",
+    deselectMatching: "Deselect matching",
     ungrouped: "Ungrouped",
     subscribedBadge: "Subscribed",
     folderNewCount: (selected: number, total: number) =>
@@ -415,7 +454,12 @@ export default function OpmlTransferModal({
       : copy.exportSummary(groupCount, totalFeedsCount);
 
   const modal = (
-    <div className="opml-transfer-backdrop" {...backdropProps}>
+    <div
+      className="opml-transfer-backdrop"
+      data-papr-overlay="modal"
+      data-papr-overlay-id="opml-transfer"
+      {...backdropProps}
+    >
       <div
         ref={windowRef}
         className="settings-window opml-transfer-window"
@@ -467,7 +511,11 @@ export default function OpmlTransferModal({
               onClick={selectAllSelectable}
               disabled={busy}
             >
-              {mode === "import" ? copy.selectAllNew : copy.selectAll}
+              {normalizedQuery
+                ? copy.selectMatching
+                : mode === "import"
+                  ? copy.selectAllNew
+                  : copy.selectAll}
             </button>
             <button
               type="button"
@@ -475,7 +523,7 @@ export default function OpmlTransferModal({
               onClick={deselectAllSelectable}
               disabled={busy}
             >
-              {copy.deselectAll}
+              {normalizedQuery ? copy.deselectMatching : copy.deselectAll}
             </button>
           </div>
         </div>

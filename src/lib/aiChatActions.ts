@@ -9,6 +9,8 @@ export interface AiChatActionCopy {
   saveNote: string;
   multiSelect: string;
   exitMultiSelect: string;
+  selectMessageToggle: string;
+  deselectMessageToggle: string;
   copy: string;
   copied: string;
   retry: string;
@@ -23,8 +25,15 @@ export interface AiChatActionCopy {
   cancel: string;
   selectMessageAria: (index: number) => string;
   noteSavedToast: string;
+  noteSavedToArticleToast: (title: string) => string;
   notesSavedToast: (count: number) => string;
+  notesSavedToArticleToast: (count: number, title: string) => string;
+  notesSavedToMultipleArticlesToast: (
+    count: number,
+    articleCount: number,
+  ) => string;
   mergedNoteSavedToast: string;
+  mergedNoteSavedToArticleToast: (title: string) => string;
   noArticleToast: string;
   obsidianSavedToast: string;
   obsidianMissingVaultFallbackToast: string;
@@ -41,6 +50,8 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
       saveNote: "存笔记",
       multiSelect: "多选",
       exitMultiSelect: "退出多选",
+      selectMessageToggle: "选择此消息",
+      deselectMessageToggle: "取消选择此消息",
       copy: "复制",
       copied: "已复制",
       retry: "重新回答",
@@ -55,8 +66,15 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
       cancel: "取消",
       selectMessageAria: (index) => `选择第 ${index + 1} 条回答`,
       noteSavedToast: "已存入文章笔记",
+      noteSavedToArticleToast: (title) => `已存入文章「${title}」笔记`,
       notesSavedToast: (count) => `已逐条存入 ${count} 条文章笔记`,
+      notesSavedToArticleToast: (count, title) =>
+        `已逐条存入 ${count} 条笔记到「${title}」`,
+      notesSavedToMultipleArticlesToast: (count, articleCount) =>
+        `已逐条存入 ${count} 条笔记（归档至 ${articleCount} 篇文章）`,
       mergedNoteSavedToast: "已合并存入文章笔记",
+      mergedNoteSavedToArticleToast: (title) =>
+        `已合并存入文章「${title}」笔记`,
       noArticleToast:
         "当前会话未关联文章，可使用「导出到 Obsidian」或顶栏 Markdown 导出",
       obsidianSavedToast: "已导出到 Obsidian",
@@ -74,6 +92,8 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
       saveNote: "ノート保存",
       multiSelect: "複数選択",
       exitMultiSelect: "選択終了",
+      selectMessageToggle: "このメッセージを選択",
+      deselectMessageToggle: "このメッセージの選択を解除",
       copy: "コピー",
       copied: "コピー済み",
       retry: "再回答",
@@ -88,8 +108,16 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
       cancel: "キャンセル",
       selectMessageAria: (index) => `${index + 1}番目の回答を選択`,
       noteSavedToast: "記事ノートに保存しました",
+      noteSavedToArticleToast: (title) =>
+        `記事「${title}」のノートに保存しました`,
       notesSavedToast: (count) => `${count} 件のノートを保存しました`,
+      notesSavedToArticleToast: (count, title) =>
+        `記事「${title}」に ${count} 件のノートを保存しました`,
+      notesSavedToMultipleArticlesToast: (count, articleCount) =>
+        `${articleCount} 件の記事に計 ${count} 件のノートを保存しました`,
       mergedNoteSavedToast: "まとめて記事ノートに保存しました",
+      mergedNoteSavedToArticleToast: (title) =>
+        `記事「${title}」のノートにまとめて保存しました`,
       noArticleToast:
         "記事が関連付けられていません。Obsidian出力またはMarkdown出力をご利用ください",
       obsidianSavedToast: "Obsidianに出力しました",
@@ -106,6 +134,8 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
     saveNote: "Save note",
     multiSelect: "Select",
     exitMultiSelect: "Done",
+    selectMessageToggle: "Select message",
+    deselectMessageToggle: "Deselect message",
     copy: "Copy",
     copied: "Copied",
     retry: "Retry",
@@ -120,8 +150,14 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
     cancel: "Cancel",
     selectMessageAria: (index) => `Select answer ${index + 1}`,
     noteSavedToast: "Saved to article notes",
+    noteSavedToArticleToast: (title) => `Saved to notes for "${title}"`,
     notesSavedToast: (count) => `Saved ${count} notes to article`,
+    notesSavedToArticleToast: (count, title) =>
+      `Saved ${count} ${count === 1 ? "note" : "notes"} to "${title}"`,
+    notesSavedToMultipleArticlesToast: (count, articleCount) =>
+      `Saved ${count} ${count === 1 ? "note" : "notes"} across ${articleCount} articles`,
     mergedNoteSavedToast: "Saved merged note to article",
+    mergedNoteSavedToArticleToast: (title) => `Saved merged note to "${title}"`,
     noArticleToast:
       "No article is linked to this chat. Export to Obsidian or Markdown instead.",
     obsidianSavedToast: "Exported to Obsidian",
@@ -135,21 +171,29 @@ export function pickLocaleCopy(language: string | undefined): AiChatActionCopy {
   };
 }
 
+/** Extract the first article reference from a context list, if any. */
+export function findArticleContext(
+  contexts?: AiContextRef[],
+): Extract<AiContextRef, { kind: "article" }> | null {
+  if (!contexts || contexts.length === 0) return null;
+  return (
+    contexts.find(
+      (c): c is Extract<AiContextRef, { kind: "article" }> =>
+        c.kind === "article",
+    ) ?? null
+  );
+}
+
 /** Resolve the article ID to attach a chat note to.
- *  Prefers the currently open article; falls back to the first article context
- *  attached to the user's question. */
+ *  Prefers the first article reference in `contexts`; falls back to
+ *  `selectedArticleId` only when `contexts` contains no article reference. */
 export function resolveTargetArticleId(
   selectedArticleId: number | null,
   contexts?: AiContextRef[],
 ): number | null {
+  const found = findArticleContext(contexts);
+  if (found) return found.articleId;
   if (selectedArticleId != null) return selectedArticleId;
-  if (contexts && contexts.length > 0) {
-    const found = contexts.find(
-      (c): c is Extract<AiContextRef, { kind: "article" }> =>
-        c.kind === "article",
-    );
-    if (found) return found.articleId;
-  }
   return null;
 }
 
