@@ -1,9 +1,9 @@
 # 本地 Obsidian Vault Wiki 编译与人工审批指南（Vault Wiki）
 
-本指南覆盖 Papr 的本地 Obsidian Vault Wiki 编译与人工审批子系统（合入于 PR #273，同步基准提交 `cde1ce3`）：
+本指南覆盖 Papr 的本地 Obsidian Vault Wiki 编译与人工审批子系统（合入于 PR #273，同步 PR #296 / PR #298 加固至基准提交 `941a59f`）：
 1. **纯文件系统 Vault 扫描、路径安全隔离与逐字引文校验引擎**（`crates/papr-core/src/wiki_compile.rs`）
 2. **8 个 Tauri IPC 命令与 AI 分级路由集成**（`src-tauri/src/wiki_commands.rs`、`src-tauri/src/lib.rs`）
-3. **前端编译审批弹窗与草稿恢复交互**（`src/components/WikiCompileDialog.tsx`、`src/components/HighlightsView.tsx`）
+3. **前端编译审批弹窗、AI 聊天知识归档与草稿恢复交互**（`src/components/WikiCompileDialog.tsx`、`src/components/HighlightsView.tsx`、`src/components/AIChatPanel.tsx`）
 
 ---
 
@@ -104,6 +104,9 @@ Vault Wiki 在目标根目录下采用完全可预测、人类可读的纯文件
 2. **草稿恢复与编译**：弹窗启动时自动调用 `wiki_list_drafts` 检查是否存在未审批草稿；用户可继续编辑历史草稿，或基于当前选中的划线触发 `wiki_compile_highlights`。
 3. **逐页审阅与 Diff 预览**：左侧列出本批次生成的全部候选 Wiki 页面（标明新建 / 合并状态及引文校验结果），右侧支持实时编辑标题、域（`domain`）、标签与正文，并可随时切换「合并预览（`wiki_preview_merge`）」逐行核对与旧页面的差异；任何修改均可通过 `wiki_save_draft` 暂存。
 4. **一键审批落盘**：确认无误后点击审批写入（`wiki_approve_batch`），弹窗返回本次新建/更新页面数与备份路径提示。
+5. **编译弹窗与 AI 聊天归档交互加固（PR #296 / PR #298）**：
+   - **`WikiCompileDialog.tsx` 加固（PR #296）**：统一结构化错误码国际化展示，并在编译、保存草稿与审批写入期间加固加载态与重复提交防护，避免异步请求交错导致草稿状态覆盖；
+   - **`AIChatPanel.tsx` 归档与 `Esc` 键关闭加固（PR #298）**：伴读 AI 对话面板在多选归档/导出至 Obsidian Vault 期间加固空选校验与错误恢复提示，并规范化 `Esc` 键分层关闭行为（优先退出多选/子浮层，再关闭面板），防止误关丢失当前编辑中的知识整理上下文。
 
 ---
 

@@ -1,8 +1,8 @@
 # 智能视图查询 DSL、零 LLM 本地新兴趋势与精选订阅包指南（Smart Views & Trends）
 
-本指南覆盖 Papr 的三大内容发现与组织子系统（合入于 PR #250 / PR #279，同步基准提交 `cde1ce3`）：
-1. **智能视图查询 DSL 与参数化 SQL 编译**（`crates/papr-core/src/saved_views.rs`）
-2. **零 LLM 本地新兴趋势发现与生命周期演进**（`crates/papr-core/src/trends.rs`）
+本指南覆盖 Papr 的三大内容发现与组织子系统（合入于 PR #250 / PR #279，并同步 PR #294 / PR #297 / PR #301 能力至基准提交 `941a59f`）：
+1. **智能视图查询 DSL、参数化 SQL 编译与视图编辑弹窗**（`crates/papr-core/src/saved_views.rs`、`src/components/SavedViewDialog.tsx`）
+2. **零 LLM 本地新兴趋势发现、话题屏蔽标签与话题动态 Feed 导出**（`crates/papr-core/src/trends.rs`、`src/components/TopicEditorDialog.tsx`、`src/lib/topicMutedTagsI18n.ts`、`src/components/TopicFeedExportPopover.tsx`）
 3. **多语言精选订阅包一键幂等订阅与命令面板跨库知识检索**（`crates/papr-core/resources/starter-packs.json`、`src/lib/commandPaletteKnowledge.ts`）
 
 ---
@@ -96,6 +96,7 @@ flowchart TB
 | **`MAX_QUERY_TOKENS`** | `32` 个 | 限制结构化操作符与自由文本词项的总词元数，保障 SQL 编译与执行延迟可控 |
 | **参数化 SQL 安全不变量** | 100% `rusqlite::types::Value` 绑定 | 解析器产出强类型 `ParsedQuery`，所有用户输入均作为绑定参数传入 SQLite，杜绝 SQL 注入 |
 | **可操作错误提示（`ParseError`）** | `message` + `invalid_token` + `suggestion` | 语法错误（如未知操作符、非法 `state:`/`has:` 枚举值或倒置的 `saved:` 区间）会精确定位出错词元并给出修正建议 |
+| **智能视图编辑弹窗精雕（PR #297）** | `src/components/SavedViewDialog.tsx` | 优化 DSL 输入框、语法校验反馈、实时匹配预览与侧边栏固定开关在桌面端的布局层次与交互可读性 |
 
 ### 3.3 命令面板 6 类跨库知识检索（`src/lib/commandPaletteKnowledge.ts`，PR #279）
 
@@ -143,6 +144,11 @@ flowchart TB
   - **`emerging`（新兴上升）**：首次出现（`prior_counts.is_empty()` 或 `consecutive_days <= 1`），或当日文章数显著高于历史日均基线（`today_count >= 1.75 * baseline_avg` 且 `today_count > 0`）；
   - **`cooling`（热度回落）**：此前有活跃记录但当日文章数为 `0`，或当日文章数跌破历史日均基线的 `50%`（`today_count < 0.5 * baseline_avg`）；
   - **`continuing`（持续发酵）**：多日连续出现且当日体量维持在历史基线 `50%` 至 `175%` 区间内。
+
+### 4.4 话题屏蔽标签与动态 Feed 导出（PR #294 / PR #301）
+
+- **话题屏蔽标签（PR #294，`TopicEditorDialog.tsx`、`topicMutedTagsI18n.ts`）**：编辑关注话题时，可为该话题配置屏蔽标签列表（Muted Tags）以排除与主题无关的高噪子标签文章，并提供完整的中/日/英三语说明与校验提示。
+- **话题动态 RSS 2.0 / JSON Feed 1.1 导出（PR #301，`TopicFeedExportPopover.tsx`）**：在任意关注话题视图中打开 **`TopicFeedExportPopover`**，可一键复制该话题在本地局域网服务暴露的 `/feeds/topic/<id>.xml`（RSS 2.0）或 `/feeds/topic/<id>.json`（JSON Feed 1.1）订阅链接（支持可选 `?unread=1`、`?limit=` 与 `?token=` 参数），详细路由与弱 ETag/鉴权说明请参阅 [`docs/guides/mobile-pwa.md`](mobile-pwa.md)。
 
 ---
 
