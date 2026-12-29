@@ -531,8 +531,9 @@ describe("AiSettingsSection", () => {
         return el!;
       });
 
-      // Fish Audio native endpoint guidance is visible
-      expect(ttsSection.textContent).toContain("api.fish.audio");
+      // Fish Audio OpenAI-compatible and native endpoint guidance is visible
+      expect(ttsSection.textContent).toContain("api.fish.audio/compat/v1");
+      expect(ttsSection.textContent).toContain("api.fish.audio/v1");
       expect(ttsSection.textContent).toContain("/v1/tts");
       expect(ttsSection.textContent).toContain("reference_id");
 
