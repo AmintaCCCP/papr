@@ -39,6 +39,7 @@ import type {
   EmbeddingIndexStatus,
   Feed,
   FeedHealthSummary,
+  FeedHttpFetchOptions,
   FeedViewMode,
   Folder,
   FoloImportReport,
@@ -455,6 +456,29 @@ export const editFeedUrl = (id: number, url: string) =>
  *  setting; `525600` opts the feed out of automatic refresh. */
 export const setFeedRefreshInterval = (id: number, minutes: number | null) =>
   invoke<void>("set_feed_refresh_interval", { id, minutes });
+/** Read a feed's per-feed HTTP fetch overrides (`null` = follow global). */
+export const getFeedHttpFetchOptions = async (
+  id: number,
+): Promise<FeedHttpFetchOptions | null> => {
+  const raw = await invoke<string | null>("get_setting", {
+    key: `feed_http_options:${id}`,
+  });
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as FeedHttpFetchOptions;
+  } catch {
+    return null;
+  }
+};
+/** Persist (or clear) a feed's per-feed HTTP fetch overrides. */
+export const setFeedHttpFetchOptions = (
+  id: number,
+  options: FeedHttpFetchOptions | null,
+) =>
+  invoke<void>("set_setting", {
+    key: `feed_http_options:${id}`,
+    value: options ? JSON.stringify(options) : "",
+  });
 /** Toggle a feed's auto-translate flag. When on, opening an article from the
  *  feed translates it into the configured target language straight away. */
 export const setFeedAutoTranslate = (id: number, enabled: boolean) =>

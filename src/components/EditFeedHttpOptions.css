@@ -1,0 +1,267 @@
+/* Per-feed collapsible Advanced HTTP Fetch Options panel inside EditFeedDialog.
+   Uses only semantic CSS custom properties from src/styles.css so it adapts
+   cleanly across Paper / Frost / Contrast (light & dark) and E-Ink themes. */
+
+.modal.modal-edit-http {
+  max-height: min(86vh, 760px);
+  overflow-y: auto;
+}
+
+.edit-http-panel {
+  margin-top: var(--space-4);
+  background: var(--panel);
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.edit-http-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 10px var(--space-3);
+  background: transparent;
+  border: none;
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.edit-http-toggle:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.edit-http-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.edit-http-chevron {
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.edit-http-summary {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.edit-http-summary.is-active {
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+.edit-http-body {
+  padding: var(--space-3);
+  border-top: 1px solid var(--hair);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.edit-http-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.edit-http-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.edit-http-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.edit-http-input {
+  width: 100%;
+  padding: 7px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+  transition: border-color var(--transition-fast);
+}
+
+.edit-http-input.has-trailing-btn {
+  padding-right: 34px;
+}
+
+.edit-http-input:focus {
+  border-color: var(--accent);
+}
+
+.edit-http-input:disabled {
+  opacity: 0.6;
+}
+
+.edit-http-inline-btn {
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.edit-http-inline-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.edit-http-headers-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.edit-http-header-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.edit-http-header-key {
+  width: 40%;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.edit-http-header-val {
+  flex: 1;
+  min-width: 0;
+}
+
+.edit-http-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.edit-http-remove-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.edit-http-add-btn {
+  align-self: flex-start;
+  padding: 5px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.edit-http-add-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.edit-http-segmented {
+  margin: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  background: var(--seg-bg);
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-md);
+}
+
+.edit-http-seg-btn {
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.edit-http-seg-btn:hover:not(:disabled):not(.is-active) {
+  color: var(--ink);
+}
+
+.edit-http-seg-btn.is-active {
+  background: var(--seg-active-bg);
+  color: var(--ink);
+  border-color: var(--hair);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.edit-http-cache-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.edit-http-cache-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.edit-http-error {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+}

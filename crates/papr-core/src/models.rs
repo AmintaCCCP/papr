@@ -234,6 +234,134 @@ impl FeedErrorClass {
     }
 }
 
+/// Per-feed proxy override mode for HTTP fetches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedProxyMode {
+    /// Inherit the global `net_proxy` network setting.
+    #[default]
+    FollowGlobal,
+    /// Bypass all proxies and connect directly.
+    Direct,
+    /// Route this feed through `proxy_url` (`http`, `https`, `socks5`, `socks5h`).
+    Custom,
+}
+
+/// One additional custom HTTP request header for a single feed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedHttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for FeedHttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedHttpHeader")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Optional per-feed HTTP fetch overrides (User-Agent, Cookie, custom headers,
+/// proxy mode/URL, and HTTP cache bypass).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedHttpFetchOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<FeedHttpHeader>,
+    #[serde(default)]
+    pub proxy_mode: FeedProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub ignore_http_cache: bool,
+}
+
+impl std::fmt::Debug for FeedHttpFetchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedHttpFetchOptions")
+            .field("user_agent", &self.user_agent)
+            .field("cookie", &self.cookie.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &self.headers)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("proxy_url", &self.proxy_url)
+            .field("ignore_http_cache", &self.ignore_http_cache)
+            .finish()
+    }
+}
+
+impl FeedHttpFetchOptions {
+    /// Trim whitespace, drop blank optional fields, and return `None` when
+    /// every option matches the global default.
+    pub fn normalized(mut self) -> Option<Self> {
+        self.user_agent = self
+            .user_agent
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.cookie = self
+            .cookie
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.headers = self
+            .headers
+            .into_iter()
+            .filter_map(|h| {
+                let name = h.name.trim().to_string();
+                let value = h.value.trim().to_string();
+                if name.is_empty() && value.is_empty() {
+                    None
+                } else {
+                    Some(FeedHttpHeader { name, value })
+                }
+            })
+            .collect();
+        self.proxy_url = if self.proxy_mode == FeedProxyMode::Custom {
+            self.proxy_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if self.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    /// Returns `true` when no per-feed override is configured.
+    pub fn is_empty(&self) -> bool {
+        self.user_agent.is_none()
+            && self.cookie.is_none()
+            && self.headers.is_empty()
+            && self.proxy_mode == FeedProxyMode::FollowGlobal
+            && !self.ignore_http_cache
+    }
+
+    /// Returns `true` when this feed sends a custom `Cookie` header (either via
+    /// the dedicated `cookie` field or inside `headers`).
+    pub fn has_custom_cookie(&self) -> bool {
+        self.cookie.as_deref().is_some_and(|c| !c.trim().is_empty())
+            || self
+                .headers
+                .iter()
+                .any(|h| h.name.trim().eq_ignore_ascii_case("cookie"))
+    }
+
+    /// Returns `true` when this feed must use a dedicated jar-less HTTP client
+    /// instead of the shared global client (per-feed proxy override or custom
+    /// Cookie header).
+    pub fn needs_dedicated_client(&self) -> bool {
+        self.proxy_mode != FeedProxyMode::FollowGlobal || self.has_custom_cookie()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Feed {
@@ -283,6 +411,10 @@ pub struct Feed {
     /// failures or HTTP 410 Gone.
     #[serde(default)]
     pub auto_paused_at: Option<String>,
+    /// Optional per-feed HTTP fetch overrides (User-Agent, Cookie, custom
+    /// headers, proxy mode/URL, and HTTP cache bypass).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_fetch_options: Option<FeedHttpFetchOptions>,
 }
 
 /// Counts of feeds in each health audit bucket.
