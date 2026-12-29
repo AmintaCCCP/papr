@@ -42,6 +42,30 @@ const TTS_VOICES = [
   "shimmer",
 ] as const;
 
+const FISH_AUDIO_ENGINE_MODELS = ["s1", "speech-1.6", "speech-1.5"] as const;
+const OPENAI_TTS_MODELS = new Set(["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]);
+const OPENAI_VOICE_PRESET_SET = new Set<string>(TTS_VOICES);
+
+function isLegacyFishAudioUrl(raw: string): boolean {
+  try {
+    return new URL(raw.trim()).hostname.toLowerCase() === "api.fish.audio";
+  } catch {
+    return false;
+  }
+}
+
+function isLegacyFishCompatUrl(raw: string): boolean {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (trimmed.toLowerCase().endsWith("/audio/speech")) return true;
+  try {
+    return new URL(trimmed).pathname
+      .split("/")
+      .some((seg) => seg.toLowerCase() === "compat");
+  } catch {
+    return false;
+  }
+}
+
 const PROVIDERS: AiProvider[] = ["anthropic", "openai", "deepseek", "ollama"];
 
 // Module-scoped so every instance (and a remount) serialises writes to the one
@@ -387,11 +411,28 @@ export default function AiSettingsSection({
       window.removeEventListener("papr:tts-config-changed", refreshLocalReady);
     };
   }, []);
+  const [ttsCloudProvider, setTtsCloudProvider] =
+    useState<api.CloudTtsProvider>("openai_compat");
   const [ttsApiKey, setTtsApiKey] = useState("");
   const [ttsBaseUrl, setTtsBaseUrl] = useState("");
   const [ttsModel, setTtsModel] = useState("");
   const [ttsVoice, setTtsVoice] = useState("");
   const [showTtsKey, setShowTtsKey] = useState(false);
+  const [ttsFishApiKey, setTtsFishApiKey] = useState("");
+  const [ttsFishBaseUrl, setTtsFishBaseUrl] = useState("");
+  const [ttsFishModel, setTtsFishModel] = useState("");
+  const [ttsFishReferenceId, setTtsFishReferenceId] = useState("");
+  const [showTtsFishKey, setShowTtsFishKey] = useState(false);
+  const [ttsFetchingModels, setTtsFetchingModels] = useState(false);
+  const [ttsModelsError, setTtsModelsError] = useState<string | null>(null);
+  const [ttsModelsEmpty, setTtsModelsEmpty] = useState(false);
+  const [ttsFetchedOpenaiModels, setTtsFetchedOpenaiModels] = useState<
+    api.CloudTtsModelItem[]
+  >([]);
+  const [ttsFetchedFishVoices, setTtsFetchedFishVoices] = useState<
+    api.CloudTtsModelItem[]
+  >([]);
+  const ttsModelsFetchRevision = useRef(0);
   const [ttsTesting, setTtsTesting] = useState(false);
   const [ttsTestResult, setTtsTestResult] = useState<{
     ok: boolean;
@@ -424,9 +465,17 @@ export default function AiSettingsSection({
     stopTtsTestAudio();
   };
 
+  const invalidateTtsModelsFetch = () => {
+    ttsModelsFetchRevision.current += 1;
+    setTtsFetchingModels(false);
+    setTtsModelsError(null);
+    setTtsModelsEmpty(false);
+  };
+
   useEffect(() => {
     return () => {
       ttsTestRevision.current += 1;
+      ttsModelsFetchRevision.current += 1;
       const el = ttsTestAudioRef.current;
       if (el) {
         el.onended = null;
@@ -442,29 +491,88 @@ export default function AiSettingsSection({
     };
   }, []);
 
+  const runFetchCloudTtsModels = async () => {
+    const revision = ++ttsModelsFetchRevision.current;
+    const provider = ttsCloudProvider;
+    setTtsFetchingModels(true);
+    setTtsModelsError(null);
+    setTtsModelsEmpty(false);
+
+    try {
+      const result = await api.fetchCloudTtsModels({
+        provider,
+        apiKey:
+          provider === "fish_audio" ? ttsFishApiKey.trim() : ttsApiKey.trim(),
+        baseUrl:
+          provider === "fish_audio" ? ttsFishBaseUrl.trim() : ttsBaseUrl.trim(),
+      });
+      if (revision !== ttsModelsFetchRevision.current) return;
+      if (provider === "fish_audio") {
+        setTtsFetchedFishVoices(result.voices);
+        setTtsModelsEmpty(result.voices.length === 0);
+      } else {
+        setTtsFetchedOpenaiModels(result.models);
+        setTtsModelsEmpty(result.models.length === 0);
+      }
+    } catch (e) {
+      if (revision !== ttsModelsFetchRevision.current) return;
+      if (provider === "fish_audio") {
+        setTtsFetchedFishVoices([]);
+      } else {
+        setTtsFetchedOpenaiModels([]);
+      }
+      setTtsModelsError(errorText(e));
+    } finally {
+      if (revision === ttsModelsFetchRevision.current) {
+        setTtsFetchingModels(false);
+      }
+    }
+  };
+
   const runTtsTest = async () => {
     const revision = ++ttsTestRevision.current;
     stopTtsTestAudio();
     setTtsTesting(true);
     setTtsTestResult(null);
 
-    const trimmedKey = ttsApiKey.trim();
-    const trimmedBaseUrl = ttsBaseUrl.trim();
-    const trimmedModel = ttsModel.trim();
-    const trimmedVoice = ttsVoice.trim();
-    if (trimmedKey !== ttsApiKey) setTtsApiKey(trimmedKey);
-    if (trimmedBaseUrl !== ttsBaseUrl) setTtsBaseUrl(trimmedBaseUrl);
-    if (trimmedModel !== ttsModel) setTtsModel(trimmedModel);
-    if (trimmedVoice !== ttsVoice) setTtsVoice(trimmedVoice);
-
     try {
-      await Promise.all([
-        api.setSetting("tts_mode", ttsMode),
-        api.setSetting("tts_api_key", trimmedKey),
-        api.setSetting("tts_base_url", trimmedBaseUrl),
-        api.setSetting("tts_model", trimmedModel),
-        api.setSetting("tts_voice", trimmedVoice),
-      ]);
+      if (ttsCloudProvider === "fish_audio") {
+        const trimmedKey = ttsFishApiKey.trim();
+        const trimmedBaseUrl = ttsFishBaseUrl.trim();
+        const trimmedModel = ttsFishModel.trim();
+        const trimmedRefId = ttsFishReferenceId.trim();
+        if (trimmedKey !== ttsFishApiKey) setTtsFishApiKey(trimmedKey);
+        if (trimmedBaseUrl !== ttsFishBaseUrl)
+          setTtsFishBaseUrl(trimmedBaseUrl);
+        if (trimmedModel !== ttsFishModel) setTtsFishModel(trimmedModel);
+        if (trimmedRefId !== ttsFishReferenceId)
+          setTtsFishReferenceId(trimmedRefId);
+        await Promise.all([
+          api.setSetting("tts_mode", ttsMode),
+          api.setSetting("tts_cloud_provider", "fish_audio"),
+          api.setSetting("tts_fish_api_key", trimmedKey),
+          api.setSetting("tts_fish_base_url", trimmedBaseUrl),
+          api.setSetting("tts_fish_model", trimmedModel),
+          api.setSetting("tts_fish_reference_id", trimmedRefId),
+        ]);
+      } else {
+        const trimmedKey = ttsApiKey.trim();
+        const trimmedBaseUrl = ttsBaseUrl.trim();
+        const trimmedModel = ttsModel.trim();
+        const trimmedVoice = ttsVoice.trim();
+        if (trimmedKey !== ttsApiKey) setTtsApiKey(trimmedKey);
+        if (trimmedBaseUrl !== ttsBaseUrl) setTtsBaseUrl(trimmedBaseUrl);
+        if (trimmedModel !== ttsModel) setTtsModel(trimmedModel);
+        if (trimmedVoice !== ttsVoice) setTtsVoice(trimmedVoice);
+        await Promise.all([
+          api.setSetting("tts_mode", ttsMode),
+          api.setSetting("tts_cloud_provider", "openai_compat"),
+          api.setSetting("tts_api_key", trimmedKey),
+          api.setSetting("tts_base_url", trimmedBaseUrl),
+          api.setSetting("tts_model", trimmedModel),
+          api.setSetting("tts_voice", trimmedVoice),
+        ]);
+      }
       window.dispatchEvent(new CustomEvent("papr:tts-config-changed"));
       if (revision !== ttsTestRevision.current) return;
 
@@ -518,25 +626,94 @@ export default function AiSettingsSection({
   useEffect(() => {
     Promise.all([
       api.getSetting("tts_mode"),
+      api.getSetting("tts_cloud_provider"),
       api.getSetting("tts_api_key"),
       api.getSetting("tts_base_url"),
       api.getSetting("tts_model"),
       api.getSetting("tts_voice"),
+      api.getSetting("tts_fish_api_key"),
+      api.getSetting("tts_fish_base_url"),
+      api.getSetting("tts_fish_model"),
+      api.getSetting("tts_fish_reference_id"),
     ])
-      .then(([mode, key, baseUrl, model, voice]) => {
-        if (
-          mode === "cloud" ||
-          mode === "local" ||
-          mode === "os" ||
-          mode === "auto"
-        ) {
-          setTtsMode(mode);
-        }
-        if (typeof key === "string") setTtsApiKey(key);
-        if (typeof baseUrl === "string") setTtsBaseUrl(baseUrl);
-        if (typeof model === "string") setTtsModel(model);
-        if (typeof voice === "string") setTtsVoice(voice);
-      })
+      .then(
+        ([
+          mode,
+          cloudProvider,
+          key,
+          baseUrl,
+          model,
+          voice,
+          fishKey,
+          fishBaseUrl,
+          fishModel,
+          fishRefId,
+        ]) => {
+          if (
+            mode === "cloud" ||
+            mode === "local" ||
+            mode === "os" ||
+            mode === "auto"
+          ) {
+            setTtsMode(mode);
+          }
+          const rawKey = typeof key === "string" ? key : "";
+          const rawBaseUrl = typeof baseUrl === "string" ? baseUrl : "";
+          const rawModel = typeof model === "string" ? model : "";
+          const rawVoice = typeof voice === "string" ? voice : "";
+          const rawFishKey = typeof fishKey === "string" ? fishKey : "";
+          const rawFishBaseUrl =
+            typeof fishBaseUrl === "string" ? fishBaseUrl : "";
+          const rawFishModel = typeof fishModel === "string" ? fishModel : "";
+          const rawFishRefId = typeof fishRefId === "string" ? fishRefId : "";
+
+          setTtsApiKey(rawKey);
+          setTtsBaseUrl(rawBaseUrl);
+          setTtsModel(rawModel);
+          setTtsVoice(rawVoice);
+
+          const explicitProvider: api.CloudTtsProvider | null =
+            cloudProvider === "fish_audio" || cloudProvider === "fish"
+              ? "fish_audio"
+              : cloudProvider === "openai_compat" || cloudProvider === "openai"
+                ? "openai_compat"
+                : null;
+          const migratedLegacyFish =
+            explicitProvider === null && isLegacyFishAudioUrl(rawBaseUrl);
+
+          setTtsCloudProvider(
+            explicitProvider ??
+              (migratedLegacyFish ? "fish_audio" : "openai_compat"),
+          );
+
+          if (migratedLegacyFish) {
+            setTtsFishApiKey(rawFishKey || rawKey);
+            setTtsFishBaseUrl(
+              rawFishBaseUrl ||
+                (isLegacyFishCompatUrl(rawBaseUrl) ? "" : rawBaseUrl),
+            );
+            setTtsFishModel(
+              rawFishModel ||
+                (rawModel.trim() &&
+                !OPENAI_TTS_MODELS.has(rawModel.trim().toLowerCase())
+                  ? rawModel.trim()
+                  : ""),
+            );
+            setTtsFishReferenceId(
+              rawFishRefId ||
+                (rawVoice.trim() &&
+                !OPENAI_VOICE_PRESET_SET.has(rawVoice.trim().toLowerCase())
+                  ? rawVoice.trim()
+                  : ""),
+            );
+          } else {
+            setTtsFishApiKey(rawFishKey);
+            setTtsFishBaseUrl(rawFishBaseUrl);
+            setTtsFishModel(rawFishModel);
+            setTtsFishReferenceId(rawFishRefId);
+          }
+        },
+      )
       .catch(reportError);
   }, []);
 
@@ -988,16 +1165,24 @@ export default function AiSettingsSection({
               ? localTtsReady
                 ? localTtsCopy.modeStatusReady
                 : localTtsCopy.modeStatusMissing
-              : ttsApiKey.trim()
-                ? t("settings.ai.ttsSourceDedicated")
-                : config.strong.provider === "openai" &&
-                    config.strong.apiKey.trim()
-                  ? t("settings.ai.ttsSourceInherited")
+              : ttsCloudProvider === "fish_audio"
+                ? ttsFishApiKey.trim()
+                  ? t("settings.ai.ttsSourceFishDedicated")
                   : ttsMode === "cloud"
-                    ? t("settings.ai.ttsSourceMissingKey")
+                    ? t("settings.ai.ttsSourceFishMissingKey")
                     : localTtsReady
                       ? localTtsCopy.modeStatusReady
-                      : t("settings.ai.ttsSourceOs")}
+                      : t("settings.ai.ttsSourceOs")
+                : ttsApiKey.trim()
+                  ? t("settings.ai.ttsSourceDedicated")
+                  : config.strong.provider === "openai" &&
+                      config.strong.apiKey.trim()
+                    ? t("settings.ai.ttsSourceInherited")
+                    : ttsMode === "cloud"
+                      ? t("settings.ai.ttsSourceMissingKey")
+                      : localTtsReady
+                        ? localTtsCopy.modeStatusReady
+                        : t("settings.ai.ttsSourceOs")}
         </div>
         {ttsMode === "auto" && (
           <div className="tts-auto-summary" data-testid="tts-auto-summary">
@@ -1017,18 +1202,28 @@ export default function AiSettingsSection({
                   </span>
                   <span
                     className={`local-tts-badge ${
-                      ttsApiKey.trim() ||
                       (
-                        config.strong.provider === "openai" &&
-                          config.strong.apiKey.trim()
+                        ttsCloudProvider === "fish_audio"
+                          ? Boolean(ttsFishApiKey.trim())
+                          : Boolean(
+                              ttsApiKey.trim() ||
+                                (config.strong.provider === "openai" &&
+                                  config.strong.apiKey.trim()),
+                            )
                       )
                         ? "is-ready"
                         : ""
                     }`}
                   >
-                    {ttsApiKey.trim() ||
-                    (config.strong.provider === "openai" &&
-                      config.strong.apiKey.trim())
+                    {(
+                      ttsCloudProvider === "fish_audio"
+                        ? Boolean(ttsFishApiKey.trim())
+                        : Boolean(
+                            ttsApiKey.trim() ||
+                              (config.strong.provider === "openai" &&
+                                config.strong.apiKey.trim()),
+                          )
+                    )
                       ? localTtsCopy.autoConfigured
                       : localTtsCopy.autoNotConfigured}
                   </span>
@@ -1095,151 +1290,455 @@ export default function AiSettingsSection({
         )}
         {ttsMode === "cloud" && (
           <>
-            <Row
-              label={t("settings.ai.ttsApiKey")}
-              desc={t("settings.ai.ttsApiKeyDesc")}
-            >
-              <div className="briefing-tts-key-row">
-                <input
-                  id="ai-tts-apikey"
-                  aria-label={t("settings.ai.ttsApiKey")}
-                  className="s-text-input"
-                  type={showTtsKey ? "text" : "password"}
-                  {...NO_AUTOCORRECT}
-                  value={ttsApiKey}
-                  placeholder={
-                    config.strong.provider === "openai" &&
-                    config.strong.apiKey.trim()
-                      ? t("settings.ai.ttsSourceInherited")
-                      : "sk-…"
-                  }
-                  onChange={(e) => {
-                    setTtsApiKey(e.target.value);
-                    invalidateTtsTest();
-                  }}
-                  onBlur={() => {
-                    const trimmed = ttsApiKey.trim();
-                    if (trimmed !== ttsApiKey) setTtsApiKey(trimmed);
-                    void saveSetting(
-                      "tts_api_key",
-                      trimmed,
-                      t("settings.ai.ttsApiKey"),
-                    );
-                  }}
-                />
-                <button
-                  type="button"
-                  className="icon-btn-sm"
-                  aria-label={
-                    showTtsKey
-                      ? t("settings.ai.ttsHideKey")
-                      : t("settings.ai.ttsShowKey")
-                  }
-                  title={
-                    showTtsKey
-                      ? t("settings.ai.ttsHideKey")
-                      : t("settings.ai.ttsShowKey")
-                  }
-                  onClick={() => setShowTtsKey((v) => !v)}
-                >
-                  <Icon name={showTtsKey ? "eye-off" : "eye"} size={14} />
-                </button>
-              </div>
-            </Row>
-            <Row
-              label={t("settings.ai.ttsBaseUrl")}
-              desc={t("settings.ai.ttsBaseUrlDesc")}
-            >
-              <input
-                id="ai-tts-baseurl"
-                aria-label={t("settings.ai.ttsBaseUrl")}
-                className="s-text-input"
-                type="text"
-                {...NO_AUTOCORRECT}
-                value={ttsBaseUrl}
-                placeholder={
-                  config.strong.provider === "openai" &&
-                  config.strong.baseUrl.trim()
-                    ? config.strong.baseUrl.trim()
-                    : "https://api.openai.com/v1"
-                }
-                onChange={(e) => {
-                  setTtsBaseUrl(e.target.value);
+            <Row label={t("settings.ai.ttsCloudProvider")}>
+              <Select
+                id="ai-tts-cloud-provider"
+                value={ttsCloudProvider}
+                options={[
+                  {
+                    value: "openai_compat",
+                    label: t("settings.ai.ttsProviderOpenaiCompat"),
+                  },
+                  {
+                    value: "fish_audio",
+                    label: t("settings.ai.ttsProviderFishAudio"),
+                  },
+                ]}
+                onChange={(v) => {
+                  const next = v as api.CloudTtsProvider;
+                  setTtsCloudProvider(next);
                   invalidateTtsTest();
-                }}
-                onBlur={() => {
-                  const trimmed = ttsBaseUrl.trim();
-                  if (trimmed !== ttsBaseUrl) setTtsBaseUrl(trimmed);
+                  invalidateTtsModelsFetch();
                   void saveSetting(
-                    "tts_base_url",
-                    trimmed,
-                    t("settings.ai.ttsBaseUrl"),
+                    "tts_cloud_provider",
+                    next,
+                    t("settings.ai.ttsCloudProvider"),
                   );
                 }}
               />
             </Row>
-            <Row
-              label={t("settings.ai.ttsModel")}
-              desc={t("settings.ai.ttsModelDesc")}
-            >
-              <input
-                id="ai-tts-model"
-                aria-label={t("settings.ai.ttsModel")}
-                className="s-text-input"
-                type="text"
-                {...NO_AUTOCORRECT}
-                value={ttsModel}
-                placeholder="tts-1"
-                onChange={(e) => {
-                  setTtsModel(e.target.value);
-                  invalidateTtsTest();
-                }}
-                onBlur={() => {
-                  const trimmed = ttsModel.trim();
-                  if (trimmed !== ttsModel) setTtsModel(trimmed);
-                  void saveSetting(
-                    "tts_model",
-                    trimmed,
-                    t("settings.ai.ttsModel"),
-                  );
-                }}
-              />
-            </Row>
-            <Row
-              label={t("settings.ai.ttsVoice")}
-              desc={t("settings.ai.ttsVoiceDesc")}
-            >
+            {ttsCloudProvider === "openai_compat" ? (
               <>
-                <input
-                  id="ai-tts-voice"
-                  aria-label={t("settings.ai.ttsVoice")}
-                  className="s-text-input"
-                  type="text"
-                  list="ai-tts-voice-presets"
-                  {...NO_AUTOCORRECT}
-                  value={ttsVoice}
-                  placeholder="alloy"
-                  onChange={(e) => {
-                    setTtsVoice(e.target.value);
-                    invalidateTtsTest();
-                  }}
-                  onBlur={() => {
-                    const trimmed = ttsVoice.trim();
-                    if (trimmed !== ttsVoice) setTtsVoice(trimmed);
-                    void saveSetting(
-                      "tts_voice",
-                      trimmed,
-                      t("settings.ai.ttsVoice"),
-                    );
-                  }}
-                />
-                <datalist id="ai-tts-voice-presets">
-                  {TTS_VOICES.map((v) => (
-                    <option key={v} value={v} />
-                  ))}
-                </datalist>
+                <Row
+                  label={t("settings.ai.ttsApiKey")}
+                  desc={t("settings.ai.ttsApiKeyDesc")}
+                >
+                  <div className="briefing-tts-key-row">
+                    <input
+                      id="ai-tts-apikey"
+                      aria-label={t("settings.ai.ttsApiKey")}
+                      className="s-text-input"
+                      type={showTtsKey ? "text" : "password"}
+                      {...NO_AUTOCORRECT}
+                      value={ttsApiKey}
+                      placeholder={
+                        config.strong.provider === "openai" &&
+                        config.strong.apiKey.trim()
+                          ? t("settings.ai.ttsSourceInherited")
+                          : "sk-…"
+                      }
+                      onChange={(e) => {
+                        setTtsApiKey(e.target.value);
+                        invalidateTtsTest();
+                      }}
+                      onBlur={() => {
+                        const trimmed = ttsApiKey.trim();
+                        if (trimmed !== ttsApiKey) setTtsApiKey(trimmed);
+                        void saveSetting(
+                          "tts_api_key",
+                          trimmed,
+                          t("settings.ai.ttsApiKey"),
+                        );
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn-sm"
+                      aria-label={
+                        showTtsKey
+                          ? t("settings.ai.ttsHideKey")
+                          : t("settings.ai.ttsShowKey")
+                      }
+                      title={
+                        showTtsKey
+                          ? t("settings.ai.ttsHideKey")
+                          : t("settings.ai.ttsShowKey")
+                      }
+                      onClick={() => setShowTtsKey((v) => !v)}
+                    >
+                      <Icon name={showTtsKey ? "eye-off" : "eye"} size={14} />
+                    </button>
+                  </div>
+                </Row>
+                <Row
+                  label={t("settings.ai.ttsBaseUrl")}
+                  desc={t("settings.ai.ttsBaseUrlDesc")}
+                >
+                  <input
+                    id="ai-tts-baseurl"
+                    aria-label={t("settings.ai.ttsBaseUrl")}
+                    className="s-text-input"
+                    type="text"
+                    {...NO_AUTOCORRECT}
+                    value={ttsBaseUrl}
+                    placeholder={
+                      config.strong.provider === "openai" &&
+                      config.strong.baseUrl.trim()
+                        ? config.strong.baseUrl.trim()
+                        : "https://api.openai.com/v1"
+                    }
+                    onChange={(e) => {
+                      setTtsBaseUrl(e.target.value);
+                      invalidateTtsTest();
+                    }}
+                    onBlur={() => {
+                      const trimmed = ttsBaseUrl.trim();
+                      if (trimmed !== ttsBaseUrl) setTtsBaseUrl(trimmed);
+                      void saveSetting(
+                        "tts_base_url",
+                        trimmed,
+                        t("settings.ai.ttsBaseUrl"),
+                      );
+                    }}
+                  />
+                </Row>
+                <Row
+                  label={t("settings.ai.ttsModel")}
+                  desc={t("settings.ai.ttsModelDesc")}
+                >
+                  <div className="ai-slot-row">
+                    <input
+                      id="ai-tts-model"
+                      aria-label={t("settings.ai.ttsModel")}
+                      className="s-text-input"
+                      type="text"
+                      {...NO_AUTOCORRECT}
+                      value={ttsModel}
+                      placeholder="tts-1"
+                      onChange={(e) => {
+                        setTtsModel(e.target.value);
+                        invalidateTtsTest();
+                      }}
+                      onBlur={() => {
+                        const trimmed = ttsModel.trim();
+                        if (trimmed !== ttsModel) setTtsModel(trimmed);
+                        void saveSetting(
+                          "tts_model",
+                          trimmed,
+                          t("settings.ai.ttsModel"),
+                        );
+                      }}
+                    />
+                    <button
+                      id="ai-tts-fetch-models"
+                      type="button"
+                      className="s-btn"
+                      disabled={ttsFetchingModels}
+                      onClick={() => void runFetchCloudTtsModels()}
+                    >
+                      {ttsFetchingModels
+                        ? t("settings.ai.ttsFetchingModels")
+                        : t("settings.ai.ttsFetchModels")}
+                    </button>
+                  </div>
+                </Row>
+                {ttsFetchedOpenaiModels.length > 0 && (
+                  <Row
+                    label={t("settings.ai.ttsModelsFound", {
+                      count: ttsFetchedOpenaiModels.length,
+                    })}
+                  >
+                    <Select
+                      id="ai-tts-fetched-models"
+                      value={ttsModel}
+                      options={[
+                        ...(ttsModel &&
+                        !ttsFetchedOpenaiModels.some((m) => m.id === ttsModel)
+                          ? [{ value: ttsModel, label: ttsModel }]
+                          : []),
+                        ...ttsFetchedOpenaiModels.map((m) => ({
+                          value: m.id,
+                          label: m.label,
+                        })),
+                      ]}
+                      onChange={(v) => {
+                        setTtsModel(v);
+                        invalidateTtsTest();
+                        void saveSetting(
+                          "tts_model",
+                          v,
+                          t("settings.ai.ttsModel"),
+                        );
+                      }}
+                    />
+                  </Row>
+                )}
+                {ttsModelsError && (
+                  <Row label={t("settings.ai.ttsFetchModels")}>
+                    <span className="ai-test-err" role="status">
+                      {ttsModelsError}
+                    </span>
+                  </Row>
+                )}
+                {ttsModelsEmpty && !ttsModelsError && (
+                  <Row label={t("settings.ai.ttsFetchModels")}>
+                    <span className="ai-test-hint" role="status">
+                      {t("settings.ai.ttsModelsEmpty")}
+                    </span>
+                  </Row>
+                )}
+                <Row
+                  label={t("settings.ai.ttsVoice")}
+                  desc={t("settings.ai.ttsVoiceDesc")}
+                >
+                  <>
+                    <input
+                      id="ai-tts-voice"
+                      aria-label={t("settings.ai.ttsVoice")}
+                      className="s-text-input"
+                      type="text"
+                      list="ai-tts-voice-presets"
+                      {...NO_AUTOCORRECT}
+                      value={ttsVoice}
+                      placeholder="alloy"
+                      onChange={(e) => {
+                        setTtsVoice(e.target.value);
+                        invalidateTtsTest();
+                      }}
+                      onBlur={() => {
+                        const trimmed = ttsVoice.trim();
+                        if (trimmed !== ttsVoice) setTtsVoice(trimmed);
+                        void saveSetting(
+                          "tts_voice",
+                          trimmed,
+                          t("settings.ai.ttsVoice"),
+                        );
+                      }}
+                    />
+                    <datalist id="ai-tts-voice-presets">
+                      {TTS_VOICES.map((v) => (
+                        <option key={v} value={v} />
+                      ))}
+                    </datalist>
+                  </>
+                </Row>
               </>
-            </Row>
+            ) : (
+              <>
+                <Row
+                  label={t("settings.ai.ttsFishApiKey")}
+                  desc={t("settings.ai.ttsFishApiKeyDesc")}
+                >
+                  <div className="briefing-tts-key-row">
+                    <input
+                      id="ai-tts-fish-apikey"
+                      aria-label={t("settings.ai.ttsFishApiKey")}
+                      className="s-text-input"
+                      type={showTtsFishKey ? "text" : "password"}
+                      {...NO_AUTOCORRECT}
+                      value={ttsFishApiKey}
+                      placeholder="Fish Audio API Key"
+                      onChange={(e) => {
+                        setTtsFishApiKey(e.target.value);
+                        invalidateTtsTest();
+                      }}
+                      onBlur={() => {
+                        const trimmed = ttsFishApiKey.trim();
+                        if (trimmed !== ttsFishApiKey)
+                          setTtsFishApiKey(trimmed);
+                        void saveSetting(
+                          "tts_fish_api_key",
+                          trimmed,
+                          t("settings.ai.ttsFishApiKey"),
+                        );
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn-sm"
+                      aria-label={
+                        showTtsFishKey
+                          ? t("settings.ai.ttsHideKey")
+                          : t("settings.ai.ttsShowKey")
+                      }
+                      title={
+                        showTtsFishKey
+                          ? t("settings.ai.ttsHideKey")
+                          : t("settings.ai.ttsShowKey")
+                      }
+                      onClick={() => setShowTtsFishKey((v) => !v)}
+                    >
+                      <Icon
+                        name={showTtsFishKey ? "eye-off" : "eye"}
+                        size={14}
+                      />
+                    </button>
+                  </div>
+                </Row>
+                <Row
+                  label={t("settings.ai.ttsFishBaseUrl")}
+                  desc={t("settings.ai.ttsFishBaseUrlDesc")}
+                >
+                  <input
+                    id="ai-tts-fish-baseurl"
+                    aria-label={t("settings.ai.ttsFishBaseUrl")}
+                    className="s-text-input"
+                    type="text"
+                    {...NO_AUTOCORRECT}
+                    value={ttsFishBaseUrl}
+                    placeholder="https://api.fish.audio/v1"
+                    onChange={(e) => {
+                      setTtsFishBaseUrl(e.target.value);
+                      invalidateTtsTest();
+                    }}
+                    onBlur={() => {
+                      const trimmed = ttsFishBaseUrl.trim();
+                      if (trimmed !== ttsFishBaseUrl)
+                        setTtsFishBaseUrl(trimmed);
+                      void saveSetting(
+                        "tts_fish_base_url",
+                        trimmed,
+                        t("settings.ai.ttsFishBaseUrl"),
+                      );
+                    }}
+                  />
+                </Row>
+                <Row
+                  label={t("settings.ai.ttsFishModel")}
+                  desc={t("settings.ai.ttsFishModelDesc")}
+                >
+                  <>
+                    <input
+                      id="ai-tts-fish-model"
+                      aria-label={t("settings.ai.ttsFishModel")}
+                      className="s-text-input"
+                      type="text"
+                      list="ai-tts-fish-model-presets"
+                      {...NO_AUTOCORRECT}
+                      value={ttsFishModel}
+                      placeholder="s1"
+                      onChange={(e) => {
+                        setTtsFishModel(e.target.value);
+                        invalidateTtsTest();
+                      }}
+                      onBlur={() => {
+                        const trimmed = ttsFishModel.trim();
+                        if (trimmed !== ttsFishModel) setTtsFishModel(trimmed);
+                        void saveSetting(
+                          "tts_fish_model",
+                          trimmed,
+                          t("settings.ai.ttsFishModel"),
+                        );
+                      }}
+                    />
+                    <datalist id="ai-tts-fish-model-presets">
+                      {FISH_AUDIO_ENGINE_MODELS.map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                  </>
+                </Row>
+                <Row
+                  label={t("settings.ai.ttsFishReferenceId")}
+                  desc={t("settings.ai.ttsFishReferenceIdDesc")}
+                >
+                  <div className="ai-slot-row">
+                    <input
+                      id="ai-tts-fish-reference-id"
+                      aria-label={t("settings.ai.ttsFishReferenceId")}
+                      className="s-text-input"
+                      type="text"
+                      {...NO_AUTOCORRECT}
+                      value={ttsFishReferenceId}
+                      placeholder="reference_id (optional)"
+                      onChange={(e) => {
+                        setTtsFishReferenceId(e.target.value);
+                        invalidateTtsTest();
+                      }}
+                      onBlur={() => {
+                        const trimmed = ttsFishReferenceId.trim();
+                        if (trimmed !== ttsFishReferenceId)
+                          setTtsFishReferenceId(trimmed);
+                        void saveSetting(
+                          "tts_fish_reference_id",
+                          trimmed,
+                          t("settings.ai.ttsFishReferenceId"),
+                        );
+                      }}
+                    />
+                    <button
+                      id="ai-tts-fish-fetch-voices"
+                      type="button"
+                      className="s-btn"
+                      disabled={ttsFetchingModels}
+                      onClick={() => void runFetchCloudTtsModels()}
+                    >
+                      {ttsFetchingModels
+                        ? t("settings.ai.ttsFetchingModels")
+                        : t("settings.ai.ttsFishFetchVoices")}
+                    </button>
+                  </div>
+                </Row>
+                {ttsFetchedFishVoices.length > 0 && (
+                  <Row
+                    label={t("settings.ai.ttsFishVoicesFound", {
+                      count: ttsFetchedFishVoices.length,
+                    })}
+                  >
+                    <Select
+                      id="ai-tts-fish-fetched-voices"
+                      value={ttsFishReferenceId}
+                      options={[
+                        {
+                          value: "",
+                          label: t("settings.ai.ttsFishVoicesDefaultOption"),
+                        },
+                        ...(ttsFishReferenceId &&
+                        !ttsFetchedFishVoices.some(
+                          (v) => v.id === ttsFishReferenceId,
+                        )
+                          ? [
+                              {
+                                value: ttsFishReferenceId,
+                                label: ttsFishReferenceId,
+                              },
+                            ]
+                          : []),
+                        ...ttsFetchedFishVoices.map((v) => ({
+                          value: v.id,
+                          label: v.detail
+                            ? `${v.label} (${v.detail})`
+                            : v.label,
+                        })),
+                      ]}
+                      onChange={(v) => {
+                        setTtsFishReferenceId(v);
+                        invalidateTtsTest();
+                        void saveSetting(
+                          "tts_fish_reference_id",
+                          v,
+                          t("settings.ai.ttsFishReferenceId"),
+                        );
+                      }}
+                    />
+                  </Row>
+                )}
+                {ttsModelsError && (
+                  <Row label={t("settings.ai.ttsFishFetchVoices")}>
+                    <span className="ai-test-err" role="status">
+                      {ttsModelsError}
+                    </span>
+                  </Row>
+                )}
+                {ttsModelsEmpty && !ttsModelsError && (
+                  <Row label={t("settings.ai.ttsFishFetchVoices")}>
+                    <span className="ai-test-hint" role="status">
+                      {t("settings.ai.ttsModelsEmpty")}
+                    </span>
+                  </Row>
+                )}
+              </>
+            )}
             <Row
               label={t("settings.ai.ttsTest")}
               desc={t("settings.ai.ttsTestDesc")}
@@ -1251,11 +1750,13 @@ export default function AiSettingsSection({
                   type="button"
                   disabled={
                     ttsTesting ||
-                    (!ttsApiKey.trim() &&
-                      !(
-                        config.strong.provider === "openai" &&
-                        config.strong.apiKey.trim()
-                      ))
+                    (ttsCloudProvider === "fish_audio"
+                      ? !ttsFishApiKey.trim()
+                      : !ttsApiKey.trim() &&
+                        !(
+                          config.strong.provider === "openai" &&
+                          config.strong.apiKey.trim()
+                        ))
                   }
                   onClick={() => void runTtsTest()}
                 >

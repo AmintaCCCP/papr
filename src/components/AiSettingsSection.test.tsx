@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CloudTtsModelsResult } from "../api";
 import i18n from "../i18n";
 import type { AiRoutingConfig } from "../types";
 import AiSettingsSection from "./AiSettingsSection";
@@ -63,6 +64,16 @@ const h = vi.hoisted(() => {
       mimeType: "audio/mpeg",
       audioBase64: "SUQzAw==",
     })),
+    fetchCloudTtsModels: vi.fn(
+      async (_input: unknown): Promise<CloudTtsModelsResult> => ({
+        provider: "openai_compat",
+        models: [
+          { id: "tts-1", label: "tts-1", detail: "openai" },
+          { id: "gpt-4o-mini-tts", label: "gpt-4o-mini-tts", detail: "openai" },
+        ],
+        voices: [],
+      }),
+    ),
     defaultSummaryPrompt: vi.fn(async () => "default"),
     reportError: vi.fn(),
   };
@@ -80,6 +91,7 @@ vi.mock("../api", async (importOriginal) => {
     getSetting: h.getSetting,
     setSetting: h.setSetting,
     synthesizeTtsSpeech: h.synthesizeTtsSpeech,
+    fetchCloudTtsModels: h.fetchCloudTtsModels,
     defaultSummaryPrompt: h.defaultSummaryPrompt,
   };
 });
@@ -121,6 +133,14 @@ beforeEach(() => {
   h.synthesizeTtsSpeech.mockReset().mockResolvedValue({
     mimeType: "audio/mpeg",
     audioBase64: "SUQzAw==",
+  });
+  h.fetchCloudTtsModels.mockReset().mockResolvedValue({
+    provider: "openai_compat",
+    models: [
+      { id: "tts-1", label: "tts-1", detail: "openai" },
+      { id: "gpt-4o-mini-tts", label: "gpt-4o-mini-tts", detail: "openai" },
+    ],
+    voices: [],
   });
 });
 
@@ -496,11 +516,29 @@ describe("AiSettingsSection", () => {
     );
   });
 
-  it("shows Fish Audio guidance and tests Cloud TTS voice with uncommitted field persistence and Blob URL cleanup", async () => {
+  it("isolates Fish Audio settings, fetches Fish Audio voices, and tests voice with uncommitted persistence and Blob URL cleanup", async () => {
     await i18n.changeLanguage("en");
     h.getSetting.mockImplementation(async (key: string) =>
       key === "tts_mode" ? "cloud" : null,
     );
+    h.fetchCloudTtsModels.mockResolvedValueOnce({
+      provider: "fish_audio",
+      models: [
+        { id: "s1", label: "s1", detail: "Fish Audio native TTS engine" },
+        {
+          id: "speech-1.6",
+          label: "speech-1.6",
+          detail: "Fish Audio native TTS engine",
+        },
+      ],
+      voices: [
+        {
+          id: "ref-voice-99",
+          label: "Narrator Pro",
+          detail: "en · studio",
+        },
+      ],
+    });
 
     const originalCreateObjectURL = URL.createObjectURL;
     const originalRevokeObjectURL = URL.revokeObjectURL;
@@ -524,40 +562,80 @@ describe("AiSettingsSection", () => {
 
     try {
       const { container, unmount } = renderSection();
-      const ttsSection = await waitFor(() => {
-        const el = container.querySelector("#briefing-tts-section");
+      const providerSelect = await waitFor(() => {
+        const el = container.querySelector<HTMLSelectElement>(
+          "#ai-tts-cloud-provider",
+        );
         expect(el).not.toBeNull();
-        expect(container.querySelector("#ai-tts-apikey")).not.toBeNull();
         return el!;
       });
 
-      // Fish Audio OpenAI-compatible and native endpoint guidance is visible
-      expect(ttsSection.textContent).toContain("api.fish.audio/compat/v1");
+      // Default provider is OpenAI-compatible; Fish Audio fields are not shown
+      expect(providerSelect.value).toBe("openai_compat");
+      expect(container.querySelector("#ai-tts-apikey")).not.toBeNull();
+      expect(container.querySelector("#ai-tts-fish-apikey")).toBeNull();
+
+      // Switch to Fish Audio: OpenAI-compatible fields disappear, Fish Audio fields appear
+      fireEvent.change(providerSelect, { target: { value: "fish_audio" } });
+      await waitFor(() =>
+        expect(h.setSetting).toHaveBeenCalledWith(
+          "tts_cloud_provider",
+          "fish_audio",
+        ),
+      );
+
+      const ttsSection = container.querySelector("#briefing-tts-section")!;
+      expect(container.querySelector("#ai-tts-apikey")).toBeNull();
+      expect(container.querySelector("#ai-tts-voice")).toBeNull();
+      expect(container.querySelector("#ai-tts-fish-apikey")).not.toBeNull();
       expect(ttsSection.textContent).toContain("api.fish.audio/v1");
       expect(ttsSection.textContent).toContain("/v1/tts");
-      expect(ttsSection.textContent).toContain("reference_id");
+      expect(ttsSection.textContent).not.toContain("compat/v1");
+      expect(ttsSection.textContent).not.toContain("alloy");
 
       const testBtn =
         container.querySelector<HTMLButtonElement>("#ai-tts-test")!;
-      // Disabled when no TTS key and primary is not OpenAI
+      // Disabled when no Fish Audio key is entered (never inherits OpenAI key)
       expect(testBtn.disabled).toBe(true);
 
-      // Type uncommitted values without blurring
-      const keyInput =
-        container.querySelector<HTMLInputElement>("#ai-tts-apikey")!;
-      const baseInput =
-        container.querySelector<HTMLInputElement>("#ai-tts-baseurl")!;
-      const modelInput =
-        container.querySelector<HTMLInputElement>("#ai-tts-model")!;
-      const voiceInput =
-        container.querySelector<HTMLInputElement>("#ai-tts-voice")!;
+      // Type uncommitted Fish Audio values without blurring
+      const keyInput = container.querySelector<HTMLInputElement>(
+        "#ai-tts-fish-apikey",
+      )!;
+      const baseInput = container.querySelector<HTMLInputElement>(
+        "#ai-tts-fish-baseurl",
+      )!;
+      const modelSelect =
+        container.querySelector<HTMLSelectElement>("#ai-tts-fish-model")!;
+      const refInput = container.querySelector<HTMLInputElement>(
+        "#ai-tts-fish-reference-id",
+      )!;
 
       fireEvent.change(keyInput, { target: { value: "  fish-secret  " } });
       fireEvent.change(baseInput, {
         target: { value: "https://api.fish.audio/v1" },
       });
-      fireEvent.change(modelInput, { target: { value: "s1" } });
-      fireEvent.change(voiceInput, { target: { value: "ref-voice-42" } });
+      fireEvent.change(modelSelect, { target: { value: "speech-1.6" } });
+
+      // Fetch Fish Audio voices and pick one from the fetched list
+      const fetchVoicesBtn = container.querySelector<HTMLButtonElement>(
+        "#ai-tts-fish-fetch-voices",
+      )!;
+      fireEvent.click(fetchVoicesBtn);
+      const voicePicker = await waitFor(() => {
+        const el = container.querySelector<HTMLSelectElement>(
+          "#ai-tts-fish-fetched-voices",
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      expect(h.fetchCloudTtsModels).toHaveBeenCalledWith({
+        provider: "fish_audio",
+        apiKey: "fish-secret",
+        baseUrl: "https://api.fish.audio/v1",
+      });
+      fireEvent.change(voicePicker, { target: { value: "ref-voice-99" } });
+      expect(refInput.value).toBe("ref-voice-99");
 
       expect(testBtn.disabled).toBe(false);
       fireEvent.click(testBtn);
@@ -567,13 +645,32 @@ describe("AiSettingsSection", () => {
           i18n.t("settings.ai.ttsTestSample"),
         ),
       );
-      expect(h.setSetting).toHaveBeenCalledWith("tts_api_key", "fish-secret");
       expect(h.setSetting).toHaveBeenCalledWith(
-        "tts_base_url",
+        "tts_cloud_provider",
+        "fish_audio",
+      );
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "tts_fish_api_key",
+        "fish-secret",
+      );
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "tts_fish_base_url",
         "https://api.fish.audio/v1",
       );
-      expect(h.setSetting).toHaveBeenCalledWith("tts_model", "s1");
-      expect(h.setSetting).toHaveBeenCalledWith("tts_voice", "ref-voice-42");
+      expect(h.setSetting).toHaveBeenCalledWith("tts_fish_model", "speech-1.6");
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "tts_fish_reference_id",
+        "ref-voice-99",
+      );
+      // Must not overwrite OpenAI-compatible settings
+      expect(h.setSetting).not.toHaveBeenCalledWith(
+        "tts_api_key",
+        "fish-secret",
+      );
+      expect(h.setSetting).not.toHaveBeenCalledWith(
+        "tts_voice",
+        "ref-voice-99",
+      );
 
       await waitFor(() =>
         expect(ttsSection.querySelector(".ai-test-ok")?.textContent).toMatch(
@@ -598,6 +695,84 @@ describe("AiSettingsSection", () => {
         value: originalRevokeObjectURL,
       });
     }
+  });
+
+  it("fetches OpenAI-compatible TTS models and applies the selected model", async () => {
+    await i18n.changeLanguage("en");
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "tts_mode" ? "cloud" : null,
+    );
+
+    const { container } = renderSection();
+    const keyInput = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>("#ai-tts-apikey");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(keyInput, { target: { value: "sk-tts-live" } });
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>("#ai-tts-fetch-models")!,
+    );
+
+    const modelPicker = await waitFor(() => {
+      const el = container.querySelector<HTMLSelectElement>(
+        "#ai-tts-fetched-models",
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(h.fetchCloudTtsModels).toHaveBeenCalledWith({
+      provider: "openai_compat",
+      apiKey: "sk-tts-live",
+      baseUrl: "",
+    });
+
+    fireEvent.change(modelPicker, { target: { value: "gpt-4o-mini-tts" } });
+    expect(
+      container.querySelector<HTMLInputElement>("#ai-tts-model")!.value,
+    ).toBe("gpt-4o-mini-tts");
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith("tts_model", "gpt-4o-mini-tts"),
+    );
+  });
+
+  it("migrates legacy api.fish.audio/compat/v1 settings to Fish Audio provider without carrying alloy", async () => {
+    await i18n.changeLanguage("en");
+    const stored: Record<string, string> = {
+      tts_mode: "cloud",
+      tts_api_key: "legacy-fish-key",
+      tts_base_url: "https://api.fish.audio/compat/v1",
+      tts_model: "tts-1",
+      tts_voice: "alloy",
+    };
+    h.getSetting.mockImplementation(async (key: string) => stored[key] ?? null);
+
+    const { container } = renderSection();
+    const fishKey = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>(
+        "#ai-tts-fish-apikey",
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    expect(
+      container.querySelector<HTMLSelectElement>("#ai-tts-cloud-provider")!
+        .value,
+    ).toBe("fish_audio");
+    expect(fishKey.value).toBe("legacy-fish-key");
+    expect(
+      container.querySelector<HTMLInputElement>("#ai-tts-fish-baseurl")!.value,
+    ).toBe("");
+    const migratedModelInput =
+      container.querySelector<HTMLInputElement>("#ai-tts-fish-model")!;
+    expect(migratedModelInput.value).toBe("");
+    expect(migratedModelInput.placeholder).toBe("s1");
+    expect(
+      container.querySelector<HTMLInputElement>("#ai-tts-fish-reference-id")!
+        .value,
+    ).toBe("");
   });
 
   it("displays an error status when Cloud TTS voice test fails", async () => {

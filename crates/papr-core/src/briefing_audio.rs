@@ -8,6 +8,7 @@
 //! file with `LIST`/`INFO` metadata and `cue ` + `LIST`/`adtl`/`labl` chapter
 //! markers — without requiring an external FFmpeg binary.
 
+use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::podcast_asr::{
     decode_media_source_to_mono_f32, f32_to_pcm_i16, finish_riff_wav, resample_mono_f32,
@@ -17,12 +18,17 @@ use crate::podcast_asr::{
 #[path = "local_tts.rs"]
 pub mod local_tts;
 use reqwest::Client;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
+use std::error::Error as _;
 use std::future::Future;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -69,10 +75,214 @@ impl BriefingTtsMode {
     }
 }
 
+/// Default OpenAI-compatible Cloud TTS base URL.
+pub const OPENAI_TTS_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default Fish Audio native API base URL.
+pub const FISH_AUDIO_DEFAULT_BASE_URL: &str = "https://api.fish.audio/v1";
+/// Default Fish Audio engine model sent in the `model` HTTP header.
+pub const FISH_AUDIO_DEFAULT_MODEL: &str = "s1";
+/// Built-in Fish Audio TTS engine models supported by `/v1/tts` via the `model` header.
+pub const FISH_AUDIO_ENGINE_MODELS: &[&str] = &["s1", "speech-1.6", "speech-1.5"];
+/// Default connect timeout for Cloud TTS HTTP requests.
+const CLOUD_TTS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default whole-request timeout floor for Cloud TTS synthesis requests.
+pub const CLOUD_TTS_SYNTH_TIMEOUT_SECS: u64 = 120;
+/// Default whole-request timeout for Cloud TTS model/voice list requests.
+pub const CLOUD_TTS_MODELS_TIMEOUT_SECS: u64 = 30;
+
+/// Cloud TTS provider selection resolved from settings (`tts_cloud_provider`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudTtsProvider {
+    /// OpenAI-compatible `/audio/speech` + `/models` provider.
+    #[default]
+    OpenaiCompat,
+    /// Fish Audio native `/v1/tts` + `/model` provider.
+    FishAudio,
+}
+
+impl CloudTtsProvider {
+    pub fn from_setting(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("openai_compat" | "openai-compat" | "openai") => Some(Self::OpenaiCompat),
+            Some("fish_audio" | "fish-audio" | "fish") => Some(Self::FishAudio),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiCompat => "openai_compat",
+            Self::FishAudio => "fish_audio",
+        }
+    }
+
+    /// Detect whether a legacy `tts_base_url` (stored before `tts_cloud_provider`
+    /// existed) targeted Fish Audio so existing users migrate cleanly without
+    /// breaking their saved settings.
+    pub fn infer_from_legacy_base_url(base_url: Option<&str>) -> Self {
+        let Some(raw) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::OpenaiCompat;
+        };
+        if reqwest::Url::parse(raw)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case("api.fish.audio"))
+            })
+            .unwrap_or(false)
+        {
+            Self::FishAudio
+        } else {
+            Self::OpenaiCompat
+        }
+    }
+}
+
+/// Returns `true` when a legacy `tts_base_url` points to Fish Audio's
+/// OpenAI-compatible `/compat` or `/audio/speech` path rather than native `/v1`.
+pub fn is_legacy_fish_compat_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.to_ascii_lowercase().ends_with("/audio/speech") {
+        return true;
+    }
+    reqwest::Url::parse(trimmed).ok().is_some_and(|u| {
+        u.path_segments()
+            .into_iter()
+            .flatten()
+            .any(|seg| seg.eq_ignore_ascii_case("compat"))
+    })
+}
+
+/// Returns `true` if `voice` is one of OpenAI's built-in preset names and
+/// therefore should not be migrated into a Fish Audio `reference_id`.
+pub fn is_openai_voice_preset(voice: &str) -> bool {
+    matches!(
+        voice.trim().to_ascii_lowercase().as_str(),
+        "alloy" | "ash" | "coral" | "echo" | "fable" | "nova" | "onyx" | "sage" | "shimmer"
+    )
+}
+
+/// Returns `true` if `model` is a well-known OpenAI TTS model name and
+/// therefore should not be migrated into a Fish Audio `model` header.
+pub fn is_openai_tts_model(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "tts-1" | "tts-1-hd" | "gpt-4o-mini-tts"
+    )
+}
+
+/// Build a dedicated HTTP client for Cloud TTS synthesis and model-list
+/// requests.
+///
+/// Unlike the feed ingestion client (`state.http()`), this client:
+/// - Does NOT attach `UserEndpointDnsResolver` or any SSRF IP/host blocks, so
+///   TUN/Fake-IP proxies (e.g. `198.18.0.0/15`), VPNs, and local/LAN reverse
+///   proxies work reliably without `error sending request for url`.
+/// - Follows up to 10 HTTP redirects (`Policy::limited(10)`).
+/// - Disables the cookie jar (`cookie_store(false)`).
+/// - Uses `rustls` with OS native root certificates (`use_rustls_tls`).
+/// - Honours Papr's `net_proxy` setting (`"system"`, `"none"`, or proxy URL).
+pub fn build_cloud_tts_client(proxy: &str, timeout_secs: u64) -> Client {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .cookie_store(false)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(CLOUD_TTS_CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(timeout_secs.clamp(10, 300)));
+    match proxy.trim() {
+        "system" | "" => {}
+        "none" => {
+            builder = builder.no_proxy();
+        }
+        custom => {
+            if let Ok(p) = reqwest::Proxy::all(custom) {
+                builder = builder.proxy(p);
+            }
+        }
+    }
+    builder
+        .build()
+        .expect("failed to build cloud TTS HTTP client")
+}
+
+/// Build the dedicated Cloud TTS HTTP client using the persisted `net_proxy`
+/// and `net_timeout_sec` settings.
+pub fn build_cloud_tts_client_from_settings(conn: &Connection, min_timeout_secs: u64) -> Client {
+    let net_timeout = db::setting_parsed::<u64>(conn, "net_timeout_sec", 30);
+    let proxy = db::get_setting(conn, "net_proxy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+    build_cloud_tts_client(&proxy, net_timeout.max(min_timeout_secs))
+}
+
+/// Format a `reqwest::Error` together with its error category flags and full
+/// `std::error::Error::source()` chain so transport, DNS, TLS, proxy, timeout,
+/// and request-builder failures are actionable instead of showing only a
+/// generic `error sending request for url (...)`.
+pub fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    let mut categories: Vec<&'static str> = Vec::new();
+    if err.is_builder() {
+        categories.push("builder");
+    }
+    if err.is_timeout() {
+        categories.push("timeout");
+    }
+    if err.is_connect() {
+        categories.push("connect");
+    }
+    if err.is_request() {
+        categories.push("request");
+    }
+    if err.is_redirect() {
+        categories.push("redirect");
+    }
+    if err.is_body() {
+        categories.push("body");
+    }
+    if err.is_decode() {
+        categories.push("decode");
+    }
+    if err.is_status() {
+        categories.push("status");
+    }
+
+    let mut chain: Vec<String> = Vec::new();
+    let root = err
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !root.is_empty() {
+        chain.push(root);
+    }
+    let mut current = err.source();
+    while let Some(cause) = current {
+        let msg = cause
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !msg.is_empty() && chain.last().is_none_or(|prev| prev != &msg) {
+            chain.push(msg);
+        }
+        current = cause.source();
+    }
+
+    let joined = chain.join(" -> ");
+    if categories.is_empty() {
+        joined
+    } else {
+        format!("[{}] {}", categories.join("/"), joined)
+    }
+}
+
 /// Optional cloud / local TTS provider configuration resolved from settings.
 #[derive(Debug, Clone, Default)]
 pub struct BriefingTtsConfig {
     pub mode: BriefingTtsMode,
+    pub provider: CloudTtsProvider,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
@@ -376,6 +586,26 @@ pub struct SynthesizedAudio {
     pub mime_type: String,
 }
 
+/// One model or voice item returned by [`fetch_cloud_tts_models`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTtsModelItem {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Models and (for Fish Audio) selectable voice reference IDs fetched for a
+/// Cloud TTS provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTtsModelsResult {
+    pub provider: CloudTtsProvider,
+    pub models: Vec<CloudTtsModelItem>,
+    pub voices: Vec<CloudTtsModelItem>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct CloudTtsRequestSpec {
     endpoint: String,
@@ -383,30 +613,21 @@ struct CloudTtsRequestSpec {
     payload: serde_json::Value,
 }
 
-fn is_fish_audio_native_base(base: &str) -> bool {
+fn build_fish_audio_tts_endpoint(base: &str) -> String {
     let trimmed = base.trim().trim_end_matches('/');
-    if trimmed.to_ascii_lowercase().ends_with("/audio/speech") {
-        return false;
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/tts") {
+        return trimmed.to_string();
     }
-    let Ok(url) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    if !url
-        .host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case("api.fish.audio"))
-    {
-        return false;
+    let has_path = reqwest::Url::parse(trimmed)
+        .ok()
+        .map(|u| !u.path().trim_matches('/').is_empty())
+        .unwrap_or(false);
+    if has_path {
+        format!("{trimmed}/tts")
+    } else {
+        format!("{trimmed}/v1/tts")
     }
-    // Fish Audio's OpenAI-compatible API lives under `/compat/v1` (e.g.
-    // `https://api.fish.audio/compat/v1` -> `/compat/v1/audio/speech`) and
-    // rejects `/tts` with HTTP 404. Only route to native `/v1/tts` when the
-    // URL is not an OpenAI-compatible `/compat` path.
-    let is_openai_compat_path = url
-        .path_segments()
-        .into_iter()
-        .flatten()
-        .any(|seg| seg.eq_ignore_ascii_case("compat"));
-    !is_openai_compat_path
 }
 
 fn build_cloud_tts_request_spec(
@@ -414,83 +635,297 @@ fn build_cloud_tts_request_spec(
     text: &str,
     response_format: &str,
 ) -> CloudTtsRequestSpec {
-    let base = cfg
-        .base_url
+    match cfg.provider {
+        CloudTtsProvider::FishAudio => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(FISH_AUDIO_DEFAULT_BASE_URL)
+                .trim_end_matches('/');
+            let endpoint = build_fish_audio_tts_endpoint(base);
+            let model_header = Some(
+                cfg.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(FISH_AUDIO_DEFAULT_MODEL)
+                    .to_string(),
+            );
+            let mut obj = serde_json::Map::new();
+            obj.insert("text".to_string(), json!(text));
+            obj.insert("format".to_string(), json!(response_format));
+            if let Some(reference_id) = cfg
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("reference_id".to_string(), json!(reference_id));
+            }
+            CloudTtsRequestSpec {
+                endpoint,
+                model_header,
+                payload: serde_json::Value::Object(obj),
+            }
+        }
+        CloudTtsProvider::OpenaiCompat => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(OPENAI_TTS_DEFAULT_BASE_URL)
+                .trim_end_matches('/');
+            let endpoint = if base.to_ascii_lowercase().ends_with("/audio/speech") {
+                base.to_string()
+            } else {
+                format!("{base}/audio/speech")
+            };
+            let model = cfg
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tts-1");
+            let voice = cfg
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("alloy");
+
+            CloudTtsRequestSpec {
+                endpoint,
+                model_header: None,
+                payload: json!({
+                    "model": model,
+                    "voice": voice,
+                    "input": text,
+                    "response_format": response_format,
+                }),
+            }
+        }
+    }
+}
+
+/// Build the model/voice list endpoint URL for a given Cloud TTS provider.
+pub fn build_cloud_tts_models_url(provider: CloudTtsProvider, base_url: Option<&str>) -> String {
+    match provider {
+        CloudTtsProvider::OpenaiCompat => {
+            let raw = base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(OPENAI_TTS_DEFAULT_BASE_URL)
+                .trim_end_matches('/');
+            let lower = raw.to_ascii_lowercase();
+            let stripped = if lower.ends_with("/audio/speech") {
+                &raw[..raw.len() - "/audio/speech".len()]
+            } else if lower.ends_with("/models") {
+                &raw[..raw.len() - "/models".len()]
+            } else {
+                raw
+            };
+            format!("{}/models", stripped.trim_end_matches('/'))
+        }
+        CloudTtsProvider::FishAudio => {
+            let raw = base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(FISH_AUDIO_DEFAULT_BASE_URL)
+                .trim_end_matches('/');
+            let mut base = raw;
+            loop {
+                let lower = base.to_ascii_lowercase();
+                if lower.ends_with("/tts") {
+                    base = base[..base.len() - "/tts".len()].trim_end_matches('/');
+                } else if lower.ends_with("/audio/speech") {
+                    base = base[..base.len() - "/audio/speech".len()].trim_end_matches('/');
+                } else if lower.ends_with("/model") {
+                    base = base[..base.len() - "/model".len()].trim_end_matches('/');
+                } else if lower.ends_with("/v1") {
+                    base = base[..base.len() - "/v1".len()].trim_end_matches('/');
+                } else {
+                    break;
+                }
+            }
+            format!("{base}/model?page_size=30&sort_by=task_count")
+        }
+    }
+}
+
+fn validate_header_value(name: &str, value: &str) -> AppResult<()> {
+    reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+        AppError::coded_detail(
+            "ttsCloudFailed",
+            format!("invalid {name} header value (contains unsupported characters)"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Fetch available models (and for Fish Audio, selectable voice `reference_id`s)
+/// from the configured Cloud TTS provider.
+pub async fn fetch_cloud_tts_models(
+    client: &Client,
+    cfg: &BriefingTtsConfig,
+) -> AppResult<CloudTtsModelsResult> {
+    let url = build_cloud_tts_models_url(cfg.provider, cfg.base_url.as_deref());
+    let mut req = client.get(&url);
+    if let Some(api_key) = cfg
+        .api_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("https://api.openai.com/v1")
-        .trim_end_matches('/');
-
-    if is_fish_audio_native_base(base) {
-        let lower = base.to_ascii_lowercase();
-        let endpoint = if lower.ends_with("/tts") {
-            base.to_string()
-        } else {
-            let has_path = reqwest::Url::parse(base)
-                .ok()
-                .map(|u| {
-                    let p = u.path().trim_matches('/');
-                    !p.is_empty()
-                })
-                .unwrap_or(false);
-            if has_path {
-                format!("{base}/tts")
-            } else {
-                format!("{base}/v1/tts")
-            }
-        };
-        let model_header = cfg
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let mut obj = serde_json::Map::new();
-        obj.insert("text".to_string(), json!(text));
-        obj.insert("format".to_string(), json!(response_format));
-        if let Some(voice) = cfg
-            .voice
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("reference_id".to_string(), json!(voice));
-        }
-        return CloudTtsRequestSpec {
-            endpoint,
-            model_header,
-            payload: serde_json::Value::Object(obj),
-        };
+    {
+        validate_header_value("Authorization", &format!("Bearer {api_key}")).map_err(|_| {
+            AppError::coded_detail(
+                "ttsCloudModelsFailed",
+                "invalid Authorization header value (contains unsupported characters)",
+            )
+        })?;
+        req = req.bearer_auth(api_key);
     }
 
-    let endpoint = if base.to_ascii_lowercase().ends_with("/audio/speech") {
-        base.to_string()
-    } else {
-        format!("{base}/audio/speech")
-    };
-    let model = cfg
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tts-1");
-    let voice = cfg
-        .voice
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("alloy");
+    let resp = req.send().await.map_err(|e| {
+        AppError::coded_detail("ttsCloudModelsFailed", format_reqwest_error_chain(&e))
+    })?;
 
-    CloudTtsRequestSpec {
-        endpoint,
-        model_header: None,
-        payload: json!({
-            "model": model,
-            "voice": voice,
-            "input": text,
-            "response_format": response_format,
-        }),
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet = sanitize_cloud_tts_error_body(&body);
+        let detail = if snippet.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
+        return Err(AppError::coded_detail("ttsCloudModelsFailed", detail));
+    }
+
+    let body = resp.text().await.map_err(|e| {
+        AppError::coded_detail(
+            "ttsCloudModelsFailed",
+            format!("read body failed: {}", format_reqwest_error_chain(&e)),
+        )
+    })?;
+    let json_val: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        AppError::coded_detail(
+            "ttsCloudModelsFailed",
+            format!("invalid JSON response: {e}"),
+        )
+    })?;
+
+    match cfg.provider {
+        CloudTtsProvider::OpenaiCompat => {
+            let mut ids: BTreeSet<String> = BTreeSet::new();
+            let raw_items = json_val
+                .get("data")
+                .and_then(|v| v.as_array())
+                .or_else(|| json_val.get("models").and_then(|v| v.as_array()))
+                .or_else(|| json_val.as_array());
+            if let Some(items) = raw_items {
+                for item in items {
+                    let id = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                        .or_else(|| item.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(id) = id {
+                        ids.insert(id.to_string());
+                    }
+                }
+            }
+            let models = ids
+                .into_iter()
+                .map(|id| CloudTtsModelItem {
+                    label: id.clone(),
+                    id,
+                    detail: None,
+                })
+                .collect();
+            Ok(CloudTtsModelsResult {
+                provider: CloudTtsProvider::OpenaiCompat,
+                models,
+                voices: Vec::new(),
+            })
+        }
+        CloudTtsProvider::FishAudio => {
+            let models: Vec<CloudTtsModelItem> = FISH_AUDIO_ENGINE_MODELS
+                .iter()
+                .map(|&m| CloudTtsModelItem {
+                    id: m.to_string(),
+                    label: m.to_string(),
+                    detail: None,
+                })
+                .collect();
+            let mut voices: Vec<CloudTtsModelItem> = Vec::new();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let raw_items = json_val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .or_else(|| json_val.get("data").and_then(|v| v.as_array()))
+                .or_else(|| json_val.as_array());
+            if let Some(items) = raw_items {
+                for item in items {
+                    let Some(id) = item
+                        .get("_id")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id);
+                    let langs = item
+                        .get("languages")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|s| !s.is_empty());
+                    let author = item
+                        .get("author")
+                        .and_then(|a| a.get("nickname"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let detail = match (langs, author) {
+                        (Some(l), Some(a)) => Some(format!("{l} · {a}")),
+                        (Some(l), None) => Some(l),
+                        (None, Some(a)) => Some(a.to_string()),
+                        (None, None) => None,
+                    };
+                    voices.push(CloudTtsModelItem {
+                        id: id.to_string(),
+                        label: title.to_string(),
+                        detail,
+                    });
+                }
+            }
+            Ok(CloudTtsModelsResult {
+                provider: CloudTtsProvider::FishAudio,
+                models,
+                voices,
+            })
+        }
     }
 }
 
@@ -537,10 +972,10 @@ fn sanitize_cloud_tts_error_body(body: &str) -> String {
 /// Synthesize a single utterance via the configured cloud TTS provider,
 /// returning raw audio bytes and MIME type (e.g. `audio/mpeg` or `audio/wav`).
 ///
-/// Supports both OpenAI-compatible `{base}/audio/speech` endpoints (OpenAI,
-/// SiliconFlow, OneAPI/NewAPI, and Fish Audio's `/compat/v1` OpenAI-compatible
-/// endpoint) and Fish Audio's native `{base}/tts` endpoint when `base_url`
-/// targets `api.fish.audio` outside `/compat`.
+/// Explicitly routes by `cfg.provider`:
+/// - `CloudTtsProvider::OpenaiCompat`: `POST {base}/audio/speech` with OpenAI JSON payload.
+/// - `CloudTtsProvider::FishAudio`: `POST {base}/tts` (default `https://api.fish.audio/v1/tts`)
+///   with `Authorization: Bearer <api_key>`, `model` header, and `{ text, format, reference_id? }`.
 pub async fn synthesize_cloud_tts_bytes(
     client: &Client,
     cfg: &BriefingTtsConfig,
@@ -558,17 +993,23 @@ pub async fn synthesize_cloud_tts_bytes(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::code("ttsCloudKeyMissing"))?;
 
+    validate_header_value("Authorization", &format!("Bearer {api_key}"))?;
+
     let spec = build_cloud_tts_request_spec(cfg, trimmed, response_format);
     let mut req = client
         .post(&spec.endpoint)
         .bearer_auth(api_key)
         .json(&spec.payload);
     if let Some(model_header) = spec.model_header.as_deref() {
+        validate_header_value("model", model_header)?;
         req = req.header("model", model_header);
     }
 
     let resp = req.send().await.map_err(|e| {
-        AppError::coded_detail("ttsCloudFailed", format!("HTTP request failed: {e}"))
+        AppError::coded_detail(
+            "ttsCloudFailed",
+            format!("HTTP request failed: {}", format_reqwest_error_chain(&e)),
+        )
     })?;
 
     if !resp.status().is_success() {
@@ -599,10 +1040,12 @@ pub async fn synthesize_cloud_tts_bytes(
         }
     });
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::coded_detail("ttsCloudFailed", format!("read body failed: {e}")))?;
+    let bytes = resp.bytes().await.map_err(|e| {
+        AppError::coded_detail(
+            "ttsCloudFailed",
+            format!("read body failed: {}", format_reqwest_error_chain(&e)),
+        )
+    })?;
     if bytes.is_empty() {
         return Err(AppError::coded_detail(
             "ttsCloudFailed",
@@ -1108,6 +1551,7 @@ mod tests {
         let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::OpenaiCompat,
             api_key: None,
             base_url: None,
             model: None,
@@ -1172,6 +1616,7 @@ mod tests {
         let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Auto,
+            provider: CloudTtsProvider::OpenaiCompat,
             api_key: Some("sk-test".to_string()),
             base_url: Some(format!("http://{addr}/v1")),
             model: Some("tts-1".to_string()),
@@ -1210,6 +1655,7 @@ mod tests {
     fn builds_openai_and_fish_audio_request_specs() {
         let openai_cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::OpenaiCompat,
             api_key: Some("sk-test".to_string()),
             base_url: Some("https://api.siliconflow.cn/v1".to_string()),
             model: Some("fishaudio/fish-speech-1.5".to_string()),
@@ -1230,107 +1676,70 @@ mod tests {
         assert_eq!(openai_spec.payload["input"], "Hello");
         assert_eq!(openai_spec.payload["response_format"], "mp3");
 
-        let fish_v1_cfg = BriefingTtsConfig {
+        // Fish Audio provider: default base URL -> https://api.fish.audio/v1/tts,
+        // default model header -> s1, optional reference_id omitted when empty.
+        let fish_default_cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::FishAudio,
             api_key: Some("fish-key".to_string()),
-            base_url: Some("https://api.fish.audio/v1".to_string()),
-            model: Some("s1".to_string()),
-            voice: Some("ref-123".to_string()),
-            local: None,
-        };
-        let fish_spec = build_cloud_tts_request_spec(&fish_v1_cfg, "Hi there", "mp3");
-        assert_eq!(fish_spec.endpoint, "https://api.fish.audio/v1/tts");
-        assert_eq!(fish_spec.model_header.as_deref(), Some("s1"));
-        assert_eq!(fish_spec.payload["text"], "Hi there");
-        assert_eq!(fish_spec.payload["reference_id"], "ref-123");
-        assert_eq!(fish_spec.payload["format"], "mp3");
-
-        let fish_root_cfg = BriefingTtsConfig {
-            mode: BriefingTtsMode::Cloud,
-            api_key: Some("fish-key".to_string()),
-            base_url: Some("https://api.fish.audio".to_string()),
+            base_url: None,
             model: None,
             voice: None,
             local: None,
         };
-        let fish_root_spec = build_cloud_tts_request_spec(&fish_root_cfg, "Hi", "mp3");
-        assert_eq!(fish_root_spec.endpoint, "https://api.fish.audio/v1/tts");
-        assert_eq!(fish_root_spec.model_header, None);
-        assert!(fish_root_spec.payload.get("reference_id").is_none());
+        let fish_default_spec = build_cloud_tts_request_spec(&fish_default_cfg, "Hi", "mp3");
+        assert_eq!(fish_default_spec.endpoint, "https://api.fish.audio/v1/tts");
+        assert_eq!(fish_default_spec.model_header.as_deref(), Some("s1"));
+        assert_eq!(fish_default_spec.payload["text"], "Hi");
+        assert_eq!(fish_default_spec.payload["format"], "mp3");
+        assert!(fish_default_spec.payload.get("reference_id").is_none());
+        assert!(fish_default_spec.payload.get("voice").is_none());
+        assert!(fish_default_spec.payload.get("input").is_none());
 
-        let fish_openai_path_cfg = BriefingTtsConfig {
-            mode: BriefingTtsMode::Cloud,
-            api_key: Some("fish-key".to_string()),
-            base_url: Some("https://api.fish.audio/v1/audio/speech".to_string()),
-            model: Some("fish-speech-1.5".to_string()),
-            voice: Some("alex".to_string()),
-            local: None,
-        };
-        let fish_oai_spec = build_cloud_tts_request_spec(&fish_openai_path_cfg, "Hi", "mp3");
-        assert_eq!(
-            fish_oai_spec.endpoint,
-            "https://api.fish.audio/v1/audio/speech"
-        );
-        assert_eq!(fish_oai_spec.model_header, None);
-        assert_eq!(fish_oai_spec.payload["input"], "Hi");
-
-        // Fish Audio OpenAI-compatible `/compat/v1` base URL must route to
-        // `/compat/v1/audio/speech` with OpenAI payload (NOT `/compat/v1/tts`).
-        for compat_url in [
-            "https://api.fish.audio/compat/v1",
-            "https://api.fish.audio/compat/v1/",
-            "https://api.fish.audio/compat/v1/audio/speech",
-            "https://api.fish.audio/compat/v1/audio/speech/",
-        ] {
-            let fish_compat_cfg = BriefingTtsConfig {
-                mode: BriefingTtsMode::Cloud,
-                api_key: Some("fish-key".to_string()),
-                base_url: Some(compat_url.to_string()),
-                model: Some("s3-pro-free".to_string()),
-                voice: Some("alloy".to_string()),
-                local: None,
-            };
-            let compat_spec =
-                build_cloud_tts_request_spec(&fish_compat_cfg, "Hello Fish compat", "mp3");
-            assert_eq!(
-                compat_spec.endpoint, "https://api.fish.audio/compat/v1/audio/speech",
-                "unexpected endpoint for {compat_url}"
-            );
-            assert_eq!(compat_spec.model_header, None);
-            assert_eq!(compat_spec.payload["model"], "s3-pro-free");
-            assert_eq!(compat_spec.payload["voice"], "alloy");
-            assert_eq!(compat_spec.payload["input"], "Hello Fish compat");
-            assert_eq!(compat_spec.payload["response_format"], "mp3");
-            assert!(compat_spec.payload.get("text").is_none());
-            assert!(compat_spec.payload.get("reference_id").is_none());
-        }
-
-        // Fish Audio native `/v1` and full `/v1/tts` (with or without trailing slash)
-        // must route to `/v1/tts` without double-appending `/tts`.
-        for native_url in [
-            "https://api.fish.audio/",
-            "https://api.fish.audio/v1/",
-            "https://api.fish.audio/v1/tts",
-            "https://api.fish.audio/v1/tts/",
+        // Fish Audio native URLs (default, root, /v1, /v1/tts, custom reverse proxy)
+        // route cleanly to /tts without double-appending or injecting OpenAI fields.
+        for (input_base, expected_endpoint) in [
+            ("https://api.fish.audio", "https://api.fish.audio/v1/tts"),
+            ("https://api.fish.audio/", "https://api.fish.audio/v1/tts"),
+            ("https://api.fish.audio/v1", "https://api.fish.audio/v1/tts"),
+            (
+                "https://api.fish.audio/v1/",
+                "https://api.fish.audio/v1/tts",
+            ),
+            (
+                "https://api.fish.audio/v1/tts",
+                "https://api.fish.audio/v1/tts",
+            ),
+            (
+                "https://api.fish.audio/v1/tts/",
+                "https://api.fish.audio/v1/tts",
+            ),
+            (
+                "https://proxy.example.com/fish/v1",
+                "https://proxy.example.com/fish/v1/tts",
+            ),
         ] {
             let native_cfg = BriefingTtsConfig {
                 mode: BriefingTtsMode::Cloud,
+                provider: CloudTtsProvider::FishAudio,
                 api_key: Some("fish-key".to_string()),
-                base_url: Some(native_url.to_string()),
-                model: Some("s1".to_string()),
+                base_url: Some(input_base.to_string()),
+                model: Some("speech-1.6".to_string()),
                 voice: Some("ref-abc".to_string()),
                 local: None,
             };
             let native_spec = build_cloud_tts_request_spec(&native_cfg, "Hello native", "mp3");
             assert_eq!(
-                native_spec.endpoint, "https://api.fish.audio/v1/tts",
-                "unexpected native endpoint for {native_url}"
+                native_spec.endpoint, expected_endpoint,
+                "unexpected native endpoint for {input_base}"
             );
-            assert_eq!(native_spec.model_header.as_deref(), Some("s1"));
+            assert_eq!(native_spec.model_header.as_deref(), Some("speech-1.6"));
             assert_eq!(native_spec.payload["text"], "Hello native");
             assert_eq!(native_spec.payload["reference_id"], "ref-abc");
             assert_eq!(native_spec.payload["format"], "mp3");
+            assert!(native_spec.payload.get("voice").is_none());
         }
+
         // OpenAI / custom providers with full `/audio/speech` URL (with or without
         // trailing slash) must never double-append `/audio/speech`.
         for full_oai_url in [
@@ -1340,6 +1749,7 @@ mod tests {
         ] {
             let full_oai_cfg = BriefingTtsConfig {
                 mode: BriefingTtsMode::Cloud,
+                provider: CloudTtsProvider::OpenaiCompat,
                 api_key: Some("sk-test".to_string()),
                 base_url: Some(full_oai_url.to_string()),
                 model: Some("tts-1".to_string()),
@@ -1360,43 +1770,160 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires live internet access to api.fish.audio"]
-    async fn live_fish_audio_compat_v1_route_probe() {
-        let cfg = BriefingTtsConfig {
-            mode: BriefingTtsMode::Cloud,
-            api_key: None,
-            base_url: Some("https://api.fish.audio/compat/v1".to_string()),
-            model: Some("s3-pro-free".to_string()),
-            voice: Some("alloy".to_string()),
-            local: None,
-        };
-        let spec = build_cloud_tts_request_spec(&cfg, "Hello from Papr", "mp3");
+    #[test]
+    fn builds_cloud_tts_models_urls_for_openai_and_fish_audio() {
         assert_eq!(
-            spec.endpoint,
-            "https://api.fish.audio/compat/v1/audio/speech"
+            build_cloud_tts_models_url(CloudTtsProvider::OpenaiCompat, None),
+            "https://api.openai.com/v1/models"
         );
-        assert_eq!(spec.model_header, None);
+        assert_eq!(
+            build_cloud_tts_models_url(
+                CloudTtsProvider::OpenaiCompat,
+                Some("https://api.openai.com/v1/audio/speech/")
+            ),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            build_cloud_tts_models_url(
+                CloudTtsProvider::OpenaiCompat,
+                Some("https://api.siliconflow.cn/v1/models")
+            ),
+            "https://api.siliconflow.cn/v1/models"
+        );
+        assert_eq!(
+            build_cloud_tts_models_url(CloudTtsProvider::FishAudio, None),
+            "https://api.fish.audio/model?page_size=30&sort_by=task_count"
+        );
+        assert_eq!(
+            build_cloud_tts_models_url(
+                CloudTtsProvider::FishAudio,
+                Some("https://api.fish.audio/v1/tts")
+            ),
+            "https://api.fish.audio/model?page_size=30&sort_by=task_count"
+        );
+        assert_eq!(
+            build_cloud_tts_models_url(
+                CloudTtsProvider::FishAudio,
+                Some("https://proxy.example.com/fish/v1/")
+            ),
+            "https://proxy.example.com/fish/model?page_size=30&sort_by=task_count"
+        );
+    }
 
-        let client = Client::builder().use_rustls_tls().build().unwrap();
-        let resp = client
-            .post(&spec.endpoint)
-            .json(&spec.payload)
+    #[tokio::test]
+    async fn fetch_cloud_tts_models_parses_openai_and_fish_audio_lists() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // 1. OpenAI-compatible GET /v1/models
+        let oai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oai_addr = oai_listener.local_addr().unwrap();
+        let oai_server = tokio::spawn(async move {
+            let (mut stream, _) = oai_listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            assert!(req.starts_with("GET /v1/models "), "req={req}");
+            assert!(
+                req.contains("authorization: Bearer sk-oai")
+                    || req.contains("Authorization: Bearer sk-oai")
+            );
+            let body = r#"{"data":[{"id":"tts-1-hd"},{"id":"tts-1"},{"id":"tts-1"}]}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let client = build_cloud_tts_client("none", 30);
+        let oai_cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::OpenaiCompat,
+            api_key: Some("sk-oai".to_string()),
+            base_url: Some(format!("http://{oai_addr}/v1/audio/speech")),
+            ..Default::default()
+        };
+        let oai_res = fetch_cloud_tts_models(&client, &oai_cfg).await.unwrap();
+        oai_server.await.unwrap();
+        assert_eq!(oai_res.provider, CloudTtsProvider::OpenaiCompat);
+        assert_eq!(
+            oai_res
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tts-1", "tts-1-hd"]
+        );
+        assert!(oai_res.voices.is_empty());
+
+        // 2. Fish Audio GET /model?page_size=30&sort_by=task_count
+        let fish_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fish_addr = fish_listener.local_addr().unwrap();
+        let fish_server = tokio::spawn(async move {
+            let (mut stream, _) = fish_listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            assert!(
+                req.starts_with("GET /model?page_size=30&sort_by=task_count "),
+                "req={req}"
+            );
+            let body = r#"{"items":[{"_id":"voice-1","title":"Narrator CN","languages":["zh"],"author":{"nickname":"Fish"}},{"_id":"voice-2","title":"News EN","languages":["en"]}]}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let fish_cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::FishAudio,
+            api_key: Some("fish-key".to_string()),
+            base_url: Some(format!("http://{fish_addr}/v1")),
+            ..Default::default()
+        };
+        let fish_res = fetch_cloud_tts_models(&client, &fish_cfg).await.unwrap();
+        fish_server.await.unwrap();
+        assert_eq!(fish_res.provider, CloudTtsProvider::FishAudio);
+        assert_eq!(
+            fish_res
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s1", "speech-1.6", "speech-1.5"]
+        );
+        assert_eq!(fish_res.voices.len(), 2);
+        assert_eq!(fish_res.voices[0].id, "voice-1");
+        assert_eq!(fish_res.voices[0].label, "Narrator CN");
+        assert_eq!(fish_res.voices[0].detail.as_deref(), Some("zh · Fish"));
+        assert_eq!(fish_res.voices[1].id, "voice-2");
+        assert_eq!(fish_res.voices[1].detail.as_deref(), Some("en"));
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_chain_includes_category_and_underlying_source() {
+        use tokio::net::TcpListener;
+
+        // Bind and immediately drop a loopback listener so the port refuses connections.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = build_cloud_tts_client("none", 10);
+        let err = client
+            .get(format!("http://{closed_addr}/v1/models"))
             .send()
             .await
-            .expect("live probe to Fish Audio compat endpoint should connect");
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        println!(
-            "LIVE_FISH_COMPAT_PROBE_OK endpoint={} status={} body={}",
-            spec.endpoint,
-            status.as_u16(),
-            body
+            .unwrap_err();
+        let formatted = format_reqwest_error_chain(&err);
+        assert!(
+            formatted.contains("[connect"),
+            "expected [connect] category in formatted error: {formatted}"
         );
-        assert_eq!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED,
-            "expected HTTP 401 (valid route, missing key) rather than 404; got {status}: {body}"
+        assert!(
+            formatted.contains(" -> "),
+            "expected source() cause chain separated by ' -> ': {formatted}"
         );
     }
 
@@ -1405,9 +1932,10 @@ mod tests {
     async fn live_fish_audio_native_v1_route_probe() {
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::FishAudio,
             api_key: None,
-            base_url: Some("https://api.fish.audio/v1".to_string()),
-            model: Some("s1".to_string()),
+            base_url: Some(FISH_AUDIO_DEFAULT_BASE_URL.to_string()),
+            model: Some(FISH_AUDIO_DEFAULT_MODEL.to_string()),
             voice: None,
             local: None,
         };
@@ -1415,7 +1943,7 @@ mod tests {
         assert_eq!(spec.endpoint, "https://api.fish.audio/v1/tts");
         assert_eq!(spec.model_header.as_deref(), Some("s1"));
 
-        let client = Client::builder().use_rustls_tls().build().unwrap();
+        let client = build_cloud_tts_client("system", CLOUD_TTS_MODELS_TIMEOUT_SECS);
         let mut req = client.post(&spec.endpoint).json(&spec.payload);
         if let Some(model_header) = spec.model_header.as_deref() {
             req = req.header("model", model_header);
@@ -1427,7 +1955,7 @@ mod tests {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         println!(
-            "LIVE_FISH_NATIVE_PROBE_OK endpoint={} status={} body={}",
+            "LIVE_FISH_NATIVE_TTS_PROBE_OK endpoint={} status={} body={}",
             spec.endpoint,
             status.as_u16(),
             body
@@ -1435,7 +1963,37 @@ mod tests {
         assert_eq!(
             status,
             reqwest::StatusCode::UNAUTHORIZED,
-            "expected HTTP 401 (valid route, missing key) rather than 404; got {status}: {body}"
+            "expected HTTP 401 (valid route, missing key) rather than 404 or transport error; got {status}: {body}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access to api.fish.audio"]
+    async fn live_fish_audio_model_list_probe() {
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::FishAudio,
+            api_key: None,
+            base_url: Some(FISH_AUDIO_DEFAULT_BASE_URL.to_string()),
+            model: Some(FISH_AUDIO_DEFAULT_MODEL.to_string()),
+            voice: None,
+            local: None,
+        };
+        let client = build_cloud_tts_client("system", CLOUD_TTS_MODELS_TIMEOUT_SECS);
+        let result = fetch_cloud_tts_models(&client, &cfg)
+            .await
+            .expect("live probe to Fish Audio /model endpoint should succeed");
+        println!(
+            "LIVE_FISH_MODEL_LIST_PROBE_OK models={} voices={} first_voice={:?}",
+            result.models.len(),
+            result.voices.len(),
+            result.voices.first()
+        );
+        assert_eq!(result.provider, CloudTtsProvider::FishAudio);
+        assert!(result.models.iter().any(|m| m.id == "s1"));
+        assert!(
+            !result.voices.is_empty(),
+            "expected at least one Fish Audio voice from live /model endpoint"
         );
     }
 
@@ -1465,6 +2023,7 @@ mod tests {
         let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::OpenaiCompat,
             api_key: Some("sk-fish".to_string()),
             base_url: Some(format!("http://{addr}/v1")),
             model: Some("fishaudio/fish-speech-1.5".to_string()),
@@ -1528,6 +2087,7 @@ mod tests {
         let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
+            provider: CloudTtsProvider::OpenaiCompat,
             api_key: Some("bad-key".to_string()),
             base_url: Some(format!("http://{addr}/v1")),
             model: Some("tts-1".to_string()),

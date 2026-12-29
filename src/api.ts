@@ -902,12 +902,16 @@ export const briefingSaveImChannels = (channels: BriefingImChannel[]) =>
   invoke<BriefingImChannel[]>("briefing_save_im_channels", { channels });
 export const briefingTestImChannel = (channel: BriefingImChannel) =>
   invoke<ImChannelTestResult>("briefing_test_im_channel", { channel });
+export type CloudTtsProvider = "openai_compat" | "fish_audio";
+
 export interface TtsEngineStatus {
   useCloud: boolean;
-  mode: "auto" | "cloud" | "os";
+  useLocal?: boolean;
+  mode: "auto" | "cloud" | "local" | "os";
   model: string | null;
   voice: string | null;
   missingCloudKey: boolean;
+  missingLocalAssets?: boolean;
 }
 
 export interface SynthesizedTtsAudio {
@@ -915,11 +919,32 @@ export interface SynthesizedTtsAudio {
   mimeType: string;
 }
 
+export interface CloudTtsModelItem {
+  id: string;
+  label: string;
+  detail?: string | null;
+}
+
+export interface CloudTtsModelsResult {
+  provider: CloudTtsProvider;
+  models: CloudTtsModelItem[];
+  voices: CloudTtsModelItem[];
+}
+
+export interface FetchCloudTtsModelsInput {
+  provider?: CloudTtsProvider;
+  apiKey?: string;
+  baseUrl?: string;
+}
+
 export const getTtsEngineStatus = () =>
   invoke<TtsEngineStatus>("get_tts_engine_status");
 
 export const synthesizeTtsSpeech = (text: string) =>
   invoke<SynthesizedTtsAudio>("synthesize_tts_speech", { text });
+
+export const fetchCloudTtsModels = (input?: FetchCloudTtsModelsInput) =>
+  invoke<CloudTtsModelsResult>("fetch_cloud_tts_models", { input });
 
 /** Synthesize an AI Briefing to a playable WAV file via native Save dialog.
  *  Returns the saved file path, or `null` when the user cancels the dialog. */
