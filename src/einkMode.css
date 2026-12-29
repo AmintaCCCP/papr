@@ -294,7 +294,20 @@
 :root[data-eink="on"] .cp,
 :root[data-eink="on"] .menu,
 :root[data-eink="on"] .toast,
-:root[data-eink="on"] .player-bar {
+:root[data-eink="on"] .player-bar,
+:root[data-eink="on"] .modal-backdrop,
+:root[data-eink="on"] .settings-backdrop,
+:root[data-eink="on"] .cp-backdrop,
+:root[data-eink="on"] .opml-transfer-backdrop,
+:root[data-eink="on"] .wiki-compile-backdrop,
+:root[data-eink="on"] .pane-error--modal,
+:root[data-eink="on"] .lightbox-bar,
+:root[data-eink="on"] .lightbox-filmstrip,
+:root[data-eink="on"] [data-papr-overlay],
+:root[data-eink="on"] [data-papr-overlay] > *,
+:root[data-eink="on"] [class*="-backdrop"],
+:root[data-eink="on"] .ra-seg-btn.active,
+:root[data-eink="on"] .reading-analytics-window-btn.is-active {
   box-shadow: none;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;

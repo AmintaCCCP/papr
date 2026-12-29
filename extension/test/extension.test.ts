@@ -1291,6 +1291,190 @@ describe("popup.js", () => {
       g.PaprDetect = prevDetect;
     }
   });
+
+  it("shows clip-bar under zero-permission MV3 using resp.pageUrl when tab.url is omitted and displays clipHandoffHint", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      for (const locale of ["en", "zh_CN", "ja"] as const) {
+        document.documentElement.innerHTML = fs.readFileSync(
+          path.join(EXT_DIR, "popup.html"),
+          "utf8",
+        );
+        const clipBar = document.getElementById("clip-bar") as HTMLElement;
+        const clipBtn = document.getElementById(
+          "clip-btn",
+        ) as HTMLButtonElement;
+        const handoffHint = document.getElementById(
+          "handoff-hint",
+        ) as HTMLElement;
+
+        g.chrome = {
+          i18n: makeI18nMock(locale),
+          runtime: {},
+          tabs: {
+            query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+              cb([{ id: 12 }]),
+            sendMessage: (
+              _id: number,
+              _msg: unknown,
+              cb: (resp: { feeds: unknown[]; pageUrl: string }) => void,
+            ) =>
+              cb({
+                feeds: [],
+                pageUrl: "https://example.com/zero-perm-article",
+              }),
+          },
+        };
+
+        vm.runInThisContext(
+          fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+        );
+        vm.runInThisContext(
+          fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+        );
+        document.dispatchEvent(new Event("DOMContentLoaded"));
+
+        expect(clipBar.hidden).toBe(false);
+        clipBtn.click();
+
+        const iframes = document.querySelectorAll("iframe");
+        expect(iframes).toHaveLength(1);
+        expect(iframes[0].getAttribute("src")).toBe(
+          `papr://clip?url=${encodeURIComponent("https://example.com/zero-perm-article")}`,
+        );
+        expect(handoffHint.hidden).toBe(false);
+        const expectedHint = (
+          JSON.parse(
+            fs.readFileSync(
+              path.join(EXT_DIR, `_locales/${locale}/messages.json`),
+              "utf8",
+            ),
+          ) as Record<string, { message: string }>
+        ).clipHandoffHint.message;
+        expect(handoffHint.textContent).toBe(expectedHint);
+        expect(handoffHint.textContent).not.toMatch(
+          /Copy URL|复制链接|URL をコピー|订阅请求/,
+        );
+
+        vi.advanceTimersByTime(2500);
+        for (const frame of document.querySelectorAll("iframe")) {
+          frame.remove();
+        }
+      }
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+
+  it("keeps clip-bar hidden on unavailable/restricted tabs without tab.url and reveals it after reload rescan without duplicate handlers", () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    try {
+      const clipBar = document.getElementById("clip-bar") as HTMLElement;
+      const clipBtn = document.getElementById("clip-btn") as HTMLButtonElement;
+      const reloadBtn = document.getElementById(
+        "reload-btn",
+      ) as HTMLButtonElement;
+
+      let respondWithPage = false;
+      const onUpdatedListeners: Array<
+        (
+          tabId: number,
+          changeInfo: { status?: string },
+          tab?: { id: number },
+        ) => void
+      > = [];
+
+      g.chrome = {
+        i18n: makeI18nMock("en"),
+        runtime: {},
+        tabs: {
+          query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+            cb([{ id: 33 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp?: { feeds: unknown[]; pageUrl: string }) => void,
+          ) => {
+            if (!respondWithPage) {
+              (
+                g.chrome as { runtime: { lastError?: { message: string } } }
+              ).runtime.lastError = {
+                message: "Could not establish connection",
+              };
+              cb(undefined);
+              delete (
+                g.chrome as { runtime: { lastError?: { message: string } } }
+              ).runtime.lastError;
+              return;
+            }
+            cb({
+              feeds: [],
+              pageUrl: "https://example.com/after-reload",
+            });
+          },
+          reload: (_tabId: number, _opts: unknown, cb?: () => void) => {
+            cb?.();
+          },
+          onUpdated: {
+            addListener: (
+              fn: (
+                tabId: number,
+                changeInfo: { status?: string },
+                tab?: { id: number },
+              ) => void,
+            ) => {
+              onUpdatedListeners.push(fn);
+            },
+            removeListener: (
+              fn: (
+                tabId: number,
+                changeInfo: { status?: string },
+                tab?: { id: number },
+              ) => void,
+            ) => {
+              const idx = onUpdatedListeners.indexOf(fn);
+              if (idx >= 0) onUpdatedListeners.splice(idx, 1);
+            },
+          },
+        },
+      };
+
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "src/detect.js"), "utf8"),
+      );
+      vm.runInThisContext(
+        fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8"),
+      );
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      // Unavailable tab with no tab.url keeps #clip-bar hidden.
+      expect(clipBar.hidden).toBe(true);
+
+      // Reload tab -> content script responds with pageUrl -> #clip-bar becomes visible.
+      respondWithPage = true;
+      reloadBtn.click();
+      expect(onUpdatedListeners).toHaveLength(1);
+      onUpdatedListeners[0](33, { status: "complete" }, { id: 33 });
+
+      expect(clipBar.hidden).toBe(false);
+      clipBtn.click();
+      const iframes = document.querySelectorAll("iframe");
+      expect(iframes).toHaveLength(1);
+      expect(iframes[0].getAttribute("src")).toBe(
+        `papr://clip?url=${encodeURIComponent("https://example.com/after-reload")}`,
+      );
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
 });
 
 describe("detect.js YouTube synthetic title localization", () => {

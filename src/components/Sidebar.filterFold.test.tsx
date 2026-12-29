@@ -4,6 +4,16 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import i18n from "../i18n";
+import { getKnowledgeCopy } from "../lib/commandPaletteKnowledge";
+import {
+  getFeedErrorDiagnostic,
+  getFeedHealthDiagnosticsCopy,
+} from "../lib/feedHealthDiagnostics";
+import { getSidebarFilterCopy } from "../lib/sidebarFilterI18n";
+import {
+  getTopicMutedTagsCopy,
+  pickMutedTagSuggestions,
+} from "../lib/topicMutedTagsI18n";
 import type { Feed, Folder, SavedView, Tag, Topic } from "../types";
 
 const FOLDERS: Folder[] = [
@@ -103,12 +113,20 @@ vi.mock("../api", async (importOriginal) => {
     listTopics: mocks.listTopics,
     listSavedViews: mocks.listSavedViews,
     listPinnedSavedViewCounts: vi.fn(async () => []),
+    previewSavedView: vi.fn(async () => ({
+      totalCount: 3,
+      sample: [],
+      validation: { valid: true, error: null, suggestion: null },
+    })),
+    createSavedView: vi.fn(() => new Promise<SavedView>(() => {})),
     setSetting: vi.fn(async () => {}),
     refreshTray: vi.fn(async () => {}),
   };
 });
 
+import * as api from "../api";
 import { useUi } from "../store";
+import SavedViewDialog from "./SavedViewDialog";
 import Sidebar from "./Sidebar";
 
 function renderSidebar() {
@@ -291,5 +309,147 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     expect(
       second.container.querySelector('[data-testid="sb-toggle-all-folders"]'),
     ).toBeNull();
+  });
+
+  it("locks fold controls during active feed filter without mutating persisted collapsedFolders and restores state on clear", async () => {
+    localStorage.setItem("collapsedFolders", JSON.stringify({ 1: true }));
+
+    const { container, findByText, queryByText } = renderSidebar();
+    await findByText("Independent Dispatch");
+    expect(queryByText("This Week in Rust")).toBeNull();
+
+    // Activate quick filter
+    fireEvent.click(
+      container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
+    );
+    const input = container.querySelector<HTMLInputElement>(
+      ".sb-quick-filter-input",
+    )!;
+    fireEvent.change(input, { target: { value: "rust" } });
+
+    expect(queryByText("This Week in Rust")).toBeTruthy();
+
+    const foldAllBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="sb-toggle-all-folders"]',
+    )!;
+    const folderToggleBtn =
+      container.querySelector<HTMLButtonElement>(".sb-folder-toggle")!;
+
+    expect(foldAllBtn.disabled).toBe(true);
+    expect(folderToggleBtn.disabled).toBe(true);
+    expect(foldAllBtn.getAttribute("title")).toBe(
+      "Folders auto-expand while filtering",
+    );
+    expect(folderToggleBtn.getAttribute("title")).toBe(
+      "Folders auto-expand while filtering",
+    );
+
+    // Clicking disabled buttons must not overwrite localStorage
+    fireEvent.click(foldAllBtn);
+    fireEvent.click(folderToggleBtn);
+    expect(
+      JSON.parse(localStorage.getItem("collapsedFolders") || "{}"),
+    ).toEqual({ 1: true });
+
+    // Clearing filter restores Engineering to collapsed state
+    fireEvent.change(input, { target: { value: "" } });
+    expect(foldAllBtn.disabled).toBe(false);
+    expect(queryByText("This Week in Rust")).toBeNull();
+  });
+
+  it("provides Japanese localization for sidebar filter, knowledge palette, feed health diagnostics, topic muted tags, and SavedViewDialog", async () => {
+    for (const locale of ["ja", "ja-JP"]) {
+      const filterCopy = getSidebarFilterCopy(locale);
+      expect(filterCopy.filterPlaceholder).toContain("絞り込み");
+      expect(filterCopy.filterAutoExpandHint).toContain("展開");
+
+      const knowledgeCopy = getKnowledgeCopy(locale);
+      expect(knowledgeCopy.categories.all).toBe("すべて");
+      expect(knowledgeCopy.groups.briefing).toContain("ブリーフィング");
+
+      const diag = getFeedErrorDiagnostic("not_found", locale);
+      expect(diag.label).toContain("リンク切れ");
+      expect(getFeedHealthDiagnosticsCopy(locale).showRawError).toContain(
+        "エラー",
+      );
+
+      const mutedCopy = getTopicMutedTagsCopy(locale);
+      expect(mutedCopy.label).toBe("除外タグ");
+      const suggestions = pickMutedTagSuggestions([], [], [], locale);
+      expect(suggestions.some((s) => s.tagDisplay === "広告")).toBe(true);
+    }
+
+    await i18n.changeLanguage("ja");
+    const onClose = vi.fn();
+    const { container } = render(
+      <SavedViewDialog
+        initialName="Test View"
+        initialQuery="state:unread"
+        onSaved={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+    expect(container.querySelector(".sv-templates-label")?.textContent).toBe(
+      "テンプレート",
+    );
+    expect(container.textContent).toContain("今日の AI 必読");
+    expect(container.textContent).toContain("基本条件");
+  });
+
+  it("blocks backdrop click, Escape, and top close button while SavedViewDialog is saving", async () => {
+    let resolveSave!: (v: SavedView) => void;
+    vi.spyOn(api, "createSavedView").mockImplementation(
+      () =>
+        new Promise<SavedView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    const { container } = render(
+      <SavedViewDialog
+        initialName="Daily Must Reads"
+        initialQuery="state:unread"
+        onSaved={onSaved}
+        onClose={onClose}
+      />,
+    );
+
+    // Wait for debounced preview validation to enable the Save button
+    const submitBtn = container.querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    )!;
+    await waitFor(() => expect(submitBtn.disabled).toBe(false));
+
+    fireEvent.submit(container.querySelector("form")!);
+    const topCloseBtn = container.querySelector<HTMLButtonElement>(
+      ".sv-header .icon-btn",
+    )!;
+    await waitFor(() => expect(topCloseBtn.disabled).toBe(true));
+
+    // Backdrop click, Escape key, and header close click must all be ignored while saving
+    const backdrop =
+      container.querySelector<HTMLElement>(".settings-backdrop")!;
+    fireEvent.mouseDown(backdrop);
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(topCloseBtn);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Resolving save completes and closes the dialog
+    resolveSave({
+      id: 1,
+      name: "Daily Must Reads",
+      icon: "sparkle",
+      queryText: "state:unread",
+      searchMode: "dsl",
+      pinned: true,
+      sortOrder: 0,
+      createdAt: "2026-12-28T00:00:00Z",
+      updatedAt: "2026-12-28T00:00:00Z",
+    });
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

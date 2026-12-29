@@ -47,8 +47,13 @@ const VALID_FONTS = new Set<ReaderFont>([
   "custom",
 ]);
 
-function isZh(lang: string): boolean {
-  return lang.toLowerCase().startsWith("zh");
+type PresetLocale = "zh" | "ja" | "en";
+
+function resolvePresetLocale(lang: string): PresetLocale {
+  const normalized = lang.toLowerCase();
+  if (normalized.startsWith("zh")) return "zh";
+  if (normalized.startsWith("ja")) return "ja";
+  return "en";
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -58,12 +63,22 @@ function clamp(n: number, min: number, max: number): number {
 export function getBuiltinTypographyPresets(
   lang: string,
 ): ReaderTypographyPreset[] {
-  const zh = isZh(lang);
+  const locale = resolvePresetLocale(lang);
   return [
     {
       id: "builtin-long-read",
-      name: zh ? "长文深读" : "Long Read",
-      subtitle: zh ? "衬线 · 18px" : "Serif · 18px",
+      name:
+        locale === "zh"
+          ? "长文深读"
+          : locale === "ja"
+            ? "長文精読"
+            : "Long Read",
+      subtitle:
+        locale === "zh"
+          ? "衬线 · 18px"
+          : locale === "ja"
+            ? "明朝・18px"
+            : "Serif · 18px",
       builtin: true,
       values: {
         readerFont: "serif",
@@ -78,8 +93,18 @@ export function getBuiltinTypographyPresets(
     },
     {
       id: "builtin-tech-docs",
-      name: zh ? "技术文档" : "Tech Docs",
-      subtitle: zh ? "无衬线 · 16px" : "Sans · 16px",
+      name:
+        locale === "zh"
+          ? "技术文档"
+          : locale === "ja"
+            ? "技術ドキュメント"
+            : "Tech Docs",
+      subtitle:
+        locale === "zh"
+          ? "无衬线 · 16px"
+          : locale === "ja"
+            ? "ゴシック・16px"
+            : "Sans · 16px",
       builtin: true,
       values: {
         readerFont: "sans",
@@ -94,8 +119,18 @@ export function getBuiltinTypographyPresets(
     },
     {
       id: "builtin-compact-scan",
-      name: zh ? "紧凑速览" : "Compact",
-      subtitle: zh ? "无衬线 · 15px" : "Sans · 15px",
+      name:
+        locale === "zh"
+          ? "紧凑速览"
+          : locale === "ja"
+            ? "コンパクト"
+            : "Compact",
+      subtitle:
+        locale === "zh"
+          ? "无衬线 · 15px"
+          : locale === "ja"
+            ? "ゴシック・15px"
+            : "Sans · 15px",
       builtin: true,
       values: {
         readerFont: "sans",
@@ -114,8 +149,8 @@ export function getBuiltinTypographyPresets(
 export function getTypographyPresetCopy(
   lang: string,
 ): ReaderTypographyPresetCopy {
-  const zh = isZh(lang);
-  if (zh) {
+  const locale = resolvePresetLocale(lang);
+  if (locale === "zh") {
     return {
       sectionTitle: "场景预设",
       saveCurrent: "+ 保存当前",
@@ -127,6 +162,20 @@ export function getTypographyPresetCopy(
       maxReached: `最多保存 ${MAX_CUSTOM_TYPOGRAPHY_PRESETS} 个自定义预设`,
       customRowAria: "自定义排版预设",
       presetsGroupAria: "阅读排版场景预设",
+    };
+  }
+  if (locale === "ja") {
+    return {
+      sectionTitle: "シーンプリセット",
+      saveCurrent: "+ 現在の設定を保存",
+      namePlaceholder: "プリセット名を入力…",
+      nameAriaLabel: "カスタム組版プリセット名",
+      saveConfirm: "保存",
+      cancel: "キャンセル",
+      deletePresetAria: (name) => `プリセット「${name}」を削除`,
+      maxReached: `カスタムプリセットは最大 ${MAX_CUSTOM_TYPOGRAPHY_PRESETS} 件まで保存できます`,
+      customRowAria: "カスタム組版プリセット",
+      presetsGroupAria: "読書組版シーンプリセット",
     };
   }
   return {

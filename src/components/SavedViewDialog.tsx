@@ -32,8 +32,10 @@ interface Props {
   onClose: () => void;
 }
 
+type SavedViewLocale = "en" | "zh" | "ja";
+
 const SAVED_VIEW_ICON_FALLBACK_LABELS: Record<
-  "en" | "zh",
+  SavedViewLocale,
   Record<SavedViewIcon, string>
 > = {
   en: {
@@ -56,52 +58,70 @@ const SAVED_VIEW_ICON_FALLBACK_LABELS: Record<
     tag: "标签",
     search: "搜索",
   },
+  ja: {
+    sparkle: "スパークル",
+    layers: "レイヤー",
+    "book-open": "開いた本",
+    flask: "フラスコ",
+    bookmark: "ブックマーク",
+    star: "スター",
+    tag: "タグ",
+    search: "検索",
+  },
 };
 
 interface SavedViewTemplate {
   id: string;
-  label: { zh: string; en: string };
+  label: Record<SavedViewLocale, string>;
   query: string;
 }
 
 const SAVED_VIEW_TEMPLATES: readonly SavedViewTemplate[] = [
   {
     id: "ai-must-read",
-    label: { zh: "今日 AI 必读", en: "Today's AI Must-Reads" },
+    label: {
+      zh: "今日 AI 必读",
+      ja: "今日の AI 必読",
+      en: "Today's AI Must-Reads",
+    },
     query: "state:unread triage:must_read score:>=80 saved:7d..",
   },
   {
     id: "top-podcasts",
-    label: { zh: "高分播客", en: "Top Podcasts" },
+    label: { zh: "高分播客", ja: "高評価ポッドキャスト", en: "Top Podcasts" },
     query: "type:podcast score:>=85 state:unread",
   },
   {
     id: "translated-longreads",
-    label: { zh: "已翻译长文", en: "Translated Longreads" },
+    label: {
+      zh: "已翻译长文",
+      ja: "翻訳済み長文",
+      en: "Translated Longreads",
+    },
     query: "has:translated has:fulltext saved:30d..",
   },
 ];
 
 interface OperatorChipGroup {
   id: string;
-  label: { zh: string; en: string };
+  label: Record<SavedViewLocale, string>;
   chips: readonly string[];
 }
 
 const OPERATOR_CHIP_GROUPS: readonly OperatorChipGroup[] = [
   {
     id: "basics",
-    label: { zh: "基础状态", en: "Basics" },
+    label: { zh: "基础状态", ja: "基本条件", en: "Basics" },
     chips: ["state:unread", "saved:7d..", "tag:", "feed:", "folder:"],
   },
   {
     id: "triage",
-    label: { zh: "AI 分诊", en: "AI Triage" },
+    label: { zh: "AI 分诊", ja: "AI トリアージ", en: "AI Triage" },
     chips: ["triage:must_read", "score:>=80", "has:summary"],
   },
   {
     id: "format",
-    label: { zh: "内容形态", en: "Format" },
+    label: { zh: "内容形态", ja: "形式", en: "Format" },
     chips: [
       "type:podcast",
       "type:newsletter",
@@ -113,19 +133,25 @@ const OPERATOR_CHIP_GROUPS: readonly OperatorChipGroup[] = [
   },
   {
     id: "author-site",
-    label: { zh: "作者与站点", en: "Author & Site" },
+    label: { zh: "作者与站点", ja: "著者とサイト", en: "Author & Site" },
     chips: ["author:", "site:", "has:highlights", "has:notes"],
   },
 ];
 
-const DIALOG_ENHANCEMENT_COPY = {
+const DIALOG_ENHANCEMENT_COPY: Record<
+  SavedViewLocale,
+  { readonly templatesLabel: string }
+> = {
   zh: {
     templatesLabel: "一键模板",
+  },
+  ja: {
+    templatesLabel: "テンプレート",
   },
   en: {
     templatesLabel: "Templates",
   },
-} as const;
+};
 
 const PREVIEW_DEBOUNCE_MS = 220;
 
@@ -151,9 +177,6 @@ export default function SavedViewDialog({
   const iconMenuRef = useRef<HTMLDivElement>(null);
   const wasIconMenuOpenRef = useRef(false);
 
-  useFocusTrap(dialogRef);
-  const backdropProps = useBackdropClose(onClose);
-
   const [name, setName] = useState(view?.name ?? initialName);
   const [icon, setIcon] = useState<IconName>(
     view?.icon && isSavedViewIcon(view.icon) ? view.icon : "sparkle",
@@ -173,18 +196,27 @@ export default function SavedViewDialog({
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const handleClose = useCallback(() => {
+    if (saving) return;
+    onClose();
+  }, [saving, onClose]);
+
+  useFocusTrap(dialogRef);
+  const backdropProps = useBackdropClose(handleClose);
+
   useEffect(() => {
     pushTopicModal();
     return () => popTopicModal();
   }, [pushTopicModal, popTopicModal]);
 
   const handleEscape = useCallback(() => {
+    if (saving) return;
     if (iconMenuOpen) {
       setIconMenuOpen(false);
       return;
     }
     onClose();
-  }, [iconMenuOpen, onClose]);
+  }, [saving, iconMenuOpen, onClose]);
 
   useEffect(() => registerOverlayEscape(handleEscape), [handleEscape]);
 
@@ -242,11 +274,12 @@ export default function SavedViewDialog({
     [],
   );
 
-  const lang: "zh" | "en" = (i18n.language ?? "en")
-    .toLowerCase()
-    .startsWith("zh")
+  const normalizedLang = (i18n.language ?? "en").toLowerCase();
+  const lang: SavedViewLocale = normalizedLang.startsWith("zh")
     ? "zh"
-    : "en";
+    : normalizedLang.startsWith("ja")
+      ? "ja"
+      : "en";
 
   const getIconLabel = (choice: SavedViewIcon): string => {
     return t(`savedViews.icons.${choice}`, {
@@ -388,7 +421,8 @@ export default function SavedViewDialog({
             className="icon-btn"
             aria-label={t("common.close")}
             title={t("common.close")}
-            onClick={onClose}
+            onClick={handleClose}
+            disabled={saving}
           >
             <Icon name="x" size={16} />
           </button>

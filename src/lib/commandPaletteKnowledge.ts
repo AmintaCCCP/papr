@@ -60,6 +60,35 @@ const COPY_ZH: KnowledgeCopy = {
     unread > 0 ? `${unread} 未读 · ${total} 篇` : `${total} 篇`,
 };
 
+const COPY_JA: KnowledgeCopy = {
+  filterGroupLabel: "ナレッジ種別で絞り込み",
+  categories: {
+    all: "すべて",
+    article: "記事",
+    highlight: "ハイライト",
+    topic: "トピック",
+    tag: "タグ",
+    briefing: "ブリーフィング",
+  },
+  groups: {
+    highlight: "ハイライトとメモ",
+    topic: "トピック",
+    tag: "タグ",
+    briefing: "AI ブリーフィング",
+  },
+  sources: {
+    highlights: "ハイライト",
+    topics: "トピック",
+    tags: "タグ",
+    briefings: "AI ブリーフィング",
+  },
+  partialErrorPrefix: "一部の読み込みに失敗しました：",
+  retry: "再試行",
+  articleCount: (count) => `${count} 件`,
+  unreadCount: (unread, total) =>
+    unread > 0 ? `未読 ${unread} · 全 ${total} 件` : `${total} 件`,
+};
+
 const COPY_EN: KnowledgeCopy = {
   filterGroupLabel: "Filter by knowledge category",
   categories: {
@@ -90,7 +119,10 @@ const COPY_EN: KnowledgeCopy = {
 };
 
 export function getKnowledgeCopy(language?: string): KnowledgeCopy {
-  return (language ?? "en").toLowerCase().startsWith("zh") ? COPY_ZH : COPY_EN;
+  const normalized = (language ?? "en").toLowerCase();
+  if (normalized.startsWith("zh")) return COPY_ZH;
+  if (normalized.startsWith("ja")) return COPY_JA;
+  return COPY_EN;
 }
 
 async function callOptionalList<T>(

@@ -126,5 +126,9 @@
   "clipPageSent": {
     "message": "Papr に送信しました",
     "description": "Transient confirmation label after clipping the active page."
+  },
+  "clipHandoffHint": {
+    "message": "Papr の「あとで読む」に保存リクエストを送信しました。デスクトップアプリが開かない場合は、Papr がインストール・起動しているか確認してください。",
+    "description": "Non-blocking guidance shown after triggering the papr:// clip protocol handoff."
   }
 }

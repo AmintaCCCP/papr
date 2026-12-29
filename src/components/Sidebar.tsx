@@ -413,7 +413,7 @@ function Sidebar({
     allFolders.length > 0 && allFolders.every((f) => Boolean(collapsed[f.id]));
 
   const toggleAllGroups = () => {
-    if (allFolders.length === 0) return;
+    if (allFolders.length === 0 || isFeedFilterActive) return;
     if (allGroupsCollapsed) {
       setCollapsed({});
     } else {
@@ -1628,16 +1628,21 @@ function Sidebar({
                   type="button"
                   className="icon-btn-sm"
                   data-testid="sb-toggle-all-folders"
+                  disabled={isFeedFilterActive}
                   onClick={toggleAllGroups}
                   title={
-                    allGroupsCollapsed
-                      ? filterCopy.expandAllTooltip
-                      : filterCopy.collapseAllTooltip
+                    isFeedFilterActive
+                      ? filterCopy.filterAutoExpandHint
+                      : allGroupsCollapsed
+                        ? filterCopy.expandAllTooltip
+                        : filterCopy.collapseAllTooltip
                   }
                   aria-label={
-                    allGroupsCollapsed
-                      ? filterCopy.expandAllTooltip
-                      : filterCopy.collapseAllTooltip
+                    isFeedFilterActive
+                      ? filterCopy.filterAutoExpandHint
+                      : allGroupsCollapsed
+                        ? filterCopy.expandAllTooltip
+                        : filterCopy.collapseAllTooltip
                   }
                 >
                   <svg
@@ -1651,7 +1656,7 @@ function Sidebar({
                     strokeLinejoin="round"
                     aria-hidden="true"
                   >
-                    {allGroupsCollapsed ? (
+                    {!isFeedFilterActive && allGroupsCollapsed ? (
                       <>
                         <path d="m7 6 5 5 5-5" />
                         <path d="m7 13 5 5 5-5" />
@@ -1973,15 +1978,26 @@ function Sidebar({
                   <button
                     type="button"
                     className="sb-folder-toggle"
-                    aria-label={`${t(
-                      isCollapsed
-                        ? "sidebar.expandFolder"
-                        : "sidebar.collapseFolder",
-                    )}: ${folder.name}`}
+                    disabled={isFeedFilterActive}
+                    title={
+                      isFeedFilterActive
+                        ? filterCopy.filterAutoExpandHint
+                        : undefined
+                    }
+                    aria-label={
+                      isFeedFilterActive
+                        ? `${filterCopy.filterAutoExpandHint}: ${folder.name}`
+                        : `${t(
+                            isCollapsed
+                              ? "sidebar.expandFolder"
+                              : "sidebar.collapseFolder",
+                          )}: ${folder.name}`
+                    }
                     aria-expanded={!isCollapsed}
                     aria-controls={`sb-folder-children-${folder.id}`}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isFeedFilterActive) return;
                       setCollapsed((s) => ({
                         ...s,
                         [folder.id]: !isCollapsed,

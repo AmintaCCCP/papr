@@ -11,6 +11,11 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
 import "../i18n";
+import i18n from "../i18n";
+import {
+  getBuiltinTypographyPresets,
+  getTypographyPresetCopy,
+} from "../lib/readerTypographyPresets";
 import {
   applyReflectiveLcdToDom,
   DEFAULT_REFLECTIVE_LCD_STATE,
@@ -472,5 +477,91 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     expect(localStorage.getItem("papr:reader-typography-presets:v1")).toBe(
       "[]",
     );
+  });
+
+  it("cancels only preset naming on first window Escape, restores focus to save trigger, and respects IME composition", async () => {
+    const { container } = renderReader();
+
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
+    fireEvent.click(aaBtn);
+    const dialog = await screen.findByRole("dialog");
+
+    const saveTrigger = dialog.querySelector(
+      ".reader-typo-save-trigger",
+    ) as HTMLButtonElement;
+    fireEvent.click(saveTrigger);
+
+    const nameInput = dialog.querySelector(
+      ".reader-typo-save-input",
+    ) as HTMLInputElement;
+    expect(nameInput).toBeTruthy();
+    fireEvent.change(nameInput, { target: { value: "Draft Name" } });
+
+    // IME composing Enter/Escape must not submit or exit naming mode
+    fireEvent.keyDown(nameInput, { key: "Enter", isComposing: true });
+    expect(dialog.querySelector(".reader-typo-save-input")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(dialog.querySelector(".reader-typo-save-input")).toBeTruthy();
+
+    // First window Escape exits naming mode, clears draft, restores focus, and keeps popover open
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(dialog.querySelector(".reader-typo-save-input")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    const restoredTrigger = dialog.querySelector(
+      ".reader-typo-save-trigger",
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(restoredTrigger);
+
+    // Reopening naming mode starts with an empty draft
+    fireEvent.click(restoredTrigger);
+    expect(
+      (dialog.querySelector(".reader-typo-save-input") as HTMLInputElement)
+        .value,
+    ).toBe("");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // Second window Escape closes the popover itself
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("renders full Japanese localization for scene presets and copy when language is ja or ja-JP", async () => {
+    for (const locale of ["ja", "ja-JP"]) {
+      const copy = getTypographyPresetCopy(locale);
+      expect(copy.sectionTitle).toBe("シーンプリセット");
+      expect(copy.saveCurrent).toBe("+ 現在の設定を保存");
+      expect(copy.sectionTitle).not.toBe("Scene presets");
+      const presets = getBuiltinTypographyPresets(locale);
+      expect(presets.map((p) => p.name)).toEqual([
+        "長文精読",
+        "技術ドキュメント",
+        "コンパクト",
+      ]);
+    }
+
+    await i18n.changeLanguage("ja");
+    try {
+      const { container } = renderReader();
+      await waitFor(() => {
+        expect(screen.getByText("Typography and Code")).toBeTruthy();
+      });
+      const aaBtn = container.querySelector(
+        ".tb-btn.tb-aa",
+      ) as HTMLButtonElement;
+      fireEvent.click(aaBtn);
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog.textContent).toContain("シーンプリセット");
+      expect(dialog.textContent).toContain("+ 現在の設定を保存");
+      expect(dialog.textContent).toContain("長文精読");
+      expect(dialog.textContent).not.toContain("Scene presets");
+      expect(dialog.textContent).not.toContain("+ Save current");
+    } finally {
+      await i18n.changeLanguage("en");
+    }
   });
 });

@@ -5,6 +5,8 @@ export interface FeedSignalRow {
   recentReadCount: number;
   /** 0..1 reading ratio (recent window first, falling back to overall totals when recentArticleCount === 0). */
   readRate: number;
+  /** Whether `readRate` was computed from the recent window or fell back to all-time totals. */
+  rateSource: "recent" | "all_time";
   /** Read count used for ranking tie-breakers (recent when available, else total read). */
   effectiveReadCount: number;
   /** True when the feed already refreshes at most once per day (>= 1440 min). */
@@ -31,6 +33,7 @@ export function computeFeedSignalRow(feed: FeedHealthItem): FeedSignalRow {
   const recentReadCount = Math.max(0, recentTotal - recentUnread);
 
   let readRate = 0;
+  let rateSource: "recent" | "all_time" = "recent";
   let effectiveReadCount = recentReadCount;
   if (recentTotal > 0) {
     readRate = recentReadCount / recentTotal;
@@ -40,6 +43,7 @@ export function computeFeedSignalRow(feed: FeedHealthItem): FeedSignalRow {
       feed.totalArticles - Math.max(0, feed.unreadCount),
     );
     readRate = totalRead / feed.totalArticles;
+    rateSource = "all_time";
     effectiveReadCount = totalRead;
   }
 
@@ -51,6 +55,7 @@ export function computeFeedSignalRow(feed: FeedHealthItem): FeedSignalRow {
     feed,
     recentReadCount,
     readRate,
+    rateSource,
     effectiveReadCount,
     isAlreadyDaily,
   };

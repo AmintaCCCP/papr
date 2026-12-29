@@ -81,27 +81,35 @@ pub fn parse_local_document(path: &Path) -> AppResult<ParsedLocalDoc> {
     parse_local_document_with_limit(path, DEFAULT_MAX_LOCAL_DOC_BYTES)
 }
 
+fn format_byte_limit(max_bytes: u64) -> String {
+    if max_bytes >= 1024 * 1024 {
+        format!("{} MB", max_bytes / (1024 * 1024))
+    } else {
+        format!("{max_bytes} B")
+    }
+}
+
 /// Parse a local document from disk with a configurable maximum file size limit.
 pub fn parse_local_document_with_limit(path: &Path, max_bytes: u64) -> AppResult<ParsedLocalDoc> {
     if !path.exists() {
-        return Err(AppError::other(format!(
-            "File not found: {}",
-            path.display()
-        )));
+        return Err(AppError::coded_detail(
+            "localDocNotFound",
+            path.display().to_string(),
+        ));
     }
     let meta = fs::metadata(path)
-        .map_err(|e| AppError::other(format!("Failed to read file metadata: {e}")))?;
+        .map_err(|e| AppError::coded_detail("localDocMetadataFailed", e.to_string()))?;
     if !meta.is_file() {
-        return Err(AppError::other(format!(
-            "Path is not a regular file: {}",
-            path.display()
-        )));
+        return Err(AppError::coded_detail(
+            "localDocNotRegularFile",
+            path.display().to_string(),
+        ));
     }
     if meta.len() > max_bytes {
-        let max_mb = max_bytes / (1024 * 1024);
-        return Err(AppError::other(format!(
-            "File exceeds the {max_mb} MB size limit"
-        )));
+        return Err(AppError::coded_detail(
+            "localDocTooLarge",
+            format_byte_limit(max_bytes),
+        ));
     }
 
     let ext = path
@@ -110,10 +118,15 @@ pub fn parse_local_document_with_limit(path: &Path, max_bytes: u64) -> AppResult
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if !SUPPORTED_LOCAL_DOC_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(AppError::other(format!(
-            "Unsupported file format: .{}",
-            if ext.is_empty() { "unknown" } else { &ext }
-        )));
+        let display_ext = if ext.is_empty() {
+            "unknown".to_string()
+        } else {
+            format!(".{ext}")
+        };
+        return Err(AppError::coded_detail(
+            "localDocUnsupportedFormat",
+            display_ext,
+        ));
     }
 
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -123,13 +136,13 @@ pub fn parse_local_document_with_limit(path: &Path, max_bytes: u64) -> AppResult
         .unwrap_or_else(|_| format!("file://{canonical_path}"));
     let guid = format!("local-doc:{canonical_path}");
 
-    let bytes =
-        fs::read(&canonical).map_err(|e| AppError::other(format!("Failed to read file: {e}")))?;
+    let bytes = fs::read(&canonical)
+        .map_err(|e| AppError::coded_detail("localDocReadFailed", e.to_string()))?;
     if bytes.len() as u64 > max_bytes {
-        let max_mb = max_bytes / (1024 * 1024);
-        return Err(AppError::other(format!(
-            "File exceeds the {max_mb} MB size limit"
-        )));
+        return Err(AppError::coded_detail(
+            "localDocTooLarge",
+            format_byte_limit(max_bytes),
+        ));
     }
 
     let content_hash = hex_sha256(&bytes);
@@ -157,7 +170,12 @@ pub fn parse_local_document_with_limit(path: &Path, max_bytes: u64) -> AppResult
             (title, author, raw_html, false)
         }
         "pdf" => parse_pdf(&bytes, &fallback_title)?,
-        _ => return Err(AppError::other(format!("Unsupported file format: .{ext}"))),
+        _ => {
+            return Err(AppError::coded_detail(
+                "localDocUnsupportedFormat",
+                format!(".{ext}"),
+            ));
+        }
     };
 
     let content_html = sanitize::sanitize(&raw_html, None);
@@ -306,23 +324,24 @@ fn read_zip_entry_string_bounded(
         Ok(entry) => entry,
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
         Err(e) => {
-            return Err(AppError::other(format!(
-                "Failed to read EPUB entry '{name}': {e}"
-            )));
+            return Err(AppError::coded_detail(
+                "localDocEpubReadEntryFailed",
+                format!("{name}: {e}"),
+            ));
         }
     };
 
     if entry.size() > limits.max_entry_bytes {
-        return Err(AppError::other(format!(
-            "EPUB entry '{name}' exceeds the maximum uncompressed entry size limit ({} bytes)",
-            limits.max_entry_bytes
-        )));
+        return Err(AppError::coded_detail(
+            "localDocEpubEntryTooLarge",
+            format!("{name} ({})", format_byte_limit(limits.max_entry_bytes)),
+        ));
     }
     if entry.size() > *remaining_total_bytes {
-        return Err(AppError::other(format!(
-            "EPUB uncompressed content exceeds the maximum total size limit ({} bytes)",
-            limits.max_total_bytes
-        )));
+        return Err(AppError::coded_detail(
+            "localDocEpubTotalTooLarge",
+            format_byte_limit(limits.max_total_bytes),
+        ));
     }
 
     let allowed = limits.max_entry_bytes.min(*remaining_total_bytes);
@@ -330,20 +349,22 @@ fn read_zip_entry_string_bounded(
     entry
         .take(allowed.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| AppError::other(format!("Failed to decompress EPUB entry '{name}': {e}")))?;
+        .map_err(|e| {
+            AppError::coded_detail("localDocEpubDecompressFailed", format!("{name}: {e}"))
+        })?;
 
     let read_len = buf.len() as u64;
     if read_len > limits.max_entry_bytes {
-        return Err(AppError::other(format!(
-            "EPUB entry '{name}' exceeds the maximum uncompressed entry size limit ({} bytes)",
-            limits.max_entry_bytes
-        )));
+        return Err(AppError::coded_detail(
+            "localDocEpubEntryTooLarge",
+            format!("{name} ({})", format_byte_limit(limits.max_entry_bytes)),
+        ));
     }
     if read_len > *remaining_total_bytes {
-        return Err(AppError::other(format!(
-            "EPUB uncompressed content exceeds the maximum total size limit ({} bytes)",
-            limits.max_total_bytes
-        )));
+        return Err(AppError::coded_detail(
+            "localDocEpubTotalTooLarge",
+            format_byte_limit(limits.max_total_bytes),
+        ));
     }
     *remaining_total_bytes -= read_len;
 
@@ -360,14 +381,13 @@ fn parse_epub_with_limits(
     limits: EpubExtractionLimits,
 ) -> AppResult<(String, Option<String>, String)> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| AppError::other(format!("Invalid or corrupted EPUB archive: {e}")))?;
+        .map_err(|e| AppError::coded_detail("localDocEpubInvalidArchive", e.to_string()))?;
 
     if archive.len() > limits.max_entries {
-        return Err(AppError::other(format!(
-            "EPUB archive contains too many entries ({} > max {})",
-            archive.len(),
-            limits.max_entries
-        )));
+        return Err(AppError::coded_detail(
+            "localDocEpubTooManyEntries",
+            format!("{} / {}", archive.len(), limits.max_entries),
+        ));
     }
 
     let mut remaining_total_bytes = limits.max_total_bytes;
@@ -378,7 +398,7 @@ fn parse_epub_with_limits(
         &mut remaining_total_bytes,
         limits,
     )?
-    .ok_or_else(|| AppError::other("EPUB is missing META-INF/container.xml"))?;
+    .ok_or_else(|| AppError::code("localDocEpubMissingContainer"))?;
 
     let container_doc = Html::parse_document(&container_xml);
     let rootfile_sel = Selector::parse("rootfile[full-path]").expect("valid selector");
@@ -387,12 +407,14 @@ fn parse_epub_with_limits(
         .find_map(|el| el.value().attr("full-path"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::other("EPUB container.xml has no rootfile path"))?
+        .ok_or_else(|| AppError::code("localDocEpubMissingRootfile"))?
         .to_string();
 
     let opf_xml =
         read_zip_entry_string_bounded(&mut archive, &opf_path, &mut remaining_total_bytes, limits)?
-            .ok_or_else(|| AppError::other(format!("EPUB is missing package file: {opf_path}")))?;
+            .ok_or_else(|| {
+                AppError::coded_detail("localDocEpubMissingPackage", opf_path.clone())
+            })?;
 
     let opf_dir = opf_path
         .rsplit_once('/')
@@ -460,14 +482,13 @@ fn parse_epub_with_limits(
     }
 
     if spine_hrefs.is_empty() {
-        return Err(AppError::other("EPUB contains no readable chapters"));
+        return Err(AppError::code("localDocEpubNoChapters"));
     }
     if spine_hrefs.len() > limits.max_entries {
-        return Err(AppError::other(format!(
-            "EPUB spine contains too many chapters ({} > max {})",
-            spine_hrefs.len(),
-            limits.max_entries
-        )));
+        return Err(AppError::coded_detail(
+            "localDocEpubTooManyChapters",
+            format!("{} / {}", spine_hrefs.len(), limits.max_entries),
+        ));
     }
 
     let body_sel = Selector::parse("body").expect("valid selector");
@@ -493,7 +514,7 @@ fn parse_epub_with_limits(
     }
 
     if chapters_html.is_empty() {
-        return Err(AppError::other("EPUB chapters contained no readable text"));
+        return Err(AppError::code("localDocEpubNoText"));
     }
 
     Ok((
@@ -532,12 +553,10 @@ fn parse_pdf(
     fallback_title: &str,
 ) -> AppResult<(String, Option<String>, String, bool)> {
     let doc = lopdf::Document::load_mem(bytes)
-        .map_err(|e| AppError::other(format!("Failed to parse PDF document: {e}")))?;
+        .map_err(|e| AppError::coded_detail("localDocPdfParseFailed", e.to_string()))?;
 
     if doc.is_encrypted() {
-        return Err(AppError::other(
-            "Encrypted or password-protected PDF files cannot be imported",
-        ));
+        return Err(AppError::code("localDocPdfEncrypted"));
     }
 
     let title = pdf_info_string(&doc, b"Title").unwrap_or_else(|| fallback_title.to_string());
@@ -723,12 +742,18 @@ mod tests {
         let big = dir.path().join("big.md");
         fs::write(&big, "0123456789abcdef").unwrap();
         let err = parse_local_document_with_limit(&big, 8).unwrap_err();
-        assert!(err.to_string().contains("size limit"));
+        assert_eq!(err.code_str(), "localDocTooLarge");
+        assert!(err.to_string().contains("8 B"));
 
         let bad_ext = dir.path().join("image.png");
         fs::write(&bad_ext, [0u8; 4]).unwrap();
         let err = parse_local_document(&bad_ext).unwrap_err();
-        assert!(err.to_string().contains("Unsupported file format"));
+        assert_eq!(err.code_str(), "localDocUnsupportedFormat");
+        assert!(err.to_string().contains(".png"));
+
+        let missing = dir.path().join("does-not-exist.md");
+        let err = parse_local_document(&missing).unwrap_err();
+        assert_eq!(err.code_str(), "localDocNotFound");
     }
 
     fn build_epub_bytes(chapters: &[(&str, &str)], extra_entries: usize) -> Vec<u8> {
@@ -798,7 +823,8 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("too many entries"));
+        assert_eq!(err.code_str(), "localDocEpubTooManyEntries");
+        assert!(err.to_string().contains("8 / 4"));
     }
 
     #[test]
@@ -818,9 +844,8 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("maximum uncompressed entry size limit"));
+        assert_eq!(err.code_str(), "localDocEpubEntryTooLarge");
+        assert!(err.to_string().contains("4096 B"));
     }
 
     #[test]
@@ -842,6 +867,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("maximum total size limit"));
+        assert_eq!(err.code_str(), "localDocEpubTotalTooLarge");
+        assert!(err.to_string().contains("8192 B"));
     }
 }

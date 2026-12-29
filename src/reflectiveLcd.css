@@ -295,7 +295,18 @@
 :root[data-lcd="on"] .cp,
 :root[data-lcd="on"] .menu,
 :root[data-lcd="on"] .toast,
-:root[data-lcd="on"] .player-bar {
+:root[data-lcd="on"] .player-bar,
+:root[data-lcd="on"] .modal-backdrop,
+:root[data-lcd="on"] .settings-backdrop,
+:root[data-lcd="on"] .cp-backdrop,
+:root[data-lcd="on"] .opml-transfer-backdrop,
+:root[data-lcd="on"] .wiki-compile-backdrop,
+:root[data-lcd="on"] .pane-error--modal,
+:root[data-lcd="on"] .lightbox-bar,
+:root[data-lcd="on"] .lightbox-filmstrip,
+:root[data-lcd="on"] [data-papr-overlay],
+:root[data-lcd="on"] [data-papr-overlay] > *,
+:root[data-lcd="on"] [class*="-backdrop"] {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -309,7 +320,16 @@
 :root[data-lcd="on"] .briefing-view,
 :root[data-lcd="on"] .highlights-pane,
 :root[data-lcd="on"] .welcome-canvas,
-:root[data-lcd="on"] .ai-chat {
+:root[data-lcd="on"] .ai-chat,
+:root[data-lcd="on"] .modal-backdrop,
+:root[data-lcd="on"] .settings-backdrop,
+:root[data-lcd="on"] .cp-backdrop,
+:root[data-lcd="on"] .opml-transfer-backdrop,
+:root[data-lcd="on"] .wiki-compile-backdrop,
+:root[data-lcd="on"] .pane-error--modal,
+:root[data-lcd="on"] [class*="-backdrop"],
+:root[data-lcd="on"] .ra-seg-btn.active,
+:root[data-lcd="on"] .reading-analytics-window-btn.is-active {
   box-shadow: none;
 }
 
@@ -434,7 +454,8 @@
 
 :root[data-lcd="on"] .modal,
 :root[data-lcd="on"] .cp,
-:root[data-lcd="on"] .settings-window {
+:root[data-lcd="on"] .settings-window,
+:root[data-lcd="on"] [data-papr-overlay="modal"] > * {
   background: var(--lcd-panel-2);
   border: 1px solid var(--lcd-ink);
   border-radius: var(--radius-xs);

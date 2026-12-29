@@ -8,9 +8,11 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "../api";
 import i18n from "../i18n";
 import * as quotePosterCanvas from "../lib/quotePosterCanvas";
 import * as save from "../lib/save";
+import { useToasts } from "../toast";
 import QuotePosterModal from "./QuotePosterModal";
 
 function createDeferred<T = void>() {
@@ -273,5 +275,68 @@ describe("QuotePosterModal", () => {
     fireEvent.click(darkInkBtn);
     expect(paperBtn.getAttribute("aria-pressed")).toBe("false");
     expect(darkInkBtn.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("uses Tauri native api.copyImage when running in Tauri runtime without calling navigator.clipboard.write", async () => {
+    mockCanvasApi();
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(true);
+    const copyImageSpy = vi
+      .spyOn(api, "copyImage")
+      .mockResolvedValue(undefined);
+    const clipboardWrite = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { write: clipboardWrite },
+      configurable: true,
+    });
+
+    render(
+      <QuotePosterModal
+        input={{
+          quote: "Native desktop clipboard reliability.",
+          articleTitle: "Desktop Craft",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy PNG" }));
+    await waitFor(() =>
+      expect(copyImageSpy).toHaveBeenCalledWith(
+        "data:image/png;base64,iVBORw0KGgo=",
+        null,
+      ),
+    );
+    expect(clipboardWrite).not.toHaveBeenCalled();
+  });
+
+  it("shows copyUnsupported error toast in browser runtime when ClipboardItem is unavailable", async () => {
+    mockCanvasApi();
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(false);
+    Object.defineProperty(navigator, "clipboard", {
+      value: undefined,
+      configurable: true,
+    });
+    vi.stubGlobal("ClipboardItem", undefined);
+    useToasts.setState({ toasts: [] });
+
+    render(
+      <QuotePosterModal
+        input={{
+          quote: "Graceful fallback when clipboard API is absent.",
+          articleTitle: "Web Fallback",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy PNG" }));
+    await waitFor(() => {
+      expect(
+        useToasts.getState().toasts.some((item) => item.tone === "error"),
+      ).toBe(true);
+    });
   });
 });

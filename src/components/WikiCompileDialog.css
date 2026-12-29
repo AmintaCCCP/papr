@@ -131,6 +131,11 @@
   outline-offset: 2px;
 }
 
+.wiki-compile-link-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .wiki-compile-link-btn:hover:not(:disabled) {
   background: var(--accent-soft);
   text-decoration: underline;
@@ -159,6 +164,13 @@
 .wiki-compile-close-btn:hover {
   background: var(--hover);
   color: var(--ink);
+}
+
+.wiki-compile-close-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+  color: var(--muted);
 }
 
 .wiki-compile-close-btn:focus-visible {
@@ -301,6 +313,13 @@
   background: var(--danger-soft);
   border: 1px solid var(--danger-line);
   color: var(--danger);
+}
+
+.wiki-compile-banner.confirm {
+  background: color-mix(in oklch, var(--warn) 10%, var(--panel));
+  border: 1px solid color-mix(in oklch, var(--warn) 40%, transparent);
+  color: var(--ink);
+  flex-wrap: wrap;
 }
 
 .wiki-compile-banner-icon {
