@@ -62,8 +62,10 @@ one click, and clips any HTTP/HTTPS page directly to Read Later via
 ## How "Save page to Read Later", "Subscribe in Papr" & "Copy URL" work
 
 - **Save page to Read Later (`#clip-bar` / `#clip-btn`)** — on any HTTP/HTTPS
-  tab, `setupClipButton()` wires `#clip-btn` to build a deep link via
-  `PaprDetect.buildClipLink(pageUrl)`:
+  tab, `popup.js` resolves the target URL by preferring the content script's
+  reported `resp.pageUrl` and falling back to `tab.url`
+  (`setupClipButton(resp.pageUrl || tab.url)`), wiring `#clip-btn` to build a
+  deep link via `PaprDetect.buildClipLink(pageUrl)`:
 
   ```
   papr://clip?url=<url-encoded page URL>
@@ -72,7 +74,8 @@ one click, and clips any HTTP/HTTPS page directly to Read Later via
   Clicking the button triggers `launchProtocolUrl()` via the same hidden
   `<iframe>` handoff, switches the button to an `aria-disabled="true"` **Saved
   to Papr** (`clipPageSent`) confirmation state with a checkmark icon for
-  `2500ms`, and reveals `#handoff-hint`.
+  `2500ms`, and reveals `#handoff-hint` with the localized `clipHandoffHint`
+  guidance message.
 
 Each detected feed in the popup also offers two actions:
 
@@ -106,11 +109,12 @@ Each detected feed in the popup also offers two actions:
 - `manifest.json` sets `"default_locale": "en"` and uses MV3 message
   placeholders (`__MSG_extName__`, `__MSG_extDescription__`,
   `__MSG_actionDefaultTitle__`).
-- `_locales/{en,zh_CN,ja}/messages.json` provide complete **29-key**
+- `_locales/{en,zh_CN,ja}/messages.json` provide complete **30-key**
   translations for English, Simplified Chinese, and Japanese (covering toolbar
-  tooltips, popup actions, `clipPageButton` / `clipPageSent` web clipper labels,
-  `#handoff-hint`, `copyUrlFailed`, all four graded empty states, and YouTube
-  `youtubeChannelTitle` / `youtubePlaylistTitle` labels).
+  tooltips, popup actions, `clipPageButton` / `clipPageSent` /
+  `clipHandoffHint` web clipper labels, `#handoff-hint`, `copyUrlFailed`, all
+  four graded empty states, and YouTube `youtubeChannelTitle` /
+  `youtubePlaylistTitle` labels).
 - `popup.js` runs `localizeDocument()` to localize static `[data-i18n]` elements
   and dynamic strings via `chrome.i18n.getMessage` with English fallbacks, and
   synchronizes `document.documentElement.lang` via `resolveUiLanguage()` and
@@ -127,10 +131,11 @@ content script (`src/detect.js` + `src/content.js`, injected at `document_idle`
 on `http://*/*` and `https://*/*`), and `browser_specific_settings.gecko` sets
 the Firefox add-on ID (`papr-feed-finder@papr.app`) with
 `strict_min_version: "121.0"`. Because `manifest.json` declares zero
-permissions, browsers show no install-time permission warning; when the browser
-exposes `tab.url` on the active tab, `popup.js` passes it to `setupClipButton()`
-solely to construct the local `papr://clip?url=...` handoff link (falling back
-cleanly with `#clip-bar` hidden when unavailable). All extension scripts use
+permissions, browsers show no install-time permission warning; `popup.js`
+prefers the content script's `resp.pageUrl` and falls back to `tab.url`
+(`setupClipButton(resp.pageUrl || tab.url)`) solely to construct the local
+`papr://clip?url=...` handoff link (falling back cleanly with `#clip-bar` hidden
+when neither URL is an HTTP/HTTPS address). All extension scripts use
 modern ES2020 syntax (PR #277) while keeping `src/detect.js` a classic browser /
 CommonJS dual-mode script with no ES module `import`/`export`.
 
@@ -194,9 +199,9 @@ extension/
   package.json             Marks plain .js scripts as CommonJS for Node/Vitest (ignored by browsers)
   popup.html / popup.js    Toolbar popup UI (light/dark theme, reload auto-rescan, hidden-iframe handoff, Copy URL, a11y & BCP 47 i18n)
   _locales/
-    en/messages.json       English UI strings (29 keys)
-    zh_CN/messages.json    Simplified Chinese UI strings (29 keys)
-    ja/messages.json       Japanese UI strings (29 keys)
+    en/messages.json       English UI strings (30 keys)
+    zh_CN/messages.json    Simplified Chinese UI strings (30 keys)
+    ja/messages.json       Japanese UI strings (30 keys)
   src/
     detect.js              Pure feed-detection logic (MIME parameter stripping, live YouTube ID priority, classic + CommonJS dual-mode)
     content.js             DOM scanning, live YouTube channel lookup, cold-load-only outerHTML fallback, per-URL cache & SPA invalidation
@@ -224,7 +229,7 @@ Vitest configuration (`vitest.config.ts`, pattern `extension/test/**/*.test.{js,
   YouTube/Reddit/Mastodon discovery rules.
 - `extension/test/extension.test.ts` — `@vitest-environment jsdom` integration
   tests covering the `manifest.json` zero-permission and `default_locale`
-  guardrails, `_locales/{en,zh_CN,ja}` 29-key parity, `background.js` badge
+  guardrails, `_locales/{en,zh_CN,ja}` 30-key parity (including `clipHandoffHint`), `background.js` badge
   reset and localized tooltips, `content.js` live YouTube DOM channel ID
   extraction, SPA no-`outerHTML` fallback, SPA invalidation, and Mastodon signal
   forwarding, and `popup.js` hidden-iframe handoff (`papr://subscribe` and

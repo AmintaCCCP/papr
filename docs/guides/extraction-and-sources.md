@@ -1,8 +1,9 @@
 # 全文正文提取与多源链接规范化指南（Extraction & Sources）
 
-本指南覆盖 Papr 的两大内容采集与净化子系统：
+本指南覆盖 Papr 的内容采集、单源配置、OPML 迁移与净化子系统（同步基准提交 `941a59f`）：
 1. **五阶段纯 Rust 原生全文提取流水线与按需深度提取回退**（`crates/papr-core/src/extraction/`、`src-tauri/src/commands.rs`、`crates/papr-core/src/bun_runtime.rs`）
-2. **多平台直链自动规范化与订阅发现**（`crates/papr-core/src/ingestion/sources.rs`）
+2. **多平台直链自动规范化、单源高级 HTTP 抓取选项与订阅发现**（`crates/papr-core/src/ingestion/sources.rs`、`crates/papr-core/src/models.rs`、`src/components/EditFeedDialog.tsx`）
+3. **统一选择性 OPML 导入导出勾选树与订阅源健康诊断**（`src/components/OpmlTransferModal.tsx`、`src/lib/feedHealthDiagnostics.ts`）
 
 ---
 
@@ -27,8 +28,11 @@ flowchart TB
         MATCH -->|"YouTube / Reddit / Mastodon / 小宇宙"| OTHER["频道/播放列表 · Subreddit .rss<br/>· ActivityPub 校验 · 小宇宙播客 RSS 发现"]
     end
 
-    subgraph PlatformFetch["平台专项抓取、自适应调度与解析护栏（youtube.rs / xiaohongshu.rs / adaptive_refresh.rs / platform_auth.rs）"]
+    subgraph PlatformFetch["平台专项抓取、单源 HTTP 配置、自适应调度与健康诊断"]
         SCHED["自适应刷新与错峰调度（adaptive_refresh.rs）<br/>区间 [5m, 24h] · 300s 确定性错峰 · 24h 沉睡衰减<br/>scheduler.rs MAINTENANCE_LAST_RUN_KEY 维护协调"]
+        HTTPOPT["单源高级 HTTP 抓取选项（SQLite v55 feeds.http_fetch_options）<br/>自定义 UA / Cookie / 请求头 / 单源代理 / ignoreHttpCache"]
+        OPML["统一选择性 OPML 导入导出（OpmlTransferModal.tsx）<br/>preview_opml · import_opml_selected · export_opml_selected"]
+        HEALTH["订阅源健康诊断（feedHealthDiagnostics.ts）<br/>6 类错误分类（not_found / rate_limited / timeout_network / parse_error / tls_ssl / other）"]
         YT["YouTube InnerTube 多客户端字幕<br/>PO-Token 过滤 · 原声音轨优先 · HlsBudget 护栏<br/>yt-signin 零 IPC 登录窗 + SAPISIDHASH + 设置/阅读器认证 UI"]
         XHS["小红书低频抖动节流 + Patchright 回退 + PlatformAuthBanner<br/>XhsCircuitBreaker 持久熔断（15m-6h + 半开探针）<br/>StateScanner 线性扫描 + 有界序列化（64层 / 50000节点 / 10000数组 / WeakSet）"]
     end
@@ -147,6 +151,45 @@ flowchart TB
 
 - **HTTP 重定向状态码边界（PR #249）**：`fetch.rs` 仅对标准重定向状态码 **`301`、`302`、`303`、`307`、`308`** 跟随 `Location` 跳转，避免将 `304 Not Modified` 或其他非重定向 `3xx` 响应误报为 `Redirect missing Location header`。
 - **HTTP(S) 链接白名单、规则二次清洗与 RSSHub 危险环境变量过滤（PR #226 / PR #228）**：全摄取与打开链路仅允许 `http://` / `https://` 协议；规则改写 HTML 后强制重新经过 `sanitize` 二次清洗；本地 RSSHub 子进程通过**危险环境变量前缀与敏感键黑名单**（`DISALLOWED_ENV_KEY_PREFIXES`：`LD_`、`DYLD_`、`BUN_`、`PLAYWRIGHT_`、`OPENSSL_` 以及 `DISALLOWED_ENV_KEYS` 如 `NODE_OPTIONS`/`NODE_TLS_REJECT_UNAUTHORIZED`/`PATH`/`PORT` 等）拒绝高危系统、运行时与代理键注入。
+
+### 5.6 单源高级 HTTP 抓取选项（PR #300，SQLite v55）
+
+对于需要特定请求头、登录 Cookie、独立代理或绕过条件缓存的订阅源，Papr 在 SQLite **v55** 迁移中为 `feeds` 表新增 **`http_fetch_options TEXT`** 列（对应 `crates/papr-core/src/models.rs` 中的 `FeedHttpFetchOptions` 结构体），并在 `src/components/EditFeedDialog.tsx` 中提供默认折叠的高级 HTTP 抓取配置面板：
+
+| 字段（`FeedHttpFetchOptions`） | 作用与行为 |
+| --- | --- |
+| **`userAgent`** | 覆盖该订阅源的 HTTP `User-Agent` 请求头 |
+| **`cookie`** | 附带该订阅源专属的 `Cookie` 请求头（`Debug` 日志自动输出 `[REDACTED]` 脱敏） |
+| **`headers`** | 自定义附加 HTTP 请求头列表（`FeedHttpHeader` 键值对） |
+| **`proxyMode` / `proxyUrl`** | 按源覆盖全局网络代理策略（`FeedProxyMode`：跟随全局 / 直连 / 指定代理 URL） |
+| **`ignoreHttpCache`** | 绕过 `ETag` / `If-Modified-Since` 条件请求缓存，每次刷新强制拉取完整源内容 |
+
+> 所有可选字段在保存前均经 `FeedHttpFetchOptions::normalized()` 清理空白；当全部选项与全局默认一致时自动归一化为 `None`（不写入冗余 JSON）。
+
+### 5.7 统一 OPML 预览与选择性导入导出勾选树（PR #293 / PR #298）
+
+为避免导入庞大 OPML 文件时全盘覆盖或导出时被迫包含私有源，Papr 在 `src/components/OpmlTransferModal.tsx` 中提供统一的**选择性 OPML 预览与勾选树弹窗**，配套 3 个新增 Tauri IPC 命令：
+
+| IPC 命令名 | 职责 |
+| --- | --- |
+| **`preview_opml`** | 解析待导入的 OPML 文件（含多级嵌套文件夹结构），返回分组树与已订阅去重状态预览，不修改数据库 |
+| **`import_opml_selected`** | 仅导入用户在勾选树中选中的订阅源与嵌套目录，支持批量勾选/反选与重复源跳过 |
+| **`export_opml_selected`** | 仅将用户在当前订阅树中勾选的文件夹与订阅源导出为保留层级结构的标准 OPML 文件 |
+
+PR #298 进一步加固了选择性导入导出工作流的空选择校验、状态重置与错误提示，确保在取消文件选择或部分条目重复时交互状态保持一致。
+
+### 5.8 订阅源健康诊断分类（PR #294 / PR #297，`src/lib/feedHealthDiagnostics.ts`）
+
+订阅源健康审计弹窗（`FeedHealthDialog.tsx`）接入 `src/lib/feedHealthDiagnostics.ts` 的结构化错误诊断引擎，将原始抓取报错按固定优先级归类为 **6 种错误类别（`FEED_ERROR_CATEGORY_ORDER`）** 与 **3 级严重度（`permanent` / `transient` / `format`）**，提供中/日/英三语可操作建议、按类别筛选芯片与原始报错折叠展开切换：
+
+| 错误类别（`FeedErrorCategory`） | 严重度（`FeedErrorSeverity`） | 典型原因与排查方向 |
+| --- | --- | --- |
+| **`not_found`** | `permanent` | HTTP 404/410 或站点已迁移/下线，建议检查新 Feed 地址或退订 |
+| **`rate_limited`** | `transient` | HTTP 429 或上游限频，建议调大单源刷新间隔或等待退避恢复 |
+| **`timeout_network`** | `transient` | DNS 解析失败、连接超时或代理不可达，建议检查网络或单源代理配置 |
+| **`parse_error`** | `format` | 远端返回非标准 XML/HTML 报错页或损坏 Feed，建议检查源链接或启用自定义请求头/脚本 |
+| **`tls_ssl`** | `transient` | TLS 证书过期、自签名或握手失败 |
+| **`other`** | `transient` | 其他未归类错误，可展开原始错误信息或导出脱敏诊断报告进一步排查 |
 
 ---
 

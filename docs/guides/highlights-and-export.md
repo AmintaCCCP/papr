@@ -1,11 +1,11 @@
 # 划线间隔复习、外部笔记连接器与离线导出指南（Highlights & Export）
 
-本指南完整介绍 Papr 的知识沉淀与导出闭环：
+本指南完整介绍 Papr 的知识沉淀与导出闭环（同步基准提交 `941a59f`）：
 1. **纯 Rust FSRS-4.5 划线间隔复习、随机漫步与虚拟化高亮库**（`crates/papr-core/src/fsrs.rs`、`src/components/HighlightsView.tsx`）
 2. **AI 聊天笔记策展、`<think>` 推理块折叠与 Obsidian / Markdown 导出**（`src/lib/aiChatActions.ts`、`src/components/AIChatPanel.tsx`）
 3. **三大原生外部笔记连接器：Notion、思源笔记（SiYuan）、AnkiConnect**（`src-tauri/src/integrations.rs`）
 4. **离线金句海报工作室（Quote Poster Studio）**（`src/components/QuotePosterModal.tsx`、`src/lib/quotePosterCanvas.ts`）
-5. **文档 A4 PDF / Markdown 导出与文章图片复制/保存**（`src/lib/exportDocument.ts`、`src/lib/imageActions.ts`）
+5. **文档 A4 PDF / Markdown 导出、动态订阅导出联动与文章图片复制/保存**（`src/lib/exportDocument.ts`、`src/lib/imageActions.ts`、`src/components/TopicFeedExportPopover.tsx`）
 
 ---
 
@@ -146,7 +146,7 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
   - `3:4`：`540 × 720`（导出 `1080 × 1440` PNG）
   - `1:1`：`600 × 600`（导出 `1200 × 1200` PNG）
   - `16:9`：`800 × 450`（导出 `1600 × 900` PNG）
-- **交互能力**：支持实时切换是否显示批注（`showNote`）、一键复制 PNG 到剪贴板或保存本地 PNG 文件。
+- **交互能力与桌面端弹窗精雕（PR #297）**：支持实时切换是否显示批注（`showNote`）、一键复制 PNG 到剪贴板或保存本地 PNG 文件；PR #297 进一步优化了 `QuotePosterModal.tsx` 的预览比例自适应、模板切换控件排版与按钮无障碍反馈。
 
 ---
 
@@ -169,6 +169,8 @@ Papr 在 `crates/papr-core/src/fsrs.rs` 中内置了零外部依赖的纯 Rust *
 - **双运行时与 SOCKS5 / WebView 回退**：
   - **Tauri 桌面端**（`isTauriRuntime()`）：优先调用原生 `copy_image` / `save_image` 命令，支持无 CORS 限制地抓取带 Referer 的远端图片、支持 **SOCKS5 代理** 并完整透出底层 HTTP 错误原因链（PR #246）；当原生抓取因网络策略受阻且图片已在阅读器渲染时，桌面端支持安全回退至当前 WebView Canvas 转换 PNG 写入剪贴板（保留原始错误链用于诊断）。
   - **Web / 移动端回退**：自动降级使用浏览器剪贴板 API（非 PNG 自动转码为 PNG）与基于 MIME / URL 推导安全文件名的 `<a download>` 下载流程。
+
+- **动态 RSS 2.0 / JSON Feed 1.1 订阅导出联动（PR #301）**：除离线文件与笔记连接器外，若需将本地星标收藏（`/feeds/starred.{xml,json}`）、标签（`/feeds/tag/<name|id>.{xml,json}`）或关注话题（`/feeds/topic/<id>.{xml,json}`）持续同步至外部阅读器或自动化工具，可通过桌面端 **`TopicFeedExportPopover.tsx`** 一键生成并复制局域网动态订阅地址，路由规则与弱 ETag/鉴权细节请参阅 [`docs/guides/mobile-pwa.md`](mobile-pwa.md)。
 
 ---
 

@@ -1,9 +1,9 @@
 # 诊断日志采集、严格脱敏与一键导出指南（Diagnostics & Logging）
 
-本指南覆盖 Papr 的诊断日志与隐私脱敏导出子系统（合入于 PR #253 / PR #257，基准提交 `cde1ce3`）：
+本指南覆盖 Papr 的诊断日志与隐私脱敏导出子系统（合入于 PR #253 / PR #257，并同步 PR #294 / PR #296 / PR #297 能力至基准提交 `941a59f`）：
 1. **无 UI 诊断缓冲与严格脱敏引擎**（`crates/papr-core/src/diagnostics.rs`）
 2. **桌面端日志捕获、报告组装与安全导出**（`src-tauri/src/diagnostics.rs`、`src-tauri/src/commands.rs`）
-3. **前端双入口一键导出体验**（`src/lib/diagnostics.ts`、`src/components/DiagnosticExportSection.tsx`、`src/components/FeedHealthDialog.tsx`）
+3. **前端双入口一键导出、结构化错误码国际化与订阅源健康诊断联动**（`src/lib/diagnostics.ts`、`src/lib/feedHealthDiagnostics.ts`、`src/components/DiagnosticExportSection.tsx`、`src/components/FeedHealthDialog.tsx`）
 
 ---
 
@@ -15,8 +15,9 @@
 
 - **入口 1：设置页 → 通用 / 高级诊断分区**（`src/components/DiagnosticExportSection.tsx`）
   - 展示当前缓冲区实时概览（订阅源健康计数、近期抓取/流水线/运行时错误计数、已缓冲事件条数与体积），支持一键导出 **JSON**（结构化排障包）或 **TXT**（人类可读纯文本日志）。
-- **入口 2：订阅源健康审计弹窗快速导出**（`src/components/FeedHealthDialog.tsx`）
-  - 在排查失效、滞后或高噪订阅源时，可直接从健康弹窗顶部唤起同一脱敏导出链路，无需离开当前排障上下文。
+- **入口 2：订阅源健康审计弹窗快速导出与结构化健康诊断（PR #294 / PR #297）**（`src/components/FeedHealthDialog.tsx`、`src/lib/feedHealthDiagnostics.ts`）
+  - 在排查失效、滞后或高噪订阅源时，`feedHealthDiagnostics.ts` 自动将抓取失败错误归类为 **`not_found`、`rate_limited`、`timeout_network`、`parse_error`、`tls_ssl`、`other`** 6 类（附 `permanent` / `transient` / `format` 严重度与中/日/英三语排查建议，支持按类别筛选芯片与原始错误折叠切换）；需要深入分析或提交排障包时，可直接从健康弹窗顶部唤起同一脱敏导出链路，无需离开当前排障上下文。
+- **结构化错误码国际化迁移（PR #296）**：后端 `AppError::code` / `AppError::coded_detail` 产出的标准化错误码统一映射至 `src/locales/{en,zh,ja}.json` 的 `error.*` 命名空间，前端展示清晰可读的本地化错误说明，而底层原始脱敏错误详情仍完整保留在诊断缓冲与导出的 JSON/TXT 报告中。
 - **运行环境前置条件**：诊断摘要读取与文件导出依赖 Tauri 桌面宿主 IPC（`get_diagnostic_summary` / `export_diagnostic_report`）及原生保存对话框（`save_text_file`），仅在桌面端运行时可用；在纯浏览器或移动端 Web 环境下调用将被前端明确拦截并提示受限。
 
 ---

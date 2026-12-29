@@ -1,10 +1,12 @@
 # AI 简报定时补跑、外发投递与离线音频指南（Briefing & Audio）
 
-本指南覆盖 Papr 的四个紧密协同的子系统：
+本指南覆盖 Papr 的四个紧密协同的子系统（同步基准提交 `941a59f`）：
 1. **定时 AI 简报与漏跑补跑调度**（`src-tauri/src/briefing_scheduler.rs`）
 2. **自定义 Webhook、6 平台原生 IM 推送渠道与内置 rustls SMTP 邮件外发**（`src-tauri/src/briefing_delivery.rs`、`src-tauri/src/briefing_channels.rs`、`src-tauri/src/briefing_channel_commands.rs`、`src/components/BriefingChannelsPanel.tsx`、`src-tauri/src/integrations.rs`）
-3. **纯 Rust 分段并发语音简报 WAV 合成与章节标记**（`crates/papr-core/src/briefing_audio.rs`）
+3. **纯 Rust 分段并发语音简报 WAV 合成、Cloud TTS 提供商拆分与本地神经语音路由**（`crates/papr-core/src/briefing_audio.rs`、`crates/papr-core/src/local_tts.rs`）
 4. **播客单集离线下载、64 KiB 流式 HTTP Range 服务与 `PlayerBar` 倍速/音量控制**（`crates/papr-core/src/podcast_downloads.rs`、`src-tauri/src/web_server.rs`、`src/player.ts`、`src/components/PlayerBar.tsx`）
+
+> 端侧离线播客转写（内嵌 **TinyASR**）与零遥测本地神经语音合成（**NeuTTS Mini 1**）的架构、资产包清单、IPC 命令与故障排查详见独立专题指南：[`docs/guides/local-asr-and-tts.md`](local-asr-and-tts.md)。
 
 ---
 
@@ -12,7 +14,11 @@
 
 - **AI 简报与外发**：需先在设置中配置可用的 AI 模型（OpenAI 兼容接口、Anthropic 或本地 Ollama）。定时简报复用 Papr 的 AI 分级路由与每日/月度预算护栏。
 - **原生 IM 推送与邮件外发（SMTP）**：原生 IM 渠道支持 Telegram、飞书（Feishu）、钉钉（DingTalk）、Discord、Slack 与 Bark 共 6 个平台，按平台填写 Bot Token / Webhook URL / Device Key 即可开箱使用（无需手写 JSON 模板）；邮件外发需拥有支持 TLS（rustls 原生根证书）与 `AUTH PLAIN` 的 SMTP 服务器及应用密码，并在设置中开启 `briefing_smtp`。
-- **语音播报 WAV 导出与实时逐句朗读**：无外部 FFmpeg 依赖，支持分段并发合成（云端 `CLOUD_TTS_CONCURRENCY = 4` / 系统 `OS_TTS_CONCURRENCY = 2`）。选择云端模式（`cloud`）支持标准 OpenAI 兼容 `/audio/speech` 接口以及 **Fish Audio 原生 `/v1/tts` 协议**（当 Base URL 主机为 `api.fish.audio` 时自动适配）；选择系统模式（`os`）或自动回退模式（`auto`）会调用宿主 OS 语音引擎（macOS `say`、Linux `espeak-ng`/`espeak`/`pico2wave`、Windows PowerShell `System.Speech`）。
+- **语音播报 WAV 导出与实时逐句朗读**：无外部 FFmpeg 依赖，支持分段并发合成（云端 `CLOUD_TTS_CONCURRENCY = 4` / 系统 `OS_TTS_CONCURRENCY = 2`）。`tts_mode` 支持 **`auto` / `cloud` / `local` / `os`** 四种模式：
+  - **`auto`（默认）**按 **`Cloud -> Local (NeuTTS Mini 1) -> Os`** 顺序自动回退：已配置云端 Key 时优先云端 TTS；否则若本地 NeuTTS Mini 1 资产已就绪则自动使用本地神经语音；最后回退至宿主 OS 语音引擎（macOS `say`、Linux `espeak-ng`/`espeak`/`pico2wave`、Windows PowerShell `System.Speech`）。
+  - **`cloud`** 强制走云端 TTS，PR #306 已通过 `tts_cloud_provider` 将云端提供商显式拆分为 **OpenAI 兼容（`openai_compat`）** 与 **Fish Audio 原生（`fish_audio`）**（如需使用 Fish Audio 的 `/compat/v1` OpenAI 兼容端点，选择 `openai_compat` 并填写 `https://api.fish.audio/compat/v1` 即可）。
+  - **`local`** 强制调用本地零遥测神经语音 **NeuTTS Mini 1**（资产未就绪时明确报错并引导下载，详见 [`local-asr-and-tts.md`](local-asr-and-tts.md)）。
+  - **`os`** 始终使用宿主 OS 语音引擎。
 - **播客离线缓存、64 KiB 流式 Range 与云端 ASR**：音频保存在 `app_cache_dir/podcast-cache/`，通过桌面端独立回环媒体服务（`LocalMediaServerHandle` + `AsyncFileRangeBody` 64 KiB 异步流式分块）提供 O(1) 堆内存的 HTTP Range 拖拽播放支持；桌面 `PlayerBar` 支持音量/静音持久化与 `0.5x`–`2.5x` 播放倍速控制；云端 ASR 切片上传受 `MAX_CLOUD_CHUNK_BYTES`（`20 MiB`）与有界并发信号量（`tokio::sync::Semaphore`）护栏保护。
 
 ---
@@ -37,12 +43,14 @@ flowchart TB
         SAVE --> SMTP["内置 SMTP 邮件（briefing_smtp）<br/>rustls TLS + AUTH PLAIN · 15s 超时<br/>RFC 2046 multipart/alternative（text/plain + text/html）<br/>RFC 2047 UTF-8 Base64 主题编码 · 严格脱敏错误日志"]
     end
 
-    subgraph Audio["纯 Rust 分段并发语音简报与实时朗读（briefing_audio.rs）"]
+    subgraph Audio["纯 Rust 分段并发语音简报与实时朗读（briefing_audio.rs + local_tts.rs）"]
         MD["已保存简报 / 文章逐句片段"] --> PARSE["parse_briefing_sections / synthesize_tts_speech<br/>清理 Markdown 语法为自然口语段落"]
-        PARSE --> TTS{"tts_mode 路由 + JoinSet/Semaphore 并发<br/>Auto / Cloud / Os"}
-        TTS -->|"Cloud / Auto(有 Key)"| CTTS["CLOUD_TTS_CONCURRENCY = 4<br/>OpenAI /audio/speech 或 Fish Audio /v1/tts<br/>错误脱敏截断（200 字）与重试恢复"]
-        TTS -->|"Os / Auto(无 Key)"| OSTTS["OS_TTS_CONCURRENCY = 2<br/>宿主 OS 语音子进程并行合成"]
+        PARSE --> TTS{"tts_mode 路由（Auto / Cloud / Local / Os）<br/>Auto 顺序：Cloud -> Local -> Os"}
+        TTS -->|"Cloud / Auto(有 Key)"| CTTS["CLOUD_TTS_CONCURRENCY = 4 · 专用 Cloud TTS HTTP 客户端<br/>tts_cloud_provider：openai_compat(/audio/speech) 或 fish_audio(/v1/tts)<br/>结构化错误链与脱敏截断（200 字）"]
+        TTS -->|"Local / Auto(本地就绪)"| LTTS["NeuTTS Mini 1 本地神经语音（local_tts.rs）<br/>零遥测 neutts-v1 Sidecar · 24 kHz WAV · 22 套音色<br/>资产未就绪时 local 模式明确报错"]
+        TTS -->|"Os / Auto(兜底)"| OSTTS["OS_TTS_CONCURRENCY = 2<br/>宿主 OS 语音子进程并行合成"]
         CTTS --> STITCH["按原始段落顺序重采样至 22050 Hz 单声道 16-bit PCM<br/>节间停顿 850 ms · 标题停顿 350 ms"]
+        LTTS --> STITCH
         OSTTS --> STITCH
         STITCH --> WAV["输出 RIFF WAVE（含 LIST/INFO + cue/labl）<br/>或逐句音频缓冲直推前端朗读"]
     end
@@ -122,7 +130,7 @@ flowchart TB
 | **Slack**（`slack`） | `webhookUrl` | Block Kit 单块上限 **`SLACK_BLOCK_MAX_CHARS = 2900`** 字符分块组装 |
 | **Bark**（`bark`） | `barkServerUrl`（默认 `https://api.day.app`，支持自建）、`barkDeviceKey`、可选 `barkGroup` / `barkIcon` | 正文上限 **`BARK_MAX_BODY_CHARS = 3500`** 字符截断保护 |
 
-- **超时与密钥严格脱敏**：单次外发受 `RULE_WEBHOOK_TIMEOUT_SECS = 15s` 超时约束；所有日志与返回错误均经 **`redact_channel_secrets`** 清洗，自动将 Bot Token、签名 Secret、Bark Device Key 以及 Webhook URL 路径/查询中的敏感令牌脱敏，避免凭据泄露到诊断日志或前端提示中。
+- **超时、密钥严格脱敏与前端面板加固（PR #298）**：单次外发受 `RULE_WEBHOOK_TIMEOUT_SECS = 15s` 超时约束；所有日志与返回错误均经 **`redact_channel_secrets`** 清洗，自动将 Bot Token、签名 Secret、Bark Device Key 以及 Webhook URL 路径/查询中的敏感令牌脱敏，避免凭据泄露到诊断日志或前端提示中。PR #298 同时为 `src/components/BriefingChannelsPanel.tsx` 补全了中/日/英三语本地化文案、删除渠道时的撤销恢复保护及表单校验加固。
 
 ### 4.2 自定义 Webhook 外发
 
@@ -158,30 +166,38 @@ flowchart TB
 
 调用 `export_briefing_audio` 可将任意已保存简报导出为带章节标记的标准 `.wav` 音频文件，全程不依赖外部 FFmpeg。
 
-### 5.1 TTS 路由、Fish Audio 原生协议与实时逐句朗读
+### 5.1 TTS 路由、Cloud TTS 提供商拆分与实时逐句朗读
 
 | 设置键 | 可选值 / 说明 |
 | --- | --- |
-| `tts_mode` | `auto`（默认：有云端 API Key 时走云端 TTS，否则自动回退至宿主 OS 语音）\| `cloud`（强制云端，无 Key 时报错）\| `os`（始终使用本地 OS 语音） |
-| `tts_model` | 云端 TTS 模型名称（OpenAI 兼容默认 `tts-1`；Fish Audio 原生协议通过 HTTP `model` 请求头传递） |
-| `tts_voice` | 云端 TTS 音色名称（OpenAI 兼容默认 `alloy`；Fish Audio 原生协议映射为 `reference_id`） |
-| `ai_base_url` / TTS 专用 Key 与 Base URL | 若未单独配置 TTS Base URL 且当前 AI Provider 为 `openai`，自动复用 `ai_base_url` |
+| `tts_mode` | `auto`（默认：按 **`Cloud -> Local (NeuTTS Mini 1) -> Os`** 顺序回退）\| `cloud`（强制云端，无 Key 时报错）\| `local`（强制使用本地 NeuTTS Mini 1，资产未就绪时明确报错）\| `os`（始终使用宿主 OS 语音） |
+| `tts_cloud_provider` | PR #306 新增：`openai_compat`（默认，OpenAI 兼容接口）\| `fish_audio`（Fish Audio 原生协议）；未显式配置且旧 `tts_base_url` 指向 `api.fish.audio` 时自动迁移识别为 `fish_audio` |
+| `tts_api_key` / `tts_base_url` / `tts_model` / `tts_voice` | `openai_compat` 提供商专用凭据与参数（默认 `https://api.openai.com/v1`、`tts-1`、`alloy`；未单独填写 Key/URL 且当前 `ai_provider == "openai"` 时自动复用 `ai_api_key` / `ai_base_url`） |
+| `tts_fish_api_key` / `tts_fish_base_url` / `tts_fish_model` / `tts_fish_reference_id` | `fish_audio` 提供商专属凭据与参数（默认 `https://api.fish.audio/v1`、引擎模型头 `s1`，可选 `s1` / `speech-1.6` / `speech-1.5` 及可选声线 `reference_id`） |
 
-- **Fish Audio 原生 `/v1/tts` 协议自动识别**：当 TTS Base URL 主机为 `api.fish.audio`（且未显式指定 `/audio/speech` 路径）时，`build_cloud_tts_request_spec` 自动切换为 Fish Audio 原生协议，差异对比如下：
+- **Cloud TTS 提供商显式拆分与 `/compat/v1` 兼容规则（PR #305 / PR #306）**：
+  - **`openai_compat`（OpenAI 兼容接口）**：请求 `{base}/audio/speech`（若已以 `/audio/speech` 结尾则自动去重不再重复拼接），发送标准 OpenAI JSON 负载 `{ model, voice, input, response_format }`，模型列表拉取请求 `GET {base}/models`。若希望调用 Fish Audio 的 OpenAI 兼容网关（`https://api.fish.audio/compat/v1`），请选择 **`openai_compat`** 并填写该 Base URL，系统会准确请求 `/compat/v1/audio/speech` 而不会误发 `/tts` 触发 HTTP 404。
+  - **`fish_audio`（Fish Audio 原生协议）**：请求 `{base}/v1/tts`（若 Base URL 已含路径段则 `{base}/tts`），通过 HTTP 请求头 `model` 传递引擎版本（`FISH_AUDIO_DEFAULT_MODEL = "s1"`，内置选项 `s1` / `speech-1.6` / `speech-1.5`），JSON 负载为 `{ text, format, reference_id? }`；音色与模型列表拉取请求 `GET {base}/model?page_size=30&sort_by=task_count`。
+  - **旧配置无缝迁移**：升级后若用户尚未保存 `tts_cloud_provider` 且旧 `tts_base_url` 主机为 `api.fish.audio`，后端与设置面板自动按 `fish_audio` 迁移旧字段（同时自动过滤旧 `/compat` URL、OpenAI 预设模型 `tts-1`/`tts-1-hd`/`gpt-4o-mini-tts` 及 OpenAI 预设音色，防止串用）。
 
-| 维度 | OpenAI 兼容接口（默认） | Fish Audio 原生协议（`api.fish.audio`） |
+| 维度 | `openai_compat`（OpenAI 兼容，默认） | `fish_audio`（Fish Audio 原生协议） |
 | --- | --- | --- |
-| 请求端点 | `<base>/audio/speech` | `<base>/v1/tts`（若已含路径则 `<base>/tts`） |
-| 模型传递方式 | JSON Body 字段 `model`（默认 `tts-1`） | HTTP 请求头 `model`（可选） |
+| 合成请求端点 | `<base>/audio/speech`（自动去重尾部 `/audio/speech`） | `<base>/v1/tts`（已含路径时为 `<base>/tts`） |
+| 模型 / 音色发现端点 | `GET <base>/models` | `GET <base>/model?page_size=30&sort_by=task_count` |
+| 模型传递方式 | JSON Body 字段 `model`（默认 `tts-1`） | HTTP 请求头 `model`（默认 `s1`） |
 | 音色 / 参考声线 | JSON Body 字段 `voice`（默认 `alloy`） | JSON Body 字段 `reference_id`（非空时附带） |
 | 文本与输出格式 | `input` + `response_format` | `text` + `format` |
 
+- **专用 Cloud TTS HTTP 客户端与结构化错误链（PR #306）**：`build_cloud_tts_client` 使用独立的 `reqwest::Client`（`rustls` + 操作系统根证书、禁用 Cookie Jar、最多跟随 10 次 HTTP 重定向 `Policy::limited(10)`、连接超时 `15s`、合成超时下限 `CLOUD_TTS_SYNTH_TIMEOUT_SECS = 120s`、模型列表超时 `30s`，遵循全局 `net_proxy` 与 `net_timeout_sec` 设置），在 TUN/Fake-IP 代理、VPN 与局域网反向代理环境下更稳定；传输层报错经 `format_reqwest_error_chain` 输出结构化分类（如 `[connect]`、`[timeout]`）与完整原因链。
 - **分段并发 TTS 合成（PR #288）**：导出完整简报 WAV 时，`briefing_audio.rs` 通过 `tokio::task::JoinSet` 与 `tokio::sync::Semaphore` 并行合成各个口语段落并按原章节索引有序拼接，大幅缩短长简报导出耗时：
   - 云端 TTS 并发上限：**`CLOUD_TTS_CONCURRENCY = 4`**；
-  - 宿主 OS 语音子进程并发上限：**`OS_TTS_CONCURRENCY = 2`**。
-- **实时逐句朗读 IPC 命令**：阅读器文章朗读（Cloud TTS）通过两项 Tauri 命令与后端协同：
-  - `get_tts_engine_status`：查询当前解析后的 TTS 模式、云端是否已就绪及可用状态；
-  - `synthesize_tts_speech`：按句子/段落请求云端合成单段音频并返回字节流供前端顺序排队播放。
+  - 宿主 OS 语音子进程并发上限：**`OS_TTS_CONCURRENCY = 2`**；
+  - 本地神经语音（`local`）按单句/分段预算在本地 NeuTTS Mini 1 引擎上顺序合成（详见 [`docs/guides/local-asr-and-tts.md`](local-asr-and-tts.md)）。
+- **实时逐句朗读与模型拉取 IPC 命令**：阅读器文章朗读与设置页模型发现通过三项 Tauri 命令与后端协同：
+  - `get_tts_engine_status`：查询当前解析后的 `tts_mode`、云端/本地是否就绪（`useCloud` / `useLocal` / `missingCloudKey` / `missingLocalAssets`）及生效模型/音色；
+  - `synthesize_tts_speech`：按句子/段落请求合成单段音频并返回字节流供前端顺序排队播放；
+  - `fetch_cloud_tts_models`（PR #306）：根据当前或草稿提供商配置实时拉取云端可用模型与 Fish Audio 声线列表。
+- **设置面板结构重构（PR #304 / PR #306）**：`src/components/AiSettingsSection.tsx` 与 `src/components/SettingsDialog.tsx` 已将语音与转写配置重组为清晰的分区结构，集中托管 Cloud TTS（`openai_compat` / `fish_audio` 切换与一键拉取模型）、本地神经 TTS（`LocalTtsSettingsPanel.tsx`）以及本地播客 ASR（`TinyAsrSettingsPanel.tsx`）；端侧离线配置步骤请参阅 [`docs/guides/local-asr-and-tts.md`](local-asr-and-tts.md)。
 - **云端 TTS 错误脱敏与重试恢复**：上游返回错误时，`briefing_audio.rs` 对错误响应进行脱敏并截断至 `MAX_CLOUD_TTS_ERROR_CHARS = 200` 字符（防止泄露敏感头或超长 HTML 错误页），前端朗读队列支持在瞬态网络失败后平滑重试恢复而不丢弃当前阅读进度。
 
 ### 5.2 音频参数与 RIFF 章节标记
@@ -205,10 +221,11 @@ flowchart TB
   - 每次下载完成后检查已完成缓存总大小；若超出配额，`evict_podcast_cache_if_needed` 自动淘汰旧单集（**优先淘汰已听完/已读的单集，其次按 `last_accessed_at` 最久未使用顺序淘汰**），同时保护当前正在操作的目标单集不被误删。
 - **进度与取消**：下载过程每 `200 ms` 节流回报进度，支持随时取消并清理 `.part` 残片。
 - **64 KiB 异步流式 HTTP Range 响应（PR #289，`src-tauri/src/web_server.rs`）**：无论是桌面端独立回环媒体服务（`LocalMediaServerHandle`）还是局域网移动 PWA 服务，读取本地缓存播客文件均采用自定义 `hyper::body::Body` 实现 **`AsyncFileRangeBody`**（`RespBody::FileStream`），以固定 **`AUDIO_STREAM_CHUNK_BYTES = 64 * 1024`（64 KiB）** 分块从已定位的 `tokio::fs::File` 流式输出。无论播客文件体积多大或客户端发起开放式 `Range: bytes=0-` 请求，服务端堆内存占用恒定为 **O(1)**，连接断开丢弃 Body 时立即释放文件句柄与 64 KiB 缓冲区。
-- **`PlayerBar` 倍速与音量/静音持久化控制（PR #287，`src/player.ts`、`src/components/PlayerBar.tsx`）**：
+- **`PlayerBar` 倍速、OS 朗读滑块防抖与音量/静音持久化控制（PR #287 / PR #297，`src/player.ts`、`src/components/PlayerBar.tsx`）**：
   - **播放倍速（`0.5x`–`2.5x`）**：支持预设档位 `PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5]` 以及 `0.05` 步进微调（`MIN_PLAYBACK_RATE = 0.5`、`MAX_PLAYBACK_RATE = 2.5`、`PLAYBACK_RATE_STEP = 0.05`），持久化至 `localStorage` 键 **`player.rate`**；
-  - **音量调节与静音切换**：输出音量范围 `[0, 1]`（默认 `1`，静音恢复兜底 `FALLBACK_UNMUTE_VOLUME = 0.7`），分别持久化于 **`player.volume`** 与 **`player.muted`**，且在播客 `<audio>` 与云端 TTS 音频元素之间实时保持同步（切换音轨或加载新音频源时自动重新应用 `defaultPlaybackRate`、`playbackRate`、`volume` 与 `muted`）。
-- **播客云端 ASR 有界并发分片上传（`crates/papr-core/src/podcast_asr.rs`）**：当长播客使用云端 ASR（豆包、硅基流动、Groq、OpenAI 等）转写时，音频先按单分片上限 **`MAX_CLOUD_CHUNK_BYTES = 20 * 1024 * 1024`（20 MiB）** 切分校验，再通过 **`tokio::sync::Semaphore`** 限制最大并发上传槽位数，既加速长单集转写，又防止瞬间打满上游速率限制或触发单文件体积超限错误。
+  - **OS Web Speech 朗读倍速滑块 `150ms` 防抖（PR #297）**：在活跃的浏览器/系统 Web Speech 朗读期间拖拽倍速滑块时，`PlayerBar.tsx` 采用 **`150ms`** 防抖延迟重启当前句子朗读，避免连续拖动导致语音反复卡顿重启；而点击预设倍速按钮或 `+`/`-` 步进调节仍保持即时生效；
+  - **音量调节与静音切换**：输出音量范围 `[0, 1]`（默认 `1`，静音恢复兜底 `FALLBACK_UNMUTE_VOLUME = 0.7`），分别持久化于 **`player.volume`** 与 **`player.muted`**，且在播客 `<audio>` 与云端/本地 TTS 音频元素之间实时保持同步（切换音轨或加载新音频源时自动重新应用 `defaultPlaybackRate`、`playbackRate`、`volume` 与 `muted`）。
+- **播客端侧离线 ASR 与云端有界并发分片上传（`crates/papr-core/src/podcast_asr.rs`）**：无官方字幕时，默认可在桌面端通过进程内 **TinyASR** 或本地 Whisper 完成离线转写（完整设置与资产包管理见 [`docs/guides/local-asr-and-tts.md`](local-asr-and-tts.md)）；选择云端 ASR（豆包、硅基流动、Groq、OpenAI 等）时，音频先按单分片上限 **`MAX_CLOUD_CHUNK_BYTES = 20 * 1024 * 1024`（20 MiB）** 切分校验，再通过 **`tokio::sync::Semaphore`** 限制最大并发上传槽位数，既加速长单集转写，又防止瞬间打满上游速率限制或触发单文件体积超限错误。
 
 ---
 
@@ -221,7 +238,8 @@ flowchart TB
 | `SMTP email delivery is disabled in Settings` | 计划填写了收件人，但全局 `briefing_smtp` 未开启 | 在设置页启用 SMTP 邮件外发并先执行「测试发信」验证 |
 | `SMTP ... rejected (code 535)` 或超时 `15s` | SMTP 账号密码/应用专用密码错误、端口不支持 TLS 或网络受阻 | 为 Gmail/QQ/163/Fastmail 等生成专用应用密码；确认主机名与 TLS 端口正确 |
 | 定时简报桌面通知提示「AI 响应中断」或「空摘要」 | 上游流式连接中途断开（`aiIncompleteResponse`）或模型返回空内容（`aiEmptyResponse`） | 检查模型上下文/输出上限与网络稳定性，在简报视图点击失败记录的「重试（`briefing_retry_run`）」 |
-| 语音简报导出或文章朗读在 `cloud` 模式下失败 | 未配置云端 TTS API Key、Fish Audio `reference_id` 无效或接口不兼容 `/audio/speech` / `/v1/tts` | 检查 `get_tts_engine_status` 返回状态与 Base URL（Fish Audio 填写 `https://api.fish.audio` 或 `https://api.fish.audio/v1` 即可自动走原生 `/v1/tts`），或将 `tts_mode` 切换为 `auto` / `os` |
+| 语音简报导出或文章朗读在 `cloud` 模式下失败 | 未配置对应提供商 API Key、`tts_cloud_provider` 选择与 Base URL 不匹配（如在 `fish_audio` 下填写了 `/compat/v1`）、`reference_id` 无效或网络代理不通 | 在「设置 → AI → 语音朗读」核对 `tts_cloud_provider`：原生 Fish Audio 选 `fish_audio`（默认 `https://api.fish.audio/v1`），Fish Audio `/compat/v1` 或其他 OpenAI 兼容网关选 `openai_compat`；可点击拉取模型（`fetch_cloud_tts_models`）验证连通性与结构化错误链，或将 `tts_mode` 切换为 `auto` / `local` / `os` |
+| `tts_mode = local` 提示本地语音资产未就绪 | NeuTTS Mini 1 运行时 Sidecar 或 GGUF 模型权重尚未下载，或选择了日语声线但缺少 `ja_dict` | 参阅 [`docs/guides/local-asr-and-tts.md`](local-asr-and-tts.md)，在设置面板下载 Sidecar、权重（或指定离线模型目录）及可选日语词典 |
 | 云端播客 ASR 报分片超限或上游限流 | 单个音频切片超过 `MAX_CLOUD_CHUNK_BYTES`（`20 MiB`）或服务商并发配额较低 | 保持默认切片设置并重试；如使用免费/低配额云端密钥，可切换至本地端侧离线 ASR 避免限流 |
 | Linux 下 `os` 模式无法合成语音 | 宿主缺少 `espeak-ng`、`espeak` 或 `pico2wave` | 通过系统包管理器安装 `espeak-ng` 后重试 |
 | 离线播客下载后被自动清理 | 总缓存体积超过 `podcast_cache_quota_mb`（默认 `2048 MiB`） | 在播客设置中调大 `podcast_cache_quota_mb` 配额 |

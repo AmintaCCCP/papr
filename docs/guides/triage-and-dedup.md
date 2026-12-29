@@ -1,7 +1,7 @@
 # AI 过滤、读者画像标准与去重摘要指南（Triage & Dedup）
 
-本指南覆盖 Papr 的两大信息降噪与聚合子系统：
-1. **四层 AI 过滤标准、读者画像生成与低分自适应复投**（`crates/papr-core/src/triage.rs`、`src-tauri/src/triage_criteria_commands.rs`、`src/components/TriageCriteriaDialog.tsx`）
+本指南覆盖 Papr 的两大信息降噪与聚合子系统（同步基准提交 `941a59f`）：
+1. **四层 AI 过滤标准、读者画像生成、低分自适应复投与分诊抽屉筛选**（`crates/papr-core/src/triage.rs`、`src-tauri/src/triage_criteria_commands.rs`、`src/components/TriageCriteriaDialog.tsx`、`src/components/TriageDrawer.tsx`、`src/lib/triageDrawerFilter.ts`）
 2. **两阶段 AI 语义去重、Stage 2 恢复重试与摘要保留清理**（`crates/papr-core/src/dedup.rs`、`src-tauri/src/dedup_runner.rs`、`src-tauri/src/commands.rs`）
 
 ---
@@ -80,7 +80,14 @@ flowchart TB
 - **投票次数护栏**：`max_extra_votes` 限制在 `1..=2`（总投票数上限 **`MAX_TOTAL_REVOTE_VOTES = 3`**），至少累计 **`MIN_VOTES_FOR_LOW = 2`** 票确认低分才最终落入低分队列。
 - **成本与精度平衡**：仅对落在低分及边界区间内的少量文章追加复投，高分和明确中间分文章一次通过，兼顾召回安全性与 Token 成本。
 
-### 3.4 相关 IPC 命令
+### 3.4 低相关分诊抽屉筛选（PR #299，`TriageDrawer.tsx`、`triageDrawerFilter.ts`）
+
+当低相关待审队列（`TriageDrawer`）中积累较多文章时，无需逐条翻找，可直接通过抽屉顶部的多维筛选栏快速定位需要「挽救（Rescue）」的内容：
+
+- **三维度交集筛选（`filterTriageRows`）**：支持按**关键词**（不区分大小写同时匹配文章标题、订阅源名称、AI 分诊理由 `triageReason` 与 AI 标签）、**订阅源（`feedId`）**与 **AI 标签（`tag`）**执行实时交集筛选；
+- **动态分面计数（`TriageDrawerFacets`）**：自动统计当前低分队列中各订阅源与 AI 标签的命中条数并生成快速筛选芯片，支持一键清空全部筛选条件（`EMPTY_TRIAGE_FILTER`），且批量挽救/标已读操作与当前筛选上下文安全协同。
+
+### 3.5 相关 IPC 命令
 
 | 命令 | 说明 |
 | --- | --- |
@@ -136,6 +143,7 @@ flowchart TB
 | 过滤打分结果感觉与个人偏好偏差较大 | 尚未填写读者画像，或某高频订阅源风格特殊 | 打开「AI 过滤标准」弹窗，先点击**一键生成读者画像草稿**，再在 `folders` / `feeds` 标签页为特定源补充覆盖规则，并用 `triage_criteria_preview_prompt` 确认最终 Prompt |
 | 优质文章偶尔被误打低分 | 单次模型采样波动 | 在「低分自适应复投（`revote`）」标签页确认复投已启用，适当调大边界容差（默认 `1.0`，最大 `3.0`）或追加复投次数（`1..=2`），并对误判文章点「挽救」 |
 | 过滤中途停止，提示预算已暂停 | 触发每日或月度 AI 预算上限 | 查看 AI 设置中的预算额度，或在 CLI 执行 `papr ai usage --json` 检查当日消耗；待次日重置或调高预算后重新运行 |
+| 低分待审抽屉文章太多，难以快速找到想挽救的文章 | 近期多个高频源同时产生大量低分条目 | 在 `TriageDrawer` 顶部使用关键词、订阅源或 AI 标签筛选芯片（PR #299）快速缩小范围后一键挽救或清理 |
 | 去重 Stage 2 报 `aiDedupIncomplete` | 单簇内容过多或模型 `max_tokens` 偏小，紧凑重试 1 次后仍被截断 | 在 AI 路由中为去重摘要任务分配上下文/输出上限更宽裕的模型，或适当缩小去重时间窗口与单批候选数 |
 | 去重提示 `HTTP 429` 限流熔断并跳过剩余簇 | 免费层/账号额度耗尽（`QuotaExhausted`）或连续 4 次触发瞬时 RPM 限流触发 `DedupRateLimitCoordinator` 熔断 | 稍后重试、调小单批候选数，或在 AI 设置中切换至限流更宽松的模型/供应商或本地 Ollama |
 | 去重摘要清理后部分旧摘要依然存在 | 这些摘要已被收藏、加入稍后读或包含划线批注 | 属于预期保护行为；如需强制移除，请在界面对该条目执行单条删除（`dedup_delete_digest`） |

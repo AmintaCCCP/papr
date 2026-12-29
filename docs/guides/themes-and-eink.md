@@ -1,11 +1,12 @@
 # 精选阅读主题、E-Ink 墨水屏与反射式液晶模式指南（Themes, E-Ink & Reflective LCD）
 
-本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制、300 PPI Carta 墨水屏阅读模式、反射式液晶模式（Reflective LCD）、自定义 CSS 与排版无障碍能力：
+本指南覆盖 Papr 的视觉主题系统、macOS 原生窗口背景防闪烁机制、300 PPI Carta 墨水屏阅读模式、反射式液晶模式（Reflective LCD）、阅读器排版预设、脚注预览、自定义 CSS 与排版无障碍能力（同步基准提交 `941a59f`）：
 1. **三套经典主题与五套精选阅读主题（Curated Themes）**（`src/themes.ts`、`src/themePresets.css`）
 2. **macOS 原生窗口背板同步（`set_native_backing`）**（`src-tauri/src/backing.rs`）
 3. **E-Ink 墨水屏光学仿真模式与悬浮控制面板**（`src/einkMode.ts`、`src/einkMode.css`、`src/components/EinkControlPopover.tsx`）
 4. **反射式液晶模式（Reflective LCD）与双模式双向互斥**（`src/reflectiveLcd.ts`、`src/components/ReflectiveLcdOverlay.tsx`、`src/components/CommandPalette.tsx`）
-5. **自定义 CSS 安全注入与字体选择器无障碍加固**（`src/store.ts`、`src/App.tsx`、`src/components/CustomFontPicker.tsx`）
+5. **阅读器排版预设、侧边栏筛选折叠、脚注悬浮预览与剩余阅读时长**（`src/components/ReaderTypographyPopover.tsx`、`src/lib/readerTypographyPresets.ts`、`src/components/Sidebar.tsx`、`src/components/ReaderFootnotePopover.tsx`、`src/lib/readerFootnote.ts`）
+6. **自定义 CSS 安全注入与字体选择器无障碍加固**（`src/store.ts`、`src/App.tsx`、`src/components/CustomFontPicker.tsx`）
 
 ---
 
@@ -111,6 +112,7 @@ DEFAULT_EINK_STATE = {
 - **前光亮度与色温滑块（`0..100`）**：实时驱动 `computeEinkOpticalVars` 无卡顿预览；
 - **哑光单色配图（Monochrome Images）**：开启后将文章插图转为柔和单色纸面反差；在 `EinkControlPopover.tsx` 中，**当 E-Ink 尚未开启时点击 `monoImages` 开关会自动开启 E-Ink 模式**（`if (!enabled) setEnabled(true)`），同时 `data-eink-mono-images` 与 `monoImages` 状态保持严格联动，关闭 E-Ink 模式或取消勾选时立即恢复原彩（PR #231）；
 - **全工作区样式覆盖（PR #231）**：`src/einkMode.css` 在开启 `data-eink="on"` 后除正文阅读器外，同步完整覆盖 **AI 简报（`.briefing-view`）、高亮库（`.highlights-pane`）、欢迎页（`.welcome-canvas`）与 AI 聊天（`.ai-chat`）** 等区域，确保跨视图切换保持一致的电子纸质感；
+- **护眼模式与显示模式精雕（PR #297，`EinkControlPopover.tsx`）**：优化了 `EinkControlPopover` 中 E-Ink 与反射式液晶模式的分组布局、状态反馈与桌面端面板交互细节，使快速切换环境光预设与单色配图更加顺手。
 - **重置（Reset）**：一键恢复至 `DEFAULT_EINK_STATE` 推荐值。
 
 ---
@@ -146,7 +148,20 @@ DEFAULT_EINK_STATE = {
 
 ---
 
-## 6. 自定义 CSS 注入与排版无障碍加固
+## 6. 阅读器排版预设、侧边栏筛选折叠、脚注悬浮预览与剩余阅读时长
+
+- **阅读器排版预设（PR #294，`ReaderTypographyPopover.tsx`、`readerTypographyPresets.ts`）**：
+  - 支持在阅读器排版浮层中一键切换内置排版预设，或将当前字族（`readerFont` / `readerCustomFont`）、字号、行高、栏宽、段间距、字距与对齐方式保存为自定义预设；
+  - 自定义预设持久化于 `localStorage` 键 **`papr:reader-typography-presets:v1`**（`READER_TYPOGRAPHY_PRESETS_STORAGE_KEY`），最多支持保存 **`MAX_CUSTOM_TYPOGRAPHY_PRESETS = 5`** 套个人预设并支持随时删除与命名管理。
+- **侧边栏筛选与文件夹折叠控制（PR #294，`Sidebar.tsx`）**：
+  - 侧边栏支持实时按关键词筛选订阅源与文件夹树，并提供一键折叠/展开分组控制，在订阅源数量庞大时保持干净聚焦的导航层级。
+- **阅读器脚注悬浮预览弹窗与剩余阅读时长（PR #299，`ReaderFootnotePopover.tsx`、`readerFootnote.ts`）**：
+  - 点击或聚焦文章正文中的学术/长文脚注锚点（支持 `#fn*`、`#footnote*`、`#note*`、`#endnote*`、`#ref*`、`#user-content-fn*` 及常见脚注类名）时，无需跳离当前阅读位置即可在原位弹出 **`ReaderFootnotePopover`** 预览富文本脚注（保留行内代码、强调与安全链接，自动剔除返回箭头 `↩`），并支持跳转至文末原脚注位置或按 `Esc` 关闭；
+  - 阅读器顶部同步展示随滚动进度动态更新的**剩余阅读时长**，帮助读者在长文阅读中直观把握节奏。
+
+---
+
+## 7. 自定义 CSS 注入与排版无障碍加固
 
 - **自定义 CSS 实时注入（PR #236）**：在「设置 → 外观」中可编写或导入 `.css` 文件，持久化于 `customCss` / `customCssEnabled` 键下，并通过 `<style id="papr-custom-css">` 动态注入页面。输入受 **`CUSTOM_CSS_MAX_BYTES = 262_144`（256 KiB UTF-8）** 体积上限与 `sanitizeCustomCss` NUL 字符（`\0`）净化保护；若误写样式导致界面异常，可在 URL 附加 **`?safeCss=1`** 绕过注入恢复设置。完整规则与排障见 [`docs/guides/shortcuts-and-translation.md`](shortcuts-and-translation.md)。
 - **系统字体选择器与无障碍门禁（PR #238 / PR #241）**：桌面端本机系统字体选择器 `CustomFontPicker` 补全了完整的 ARIA `combobox` / `listbox` 语义属性与键盘上下导航、回车选择及 Esc 关闭交互；同时前端 CI 已强制接入 `pnpm check:tokens` 与 `pnpm check:a11y-labels` 门禁，确保主题色板对比度、表单控件可访问名称与键盘可访问灯箱查看器持续合规。
@@ -155,7 +170,7 @@ DEFAULT_EINK_STATE = {
 
 ---
 
-## 7. 常见故障排查
+## 8. 常见故障排查
 
 | 症状 | 常见原因 | 排查与解决方法 |
 | --- | --- | --- |
