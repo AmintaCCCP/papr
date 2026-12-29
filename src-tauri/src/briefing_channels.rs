@@ -1260,7 +1260,8 @@ mod tests {
             bark_icon: String::new(),
         };
 
-        let client = Client::new();
+        // Loopback must not go through the machine's HTTP proxy.
+        let client = Client::builder().no_proxy().build().unwrap();
         let test_res = test_im_channel(&client, &ch).await;
         assert!(test_res.ok, "expected ok, got {:?}", test_res.error);
         assert_eq!(test_res.status_code, Some(200));
