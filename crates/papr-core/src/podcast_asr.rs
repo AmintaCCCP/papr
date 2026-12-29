@@ -428,7 +428,7 @@ pub fn save_asr_config(
     Ok(load_asr_config(conn))
 }
 
-/// Status of the local Qwen3-ASR 0.6B model and CrispASR runtime binary.
+/// Status of the local Qwen3-ASR 0.6B model, CrispASR runtime binary, and active local engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodcastAsrStatus {
@@ -440,6 +440,12 @@ pub struct PodcastAsrStatus {
     pub binary_installed: bool,
     pub platform_supported: bool,
     pub ffmpeg_available: bool,
+    /// Active local ASR engine persisted in settings (`"qwen3"` or `"tinyasr"`).
+    #[serde(default = "default_local_engine")]
+    pub active_local_engine: String,
+    /// Whether embedded TinyASR has Silero VAD and a language pack matching the active language.
+    #[serde(default)]
+    pub tinyasr_ready: bool,
 }
 
 /// Live progress event emitted during model/binary downloads and episode ASR.
@@ -633,6 +639,15 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 
 /// Inspect local Qwen3-ASR 0.6B model & CrispASR binary install status.
 pub fn inspect_asr_status(models_dir: &Path) -> PodcastAsrStatus {
+    inspect_asr_status_for_config(models_dir, &PodcastAsrConfig::default())
+}
+
+/// Inspect local ASR install status taking the persisted [`PodcastAsrConfig`]
+/// into account (reporting `active_local_engine` and `tinyasr_ready`).
+pub fn inspect_asr_status_for_config(
+    models_dir: &Path,
+    cfg: &PodcastAsrConfig,
+) -> PodcastAsrStatus {
     let model_path = local_model_path(models_dir);
     let model_installed = is_valid_gguf_file(&model_path, QWEN3_MIN_BYTES);
     let model_size_bytes = if model_installed {
@@ -641,6 +656,13 @@ pub fn inspect_asr_status(models_dir: &Path) -> PodcastAsrStatus {
         0
     };
     let binary_installed = find_crispasr(models_dir).is_some();
+    let active_local_engine = if cfg.local_engine.trim().eq_ignore_ascii_case("tinyasr") {
+        "tinyasr".to_string()
+    } else {
+        "qwen3".to_string()
+    };
+    let tinyasr_ready = tinyasr::has_vad_model(models_dir)
+        && tinyasr::has_language_model_for(models_dir, &cfg.language);
     PodcastAsrStatus {
         model_id: QWEN3_ASR_MODEL_ID.to_string(),
         model_file: QWEN3_ASR_FILE.to_string(),
@@ -650,6 +672,8 @@ pub fn inspect_asr_status(models_dir: &Path) -> PodcastAsrStatus {
         binary_installed,
         platform_supported: crispasr_asset().is_some(),
         ffmpeg_available: find_ffmpeg().is_some(),
+        active_local_engine,
+        tinyasr_ready,
     }
 }
 
@@ -4413,5 +4437,93 @@ mod tests {
         assert_eq!(r_utf8.text().await.unwrap(), "utf8-ok");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn save_asr_config_tinyasr_persists_reflects_in_status_and_dispatches_to_tinyasr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("asr_tinyasr.db")).unwrap();
+        let models_dir = tmp.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let saved = save_asr_config(
+            &conn,
+            &PodcastAsrConfigInput {
+                mode: "local".to_string(),
+                local_engine: Some("tinyasr".to_string()),
+                language: "zh".to_string(),
+                cloud_provider: "doubao".to_string(),
+                cloud_base_url: String::new(),
+                cloud_model: String::new(),
+                cloud_api_key: None,
+            },
+        )
+        .expect("save_asr_config should succeed");
+        assert_eq!(saved.mode, "local");
+        assert_eq!(saved.local_engine, "tinyasr");
+        assert_eq!(saved.language, "zh");
+
+        // Reload directly from SQLite to confirm persistence.
+        let loaded = load_asr_config(&conn);
+        assert_eq!(loaded.local_engine, "tinyasr");
+        assert_eq!(loaded.language, "zh");
+
+        // inspect_asr_status_for_config reflects TinyASR as active and not yet ready.
+        let status_missing = inspect_asr_status_for_config(&models_dir, &loaded);
+        assert_eq!(status_missing.active_local_engine, "tinyasr");
+        assert!(!status_missing.tinyasr_ready);
+
+        // transcribe_audio_url must dispatch to TinyASR (failing on missing silero_vad.onnx,
+        // NOT attempting Qwen3/CrispASR download or binary lookup).
+        let client = build_asr_download_client("none");
+        let cancel = Arc::new(CancelSignal::new());
+        let err = transcribe_audio_url(
+            &client,
+            &models_dir,
+            "https://example.com/episode.mp3",
+            &loaded,
+            "run-tinyasr-dispatch-1",
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .await
+        .expect_err("should fail with TinyASR missing VAD error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TinyASR VAD model (silero_vad.onnx)"),
+            "expected TinyASR dispatch error, got: {msg}"
+        );
+
+        // Install VAD only -> must fail on missing TinyASR language pack for 'zh'.
+        let tiny_dir = tinyasr::tinyasr_models_dir(&models_dir);
+        std::fs::create_dir_all(&tiny_dir).unwrap();
+        std::fs::write(tiny_dir.join("silero_vad.onnx"), b"vad-stub").unwrap();
+        let status_vad_only = inspect_asr_status_for_config(&models_dir, &loaded);
+        assert_eq!(status_vad_only.active_local_engine, "tinyasr");
+        assert!(!status_vad_only.tinyasr_ready);
+
+        let err_lang = transcribe_audio_url(
+            &client,
+            &models_dir,
+            "https://example.com/episode.mp3",
+            &loaded,
+            "run-tinyasr-dispatch-2",
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .await
+        .expect_err("should fail with TinyASR missing language pack error");
+        assert!(
+            err_lang
+                .to_string()
+                .contains("TinyASR language model pack is not installed for 'zh'"),
+            "unexpected error: {err_lang}"
+        );
+
+        // Install zh.tzf -> inspect_asr_status_for_config reports tinyasr_ready = true.
+        std::fs::write(tiny_dir.join("zh.tzf"), b"zh-stub").unwrap();
+        let status_ready = inspect_asr_status_for_config(&models_dir, &loaded);
+        assert_eq!(status_ready.active_local_engine, "tinyasr");
+        assert!(status_ready.tinyasr_ready);
     }
 }

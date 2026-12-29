@@ -1483,6 +1483,8 @@ export interface McpHttpServerStatus {
 
 export type PodcastAsrMode = "local" | "cloud";
 
+export type PodcastAsrLocalEngine = "qwen3" | "tinyasr";
+
 export type PodcastAsrCloudProvider =
   "doubao" | "siliconflow" | "groq" | "openai" | "custom";
 
@@ -1498,6 +1500,7 @@ export type PodcastAsrStage =
 
 export interface PodcastAsrConfig {
   mode: PodcastAsrMode;
+  localEngine?: PodcastAsrLocalEngine;
   language: string;
   cloudProvider: PodcastAsrCloudProvider;
   cloudBaseUrl: string;
@@ -1507,6 +1510,7 @@ export interface PodcastAsrConfig {
 
 export interface PodcastAsrConfigInput {
   mode: PodcastAsrMode;
+  localEngine?: PodcastAsrLocalEngine;
   language: string;
   cloudProvider: PodcastAsrCloudProvider;
   cloudBaseUrl: string;
@@ -1523,6 +1527,8 @@ export interface PodcastAsrStatus {
   binaryInstalled: boolean;
   platformSupported: boolean;
   ffmpegAvailable: boolean;
+  activeLocalEngine?: PodcastAsrLocalEngine;
+  tinyasrReady?: boolean;
 }
 
 export interface PodcastAsrProgressEvent {

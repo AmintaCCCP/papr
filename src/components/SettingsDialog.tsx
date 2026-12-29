@@ -2028,6 +2028,7 @@ function PodcastSection() {
     setCloudKeyDirty(false);
     setPref({
       podcastAsrMode: asrConfig.mode,
+      podcastAsrLocalEngine: asrConfig.localEngine ?? "qwen3",
       podcastAsrLanguage: asrConfig.language,
       podcastAsrCloudProvider: asrConfig.cloudProvider,
     });
@@ -2036,6 +2037,7 @@ function PodcastSection() {
   const persistAsrConfig = async (
     next: Partial<{
       mode: "local" | "cloud";
+      localEngine: "qwen3" | "tinyasr";
       language: string;
       cloudProvider: "doubao" | "siliconflow" | "groq" | "openai" | "custom";
       cloudBaseUrl: string;
@@ -2045,6 +2047,7 @@ function PodcastSection() {
   ) => {
     const prevPrefs = {
       podcastAsrMode: prefs.podcastAsrMode,
+      podcastAsrLocalEngine: prefs.podcastAsrLocalEngine,
       podcastAsrLanguage: prefs.podcastAsrLanguage,
       podcastAsrCloudProvider: prefs.podcastAsrCloudProvider,
     };
@@ -2052,6 +2055,8 @@ function PodcastSection() {
       "podcast-asr-config",
     ]);
     const mode = next.mode ?? activeMode;
+    const localEngine =
+      next.localEngine ?? asrConfig?.localEngine ?? prefs.podcastAsrLocalEngine;
     const language = next.language ?? activeLanguage;
     const cloudProvider = next.cloudProvider ?? activeProvider;
     const baseUrl = next.cloudBaseUrl ?? cloudBaseUrl;
@@ -2060,6 +2065,7 @@ function PodcastSection() {
     setLastFailedAsrPayload(null);
     setPref({
       podcastAsrMode: mode,
+      podcastAsrLocalEngine: localEngine,
       podcastAsrLanguage: language,
       podcastAsrCloudProvider: cloudProvider,
     });
@@ -2068,6 +2074,7 @@ function PodcastSection() {
         ? {
             ...prev,
             mode,
+            localEngine,
             language,
             cloudProvider,
             cloudBaseUrl: baseUrl,
@@ -2082,6 +2089,7 @@ function PodcastSection() {
     try {
       const saved = await api.savePodcastAsrConfig({
         mode,
+        localEngine,
         language,
         cloudProvider,
         cloudBaseUrl: baseUrl,
@@ -2091,6 +2099,7 @@ function PodcastSection() {
           : {}),
       });
       qc.setQueryData(["podcast-asr-config"], saved);
+      window.dispatchEvent(new CustomEvent("papr:podcast-asr-changed"));
       if (next.cloudApiKey !== undefined) {
         const hadKey = next.cloudApiKey.trim().length > 0;
         setCloudApiKey("");
@@ -2321,9 +2330,13 @@ function PodcastSection() {
             language={i18n.language}
             activeLanguage={activeLanguage}
             asrConfig={asrConfig}
-            onConfigSaved={(saved) =>
-              qc.setQueryData(["podcast-asr-config"], saved)
-            }
+            onConfigSaved={(saved) => {
+              const nextEngine = saved.localEngine ?? "qwen3";
+              setPref({ podcastAsrLocalEngine: nextEngine });
+              qc.setQueryData(["podcast-asr-config"], saved);
+              void qc.invalidateQueries({ queryKey: ["podcast-asr-status"] });
+              void qc.invalidateQueries({ queryKey: ["tinyasr-status"] });
+            }}
           >
             <div className="settings-asr-card">
               <div className="settings-asr-card-head">

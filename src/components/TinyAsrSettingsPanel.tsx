@@ -124,6 +124,10 @@ export default function TinyAsrSettingsPanel({
     } as const;
   };
 
+  const notifyPodcastAsrChanged = () => {
+    window.dispatchEvent(new CustomEvent("papr:podcast-asr-changed"));
+  };
+
   const handleEngineSwitch = async (nextEngine: TinyAsrLocalEngine) => {
     if (nextEngine === activeEngine || savingEngine) return;
     setError(null);
@@ -134,6 +138,7 @@ export default function TinyAsrSettingsPanel({
       );
       setConfig(saved);
       onConfigSaved?.(saved);
+      notifyPodcastAsrChanged();
       if (nextEngine === "tinyasr") {
         const st = await getTinyAsrStatus();
         setStatus(st);
@@ -171,6 +176,7 @@ export default function TinyAsrSettingsPanel({
         mirrorBaseUrl,
       );
       setStatus(nextStatus);
+      notifyPodcastAsrChanged();
     } catch (err) {
       if (errorCode(err) !== "asrCancelled") {
         const msg = errorText(err);
@@ -204,6 +210,7 @@ export default function TinyAsrSettingsPanel({
     try {
       const nextStatus = await deleteTinyAsrPack(packId);
       setStatus(nextStatus);
+      notifyPodcastAsrChanged();
     } catch (err) {
       setError(errorText(err));
     } finally {

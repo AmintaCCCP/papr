@@ -1,5 +1,6 @@
 import type {
   PodcastAsrCloudProvider,
+  PodcastAsrLocalEngine,
   PodcastAsrMode,
   PodcastAsrStage,
 } from "../types";
@@ -98,12 +99,17 @@ export function formatElapsed(secs: number): string {
 }
 
 /** Map a backend ASR stage identifier to its i18n translation key. */
-export function asrStageLabelKey(stage: PodcastAsrStage | string): string {
+export function asrStageLabelKey(
+  stage: PodcastAsrStage | string,
+  localEngine?: PodcastAsrLocalEngine,
+): string {
   switch (stage) {
     case "downloading_binary":
       return "reader.podcastAsrStageBinary";
     case "downloading_model":
-      return "reader.podcastAsrStageModel";
+      return localEngine === "tinyasr"
+        ? "reader.podcastAsrStageModelTinyAsr"
+        : "reader.podcastAsrStageModel";
     case "downloading_audio":
       return "reader.podcastAsrStageAudio";
     case "decoding":
@@ -126,10 +132,40 @@ export function formatAsrEngineSummary(
   mode: PodcastAsrMode,
   cloudProvider: PodcastAsrCloudProvider,
   t: (key: string) => string,
+  localEngine?: PodcastAsrLocalEngine,
 ): string {
   if (mode === "local") {
-    return t("reader.podcastAsrEngineLocal");
+    return localEngine === "tinyasr"
+      ? t("reader.podcastAsrEngineLocalTinyAsr")
+      : t("reader.podcastAsrEngineLocal");
   }
   const preset = getCloudAsrPreset(cloudProvider);
   return `${t("settings.podcast.asrModeCloud")} · ${t(preset.labelKey)}`;
+}
+
+/**
+ * Determine whether installed TinyASR packs satisfy Silero VAD + at least one
+ * language pack covering `language` (or any installed language pack for `"auto"`).
+ */
+export function isTinyAsrReadyForLanguage(
+  status: {
+    vadInstalled: boolean;
+    packs: readonly {
+      kind: string;
+      installed: boolean;
+      languages: readonly string[];
+    }[];
+  } | null,
+  language: string,
+): boolean {
+  if (!status || !status.vadInstalled) return false;
+  const langPacks = status.packs.filter(
+    (p) => p.kind === "language" && p.installed,
+  );
+  if (langPacks.length === 0) return false;
+  const norm = language.trim().toLowerCase().split(/[-_]/)[0] || "auto";
+  if (norm === "auto") return true;
+  return langPacks.some((p) =>
+    p.languages.some((l) => l.toLowerCase() === norm),
+  );
 }

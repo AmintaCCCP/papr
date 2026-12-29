@@ -56,7 +56,11 @@ import {
   parseTranscriptCuesFromHtml,
   resolvePodcastChapters,
 } from "../lib/podcast";
-import { formatAsrEngineSummary, getCloudAsrPreset } from "../lib/podcastAsr";
+import {
+  formatAsrEngineSummary,
+  getCloudAsrPreset,
+  isTinyAsrReadyForLanguage,
+} from "../lib/podcastAsr";
 import {
   computeRemainingMinutes,
   extractFootnoteData,
@@ -80,6 +84,7 @@ import { exportArticleMarkdown } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
 import { tagColor } from "../lib/tagColors";
+import { getTinyAsrStatus } from "../lib/tinyasrApi";
 import {
   applyTtsHighlight,
   clearTtsHighlight,
@@ -2121,6 +2126,8 @@ function Reader({ onToast }: Props) {
   const podcastSubtitleMode = useUi((s) => s.prefs.podcastSubtitleMode);
   const podcastAutoTranslate = useUi((s) => s.prefs.podcastAutoTranslate);
   const podcastAsrMode = useUi((s) => s.prefs.podcastAsrMode);
+  const podcastAsrLocalEngine = useUi((s) => s.prefs.podcastAsrLocalEngine);
+  const podcastAsrLanguage = useUi((s) => s.prefs.podcastAsrLanguage);
   const podcastAsrCloudProvider = useUi((s) => s.prefs.podcastAsrCloudProvider);
   const podcastShowInlineTimestamps = useUi(
     (s) => s.prefs.podcastShowInlineTimestamps,
@@ -2279,25 +2286,74 @@ function Reader({ onToast }: Props) {
     staleTime: 30_000,
   });
 
+  useEffect(() => {
+    const onAsrChanged = () => {
+      void qc.invalidateQueries({ queryKey: ["podcast-asr-config"] });
+      void qc.invalidateQueries({ queryKey: ["tinyasr-status"] });
+    };
+    window.addEventListener("papr:podcast-asr-changed", onAsrChanged);
+    return () => {
+      window.removeEventListener("papr:podcast-asr-changed", onAsrChanged);
+    };
+  }, [qc]);
+
   const asrJob = usePodcastAsr((s) =>
     a?.id != null ? (s.transcriptions[a.id] ?? null) : null,
   );
   const asrRunningForThis = asrJob?.status === "running";
   const effectiveAsrMode = podcastAsrConfig?.mode ?? podcastAsrMode;
+  const effectiveAsrLocalEngine =
+    podcastAsrConfig?.localEngine ?? podcastAsrLocalEngine;
+  const effectiveAsrLanguage = podcastAsrConfig?.language ?? podcastAsrLanguage;
   const effectiveAsrCloudProvider =
     podcastAsrConfig?.cloudProvider ?? podcastAsrCloudProvider;
+
+  const { data: tinyAsrStatus } = useQuery({
+    queryKey: ["tinyasr-status"],
+    queryFn: () => getTinyAsrStatus(),
+    enabled:
+      Boolean(primaryAudioTrack) &&
+      effectiveAsrMode === "local" &&
+      effectiveAsrLocalEngine === "tinyasr",
+    staleTime: 15_000,
+  });
+
   const asrEngineLabel = useMemo(
     () =>
-      formatAsrEngineSummary(effectiveAsrMode, effectiveAsrCloudProvider, t),
-    [effectiveAsrMode, effectiveAsrCloudProvider, t],
+      formatAsrEngineSummary(
+        effectiveAsrMode,
+        effectiveAsrCloudProvider,
+        t,
+        effectiveAsrLocalEngine,
+      ),
+    [effectiveAsrMode, effectiveAsrCloudProvider, effectiveAsrLocalEngine, t],
   );
-  const asrNeedsConfig = useMemo(() => {
-    if (effectiveAsrMode !== "cloud" || !podcastAsrConfig) return false;
-    const preset = getCloudAsrPreset(podcastAsrConfig.cloudProvider);
-    if (!podcastAsrConfig.cloudBaseUrl.trim()) return true;
-    if (preset.needsKey && !podcastAsrConfig.hasCloudApiKey) return true;
-    return false;
-  }, [effectiveAsrMode, podcastAsrConfig]);
+  const asrMissingReason = useMemo<"cloud" | "tinyasr" | null>(() => {
+    if (effectiveAsrMode === "cloud") {
+      if (!podcastAsrConfig) return null;
+      const preset = getCloudAsrPreset(podcastAsrConfig.cloudProvider);
+      if (!podcastAsrConfig.cloudBaseUrl.trim()) return "cloud";
+      if (preset.needsKey && !podcastAsrConfig.hasCloudApiKey) return "cloud";
+      return null;
+    }
+    if (effectiveAsrLocalEngine === "tinyasr" && tinyAsrStatus) {
+      if (!isTinyAsrReadyForLanguage(tinyAsrStatus, effectiveAsrLanguage)) {
+        return "tinyasr";
+      }
+    }
+    return null;
+  }, [
+    effectiveAsrMode,
+    effectiveAsrLocalEngine,
+    effectiveAsrLanguage,
+    podcastAsrConfig,
+    tinyAsrStatus,
+  ]);
+  const asrNeedsConfig = asrMissingReason !== null;
+  const asrMissingConfigMessage =
+    asrMissingReason === "tinyasr"
+      ? t("reader.podcastAsrMissingTinyAsr")
+      : t("reader.podcastAsrMissingConfig");
 
   const startPodcastAsr = useCallback(
     (forceAsr?: boolean) => {
@@ -6129,7 +6185,9 @@ function Reader({ onToast }: Props) {
                     loadingOfficialTranscript={loadingOfficialTranscriptForThis}
                     officialTranscriptError={officialTranscriptErrorForThis}
                     asrEngineLabel={asrEngineLabel}
+                    asrLocalEngine={effectiveAsrLocalEngine}
                     asrNeedsConfig={asrNeedsConfig}
+                    asrMissingConfigMessage={asrMissingConfigMessage}
                     asrRunning={asrRunningForThis}
                     asrProgress={asrJob?.progress ?? null}
                     asrError={asrJob?.error ?? null}
