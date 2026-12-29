@@ -3091,7 +3091,7 @@ pub async fn transcribe_audio_url(
     let _ = tokio::fs::remove_file(&raw_audio_path).await;
     emit(&mut on_event, "decoding", 1.0, None, None, None);
 
-    // 5. Transcribe locally via CrispASR / TinyASR sidecar or via Cloud ASR.
+    // 5. Transcribe locally via CrispASR / embedded TinyASR or via Cloud ASR.
     emit(&mut on_event, "transcribing", 0.0, None, None, None);
     let raw_cues = match local_assets {
         Some(LocalAsrBackend::Qwen3 { bin, model }) => {

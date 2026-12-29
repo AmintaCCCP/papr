@@ -211,10 +211,14 @@ describe("TinyAsrSettingsPanel", () => {
     vi.mocked(tinyasrApi.getTinyAsrConfig).mockResolvedValue(
       makeConfig({ localEngine: "tinyasr" }),
     );
-    vi.mocked(tinyasrApi.downloadTinyAsrPack).mockRejectedValueOnce({
-      code: "asrLocalFailed",
-      detail: "HTTP 404 Not Found from mirror",
-    });
+    vi.mocked(tinyasrApi.downloadTinyAsrPack).mockImplementationOnce(
+      async (_packId, _runId, _onEvent, baseUrl) => {
+        throw {
+          code: "asrLocalFailed",
+          detail: `HTTP 404 Not Found from ${baseUrl}`,
+        };
+      },
+    );
 
     render(<TinyAsrSettingsPanel language="en" />);
     const enPack = await screen.findByTestId("tinyasr-pack-en-es-it-pt");
@@ -222,7 +226,7 @@ describe("TinyAsrSettingsPanel", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).not.toContain("[object Object]");
-    expect(alert.textContent).toContain("HTTP 404 Not Found from mirror");
+    expect(alert.textContent).toContain("HTTP 404 Not Found");
   });
 
   it("deletes a single pack and clears all installed packs", async () => {

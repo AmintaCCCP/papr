@@ -546,7 +546,11 @@ pub fn delete_tinyasr_pack(models_dir: &Path, pack_id: &str) -> AppResult<TinyAs
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".part") || name.contains(".dl-") || name.contains(".tmp-") {
+                    if name.ends_with(".part")
+                        || name.contains(".dl-")
+                        || name.contains(".tmp-")
+                        || name.starts_with("tinyasr-cli")
+                    {
                         let _ = std::fs::remove_file(&p);
                     }
                 }
@@ -916,8 +920,9 @@ fn transcribe_in_process_blocking(
     };
 
     let (detected_lang, model_path) = if requested_lang == "auto" {
-        let candidate_langs = collect_installed_languages(models_dir);
-        if candidate_langs.is_empty() {
+        // The VAD / LID support packs carry no language. Reject a truly empty
+        // install before the LID branch falls back to the first `.tzf`.
+        if find_first_installed_tzf(models_dir).is_none() {
             return Err(AppError::coded_detail(
                 "asrLocalFailed",
                 format!(
@@ -926,6 +931,7 @@ fn transcribe_in_process_blocking(
                 ),
             ));
         }
+        let candidate_langs = collect_installed_languages(models_dir);
 
         let detected: Option<(String, f32)> = if lid_path.is_file() {
             let lid_bytes = std::fs::read(&lid_path).map_err(|e| {
@@ -1303,6 +1309,7 @@ mod tests {
         std::fs::write(tiny_dir.join("zh.tzf"), b"zh-data").unwrap();
         std::fs::write(tiny_dir.join("ja.tzf"), b"ja-data").unwrap();
         std::fs::write(tiny_dir.join("silero_vad.onnx"), b"vad-data").unwrap();
+        std::fs::write(tiny_dir.join("tinyasr-cli"), b"legacy-sidecar").unwrap();
 
         let after_zh = delete_tinyasr_pack(models_dir, "zh").unwrap();
         assert_eq!(
@@ -1324,6 +1331,7 @@ mod tests {
 
         let after_all = delete_tinyasr_pack(models_dir, "all").unwrap();
         assert!(!after_all.packs.iter().any(|p| p.installed));
+        assert!(!tiny_dir.join("tinyasr-cli").exists());
         assert!(delete_tinyasr_pack(models_dir, "nonexistent").is_err());
     }
 
@@ -1369,6 +1377,29 @@ mod tests {
         assert_eq!(installed, tinyasr_models_dir(dir.path()).join("zh.tzf"));
         assert_eq!(std::fs::read(&installed).unwrap(), original);
         assert!(!progress_events.is_empty());
+    }
+
+    #[test]
+    fn auto_language_with_vad_only_reports_missing_tzf_without_loading_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiny_dir = tinyasr_models_dir(dir.path());
+        std::fs::create_dir_all(&tiny_dir).unwrap();
+        std::fs::write(tiny_dir.join("silero_vad.onnx"), b"vad-data").unwrap();
+        let wav = dir.path().join("tone.wav");
+        std::fs::write(
+            &wav,
+            super::super::encode_wav_16k_bytes(&[0.0; 160], TARGET_SAMPLE_RATE),
+        )
+        .unwrap();
+
+        let cancel = CancelSignal::new();
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_tinyasr_local(&tiny_dir, &wav, "auto", &cancel, |_| {}))
+            .unwrap_err();
+        assert!(err.to_string().contains("no TinyASR .tzf language pack"));
     }
 
     #[tokio::test]
