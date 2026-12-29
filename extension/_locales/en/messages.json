@@ -126,5 +126,9 @@
   "clipPageSent": {
     "message": "Saved to Papr",
     "description": "Transient confirmation label after clipping the active page."
+  },
+  "clipHandoffHint": {
+    "message": "Sent to Papr Read Later. If the desktop app didn't open, make sure Papr is installed and running.",
+    "description": "Non-blocking guidance shown after triggering the papr:// clip protocol handoff."
   }
 }
