@@ -22,6 +22,7 @@ pub mod diagnostics;
 pub mod embeddings;
 pub mod error;
 pub mod extraction;
+pub mod feed_export;
 pub mod folo;
 pub mod fonts;
 pub mod fsrs;

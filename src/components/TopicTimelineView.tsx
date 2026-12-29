@@ -18,6 +18,7 @@ import type { TopicTimelineItem } from "../types";
 import EmergingTrendsSection from "./EmergingTrendsSection";
 import Icon from "./Icon";
 import { Segmented } from "./SettingsControls";
+import TopicFeedExportPopover from "./TopicFeedExportPopover";
 
 interface Props {
   topicId: number;
@@ -453,14 +454,17 @@ export default function TopicTimelineView({
           ]}
           onChange={onDaysChange}
         />
-        <button
-          type="button"
-          className="s-btn primary topic-summarize-btn"
-          disabled={summarizing || total === 0}
-          onClick={summarize}
-        >
-          ✦ {t("topics.summarize14d")}
-        </button>
+        <div className="topic-timeline-actions">
+          <TopicFeedExportPopover topicId={topicId} topicName={topicName} />
+          <button
+            type="button"
+            className="s-btn primary topic-summarize-btn"
+            disabled={summarizing || total === 0}
+            onClick={summarize}
+          >
+            ✦ {t("topics.summarize14d")}
+          </button>
+        </div>
       </div>
 
       <EmergingTrendsSection onOpenArticle={openArticle} />
