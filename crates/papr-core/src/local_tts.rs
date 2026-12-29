@@ -54,12 +54,9 @@ pub const NEUTTS_SAMPLE_RATE: u32 = 24_000;
 pub const NEUTTS_MAX_WEIGHTED_CHARS: usize = 220;
 
 /// Expected CPU GGUF filenames inside `neuphonic/neutts-mini-1`.
-pub const NEUTTS_BACKBONE_FILE: &str = "neutts-mini-1-Q4_K_M.gguf";
-pub const NEUTTS_DECODER_FILE: &str = "neucodec-decoder.gguf";
+pub const NEUTTS_BACKBONE_FILE: &str = "neutts-backbone-q8_0.gguf";
+pub const NEUTTS_DECODER_FILE: &str = "neutts-decoder-q8_0.gguf";
 pub const NEUTTS_SHA256SUMS_FILE: &str = "SHA256SUMS";
-
-/// Optional Japanese dictionary archive/files downloaded on demand (~107 MB).
-pub const NEUTTS_JA_DICT_ARCHIVE: &str = "neutts-ja-dict.tar.gz";
 
 // SQLite settings keys.
 pub const SETTING_LOCAL_TTS_VOICE: &str = "local_tts_voice";
@@ -87,27 +84,29 @@ pub struct LocalTtsVoicePreset {
 }
 
 /// All 22 built-in NeuTTS Mini 1 preset voices grouped across 9 languages.
+/// Each `ref_text` matches the exact official spoken transcript from
+/// `neuphonic/neutts` (`voices/voices.json`) for the corresponding `.mtv` file.
 pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
     // Chinese (zh) — 3 voices
     LocalTtsVoicePreset {
         id: "wei",
         name: "Wei",
         lang: "zh",
-        ref_text: "大家好，欢迎收听今天的精选资讯与深度阅读简报。",
+        ref_text: "原子如此微小,以至于这句话末尾的句号处可以",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "mei",
         name: "Mei",
         lang: "zh",
-        ref_text: "清晨的阳光洒在书桌上，让我们一起阅读今天的重要内容。",
+        ref_text: "薄墙不可能长时间抵抗得住一次坚决的",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "hao",
         name: "Hao",
         lang: "zh",
-        ref_text: "这里是本地神经语音播报，所有处理都在您的设备上完成。",
+        ref_text: "土耳其三面环海：西面是爱琴海，北面是黑海",
         requires_ja_dict: false,
     },
     // English (en) — 2 voices
@@ -115,15 +114,14 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "amelia",
         name: "Amelia",
         lang: "en",
-        ref_text:
-            "Welcome to your daily briefing. Everything is synthesized locally on your device.",
+        ref_text: "It is part of the National Underground Railroad Network",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "oscar",
         name: "Oscar",
         lang: "en",
-        ref_text: "Good morning. Here is a calm summary of the stories that matter most today.",
+        ref_text: "Bitcoin mining can be done with graphics cards",
         requires_ja_dict: false,
     },
     // Japanese (ja) — 2 voices
@@ -131,14 +129,14 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "haruka",
         name: "Haruka",
         lang: "ja",
-        ref_text: "おはようございます。本日のニュースと記事の要約をお届けします。",
+        ref_text: "この共鳴では、磁場と電波の作用で",
         requires_ja_dict: true,
     },
     LocalTtsVoicePreset {
         id: "kenji",
         name: "Kenji",
         lang: "ja",
-        ref_text: "こんにちは。この音声はお使いの端末上で安全に合成されています。",
+        ref_text: "昆虫という呼称を正式な意味で使用しています。",
         requires_ja_dict: true,
     },
     // Korean (ko) — 2 voices
@@ -146,14 +144,14 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "minji",
         name: "Minji",
         lang: "ko",
-        ref_text: "안녕하세요. 오늘의 주요 기사와 데일리 브리핑을 전해드립니다.",
+        ref_text: "잠수함은 물밑에서 움직이도록 설계된 배이며,",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "junho",
         name: "Junho",
         lang: "ko",
-        ref_text: "반갑습니다. 모든 음성은 기기 내부에서 안전하게 생성됩니다.",
+        ref_text: "이십 세기의 연구에 따르면 숨겨지거나 나타나는 두 가지 유전적",
         requires_ja_dict: false,
     },
     // French (fr) — 3 voices
@@ -161,21 +159,21 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "camille",
         name: "Camille",
         lang: "fr",
-        ref_text: "Bonjour et bienvenue dans votre revue quotidienne, synthétisée localement.",
+        ref_text: "Il peut être tiré en fil fin, qui peut être tordu",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "chloe",
         name: "Chloe",
         lang: "fr",
-        ref_text: "Voici les articles essentiels sélectionnés pour votre lecture d'aujourd'hui.",
+        ref_text: "Il peut être tiré en fil fin, qui peut être tordu et tressé.",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "louis",
         name: "Louis",
         lang: "fr",
-        ref_text: "Bonne écoute. Toutes les données restent privées sur votre appareil.",
+        ref_text: "très vivante des penchants spirituels de Muhammad.",
         requires_ja_dict: false,
     },
     // German (de) — 3 voices
@@ -183,21 +181,21 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "jonas",
         name: "Jonas",
         lang: "de",
-        ref_text: "Guten Tag. Hier ist Ihre tägliche Zusammenfassung, direkt lokal erzeugt.",
+        ref_text: "jeden, vom König bis zum einfachen Bürger.",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "lena",
         name: "Lena",
         lang: "de",
-        ref_text: "Willkommen zu Ihrem ruhigen Leseüberblick mit den wichtigsten Themen.",
+        ref_text: "Partikeln – Neutronen und Protonen.",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "felix",
         name: "Felix",
         lang: "de",
-        ref_text: "Alle Sprachdaten werden ohne Telemetrie auf Ihrem eigenen Gerät verarbeitet.",
+        ref_text: "Man darf gespannt sein, was aus der Tastatur werden wird, wenn etwas",
         requires_ja_dict: false,
     },
     // Spanish (es) — 3 voices
@@ -205,21 +203,21 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "lucia",
         name: "Lucia",
         lang: "es",
-        ref_text: "Hola y bienvenido a tu resumen diario, sintetizado de forma local.",
+        ref_text: "en las aves que todavía las asemejan a los dinosaurios.",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "carmen",
         name: "Carmen",
         lang: "es",
-        ref_text: "Estas son las lecturas destacadas preparadas especialmente para hoy.",
+        ref_text: "Un ejemplo es visitar, tomar fotografías",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "diego",
         name: "Diego",
         lang: "es",
-        ref_text: "Todo el procesamiento de voz ocurre en tu dispositivo sin enviar datos.",
+        ref_text: "Sus adeptos se proponen adoptar ciertas formas de vida",
         requires_ja_dict: false,
     },
     // Italian (it) — 2 voices
@@ -227,14 +225,14 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "giulia",
         name: "Giulia",
         lang: "it",
-        ref_text: "Buongiorno. Ecco il riepilogo quotidiano degli articoli più interessanti.",
+        ref_text: "Il termine acaro è usato formalmente dagli entomologi",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "marco",
         name: "Marco",
         lang: "it",
-        ref_text: "Benvenuto. La sintesi vocale avviene interamente in locale sul tuo dispositivo.",
+        ref_text: "gli studenti possono accedere alle informazioni in qualsiasi momento.",
         requires_ja_dict: false,
     },
     // Portuguese (pt) — 2 voices
@@ -242,14 +240,14 @@ pub const LOCAL_TTS_VOICES: &[LocalTtsVoicePreset] = &[
         id: "rafael",
         name: "Rafael",
         lang: "pt",
-        ref_text: "Olá e bem-vindo ao seu resumo diário, sintetizado localmente no dispositivo.",
+        ref_text: "quilômetros de espessura no lado visível",
         requires_ja_dict: false,
     },
     LocalTtsVoicePreset {
         id: "beatriz",
         name: "Beatriz",
         lang: "pt",
-        ref_text: "Aqui estão as leituras essenciais selecionadas para o seu dia de hoje.",
+        ref_text: "pode decidir que criar um bebê não é do interesse deles,",
         requires_ja_dict: false,
     },
 ];
@@ -587,14 +585,7 @@ pub fn resolve_model_paths(
 }
 
 fn is_ja_dict_installed(models_dir: &Path) -> bool {
-    let dir = neutts_ja_dict_dir(models_dir);
-    if !dir.is_dir() {
-        return false;
-    }
-    std::fs::read_dir(&dir)
-        .ok()
-        .map(|mut it| it.next().is_some())
-        .unwrap_or(false)
+    neutts_ja_dict_dir(models_dir).join("sys.dic").is_file()
 }
 
 fn count_installed_voices(models_dir: &Path) -> usize {
@@ -1192,8 +1183,29 @@ where
     Ok(())
 }
 
+/// Extract and sanitize all `japanese/*` dictionary entries from `SHA256SUMS`.
+/// Returns sorted `(raw_rel_path, sanitized_rel_path, expected_sha256_hex)` tuples,
+/// rejecting any path traversal attempts.
+pub fn extract_ja_dict_sha256_entries(sums_content: &str) -> Vec<(String, PathBuf, String)> {
+    let mut entries: Vec<(String, PathBuf, String)> = parse_sha256sums(sums_content)
+        .into_iter()
+        .filter(|(rel, _)| rel.starts_with("japanese/"))
+        .filter_map(|(rel, hash)| {
+            let clean = sanitize_archive_rel_path(Path::new(&rel))?;
+            if clean.starts_with("japanese") && clean.components().count() >= 2 {
+                Some((rel, clean, hash))
+            } else {
+                None
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 /// Download the optional Japanese phonemizer dictionary (`japanese/*`, ~107 MB)
-/// on demand into `<models_dir>/tts/neutts/runtime/neutts-data/japanese/`.
+/// listed in `SHA256SUMS` on demand into `<models_dir>/tts/neutts/runtime/neutts-data/japanese/`,
+/// verifying each downloaded file's SHA-256 digest.
 pub async fn download_local_tts_ja_dict<F>(
     client: &Client,
     models_dir: &Path,
@@ -1205,34 +1217,96 @@ where
     F: FnMut(&str, f64, u64, u64),
 {
     let _guard = LOCAL_TTS_ASSET_LOCK.lock().await;
+    if cancel.is_cancelled() {
+        return Err(AppError::other(LOCAL_TTS_CANCELLED_MSG));
+    }
+
+    let data_dir = neutts_data_dir(models_dir);
     let ja_dir = neutts_ja_dict_dir(models_dir);
     std::fs::create_dir_all(&ja_dir)
         .map_err(|e| AppError::other(format!("create ja dict dir: {e}")))?;
 
     let token = (!cfg.hf_token.trim().is_empty()).then_some(cfg.hf_token.as_str());
-    let archive_url = build_hf_resolve_url(
+    let sums_url = build_hf_resolve_url(
         &cfg.hf_endpoint,
         NEUTTS_HF_REPO,
         NEUTTS_HF_COMMIT,
-        &format!("japanese/{NEUTTS_JA_DICT_ARCHIVE}"),
+        NEUTTS_SHA256SUMS_FILE,
     );
-    let archive_path = neutts_root_dir(models_dir).join(NEUTTS_JA_DICT_ARCHIVE);
+    let mut sums_req = client.get(&sums_url);
+    if let Some(tok) = token {
+        sums_req = sums_req.bearer_auth(tok);
+    }
 
-    download_file_streaming(
-        client,
-        &archive_url,
-        &archive_path,
-        token,
-        cancel,
-        "ja_dict",
-        &mut on_progress,
-    )
-    .await?;
+    let sums_resp = sums_req.send().await.map_err(|e| {
+        AppError::other(format!(
+            "Local TTS Japanese dictionary download failed (HTTP error fetching SHA256SUMS): {e}"
+        ))
+    })?;
+    let status = sums_resp.status();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(AppError::other(format!(
+            "HTTP {} — accept the NeuTTS Mini 1 license on Hugging Face and provide a valid Read token",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(AppError::other(format!(
+            "Failed to fetch SHA256SUMS for Japanese dictionary: HTTP {status}"
+        )));
+    }
 
-    on_progress("extracting", 0.95, 0, 0);
-    let res = extract_tar_gz(&archive_path, &ja_dir);
-    let _ = std::fs::remove_file(&archive_path);
-    res
+    let sums_text = sums_resp.text().await.map_err(|e| {
+        AppError::other(format!(
+            "Failed to read SHA256SUMS for Japanese dictionary: {e}"
+        ))
+    })?;
+    let entries = extract_ja_dict_sha256_entries(&sums_text);
+    if entries.is_empty() {
+        return Err(AppError::other(
+            "No Japanese dictionary files (japanese/*) found in SHA256SUMS",
+        ));
+    }
+
+    let total_files = entries.len() as f64;
+    for (idx, (rel_path, clean_rel, expected_sha256)) in entries.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(AppError::other(LOCAL_TTS_CANCELLED_MSG));
+        }
+
+        let dest = data_dir.join(clean_rel);
+        let url =
+            build_hf_resolve_url(&cfg.hf_endpoint, NEUTTS_HF_REPO, NEUTTS_HF_COMMIT, rel_path);
+        let base_ratio = idx as f64 / total_files;
+        let span = 1.0 / total_files;
+
+        download_file_streaming(
+            client,
+            &url,
+            &dest,
+            token,
+            cancel,
+            "ja_dict",
+            |st, ratio, done, total| {
+                on_progress(st, base_ratio + ratio * span, done, total);
+            },
+        )
+        .await?;
+
+        on_progress("verifying", base_ratio + span, 0, 0);
+        if let Err(err) = verify_file_sha256(&dest, expected_sha256) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(err);
+        }
+    }
+
+    if !is_ja_dict_installed(models_dir) {
+        return Err(AppError::other(
+            "Japanese dictionary download incomplete: missing japanese/sys.dic",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Delete managed local NeuTTS assets according to `scope` and return the updated status.
@@ -1425,6 +1499,7 @@ pub fn build_neutts_command(
     decoder: &Path,
     voice_mtv: Option<&Path>,
     ref_text: &str,
+    lang: &str,
     text: &str,
     out_wav: &Path,
 ) -> Command {
@@ -1438,14 +1513,21 @@ pub fn build_neutts_command(
         .arg(decoder)
         .arg("--text")
         .arg(text)
-        .arg("--output")
+        .arg("--lang")
+        .arg(lang)
+        .arg("--out")
         .arg(out_wav);
 
     if data_dir.is_dir() {
-        cmd.arg("--data-dir").arg(data_dir);
+        cmd.arg("--data").arg(data_dir);
     }
     if let Some(mtv) = voice_mtv {
-        cmd.arg("--voice").arg(mtv).arg("--ref-text").arg(ref_text);
+        cmd.arg("--voice")
+            .arg(mtv)
+            .arg("--voice-text")
+            .arg(ref_text)
+            .arg("--voice-lang")
+            .arg(lang);
     }
 
     // Ensure the dynamic linker locates companion `libneutts` inside `runtime_dir`.
@@ -1522,6 +1604,7 @@ fn run_neutts_chunk_blocking(
         &decoder,
         voice_opt,
         voice_preset.ref_text,
+        voice_preset.lang,
         chunk_text,
         &out_wav,
     );
@@ -1691,16 +1774,28 @@ mod tests {
     #[test]
     fn parses_and_verifies_sha256sums() {
         let tmp = tempfile::tempdir().unwrap();
-        let file_path = tmp.path().join("neutts-mini-1-Q4_K_M.gguf");
+        let file_path = tmp.path().join(NEUTTS_BACKBONE_FILE);
         std::fs::write(&file_path, b"hello neutts").unwrap();
         let actual = compute_file_sha256(&file_path).unwrap();
 
         let sums_txt = format!(
-            "# comment\n{actual}  ./neutts-mini-1-Q4_K_M.gguf\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *other.gguf\n"
+            "# comment\n\
+             {actual}  ./{NEUTTS_BACKBONE_FILE}\n\
+             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *other.gguf\n\
+             1111111111111111111111111111111111111111111111111111111111111111  japanese/sys.dic\n\
+             2222222222222222222222222222222222222222222222222222222222222222  japanese/char.bin\n\
+             3333333333333333333333333333333333333333333333333333333333333333  japanese/../escape.dic\n"
         );
         let parsed = parse_sha256sums(&sums_txt);
-        assert_eq!(parsed.get("neutts-mini-1-Q4_K_M.gguf"), Some(&actual));
+        assert_eq!(parsed.get(NEUTTS_BACKBONE_FILE), Some(&actual));
         assert!(verify_file_sha256(&file_path, &actual).is_ok());
+
+        let ja_entries = extract_ja_dict_sha256_entries(&sums_txt);
+        assert_eq!(ja_entries.len(), 2);
+        assert_eq!(ja_entries[0].0, "japanese/char.bin");
+        assert_eq!(ja_entries[0].1, PathBuf::from("japanese/char.bin"));
+        assert_eq!(ja_entries[1].0, "japanese/sys.dic");
+        assert_eq!(ja_entries[1].1, PathBuf::from("japanese/sys.dic"));
 
         let bad = "f".repeat(64);
         let err = verify_file_sha256(&file_path, &bad).unwrap_err();
@@ -1749,9 +1844,15 @@ mod tests {
         assert!(ja_status.active_voice_needs_ja_dict);
         assert!(ja_status.missing_items.contains(&"ja_dict".to_string()));
 
-        // Install ja_dict -> Japanese voice becomes ready.
+        // Directory without sys.dic is NOT considered installed.
         let ja_dir = neutts_ja_dict_dir(&models_dir);
         std::fs::create_dir_all(&ja_dir).unwrap();
+        std::fs::write(ja_dir.join("char.bin"), b"partial").unwrap();
+        let ja_partial = inspect_local_tts_status(&models_dir, &ja_cfg);
+        assert!(!ja_partial.ja_dict_installed);
+        assert!(!ja_partial.ready);
+
+        // Install sys.dic -> Japanese voice becomes ready.
         std::fs::write(ja_dir.join("sys.dic"), b"dic").unwrap();
         let ja_ready = inspect_local_tts_status(&models_dir, &ja_cfg);
         assert!(ja_ready.ready);
@@ -1843,14 +1944,19 @@ mod tests {
 
     #[test]
     fn builds_zero_telemetry_neutts_command_and_hf_urls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("neutts-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
         let cmd = build_neutts_command(
             Path::new("/opt/neutts/neutts"),
             Path::new("/opt/neutts"),
-            Path::new("/opt/neutts/neutts-data"),
-            Path::new("/opt/models/backbone.gguf"),
-            Path::new("/opt/models/decoder.gguf"),
+            &data_dir,
+            Path::new("/opt/models/neutts-backbone-q8_0.gguf"),
+            Path::new("/opt/models/neutts-decoder-q8_0.gguf"),
             Some(Path::new("/opt/neutts/voices/wei.mtv")),
-            "你好",
+            "原子如此微小,以至于这句话末尾的句号处可以",
+            "zh",
             "测试文本",
             Path::new("/tmp/out.wav"),
         );
@@ -1872,9 +1978,18 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args.iter().any(|a| a.contains("show-telemetry")));
+        assert!(!args.contains(&"--output".to_string()));
+        assert!(!args.contains(&"--data-dir".to_string()));
+        assert!(!args.contains(&"--ref-text".to_string()));
+
         assert!(args.contains(&"--backbone".to_string()));
         assert!(args.contains(&"--decoder".to_string()));
-        assert!(args.contains(&"--output".to_string()));
+        assert!(args.contains(&"--out".to_string()));
+        assert!(args.contains(&"--data".to_string()));
+        assert!(args.contains(&"--voice".to_string()));
+        assert!(args.contains(&"--voice-text".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--voice-lang", "zh"]));
+        assert!(args.windows(2).any(|w| w == ["--lang", "zh"]));
 
         // Custom loopback / mirror endpoints are permitted without SSRF blocking.
         let url = build_hf_resolve_url(

@@ -9,7 +9,7 @@ on:
       neutts_ref:
         description: "Upstream neuphonic/neutts git ref (tag, branch, or commit SHA)"
         required: false
-        default: "main"
+        default: "508ae30ef672c0c523365d1671fbbd29851ada4d"
         type: string
       release_tag:
         description: "Optional GitHub release tag to publish sidecar archives (e.g. neutts-v1.0.0)"
@@ -71,7 +71,7 @@ jobs:
       - name: Clone neuphonic/neutts
         shell: bash
         env:
-          NEUTTS_REF: ${{ inputs.neutts_ref || 'main' }}
+          NEUTTS_REF: ${{ inputs.neutts_ref || '508ae30ef672c0c523365d1671fbbd29851ada4d' }}
         run: |
           set -euo pipefail
           rm -rf neutts-src
@@ -97,7 +97,7 @@ jobs:
           #   -DNEUTTS_CLI=ON                (build neutts CLI binary)
           #   -DNEUTTS_SHARED=ON             (build libneutts shared library)
           #   -DGGML_NATIVE=OFF              (portable CPU instructions)
-          cmake -S neutts-src -B neutts-build \
+          cmake -S neutts-src/runtime -B neutts-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DNEUTTS_TELEMETRY_DEFAULT=-1 \
             -DNEUTTS_TELEMETRY_URL="" \
@@ -132,6 +132,8 @@ jobs:
           forbidden = [
               b"telemetry.neuphonic",
               b"api.neuphonic.com/telemetry",
+              b"supabase.co",
+              b"neutts-telemetry",
               b"posthog.com",
               b"sentry.io",
           ]
