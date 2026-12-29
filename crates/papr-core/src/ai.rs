@@ -4827,8 +4827,10 @@ mod tests {
                 };
                 last_accept = Some(std::time::Instant::now());
                 let mut socket = socket;
+                // The client may wait for the response before flushing its body,
+                // so a short 2s read timeout lets the request be logged truncated.
                 socket
-                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                     .ok();
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -4986,7 +4988,11 @@ mod tests {
         assert!(reqs[0].contains("\"max_tokens\":8192"));
         assert!(!reqs[1].contains("\"max_tokens\""));
         assert!(reqs[1].contains("\"max_completion_tokens\":8192"));
-        assert!(reqs[1].contains("\"stream_options\""));
+        assert!(
+            reqs[1].contains("\"stream_options\""),
+            "retry request: {}",
+            reqs[1]
+        );
     }
 
     #[tokio::test]
