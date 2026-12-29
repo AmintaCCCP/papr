@@ -1746,5 +1746,186 @@ describe("AIChatPanel (Global)", () => {
       );
       expect(container.querySelector(".ai-msg-stopped-badge")).toBeNull();
     });
+
+    it("archives single, merged, and per-message notes to the conversation article rather than the currently open article", async () => {
+      await i18n.changeLanguage("en");
+      useToasts.getState().clear();
+      const session: AiChatSession = {
+        id: "sess-history",
+        title: "Article A Notes",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      const historyRows: AiChatMessageRow[] = [
+        {
+          id: 1,
+          sessionId: "sess-history",
+          role: "user",
+          content: "Summarize Article A",
+          createdAt: "2026-01-01T00:00:01Z",
+          contextsJson: JSON.stringify([
+            { kind: "article", articleId: 9, title: "Article A" },
+          ]),
+          toolsJson: null,
+        },
+        {
+          id: 2,
+          sessionId: "sess-history",
+          role: "assistant",
+          content: "Summary of Article A",
+          createdAt: "2026-01-01T00:00:02Z",
+          contextsJson: null,
+          toolsJson: null,
+        },
+        {
+          id: 3,
+          sessionId: "sess-history",
+          role: "user",
+          content: "Compare with Article C",
+          createdAt: "2026-01-01T00:00:03Z",
+          contextsJson: JSON.stringify([
+            { kind: "article", articleId: 12, title: "Article C" },
+          ]),
+          toolsJson: null,
+        },
+        {
+          id: 4,
+          sessionId: "sess-history",
+          role: "assistant",
+          content: "Comparison with Article C",
+          createdAt: "2026-01-01T00:00:04Z",
+          contextsJson: null,
+          toolsJson: null,
+        },
+      ];
+      h.aiChatListSessions.mockResolvedValue([session]);
+      h.aiChatGetMessages.mockResolvedValue(historyRows);
+
+      // Currently reading Article B (id: 7), while loading session from Article A (id: 9)
+      useUi.setState({ selectedArticleId: 7, aiActiveSessionId: null });
+      const { container, findByText, getByTitle } = renderPanel();
+      fireEvent.click(getByTitle(i18n.t("ai.history")));
+      const sessionBtn = await findByText("Article A Notes");
+      fireEvent.click(sessionBtn);
+      await waitFor(() =>
+        expect(container.textContent).toContain("Summary of Article A"),
+      );
+
+      // Single save targets Article A (id: 9) and names Article A in toast
+      const saveBtns = container.querySelectorAll<HTMLButtonElement>(
+        '.ai-msg-action-btn[aria-label="Save note"]',
+      );
+      expect(saveBtns.length).toBe(2);
+      await act(async () => {
+        fireEvent.click(saveBtns[0]);
+      });
+      await waitFor(() => expect(h.createHighlight).toHaveBeenCalledTimes(1));
+      expect(h.createHighlight.mock.calls[0][0].articleId).toBe(9);
+      expect(
+        useToasts.getState().toasts.some((t) => t.text.includes("Article A")),
+      ).toBe(true);
+
+      // Enter multi-select: verify message-level select/deselect labels (never "Done")
+      const selectBtns = container.querySelectorAll<HTMLButtonElement>(
+        '.ai-msg-action-btn[aria-label="Select"]',
+      );
+      fireEvent.click(selectBtns[0]);
+      const actionBtnsAfter = container.querySelectorAll<HTMLButtonElement>(
+        '.ai-msg-action-btn[aria-label="Deselect message"], .ai-msg-action-btn[aria-label="Select message"]',
+      );
+      expect(actionBtnsAfter.length).toBe(2);
+      expect(actionBtnsAfter[0].getAttribute("aria-label")).toBe(
+        "Deselect message",
+      );
+      expect(actionBtnsAfter[1].getAttribute("aria-label")).toBe(
+        "Select message",
+      );
+
+      // Select second message too
+      fireEvent.click(actionBtnsAfter[1]);
+      expect(actionBtnsAfter[1].getAttribute("aria-label")).toBe(
+        "Deselect message",
+      );
+
+      // Merged save uses first selected turn's article (9) & title ("Article A")
+      h.createHighlight.mockClear();
+      const mergeBtn = container.querySelector(
+        ".ai-multiselect-btn.primary",
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(mergeBtn);
+      });
+      await waitFor(() => expect(h.createHighlight).toHaveBeenCalledTimes(1));
+      expect(h.createHighlight.mock.calls[0][0].articleId).toBe(9);
+      expect(h.createHighlight.mock.calls[0][0].quote).toContain("Article A");
+      expect(h.createHighlight.mock.calls[0][0].quote).not.toContain(
+        "An Article",
+      );
+
+      // Save each archives turn 1 -> article 9 and turn 2 -> article 12
+      h.createHighlight.mockClear();
+      const selectBtns2 = container.querySelectorAll<HTMLButtonElement>(
+        '.ai-msg-action-btn[aria-label="Select"]',
+      );
+      fireEvent.click(selectBtns2[0]);
+      const checkboxes =
+        container.querySelectorAll<HTMLInputElement>(".ai-msg-checkbox");
+      fireEvent.click(checkboxes[1]);
+      const eachBtn = container.querySelectorAll<HTMLButtonElement>(
+        ".ai-multiselect-btn",
+      )[1];
+      await act(async () => {
+        fireEvent.click(eachBtn);
+      });
+      await waitFor(() => expect(h.createHighlight).toHaveBeenCalledTimes(2));
+      expect(h.createHighlight.mock.calls.map((c) => c[0].articleId)).toEqual([
+        9, 12,
+      ]);
+    });
+
+    it("dismisses nested popovers before multi-select on Escape in LIFO order", async () => {
+      await i18n.changeLanguage("en");
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          onToken({ type: "delta", data: "Hello world" });
+          onToken({ type: "done" });
+          return Promise.resolve();
+        },
+      );
+
+      const { container, getByTitle } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("Hi", container);
+      await waitFor(() =>
+        expect(container.textContent).toContain("Hello world"),
+      );
+
+      // Enter multi-select
+      const selectBtn = container.querySelector(
+        '.ai-msg-action-btn[aria-label="Select"]',
+      ) as HTMLButtonElement;
+      fireEvent.click(selectBtn);
+      expect(container.querySelector(".ai-multiselect-bar")).not.toBeNull();
+
+      // Open history popover on top of multi-select
+      fireEvent.click(getByTitle(i18n.t("ai.history")));
+      expect(container.querySelector(".ai-history-drawer")).not.toBeNull();
+
+      // First Escape closes history popover only; multi-select stays active
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(container.querySelector(".ai-history-drawer")).toBeNull();
+      expect(container.querySelector(".ai-multiselect-bar")).not.toBeNull();
+
+      // Second Escape exits multi-select
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(container.querySelector(".ai-multiselect-bar")).toBeNull();
+    });
   });
 });

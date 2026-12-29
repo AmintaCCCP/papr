@@ -382,6 +382,16 @@ export async function previewOpmlContent(
 }
 
 /**
+ * Read an OPML/XML `File` and parse its folder/feed preview for `OpmlTransferModal`.
+ */
+export async function previewOpmlFile(
+  file: File,
+  existingFeeds: Pick<Feed, "feedUrl">[] = [],
+): Promise<OpmlPreview> {
+  return previewOpmlContent(await file.text(), existingFeeds);
+}
+
+/**
  * Import only the user-selected OPML feeds, invalidate queries, and display a toast.
  */
 export async function importSelectedOpmlFeeds(

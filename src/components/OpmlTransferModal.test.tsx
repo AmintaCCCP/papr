@@ -288,4 +288,59 @@ describe("OpmlTransferModal", () => {
       buildOpmlClient(SAMPLE_FOLDERS, [...SAMPLE_FEEDS, localDoc], [10, 99]),
     ).not.toContain("papr-internal://local-library/doc");
   });
+
+  it("marks backdrop with modal overlay attributes and renders Japanese copy", async () => {
+    await i18n.changeLanguage("ja");
+    render(
+      <OpmlTransferModal
+        mode="import"
+        fileName="feeds.opml"
+        preview={SAMPLE_PREVIEW}
+        onClose={vi.fn()}
+        onConfirmImport={vi.fn()}
+      />,
+    );
+
+    const backdrop = document.querySelector(".opml-transfer-backdrop");
+    expect(backdrop?.getAttribute("data-papr-overlay")).toBe("modal");
+    expect(backdrop?.getAttribute("data-papr-overlay-id")).toBe(
+      "opml-transfer",
+    );
+    expect(screen.getByText("OPML インポートプレビュー")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "新規をすべて選択" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "選択をすべて解除" }),
+    ).toBeTruthy();
+  });
+
+  it("switches batch select/deselect buttons to filter-scoped labels when searching", () => {
+    render(
+      <OpmlTransferModal
+        mode="import"
+        preview={SAMPLE_PREVIEW}
+        onClose={vi.fn()}
+        onConfirmImport={vi.fn()}
+      />,
+    );
+
+    const searchInput = screen.getByLabelText("筛选分组或订阅源");
+    fireEvent.change(searchInput, { target: { value: "Simon" } });
+
+    const deselectFiltered = screen.getByRole("button", {
+      name: "取消筛选结果",
+    });
+    const selectFiltered = screen.getByRole("button", {
+      name: "全选筛选结果",
+    });
+
+    // Deselecting filtered only unchecks Simon Willison (2 feeds remain selected)
+    fireEvent.click(deselectFiltered);
+    expect(screen.getByText("已选择 2 个新订阅源")).toBeTruthy();
+
+    // Selecting filtered re-checks Simon Willison (back to 3)
+    fireEvent.click(selectFiltered);
+    expect(screen.getByText("已选择 3 个新订阅源")).toBeTruthy();
+  });
 });

@@ -2950,8 +2950,10 @@ function SubscriptionsSection({
         "opml",
         "xml",
       ]);
-      if (saved) onToast(t("settings.subscriptions.opmlExported"));
-      setOpmlModal(null);
+      if (saved) {
+        onToast(t("settings.subscriptions.opmlExported"));
+        setOpmlModal(null);
+      }
     } catch (e) {
       reportError(e);
     } finally {
@@ -2987,8 +2989,10 @@ function SubscriptionsSection({
     importingOpmlRef.current = true;
     setImportingOpml(true);
     try {
-      await importSelectedOpmlFeeds(items, qc, t, onToast);
-      setOpmlModal(null);
+      const count = await importSelectedOpmlFeeds(items, qc, t, onToast);
+      if (count !== null) {
+        setOpmlModal(null);
+      }
     } finally {
       importingOpmlRef.current = false;
       setImportingOpml(false);

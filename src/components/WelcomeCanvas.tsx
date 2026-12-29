@@ -6,10 +6,19 @@ import { useArticleActions } from "../hooks/articleActions";
 import { errorText } from "../lib/errors";
 import { feedAvatar } from "../lib/feedMeta";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
-import { importOpmlFile } from "../lib/opml";
+import {
+  importOpmlFile,
+  importSelectedOpmlFeeds,
+  previewOpmlFile,
+} from "../lib/opml";
 import { isMac } from "../lib/platform";
 import { reportError } from "../toast";
-import type { DiscoveryResult } from "../types";
+import type {
+  DiscoveryResult,
+  OpmlImportSelection,
+  OpmlPreview,
+} from "../types";
+import OpmlTransferModal from "./OpmlTransferModal";
 import { StarterPacksGrid, useStarterPacksQuery } from "./StarterPacksGrid";
 
 interface Props {
@@ -96,6 +105,11 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
   const [urlError, setUrlError] = useState<string | null>(null);
   const [category, setCategory] = useState<string | null>(null);
   const [importingOpml, setImportingOpml] = useState(false);
+  const [opmlModal, setOpmlModal] = useState<{
+    fileName: string;
+    preview: OpmlPreview;
+  } | null>(null);
+  const importingOpmlRef = useRef(false);
 
   const directory = useQuery({
     queryKey: ["directory", i18n.language],
@@ -189,11 +203,37 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
   const handleOpmlChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || importingOpml) return;
+    if (!file || importingOpmlRef.current) return;
+    try {
+      const preview = await previewOpmlFile(file, []);
+      if (preview.totalFeeds === 0) {
+        importingOpmlRef.current = true;
+        setImportingOpml(true);
+        try {
+          await importOpmlFile(file, qc, t, onToast);
+        } finally {
+          importingOpmlRef.current = false;
+          setImportingOpml(false);
+        }
+        return;
+      }
+      setOpmlModal({ fileName: file.name, preview });
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  const confirmImportOpml = async (items: OpmlImportSelection[]) => {
+    if (importingOpmlRef.current) return;
+    importingOpmlRef.current = true;
     setImportingOpml(true);
     try {
-      await importOpmlFile(file, qc, t, onToast);
+      const count = await importSelectedOpmlFeeds(items, qc, t, onToast);
+      if (count !== null) {
+        setOpmlModal(null);
+      }
     } finally {
+      importingOpmlRef.current = false;
       setImportingOpml(false);
     }
   };
@@ -411,6 +451,18 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
           </button>
         </div>
       </div>
+      {opmlModal && (
+        <OpmlTransferModal
+          mode="import"
+          fileName={opmlModal.fileName}
+          preview={opmlModal.preview}
+          busy={importingOpml}
+          onClose={() => {
+            if (!importingOpmlRef.current) setOpmlModal(null);
+          }}
+          onConfirmImport={(items) => void confirmImportOpml(items)}
+        />
+      )}
     </main>
   );
 }

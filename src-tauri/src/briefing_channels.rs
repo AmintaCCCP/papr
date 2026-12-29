@@ -132,7 +132,49 @@ pub(crate) fn load_im_channels(conn: &rusqlite::Connection) -> Vec<BriefingImCha
         .unwrap_or_default()
 }
 
-/// Normalize and persist the list of native IM channels to SQLite settings.
+/// Validate required fields and `http://`/`https://` URL syntax per platform.
+/// Intentionally permits LAN/localhost/self-hosted endpoints and custom proxies.
+pub(crate) fn validate_im_channel(ch: &BriefingImChannel) -> AppResult<()> {
+    match ch.kind {
+        ImChannelKind::Feishu => {
+            parse_http_url(&ch.webhook_url, "Feishu webhook URL")?;
+        }
+        ImChannelKind::Dingtalk => {
+            parse_http_url(&ch.webhook_url, "DingTalk webhook URL")?;
+        }
+        ImChannelKind::Discord => {
+            parse_http_url(&ch.webhook_url, "Discord webhook URL")?;
+        }
+        ImChannelKind::Slack => {
+            parse_http_url(&ch.webhook_url, "Slack webhook URL")?;
+        }
+        ImChannelKind::Telegram => {
+            if ch.bot_token.trim().is_empty() {
+                return Err(AppError::other("Telegram bot token is required"));
+            }
+            if ch.chat_id.trim().is_empty() {
+                return Err(AppError::other("Telegram chat ID is required"));
+            }
+            if !ch.api_base_url.trim().is_empty() {
+                parse_http_url(&ch.api_base_url, "Telegram API base URL")?;
+            }
+        }
+        ImChannelKind::Bark => {
+            if ch.bark_device_key.trim().is_empty() {
+                return Err(AppError::other("Bark device key is required"));
+            }
+            if !ch.bark_server_url.trim().is_empty() {
+                parse_http_url(&ch.bark_server_url, "Bark server URL")?;
+            }
+            if !ch.bark_icon.trim().is_empty() {
+                parse_http_url(&ch.bark_icon, "Bark icon URL")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Normalize, validate, and persist the list of native IM channels to SQLite settings.
 pub(crate) fn save_im_channels(
     conn: &rusqlite::Connection,
     channels: &[BriefingImChannel],
@@ -159,6 +201,7 @@ pub(crate) fn save_im_channels(
         item.bark_device_key = item.bark_device_key.trim().to_string();
         item.bark_group = item.bark_group.trim().to_string();
         item.bark_icon = item.bark_icon.trim().to_string();
+        validate_im_channel(&item)?;
         normalized.push(item);
     }
 
@@ -1216,5 +1259,113 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert!(reqs[0].contains("\"msg_type\":\"interactive\""));
         assert!(reqs[0].contains("\"sign\""));
+    }
+
+    fn blank_channel(kind: ImChannelKind) -> BriefingImChannel {
+        BriefingImChannel {
+            id: format!("ch-{}", kind.as_str()),
+            name: "Test".into(),
+            kind,
+            enabled: true,
+            webhook_url: String::new(),
+            secret: String::new(),
+            bot_token: String::new(),
+            chat_id: String::new(),
+            api_base_url: String::new(),
+            parse_mode: String::new(),
+            use_card: true,
+            use_embed: true,
+            bark_server_url: String::new(),
+            bark_device_key: String::new(),
+            bark_group: String::new(),
+            bark_icon: String::new(),
+        }
+    }
+
+    fn setup_settings_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn save_im_channels_validates_all_platforms_and_preserves_existing_on_error() {
+        let conn = setup_settings_db();
+
+        // Save an initial valid channel (including LAN / self-hosted URLs).
+        let mut initial_bark = blank_channel(ImChannelKind::Bark);
+        initial_bark.bark_device_key = "dev-key-1".into();
+        initial_bark.bark_server_url = "http://192.168.1.50:8080".into();
+        initial_bark.bark_icon = "http://localhost:9000/icon.png".into();
+
+        let mut initial_tg = blank_channel(ImChannelKind::Telegram);
+        initial_tg.bot_token = "123:abc".into();
+        initial_tg.chat_id = "-100123".into();
+        initial_tg.api_base_url = "http://127.0.0.1:8081".into();
+
+        let saved = save_im_channels(&conn, &[initial_bark.clone(), initial_tg.clone()]).unwrap();
+        assert_eq!(saved.len(), 2);
+
+        // Webhook-based platforms reject empty or non-http(s) URLs.
+        for kind in [
+            ImChannelKind::Feishu,
+            ImChannelKind::Dingtalk,
+            ImChannelKind::Discord,
+            ImChannelKind::Slack,
+        ] {
+            let empty_ch = blank_channel(kind);
+            assert!(
+                save_im_channels(&conn, &[empty_ch]).is_err(),
+                "{kind:?} should reject empty webhook_url"
+            );
+
+            let mut bad_scheme = blank_channel(kind);
+            bad_scheme.webhook_url = "ftp://example.com/hook".into();
+            assert!(
+                save_im_channels(&conn, &[bad_scheme]).is_err(),
+                "{kind:?} should reject non-http(s) webhook_url"
+            );
+
+            let mut valid_lan = blank_channel(kind);
+            valid_lan.webhook_url = "http://10.0.0.5:3000/hook".into();
+            assert!(
+                validate_im_channel(&valid_lan).is_ok(),
+                "{kind:?} should allow LAN http:// webhook_url"
+            );
+        }
+
+        // Telegram rejects missing bot_token, missing chat_id, or invalid api_base_url.
+        let mut tg_no_token = blank_channel(ImChannelKind::Telegram);
+        tg_no_token.chat_id = "-1001".into();
+        assert!(save_im_channels(&conn, &[tg_no_token]).is_err());
+
+        let mut tg_no_chat = blank_channel(ImChannelKind::Telegram);
+        tg_no_chat.bot_token = "123:abc".into();
+        assert!(save_im_channels(&conn, &[tg_no_chat]).is_err());
+
+        let mut tg_bad_base = blank_channel(ImChannelKind::Telegram);
+        tg_bad_base.bot_token = "123:abc".into();
+        tg_bad_base.chat_id = "-1001".into();
+        tg_bad_base.api_base_url = "ws://proxy.local".into();
+        assert!(save_im_channels(&conn, &[tg_bad_base]).is_err());
+
+        // Bark rejects missing device key or invalid server/icon URLs.
+        let bark_no_key = blank_channel(ImChannelKind::Bark);
+        assert!(save_im_channels(&conn, &[bark_no_key]).is_err());
+
+        let mut bark_bad_server = blank_channel(ImChannelKind::Bark);
+        bark_bad_server.bark_device_key = "key".into();
+        bark_bad_server.bark_server_url = "file:///tmp/bark".into();
+        assert!(save_im_channels(&conn, &[bark_bad_server]).is_err());
+
+        let mut bark_bad_icon = blank_channel(ImChannelKind::Bark);
+        bark_bad_icon.bark_device_key = "key".into();
+        bark_bad_icon.bark_icon = "javascript:alert(1)".into();
+        assert!(save_im_channels(&conn, &[bark_bad_icon]).is_err());
+
+        // Failed saves must not overwrite previously persisted settings.
+        let reloaded = load_im_channels(&conn);
+        assert_eq!(reloaded, saved);
     }
 }

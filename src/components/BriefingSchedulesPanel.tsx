@@ -23,7 +23,9 @@ import type {
   BriefingSmtpConfig,
 } from "../types";
 import BriefingChannelsPanel, {
+  type BriefingLocale,
   imPlatformLabel,
+  resolveBriefingLocale,
 } from "./BriefingChannelsPanel";
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
 import Icon from "./Icon";
@@ -32,6 +34,58 @@ const LEGACY_BRIEFING_ERROR_CODES: Record<string, string> = {
   "AI response was incomplete": "aiIncompleteResponse",
   "AI returned an empty briefing": "aiEmptyResponse",
 };
+
+function getScheduleImCopy(locale: BriefingLocale) {
+  if (locale === "zh") {
+    return {
+      nativeChannels: "原生推送渠道",
+      hideManager: "收起渠道管理",
+      manageChannels: "+ 管理渠道",
+      noChannelsHint:
+        "尚未配置原生 IM 渠道（支持 Telegram、飞书、钉钉、Discord、Slack、Bark）。",
+      hideChannels: "收起渠道配置",
+      configureChannels: "配置原生渠道",
+      disabledTag: "已停用",
+      deletedTag: "已删除",
+      removeInvalidChannel: (label: string) => `移除失效渠道：${label}`,
+      activeImCount: (count: number) => `${count} 个原生渠道`,
+      invalidImCount: (count: number) => `${count} 个失效渠道引用`,
+    };
+  }
+  if (locale === "ja") {
+    return {
+      nativeChannels: "ネイティブ通知チャネル",
+      hideManager: "チャネル管理を閉じる",
+      manageChannels: "+ チャネル管理",
+      noChannelsHint:
+        "ネイティブ IM チャネルはまだ設定されていません（Telegram、Feishu、DingTalk、Discord、Slack、Bark に対応）。",
+      hideChannels: "チャネル設定を閉じる",
+      configureChannels: "チャネルを設定",
+      disabledTag: "無効",
+      deletedTag: "削除済み",
+      removeInvalidChannel: (label: string) => `無効なチャネルを削除: ${label}`,
+      activeImCount: (count: number) => `ネイティブチャネル ${count} 件`,
+      invalidImCount: (count: number) => `無効なチャネル参照 ${count} 件`,
+    };
+  }
+  return {
+    nativeChannels: "Native Push Channels",
+    hideManager: "Hide Manager",
+    manageChannels: "+ Manage Channels",
+    noChannelsHint:
+      "No native IM channels configured yet (Telegram, Feishu, DingTalk, Discord, Slack, Bark).",
+    hideChannels: "Hide Channels",
+    configureChannels: "Configure Channels",
+    disabledTag: "Disabled",
+    deletedTag: "Deleted",
+    removeInvalidChannel: (label: string) =>
+      `Remove inactive channel: ${label}`,
+    activeImCount: (count: number) =>
+      `${count} IM ${count === 1 ? "channel" : "channels"}`,
+    invalidImCount: (count: number) =>
+      `${count} inactive IM ${count === 1 ? "ref" : "refs"}`,
+  };
+}
 
 function formatScheduleError(
   raw: string,
@@ -112,7 +166,8 @@ export default function BriefingSchedulesPanel({
   hideHeader = false,
 }: BriefingSchedulesPanelProps) {
   const { t, i18n } = useTranslation();
-  const isZh = i18n.language.toLowerCase().startsWith("zh");
+  const locale = resolveBriefingLocale(i18n.language);
+  const imCopy = getScheduleImCopy(locale);
   const qc = useQueryClient();
 
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
@@ -144,6 +199,10 @@ export default function BriefingSchedulesPanel({
   const [showImManager, setShowImManager] = useState(false);
 
   const imChannels = imChannelsQuery.data ?? [];
+  const imChannelById = useMemo(
+    () => new Map(imChannels.map((c) => [c.id, c])),
+    [imChannels],
+  );
   const enabledImChannels = useMemo(
     () => imChannels.filter((c) => c.enabled),
     [imChannels],
@@ -398,6 +457,34 @@ export default function BriefingSchedulesPanel({
     }
   };
 
+  const boundInvalidImRefs = useMemo(() => {
+    const out: Array<{
+      targetId: string;
+      status: "disabled" | "deleted";
+      label: string;
+    }> = [];
+    for (const wid of webhookIds) {
+      if (!wid.startsWith("im:")) continue;
+      const rawId = wid.slice(3);
+      const found = imChannelById.get(rawId);
+      if (found && found.enabled) continue;
+      if (found) {
+        out.push({
+          targetId: wid,
+          status: "disabled",
+          label: `${imPlatformLabel(found.kind, locale)} · ${found.name || found.id}`,
+        });
+      } else {
+        out.push({
+          targetId: wid,
+          status: "deleted",
+          label: rawId,
+        });
+      }
+    }
+    return out;
+  }, [webhookIds, imChannelById, locale]);
+
   const visibleList = useMemo(
     () => (schedules.data ?? []).filter((s) => !pendingDeleteIds.has(s.id)),
     [schedules.data, pendingDeleteIds],
@@ -570,8 +657,8 @@ export default function BriefingSchedulesPanel({
 
           <div className="briefing-delivery-fields">
             <div className="briefing-field">
-              <span>{isZh ? "原生推送渠道" : "Native Push Channels"}</span>
-              {enabledImChannels.length > 0 ? (
+              <span>{imCopy.nativeChannels}</span>
+              {enabledImChannels.length > 0 || boundInvalidImRefs.length > 0 ? (
                 <div className="briefing-im-chips">
                   {enabledImChannels.map((ch) => {
                     const targetId = `im:${ch.id}`;
@@ -585,7 +672,34 @@ export default function BriefingSchedulesPanel({
                         onClick={() => toggleWebhook(targetId)}
                       >
                         {active && <Icon name="check" size={12} />}
-                        {imPlatformLabel(ch.kind, isZh)} · {ch.name || ch.id}
+                        {imPlatformLabel(ch.kind, locale)} · {ch.name || ch.id}
+                      </button>
+                    );
+                  })}
+                  {boundInvalidImRefs.map((ref) => {
+                    const statusText =
+                      ref.status === "disabled"
+                        ? imCopy.disabledTag
+                        : imCopy.deletedTag;
+                    const chipLabel = `${ref.label} (${statusText})`;
+                    return (
+                      <button
+                        key={ref.targetId}
+                        type="button"
+                        aria-pressed={true}
+                        aria-label={imCopy.removeInvalidChannel(chipLabel)}
+                        title={imCopy.removeInvalidChannel(chipLabel)}
+                        className="briefing-im-chip"
+                        style={{
+                          borderColor: "var(--danger-line)",
+                          background: "var(--danger-soft)",
+                          color: "var(--danger)",
+                        }}
+                        onClick={() => toggleWebhook(ref.targetId)}
+                      >
+                        <Icon name="alert" size={12} />
+                        <span>{chipLabel}</span>
+                        <Icon name="x" size={11} />
                       </button>
                     );
                   })}
@@ -596,21 +710,15 @@ export default function BriefingSchedulesPanel({
                       onClick={() => setShowImManager((prev) => !prev)}
                     >
                       {showImManager
-                        ? isZh
-                          ? "收起渠道管理"
-                          : "Hide Manager"
-                        : isZh
-                          ? "+ 管理渠道"
-                          : "+ Manage Channels"}
+                        ? imCopy.hideManager
+                        : imCopy.manageChannels}
                     </button>
                   )}
                 </div>
               ) : (
                 <div className="briefing-delivery-hint">
                   <span className="briefing-delivery-hint-text">
-                    {isZh
-                      ? "尚未配置原生 IM 渠道（支持 Telegram、飞书、钉钉、Discord、Slack、Bark）。"
-                      : "No native IM channels configured yet (Telegram, Feishu, DingTalk, Discord, Slack, Bark)."}
+                    {imCopy.noChannelsHint}
                   </span>
                   {!showSmtp && (
                     <button
@@ -619,12 +727,8 @@ export default function BriefingSchedulesPanel({
                       onClick={() => setShowImManager((prev) => !prev)}
                     >
                       {showImManager
-                        ? isZh
-                          ? "收起渠道配置"
-                          : "Hide Channels"
-                        : isZh
-                          ? "配置原生渠道"
-                          : "Configure Channels"}
+                        ? imCopy.hideChannels
+                        : imCopy.configureChannels}
                     </button>
                   )}
                 </div>
@@ -781,19 +885,34 @@ export default function BriefingSchedulesPanel({
                   <span>·</span>
                   <span>{computeNextRunLabel(s, t)}</span>
                   {(() => {
-                    const imCount = s.webhookIds.filter((id) =>
-                      id.startsWith("im:"),
-                    ).length;
-                    const customCount = s.webhookIds.length - imCount;
+                    let activeImCount = 0;
+                    let invalidImCount = 0;
+                    let customCount = 0;
+                    for (const id of s.webhookIds) {
+                      if (id.startsWith("im:")) {
+                        const ch = imChannelById.get(id.slice(3));
+                        if (ch?.enabled) {
+                          activeImCount += 1;
+                        } else {
+                          invalidImCount += 1;
+                        }
+                      } else {
+                        customCount += 1;
+                      }
+                    }
                     return (
                       <>
-                        {imCount > 0 && (
+                        {activeImCount > 0 && (
                           <>
                             <span>·</span>
-                            <span>
-                              {isZh
-                                ? `${imCount} 个原生渠道`
-                                : `${imCount} IM ${imCount === 1 ? "channel" : "channels"}`}
+                            <span>{imCopy.activeImCount(activeImCount)}</span>
+                          </>
+                        )}
+                        {invalidImCount > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="briefing-status-pill error">
+                              {imCopy.invalidImCount(invalidImCount)}
                             </span>
                           </>
                         )}
