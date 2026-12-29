@@ -5,7 +5,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { errorCode, errorText } from "../lib/errors";
+import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { flattenFoldersWithPath } from "../lib/folderTree";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -50,6 +50,8 @@ interface Props {
   initialUrl?: string;
   /** Which tab to open initially (deep links with `initialUrl` always force `"feed"`). */
   initialTab?: AddSourceTab;
+  /** Open a newly imported or clipped article directly in the reader. */
+  onOpenArticle?: (articleId: number) => void;
   /** Jump to Settings → Parsers where the local RSSHub browser engine is managed. */
   onOpenEngineSettings?: () => void;
 }
@@ -73,6 +75,7 @@ export default function AddFeedDialog({
   onToast,
   initialUrl,
   initialTab,
+  onOpenArticle,
   onOpenEngineSettings,
 }: Props) {
   const { t, i18n } = useTranslation();
@@ -194,6 +197,8 @@ export default function AddFeedDialog({
         onToast(t("localDocs.importedToast", { count: ok }));
       } else if (ok > 0) {
         onToast(t("localDocs.importedPartialToast", { ok, failed }));
+      } else if (failed > 0) {
+        onToast(t("localDocs.importFailedToast"));
       }
     },
   });
@@ -1728,24 +1733,52 @@ export default function AddFeedDialog({
               )}
               {localResults.length > 0 && (
                 <div className="discover-list u-mt-3">
-                  {localResults.map((item) => (
-                    <div key={item.path} className="discover-row">
-                      <div className="discover-text">
-                        <span className="discover-title">
-                          {item.title || item.path}
-                        </span>
-                        <span className="discover-desc">
-                          {item.error
-                            ? item.error
-                            : item.isScannedPdf
-                              ? t("localDocs.statusScannedPdf")
-                              : item.status === "updated"
-                                ? t("localDocs.statusUpdated")
-                                : t("localDocs.statusImported")}
-                        </span>
+                  {localResults.map((item) => {
+                    const isError =
+                      Boolean(item.error) || item.status === "error";
+                    return (
+                      <div key={item.path} className="discover-row">
+                        <div className="discover-text">
+                          <span className="discover-title">
+                            {item.title || item.path}
+                          </span>
+                          {isError ? (
+                            <span
+                              className="discover-desc modal-error"
+                              role="alert"
+                            >
+                              {item.error
+                                ? persistedErrorText(item.error)
+                                : t("localDocs.importFailedToast")}
+                            </span>
+                          ) : (
+                            <span className="discover-desc">
+                              {item.isScannedPdf
+                                ? t("localDocs.statusScannedPdf")
+                                : item.status === "skipped"
+                                  ? t("localDocs.statusSkipped")
+                                  : item.status === "updated"
+                                    ? t("localDocs.statusUpdated")
+                                    : t("localDocs.statusImported")}
+                            </span>
+                          )}
+                        </div>
+                        {!isError &&
+                          item.articleId != null &&
+                          onOpenArticle && (
+                            <button
+                              type="button"
+                              className="s-btn sm"
+                              onClick={() => {
+                                onOpenArticle(item.articleId as number);
+                              }}
+                            >
+                              {t("localDocs.readNow")}
+                            </button>
+                          )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1769,15 +1802,34 @@ export default function AddFeedDialog({
                 }}
               />
               {clipPage.isError && (
-                <div className="modal-error">{errorText(clipPage.error)}</div>
+                <div className="modal-error" role="alert">
+                  {errorText(clipPage.error)}
+                </div>
               )}
               {clipResult && !clipPage.isPending && (
-                <div className="modal-hint u-mt-2">
-                  {clipResult.isFallbackBookmark
-                    ? t("clip.savedBookmarkToast", { title: clipResult.title })
-                    : clipResult.alreadyExisted
-                      ? t("clip.updatedToast", { title: clipResult.title })
-                      : t("clip.savedToast", { title: clipResult.title })}
+                <div className="discover-row u-mt-2">
+                  <div className="discover-text">
+                    <span className="discover-desc">
+                      {clipResult.isFallbackBookmark
+                        ? t("clip.savedBookmarkToast", {
+                            title: clipResult.title,
+                          })
+                        : clipResult.alreadyExisted
+                          ? t("clip.updatedToast", { title: clipResult.title })
+                          : t("clip.savedToast", { title: clipResult.title })}
+                    </span>
+                  </div>
+                  {clipResult.articleId != null && onOpenArticle && (
+                    <button
+                      type="button"
+                      className="s-btn sm"
+                      onClick={() => {
+                        onOpenArticle(clipResult.articleId);
+                      }}
+                    >
+                      {t("clip.readNow")}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 import type {
+  ClipUrlResult,
   CustomScriptConfig,
   CustomScriptListResponse,
   CustomScriptPreviewResponse,
@@ -13,6 +14,7 @@ import type {
   Folder,
   HtmlPreviewResponse,
   HtmlSelectorRecipe,
+  LocalDocImportItem,
   RsshubCatalog,
   RsshubRouteRow,
 } from "../types";
@@ -269,6 +271,17 @@ const h = vi.hoisted(() => ({
       return feed;
     },
   ),
+  pickLocalDocuments: vi.fn<() => Promise<string[] | null>>(async () => null),
+  importLocalDocuments: vi.fn<
+    (paths: string[], folderId?: number | null) => Promise<LocalDocImportItem[]>
+  >(async () => []),
+  clipUrl: vi.fn<(url: string) => Promise<ClipUrlResult>>(async (url) => ({
+    articleId: 42,
+    title: "Clipped Essay",
+    url,
+    alreadyExisted: false,
+    isFallbackBookmark: false,
+  })),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -296,6 +309,9 @@ vi.mock("../api", async (importOriginal) => {
     setSetting: h.setSetting,
     previewCustomScriptFeed: h.previewCustomScriptFeed,
     addCustomScriptFeed: h.addCustomScriptFeed,
+    pickLocalDocuments: h.pickLocalDocuments,
+    importLocalDocuments: h.importLocalDocuments,
+    clipUrl: h.clipUrl,
   };
 });
 
@@ -898,5 +914,156 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
     // Switching back to Feed tab keeps the error cleared.
     fireEvent.click(getByRole("tab", { name: "Feed / URL" }));
     expect(container.querySelector(".modal-error")).toBeNull();
+  });
+
+  it("renders Read now buttons, skipped status, and localized alert errors for local document imports", async () => {
+    h.pickLocalDocuments.mockResolvedValueOnce([
+      "/tmp/a.md",
+      "/tmp/b.md",
+      "/tmp/bad.png",
+    ]);
+    h.importLocalDocuments.mockResolvedValueOnce([
+      {
+        path: "/tmp/a.md",
+        title: "Imported Note",
+        articleId: 101,
+        status: "imported",
+        error: null,
+        isScannedPdf: false,
+      },
+      {
+        path: "/tmp/b.md",
+        title: "Unchanged Note",
+        articleId: 102,
+        status: "skipped",
+        error: null,
+        isScannedPdf: false,
+      },
+      {
+        path: "/tmp/bad.png",
+        title: null,
+        articleId: null,
+        status: "error",
+        error: "localDocUnsupportedFormat: .png",
+        isScannedPdf: false,
+      },
+    ]);
+
+    const onOpenArticle = vi.fn();
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    const { getByRole, findByText, getAllByRole } = render(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog
+          initialTab="local"
+          onClose={() => {}}
+          onToast={onToast}
+          onOpenArticle={onOpenArticle}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(getByRole("button", { name: "Choose files…" }));
+
+    expect(await findByText("Imported Note")).toBeTruthy();
+    expect(await findByText("Skipped (unchanged)")).toBeTruthy();
+
+    const alertEl = await findByText("Unsupported file format: .png");
+    expect(alertEl.getAttribute("role")).toBe("alert");
+    expect(alertEl.className).toContain("modal-error");
+
+    const readNowButtons = getAllByRole("button", { name: "Read now" });
+    expect(readNowButtons).toHaveLength(2);
+    fireEvent.click(readNowButtons[0]);
+    expect(onOpenArticle).toHaveBeenCalledWith(101);
+    fireEvent.click(readNowButtons[1]);
+    expect(onOpenArticle).toHaveBeenCalledWith(102);
+
+    expect(onToast).toHaveBeenCalledWith("Imported 2 document(s), 1 failed");
+  });
+
+  it("shows failure toast when all local document imports fail", async () => {
+    h.pickLocalDocuments.mockResolvedValueOnce(["/tmp/huge.pdf"]);
+    h.importLocalDocuments.mockResolvedValueOnce([
+      {
+        path: "/tmp/huge.pdf",
+        title: null,
+        articleId: null,
+        status: "error",
+        error: "localDocTooLarge: 50 MB",
+        isScannedPdf: false,
+      },
+    ]);
+
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    const { getByRole, findByText, queryByRole } = render(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog
+          initialTab="local"
+          onClose={() => {}}
+          onToast={onToast}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(getByRole("button", { name: "Choose files…" }));
+
+    const alertEl = await findByText("File exceeds the 50 MB size limit");
+    expect(alertEl.getAttribute("role")).toBe("alert");
+    expect(queryByRole("button", { name: "Read now" })).toBeNull();
+    expect(onToast).toHaveBeenCalledWith("Failed to import local documents");
+  });
+
+  it("renders a Read now button after clipping a web page and invokes onOpenArticle", async () => {
+    h.clipUrl.mockResolvedValueOnce({
+      articleId: 777,
+      title: "Web Clip Article",
+      url: "https://example.com/essay",
+      alreadyExisted: false,
+      isFallbackBookmark: false,
+    });
+
+    const onOpenArticle = vi.fn();
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    const { getByLabelText, getByRole, findByRole } = render(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog
+          initialTab="clip"
+          onClose={() => {}}
+          onToast={onToast}
+          onOpenArticle={onOpenArticle}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(getByLabelText("Web page URL"), {
+      target: { value: "https://example.com/essay" },
+    });
+    fireEvent.click(getByRole("button", { name: "Save to Read Later" }));
+
+    const readBtn = await findByRole("button", { name: "Read now" });
+    fireEvent.click(readBtn);
+    expect(onOpenArticle).toHaveBeenCalledWith(777);
   });
 });
