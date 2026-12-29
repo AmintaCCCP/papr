@@ -5286,6 +5286,45 @@
     updateReaderScrollUi();
   }
 
+  function renderReaderAuthNeeded(id, options) {
+    resetReaderBodyCache();
+    state.loadingReader = false;
+    state.readerError = null;
+    state.currentArticle = null;
+    state.articleHighlights = [];
+    state.translating = false;
+    state.summarizing = false;
+    hideHighlightFallback();
+    closeAllSheets();
+    updateReaderNav();
+    updateReaderReturnPill();
+    resetReaderActionButtons();
+    const cached = state.articles.find((x) => x.id === id);
+    if (cached && cached.feedTitle) {
+      $("reader-feed-name").textContent = cached.feedTitle;
+    }
+    $("reader-article").innerHTML = renderStateCard({
+      title: tr("pairNeededTitle"),
+      description: tr("pairNeededDesc"),
+      buttonId: "reader-pair-btn",
+      buttonLabel: tr("pairOpenBtn"),
+      titleTag: "h3",
+    });
+    const btn = $("reader-pair-btn");
+    if (btn) {
+      btn.addEventListener("click", async () => {
+        const ok = await requestPairing("unauthorized");
+        if (ok) {
+          openArticle(id, {
+            ...options,
+            preserveStack: true,
+            historyMode: "none",
+          });
+        }
+      });
+    }
+  }
+
   function renderReaderError(id, msg, options) {
     resetReaderBodyCache();
     state.loadingReader = false;
@@ -5447,7 +5486,11 @@
     } catch (e) {
       if (seq === openSeq) {
         state.loadingReader = false;
-        if (!e.authCancelled) {
+        if (e.authCancelled) {
+          $("reader-view").classList.add("active");
+          renderReaderAuthNeeded(id, options);
+          updateMiniPlayerUi();
+        } else {
           const msg = formatApiError(e);
           $("reader-view").classList.add("active");
           renderReaderError(id, msg, options);
@@ -5962,21 +6005,55 @@
 
   async function toggleListArticleRead(
     articleId,
-    { showUndo = true, explicitNext = null } = {},
+    {
+      showUndo = true,
+      explicitNext = null,
+      snapshot = null,
+      snapshotIndex = -1,
+      snapshotQueryKey = null,
+    } = {},
   ) {
-    const a = state.articles.find((x) => x.id === articleId);
+    const existingIndex = state.articles.findIndex((x) => x.id === articleId);
+    const existing = existingIndex >= 0 ? state.articles[existingIndex] : null;
+    const a = existing || (explicitNext !== null ? snapshot : null);
     if (!a) return;
+    const articleSnapshot = { ...a };
     const prev = Boolean(a.isRead);
     const next = explicitNext !== null ? Boolean(explicitNext) : !prev;
-    if (prev === next) return;
+    if (existing && prev === next) return;
     const prevUnread = state.counts.unread || 0;
+    const wasInList = Boolean(existing);
+    const queryKeyAtStart = currentQueryKey();
+    let insertedOptimistically = false;
     await runOptimisticArticleMutation({
       articleId,
       seqKey: "read",
       endpoint: `/api/articles/${articleId}/read`,
       body: { read: next },
       onOptimistic: () => {
-        patchLocalArticle(articleId, { isRead: next });
+        if (wasInList) {
+          patchLocalArticle(articleId, { isRead: next });
+        } else {
+          const restored = { ...articleSnapshot, isRead: next };
+          if (
+            matchesCurrentQuery(restored) &&
+            (!snapshotQueryKey || snapshotQueryKey === queryKeyAtStart) &&
+            !state.articles.some((x) => x.id === articleId)
+          ) {
+            const nextArticles = state.articles.slice();
+            const insertAt =
+              snapshotIndex >= 0
+                ? Math.min(snapshotIndex, nextArticles.length)
+                : 0;
+            nextArticles.splice(insertAt, 0, restored);
+            state.articles = nextArticles;
+            insertedOptimistically = true;
+            renderArticleList();
+          }
+          if (state.currentArticle && state.currentArticle.id === articleId) {
+            state.currentArticle = { ...state.currentArticle, isRead: next };
+          }
+        }
         state.counts.unread = Math.max(0, prevUnread + (next ? -1 : 1));
         renderDrawer();
         if (state.currentArticle && state.currentArticle.id === articleId) {
@@ -5989,13 +6066,26 @@
               toggleListArticleRead(articleId, {
                 showUndo: false,
                 explicitNext: prev,
+                snapshot: { ...articleSnapshot, isRead: next },
+                snapshotIndex: existingIndex,
+                snapshotQueryKey: queryKeyAtStart,
               });
             },
           });
         }
       },
       onRollback: () => {
-        patchLocalArticle(articleId, { isRead: prev });
+        if (wasInList) {
+          patchLocalArticle(articleId, { isRead: prev });
+        } else {
+          if (insertedOptimistically) {
+            state.articles = state.articles.filter((x) => x.id !== articleId);
+            renderArticleList();
+          }
+          if (state.currentArticle && state.currentArticle.id === articleId) {
+            state.currentArticle = { ...state.currentArticle, isRead: prev };
+          }
+        }
         state.counts.unread = prevUnread;
         renderDrawer();
         if (state.currentArticle && state.currentArticle.id === articleId) {
@@ -6713,6 +6803,20 @@
       state.briefings.find((b) => b.id === state.briefingId) || null;
     const content = $("briefing-content");
     if (!active) {
+      if (state.loadingBriefings && state.briefings.length === 0) {
+        content.innerHTML = renderSkeletonCards({ count: 3 });
+        return;
+      }
+      if (state.authNeeded && state.briefings.length === 0) {
+        content.innerHTML = renderStateCard({
+          title: tr("pairNeededTitle"),
+          description: tr("pairNeededDesc"),
+          buttonId: "briefing-pair-btn",
+          buttonLabel: tr("pairOpenBtn"),
+          titleTag: "p",
+        });
+        return;
+      }
       if (state.briefingError && state.briefings.length === 0) {
         content.innerHTML = renderStateCard({
           title: tr("briefingLoadError"),
@@ -6721,10 +6825,6 @@
           buttonLabel: tr("retry"),
           titleTag: "p",
         });
-        return;
-      }
-      if (state.loadingBriefings && state.briefings.length === 0) {
-        content.innerHTML = renderSkeletonCards({ count: 3 });
         return;
       }
       content.innerHTML = `<div class="empty-state">${escapeHtml(tr("briefingEmpty"))}</div>`;
@@ -6885,6 +6985,20 @@
   function renderHighlights() {
     const box = $("highlights-list");
     if (!box) return;
+    if (state.loadingHighlights && state.highlights.length === 0) {
+      box.innerHTML = renderSkeletonCards({ count: 4 });
+      return;
+    }
+    if (state.authNeeded && state.highlights.length === 0) {
+      box.innerHTML = renderStateCard({
+        title: tr("pairNeededTitle"),
+        description: tr("pairNeededDesc"),
+        buttonId: "highlights-pair-btn",
+        buttonLabel: tr("pairOpenBtn"),
+        titleTag: "p",
+      });
+      return;
+    }
     if (state.highlightsError && state.highlights.length === 0) {
       box.innerHTML = renderStateCard({
         title: tr("highlightsLoadError"),
@@ -6893,10 +7007,6 @@
         buttonLabel: tr("retry"),
         titleTag: "p",
       });
-      return;
-    }
-    if (state.loadingHighlights && state.highlights.length === 0) {
-      box.innerHTML = renderSkeletonCards({ count: 4 });
       return;
     }
     if (!state.highlights.length) {
@@ -7068,6 +7178,7 @@
         const itemId = item ? Number(item.getAttribute("data-id")) : null;
         if (openSwipeArticleId !== null && itemId !== openSwipeArticleId) {
           closeAllSwipeCards();
+          suppressListClickUntil = Date.now() + 400;
         }
         const viewportWidth = window.innerWidth || 0;
         const edgeBlocked =
@@ -7289,9 +7400,16 @@
 
     $("briefing-back-btn").addEventListener("click", () => hideBriefing());
     $("highlights-back-btn").addEventListener("click", () => hideHighlights());
-    $("highlights-list").addEventListener("click", (e) => {
+    $("highlights-list").addEventListener("click", async (e) => {
       const target = e.target;
       if (!(target instanceof Element)) return;
+      if (target.closest("#highlights-pair-btn")) {
+        const ok = await requestPairing("unauthorized");
+        if (ok) {
+          await loadHighlights();
+        }
+        return;
+      }
       if (target.closest("#highlights-retry-btn")) {
         loadHighlights();
         return;
@@ -7325,7 +7443,17 @@
       });
     // `papr://article/<id>` citations jump to the article in the mobile reader
     // while keeping the briefing on `readerNavStack` so Back returns to it.
-    $("briefing-content").addEventListener("click", (e) => {
+    $("briefing-content").addEventListener("click", async (e) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest("#briefing-pair-btn")
+      ) {
+        const ok = await requestPairing("unauthorized");
+        if (ok) {
+          await loadBriefings();
+        }
+        return;
+      }
       if (
         e.target instanceof Element &&
         e.target.closest("#briefing-retry-btn")
@@ -7738,21 +7866,48 @@
           navTouch = null;
           return;
         }
+        const touch = e.touches[0];
+        const viewportWidth = window.innerWidth || 0;
+        if (
+          touch.clientX < SWIPE_EDGE_GUARD_PX ||
+          (viewportWidth > 0 &&
+            touch.clientX > viewportWidth - SWIPE_EDGE_GUARD_PX)
+        ) {
+          navTouch = null;
+          return;
+        }
         navTouch = {
-          x: e.touches[0].clientX,
-          y: e.touches[0].clientY,
+          x: touch.clientX,
+          y: touch.clientY,
           inHScroller: hasHorizontalOverflow(e.target),
         };
       },
       { passive: true },
     );
     $("reader-scroll").addEventListener(
+      "touchcancel",
+      () => {
+        navTouch = null;
+      },
+      { passive: true },
+    );
+    $("reader-scroll").addEventListener(
       "touchend",
       (e) => {
-        if (!navTouch || navTouch.inHScroller) return;
+        if (!navTouch || navTouch.inHScroller) {
+          navTouch = null;
+          return;
+        }
         const dx = e.changedTouches[0].clientX - navTouch.x;
         const dy = e.changedTouches[0].clientY - navTouch.y;
         navTouch = null;
+        const selection =
+          typeof window.getSelection === "function"
+            ? window.getSelection()
+            : null;
+        if (selection && String(selection).trim().length > 0) {
+          return;
+        }
         if (Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 2) return;
         goAdjacentArticle(dx > 0 ? -1 : 1);
       },
