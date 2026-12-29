@@ -79,6 +79,7 @@ mod diagnostics;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
 // Zotero / Obsidian plus custom webhook + URL-scheme senders.
 mod integrations;
+mod local_tts_commands;
 mod mcp_server;
 mod notify;
 mod page_view;
@@ -614,6 +615,16 @@ pub fn run() {
             commands::get_tts_engine_status,
             commands::synthesize_tts_speech,
             commands::export_briefing_audio,
+            local_tts_commands::get_local_tts_status,
+            local_tts_commands::get_local_tts_config,
+            local_tts_commands::save_local_tts_config,
+            local_tts_commands::pick_local_tts_model_dir,
+            local_tts_commands::download_local_tts_runtime,
+            local_tts_commands::download_local_tts_models,
+            local_tts_commands::download_local_tts_ja_dict,
+            local_tts_commands::cancel_local_tts_download,
+            local_tts_commands::delete_local_tts_assets,
+            local_tts_commands::test_local_tts_voice,
             commands::ai_dedup_articles,
             commands::dedup_undo_merge,
             commands::dedup_undo_run,

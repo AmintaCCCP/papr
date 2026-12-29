@@ -5,6 +5,7 @@ import * as api from "../api";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { getLocalTtsCopy } from "../lib/localTtsI18n";
 import { saveTextFile } from "../lib/save";
 import {
   consumeSettingsScrollTarget,
@@ -23,9 +24,10 @@ import type {
 import BriefingSchedulesPanel from "./BriefingSchedulesPanel";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
+import LocalTtsSettingsPanel from "./LocalTtsSettingsPanel";
 import { Row, Select, Toggle } from "./SettingsControls";
 
-type TtsMode = "auto" | "cloud" | "os";
+type TtsMode = "auto" | "cloud" | "local" | "os";
 
 const TTS_VOICES = [
   "alloy",
@@ -123,7 +125,8 @@ export default function AiSettingsSection({
 }: {
   onToast: (m: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const localTtsCopy = getLocalTtsCopy(i18n.language);
   const qc = useQueryClient();
 
   const routing = useQuery({
@@ -365,6 +368,7 @@ export default function AiSettingsSection({
 
   // ── Spoken Briefing TTS settings ──
   const [ttsMode, setTtsMode] = useState<TtsMode>("auto");
+  const [localTtsReady, setLocalTtsReady] = useState(false);
   const [ttsApiKey, setTtsApiKey] = useState("");
   const [ttsBaseUrl, setTtsBaseUrl] = useState("");
   const [ttsModel, setTtsModel] = useState("");
@@ -502,7 +506,12 @@ export default function AiSettingsSection({
       api.getSetting("tts_voice"),
     ])
       .then(([mode, key, baseUrl, model, voice]) => {
-        if (mode === "cloud" || mode === "os" || mode === "auto") {
+        if (
+          mode === "cloud" ||
+          mode === "local" ||
+          mode === "os" ||
+          mode === "auto"
+        ) {
           setTtsMode(mode);
         }
         if (typeof key === "string") setTtsApiKey(key);
@@ -943,6 +952,7 @@ export default function AiSettingsSection({
             options={[
               { value: "auto", label: t("settings.ai.ttsModeAuto") },
               { value: "cloud", label: t("settings.ai.ttsModeCloud") },
+              { value: "local", label: localTtsCopy.modeOptionLabel },
               { value: "os", label: t("settings.ai.ttsModeOs") },
             ]}
             onChange={(v) => {
@@ -956,16 +966,22 @@ export default function AiSettingsSection({
         <div className="briefing-tts-status" role="status">
           {ttsMode === "os"
             ? t("settings.ai.ttsSourceOs")
-            : ttsApiKey.trim()
-              ? t("settings.ai.ttsSourceDedicated")
-              : config.strong.provider === "openai" &&
-                  config.strong.apiKey.trim()
-                ? t("settings.ai.ttsSourceInherited")
-                : ttsMode === "cloud"
-                  ? t("settings.ai.ttsSourceMissingKey")
-                  : t("settings.ai.ttsSourceOs")}
+            : ttsMode === "local"
+              ? localTtsReady
+                ? localTtsCopy.modeStatusReady
+                : localTtsCopy.modeStatusMissing
+              : ttsApiKey.trim()
+                ? t("settings.ai.ttsSourceDedicated")
+                : config.strong.provider === "openai" &&
+                    config.strong.apiKey.trim()
+                  ? t("settings.ai.ttsSourceInherited")
+                  : ttsMode === "cloud"
+                    ? t("settings.ai.ttsSourceMissingKey")
+                    : localTtsReady
+                      ? localTtsCopy.modeStatusReady
+                      : t("settings.ai.ttsSourceOs")}
         </div>
-        {ttsMode !== "os" && (
+        {(ttsMode === "auto" || ttsMode === "cloud") && (
           <>
             <Row
               label={t("settings.ai.ttsApiKey")}
@@ -1145,6 +1161,12 @@ export default function AiSettingsSection({
               </div>
             </Row>
           </>
+        )}
+        {(ttsMode === "local" || ttsMode === "auto") && (
+          <LocalTtsSettingsPanel
+            onToast={onToast}
+            onReadyChange={setLocalTtsReady}
+          />
         )}
       </div>
 
