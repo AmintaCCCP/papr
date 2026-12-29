@@ -686,6 +686,9 @@ export default function AiSettingsSection({
               (migratedLegacyFish ? "fish_audio" : "openai_compat"),
           );
 
+          // Legacy Fish values are only carried over while no provider was
+          // saved explicitly, matching load_briefing_tts_config's migration
+          // rule; otherwise the panel shows values the backend never reads.
           if (migratedLegacyFish) {
             setTtsFishApiKey(rawFishKey || rawKey);
             setTtsFishBaseUrl(
@@ -1491,36 +1494,34 @@ export default function AiSettingsSection({
                   label={t("settings.ai.ttsVoice")}
                   desc={t("settings.ai.ttsVoiceDesc")}
                 >
-                  <>
-                    <input
-                      id="ai-tts-voice"
-                      aria-label={t("settings.ai.ttsVoice")}
-                      className="s-text-input"
-                      type="text"
-                      list="ai-tts-voice-presets"
-                      {...NO_AUTOCORRECT}
-                      value={ttsVoice}
-                      placeholder="alloy"
-                      onChange={(e) => {
-                        setTtsVoice(e.target.value);
-                        invalidateTtsTest();
-                      }}
-                      onBlur={() => {
-                        const trimmed = ttsVoice.trim();
-                        if (trimmed !== ttsVoice) setTtsVoice(trimmed);
-                        void saveSetting(
-                          "tts_voice",
-                          trimmed,
-                          t("settings.ai.ttsVoice"),
-                        );
-                      }}
-                    />
-                    <datalist id="ai-tts-voice-presets">
-                      {TTS_VOICES.map((v) => (
-                        <option key={v} value={v} />
-                      ))}
-                    </datalist>
-                  </>
+                  <input
+                    id="ai-tts-voice"
+                    aria-label={t("settings.ai.ttsVoice")}
+                    className="s-text-input"
+                    type="text"
+                    list="ai-tts-voice-presets"
+                    {...NO_AUTOCORRECT}
+                    value={ttsVoice}
+                    placeholder="alloy"
+                    onChange={(e) => {
+                      setTtsVoice(e.target.value);
+                      invalidateTtsTest();
+                    }}
+                    onBlur={() => {
+                      const trimmed = ttsVoice.trim();
+                      if (trimmed !== ttsVoice) setTtsVoice(trimmed);
+                      void saveSetting(
+                        "tts_voice",
+                        trimmed,
+                        t("settings.ai.ttsVoice"),
+                      );
+                    }}
+                  />
+                  <datalist id="ai-tts-voice-presets">
+                    {TTS_VOICES.map((v) => (
+                      <option key={v} value={v} />
+                    ))}
+                  </datalist>
                 </Row>
               </>
             ) : (
@@ -1607,36 +1608,34 @@ export default function AiSettingsSection({
                   label={t("settings.ai.ttsFishModel")}
                   desc={t("settings.ai.ttsFishModelDesc")}
                 >
-                  <>
-                    <input
-                      id="ai-tts-fish-model"
-                      aria-label={t("settings.ai.ttsFishModel")}
-                      className="s-text-input"
-                      type="text"
-                      list="ai-tts-fish-model-presets"
-                      {...NO_AUTOCORRECT}
-                      value={ttsFishModel}
-                      placeholder="s1"
-                      onChange={(e) => {
-                        setTtsFishModel(e.target.value);
-                        invalidateTtsTest();
-                      }}
-                      onBlur={() => {
-                        const trimmed = ttsFishModel.trim();
-                        if (trimmed !== ttsFishModel) setTtsFishModel(trimmed);
-                        void saveSetting(
-                          "tts_fish_model",
-                          trimmed,
-                          t("settings.ai.ttsFishModel"),
-                        );
-                      }}
-                    />
-                    <datalist id="ai-tts-fish-model-presets">
-                      {FISH_AUDIO_ENGINE_MODELS.map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
-                  </>
+                  <input
+                    id="ai-tts-fish-model"
+                    aria-label={t("settings.ai.ttsFishModel")}
+                    className="s-text-input"
+                    type="text"
+                    list="ai-tts-fish-model-presets"
+                    {...NO_AUTOCORRECT}
+                    value={ttsFishModel}
+                    placeholder="s1"
+                    onChange={(e) => {
+                      setTtsFishModel(e.target.value);
+                      invalidateTtsTest();
+                    }}
+                    onBlur={() => {
+                      const trimmed = ttsFishModel.trim();
+                      if (trimmed !== ttsFishModel) setTtsFishModel(trimmed);
+                      void saveSetting(
+                        "tts_fish_model",
+                        trimmed,
+                        t("settings.ai.ttsFishModel"),
+                      );
+                    }}
+                  />
+                  <datalist id="ai-tts-fish-model-presets">
+                    {FISH_AUDIO_ENGINE_MODELS.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
                 </Row>
                 <Row
                   label={t("settings.ai.ttsFishReferenceId")}
