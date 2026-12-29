@@ -4226,6 +4226,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.18",
+ "tinyasr",
  "tokenizers",
  "tokio",
  "url",
@@ -6776,6 +6777,11 @@ checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
 dependencies = [
  "crunchy",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinyasr?rev=8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0#8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0"
 
 [[package]]
 name = "tinystr"

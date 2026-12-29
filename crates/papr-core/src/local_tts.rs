@@ -514,15 +514,49 @@ fn neutts_binary_name() -> &'static str {
 
 /// Locate the installed `neutts` CLI binary under `<models_dir>/tts/neutts/runtime/`.
 pub fn find_neutts_binary(models_dir: &Path) -> Option<PathBuf> {
+    find_neutts_binary_in(models_dir, None)
+}
+
+/// Locate the `neutts` CLI binary across:
+/// 1. Managed runtime directory (`<models_dir>/tts/neutts/runtime/{neutts,bin/neutts}`)
+/// 2. Optional user-selected offline model directory (`<custom_dir>/{neutts,bin/neutts,runtime/neutts}`)
+/// 3. System `PATH`
+pub fn find_neutts_binary_in(
+    models_dir: &Path,
+    custom_model_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let bin_name = neutts_binary_name();
     let runtime_dir = neutts_runtime_dir(models_dir);
-    let direct = runtime_dir.join(neutts_binary_name());
-    if direct.is_file() {
-        return Some(direct);
+    for candidate in [
+        runtime_dir.join(bin_name),
+        runtime_dir.join("bin").join(bin_name),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
-    let bin_sub = runtime_dir.join("bin").join(neutts_binary_name());
-    if bin_sub.is_file() {
-        return Some(bin_sub);
+
+    if let Some(custom) = custom_model_dir.filter(|p| !p.as_os_str().is_empty()) {
+        for candidate in [
+            custom.join(bin_name),
+            custom.join("bin").join(bin_name),
+            custom.join("runtime").join(bin_name),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
     }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
     None
 }
 
@@ -641,7 +675,7 @@ pub fn inspect_local_tts_status(models_dir: &Path, cfg: &LocalTtsConfig) -> Loca
         .clone()
         .unwrap_or_else(|| neutts_default_models_dir(models_dir));
 
-    let runtime_installed = find_neutts_binary(models_dir).is_some();
+    let runtime_installed = find_neutts_binary_in(models_dir, custom_dir_opt.as_deref()).is_some();
     let models_installed = resolve_model_paths(models_dir, custom_dir_opt.as_deref()).is_some();
     let ja_dict_installed = is_ja_dict_installed(models_dir);
     let voice_preset = find_voice_preset(&cfg.voice);
@@ -685,7 +719,8 @@ pub fn inspect_local_tts_status(models_dir: &Path, cfg: &LocalTtsConfig) -> Loca
 
 /// Fast check used by `BriefingTtsMode::Auto` and `get_tts_engine_status`.
 pub fn is_local_tts_ready(cfg: &LocalTtsRuntimeConfig) -> bool {
-    let runtime_ok = find_neutts_binary(&cfg.models_dir).is_some();
+    let runtime_ok =
+        find_neutts_binary_in(&cfg.models_dir, cfg.custom_model_dir.as_deref()).is_some();
     let models_ok = resolve_model_paths(&cfg.models_dir, cfg.custom_model_dir.as_deref()).is_some();
     let voice_preset = find_voice_preset(&cfg.voice);
     let ja_ok = !voice_preset.requires_ja_dict || is_ja_dict_installed(&cfg.models_dir);
@@ -1052,7 +1087,7 @@ where
         .map_err(|e| AppError::other(format!("create neutts dir: {e}")))?;
 
     let archive_path = root.join(archive_name);
-    download_file_streaming(
+    if let Err(err) = download_file_streaming(
         client,
         &archive_url,
         &archive_path,
@@ -1061,7 +1096,17 @@ where
         "runtime",
         &mut on_progress,
     )
-    .await?;
+    .await
+    {
+        if err.to_string().contains("404") {
+            return Err(AppError::other(format!(
+                "Prebuilt NeuTTS runtime archive ({archive_name}) was not found at {NEUTTS_SIDECAR_REPO} release '{NEUTTS_SIDECAR_TAG}' (HTTP 404). \
+Publish the '{NEUTTS_SIDECAR_TAG}' sidecar release via the 'Build NeuTTS Sidecar' workflow, or build neutts locally with -DNEUTTS_TELEMETRY_DEFAULT=-1 and place the binary in {} or on your PATH.",
+                runtime_dir.display()
+            )));
+        }
+        return Err(err);
+    }
 
     // Verify against SHA256SUMS.txt if published alongside the release.
     if let Ok(resp) = client.get(&sums_url).send().await {
@@ -1572,9 +1617,9 @@ fn run_neutts_chunk_blocking(
 ) -> AppResult<Vec<i16>> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let bin = find_neutts_binary(&cfg.models_dir).ok_or_else(|| {
-        AppError::other("Local NeuTTS runtime is missing. Download it in Settings → AI.")
-    })?;
+    let bin = find_neutts_binary_in(&cfg.models_dir, cfg.custom_model_dir.as_deref()).ok_or_else(
+        || AppError::other("Local NeuTTS runtime is missing. Download it in Settings → AI."),
+    )?;
     let (backbone, decoder) = resolve_model_paths(&cfg.models_dir, cfg.custom_model_dir.as_deref())
         .ok_or_else(|| {
             AppError::other(
@@ -1587,9 +1632,28 @@ fn run_neutts_chunk_blocking(
         ));
     }
 
-    let runtime_dir = neutts_runtime_dir(&cfg.models_dir);
-    let data_dir = neutts_data_dir(&cfg.models_dir);
-    let voice_path = neutts_voices_dir(&cfg.models_dir).join(format!("{}.mtv", voice_preset.id));
+    let managed_runtime = neutts_runtime_dir(&cfg.models_dir);
+    let runtime_dir = if managed_runtime.is_dir() {
+        managed_runtime
+    } else {
+        bin.parent().unwrap_or(&managed_runtime).to_path_buf()
+    };
+    let data_dir = if neutts_data_dir(&cfg.models_dir).is_dir() {
+        neutts_data_dir(&cfg.models_dir)
+    } else {
+        runtime_dir.join("neutts-data")
+    };
+    let voice_path = {
+        let managed_voice =
+            neutts_voices_dir(&cfg.models_dir).join(format!("{}.mtv", voice_preset.id));
+        if managed_voice.is_file() {
+            managed_voice
+        } else {
+            runtime_dir
+                .join("voices")
+                .join(format!("{}.mtv", voice_preset.id))
+        }
+    };
     let voice_opt = voice_path.is_file().then_some(voice_path.as_path());
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2004,5 +2068,16 @@ mod tests {
                 "http://192.168.1.50:8080/{NEUTTS_HF_REPO}/resolve/{NEUTTS_HF_COMMIT}/{NEUTTS_BACKBONE_FILE}"
             )
         );
+    }
+
+    #[test]
+    fn find_neutts_binary_in_checks_custom_dir() {
+        let managed = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let custom_bin = custom.path().join(neutts_binary_name());
+        std::fs::write(&custom_bin, b"fake-neutts").unwrap();
+
+        let found = find_neutts_binary_in(managed.path(), Some(custom.path()));
+        assert_eq!(found.as_deref(), Some(custom_bin.as_path()));
     }
 }

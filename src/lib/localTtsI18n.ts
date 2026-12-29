@@ -61,6 +61,16 @@ export interface LocalTtsCopy {
   stageLabels: Record<string, string>;
   licenseTitle: string;
   licenseBody: string;
+  advancedSummary: string;
+  autoSummaryTitle: string;
+  autoSummaryDesc: string;
+  autoStepCloud: string;
+  autoStepLocal: string;
+  autoStepOs: string;
+  autoConfigured: string;
+  autoNotConfigured: string;
+  autoAlwaysAvailable: string;
+  autoConfigureBtn: string;
 }
 
 const ZH_COPY: LocalTtsCopy = {
@@ -149,6 +159,16 @@ const ZH_COPY: LocalTtsCopy = {
   licenseTitle: "NeuTTS Open License v1.1",
   licenseBody:
     "个人与非商业用途免费；商业实体年营收低于 100 万美元免费使用。模型权重与运行时不随主安装包分发，全部按需下载。",
+  advancedSummary: "高级设置（镜像、离线目录与日语词典）",
+  autoSummaryTitle: "自动模式回退优先级",
+  autoSummaryDesc: "朗读与简报导出将按以下顺序自动选择第一个就绪的语音引擎：",
+  autoStepCloud: "1. 云端 TTS",
+  autoStepLocal: "2. 本地神经语音（NeuTTS）",
+  autoStepOs: "3. 系统语音（OS）",
+  autoConfigured: "已配置",
+  autoNotConfigured: "未配置",
+  autoAlwaysAvailable: "始终可用",
+  autoConfigureBtn: "去配置",
 };
 
 const EN_COPY: LocalTtsCopy = {
@@ -241,6 +261,17 @@ const EN_COPY: LocalTtsCopy = {
   licenseTitle: "NeuTTS Open License v1.1",
   licenseBody:
     "Free for personal/non-commercial use and commercial organizations with under $1M annual revenue. Models and runtime are downloaded on demand and never bundled in the installer.",
+  advancedSummary: "Advanced (Mirror, Offline Folder & Japanese Dictionary)",
+  autoSummaryTitle: "Auto Mode Fallback Priority",
+  autoSummaryDesc:
+    "Read-aloud and briefing audio automatically pick the first ready engine in order:",
+  autoStepCloud: "1. Cloud TTS",
+  autoStepLocal: "2. Local Neural (NeuTTS)",
+  autoStepOs: "3. System Speech (OS)",
+  autoConfigured: "Configured",
+  autoNotConfigured: "Not Configured",
+  autoAlwaysAvailable: "Always Available",
+  autoConfigureBtn: "Configure",
 };
 
 const JA_COPY: LocalTtsCopy = {
@@ -331,6 +362,17 @@ const JA_COPY: LocalTtsCopy = {
   licenseTitle: "NeuTTS Open License v1.1",
   licenseBody:
     "個人・非商用利用および年間収益 100 万ドル未満の商用利用は無料です。モデルとランタイムはオンデマンドで取得され、インストーラーには含まれません。",
+  advancedSummary: "詳細設定（ミラー・ローカルフォルダ・日本語辞書）",
+  autoSummaryTitle: "自動モードのフォールバック優先順位",
+  autoSummaryDesc:
+    "読み上げとブリーフィング書き出しは次の順で利用可能なエンジンを選択します：",
+  autoStepCloud: "1. クラウド TTS",
+  autoStepLocal: "2. ローカル神経音声（NeuTTS）",
+  autoStepOs: "3. システム音声（OS）",
+  autoConfigured: "設定済み",
+  autoNotConfigured: "未設定",
+  autoAlwaysAvailable: "常に利用可能",
+  autoConfigureBtn: "設定へ",
 };
 
 export function getLocalTtsCopy(lang: string | undefined): LocalTtsCopy {

@@ -91,7 +91,6 @@ const MAX_AUDIO_BYTES: u64 = 512 * 1024 * 1024;
 // SQLite settings keys for ASR configuration.
 pub const SETTING_ASR_MODE: &str = "podcast_asr_mode";
 pub const SETTING_ASR_LOCAL_ENGINE: &str = "podcast_asr_local_engine";
-pub const SETTING_ASR_TINYASR_BINARY_PATH: &str = "podcast_asr_tinyasr_binary_path";
 pub const SETTING_ASR_LANGUAGE: &str = "podcast_asr_language";
 pub const SETTING_ASR_CLOUD_PROVIDER: &str = "podcast_asr_cloud_provider";
 pub const SETTING_ASR_CLOUD_BASE_URL: &str = "podcast_asr_cloud_base_url";
@@ -235,9 +234,6 @@ pub struct PodcastAsrConfig {
     /// Local engine: `"qwen3"` (default) or `"tinyasr"`.
     #[serde(default = "default_local_engine")]
     pub local_engine: String,
-    /// Optional user-configured path to an external `tinyasr-cli` binary.
-    #[serde(default)]
-    pub tinyasr_binary_path: Option<String>,
     /// Language hint: `"auto"`, `"zh"`, `"en"`, `"ja"`, etc.
     pub language: String,
     /// `"doubao"` | `"siliconflow"` | `"groq"` | `"openai"` | `"custom"`.
@@ -256,7 +252,6 @@ impl fmt::Debug for PodcastAsrConfig {
         f.debug_struct("PodcastAsrConfig")
             .field("mode", &self.mode)
             .field("local_engine", &self.local_engine)
-            .field("tinyasr_binary_path", &self.tinyasr_binary_path)
             .field("language", &self.language)
             .field("cloud_provider", &self.cloud_provider)
             .field("cloud_base_url", &self.cloud_base_url)
@@ -280,7 +275,6 @@ impl Default for PodcastAsrConfig {
         Self {
             mode: "local".to_string(),
             local_engine: default_local_engine(),
-            tinyasr_binary_path: None,
             language: "auto".to_string(),
             cloud_provider: preset.id.to_string(),
             cloud_base_url: preset.base_url.to_string(),
@@ -300,9 +294,6 @@ pub struct PodcastAsrConfigInput {
     /// preserves the previously saved engine for backwards compatibility.
     #[serde(default)]
     pub local_engine: Option<String>,
-    /// Optional custom path to `tinyasr-cli` (empty string clears it; `None` preserves).
-    #[serde(default)]
-    pub tinyasr_binary_path: Option<String>,
     pub language: String,
     pub cloud_provider: String,
     pub cloud_base_url: String,
@@ -339,9 +330,6 @@ pub fn load_asr_config(conn: &Connection) -> PodcastAsrConfig {
         Some(v) if v.trim().eq_ignore_ascii_case("tinyasr") => "tinyasr".to_string(),
         _ => "qwen3".to_string(),
     };
-    let tinyasr_binary_path = read(SETTING_ASR_TINYASR_BINARY_PATH)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     let language = read(SETTING_ASR_LANGUAGE)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -373,7 +361,6 @@ pub fn load_asr_config(conn: &Connection) -> PodcastAsrConfig {
     PodcastAsrConfig {
         mode,
         local_engine,
-        tinyasr_binary_path,
         language,
         cloud_provider,
         cloud_base_url,
@@ -413,9 +400,6 @@ pub fn save_asr_config(
             "qwen3"
         };
         db::set_setting(conn, SETTING_ASR_LOCAL_ENGINE, normalized_engine)?;
-    }
-    if let Some(ref bin_path) = input.tinyasr_binary_path {
-        db::set_setting(conn, SETTING_ASR_TINYASR_BINARY_PATH, bin_path.trim())?;
     }
     db::set_setting(conn, SETTING_ASR_LANGUAGE, language)?;
     db::set_setting(conn, SETTING_ASR_CLOUD_PROVIDER, preset.id)?;
@@ -3016,20 +3000,18 @@ pub async fn transcribe_audio_url(
 
     enum LocalAsrBackend {
         Qwen3 { bin: PathBuf, model: PathBuf },
-        TinyAsr { bin: PathBuf, models_dir: PathBuf },
+        TinyAsr { models_dir: PathBuf },
     }
 
-    // 1. For local mode, ensure CrispASR + Qwen3-ASR assets or validate TinyASR sidecar & models.
+    // 1. For local mode, ensure CrispASR + Qwen3-ASR assets or validate embedded TinyASR models.
     let local_assets = if cfg.mode != "cloud" {
         if cfg.local_engine.eq_ignore_ascii_case("tinyasr") {
-            let (bin, _) =
-                tinyasr::resolve_tinyasr_binary(models_dir, cfg.tinyasr_binary_path.as_deref())
-                    .ok_or_else(|| {
-                        AppError::coded_detail(
-                            "asrLocalFailed",
-                            "tinyasr-cli sidecar binary is not installed",
-                        )
-                    })?;
+            if !tinyasr::has_vad_model(models_dir) {
+                return Err(AppError::coded_detail(
+                    "asrLocalFailed",
+                    "TinyASR VAD model (silero_vad.onnx) is not installed; download it in Settings → Podcast",
+                ));
+            }
             if !tinyasr::has_language_model_for(models_dir, &cfg.language) {
                 return Err(AppError::coded_detail(
                     "asrLocalFailed",
@@ -3040,7 +3022,6 @@ pub async fn transcribe_audio_url(
                 ));
             }
             Some(LocalAsrBackend::TinyAsr {
-                bin,
                 models_dir: tinyasr::tinyasr_models_dir(models_dir),
             })
         } else {
@@ -3120,10 +3101,9 @@ pub async fn transcribe_audio_url(
             .await?
         }
         Some(LocalAsrBackend::TinyAsr {
-            bin,
             models_dir: tiny_dir,
         }) => {
-            tinyasr::run_tinyasr_local(&bin, &tiny_dir, &wav_path, &cfg.language, &cancel, |pct| {
+            tinyasr::run_tinyasr_local(&tiny_dir, &wav_path, &cfg.language, &cancel, |pct| {
                 emit(&mut on_event, "transcribing", pct, None, None, None);
             })
             .await?
@@ -3362,7 +3342,6 @@ mod tests {
             &PodcastAsrConfigInput {
                 mode: "cloud".to_string(),
                 local_engine: Some("tinyasr".to_string()),
-                tinyasr_binary_path: Some("/usr/local/bin/tinyasr-cli".to_string()),
                 language: "zh".to_string(),
                 cloud_provider: "siliconflow".to_string(),
                 cloud_base_url: "https://api.siliconflow.cn/v1".to_string(),
@@ -3373,10 +3352,6 @@ mod tests {
         .unwrap();
         assert_eq!(saved.mode, "cloud");
         assert_eq!(saved.local_engine, "tinyasr");
-        assert_eq!(
-            saved.tinyasr_binary_path.as_deref(),
-            Some("/usr/local/bin/tinyasr-cli")
-        );
         assert_eq!(saved.language, "zh");
         assert_eq!(saved.cloud_provider, "siliconflow");
         assert!(saved.has_cloud_api_key);
@@ -3391,14 +3366,13 @@ mod tests {
         );
 
         // Clearing a provider key must not fall back to the legacy shared key,
-        // and omitting local_engine / tinyasr_binary_path preserves existing values.
+        // and omitting local_engine preserves existing values.
         db::set_setting(&conn, SETTING_ASR_LEGACY_KEY, "legacy-key").unwrap();
         let cleared = save_asr_config(
             &conn,
             &PodcastAsrConfigInput {
                 mode: "cloud".to_string(),
                 local_engine: None,
-                tinyasr_binary_path: None,
                 language: "zh".to_string(),
                 cloud_provider: "siliconflow".to_string(),
                 cloud_base_url: "https://api.siliconflow.cn/v1".to_string(),
@@ -3410,10 +3384,6 @@ mod tests {
         assert!(!cleared.has_cloud_api_key);
         assert!(cleared.cloud_api_key.is_empty());
         assert_eq!(cleared.local_engine, "tinyasr");
-        assert_eq!(
-            cleared.tinyasr_binary_path.as_deref(),
-            Some("/usr/local/bin/tinyasr-cli")
-        );
     }
 
     #[test]
@@ -4044,7 +4014,6 @@ mod tests {
         PodcastAsrConfig {
             mode: "cloud".to_string(),
             local_engine: default_local_engine(),
-            tinyasr_binary_path: None,
             language: "en".to_string(),
             cloud_provider: provider.to_string(),
             cloud_base_url: base_url,

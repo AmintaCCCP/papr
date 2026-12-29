@@ -65,14 +65,28 @@ export function errorText(e: unknown): string {
     const detail = e.detail ?? "";
     const resolved = resolveCodedError(e.code, detail, defaultTranslate);
     if (resolved) return resolved;
-    return detail || i18n.t("error.unknown");
+    return detail || e.code || i18n.t("error.unknown");
   }
   if (typeof e === "string") return e;
-  if (e instanceof Error) return e.message;
-  if (e && typeof e === "object" && "message" in e) {
-    return String((e as { message: unknown }).message);
+  if (e instanceof Error) return e.message || e.name;
+  if (e && typeof e === "object") {
+    const rec = e as Record<string, unknown>;
+    for (const field of ["message", "detail", "error", "details"] as const) {
+      const val = rec[field];
+      if (typeof val === "string" && val.trim()) {
+        return val.trim();
+      }
+    }
+    try {
+      const serialized = JSON.stringify(e);
+      if (serialized && serialized !== "{}") return serialized;
+    } catch {
+      // fall through to localized unknown error
+    }
+    return i18n.t("error.unknown");
   }
-  return String(e);
+  const str = String(e);
+  return str === "[object Object]" ? i18n.t("error.unknown") : str;
 }
 
 /** A feed's `fetch_error` for display: coded errors (`xAuthRequired`, …)

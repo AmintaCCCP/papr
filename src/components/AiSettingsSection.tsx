@@ -5,6 +5,7 @@ import * as api from "../api";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { getLocalTtsStatus } from "../lib/localTtsApi";
 import { getLocalTtsCopy } from "../lib/localTtsI18n";
 import { saveTextFile } from "../lib/save";
 import {
@@ -369,6 +370,23 @@ export default function AiSettingsSection({
   // ── Spoken Briefing TTS settings ──
   const [ttsMode, setTtsMode] = useState<TtsMode>("auto");
   const [localTtsReady, setLocalTtsReady] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const refreshLocalReady = () => {
+      getLocalTtsStatus()
+        .then((st) => {
+          if (active) setLocalTtsReady(st.ready);
+        })
+        .catch(() => {});
+    };
+    refreshLocalReady();
+    window.addEventListener("papr:tts-config-changed", refreshLocalReady);
+    return () => {
+      active = false;
+      window.removeEventListener("papr:tts-config-changed", refreshLocalReady);
+    };
+  }, []);
   const [ttsApiKey, setTtsApiKey] = useState("");
   const [ttsBaseUrl, setTtsBaseUrl] = useState("");
   const [ttsModel, setTtsModel] = useState("");
@@ -981,7 +999,101 @@ export default function AiSettingsSection({
                       ? localTtsCopy.modeStatusReady
                       : t("settings.ai.ttsSourceOs")}
         </div>
-        {(ttsMode === "auto" || ttsMode === "cloud") && (
+        {ttsMode === "auto" && (
+          <div className="tts-auto-summary" data-testid="tts-auto-summary">
+            <div className="tts-auto-summary-head">
+              <span className="tts-auto-summary-title">
+                {localTtsCopy.autoSummaryTitle}
+              </span>
+              <span className="tts-auto-summary-desc">
+                {localTtsCopy.autoSummaryDesc}
+              </span>
+            </div>
+            <div className="tts-auto-steps">
+              <div className="tts-auto-step">
+                <div className="tts-auto-step-main">
+                  <span className="tts-auto-step-name">
+                    {localTtsCopy.autoStepCloud}
+                  </span>
+                  <span
+                    className={`local-tts-badge ${
+                      ttsApiKey.trim() ||
+                      (
+                        config.strong.provider === "openai" &&
+                          config.strong.apiKey.trim()
+                      )
+                        ? "is-ready"
+                        : ""
+                    }`}
+                  >
+                    {ttsApiKey.trim() ||
+                    (config.strong.provider === "openai" &&
+                      config.strong.apiKey.trim())
+                      ? localTtsCopy.autoConfigured
+                      : localTtsCopy.autoNotConfigured}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="s-btn"
+                  data-testid="tts-auto-jump-cloud"
+                  onClick={() => {
+                    setTtsMode("cloud");
+                    invalidateTtsTest();
+                    void saveSetting(
+                      "tts_mode",
+                      "cloud",
+                      t("settings.ai.ttsMode"),
+                    );
+                  }}
+                >
+                  {localTtsCopy.autoConfigureBtn}
+                </button>
+              </div>
+              <div className="tts-auto-step">
+                <div className="tts-auto-step-main">
+                  <span className="tts-auto-step-name">
+                    {localTtsCopy.autoStepLocal}
+                  </span>
+                  <span
+                    className={`local-tts-badge ${localTtsReady ? "is-ready" : ""}`}
+                  >
+                    {localTtsReady
+                      ? localTtsCopy.statusReady
+                      : localTtsCopy.statusSetupNeeded}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="s-btn"
+                  data-testid="tts-auto-jump-local"
+                  onClick={() => {
+                    setTtsMode("local");
+                    invalidateTtsTest();
+                    void saveSetting(
+                      "tts_mode",
+                      "local",
+                      t("settings.ai.ttsMode"),
+                    );
+                  }}
+                >
+                  {localTtsCopy.autoConfigureBtn}
+                </button>
+              </div>
+              <div className="tts-auto-step">
+                <div className="tts-auto-step-main">
+                  <span className="tts-auto-step-name">
+                    {localTtsCopy.autoStepOs}
+                  </span>
+                  <span className="local-tts-badge is-ready">
+                    {localTtsCopy.autoAlwaysAvailable}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+        {ttsMode === "cloud" && (
           <>
             <Row
               label={t("settings.ai.ttsApiKey")}
@@ -1040,6 +1152,7 @@ export default function AiSettingsSection({
             >
               <input
                 id="ai-tts-baseurl"
+                aria-label={t("settings.ai.ttsBaseUrl")}
                 className="s-text-input"
                 type="text"
                 {...NO_AUTOCORRECT}
@@ -1162,7 +1275,7 @@ export default function AiSettingsSection({
             </Row>
           </>
         )}
-        {(ttsMode === "local" || ttsMode === "auto") && (
+        {ttsMode === "local" && (
           <LocalTtsSettingsPanel
             onToast={onToast}
             onReadyChange={setLocalTtsReady}
