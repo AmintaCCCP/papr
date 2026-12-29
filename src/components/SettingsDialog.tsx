@@ -160,6 +160,7 @@ import McpClientsGroup from "./McpClientsGroup";
 import OpmlTransferModal from "./OpmlTransferModal";
 import SemanticSettingsSection from "./SemanticSettingsSection";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
+import TinyAsrSettingsPanel from "./TinyAsrSettingsPanel";
 import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
 
 const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
@@ -2316,87 +2317,95 @@ function PodcastSection() {
         </Row>
 
         {activeMode === "local" ? (
-          <div className="settings-asr-card">
-            <div className="settings-asr-card-head">
-              <div>
-                <div className="settings-asr-card-title">
-                  {t("settings.podcast.asrLocalModelTitle")}
+          <TinyAsrSettingsPanel
+            language={i18n.language}
+            asrConfig={asrConfig}
+            onConfigSaved={(saved) =>
+              qc.setQueryData(["podcast-asr-config"], saved)
+            }
+          >
+            <div className="settings-asr-card">
+              <div className="settings-asr-card-head">
+                <div>
+                  <div className="settings-asr-card-title">
+                    {t("settings.podcast.asrLocalModelTitle")}
+                  </div>
+                  <div className="settings-asr-card-desc">
+                    {t("settings.podcast.asrLocalModelDesc")}
+                  </div>
                 </div>
-                <div className="settings-asr-card-desc">
-                  {t("settings.podcast.asrLocalModelDesc")}
-                </div>
-              </div>
-              <span
-                className={`settings-asr-status-pill${asrStatus?.modelInstalled ? " is-ready" : ""}`}
-              >
-                {asrStatus?.modelInstalled
-                  ? t("settings.podcast.asrModelInstalled", {
-                      size: formatBytesCompact(asrStatus.modelSizeBytes),
-                    })
-                  : t("settings.podcast.asrModelNotInstalled")}
-              </span>
-            </div>
-
-            {downloadingModel && (
-              <div className="settings-asr-progress">
-                <div className="settings-asr-progress-meta">
-                  <span>{t(asrStageLabelKey(downloadStage))}</span>
-                  <span>
-                    {downloadBytes
-                      ? `${formatBytesCompact(downloadBytes.done)} / ${formatBytesCompact(downloadBytes.total)} · ${downloadPct}%`
-                      : `${downloadPct}%`}
-                  </span>
-                </div>
-                <div
-                  className="podcast-asr-progress-track"
-                  role="progressbar"
-                  aria-valuenow={downloadPct}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
+                <span
+                  className={`settings-asr-status-pill${asrStatus?.modelInstalled ? " is-ready" : ""}`}
                 >
+                  {asrStatus?.modelInstalled
+                    ? t("settings.podcast.asrModelInstalled", {
+                        size: formatBytesCompact(asrStatus.modelSizeBytes),
+                      })
+                    : t("settings.podcast.asrModelNotInstalled")}
+                </span>
+              </div>
+
+              {downloadingModel && (
+                <div className="settings-asr-progress">
+                  <div className="settings-asr-progress-meta">
+                    <span>{t(asrStageLabelKey(downloadStage))}</span>
+                    <span>
+                      {downloadBytes
+                        ? `${formatBytesCompact(downloadBytes.done)} / ${formatBytesCompact(downloadBytes.total)} · ${downloadPct}%`
+                        : `${downloadPct}%`}
+                    </span>
+                  </div>
                   <div
-                    className="podcast-asr-progress-fill"
-                    style={{ width: `${Math.max(downloadPct, 4)}%` }}
-                  />
+                    className="podcast-asr-progress-track"
+                    role="progressbar"
+                    aria-valuenow={downloadPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className="podcast-asr-progress-fill"
+                      style={{ width: `${Math.max(downloadPct, 4)}%` }}
+                    />
+                  </div>
                 </div>
-              </div>
-            )}
-
-            {downloadError && (
-              <div className="settings-asr-error" role="alert">
-                {downloadError}
-              </div>
-            )}
-
-            <div className="settings-asr-card-actions">
-              {downloadingModel ? (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={handleCancelDownload}
-                >
-                  {t("reader.podcastAsrCancel")}
-                </button>
-              ) : asrStatus?.modelInstalled ? (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={downloadingModel}
-                  onClick={() => void handleDeleteModel()}
-                >
-                  {t("settings.podcast.asrDeleteModel")}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={handleDownloadModel}
-                >
-                  {t("settings.podcast.asrDownloadModel")}
-                </button>
               )}
+
+              {downloadError && (
+                <div className="settings-asr-error" role="alert">
+                  {downloadError}
+                </div>
+              )}
+
+              <div className="settings-asr-card-actions">
+                {downloadingModel ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleCancelDownload}
+                  >
+                    {t("reader.podcastAsrCancel")}
+                  </button>
+                ) : asrStatus?.modelInstalled ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={downloadingModel}
+                    onClick={() => void handleDeleteModel()}
+                  >
+                    {t("settings.podcast.asrDeleteModel")}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={handleDownloadModel}
+                  >
+                    {t("settings.podcast.asrDownloadModel")}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          </TinyAsrSettingsPanel>
         ) : (
           <div className="settings-asr-cloud">
             <Row

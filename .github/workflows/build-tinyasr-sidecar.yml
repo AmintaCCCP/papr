@@ -1,0 +1,122 @@
+name: Build TinyASR Sidecar (GPL-3.0)
+
+on:
+  push:
+    tags:
+      - "tinyasr-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. tinyasr-v0.1.0; leave empty to only upload build artifacts)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-tinyasr-sidecar-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-sidecar:
+    name: Build tinyasr-cli (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset_name: tinyasr-cli-linux-x86_64
+            archive_ext: tar.gz
+            bin_name: tinyasr-cli
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            asset_name: tinyasr-cli-macos-aarch64
+            archive_ext: tar.gz
+            bin_name: tinyasr-cli
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: tinyasr-cli-windows-x86_64
+            archive_ext: zip
+            bin_name: tinyasr-cli.exe
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build tinyasr-cli release binary
+        working-directory: tools/tinyasr-cli
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package sidecar archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-sidecar/stage
+          cp "tools/tinyasr-cli/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist-sidecar/stage/${{ matrix.bin_name }}"
+          cp tools/tinyasr-cli/LICENSE dist-sidecar/stage/LICENSE
+          cp tools/tinyasr-cli/README.md dist-sidecar/stage/README.md
+          chmod +x "dist-sidecar/stage/${{ matrix.bin_name }}"
+          tar -czf "dist-sidecar/${{ matrix.asset_name }}.tar.gz" -C dist-sidecar/stage .
+
+      - name: Package sidecar archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist-sidecar/stage" | Out-Null
+          Copy-Item "tools/tinyasr-cli/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist-sidecar/stage/${{ matrix.bin_name }}"
+          Copy-Item "tools/tinyasr-cli/LICENSE" "dist-sidecar/stage/LICENSE"
+          Copy-Item "tools/tinyasr-cli/README.md" "dist-sidecar/stage/README.md"
+          Compress-Archive -Path "dist-sidecar/stage/*" -DestinationPath "dist-sidecar/${{ matrix.asset_name }}.zip" -Force
+
+      - name: Upload sidecar artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist-sidecar/${{ matrix.asset_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish TinyASR Sidecar Release
+    needs: build-sidecar
+    if: startsWith(github.ref, 'refs/tags/tinyasr-v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download sidecar archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-sidecar
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-sidecar
+          sha256sum tinyasr-cli-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" tinyasr-cli-* SHA256SUMS.txt --clobber --repo "$GH_REPO"
+          else
+            gh release create "$RELEASE_TAG" tinyasr-cli-* SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --title "TinyASR Sidecar $RELEASE_TAG (GPL-3.0-or-later)" \
+              --notes "Standalone GPL-3.0-or-later TinyASR CLI sidecar binaries for on-demand download by Papr. Not bundled in main Papr installers."
+          fi
