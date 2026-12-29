@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -105,8 +106,14 @@ export default function QuotePosterModal({
         showNote: hasNote && showNote,
         scale: 2,
       });
+      if (api.isTauriRuntime()) {
+        await api.copyImage(currentCanvas.toDataURL("image/png"), null);
+        toast.show(t("quotePoster.copied"));
+        return;
+      }
       const blob = await canvasToPngBlob(currentCanvas);
       if (
+        typeof navigator !== "undefined" &&
         typeof navigator.clipboard?.write === "function" &&
         typeof ClipboardItem !== "undefined"
       ) {

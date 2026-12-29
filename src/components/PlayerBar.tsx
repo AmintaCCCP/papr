@@ -503,6 +503,55 @@ export default function PlayerBar() {
     setTtsVolume(state.muted ? 0 : state.volume);
   }, []);
 
+  // Debounce speed slider drags during active OS Web Speech (~150ms) while
+  // applying preset, reset, stepper, and non-speaking rate updates immediately.
+  const [ttsRate, setTtsRate] = useState(() => rate);
+  const ttsRateTimerRef = useRef<number | null>(null);
+  const immediateRateRef = useRef(false);
+  useEffect(() => {
+    if (ttsRateTimerRef.current !== null) {
+      window.clearTimeout(ttsRateTimerRef.current);
+      ttsRateTimerRef.current = null;
+    }
+    if (immediateRateRef.current || !(isTts && ttsEngine === "os" && playing)) {
+      immediateRateRef.current = false;
+      setTtsRate(rate);
+      return;
+    }
+    ttsRateTimerRef.current = window.setTimeout(() => {
+      ttsRateTimerRef.current = null;
+      setTtsRate(rate);
+    }, 150);
+    return () => {
+      if (ttsRateTimerRef.current !== null) {
+        window.clearTimeout(ttsRateTimerRef.current);
+        ttsRateTimerRef.current = null;
+      }
+    };
+  }, [rate, isTts, ttsEngine, playing]);
+
+  const flushTtsRate = useCallback(() => {
+    if (ttsRateTimerRef.current !== null) {
+      window.clearTimeout(ttsRateTimerRef.current);
+      ttsRateTimerRef.current = null;
+    }
+    immediateRateRef.current = false;
+    setTtsRate(usePlayer.getState().rate);
+  }, []);
+
+  const setRateImmediate = useCallback(
+    (nextRate: number) => {
+      immediateRateRef.current = true;
+      setRate(nextRate);
+      if (ttsRateTimerRef.current !== null) {
+        window.clearTimeout(ttsRateTimerRef.current);
+        ttsRateTimerRef.current = null;
+      }
+      setTtsRate(usePlayer.getState().rate);
+    },
+    [setRate],
+  );
+
   // Sleep timer countdown ticker.
   useEffect(() => {
     if (!sleepTimer || sleepTimer.mode !== "countdown") {
@@ -789,7 +838,7 @@ export default function PlayerBar() {
     cancelSpeech();
 
     const utterance = new SpeechSynthesisUtterance(sentence);
-    utterance.rate = rate;
+    utterance.rate = ttsRate;
     utterance.volume = ttsVolume;
     const voice = resolveVoice(voices, voiceUri, track.lang);
     if (voice) {
@@ -852,7 +901,7 @@ export default function PlayerBar() {
     playing,
     sentenceIndex,
     ttsRevision,
-    rate,
+    ttsRate,
     ttsVolume,
     voiceUri,
     voices,
@@ -887,7 +936,7 @@ export default function PlayerBar() {
       Math.min(seekMax || Number.POSITIVE_INFINITY, Math.max(0, time + delta)),
     );
   const stepRate = (delta: number) => {
-    setRate(rate + delta);
+    setRateImmediate(rate + delta);
   };
 
   const totalSentences = isTts ? track.sentences.length : 0;
@@ -1704,7 +1753,7 @@ export default function PlayerBar() {
                 type="button"
                 className="player-speed-header-reset"
                 disabled={rate === 1}
-                onClick={() => setRate(1)}
+                onClick={() => setRateImmediate(1)}
                 title={ctrlCopy.speedReset}
                 aria-label={ctrlCopy.speedReset}
               >
@@ -1718,7 +1767,7 @@ export default function PlayerBar() {
                   type="button"
                   className={`player-speed-preset${rate === preset ? " active" : ""}`}
                   aria-pressed={rate === preset}
-                  onClick={() => setRate(preset)}
+                  onClick={() => setRateImmediate(preset)}
                   title={`${preset}×`}
                   aria-label={`${preset}×`}
                 >
@@ -1763,6 +1812,10 @@ export default function PlayerBar() {
                     setRate(next);
                   }
                 }}
+                onPointerUp={flushTtsRate}
+                onMouseUp={flushTtsRate}
+                onKeyUp={flushTtsRate}
+                onBlur={flushTtsRate}
                 aria-label={ctrlCopy.speedSlider}
                 aria-valuetext={`${rate}×`}
               />

@@ -1636,7 +1636,12 @@ function ArticleList({ onToast }: Props) {
               : e.key === "ArrowDown"
                 ? Math.min(items.length - 1, cur < 0 ? 0 : cur + step)
                 : Math.max(0, cur < 0 ? 0 : cur - step);
-    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    if (
+      e.shiftKey &&
+      (e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        (isGallery && (e.key === "ArrowLeft" || e.key === "ArrowRight")))
+    ) {
       selectArticleRange(
         items[next].id,
         items.map((x) => x.id),
@@ -2266,6 +2271,9 @@ function ArticleList({ onToast }: Props) {
                           selected={selectedId === a.id}
                           bulkSelected={selectedArticleIds.has(a.id)}
                           multiSelectMode={multiSelectMode}
+                          targetLang={targetLang}
+                          translateEngine={translateEngine}
+                          listTranslateMode={listTranslateMode}
                           onRowClick={onRowClick}
                           onContextMenu={onRowContextMenu}
                           onHover={onHover}
@@ -3147,6 +3155,9 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
   selected,
   bulkSelected,
   multiSelectMode,
+  targetLang = "zh-CN",
+  translateEngine = "google",
+  listTranslateMode = "off",
   onRowClick,
   onContextMenu,
   onHover,
@@ -3157,12 +3168,25 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
   selected: boolean;
   bulkSelected: boolean;
   multiSelectMode: boolean;
+  targetLang?: string;
+  translateEngine?: string;
+  listTranslateMode?: "auto" | "off";
   onRowClick: (a: ArticleSummary, e: React.MouseEvent) => void;
   onContextMenu: (a: ArticleSummary, e: React.MouseEvent) => void;
   onHover: (a: ArticleSummary, e: React.MouseEvent) => void;
   onLeaveHover: () => void;
 }) {
   const { t } = useTranslation();
+  const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
+  const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
+  const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
+  const rt = resolveRowTranslation(
+    a,
+    liveTranslation,
+    listTranslateMode,
+    t("error.unknown"),
+    listBilingualTitles,
+  );
   const { src, onError } = useRecoveredThumb(a.imageUrl, a.url);
   const sourceLabel =
     feed?.sourceType === "local_document" &&
@@ -3185,8 +3209,8 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
       role="option"
       aria-selected={multiSelectMode ? bulkSelected : selected}
       className={`art-gallery-card ${selected ? "selected" : ""} ${
-        a.isRead ? "read" : ""
-      }`}
+        bulkSelected ? "bulk-selected" : ""
+      } ${a.isRead ? "read" : ""}`}
       onClick={(e) => onRowClick(a, e)}
       onContextMenu={(e) => onContextMenu(a, e)}
       onMouseEnter={(e) => onHover(a, e)}
@@ -3204,16 +3228,70 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
         ) : (
           <div className="art-gallery-typo">
             <span className="art-gallery-typo-kicker">{sourceLabel}</span>
-            <p className="art-gallery-typo-excerpt">{a.snippet || a.title}</p>
+            <p
+              className="art-gallery-typo-excerpt"
+              lang={rt.snippet ? rt.snippetLang : rt.titleLang}
+              title={rt.hasTranslation ? (a.snippet ?? a.title) : undefined}
+            >
+              {rt.snippet || rt.title}
+            </p>
           </div>
+        )}
+        {multiSelectMode && (
+          <span
+            className={`art-gallery-select-check${bulkSelected ? " checked" : ""}`}
+            aria-hidden="true"
+          >
+            {bulkSelected && <Icon name="check" size={10} />}
+          </span>
         )}
         {!a.isRead && <span className="art-gallery-unread-dot" />}
       </div>
       <div className="art-gallery-body">
-        <h3 className="art-gallery-title">{a.title}</h3>
+        <div className="art-gallery-title-stack">
+          <h3
+            className="art-gallery-title"
+            lang={rt.titleLang}
+            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+          >
+            {rt.title}
+          </h3>
+          {rt.originalTitle && (
+            <p className="art-gallery-title-orig">{rt.originalTitle}</p>
+          )}
+        </div>
         <div className="art-gallery-meta">
           <span className="art-gallery-source">{sourceLabel}</span>
-          <span className="art-gallery-time">{relTime(a.publishedAt)}</span>
+          <span className="art-gallery-meta-end">
+            {(rt.isTranslating || rt.error) && (
+              // biome-ignore lint/a11y/noStaticElementInteractions: mirrors ArticleListRow translate status pattern
+              // biome-ignore lint/a11y/useAriaPropsSupportedByRole: mirrors ArticleListRow translate status pattern
+              <span
+                className={`art-translate-status ${rt.error ? "error" : "loading"}`}
+                data-no-hover-preview
+                title={rt.error || t("articleList.translateStatusLoading")}
+                aria-label={rt.error || t("articleList.translateStatusLoading")}
+                onMouseEnter={onLeaveHover}
+              >
+                <Icon
+                  name={rt.error ? "alert" : "refresh"}
+                  size={11}
+                  className={rt.error ? undefined : "spinning"}
+                />
+              </span>
+            )}
+            {a.isStarred && (
+              <span className="art-gallery-status-icon">
+                <Icon name="star-fill" size={11} />
+              </span>
+            )}
+            {a.readLater && !a.isStarred && (
+              <span className="art-gallery-status-icon">
+                <Icon name="bookmark-fill" size={11} />
+              </span>
+            )}
+            <span className="art-gallery-time">{relTime(a.publishedAt)}</span>
+          </span>
         </div>
       </div>
     </div>

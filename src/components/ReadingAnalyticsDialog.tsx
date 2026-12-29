@@ -1,5 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -21,10 +28,12 @@ interface Props {
   onClose: () => void;
 }
 
-type WindowChoice = 7 | 30 | 90 | null;
+type SignalWindowChoice = 7 | 30 | 90;
+type WindowChoice = SignalWindowChoice | null;
 type AnalyticsView = "duration" | "signal";
 
-const WINDOW_CHOICES: readonly WindowChoice[] = [7, 30, 90, null];
+const DURATION_WINDOW_CHOICES: readonly WindowChoice[] = [7, 30, 90, null];
+const SIGNAL_WINDOW_CHOICES: readonly SignalWindowChoice[] = [7, 30, 90];
 
 function formatDurationCompact(totalSecs: number): string {
   const secs = Math.max(0, Math.round(totalSecs));
@@ -88,6 +97,10 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
 
   const [activeView, setActiveView] = useState<AnalyticsView>("duration");
   const [windowDays, setWindowDays] = useState<WindowChoice>(30);
+  const [signalWindowDays, setSignalWindowDays] =
+    useState<SignalWindowChoice>(30);
+  const durationTabRef = useRef<HTMLButtonElement>(null);
+  const signalTabRef = useRef<HTMLButtonElement>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [busyFeedIds, setBusyFeedIds] = useState<Set<number>>(() => new Set());
@@ -114,7 +127,7 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
 
   useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
-  const highNoiseDays = windowDays ?? 30;
+  const highNoiseDays = signalWindowDays;
 
   const analyticsQuery = useQuery({
     queryKey: ["reading-analytics", windowDays],
@@ -289,8 +302,38 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
     return t("analytics.windowAll");
   };
 
+  const handleTabListKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    let targetView: AnalyticsView | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      targetView = activeView === "duration" ? "signal" : "duration";
+    } else if (e.key === "Home") {
+      targetView = "duration";
+    } else if (e.key === "End") {
+      targetView = "signal";
+    }
+    if (!targetView) return;
+    e.preventDefault();
+    setActiveView(targetView);
+    if (targetView === "duration") {
+      durationTabRef.current?.focus();
+    } else {
+      signalTabRef.current?.focus();
+    }
+  };
+
+  const activeWindowChoices: readonly WindowChoice[] =
+    activeView === "signal" ? SIGNAL_WINDOW_CHOICES : DURATION_WINDOW_CHOICES;
+  const activeWindowValue: WindowChoice =
+    activeView === "signal" ? signalWindowDays : windowDays;
+
   return (
-    <div className="modal-backdrop" {...backdropProps}>
+    <div
+      className="modal-backdrop"
+      data-papr-overlay="modal"
+      data-papr-overlay-id="reading-analytics"
+      {...backdropProps}
+    >
       <div
         ref={dialogRef}
         className="settings-window reading-analytics-window"
@@ -318,10 +361,13 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                   className="reading-analytics-windows"
                   role="tablist"
                   aria-label={signalCopy.viewSwitchAria}
+                  onKeyDown={handleTabListKeyDown}
                 >
                   <button
+                    ref={durationTabRef}
                     type="button"
                     role="tab"
+                    tabIndex={activeView === "duration" ? 0 : -1}
                     aria-selected={activeView === "duration"}
                     className={`reading-analytics-window-btn${activeView === "duration" ? " is-active" : ""}`}
                     onClick={() => setActiveView("duration")}
@@ -330,8 +376,10 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                     {signalCopy.viewDuration}
                   </button>
                   <button
+                    ref={signalTabRef}
                     type="button"
                     role="tab"
+                    tabIndex={activeView === "signal" ? 0 : -1}
                     aria-selected={activeView === "signal"}
                     className={`reading-analytics-window-btn${activeView === "signal" ? " is-active" : ""}`}
                     onClick={() => setActiveView("signal")}
@@ -346,14 +394,17 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                   role="toolbar"
                   aria-label={t("analytics.timeRange")}
                 >
-                  {WINDOW_CHOICES.map((w) => (
+                  {activeWindowChoices.map((w) => (
                     <button
                       key={w ?? "all"}
                       type="button"
-                      className={`reading-analytics-window-btn${windowDays === w ? " is-active" : ""}`}
-                      aria-pressed={windowDays === w}
+                      className={`reading-analytics-window-btn${activeWindowValue === w ? " is-active" : ""}`}
+                      aria-pressed={activeWindowValue === w}
                       onClick={() => {
                         setWindowDays(w);
+                        if (w !== null) {
+                          setSignalWindowDays(w);
+                        }
                         setConfirmClear(false);
                       }}
                     >
@@ -579,11 +630,16 @@ export default function ReadingAnalyticsDialog({ onClose }: Props) {
                                 </div>
                                 <div className="reading-analytics-signal-stats">
                                   <span>
-                                    {signalCopy.recentSummary(
-                                      feed.recentArticleCount,
-                                      feed.recentUnreadCount,
-                                      highNoiseDays,
-                                    )}
+                                    {row.rateSource === "all_time"
+                                      ? signalCopy.allTimeSummary(
+                                          feed.totalArticles,
+                                          feed.unreadCount,
+                                        )
+                                      : signalCopy.recentSummary(
+                                          feed.recentArticleCount,
+                                          feed.recentUnreadCount,
+                                          highNoiseDays,
+                                        )}
                                   </span>
                                 </div>
                               </div>

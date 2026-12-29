@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { registerOverlayEscape } from "../lib/overlay";
 import {
   createCustomTypographyPreset,
   findActivePresetId,
@@ -84,11 +85,27 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetNameDraft, setPresetNameDraft] = useState("");
   const presetInputRef = useRef<HTMLInputElement>(null);
+  const saveTriggerRef = useRef<HTMLButtonElement>(null);
+  const wasSavingPresetRef = useRef(false);
 
   useEffect(() => {
     if (savingPreset) {
+      wasSavingPresetRef.current = true;
       presetInputRef.current?.focus();
+      return;
     }
+    if (wasSavingPresetRef.current) {
+      wasSavingPresetRef.current = false;
+      saveTriggerRef.current?.focus();
+    }
+  }, [savingPreset]);
+
+  useEffect(() => {
+    if (!savingPreset) return;
+    return registerOverlayEscape(() => {
+      setSavingPreset(false);
+      setPresetNameDraft("");
+    });
   }, [savingPreset]);
 
   const presetCopy = useMemo(
@@ -328,6 +345,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
             </div>
           ) : (
             <button
+              ref={saveTriggerRef}
               type="button"
               className="reader-typo-save-trigger"
               disabled={customPresets.length >= MAX_CUSTOM_TYPOGRAPHY_PRESETS}

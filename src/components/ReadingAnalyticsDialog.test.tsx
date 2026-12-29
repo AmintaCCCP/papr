@@ -14,6 +14,7 @@ import {
   buildFeedSignalRankings,
   computeFeedSignalRow,
 } from "../lib/feedSignalStats";
+import { hasActiveOverlay } from "../lib/overlay";
 import { useUi } from "../store";
 import { useToasts } from "../toast";
 import type { FeedHealthItem, FeedHealthSummary } from "../types";
@@ -378,5 +379,145 @@ describe("ReadingAnalyticsDialog", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("registers modal overlay attributes, supports tablist keyboard navigation, hides All in signal view, and shows all-time summary for fallback rows", async () => {
+    vi.spyOn(api, "getReadingAnalytics").mockResolvedValue({
+      windowDays: 30,
+      totalDurationSecs: 1200,
+      readingDurationSecs: 1200,
+      audioDurationSecs: 0,
+      ttsDurationSecs: 0,
+      completedCount: 3,
+      sessionCount: 4,
+      mediaBreakdown: [],
+      topSources: [],
+      hourlyBuckets: Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        durationSecs: 0,
+      })),
+    });
+
+    const healthSpy = vi.spyOn(api, "getFeedHealthSummary").mockResolvedValue({
+      dormantDays: 60,
+      highNoiseDays: 30,
+      highNoiseThreshold: 20,
+      totalFeeds: 2,
+      counts: {
+        failing: 0,
+        autoPaused: 0,
+        lagging: 0,
+        dormant: 0,
+        highNoise: 0,
+      },
+      items: [
+        makeHealthItem({
+          id: 21,
+          title: "Archive Essays",
+          recentArticleCount: 0,
+          recentUnreadCount: 0,
+          totalArticles: 10,
+          unreadCount: 1,
+        }),
+        makeHealthItem({
+          id: 22,
+          title: "Recent Dispatch",
+          recentArticleCount: 8,
+          recentUnreadCount: 2,
+          totalArticles: 40,
+          unreadCount: 5,
+        }),
+      ],
+    });
+
+    // Verify rateSource classification directly
+    const allTimeRow = computeFeedSignalRow(
+      makeHealthItem({
+        id: 21,
+        recentArticleCount: 0,
+        recentUnreadCount: 0,
+        totalArticles: 10,
+        unreadCount: 1,
+      }),
+    );
+    expect(allTimeRow.rateSource).toBe("all_time");
+
+    const recentRow = computeFeedSignalRow(
+      makeHealthItem({
+        id: 22,
+        recentArticleCount: 8,
+        recentUnreadCount: 2,
+      }),
+    );
+    expect(recentRow.rateSource).toBe("recent");
+
+    const { container, unmount } = renderDialog();
+
+    // Overlay contract
+    const backdrop = container.querySelector(".modal-backdrop");
+    expect(backdrop?.getAttribute("data-papr-overlay")).toBe("modal");
+    expect(backdrop?.getAttribute("data-papr-overlay-id")).toBe(
+      "reading-analytics",
+    );
+    expect(hasActiveOverlay()).toBe(true);
+
+    // Duration view initially shows "All time" button
+    expect(
+      screen.getByRole("button", { name: /^(All time|全部|全期間)$/ }),
+    ).toBeTruthy();
+
+    // Roving tabIndex & keyboard navigation on role="tablist"
+    const durationTab = screen.getByRole("tab", {
+      name: /Reading time|阅读时长|読書時間/,
+    });
+    const signalTab = screen.getByRole("tab", {
+      name: /Feed signal|订阅源信噪比|購読シグナル比/,
+    });
+    expect(durationTab.getAttribute("tabindex")).toBe("0");
+    expect(signalTab.getAttribute("tabindex")).toBe("-1");
+
+    durationTab.focus();
+    fireEvent.keyDown(durationTab, { key: "ArrowRight" });
+    expect(signalTab.getAttribute("aria-selected")).toBe("true");
+    expect(signalTab.getAttribute("tabindex")).toBe("0");
+    expect(durationTab.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(signalTab);
+
+    // Signal view hides "All time" window button
+    expect(
+      screen.queryByRole("button", { name: /^(All time|全部|全期間)$/ }),
+    ).toBeNull();
+
+    // Renders all-time summary copy for fallback row (10 articles, 1 unread) instead of "0 recent"
+    await waitFor(() => {
+      expect(screen.getByText("Archive Essays")).toBeTruthy();
+    });
+    expect(
+      screen.getByText(
+        /10 all-time · 1 unread|累计 10 篇 · 1 未读|累計 10 件 · 未読 1/,
+      ),
+    ).toBeTruthy();
+
+    // Switching signal window to 7d calls getFeedHealthSummary with highNoiseDays: 7
+    fireEvent.click(screen.getByRole("button", { name: /7 days|7 天|7日間/ }));
+    await waitFor(() => {
+      expect(healthSpy).toHaveBeenCalledWith({ highNoiseDays: 7 });
+    });
+
+    // Keyboard Home / ArrowLeft switches back to Duration tab and restores "All time" button
+    fireEvent.keyDown(signalTab, { key: "Home" });
+    expect(durationTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(durationTab);
+    expect(
+      screen.getByRole("button", { name: /^(All time|全部|全期間)$/ }),
+    ).toBeTruthy();
+
+    // End jumps to Signal tab
+    fireEvent.keyDown(durationTab, { key: "End" });
+    expect(signalTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(signalTab);
+
+    unmount();
+    expect(hasActiveOverlay()).toBe(false);
   });
 });
