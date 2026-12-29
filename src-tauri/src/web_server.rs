@@ -30,6 +30,7 @@ use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body as HyperBody, Frame, Incoming, SizeHint};
+use papr_core::feed_export::{render_json_feed, render_rss2, FeedChannelMeta};
 use papr_core::http_server::{serve_http1, Http1ServerConfig};
 use papr_core::ingestion::image::fetch_public_image_bytes_with_client;
 use papr_core::models::{AiBriefing, ArticleQuery};
@@ -489,8 +490,8 @@ fn ct_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-fn extract_cookie_token(req: &Request<Incoming>) -> Option<String> {
-    let cookie = req.headers().get(header::COOKIE)?.to_str().ok()?;
+fn extract_cookie_token_from_headers(headers: &http::HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie.split(';') {
         let trimmed = part.trim();
         if let Some(val) = trimmed.strip_prefix("papr_token=") {
@@ -500,9 +501,8 @@ fn extract_cookie_token(req: &Request<Incoming>) -> Option<String> {
     None
 }
 
-fn is_authorized(req: &Request<Incoming>, expected: &str) -> bool {
-    if let Some(auth) = req
-        .headers()
+fn is_authorized_headers(headers: &http::HeaderMap, expected: &str) -> bool {
+    if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
@@ -512,8 +512,28 @@ fn is_authorized(req: &Request<Incoming>, expected: &str) -> bool {
             }
         }
     }
-    if let Some(cookie_tok) = extract_cookie_token(req) {
+    if let Some(cookie_tok) = extract_cookie_token_from_headers(headers) {
         if ct_eq(cookie_tok.trim(), expected) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_authorized(req: &Request<Incoming>, expected: &str) -> bool {
+    is_authorized_headers(req.headers(), expected)
+}
+
+fn is_feed_authorized(
+    headers: &http::HeaderMap,
+    params: &HashMap<String, String>,
+    expected: &str,
+) -> bool {
+    if is_authorized_headers(headers, expected) {
+        return true;
+    }
+    if let Some(query_tok) = params.get("token") {
+        if ct_eq(query_tok.trim(), expected) {
             return true;
         }
     }
@@ -842,6 +862,222 @@ async fn serve_articles(
         Ok(list) => json_resp_with_etag(StatusCode::OK, &list, &etag),
         Err(e) => err_resp(e),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedFormat {
+    Rss,
+    Json,
+}
+
+impl FeedFormat {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Rss => "application/rss+xml; charset=utf-8",
+            Self::Json => "application/feed+json; charset=utf-8",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FeedRoute {
+    Topic(i64, FeedFormat),
+    Tag(String, FeedFormat),
+    Starred(FeedFormat),
+}
+
+fn split_feed_ext(segment: &str) -> Option<(&str, FeedFormat)> {
+    if let Some(stem) = segment.strip_suffix(".xml") {
+        Some((stem, FeedFormat::Rss))
+    } else if let Some(stem) = segment.strip_suffix(".json") {
+        Some((stem, FeedFormat::Json))
+    } else {
+        None
+    }
+}
+
+fn parse_feed_route(path: &str) -> Option<FeedRoute> {
+    let rest = path.strip_prefix("/feeds/")?;
+    if rest == "starred.xml" {
+        return Some(FeedRoute::Starred(FeedFormat::Rss));
+    }
+    if rest == "starred.json" {
+        return Some(FeedRoute::Starred(FeedFormat::Json));
+    }
+    if let Some(topic_seg) = rest.strip_prefix("topic/") {
+        if topic_seg.contains('/') {
+            return None;
+        }
+        let (stem, fmt) = split_feed_ext(topic_seg)?;
+        let id = stem.parse::<i64>().ok()?;
+        return Some(FeedRoute::Topic(id, fmt));
+    }
+    if let Some(tag_seg) = rest.strip_prefix("tag/") {
+        if tag_seg.contains('/') {
+            return None;
+        }
+        let (stem, fmt) = split_feed_ext(tag_seg)?;
+        let decoded = percent_encoding::percent_decode_str(stem)
+            .decode_utf8_lossy()
+            .trim()
+            .to_string();
+        if decoded.is_empty() {
+            return None;
+        }
+        return Some(FeedRoute::Tag(decoded, fmt));
+    }
+    None
+}
+
+fn feed_export_etag(
+    rev_token: &str,
+    path: &str,
+    host: &str,
+    limit: i64,
+    unread_only: bool,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(path.as_bytes());
+    mix(host.as_bytes());
+    mix(&limit.to_le_bytes());
+    mix(&[u8::from(unread_only)]);
+    format!("W/\"f-{rev_token}-{hash:016x}\"")
+}
+
+async fn serve_feed_export(
+    db: &db::DbPool,
+    path: &str,
+    params: &HashMap<String, String>,
+    host: &str,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let Some(route) = parse_feed_route(path) else {
+        return text_resp(
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "Not Found",
+        );
+    };
+
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let unread_only = params
+        .get("unread")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let rev_token = db.revision_token();
+    let etag = feed_export_etag(&rev_token, path, host, limit, unread_only);
+
+    let format = match &route {
+        FeedRoute::Topic(_, f) | FeedRoute::Tag(_, f) | FeedRoute::Starred(f) => *f,
+    };
+
+    let resolved = db
+        .read(
+            move |conn| -> AppResult<Option<(ArticleQuery, String, String)>> {
+                match route {
+                    FeedRoute::Topic(topic_id, _) => {
+                        let Some(topic) = db::get_topic(conn, topic_id)? else {
+                            return Ok(None);
+                        };
+                        let desc = if topic.description.trim().is_empty() {
+                            format!("Papr topic: {}", topic.name)
+                        } else {
+                            topic.description
+                        };
+                        Ok(Some((
+                            ArticleQuery::Topic(topic.id),
+                            format!("Papr · {}", topic.name),
+                            desc,
+                        )))
+                    }
+                    FeedRoute::Tag(tag_key, _) => {
+                        let tags = db::list_tags(conn)?;
+                        let numeric_id = tag_key.parse::<i64>().ok();
+                        let matched = tags.into_iter().find(|t| {
+                            numeric_id == Some(t.id) || t.name.eq_ignore_ascii_case(&tag_key)
+                        });
+                        let Some(tag) = matched else {
+                            return Ok(None);
+                        };
+                        Ok(Some((
+                            ArticleQuery::Tag(tag.id),
+                            format!("Papr · #{}", tag.name),
+                            format!("Articles tagged #{} in Papr", tag.name),
+                        )))
+                    }
+                    FeedRoute::Starred(_) => Ok(Some((
+                        ArticleQuery::Starred,
+                        "Papr · Starred".to_string(),
+                        "Starred articles in Papr".to_string(),
+                    ))),
+                }
+            },
+        )
+        .await;
+
+    let (query, title, description) = match resolved {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return text_resp(
+                StatusCode::NOT_FOUND,
+                "text/plain; charset=utf-8",
+                "Not Found",
+            );
+        }
+        Err(e) => return err_resp(e),
+    };
+
+    if etag_matches(if_none_match, &etag) {
+        return not_modified_resp(&etag);
+    }
+
+    let articles = match db
+        .read(move |conn| db::list_articles(conn, &query, unread_only, None, false, limit, 0))
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => return err_resp(e),
+    };
+
+    let host_clean = host.trim();
+    let base_host = if host_clean.is_empty() {
+        "127.0.0.1"
+    } else {
+        host_clean
+    };
+    let meta = FeedChannelMeta {
+        title,
+        description,
+        home_page_url: format!("http://{base_host}/"),
+        feed_url: format!("http://{base_host}{path}"),
+    };
+
+    let body = match format {
+        FeedFormat::Rss => render_rss2(&meta, &articles),
+        FeedFormat::Json => render_json_feed(&meta, &articles),
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, format.content_type())
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, etag)
+        .header("Referrer-Policy", "no-referrer")
+        .body(RespBody::full(body))
+        .unwrap()
 }
 
 async fn serve_highlights(db: &db::DbPool, params: &HashMap<String, String>) -> Resp {
@@ -1431,6 +1667,16 @@ async fn handle_request(
         ));
     }
 
+    // /feeds/* endpoints accept Bearer header, HttpOnly cookie, or `?token=`
+    // so external RSS / JSON Feed clients that cannot set custom headers work.
+    if path.starts_with("/feeds/") && !is_feed_authorized(req.headers(), &params, &expected_token) {
+        return Ok(text_resp(
+            StatusCode::UNAUTHORIZED,
+            "text/plain; charset=utf-8",
+            "Unauthorized",
+        ));
+    }
+
     let resp = match (method.clone(), path.as_str()) {
         // ── Auth check / cookie sync ──
         (Method::POST, "/api/auth") => Response::builder()
@@ -1638,6 +1884,17 @@ async fn handle_request(
         // ── Dynamic /api/articles/:id... routes ──
         _ if path.starts_with("/api/articles/") => {
             handle_article_route(app, method, &path, req).await
+        }
+
+        // ── Dynamic RSS 2.0 & JSON Feed 1.1 export ──
+        (Method::GET, p) if p.starts_with("/feeds/") => {
+            let state = app.state::<AppState>();
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("127.0.0.1");
+            serve_feed_export(&state.db, p, &params, host, if_none_match.as_deref()).await
         }
 
         _ => text_resp(StatusCode::NOT_FOUND, "text/plain", "Not Found"),
@@ -3525,5 +3782,271 @@ mod tests {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(is_global_ip(ip), "expected {raw} to be allowed");
         }
+    }
+
+    #[test]
+    fn parse_feed_route_handles_topics_tags_starred_and_invalid_paths() {
+        assert_eq!(
+            parse_feed_route("/feeds/topic/42.xml"),
+            Some(FeedRoute::Topic(42, FeedFormat::Rss))
+        );
+        assert_eq!(
+            parse_feed_route("/feeds/topic/42.json"),
+            Some(FeedRoute::Topic(42, FeedFormat::Json))
+        );
+        assert_eq!(
+            parse_feed_route("/feeds/tag/rust%20lang.xml"),
+            Some(FeedRoute::Tag("rust lang".to_string(), FeedFormat::Rss))
+        );
+        assert_eq!(
+            parse_feed_route("/feeds/tag/7.json"),
+            Some(FeedRoute::Tag("7".to_string(), FeedFormat::Json))
+        );
+        assert_eq!(
+            parse_feed_route("/feeds/starred.xml"),
+            Some(FeedRoute::Starred(FeedFormat::Rss))
+        );
+        assert_eq!(
+            parse_feed_route("/feeds/starred.json"),
+            Some(FeedRoute::Starred(FeedFormat::Json))
+        );
+        assert_eq!(parse_feed_route("/feeds/topic/abc.xml"), None);
+        assert_eq!(parse_feed_route("/feeds/topic/1/extra.xml"), None);
+        assert_eq!(parse_feed_route("/feeds/tag/.xml"), None);
+        assert_eq!(parse_feed_route("/feeds/unknown.xml"), None);
+    }
+
+    #[test]
+    fn feed_auth_accepts_bearer_cookie_and_query_token() {
+        let secret = "feed-secret-token-1234";
+        let empty_headers = http::HeaderMap::new();
+        let empty_params = HashMap::new();
+        assert!(!is_feed_authorized(&empty_headers, &empty_params, secret));
+
+        let mut bearer_headers = http::HeaderMap::new();
+        bearer_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {secret}").parse().unwrap(),
+        );
+        assert!(is_feed_authorized(&bearer_headers, &empty_params, secret));
+
+        let mut cookie_headers = http::HeaderMap::new();
+        cookie_headers.insert(
+            header::COOKIE,
+            format!("other=1; papr_token={secret}").parse().unwrap(),
+        );
+        assert!(is_feed_authorized(&cookie_headers, &empty_params, secret));
+
+        let mut query_params = HashMap::new();
+        query_params.insert("token".to_string(), secret.to_string());
+        assert!(is_feed_authorized(&empty_headers, &query_params, secret));
+
+        let mut bad_query = HashMap::new();
+        bad_query.insert("token".to_string(), "wrong-token".to_string());
+        assert!(!is_feed_authorized(&empty_headers, &bad_query, secret));
+    }
+
+    #[tokio::test]
+    async fn feed_export_endpoints_serve_topic_tag_starred_404_and_304() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "papr-web-feed-export-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        let (topic_id, tag_id) = pool
+            .write(|conn| -> AppResult<(i64, i64)> {
+                conn.execute(
+                    "INSERT INTO feeds (title, feed_url, site_url) VALUES (?1, ?2, ?3)",
+                    rusqlite::params!["AI Weekly", "https://example.com/rss", "https://example.com"],
+                )?;
+                let feed_id = conn.last_insert_rowid();
+
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, url, author, summary, published_at, is_read, is_starred)
+                     VALUES (?1, 'g1', 'Unread Starred', 'https://example.com/1', 'Alice', 'Snippet 1', '2026-05-01T10:00:00Z', 0, 1)",
+                    rusqlite::params![feed_id],
+                )?;
+                let a1 = conn.last_insert_rowid();
+
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, url, author, summary, published_at, is_read, is_starred)
+                     VALUES (?1, 'g2', 'Read Starred', 'https://example.com/2', 'Bob', 'Snippet 2', '2026-05-02T10:00:00Z', 1, 1)",
+                    rusqlite::params![feed_id],
+                )?;
+                let a2 = conn.last_insert_rowid();
+
+                let tag_id = db::create_tag(conn, "AI Agents")?;
+                db::set_article_tag(conn, a1, tag_id, true)?;
+
+                let seed_tags = vec!["ai".to_string()];
+                let muted_tags: Vec<String> = vec![];
+                let topic_id = db::create_topic(
+                    conn,
+                    &db::TopicWrite {
+                        name: "Agents",
+                        description: "Agent research",
+                        color: "terracotta",
+                        seed_tags: &seed_tags,
+                        muted_tags: &muted_tags,
+                        threshold: 0.5,
+                        pinned: false,
+                    },
+                )?;
+                conn.execute(
+                    "INSERT INTO topic_articles (topic_id, article_id, match_score, match_source, matched_tag)
+                     VALUES (?1, ?2, 0.9, 'tag', 'ai'), (?1, ?3, 0.8, 'tag', 'ai')",
+                    rusqlite::params![topic_id, a1, a2],
+                )?;
+                Ok((topic_id, tag_id))
+            })
+            .await
+            .unwrap();
+
+        let empty = HashMap::new();
+
+        // 1. Topic RSS 2.0
+        let rss_resp = serve_feed_export(
+            &pool,
+            &format!("/feeds/topic/{topic_id}.xml"),
+            &empty,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(rss_resp.status(), StatusCode::OK);
+        assert_eq!(
+            rss_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/rss+xml; charset=utf-8")
+        );
+        let etag = rss_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("feed export must include ETag")
+            .to_string();
+        let rss_bytes = http_body_util::BodyExt::collect(rss_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let rss_text = String::from_utf8(rss_bytes.to_vec()).unwrap();
+        assert!(rss_text.contains("<title>Papr · Agents</title>"));
+        assert!(rss_text.contains("<title>Unread Starred</title>"));
+        assert!(rss_text.contains("<title>Read Starred</title>"));
+
+        // 2. Conditional 304 Not Modified
+        let resp_304 = serve_feed_export(
+            &pool,
+            &format!("/feeds/topic/{topic_id}.xml"),
+            &empty,
+            "127.0.0.1:14320",
+            Some(&etag),
+        )
+        .await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        let body_304 = http_body_util::BodyExt::collect(resp_304.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(body_304.is_empty());
+
+        // 3. Topic JSON Feed 1.1 with unread=1
+        let mut unread_params = HashMap::new();
+        unread_params.insert("unread".to_string(), "1".to_string());
+        let json_resp = serve_feed_export(
+            &pool,
+            &format!("/feeds/topic/{topic_id}.json"),
+            &unread_params,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert_eq!(
+            json_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/feed+json; charset=utf-8")
+        );
+        let json_bytes = http_body_util::BodyExt::collect(json_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let doc: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(doc["version"], "https://jsonfeed.org/version/1.1");
+        assert_eq!(doc["items"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["items"][0]["title"], "Unread Starred");
+
+        // 4. Tag by URL-encoded name & by numeric ID
+        let tag_by_name = serve_feed_export(
+            &pool,
+            "/feeds/tag/AI%20Agents.json",
+            &empty,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(tag_by_name.status(), StatusCode::OK);
+        let tag_by_id = serve_feed_export(
+            &pool,
+            &format!("/feeds/tag/{tag_id}.xml"),
+            &empty,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(tag_by_id.status(), StatusCode::OK);
+
+        // 5. Starred with limit=1
+        let mut limit_params = HashMap::new();
+        limit_params.insert("limit".to_string(), "1".to_string());
+        let starred_resp = serve_feed_export(
+            &pool,
+            "/feeds/starred.json",
+            &limit_params,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(starred_resp.status(), StatusCode::OK);
+        let starred_bytes = http_body_util::BodyExt::collect(starred_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let starred_doc: Value = serde_json::from_slice(&starred_bytes).unwrap();
+        assert_eq!(starred_doc["items"].as_array().unwrap().len(), 1);
+
+        // 6. Missing topic & missing tag return 404
+        let missing_topic = serve_feed_export(
+            &pool,
+            "/feeds/topic/999999.xml",
+            &empty,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(missing_topic.status(), StatusCode::NOT_FOUND);
+
+        let missing_tag = serve_feed_export(
+            &pool,
+            "/feeds/tag/does-not-exist.xml",
+            &empty,
+            "127.0.0.1:14320",
+            None,
+        )
+        .await;
+        assert_eq!(missing_tag.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }
