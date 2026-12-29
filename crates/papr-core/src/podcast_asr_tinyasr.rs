@@ -140,7 +140,8 @@ pub struct TinyAsrPackStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TinyAsrStatus {
-    pub builtin: bool,
+    pub embedded: bool,
+    pub vad_installed: bool,
     pub models_dir: String,
     pub total_size_bytes: u64,
     pub packs: Vec<TinyAsrPackStatus>,
@@ -195,6 +196,7 @@ pub fn pack_download_url(pack: &TinyAsrPackMeta, base_url_override: Option<&str>
 pub fn inspect_tinyasr_status(models_dir: &Path) -> TinyAsrStatus {
     let root = tinyasr_models_dir(models_dir);
     let mut total_size_bytes = 0u64;
+    let mut vad_installed = false;
 
     let mut packs = Vec::with_capacity(TINYASR_PACKS.len());
     for pack in TINYASR_PACKS {
@@ -205,6 +207,9 @@ pub fn inspect_tinyasr_status(models_dir: &Path) -> TinyAsrStatus {
             .map(|m| m.len())
             .unwrap_or(0);
         let installed = size_bytes > 0;
+        if pack.id == "vad" {
+            vad_installed = installed;
+        }
         if installed {
             total_size_bytes = total_size_bytes.saturating_add(size_bytes);
         }
@@ -221,7 +226,8 @@ pub fn inspect_tinyasr_status(models_dir: &Path) -> TinyAsrStatus {
     }
 
     TinyAsrStatus {
-        builtin: true,
+        embedded: true,
+        vad_installed,
         models_dir: root.to_string_lossy().into_owned(),
         total_size_bytes,
         packs,
@@ -1164,7 +1170,8 @@ mod tests {
 
         // Initially nothing installed, but engine is built-in.
         let status0 = inspect_tinyasr_status(models_dir);
-        assert!(status0.builtin);
+        assert!(status0.embedded);
+        assert!(!status0.vad_installed);
         assert!(!status0.packs.iter().any(|p| p.installed));
         assert_eq!(status0.total_size_bytes, 0);
         assert!(!has_vad_model(models_dir));
@@ -1176,7 +1183,8 @@ mod tests {
         std::fs::write(tiny_dir.join("zh.tzf"), vec![1u8; 4096]).unwrap();
 
         let status1 = inspect_tinyasr_status(models_dir);
-        assert!(status1.builtin);
+        assert!(status1.embedded);
+        assert!(status1.vad_installed);
         assert!(has_vad_model(models_dir));
         assert_eq!(
             status1
@@ -1190,6 +1198,25 @@ mod tests {
         assert!(has_language_model_for(models_dir, "zh"));
         assert!(has_language_model_for(models_dir, "auto"));
         assert!(!has_language_model_for(models_dir, "ja"));
+    }
+
+    #[test]
+    fn status_serializes_embedded_and_vad_installed_camel_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path();
+        let tiny_dir = tinyasr_models_dir(models_dir);
+        std::fs::create_dir_all(&tiny_dir).unwrap();
+
+        let before = serde_json::to_value(inspect_tinyasr_status(models_dir)).unwrap();
+        assert_eq!(before.get("embedded"), Some(&serde_json::json!(true)));
+        assert_eq!(before.get("vadInstalled"), Some(&serde_json::json!(false)));
+        assert!(before.get("builtin").is_none());
+
+        std::fs::write(tiny_dir.join("silero_vad.onnx"), vec![1u8; 512]).unwrap();
+
+        let after = serde_json::to_value(inspect_tinyasr_status(models_dir)).unwrap();
+        assert_eq!(after.get("embedded"), Some(&serde_json::json!(true)));
+        assert_eq!(after.get("vadInstalled"), Some(&serde_json::json!(true)));
     }
 
     #[test]
