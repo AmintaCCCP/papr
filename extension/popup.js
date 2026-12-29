@@ -18,6 +18,15 @@
 
   let cleanupReloadWatcher = null;
   let rescanRetryTimer = 0;
+  let clipResetTimer = 0;
+
+  /** Clean up any in-flight clip button cooldown timer. */
+  function clearClipResetTimer() {
+    if (clipResetTimer) {
+      clearTimeout(clipResetTimer);
+      clipResetTimer = 0;
+    }
+  }
 
   /** Clean up any in-flight reload listener or retry timer. */
   function clearReloadWatcher() {
@@ -522,6 +531,7 @@
   /** Ask a tab's content script for its detected feeds, retrying briefly if needed. */
   function scanTab(tab, retriesRemaining) {
     if (!tab || typeof tab.id !== "number") {
+      setupClipButton(null);
       renderEmptyState("restricted");
       return;
     }
@@ -540,10 +550,12 @@
           }, RESCAN_RETRY_DELAY_MS);
           return;
         }
+        setupClipButton(tab.url);
         const state = classifyUnavailableTab(tab.url);
         renderEmptyState(state, tab.id, tab.url);
         return;
       }
+      setupClipButton(resp.pageUrl || tab.url);
       render(resp.feeds);
     });
   }
@@ -565,8 +577,12 @@
     const clipBar = document.getElementById("clip-bar");
     const clipBtn = document.getElementById("clip-btn");
     if (!clipBar || !clipBtn) return;
+    clearClipResetTimer();
+    clipBtn.classList.remove("is-sent");
+    clipBtn.removeAttribute("aria-disabled");
     if (!isClippableUrl(pageUrl)) {
       clipBar.hidden = true;
+      clipBtn.onclick = null;
       return;
     }
     clipBar.hidden = false;
@@ -577,7 +593,6 @@
     );
     const sentLabel = t("clipPageSent", undefined, "Saved to Papr");
     clipBtn.textContent = defaultLabel;
-    let resetTimer = 0;
     clipBtn.onclick = () => {
       if (clipBtn.getAttribute("aria-disabled") === "true") {
         return;
@@ -588,7 +603,7 @@
           ? globalThis.PaprDetect.buildClipLink(pageUrl)
           : `papr://clip?url=${encodeURIComponent(pageUrl)}`;
       launchProtocolUrl(link);
-      clearTimeout(resetTimer);
+      clearClipResetTimer();
       clipBtn.setAttribute("aria-disabled", "true");
       clipBtn.classList.add("is-sent");
       clipBtn.textContent = "";
@@ -597,13 +612,14 @@
       const handoffHint = document.getElementById("handoff-hint");
       if (handoffHint) {
         handoffHint.textContent = t(
-          "subscribeHandoffHint",
+          "clipHandoffHint",
           undefined,
-          "Sent to Papr. If the desktop app didn't open, make sure Papr is installed and running, or use Copy URL.",
+          "Sent to Papr Read Later. If the desktop app didn't open, make sure Papr is installed and running.",
         );
         handoffHint.hidden = false;
       }
-      resetTimer = setTimeout(() => {
+      clipResetTimer = setTimeout(() => {
+        clipResetTimer = 0;
         clipBtn.classList.remove("is-sent");
         clipBtn.textContent = defaultLabel;
         clipBtn.removeAttribute("aria-disabled");
@@ -634,5 +650,8 @@
   }
 
   document.addEventListener("DOMContentLoaded", init);
-  window.addEventListener("unload", clearReloadWatcher);
+  window.addEventListener("unload", () => {
+    clearReloadWatcher();
+    clearClipResetTimer();
+  });
 })();
