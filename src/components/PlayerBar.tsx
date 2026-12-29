@@ -541,13 +541,20 @@ export default function PlayerBar() {
 
   const setRateImmediate = useCallback(
     (nextRate: number) => {
+      const prevRate = usePlayer.getState().rate;
       immediateRateRef.current = true;
       setRate(nextRate);
+      const appliedRate = usePlayer.getState().rate;
       if (ttsRateTimerRef.current !== null) {
         window.clearTimeout(ttsRateTimerRef.current);
         ttsRateTimerRef.current = null;
       }
-      setTtsRate(usePlayer.getState().rate);
+      setTtsRate(appliedRate);
+      // Clicking the already-active preset does not change `rate`, so no
+      // effect run consumes the flag; avoid arming the next slider drag.
+      if (appliedRate === prevRate) {
+        immediateRateRef.current = false;
+      }
     },
     [setRate],
   );
