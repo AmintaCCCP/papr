@@ -2319,6 +2319,7 @@ function PodcastSection() {
         {activeMode === "local" ? (
           <TinyAsrSettingsPanel
             language={i18n.language}
+            activeLanguage={activeLanguage}
             asrConfig={asrConfig}
             onConfigSaved={(saved) =>
               qc.setQueryData(["podcast-asr-config"], saved)

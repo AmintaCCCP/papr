@@ -96,6 +96,23 @@ describe("errorText", () => {
       expect(message).toContain("Google: 429; Bing: 503");
     }
   });
+
+  it("never returns [object Object] for structured, unknown, or circular error objects", () => {
+    expect(
+      errorText({ code: "asrLocalFailed", detail: "HTTP 404 Not Found" }),
+    ).not.toContain("[object Object]");
+    expect(errorText({ code: "asrLocalFailed", detail: "HTTP 404" })).toContain(
+      "HTTP 404",
+    );
+    expect(errorText({ error: "Upstream timeout" })).toBe("Upstream timeout");
+    expect(errorText({ details: "Invalid checksum" })).toBe("Invalid checksum");
+    expect(errorText({ status: 404, reason: "missing" })).toContain("missing");
+    expect(errorText({})).not.toContain("[object Object]");
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(errorText(circular)).not.toContain("[object Object]");
+  });
 });
 
 describe("persistedErrorText", () => {

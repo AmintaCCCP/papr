@@ -1,15 +1,16 @@
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useId, useState } from "react";
+import { errorCode, errorText } from "../lib/errors";
 import {
   cancelTinyAsrRun,
   deleteTinyAsrPack,
-  downloadTinyAsrBinary,
   downloadTinyAsrPack,
   getTinyAsrConfig,
   getTinyAsrStatus,
   saveTinyAsrConfig,
   type TinyAsrExtendedConfig,
   type TinyAsrLocalEngine,
+  type TinyAsrPackStatus,
   type TinyAsrProgressEvent,
   type TinyAsrStatus,
 } from "../lib/tinyasrApi";
@@ -25,6 +26,7 @@ interface DownloadProgressState {
 
 export interface TinyAsrSettingsPanelProps {
   language?: string;
+  activeLanguage?: string;
   asrConfig?: Partial<TinyAsrExtendedConfig> | null;
   onConfigSaved?: (saved: TinyAsrExtendedConfig) => void;
   children?: ReactNode;
@@ -44,33 +46,36 @@ function makeRunId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === "string") return err;
-  return String(err);
+function isPrimaryPack(
+  pack: TinyAsrPackStatus,
+  targetLanguage: string,
+): boolean {
+  if (pack.id === "vad") return true;
+  if (pack.installed) return true;
+  const norm = targetLanguage.trim().toLowerCase().split(/[-_]/)[0] || "auto";
+  if (norm === "auto") {
+    return pack.id === "lid" || pack.id === "zh" || pack.id === "en-es-it-pt";
+  }
+  if (pack.id === "lid") return false;
+  return pack.languages.some((l) => l.toLowerCase() === norm);
 }
 
 export default function TinyAsrSettingsPanel({
   language,
+  activeLanguage,
   asrConfig,
   onConfigSaved,
   children,
 }: TinyAsrSettingsPanelProps) {
   const copy = getTinyAsrCopy(language);
-  const customPathInputId = useId();
   const mirrorInputId = useId();
 
   const [config, setConfig] = useState<TinyAsrExtendedConfig | null>(null);
   const [status, setStatus] = useState<TinyAsrStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
-  const [customBinaryPath, setCustomBinaryPath] = useState("");
   const [mirrorBaseUrl, setMirrorBaseUrl] = useState("");
-  const [pathNotice, setPathNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savingEngine, setSavingEngine] = useState(false);
-  const [savingPath, setSavingPath] = useState(false);
-  const [binaryDownload, setBinaryDownload] =
-    useState<DownloadProgressState | null>(null);
   const [packDownloads, setPackDownloads] = useState<
     Record<string, DownloadProgressState>
   >({});
@@ -80,6 +85,9 @@ export default function TinyAsrSettingsPanel({
     config?.localEngine ??
     (asrConfig?.localEngine === "tinyasr" ? "tinyasr" : "qwen3");
 
+  const effectiveTargetLang =
+    activeLanguage ?? asrConfig?.language ?? config?.language ?? "auto";
+
   const refreshConfigAndStatus = useCallback(async () => {
     setLoadingStatus(true);
     try {
@@ -88,10 +96,9 @@ export default function TinyAsrSettingsPanel({
         getTinyAsrStatus(),
       ]);
       setConfig(cfg);
-      setCustomBinaryPath(cfg.tinyasrBinaryPath ?? "");
       setStatus(st);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorText(err));
     } finally {
       setLoadingStatus(false);
     }
@@ -104,13 +111,12 @@ export default function TinyAsrSettingsPanel({
   const buildBaseConfigPayload = (
     overrides: Partial<{
       localEngine: TinyAsrLocalEngine;
-      tinyasrBinaryPath: string;
     }>,
   ) => {
     const base = config ?? asrConfig;
     return {
       mode: base?.mode ?? "local",
-      language: base?.language ?? "auto",
+      language: activeLanguage ?? base?.language ?? "auto",
       cloudProvider: base?.cloudProvider ?? "doubao",
       cloudBaseUrl: base?.cloudBaseUrl ?? "",
       cloudModel: base?.cloudModel ?? "",
@@ -133,68 +139,9 @@ export default function TinyAsrSettingsPanel({
         setStatus(st);
       }
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorText(err));
     } finally {
       setSavingEngine(false);
-    }
-  };
-
-  const handleSaveCustomPath = async (nextPath: string) => {
-    if (savingPath) return;
-    setError(null);
-    setPathNotice(null);
-    setSavingPath(true);
-    try {
-      const saved = await saveTinyAsrConfig(
-        buildBaseConfigPayload({ tinyasrBinaryPath: nextPath.trim() }),
-      );
-      setConfig(saved);
-      setCustomBinaryPath(saved.tinyasrBinaryPath ?? "");
-      onConfigSaved?.(saved);
-      const st = await getTinyAsrStatus();
-      setStatus(st);
-      setPathNotice(copy.binaryPathSaved);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setSavingPath(false);
-    }
-  };
-
-  const handleDownloadBinary = async () => {
-    if (binaryDownload) return;
-    const runId = makeRunId("tinyasr-bin");
-    setError(null);
-    setBinaryDownload({ runId, pct: 0 });
-    try {
-      const nextStatus = await downloadTinyAsrBinary(
-        runId,
-        (ev: TinyAsrProgressEvent) => {
-          setBinaryDownload({
-            runId,
-            pct: Math.round(Math.max(0, Math.min(1, ev.progress)) * 100),
-            doneBytes: ev.downloadedBytes,
-            totalBytes: ev.totalBytes,
-          });
-        },
-      );
-      setStatus(nextStatus);
-    } catch (err) {
-      const msg = errorMessage(err);
-      if (!msg.includes("asrCancelled")) {
-        setError(msg);
-      }
-    } finally {
-      setBinaryDownload(null);
-    }
-  };
-
-  const handleCancelBinaryDownload = async () => {
-    if (!binaryDownload) return;
-    try {
-      await cancelTinyAsrRun(binaryDownload.runId);
-    } catch (err) {
-      setError(errorMessage(err));
     }
   };
 
@@ -225,9 +172,11 @@ export default function TinyAsrSettingsPanel({
       );
       setStatus(nextStatus);
     } catch (err) {
-      const msg = errorMessage(err);
-      if (!msg.includes("asrCancelled")) {
-        setError(msg);
+      if (errorCode(err) !== "asrCancelled") {
+        const msg = errorText(err);
+        if (!msg.includes("asrCancelled")) {
+          setError(msg);
+        }
       }
     } finally {
       setPackDownloads((prev) => {
@@ -244,7 +193,7 @@ export default function TinyAsrSettingsPanel({
     try {
       await cancelTinyAsrRun(active.runId);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorText(err));
     }
   };
 
@@ -256,21 +205,108 @@ export default function TinyAsrSettingsPanel({
       const nextStatus = await deleteTinyAsrPack(packId);
       setStatus(nextStatus);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorText(err));
     } finally {
       setDeletingTarget(null);
     }
   };
 
-  const hasAnyInstalledPack = Boolean(status?.packs.some((p) => p.installed));
-  const binarySourceLabel =
-    status?.binarySource === "custom"
-      ? copy.binarySourceCustom
-      : status?.binarySource === "managed"
-        ? copy.binarySourceManaged
-        : status?.binarySource === "path"
-          ? copy.binarySourcePath
-          : null;
+  const allPacks = status?.packs ?? [];
+  const primaryPacks = allPacks.filter((p) =>
+    isPrimaryPack(p, effectiveTargetLang),
+  );
+  const extraPacks = allPacks.filter(
+    (p) => !isPrimaryPack(p, effectiveTargetLang),
+  );
+  const hasAnyInstalledPack = allPacks.some((p) => p.installed);
+
+  const renderPackItem = (pack: TinyAsrPackStatus) => {
+    const dl = packDownloads[pack.id];
+    const label = copy.packNames[pack.id] ?? pack.id;
+    return (
+      <div
+        key={pack.id}
+        className="tinyasr-pack-item"
+        data-testid={`tinyasr-pack-${pack.id}`}
+      >
+        <div className="tinyasr-pack-main">
+          <div className="tinyasr-pack-info">
+            <div className="tinyasr-pack-name">{label}</div>
+            <div className="tinyasr-pack-meta">
+              <span>{pack.localFile}</span>
+              <span>
+                {pack.installed
+                  ? formatBytes(pack.sizeBytes)
+                  : `~${pack.expectedSizeMb} MB`}
+              </span>
+              {pack.languages.length > 0 && (
+                <span>{pack.languages.join(", ")}</span>
+              )}
+            </div>
+          </div>
+          <div className="tinyasr-pack-actions">
+            <span
+              className={`tinyasr-pill${pack.installed ? " is-ready" : ""}`}
+            >
+              {pack.installed ? copy.packInstalled : copy.packNotInstalled}
+            </span>
+            {dl ? (
+              <button
+                type="button"
+                className="s-btn"
+                onClick={() => void handleCancelPackDownload(pack.id)}
+              >
+                {copy.cancel}
+              </button>
+            ) : pack.installed ? (
+              <button
+                type="button"
+                className="s-btn"
+                disabled={deletingTarget !== null}
+                onClick={() => void handleDeletePack(pack.id)}
+              >
+                {copy.packDelete}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="s-btn primary"
+                onClick={() => void handleDownloadPack(pack.id)}
+              >
+                {copy.packDownload}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {dl && (
+          <div className="tinyasr-progress-wrap">
+            <div className="tinyasr-progress-meta">
+              <span>{copy.packDownloading}</span>
+              <span>
+                {dl.doneBytes != null && dl.totalBytes != null
+                  ? `${formatBytes(dl.doneBytes)} / ${formatBytes(dl.totalBytes)} · ${dl.pct}%`
+                  : `${dl.pct}%`}
+              </span>
+            </div>
+            <div
+              className="tinyasr-progress-track"
+              role="progressbar"
+              aria-label={`${label} ${copy.packDownloading}`}
+              aria-valuenow={dl.pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className="tinyasr-progress-fill"
+                style={{ width: `${Math.max(dl.pct, 4)}%` }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="tinyasr-panel" data-testid="tinyasr-settings-panel">
@@ -311,12 +347,30 @@ export default function TinyAsrSettingsPanel({
         children
       ) : (
         <div className="tinyasr-card" data-testid="tinyasr-manager-card">
-          <div className="tinyasr-gpl-notice" role="note">
-            <div className="tinyasr-gpl-head">
-              <span className="tinyasr-gpl-badge">{copy.gplBadge}</span>
-              <span className="tinyasr-gpl-title">{copy.gplNoticeTitle}</span>
+          <div className="tinyasr-section-head">
+            <div>
+              <div className="tinyasr-title-row">
+                <span className="tinyasr-section-title">
+                  {copy.packsSectionTitle}
+                </span>
+                <span className="tinyasr-embedded-badge">
+                  {copy.embeddedBadge}
+                </span>
+              </div>
+              <div className="tinyasr-section-desc">
+                {copy.packsSectionDesc}
+              </div>
             </div>
-            <div className="tinyasr-gpl-body">{copy.gplNoticeBody}</div>
+            {hasAnyInstalledPack && (
+              <button
+                type="button"
+                className="s-btn"
+                disabled={deletingTarget !== null}
+                onClick={() => void handleDeletePack("all")}
+              >
+                {copy.clearAll}
+              </button>
+            )}
           </div>
 
           {error && (
@@ -326,273 +380,57 @@ export default function TinyAsrSettingsPanel({
             </div>
           )}
 
-          {/* Sidecar Binary Section */}
-          <div className="tinyasr-section">
-            <div className="tinyasr-section-head">
-              <div>
-                <div className="tinyasr-section-title">
-                  {copy.binarySectionTitle}
-                </div>
-                <div className="tinyasr-section-desc">
-                  {copy.binarySectionDesc}
-                </div>
-              </div>
-              <div className="tinyasr-status-group">
-                <span
-                  className={`tinyasr-pill${status?.binaryInstalled ? " is-ready" : ""}`}
-                >
-                  {status?.binaryInstalled
-                    ? copy.binaryInstalled
-                    : copy.binaryNotInstalled}
-                </span>
-                {binarySourceLabel && (
-                  <span className="tinyasr-pill">{binarySourceLabel}</span>
-                )}
-              </div>
+          {status && !status.vadInstalled && (
+            <div className="tinyasr-hint" role="note">
+              {copy.vadRequiredHint}
             </div>
+          )}
 
-            {status?.binaryPath && (
-              <code className="tinyasr-path-code">{status.binaryPath}</code>
-            )}
+          <div className="tinyasr-storage-bar">
+            <span>
+              {copy.totalStorageLabel}:{" "}
+              <strong>{formatBytes(status?.totalSizeBytes ?? 0)}</strong>
+            </span>
+          </div>
 
-            {binaryDownload ? (
-              <div className="tinyasr-progress-wrap">
-                <div className="tinyasr-progress-meta">
-                  <span>{copy.binaryDownloading}</span>
-                  <span>
-                    {binaryDownload.doneBytes != null &&
-                    binaryDownload.totalBytes != null
-                      ? `${formatBytes(binaryDownload.doneBytes)} / ${formatBytes(binaryDownload.totalBytes)} · ${binaryDownload.pct}%`
-                      : `${binaryDownload.pct}%`}
-                  </span>
+          {loadingStatus && !status ? (
+            <div className="tinyasr-section-desc">{copy.loading}</div>
+          ) : (
+            <div className="tinyasr-pack-list">
+              {primaryPacks.map(renderPackItem)}
+            </div>
+          )}
+
+          <details
+            className="tinyasr-details"
+            data-testid="tinyasr-advanced-details"
+          >
+            <summary className="tinyasr-details-summary">
+              {copy.advancedSummary}
+            </summary>
+            <div className="tinyasr-details-body">
+              {extraPacks.length > 0 && (
+                <div className="tinyasr-pack-list">
+                  {extraPacks.map(renderPackItem)}
                 </div>
-                <div
-                  className="tinyasr-progress-track"
-                  role="progressbar"
-                  aria-label={copy.binaryDownloading}
-                  aria-valuenow={binaryDownload.pct}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div
-                    className="tinyasr-progress-fill"
-                    style={{ width: `${Math.max(binaryDownload.pct, 4)}%` }}
+              )}
+              <div>
+                <label htmlFor={mirrorInputId} className="tinyasr-inline-label">
+                  {copy.mirrorLabel}
+                </label>
+                <div className="tinyasr-input-row">
+                  <input
+                    id={mirrorInputId}
+                    type="text"
+                    className="tinyasr-input"
+                    value={mirrorBaseUrl}
+                    placeholder={copy.mirrorPlaceholder}
+                    onChange={(e) => setMirrorBaseUrl(e.target.value)}
                   />
                 </div>
-                <div>
-                  <button
-                    type="button"
-                    className="s-btn"
-                    onClick={() => void handleCancelBinaryDownload()}
-                  >
-                    {copy.cancel}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div>
-                <button
-                  type="button"
-                  className={`s-btn${status?.binaryInstalled ? "" : " primary"}`}
-                  onClick={() => void handleDownloadBinary()}
-                >
-                  {status?.binaryInstalled
-                    ? copy.binaryRedownload
-                    : copy.binaryDownload}
-                </button>
-              </div>
-            )}
-
-            <div>
-              <label
-                htmlFor={customPathInputId}
-                className="tinyasr-inline-label"
-              >
-                {copy.binaryCustomPathLabel}
-              </label>
-              <div className="tinyasr-input-row">
-                <input
-                  id={customPathInputId}
-                  type="text"
-                  className="tinyasr-input"
-                  value={customBinaryPath}
-                  placeholder={copy.binaryCustomPathPlaceholder}
-                  onChange={(e) => {
-                    setCustomBinaryPath(e.target.value);
-                    setPathNotice(null);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="s-btn"
-                  disabled={savingPath}
-                  onClick={() => void handleSaveCustomPath(customBinaryPath)}
-                >
-                  {copy.binarySavePath}
-                </button>
-                {customBinaryPath.trim().length > 0 && (
-                  <button
-                    type="button"
-                    className="s-btn"
-                    disabled={savingPath}
-                    onClick={() => void handleSaveCustomPath("")}
-                  >
-                    {copy.binaryClearPath}
-                  </button>
-                )}
-              </div>
-              {pathNotice && (
-                <div className="tinyasr-notice" role="status">
-                  {pathNotice}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Language Packs Section */}
-          <div className="tinyasr-section">
-            <div className="tinyasr-section-head">
-              <div>
-                <div className="tinyasr-section-title">
-                  {copy.packsSectionTitle}
-                </div>
-                <div className="tinyasr-section-desc">
-                  {copy.packsSectionDesc}
-                </div>
-              </div>
-              {hasAnyInstalledPack && (
-                <button
-                  type="button"
-                  className="s-btn"
-                  disabled={deletingTarget !== null}
-                  onClick={() => void handleDeletePack("all")}
-                >
-                  {copy.clearAll}
-                </button>
-              )}
-            </div>
-
-            <div className="tinyasr-storage-bar">
-              <span>
-                {copy.totalStorageLabel}:{" "}
-                <strong>{formatBytes(status?.totalSizeBytes ?? 0)}</strong>
-              </span>
-            </div>
-
-            <div>
-              <label htmlFor={mirrorInputId} className="tinyasr-inline-label">
-                {copy.mirrorLabel}
-              </label>
-              <div className="tinyasr-input-row">
-                <input
-                  id={mirrorInputId}
-                  type="text"
-                  className="tinyasr-input"
-                  value={mirrorBaseUrl}
-                  placeholder={copy.mirrorPlaceholder}
-                  onChange={(e) => setMirrorBaseUrl(e.target.value)}
-                />
               </div>
             </div>
-
-            {loadingStatus && !status ? (
-              <div className="tinyasr-section-desc">{copy.loading}</div>
-            ) : (
-              <div className="tinyasr-pack-list">
-                {(status?.packs ?? []).map((pack) => {
-                  const dl = packDownloads[pack.id];
-                  const label = copy.packNames[pack.id] ?? pack.id;
-                  return (
-                    <div
-                      key={pack.id}
-                      className="tinyasr-pack-item"
-                      data-testid={`tinyasr-pack-${pack.id}`}
-                    >
-                      <div className="tinyasr-pack-main">
-                        <div className="tinyasr-pack-info">
-                          <div className="tinyasr-pack-name">{label}</div>
-                          <div className="tinyasr-pack-meta">
-                            <span>{pack.localFile}</span>
-                            <span>
-                              {pack.installed
-                                ? formatBytes(pack.sizeBytes)
-                                : `~${pack.expectedSizeMb} MB`}
-                            </span>
-                            {pack.languages.length > 0 && (
-                              <span>{pack.languages.join(", ")}</span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="tinyasr-pack-actions">
-                          <span
-                            className={`tinyasr-pill${pack.installed ? " is-ready" : ""}`}
-                          >
-                            {pack.installed
-                              ? copy.packInstalled
-                              : copy.packNotInstalled}
-                          </span>
-                          {dl ? (
-                            <button
-                              type="button"
-                              className="s-btn"
-                              onClick={() =>
-                                void handleCancelPackDownload(pack.id)
-                              }
-                            >
-                              {copy.cancel}
-                            </button>
-                          ) : pack.installed ? (
-                            <button
-                              type="button"
-                              className="s-btn"
-                              disabled={deletingTarget !== null}
-                              onClick={() => void handleDeletePack(pack.id)}
-                            >
-                              {copy.packDelete}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="s-btn primary"
-                              onClick={() => void handleDownloadPack(pack.id)}
-                            >
-                              {copy.packDownload}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {dl && (
-                        <div className="tinyasr-progress-wrap">
-                          <div className="tinyasr-progress-meta">
-                            <span>{copy.packDownloading}</span>
-                            <span>
-                              {dl.doneBytes != null && dl.totalBytes != null
-                                ? `${formatBytes(dl.doneBytes)} / ${formatBytes(dl.totalBytes)} · ${dl.pct}%`
-                                : `${dl.pct}%`}
-                            </span>
-                          </div>
-                          <div
-                            className="tinyasr-progress-track"
-                            role="progressbar"
-                            aria-label={`${label} ${copy.packDownloading}`}
-                            aria-valuenow={dl.pct}
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                          >
-                            <div
-                              className="tinyasr-progress-fill"
-                              style={{ width: `${Math.max(dl.pct, 4)}%` }}
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          </details>
         </div>
       )}
     </div>

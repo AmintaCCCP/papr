@@ -23,7 +23,6 @@ vi.mock("../lib/tinyasrApi", () => ({
   getTinyAsrStatus: vi.fn(),
   downloadTinyAsrPack: vi.fn(),
   deleteTinyAsrPack: vi.fn(),
-  downloadTinyAsrBinary: vi.fn(),
   cancelTinyAsrRun: vi.fn(),
 }));
 
@@ -33,7 +32,6 @@ function makeConfig(
   return {
     mode: "local",
     localEngine: "qwen3",
-    tinyasrBinaryPath: null,
     language: "auto",
     cloudProvider: "doubao",
     cloudBaseUrl: "https://openspeech.bytedance.com/api/v3",
@@ -45,10 +43,8 @@ function makeConfig(
 
 function makeStatus(overrides: Partial<TinyAsrStatus> = {}): TinyAsrStatus {
   return {
-    binaryInstalled: false,
-    binaryPath: null,
-    binarySource: null,
-    platformSupported: true,
+    embedded: true,
+    vadInstalled: false,
     modelsDir: "/tmp/models/asr/tinyasr",
     totalSizeBytes: 0,
     packs: [
@@ -92,6 +88,16 @@ function makeStatus(overrides: Partial<TinyAsrStatus> = {}): TinyAsrStatus {
         installed: false,
         sizeBytes: 0,
       },
+      {
+        id: "ja",
+        kind: "language",
+        remoteFile: "ja.tzf.gz",
+        localFile: "ja.tzf",
+        languages: ["ja"],
+        expectedSizeMb: 38,
+        installed: false,
+        sizeBytes: 0,
+      },
     ],
     ...overrides,
   };
@@ -109,7 +115,7 @@ describe("TinyAsrSettingsPanel", () => {
     cleanup();
   });
 
-  it("renders Qwen3 children by default and switches to TinyASR with GPL-3.0 notice", async () => {
+  it("renders Qwen3 children by default and switches to built-in TinyASR without any CLI binary UI", async () => {
     const savedTinyCfg = makeConfig({ localEngine: "tinyasr" });
     vi.mocked(tinyasrApi.saveTinyAsrConfig).mockResolvedValue(savedTinyCfg);
     const onConfigSaved = vi.fn();
@@ -125,7 +131,7 @@ describe("TinyAsrSettingsPanel", () => {
     });
     expect(screen.getByTestId("qwen3-slot")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("tab", { name: /TinyASR 轻量多语种/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /TinyASR/i }));
 
     await waitFor(() => {
       expect(tinyasrApi.saveTinyAsrConfig).toHaveBeenCalledWith(
@@ -135,8 +141,10 @@ describe("TinyAsrSettingsPanel", () => {
     expect(onConfigSaved).toHaveBeenCalledWith(savedTinyCfg);
     expect(screen.queryByTestId("qwen3-slot")).toBeNull();
     expect(screen.getByTestId("tinyasr-manager-card")).toBeTruthy();
-    expect(screen.getByText("GPL-3.0 独立工具")).toBeTruthy();
-    expect(screen.getByText(/GPL-3\.0-or-later/)).toBeTruthy();
+    expect(screen.getByText("内置引擎 · 零外部依赖")).toBeTruthy();
+    // External CLI download / custom path controls are completely gone
+    expect(screen.queryByText(/tinyasr-cli/i)).toBeNull();
+    expect(screen.queryByText(/GPL-3\.0/i)).toBeNull();
   });
 
   it("streams pack download progress and supports cancellation", async () => {
@@ -145,7 +153,7 @@ describe("TinyAsrSettingsPanel", () => {
     );
     let capturedOnEvent: ((ev: TinyAsrProgressEvent) => void) | undefined;
     let capturedRunId = "";
-    let rejectDownload!: (err: Error) => void;
+    let rejectDownload!: (err: unknown) => void;
 
     vi.mocked(tinyasrApi.downloadTinyAsrPack).mockImplementation(
       (_packId, runId, onEvent) => {
@@ -190,13 +198,35 @@ describe("TinyAsrSettingsPanel", () => {
     });
 
     act(() => {
-      rejectDownload(new Error("asrCancelled"));
+      rejectDownload({ code: "asrCancelled" });
     });
 
     await waitFor(() => {
       expect(within(enPack).queryByRole("progressbar")).toBeNull();
     });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("formats structured Tauri AppError objects cleanly without [object Object]", async () => {
+    vi.mocked(tinyasrApi.getTinyAsrConfig).mockResolvedValue(
+      makeConfig({ localEngine: "tinyasr" }),
+    );
+    vi.mocked(tinyasrApi.downloadTinyAsrPack).mockImplementationOnce(
+      async (_packId, _runId, _onEvent, baseUrl) => {
+        throw {
+          code: "asrLocalFailed",
+          detail: `HTTP 404 Not Found from ${baseUrl}`,
+        };
+      },
+    );
+
+    render(<TinyAsrSettingsPanel language="en" />);
+    const enPack = await screen.findByTestId("tinyasr-pack-en-es-it-pt");
+    fireEvent.click(within(enPack).getByRole("button", { name: "Download" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).not.toContain("[object Object]");
+    expect(alert.textContent).toContain("HTTP 404 Not Found");
   });
 
   it("deletes a single pack and clears all installed packs", async () => {
@@ -234,40 +264,21 @@ describe("TinyAsrSettingsPanel", () => {
     ).toBeNull();
   });
 
-  it("saves custom sidecar binary path and refreshes status", async () => {
+  it("collapses custom mirror and non-active languages in Advanced details by default", async () => {
     vi.mocked(tinyasrApi.getTinyAsrConfig).mockResolvedValue(
-      makeConfig({ localEngine: "tinyasr" }),
+      makeConfig({ localEngine: "tinyasr", language: "auto" }),
     );
-    const savedCfg = makeConfig({
-      localEngine: "tinyasr",
-      tinyasrBinaryPath: "/opt/bin/tinyasr-cli",
-    });
-    vi.mocked(tinyasrApi.saveTinyAsrConfig).mockResolvedValue(savedCfg);
-    vi.mocked(tinyasrApi.getTinyAsrStatus)
-      .mockResolvedValueOnce(makeStatus())
-      .mockResolvedValueOnce(
-        makeStatus({
-          binaryInstalled: true,
-          binaryPath: "/opt/bin/tinyasr-cli",
-          binarySource: "custom",
-        }),
-      );
 
-    render(<TinyAsrSettingsPanel language="en" />);
-    const input = await screen.findByLabelText("Custom tinyasr-cli path");
-    fireEvent.change(input, { target: { value: "/opt/bin/tinyasr-cli" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save Path" }));
-
-    await waitFor(() => {
-      expect(tinyasrApi.saveTinyAsrConfig).toHaveBeenCalledWith(
-        expect.objectContaining({
-          tinyasrBinaryPath: "/opt/bin/tinyasr-cli",
-        }),
-      );
-    });
-    expect(await screen.findByText("Custom binary path saved")).toBeTruthy();
-    expect(screen.getByText("/opt/bin/tinyasr-cli")).toBeTruthy();
-    expect(screen.getByText("Custom Path")).toBeTruthy();
+    render(<TinyAsrSettingsPanel language="en" activeLanguage="auto" />);
+    const details = (await screen.findByTestId(
+      "tinyasr-advanced-details",
+    )) as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    // ja is inside the collapsed details while vad/lid/zh/en-es-it-pt are primary
+    expect(within(details).getByTestId("tinyasr-pack-ja")).toBeTruthy();
+    expect(
+      within(details).getByLabelText("Custom Mirror Base URL (Optional)"),
+    ).toBeTruthy();
   });
 
   it("renders trilingual copy accurately for zh, en, and ja", async () => {
@@ -276,15 +287,15 @@ describe("TinyAsrSettingsPanel", () => {
     );
 
     const { rerender } = render(<TinyAsrSettingsPanel language="zh-CN" />);
-    expect(await screen.findByText("GPL-3.0 进程隔离说明")).toBeTruthy();
+    expect(await screen.findByText("内置引擎 · 零外部依赖")).toBeTruthy();
     expect(screen.getByText("按需语种模型包")).toBeTruthy();
 
     rerender(<TinyAsrSettingsPanel language="en-US" />);
-    expect(screen.getByText("GPL-3.0 Process Isolation Notice")).toBeTruthy();
-    expect(screen.getByText("On-Demand Language Packs")).toBeTruthy();
+    expect(screen.getByText("Built-in · No External Binary")).toBeTruthy();
+    expect(screen.getByText("On-Demand Model Packs")).toBeTruthy();
 
     rerender(<TinyAsrSettingsPanel language="ja-JP" />);
-    expect(screen.getByText("GPL-3.0 プロセス分離について")).toBeTruthy();
+    expect(screen.getByText("内蔵エンジン・外部ツール不要")).toBeTruthy();
     expect(screen.getByText("オンデマンド言語モデルパック")).toBeTruthy();
   });
 });

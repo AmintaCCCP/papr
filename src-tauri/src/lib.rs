@@ -550,7 +550,6 @@ pub fn run() {
             tinyasr_commands::get_tinyasr_status,
             tinyasr_commands::download_tinyasr_pack,
             tinyasr_commands::delete_tinyasr_pack,
-            tinyasr_commands::download_tinyasr_binary,
             commands::fetch_image,
             commands::copy_image,
             commands::save_image,

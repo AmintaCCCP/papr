@@ -1,32 +1,25 @@
-//! TinyASR (GPL-3.0-or-later) external CLI sidecar integration for Papr.
+//! Built-in TinyASR (`dkaraush/tinyasr`) in-process local transcription engine.
 //!
-//! Strictly isolated from `papr-core` (MIT): this module never links against
-//! `dkaraush/tinyasr` or any GPL crate. Instead it manages on-demand downloads
-//! of the standalone `tinyasr-cli` binary and per-language `.tzf` / VAD / LID
-//! model packs into `<models_dir>/asr/tinyasr/`, invokes `tinyasr-cli` as an
-//! external subprocess via `tokio::process::Command`, and aggregates its
-//! word-level JSON output into sentence-level [`PodcastTranscriptCue`]s.
+//! Manages on-demand downloads of per-language `.tzf` acoustic models,
+//! `silero_vad.onnx`, and optional `tinylid.bin` into `<models_dir>/asr/tinyasr/`,
+//! runs `tinyasr::Models` / `tinyasr::Transcription` / `tinyasr::lid::Model`
+//! directly in-process on a blocking worker thread, and aggregates word-level
+//! output into sentence-level [`PodcastTranscriptCue`]s.
 
 use crate::ai::CancelSignal;
 use crate::error::{AppError, AppResult};
 use crate::models::PodcastTranscriptCue;
-use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 
 /// Default Hugging Face base URL for official `TelegramMessenger/TinyASR` model packs.
 pub const DEFAULT_MODELS_BASE_URL: &str =
     "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
-
-/// Default release tag and GitHub Release base URL for standalone `tinyasr-cli` sidecar archives.
-pub const DEFAULT_SIDECAR_VERSION: &str = "tinyasr-v0.1.0";
-pub const DEFAULT_SIDECAR_RELEASE_BASE_URL: &str =
-    "https://github.com/AmintaCCCP/papr/releases/download";
 
 /// Connect and chunk timeouts for TinyASR downloads.
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -34,14 +27,9 @@ const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for a single TinyASR pack download (200 MiB).
 const MAX_PACK_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
-/// Upper bound for a sidecar binary/archive download (150 MiB).
-const MAX_BINARY_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
+const TARGET_SAMPLE_RATE: u32 = 16_000;
 
-static RE_TINYASR_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"progress\s*=\s*(\d+)%").expect("TinyASR progress regex is valid")
-});
-
-/// Serializes TinyASR pack/binary installs so concurrent downloads cannot race.
+/// Serializes TinyASR pack installs so concurrent downloads cannot race.
 static TINYASR_ASSET_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -148,46 +136,20 @@ pub struct TinyAsrPackStatus {
     pub size_bytes: u64,
 }
 
-/// Overall status of the TinyASR sidecar binary and language packs.
+/// Overall status of built-in TinyASR model packs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TinyAsrStatus {
-    pub binary_installed: bool,
-    pub binary_path: Option<String>,
-    /// `"custom"` | `"managed"` | `"path"` when installed.
-    pub binary_source: Option<String>,
-    pub platform_supported: bool,
+    pub embedded: bool,
+    pub vad_installed: bool,
     pub models_dir: String,
     pub total_size_bytes: u64,
     pub packs: Vec<TinyAsrPackStatus>,
 }
 
-/// Where the active `tinyasr-cli` binary was discovered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TinyAsrBinarySource {
-    Custom,
-    Managed,
-    Path,
-}
-
-impl TinyAsrBinarySource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Custom => "custom",
-            Self::Managed => "managed",
-            Self::Path => "path",
-        }
-    }
-}
-
-/// Root directory for TinyASR models and managed sidecar binary (`<models_dir>/asr/tinyasr`).
+/// Root directory for TinyASR models (`<models_dir>/asr/tinyasr`).
 pub fn tinyasr_models_dir(models_dir: &Path) -> PathBuf {
     super::asr_root_dir(models_dir).join("tinyasr")
-}
-
-/// Managed path for the `tinyasr-cli` binary inside `<models_dir>/asr/tinyasr/`.
-pub fn managed_binary_path(models_dir: &Path) -> PathBuf {
-    tinyasr_models_dir(models_dir).join(super::exe_name("tinyasr-cli"))
 }
 
 /// Look up a built-in pack by its id (e.g. `"zh"`, `"en-es-it-pt"`, `"vad"`, `"lid"`).
@@ -230,85 +192,11 @@ pub fn pack_download_url(pack: &TinyAsrPackMeta, base_url_override: Option<&str>
     format!("{base}/{}", pack.remote_file)
 }
 
-/// Return the sidecar release archive filename for a given OS / architecture pair.
-pub fn sidecar_asset_for(os: &str, arch: &str) -> Option<&'static str> {
-    match (os, arch) {
-        ("linux", "x86_64") => Some("tinyasr-cli-linux-x86_64.tar.gz"),
-        ("macos", "aarch64") => Some("tinyasr-cli-macos-aarch64.tar.gz"),
-        ("windows", "x86_64") => Some("tinyasr-cli-windows-x86_64.zip"),
-        _ => None,
-    }
-}
-
-/// Sidecar release archive filename for the current build target.
-pub fn sidecar_asset() -> Option<&'static str> {
-    sidecar_asset_for(std::env::consts::OS, std::env::consts::ARCH)
-}
-
-/// Build the download URL for the `tinyasr-cli` sidecar archive, honoring an
-/// optional custom URL or mirror override.
-pub fn sidecar_download_url(asset: &str, url_override: Option<&str>) -> String {
-    if let Some(custom) = url_override.map(str::trim).filter(|s| !s.is_empty()) {
-        if custom.ends_with(".tar.gz") || custom.ends_with(".zip") || custom.ends_with(asset) {
-            return custom.to_string();
-        }
-        return format!("{}/{asset}", custom.trim_end_matches('/'));
-    }
-    format!("{DEFAULT_SIDECAR_RELEASE_BASE_URL}/{DEFAULT_SIDECAR_VERSION}/{asset}")
-}
-
-/// Locate `tinyasr-cli` on `PATH`.
-fn find_binary_in_path() -> Option<PathBuf> {
-    let name = super::exe_name("tinyasr-cli");
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(&name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-/// Resolve the `tinyasr-cli` sidecar binary in precedence order:
-/// 1. Explicit custom path configured by the user.
-/// 2. Managed binary under `<models_dir>/asr/tinyasr/tinyasr-cli[.exe]`.
-/// 3. `tinyasr-cli[.exe]` on `PATH`.
-pub fn resolve_tinyasr_binary(
-    models_dir: &Path,
-    custom_binary_path: Option<&str>,
-) -> Option<(PathBuf, TinyAsrBinarySource)> {
-    if let Some(raw) = custom_binary_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let custom = PathBuf::from(raw);
-        if custom.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-            return Some((custom, TinyAsrBinarySource::Custom));
-        }
-    }
-    let managed = managed_binary_path(models_dir);
-    if managed.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return Some((managed, TinyAsrBinarySource::Managed));
-    }
-    if let Some(from_path) = find_binary_in_path() {
-        return Some((from_path, TinyAsrBinarySource::Path));
-    }
-    None
-}
-
-/// Inspect installed status for the TinyASR sidecar binary and all catalog packs.
-pub fn inspect_tinyasr_status(
-    models_dir: &Path,
-    custom_binary_path: Option<&str>,
-) -> TinyAsrStatus {
+/// Inspect installed status for all TinyASR catalog packs.
+pub fn inspect_tinyasr_status(models_dir: &Path) -> TinyAsrStatus {
     let root = tinyasr_models_dir(models_dir);
-    let resolved_bin = resolve_tinyasr_binary(models_dir, custom_binary_path);
     let mut total_size_bytes = 0u64;
-
-    let managed_bin = managed_binary_path(models_dir);
-    if let Ok(meta) = std::fs::metadata(&managed_bin) {
-        if meta.is_file() {
-            total_size_bytes = total_size_bytes.saturating_add(meta.len());
-        }
-    }
+    let mut vad_installed = false;
 
     let mut packs = Vec::with_capacity(TINYASR_PACKS.len());
     for pack in TINYASR_PACKS {
@@ -319,6 +207,9 @@ pub fn inspect_tinyasr_status(
             .map(|m| m.len())
             .unwrap_or(0);
         let installed = size_bytes > 0;
+        if pack.id == "vad" {
+            vad_installed = installed;
+        }
         if installed {
             total_size_bytes = total_size_bytes.saturating_add(size_bytes);
         }
@@ -335,16 +226,18 @@ pub fn inspect_tinyasr_status(
     }
 
     TinyAsrStatus {
-        binary_installed: resolved_bin.is_some(),
-        binary_path: resolved_bin
-            .as_ref()
-            .map(|(p, _)| p.to_string_lossy().into_owned()),
-        binary_source: resolved_bin.map(|(_, s)| s.as_str().to_string()),
-        platform_supported: sidecar_asset().is_some(),
+        embedded: true,
+        vad_installed,
         models_dir: root.to_string_lossy().into_owned(),
         total_size_bytes,
         packs,
     }
+}
+
+/// Check whether the required Silero VAD model (`silero_vad.onnx`) is installed.
+pub fn has_vad_model(models_dir: &Path) -> bool {
+    let vad = tinyasr_models_dir(models_dir).join("silero_vad.onnx");
+    vad.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 /// Check whether at least one matching `.tzf` model is installed for `language`
@@ -630,106 +523,8 @@ pub async fn download_tinyasr_pack(
     Ok(dest)
 }
 
-/// Download and install the standalone `tinyasr-cli` sidecar binary into
-/// `<models_dir>/asr/tinyasr/tinyasr-cli[.exe]`.
-pub async fn download_tinyasr_binary(
-    client: &Client,
-    models_dir: &Path,
-    url_override: Option<&str>,
-    cancel: &CancelSignal,
-    mut on_progress: impl FnMut(u64, Option<u64>),
-) -> AppResult<PathBuf> {
-    let _guard = acquire_tinyasr_lock(cancel).await?;
-    let asset = match sidecar_asset() {
-        Some(a) => a,
-        None if url_override.is_some_and(|u| !u.trim().is_empty()) => "tinyasr-cli-custom.tar.gz",
-        None => return Err(AppError::code("asrUnsupportedPlatform")),
-    };
-
-    let root = tinyasr_models_dir(models_dir);
-    let url = sidecar_download_url(asset, url_override);
-    let archive_path = root.join(format!("sidecar-{}-{asset}", super::generate_uuid_v4()));
-    let _archive_guard = super::TempPathGuard::file(archive_path.clone());
-
-    stream_download_file(
-        client,
-        &url,
-        &archive_path,
-        MAX_BINARY_DOWNLOAD_BYTES,
-        cancel,
-        &mut on_progress,
-    )
-    .await?;
-
-    if cancel.is_cancelled() {
-        return Err(AppError::code("asrCancelled"));
-    }
-
-    let dest_bin = managed_binary_path(models_dir);
-    let src_archive = archive_path.clone();
-    let root_clone = root.clone();
-    let dest_clone = dest_bin.clone();
-    let url_lower = url.to_ascii_lowercase();
-
-    tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let bin_name = super::exe_name("tinyasr-cli");
-        let is_zip = url_lower.ends_with(".zip");
-        let is_tar_gz = url_lower.ends_with(".tar.gz") || url_lower.ends_with(".tgz");
-
-        if is_zip || is_tar_gz {
-            let temp_dir = root_clone.join(format!("extract-{}", super::generate_uuid_v4()));
-            std::fs::create_dir_all(&temp_dir)
-                .map_err(|e| AppError::other(format!("create sidecar temp dir: {e}")))?;
-            let _temp_guard = super::TempPathGuard::dir(temp_dir.clone());
-            let file = std::fs::File::open(&src_archive)
-                .map_err(|e| AppError::other(format!("open sidecar archive: {e}")))?;
-            if is_zip {
-                super::extract_zip_safely(file, &temp_dir)?;
-            } else {
-                super::extract_tar_gz_safely(file, &temp_dir)?;
-            }
-            let staged = super::find_file_recursive(&temp_dir, &bin_name)
-                .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
-                .ok_or_else(|| {
-                    AppError::coded_detail(
-                        "asrBinaryInstallFailed",
-                        "tinyasr-cli binary missing from extracted archive",
-                    )
-                })?;
-            if dest_clone.exists() {
-                let _ = std::fs::remove_file(&dest_clone);
-            }
-            std::fs::rename(&staged, &dest_clone)
-                .map_err(|e| AppError::other(format!("install tinyasr-cli binary: {e}")))?;
-        } else {
-            if dest_clone.exists() {
-                let _ = std::fs::remove_file(&dest_clone);
-            }
-            std::fs::rename(&src_archive, &dest_clone)
-                .map_err(|e| AppError::other(format!("install tinyasr-cli binary: {e}")))?;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest_clone, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| AppError::other(format!("chmod tinyasr-cli: {e}")))?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| AppError::other(format!("install sidecar task: {e}")))??;
-
-    Ok(dest_bin)
-}
-
-/// Delete a single TinyASR pack by id, `"binary"` for the managed sidecar binary,
-/// or `"all"` to remove all cached TinyASR packs and staging files.
-pub fn delete_tinyasr_pack(
-    models_dir: &Path,
-    pack_id: &str,
-    custom_binary_path: Option<&str>,
-) -> AppResult<TinyAsrStatus> {
+/// Delete a single TinyASR pack by id or `"all"` to remove all cached TinyASR packs and staging files.
+pub fn delete_tinyasr_pack(models_dir: &Path, pack_id: &str) -> AppResult<TinyAsrStatus> {
     let root = tinyasr_models_dir(models_dir);
     let trimmed = pack_id.trim();
 
@@ -751,17 +546,15 @@ pub fn delete_tinyasr_pack(
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".part") || name.contains(".dl-") || name.contains(".tmp-") {
+                    if name.ends_with(".part")
+                        || name.contains(".dl-")
+                        || name.contains(".tmp-")
+                        || name.starts_with("tinyasr-cli")
+                    {
                         let _ = std::fs::remove_file(&p);
                     }
                 }
             }
-        }
-    } else if trimmed.eq_ignore_ascii_case("binary") {
-        let bin = managed_binary_path(models_dir);
-        if bin.exists() {
-            std::fs::remove_file(&bin)
-                .map_err(|e| AppError::other(format!("delete tinyasr-cli binary: {e}")))?;
         }
     } else if let Some(pack) = find_pack(trimmed) {
         let p = root.join(pack.local_file);
@@ -777,12 +570,12 @@ pub fn delete_tinyasr_pack(
         return Err(AppError::other(format!("unknown tinyasr pack: {pack_id}")));
     }
 
-    Ok(inspect_tinyasr_status(models_dir, custom_binary_path))
+    Ok(inspect_tinyasr_status(models_dir))
 }
 
-// ─────────────────── JSON Parsing & Cue Aggregation ───────────────────
+// ─────────────────── Word Aggregation ───────────────────
 
-/// A single word item emitted by `tinyasr-cli`.
+/// A single word item produced by TinyASR.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TinyAsrWord {
     pub text: String,
@@ -790,15 +583,6 @@ pub struct TinyAsrWord {
     pub end: f64,
     #[serde(default)]
     pub join: bool,
-}
-
-/// Structured JSON payload printed to stdout by `tinyasr-cli`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TinyAsrOutput {
-    #[serde(default)]
-    pub language: Option<String>,
-    #[serde(default)]
-    pub words: Vec<TinyAsrWord>,
 }
 
 fn is_cjk_char(c: char) -> bool {
@@ -929,24 +713,367 @@ pub fn aggregate_words_to_cues(words: &[TinyAsrWord]) -> Vec<PodcastTranscriptCu
     cues
 }
 
-/// Parse `tinyasr-cli` stdout JSON into sentence-level [`PodcastTranscriptCue`]s.
-pub fn parse_tinyasr_json(raw: &str) -> AppResult<Vec<PodcastTranscriptCue>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+// ─────────────────── In-Process TinyASR Inference ───────────────────
+
+/// Read a 16 kHz mono 16-bit PCM WAV file into normalized `f32` samples in `[-1.0, 1.0]`.
+fn read_wav_16k_mono(path: &Path) -> AppResult<Vec<f32>> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| AppError::coded_detail("asrLocalFailed", format!("open WAV: {e}")))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| AppError::coded_detail("asrLocalFailed", format!("read WAV: {e}")))?;
+
+    if buf.len() < 44 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
         return Err(AppError::coded_detail(
             "asrLocalFailed",
-            "tinyasr-cli produced empty stdout",
+            "input is not a valid RIFF/WAVE file",
         ));
     }
-    let parsed: TinyAsrOutput = serde_json::from_str(trimmed).map_err(|e| {
-        AppError::coded_detail("asrLocalFailed", format!("parse tinyasr JSON: {e}"))
-    })?;
-    Ok(aggregate_words_to_cues(&parsed.words))
+
+    let mut pos = 12usize;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= buf.len() {
+        let id = &buf[pos..pos + 4];
+        let size =
+            u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
+        pos += 8;
+        if pos + size > buf.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            let audio_format = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+            if audio_format != 1 {
+                return Err(AppError::coded_detail(
+                    "asrLocalFailed",
+                    format!("unsupported WAV audio format {audio_format} (expected PCM = 1)"),
+                ));
+            }
+            channels = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
+            sample_rate =
+                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+            bits_per_sample = u16::from_le_bytes([buf[pos + 14], buf[pos + 15]]);
+        } else if id == b"data" {
+            data_slice = Some(&buf[pos..pos + size]);
+            break;
+        }
+        pos += size + (size % 2);
+    }
+
+    if channels != 1 || sample_rate != TARGET_SAMPLE_RATE || bits_per_sample != 16 {
+        return Err(AppError::coded_detail(
+            "asrLocalFailed",
+            format!(
+                "expected 16 kHz mono 16-bit PCM WAV, got {} Hz / {} ch / {}-bit",
+                sample_rate, channels, bits_per_sample
+            ),
+        ));
+    }
+
+    let data = data_slice
+        .ok_or_else(|| AppError::coded_detail("asrLocalFailed", "WAV file missing data chunk"))?;
+    let mut samples = Vec::with_capacity(data.len() / 2);
+    for &[lo, hi] in data.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes([lo, hi]);
+        samples.push(f32::from(s) / 32768.0);
+    }
+    Ok(samples)
 }
 
-/// Execute `tinyasr-cli` as an isolated external subprocess on a 16 kHz mono WAV file.
+/// Map a language code (e.g. `en`, `zh`, `ja`) to the matching `.tzf` model file in `models_dir`.
+fn resolve_model_for_language(models_dir: &Path, lang: &str) -> AppResult<PathBuf> {
+    let normalized = lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(lang)
+        .to_ascii_lowercase();
+
+    let candidates: &[&str] = match normalized.as_str() {
+        "zh" => &["zh.tzf"],
+        "en" | "es" | "it" | "pt" => &["en-es-it-pt.tzf", "en.tzf"],
+        "ja" => &["ja.tzf"],
+        "ko" => &["ko.tzf"],
+        "fr" | "de" => &["fr-de.tzf"],
+        "ru" | "be" | "uk" | "bg" | "mk" | "sr" => &["ru-be-uk-bg-mk-sr.tzf"],
+        _ => &[],
+    };
+
+    for file in candidates {
+        let p = models_dir.join(file);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let direct = models_dir.join(format!("{normalized}.tzf"));
+    if direct.is_file() {
+        return Ok(direct);
+    }
+
+    if let Ok(entries) = std::fs::read_dir(models_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "tzf") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if stem
+                        .split('-')
+                        .any(|tok| tok.eq_ignore_ascii_case(&normalized))
+                    {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    }
+
+    Err(AppError::coded_detail(
+        "asrLocalFailed",
+        format!(
+            "no TinyASR .tzf model found for language '{}' in {}",
+            normalized,
+            models_dir.display()
+        ),
+    ))
+}
+
+fn collect_installed_languages(models_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(models_dir) else {
+        return Vec::new();
+    };
+    let mut langs = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().is_some_and(|e| e == "tzf") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                for tok in stem.split('-') {
+                    let code = tok.trim().to_ascii_lowercase();
+                    if !code.is_empty() && !langs.contains(&code) {
+                        langs.push(code);
+                    }
+                }
+            }
+        }
+    }
+    langs.sort();
+    langs
+}
+
+fn find_first_installed_tzf(models_dir: &Path) -> Option<(String, PathBuf)> {
+    let entries = std::fs::read_dir(models_dir).ok()?;
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "tzf"))
+        .collect();
+    found.sort();
+    let first = found.into_iter().next()?;
+    let lang = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.split('-').next())
+        .unwrap_or("en")
+        .to_string();
+    Some((lang, first))
+}
+
+fn transcribe_in_process_blocking(
+    models_dir: &Path,
+    wav_path: &Path,
+    language: &str,
+    threads: usize,
+    cancelled: &std::sync::atomic::AtomicBool,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<f64>,
+) -> AppResult<Vec<PodcastTranscriptCue>> {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(AppError::code("asrCancelled"));
+    }
+    let _ = progress_tx.send(0.05);
+    let samples = read_wav_16k_mono(wav_path)?;
+    if samples.is_empty() {
+        let _ = progress_tx.send(1.0);
+        return Ok(Vec::new());
+    }
+
+    let vad_path = models_dir.join("silero_vad.onnx");
+    if !vad_path.is_file() {
+        return Err(AppError::coded_detail(
+            "asrLocalFailed",
+            format!(
+                "missing required Silero VAD model '{}' in {}; please download the 'vad' pack first",
+                vad_path.display(),
+                models_dir.display()
+            ),
+        ));
+    }
+    let lid_path = models_dir.join("tinylid.bin");
+
+    let requested_lang = {
+        let trimmed = language.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed
+        }
+    };
+
+    let (detected_lang, model_path) = if requested_lang == "auto" {
+        // The VAD / LID support packs carry no language. Reject a truly empty
+        // install before the LID branch falls back to the first `.tzf`.
+        if find_first_installed_tzf(models_dir).is_none() {
+            return Err(AppError::coded_detail(
+                "asrLocalFailed",
+                format!(
+                    "no TinyASR .tzf language pack installed in {}",
+                    models_dir.display()
+                ),
+            ));
+        }
+        let candidate_langs = collect_installed_languages(models_dir);
+
+        let detected: Option<(String, f32)> = if lid_path.is_file() {
+            let lid_bytes = std::fs::read(&lid_path).map_err(|e| {
+                AppError::coded_detail(
+                    "asrLocalFailed",
+                    format!("read tinylid from {}: {e}", lid_path.display()),
+                )
+            })?;
+            let vad_bytes = std::fs::read(&vad_path).map_err(|e| {
+                AppError::coded_detail(
+                    "asrLocalFailed",
+                    format!("read Silero VAD from {}: {e}", vad_path.display()),
+                )
+            })?;
+            let mut lid = ::tinyasr::lid::Model::from_bytes(&lid_bytes).map_err(|e| {
+                AppError::coded_detail(
+                    "asrLocalFailed",
+                    format!("load tinylid from {}: {e}", lid_path.display()),
+                )
+            })?;
+            lid.set_vad(&vad_bytes).map_err(|e| {
+                AppError::coded_detail(
+                    "asrLocalFailed",
+                    format!(
+                        "configure Silero VAD on tinylid from {}: {e}",
+                        vad_path.display()
+                    ),
+                )
+            })?;
+            let candidate_lang_refs: Vec<&str> =
+                candidate_langs.iter().map(String::as_str).collect();
+            lid.detect(&samples, &candidate_lang_refs)
+        } else {
+            None
+        };
+
+        if let Some((lang, _score)) = detected {
+            match resolve_model_for_language(models_dir, &lang) {
+                Ok(model) => (lang, model),
+                Err(_) => find_first_installed_tzf(models_dir).ok_or_else(|| {
+                    AppError::coded_detail(
+                        "asrLocalFailed",
+                        format!(
+                            "no TinyASR .tzf language pack installed in {}",
+                            models_dir.display()
+                        ),
+                    )
+                })?,
+            }
+        } else if let Some((fallback_lang, fallback_model)) = find_first_installed_tzf(models_dir) {
+            (fallback_lang, fallback_model)
+        } else {
+            return Err(AppError::coded_detail(
+                "asrLocalFailed",
+                format!(
+                    "no TinyASR .tzf language pack installed in {}",
+                    models_dir.display()
+                ),
+            ));
+        }
+    } else {
+        let model = resolve_model_for_language(models_dir, &requested_lang)?;
+        (requested_lang, model)
+    };
+
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(AppError::code("asrCancelled"));
+    }
+    let _ = progress_tx.send(0.20);
+
+    let mut models = ::tinyasr::Models::load_file(&model_path, &vad_path).map_err(|e| {
+        AppError::coded_detail(
+            "asrLocalFailed",
+            format!(
+                "load TinyASR model {} with VAD {}: {e}",
+                model_path.display(),
+                vad_path.display()
+            ),
+        )
+    })?;
+    models.set_threads(threads);
+
+    let target_lang = if models
+        .langs()
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case(&detected_lang))
+    {
+        detected_lang.as_str()
+    } else {
+        models.langs().first().copied().unwrap_or("en")
+    };
+
+    let mut tr = ::tinyasr::Transcription::new(&models, target_lang, 0).map_err(|e| {
+        AppError::coded_detail(
+            "asrLocalFailed",
+            format!("start TinyASR transcription for language '{target_lang}': {e}"),
+        )
+    })?;
+
+    let chunk_len = TARGET_SAMPLE_RATE as usize * 30;
+    let total_chunks = samples.len().div_ceil(chunk_len).max(1);
+    let mut words = Vec::new();
+    for (idx, chunk) in samples.chunks(chunk_len).enumerate() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AppError::code("asrCancelled"));
+        }
+        tr.push(chunk);
+        for word_chunk in tr.by_ref() {
+            for w in word_chunk {
+                words.push(TinyAsrWord {
+                    text: w.text,
+                    start: f64::from(w.start),
+                    end: f64::from(w.end),
+                    join: w.join,
+                });
+            }
+        }
+        let pct = 20 + ((idx + 1) * 75) / total_chunks;
+        let _ = progress_tx.send((pct.min(95) as f64) / 100.0);
+    }
+
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(AppError::code("asrCancelled"));
+    }
+    tr.finish();
+    for word_chunk in tr {
+        for w in word_chunk {
+            words.push(TinyAsrWord {
+                text: w.text,
+                start: f64::from(w.start),
+                end: f64::from(w.end),
+                join: w.join,
+            });
+        }
+    }
+
+    let _ = progress_tx.send(1.0);
+    Ok(aggregate_words_to_cues(&words))
+}
+
+/// Run built-in TinyASR in-process on a 16 kHz mono WAV file using a blocking worker thread.
 pub async fn run_tinyasr_local(
-    bin: &Path,
     models_dir: &Path,
     wav_path: &Path,
     language: &str,
@@ -960,111 +1087,45 @@ pub async fn run_tinyasr_local(
         .map(|n| n.get())
         .unwrap_or(4)
         .min(8);
-    let lang = {
-        let t = language.trim();
-        if t.is_empty() {
-            "auto"
-        } else {
-            t
-        }
-    };
 
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("--input")
-        .arg(wav_path)
-        .arg("--models-dir")
-        .arg(models_dir)
-        .args(["--lang", lang])
-        .args(["--threads", &threads.to_string()])
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let models_dir_owned = models_dir.to_path_buf();
+    let wav_path_owned = wav_path.to_path_buf();
+    let language_owned = language.to_string();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel_flag = std::sync::Arc::clone(&cancel_flag);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::coded_detail("asrLocalFailed", format!("spawn tinyasr-cli: {e}")))?;
-
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
+    let mut handle = tokio::task::spawn_blocking(move || {
+        transcribe_in_process_blocking(
+            &models_dir_owned,
+            &wav_path_owned,
+            &language_owned,
+            threads,
+            &worker_cancel_flag,
+            &tx,
+        )
     });
 
-    let mut stderr_lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
-    let mut err_tail: Vec<String> = Vec::new();
-
     loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            return Err(AppError::code("asrCancelled"));
-        }
         tokio::select! {
-            line = stderr_lines.next_line() => {
-                match line {
-                    Ok(Some(l)) => {
-                        if let Some(cap) = RE_TINYASR_PROGRESS.captures(&l) {
-                            if let Ok(pct) = cap[1].parse::<f64>() {
-                                on_progress((pct / 100.0).clamp(0.0, 1.0));
-                            }
-                        } else if !l.trim().is_empty() {
-                            err_tail.push(l);
-                            if err_tail.len() > 6 {
-                                err_tail.remove(0);
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        stdout_task.abort();
-                        return Err(AppError::coded_detail(
-                            "asrLocalFailed",
-                            format!("read tinyasr-cli stderr: {e}"),
-                        ));
-                    }
-                }
-            }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                stdout_task.abort();
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(AppError::code("asrCancelled"));
             }
+            maybe_pct = rx.recv() => {
+                if let Some(pct) = maybe_pct {
+                    on_progress(pct.clamp(0.0, 1.0));
+                }
+            }
+            res = &mut handle => {
+                while let Ok(pct) = rx.try_recv() {
+                    on_progress(pct.clamp(0.0, 1.0));
+                }
+                return res
+                    .map_err(|e| AppError::other(format!("tinyasr worker task: {e}")))?;
+            }
         }
     }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::other(format!("wait tinyasr-cli: {e}")))?;
-
-    let stdout_bytes = stdout_task
-        .await
-        .map_err(|e| AppError::other(format!("join tinyasr-cli stdout: {e}")))?
-        .map_err(|e| {
-            AppError::coded_detail("asrLocalFailed", format!("read tinyasr-cli stdout: {e}"))
-        })?;
-
-    if !status.success() {
-        let detail = err_tail
-            .last()
-            .cloned()
-            .unwrap_or_else(|| format!("tinyasr-cli exited with {status}"));
-        return Err(AppError::coded_detail("asrLocalFailed", detail));
-    }
-
-    let stdout_str = String::from_utf8(stdout_bytes).map_err(|e| {
-        AppError::coded_detail("asrLocalFailed", format!("invalid utf-8 stdout: {e}"))
-    })?;
-    parse_tinyasr_json(&stdout_str)
 }
 
 #[cfg(test)]
@@ -1104,43 +1165,33 @@ mod tests {
             Some("ru-be-uk-bg-mk-sr")
         );
         assert_eq!(find_pack_for_language("auto"), None);
-
-        assert_eq!(
-            sidecar_asset_for("linux", "x86_64"),
-            Some("tinyasr-cli-linux-x86_64.tar.gz")
-        );
-        assert_eq!(
-            sidecar_asset_for("macos", "aarch64"),
-            Some("tinyasr-cli-macos-aarch64.tar.gz")
-        );
-        assert_eq!(
-            sidecar_asset_for("windows", "x86_64"),
-            Some("tinyasr-cli-windows-x86_64.zip")
-        );
     }
 
     #[test]
-    fn status_inspection_and_binary_discovery_precedence() {
+    fn status_inspection_and_model_detection() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path();
         let tiny_dir = tinyasr_models_dir(models_dir);
         std::fs::create_dir_all(&tiny_dir).unwrap();
 
-        // Initially nothing installed.
-        let status0 = inspect_tinyasr_status(models_dir, None);
+        // Initially nothing installed, but engine is built-in.
+        let status0 = inspect_tinyasr_status(models_dir);
+        assert!(status0.embedded);
+        assert!(!status0.vad_installed);
         assert!(!status0.packs.iter().any(|p| p.installed));
         assert_eq!(status0.total_size_bytes, 0);
+        assert!(!has_vad_model(models_dir));
         assert!(!has_language_model_for(models_dir, "zh"));
         assert!(!has_language_model_for(models_dir, "auto"));
 
-        // Install a language pack and managed binary.
+        // Install VAD and a language pack.
+        std::fs::write(tiny_dir.join("silero_vad.onnx"), vec![1u8; 1024]).unwrap();
         std::fs::write(tiny_dir.join("zh.tzf"), vec![1u8; 4096]).unwrap();
-        let managed = managed_binary_path(models_dir);
-        std::fs::write(&managed, b"#!/bin/sh\necho ok\n").unwrap();
 
-        let status1 = inspect_tinyasr_status(models_dir, None);
-        assert!(status1.binary_installed);
-        assert_eq!(status1.binary_source.as_deref(), Some("managed"));
+        let status1 = inspect_tinyasr_status(models_dir);
+        assert!(status1.embedded);
+        assert!(status1.vad_installed);
+        assert!(has_vad_model(models_dir));
         assert_eq!(
             status1
                 .packs
@@ -1149,17 +1200,29 @@ mod tests {
                 .map(|p| p.installed),
             Some(true)
         );
-        assert!(status1.total_size_bytes >= 4096);
+        assert!(status1.total_size_bytes >= 5120);
         assert!(has_language_model_for(models_dir, "zh"));
         assert!(has_language_model_for(models_dir, "auto"));
         assert!(!has_language_model_for(models_dir, "ja"));
+    }
 
-        // Custom binary path takes precedence over managed binary.
-        let custom_bin = dir.path().join("custom-tinyasr");
-        std::fs::write(&custom_bin, b"custom").unwrap();
-        let (resolved, source) = resolve_tinyasr_binary(models_dir, custom_bin.to_str()).unwrap();
-        assert_eq!(resolved, custom_bin);
-        assert_eq!(source, TinyAsrBinarySource::Custom);
+    #[test]
+    fn status_serializes_embedded_and_vad_installed_camel_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path();
+        let tiny_dir = tinyasr_models_dir(models_dir);
+        std::fs::create_dir_all(&tiny_dir).unwrap();
+
+        let before = serde_json::to_value(inspect_tinyasr_status(models_dir)).unwrap();
+        assert_eq!(before.get("embedded"), Some(&serde_json::json!(true)));
+        assert_eq!(before.get("vadInstalled"), Some(&serde_json::json!(false)));
+        assert!(before.get("builtin").is_none());
+
+        std::fs::write(tiny_dir.join("silero_vad.onnx"), vec![1u8; 512]).unwrap();
+
+        let after = serde_json::to_value(inspect_tinyasr_status(models_dir)).unwrap();
+        assert_eq!(after.get("embedded"), Some(&serde_json::json!(true)));
+        assert_eq!(after.get("vadInstalled"), Some(&serde_json::json!(true)));
     }
 
     #[test]
@@ -1238,23 +1301,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_tinyasr_json_valid_and_invalid() {
-        let json = r#"{
-            "language": "en",
-            "words": [
-                { "text": "Testing", "start": 0.0, "end": 0.5, "join": false },
-                { "text": "TinyASR!", "start": 0.5, "end": 1.1, "join": false }
-            ]
-        }"#;
-        let cues = parse_tinyasr_json(json).unwrap();
-        assert_eq!(cues.len(), 1);
-        assert_eq!(cues[0].text, "Testing TinyASR!");
-
-        assert!(parse_tinyasr_json("").is_err());
-        assert!(parse_tinyasr_json("{not valid json").is_err());
-    }
-
-    #[test]
     fn delete_single_pack_and_clear_all() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path();
@@ -1263,8 +1309,9 @@ mod tests {
         std::fs::write(tiny_dir.join("zh.tzf"), b"zh-data").unwrap();
         std::fs::write(tiny_dir.join("ja.tzf"), b"ja-data").unwrap();
         std::fs::write(tiny_dir.join("silero_vad.onnx"), b"vad-data").unwrap();
+        std::fs::write(tiny_dir.join("tinyasr-cli"), b"legacy-sidecar").unwrap();
 
-        let after_zh = delete_tinyasr_pack(models_dir, "zh", None).unwrap();
+        let after_zh = delete_tinyasr_pack(models_dir, "zh").unwrap();
         assert_eq!(
             after_zh
                 .packs
@@ -1282,9 +1329,10 @@ mod tests {
             Some(true)
         );
 
-        let after_all = delete_tinyasr_pack(models_dir, "all", None).unwrap();
+        let after_all = delete_tinyasr_pack(models_dir, "all").unwrap();
         assert!(!after_all.packs.iter().any(|p| p.installed));
-        assert!(delete_tinyasr_pack(models_dir, "nonexistent", None).is_err());
+        assert!(!tiny_dir.join("tinyasr-cli").exists());
+        assert!(delete_tinyasr_pack(models_dir, "nonexistent").is_err());
     }
 
     #[tokio::test]
@@ -1331,41 +1379,47 @@ mod tests {
         assert!(!progress_events.is_empty());
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn run_tinyasr_local_executes_sidecar_and_handles_errors() {
-        use std::os::unix::fs::PermissionsExt;
-
+    #[test]
+    fn auto_language_with_vad_only_reports_missing_tzf_without_loading_models() {
         let dir = tempfile::tempdir().unwrap();
-        let ok_script = dir.path().join("mock-tinyasr-ok.sh");
+        let tiny_dir = tinyasr_models_dir(dir.path());
+        std::fs::create_dir_all(&tiny_dir).unwrap();
+        std::fs::write(tiny_dir.join("silero_vad.onnx"), b"vad-data").unwrap();
+        let wav = dir.path().join("tone.wav");
         std::fs::write(
-            &ok_script,
-            "#!/bin/sh\necho 'progress=50%' >&2\necho '{\"language\":\"zh\",\"words\":[{\"text\":\"你好\",\"start\":0.1,\"end\":0.5,\"join\":false},{\"text\":\"世界。\",\"start\":0.5,\"end\":1.0,\"join\":false}]}'\n",
+            &wav,
+            super::super::encode_wav_16k_bytes(&[0.0; 160], TARGET_SAMPLE_RATE),
         )
         .unwrap();
-        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let wav = dir.path().join("sample.wav");
-        std::fs::write(&wav, b"RIFF").unwrap();
         let cancel = CancelSignal::new();
-        let mut seen_progress = Vec::new();
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_tinyasr_local(&tiny_dir, &wav, "auto", &cancel, |_| {}))
+            .unwrap_err();
+        assert!(err.to_string().contains("no TinyASR .tzf language pack"));
+    }
 
-        let cues = run_tinyasr_local(&ok_script, dir.path(), &wav, "zh", &cancel, |p| {
-            seen_progress.push(p)
-        })
-        .await
-        .unwrap();
-        assert_eq!(cues.len(), 1);
-        assert_eq!(cues[0].text, "你好世界。");
-        assert!(seen_progress.iter().any(|&p| (p - 0.5).abs() < 1e-6));
+    #[tokio::test]
+    async fn run_tinyasr_local_reports_missing_vad_and_handles_empty_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("empty.wav");
+        let empty_wav = super::super::encode_wav_16k_bytes(&[], TARGET_SAMPLE_RATE);
+        std::fs::write(&wav, &empty_wav).unwrap();
 
-        let err_script = dir.path().join("mock-tinyasr-err.sh");
-        std::fs::write(&err_script, "#!/bin/sh\necho 'model missing' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&err_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel = CancelSignal::new();
+        let cues = run_tinyasr_local(dir.path(), &wav, "zh", &cancel, |_| {})
+            .await
+            .unwrap();
+        assert!(cues.is_empty());
 
-        let err = run_tinyasr_local(&err_script, dir.path(), &wav, "zh", &cancel, |_| {})
+        let non_empty_wav = super::super::encode_wav_16k_bytes(&[0.0; 160], TARGET_SAMPLE_RATE);
+        std::fs::write(&wav, &non_empty_wav).unwrap();
+        let err = run_tinyasr_local(dir.path(), &wav, "zh", &cancel, |_| {})
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("model missing"));
+        assert!(err.to_string().contains("silero_vad.onnx"));
     }
 }

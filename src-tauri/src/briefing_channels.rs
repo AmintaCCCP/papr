@@ -1207,9 +1207,33 @@ mod tests {
             let mut received = Vec::new();
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut raw = Vec::new();
+                let mut chunk = vec![0u8; 8192];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some((headers_end, head)) = raw
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|idx| (idx + 4, &raw[..idx]))
+                    {
+                        let content_length = String::from_utf8_lossy(head)
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= headers_end + content_length {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
                 received.push(req_str);
                 let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"code\":0}";
                 sock.write_all(resp.as_bytes()).await.unwrap();
@@ -1236,7 +1260,8 @@ mod tests {
             bark_icon: String::new(),
         };
 
-        let client = Client::new();
+        // Loopback must not go through the machine's HTTP proxy.
+        let client = Client::builder().no_proxy().build().unwrap();
         let test_res = test_im_channel(&client, &ch).await;
         assert!(test_res.ok, "expected ok, got {:?}", test_res.error);
         assert_eq!(test_res.status_code, Some(200));

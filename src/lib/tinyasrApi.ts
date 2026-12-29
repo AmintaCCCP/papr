@@ -14,10 +14,8 @@ export interface TinyAsrPackStatus {
 }
 
 export interface TinyAsrStatus {
-  binaryInstalled: boolean;
-  binaryPath: string | null;
-  binarySource: "custom" | "managed" | "path" | null;
-  platformSupported: boolean;
+  embedded: boolean;
+  vadInstalled: boolean;
   modelsDir: string;
   totalSizeBytes: number;
   packs: TinyAsrPackStatus[];
@@ -36,7 +34,6 @@ export interface TinyAsrProgressEvent {
 export interface TinyAsrExtendedConfig {
   mode: "local" | "cloud";
   localEngine?: TinyAsrLocalEngine;
-  tinyasrBinaryPath?: string | null;
   language: string;
   cloudProvider: "doubao" | "siliconflow" | "groq" | "openai" | "custom";
   cloudBaseUrl: string;
@@ -47,7 +44,6 @@ export interface TinyAsrExtendedConfig {
 export interface TinyAsrExtendedConfigInput {
   mode: "local" | "cloud";
   localEngine?: TinyAsrLocalEngine;
-  tinyasrBinaryPath?: string;
   language: string;
   cloudProvider: "doubao" | "siliconflow" | "groq" | "openai" | "custom";
   cloudBaseUrl: string;
@@ -77,20 +73,6 @@ export function downloadTinyAsrPack(
 
 export function deleteTinyAsrPack(packId: string): Promise<TinyAsrStatus> {
   return invoke<TinyAsrStatus>("delete_tinyasr_pack", { packId });
-}
-
-export function downloadTinyAsrBinary(
-  runId: string,
-  onEvent?: (ev: TinyAsrProgressEvent) => void,
-  downloadUrl?: string,
-): Promise<TinyAsrStatus> {
-  const channel = new Channel<TinyAsrProgressEvent>();
-  if (onEvent) channel.onmessage = onEvent;
-  return invoke<TinyAsrStatus>("download_tinyasr_binary", {
-    runId,
-    downloadUrl: downloadUrl?.trim() || null,
-    onEvent: channel,
-  });
 }
 
 export function cancelTinyAsrRun(runId: string): Promise<void> {

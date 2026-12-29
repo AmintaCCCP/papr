@@ -22,6 +22,7 @@ import LocalTtsSettingsPanel from "./LocalTtsSettingsPanel";
 import PlayerBar from "./PlayerBar";
 
 const h = vi.hoisted(() => {
+  const openUrl = vi.fn(async (_url: string) => {});
   const defaultStatus: LocalTtsStatus = {
     ready: false,
     runtimeInstalled: false,
@@ -65,6 +66,7 @@ const h = vi.hoisted(() => {
   };
 
   return {
+    openUrl,
     defaultStatus,
     defaultConfig,
     aiConfig,
@@ -177,6 +179,10 @@ const h = vi.hoisted(() => {
   };
 });
 
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: h.openUrl,
+}));
+
 vi.mock("../lib/localTtsApi", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/localTtsApi")>();
   return {
@@ -211,6 +217,7 @@ vi.mock("../api", async (importOriginal) => {
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
+  h.openUrl.mockReset().mockResolvedValue(undefined);
   h.getLocalTtsStatus.mockReset().mockResolvedValue({ ...h.defaultStatus });
   h.getLocalTtsConfig.mockReset().mockResolvedValue({ ...h.defaultConfig });
   h.saveLocalTtsConfig.mockClear();
@@ -334,12 +341,33 @@ describe("LocalTtsSettingsPanel", () => {
     const { container } = render(<LocalTtsSettingsPanel />);
     await waitFor(() => expect(h.getLocalTtsConfig).toHaveBeenCalled());
 
-    // Gated HF 2-step links are rendered
-    const links = [...container.querySelectorAll("a")].map((a) =>
-      a.getAttribute("href"),
-    );
+    // Gated HF 2-step links do NOT use target="_blank" and invoke Tauri opener
+    const linkEls = [...container.querySelectorAll("a")];
+    for (const a of linkEls) {
+      expect(a.getAttribute("target")).toBeNull();
+    }
+    const links = linkEls.map((a) => a.getAttribute("href"));
     expect(links).toContain("https://huggingface.co/neuphonic/neutts-mini-1");
     expect(links).toContain("https://huggingface.co/settings/tokens");
+
+    fireEvent.click(linkEls[0]);
+    await waitFor(() =>
+      expect(h.openUrl).toHaveBeenCalledWith(
+        "https://huggingface.co/neuphonic/neutts-mini-1",
+      ),
+    );
+    fireEvent.click(linkEls[1]);
+    await waitFor(() =>
+      expect(h.openUrl).toHaveBeenCalledWith(
+        "https://huggingface.co/settings/tokens",
+      ),
+    );
+
+    // Advanced details (mirror, offline dir, JA dict) is collapsed by default
+    const details = container.querySelector<HTMLDetailsElement>(
+      '[data-testid="local-tts-advanced-details"]',
+    )!;
+    expect(details.open).toBe(false);
 
     // Save HF token — input clears after write-only save and badge shows saved
     const tokenInput = container.querySelector<HTMLInputElement>(

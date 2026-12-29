@@ -377,6 +377,61 @@ describe("AiSettingsSection", () => {
     await waitFor(() => expect(h.detectOllamaModels).toHaveBeenCalled());
   });
 
+  it("renders compact Auto fallback summary and isolates Cloud, Local, and OS modes", async () => {
+    await i18n.changeLanguage("en");
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "tts_mode" ? "auto" : null,
+    );
+
+    const { container } = renderSection();
+    const modeSelect = await waitFor(() => {
+      const el = container.querySelector<HTMLSelectElement>("#ai-tts-mode");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // Auto mode: ONLY compact fallback summary, no Cloud form and no Local NeuTTS panel
+    expect(
+      container.querySelector('[data-testid="tts-auto-summary"]'),
+    ).not.toBeNull();
+    expect(container.querySelector("#ai-tts-apikey")).toBeNull();
+    expect(container.querySelector("#local-tts-panel")).toBeNull();
+
+    // Quick-jump to Cloud mode
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>(
+        '[data-testid="tts-auto-jump-cloud"]',
+      )!,
+    );
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith("tts_mode", "cloud"),
+    );
+    expect(container.querySelector("#ai-tts-apikey")).not.toBeNull();
+    expect(container.querySelector("#local-tts-panel")).toBeNull();
+    expect(
+      container.querySelector('[data-testid="tts-auto-summary"]'),
+    ).toBeNull();
+
+    // Switch to OS mode: hides both Cloud and Local forms
+    fireEvent.change(modeSelect, { target: { value: "os" } });
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith("tts_mode", "os"),
+    );
+    expect(container.querySelector("#ai-tts-apikey")).toBeNull();
+    expect(container.querySelector("#local-tts-panel")).toBeNull();
+    expect(
+      container.querySelector('[data-testid="tts-auto-summary"]'),
+    ).toBeNull();
+
+    // Switch to Local mode: shows ONLY LocalTtsSettingsPanel
+    fireEvent.change(modeSelect, { target: { value: "local" } });
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith("tts_mode", "local"),
+    );
+    expect(container.querySelector("#local-tts-panel")).not.toBeNull();
+    expect(container.querySelector("#ai-tts-apikey")).toBeNull();
+  });
+
   it("loads and persists Spoken Briefing TTS settings with masked API key reveal and OpenAI inheritance indicator", async () => {
     await i18n.changeLanguage("en");
     h.config.strong = {
@@ -386,7 +441,7 @@ describe("AiSettingsSection", () => {
       baseUrl: "https://api.openai.com/v1",
     };
     const stored: Record<string, string> = {
-      tts_mode: "auto",
+      tts_mode: "cloud",
       tts_api_key: "",
       tts_base_url: "",
       tts_model: "tts-1-hd",
@@ -435,15 +490,17 @@ describe("AiSettingsSection", () => {
 
     const modeSelect =
       container.querySelector<HTMLSelectElement>("#ai-tts-mode")!;
-    fireEvent.change(modeSelect, { target: { value: "cloud" } });
+    fireEvent.change(modeSelect, { target: { value: "auto" } });
     await waitFor(() =>
-      expect(h.setSetting).toHaveBeenCalledWith("tts_mode", "cloud"),
+      expect(h.setSetting).toHaveBeenCalledWith("tts_mode", "auto"),
     );
   });
 
   it("shows Fish Audio guidance and tests Cloud TTS voice with uncommitted field persistence and Blob URL cleanup", async () => {
     await i18n.changeLanguage("en");
-    h.getSetting.mockResolvedValue(null);
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "tts_mode" ? "cloud" : null,
+    );
 
     const originalCreateObjectURL = URL.createObjectURL;
     const originalRevokeObjectURL = URL.revokeObjectURL;
@@ -470,6 +527,7 @@ describe("AiSettingsSection", () => {
       const ttsSection = await waitFor(() => {
         const el = container.querySelector("#briefing-tts-section");
         expect(el).not.toBeNull();
+        expect(container.querySelector("#ai-tts-apikey")).not.toBeNull();
         return el!;
       });
 
@@ -543,7 +601,9 @@ describe("AiSettingsSection", () => {
 
   it("displays an error status when Cloud TTS voice test fails", async () => {
     await i18n.changeLanguage("en");
-    h.getSetting.mockResolvedValue(null);
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "tts_mode" ? "cloud" : null,
+    );
     h.synthesizeTtsSpeech.mockRejectedValueOnce(
       new Error("HTTP 401 Unauthorized: invalid key"),
     );

@@ -21,6 +21,7 @@ import {
   testLocalTtsVoice,
 } from "../lib/localTtsApi";
 import { getLocalTtsCopy } from "../lib/localTtsI18n";
+import { openExternalUrl } from "../lib/openExternalUrl";
 import Icon from "./Icon";
 import { Row } from "./SettingsControls";
 import "./LocalTtsSettingsPanel.css";
@@ -352,7 +353,17 @@ export default function LocalTtsSettingsPanel({
 
       {needsJaDict && (
         <div className="local-tts-ja-alert" role="status">
-          {copy.jaDictRequiredHint}
+          <span>{copy.jaDictRequiredHint}</span>
+          <button
+            type="button"
+            className="s-btn"
+            disabled={activeRun !== null}
+            onClick={() => void startDownload("ja_dict")}
+          >
+            {activeRun?.kind === "ja_dict"
+              ? copy.downloadingBtn
+              : copy.downloadBtn}
+          </button>
         </div>
       )}
 
@@ -414,35 +425,6 @@ export default function LocalTtsSettingsPanel({
               {activeRun?.kind === "models"
                 ? copy.downloadingBtn
                 : status.modelsInstalled
-                  ? copy.redownloadBtn
-                  : copy.downloadBtn}
-            </button>
-          </div>
-
-          <div className="local-tts-asset-row">
-            <div className="local-tts-asset-info">
-              <div className="local-tts-asset-name">
-                <span>{copy.jaDictLabel}</span>
-                <span
-                  className={`local-tts-badge ${status.jaDictInstalled ? "is-ready" : needsJaDict ? "is-warn" : ""}`}
-                >
-                  {status.jaDictInstalled
-                    ? copy.installedBadge
-                    : copy.notInstalledBadge}
-                </span>
-              </div>
-              <span className="local-tts-asset-desc">{copy.jaDictDesc}</span>
-            </div>
-            <button
-              id="local-tts-download-ja-dict"
-              type="button"
-              className="s-btn"
-              disabled={activeRun !== null}
-              onClick={() => void startDownload("ja_dict")}
-            >
-              {activeRun?.kind === "ja_dict"
-                ? copy.downloadingBtn
-                : status.jaDictInstalled
                   ? copy.redownloadBtn
                   : copy.downloadBtn}
             </button>
@@ -525,8 +507,10 @@ export default function LocalTtsSettingsPanel({
             <a
               className="local-tts-link"
               href={HF_REPO_URL}
-              target="_blank"
-              rel="noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalUrl(HF_REPO_URL);
+              }}
             >
               {copy.hfStep1Link}
             </a>
@@ -536,8 +520,10 @@ export default function LocalTtsSettingsPanel({
             <a
               className="local-tts-link"
               href={HF_TOKENS_URL}
-              target="_blank"
-              rel="noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalUrl(HF_TOKENS_URL);
+              }}
             >
               {copy.hfStep2Link}
             </a>
@@ -603,77 +589,120 @@ export default function LocalTtsSettingsPanel({
             </span>
           </div>
         </Row>
+      </div>
 
-        <Row
-          label={copy.hfEndpointLabel}
-          desc={copy.hfEndpointDesc}
-          className="local-tts-stacked-row"
-        >
-          <input
-            id="local-tts-hf-endpoint"
-            aria-label={copy.hfEndpointLabel}
-            className="s-text-input"
-            type="text"
-            {...NO_AUTOCORRECT}
-            value={endpointDraft}
-            placeholder={copy.hfEndpointPlaceholder}
-            onChange={(e) => setEndpointDraft(e.target.value)}
-            onBlur={() => {
-              const trimmed = endpointDraft.trim();
-              if (trimmed !== config.hfEndpoint) {
-                void applySavedConfig({ hfEndpoint: trimmed });
-              }
-            }}
-          />
-        </Row>
-
-        <Row
-          label={copy.customDirLabel}
-          desc={copy.customDirDesc}
-          className="local-tts-stacked-row"
-        >
-          <div className="local-tts-inline-controls">
-            <input
-              id="local-tts-custom-dir"
-              aria-label={copy.customDirLabel}
-              className="s-text-input"
-              type="text"
-              {...NO_AUTOCORRECT}
-              value={customDirDraft}
-              placeholder={copy.customDirPlaceholder}
-              onChange={(e) => setCustomDirDraft(e.target.value)}
-              onBlur={() => {
-                const trimmed = customDirDraft.trim();
-                if (trimmed !== config.customModelDir) {
-                  void applySavedConfig({ customModelDir: trimmed });
-                }
-              }}
-            />
-            <button
-              id="local-tts-pick-dir"
-              type="button"
-              className="s-btn"
-              onClick={() => void handlePickCustomDir()}
-            >
-              {copy.customDirBrowse}
-            </button>
-            {config.customModelDir && (
+      <details
+        className="local-tts-details"
+        data-testid="local-tts-advanced-details"
+      >
+        <summary className="local-tts-details-summary">
+          {copy.advancedSummary}
+        </summary>
+        <div className="local-tts-details-body">
+          <div className="local-tts-card">
+            <div className="local-tts-asset-row">
+              <div className="local-tts-asset-info">
+                <div className="local-tts-asset-name">
+                  <span>{copy.jaDictLabel}</span>
+                  <span
+                    className={`local-tts-badge ${status.jaDictInstalled ? "is-ready" : needsJaDict ? "is-warn" : ""}`}
+                  >
+                    {status.jaDictInstalled
+                      ? copy.installedBadge
+                      : copy.notInstalledBadge}
+                  </span>
+                </div>
+                <span className="local-tts-asset-desc">{copy.jaDictDesc}</span>
+              </div>
               <button
-                id="local-tts-clear-dir"
+                id="local-tts-download-ja-dict"
                 type="button"
                 className="s-btn"
-                onClick={() => void applySavedConfig({ customModelDir: "" })}
+                disabled={activeRun !== null}
+                onClick={() => void startDownload("ja_dict")}
               >
-                {copy.customDirClear}
+                {activeRun?.kind === "ja_dict"
+                  ? copy.downloadingBtn
+                  : status.jaDictInstalled
+                    ? copy.redownloadBtn
+                    : copy.downloadBtn}
               </button>
-            )}
-          </div>
-        </Row>
-      </div>
+            </div>
 
-      <div className="local-tts-license">
-        <strong>{copy.licenseTitle}</strong> — {copy.licenseBody}
-      </div>
+            <Row
+              label={copy.hfEndpointLabel}
+              desc={copy.hfEndpointDesc}
+              className="local-tts-stacked-row"
+            >
+              <input
+                id="local-tts-hf-endpoint"
+                aria-label={copy.hfEndpointLabel}
+                className="s-text-input"
+                type="text"
+                {...NO_AUTOCORRECT}
+                value={endpointDraft}
+                placeholder={copy.hfEndpointPlaceholder}
+                onChange={(e) => setEndpointDraft(e.target.value)}
+                onBlur={() => {
+                  const trimmed = endpointDraft.trim();
+                  if (trimmed !== config.hfEndpoint) {
+                    void applySavedConfig({ hfEndpoint: trimmed });
+                  }
+                }}
+              />
+            </Row>
+
+            <Row
+              label={copy.customDirLabel}
+              desc={copy.customDirDesc}
+              className="local-tts-stacked-row"
+            >
+              <div className="local-tts-inline-controls">
+                <input
+                  id="local-tts-custom-dir"
+                  aria-label={copy.customDirLabel}
+                  className="s-text-input"
+                  type="text"
+                  {...NO_AUTOCORRECT}
+                  value={customDirDraft}
+                  placeholder={copy.customDirPlaceholder}
+                  onChange={(e) => setCustomDirDraft(e.target.value)}
+                  onBlur={() => {
+                    const trimmed = customDirDraft.trim();
+                    if (trimmed !== config.customModelDir) {
+                      void applySavedConfig({ customModelDir: trimmed });
+                    }
+                  }}
+                />
+                <button
+                  id="local-tts-pick-dir"
+                  type="button"
+                  className="s-btn"
+                  onClick={() => void handlePickCustomDir()}
+                >
+                  {copy.customDirBrowse}
+                </button>
+                {config.customModelDir && (
+                  <button
+                    id="local-tts-clear-dir"
+                    type="button"
+                    className="s-btn"
+                    onClick={() =>
+                      void applySavedConfig({ customModelDir: "" })
+                    }
+                  >
+                    {copy.customDirClear}
+                  </button>
+                )}
+              </div>
+            </Row>
+          </div>
+
+          <div className="local-tts-license">
+            <strong>{copy.licenseTitle}</strong> — {copy.licenseBody}
+          </div>
+        </div>
+      </details>
     </div>
   );
 }

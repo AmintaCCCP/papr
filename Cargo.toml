@@ -70,6 +70,8 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
+# In-process lightweight multilingual podcast ASR (dkaraush/tinyasr).
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0" }
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).

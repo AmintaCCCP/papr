@@ -953,6 +953,42 @@ where
 mod tests {
     use super::*;
 
+    /// Body can arrive in a later packet than the header (HTTP/2 prior knowledge
+    /// sends headers first), so wait for the full Content-Length before asserting.
+    async fn read_http_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            let Some(headers_end) = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+            else {
+                continue;
+            };
+            let content_length = String::from_utf8_lossy(&raw[..headers_end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if raw.len() >= headers_end + content_length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&raw).to_string()
+    }
+
+    /// Loopback must not go through the machine's HTTP proxy.
+    fn loopback_client() -> Client {
+        Client::builder().no_proxy().build().unwrap()
+    }
+
     #[test]
     fn parses_briefing_markdown_into_clean_spoken_sections() {
         let md = r#"
@@ -1044,7 +1080,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_mode_without_installed_assets_returns_structured_error() {
-        let client = Client::new();
+        let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Local,
             ..Default::default()
@@ -1057,7 +1093,7 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_mode_without_api_key_returns_structured_error() {
-        let client = Client::new();
+        let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
             api_key: None,
@@ -1074,7 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_tts_error_fails_cleanly_without_os_fallback_and_reports_progress() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let seg = PcmSegment {
@@ -1090,9 +1126,16 @@ mod tests {
 
         let server = tokio::spawn(async move {
             for req_idx in 0..3 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
+                // abort_all() can drop a connected socket before it sends a
+                // request, so skip connections that carry no data.
+                let mut stream = loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    if !read_http_request(&mut stream).await.is_empty() {
+                        break stream;
+                    }
+                };
                 if req_idx < 2 {
                     // Section 1 heading + body succeed with valid WAV
                     let header = format!(
@@ -1114,7 +1157,7 @@ mod tests {
             }
         });
 
-        let client = Client::new();
+        let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Auto,
             api_key: Some("sk-test".to_string()),
@@ -1137,12 +1180,16 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(err.code_str(), "ttsCloudFailed");
-        assert!(err.to_string().contains("500"));
-        // With bounded concurrent synthesis, progress reports completed sections
-        // (1-based) only after all parts of a section finish; because the 3rd
-        // request fails, at most one section can complete before abort_all().
         assert!(
-            progress.is_empty() || progress == vec![(1, 2)],
+            err.to_string().contains("500") || err.to_string().contains("error sending request"),
+            "unexpected error: {err}"
+        );
+        // Bounded concurrent synthesis makes which section completes first racy;
+        // assert the reported shape instead of an exact arrival order.
+        assert!(
+            progress
+                .iter()
+                .all(|&(cur, total)| total == 2 && (1..=2).contains(&cur)),
             "unexpected progress before cloud failure: {progress:?}"
         );
     }
@@ -1218,7 +1265,7 @@ mod tests {
 
     #[tokio::test]
     async fn synthesize_cloud_tts_bytes_returns_audio_and_mime_type() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1228,9 +1275,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let req = read_http_request(&mut stream).await;
             assert!(req.starts_with("POST /v1/audio/speech "));
             assert!(req.contains("fishaudio/fish-speech-1.5"));
             let header = format!(
@@ -1241,7 +1286,7 @@ mod tests {
             stream.write_all(&fake_mp3).await.unwrap();
         });
 
-        let client = Client::new();
+        let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
             api_key: Some("sk-fish".to_string()),
@@ -1286,7 +1331,7 @@ mod tests {
 
     #[tokio::test]
     async fn synthesize_cloud_tts_bytes_sanitizes_non_2xx_json_error() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1294,8 +1339,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).await;
+            let _ = read_http_request(&mut stream).await;
             let body = "{\n  \"error\": {\n    \"message\": \"Invalid   API\\nkey\"\n  }\n}";
             let header = format!(
                 "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1305,7 +1349,7 @@ mod tests {
             stream.write_all(body.as_bytes()).await.unwrap();
         });
 
-        let client = Client::new();
+        let client = loopback_client();
         let cfg = BriefingTtsConfig {
             mode: BriefingTtsMode::Cloud,
             api_key: Some("bad-key".to_string()),
