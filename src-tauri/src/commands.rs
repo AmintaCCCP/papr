@@ -7627,6 +7627,7 @@ pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResul
 
 fn load_briefing_tts_config(
     conn: &rusqlite::Connection,
+    models_dir: &std::path::Path,
 ) -> papr_core::briefing_audio::BriefingTtsConfig {
     let provider = db::get_setting(conn, "ai_provider")
         .ok()
@@ -7671,12 +7672,15 @@ fn load_briefing_tts_config(
         .ok()
         .flatten()
         .filter(|s| !s.trim().is_empty());
+    let local =
+        Some(papr_core::briefing_audio::local_tts::load_local_tts_runtime_config(conn, models_dir));
     papr_core::briefing_audio::BriefingTtsConfig {
         mode: tts_mode,
         api_key: tts_api_key,
         base_url: tts_base_url,
         model: tts_model,
         voice: tts_voice,
+        local,
     }
 }
 
@@ -7684,10 +7688,12 @@ fn load_briefing_tts_config(
 #[serde(rename_all = "camelCase")]
 pub struct TtsEngineStatus {
     pub use_cloud: bool,
+    pub use_local: bool,
     pub mode: String,
     pub model: Option<String>,
     pub voice: Option<String>,
     pub missing_cloud_key: bool,
+    pub missing_local_assets: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7698,58 +7704,117 @@ pub struct SynthesizedTtsAudio {
 }
 
 /// Inspect the resolved Speech Engine configuration so the read-aloud player
-/// knows whether to synthesize sentences via Cloud TTS or use OS speech.
+/// knows whether to synthesize sentences via Cloud TTS, Local NeuTTS, or OS speech.
 #[tauri::command]
 pub async fn get_tts_engine_status(state: State<'_, AppState>) -> AppResult<TtsEngineStatus> {
+    let models_dir = state.models_dir.clone();
     let cfg = state
         .db
-        .read(|conn| Ok::<_, AppError>(load_briefing_tts_config(conn)))
+        .read(move |conn| Ok::<_, AppError>(load_briefing_tts_config(conn, &models_dir)))
         .await?;
     let has_key = cfg
         .api_key
         .as_deref()
         .map(str::trim)
         .is_some_and(|k| !k.is_empty());
+    let local_ready = cfg
+        .local
+        .as_ref()
+        .is_some_and(papr_core::briefing_audio::local_tts::is_local_tts_ready);
     let mode_str = match cfg.mode {
         papr_core::briefing_audio::BriefingTtsMode::Auto => "auto",
         papr_core::briefing_audio::BriefingTtsMode::Cloud => "cloud",
+        papr_core::briefing_audio::BriefingTtsMode::Local => "local",
         papr_core::briefing_audio::BriefingTtsMode::Os => "os",
     };
     let use_cloud = match cfg.mode {
-        papr_core::briefing_audio::BriefingTtsMode::Os => false,
-        papr_core::briefing_audio::BriefingTtsMode::Cloud => has_key,
-        papr_core::briefing_audio::BriefingTtsMode::Auto => has_key,
+        papr_core::briefing_audio::BriefingTtsMode::Os
+        | papr_core::briefing_audio::BriefingTtsMode::Local => false,
+        papr_core::briefing_audio::BriefingTtsMode::Cloud
+        | papr_core::briefing_audio::BriefingTtsMode::Auto => has_key,
+    };
+    let use_local = match cfg.mode {
+        papr_core::briefing_audio::BriefingTtsMode::Local => local_ready,
+        papr_core::briefing_audio::BriefingTtsMode::Auto => !has_key && local_ready,
+        papr_core::briefing_audio::BriefingTtsMode::Cloud
+        | papr_core::briefing_audio::BriefingTtsMode::Os => false,
     };
     let missing_cloud_key =
         matches!(cfg.mode, papr_core::briefing_audio::BriefingTtsMode::Cloud) && !has_key;
+    let missing_local_assets =
+        matches!(cfg.mode, papr_core::briefing_audio::BriefingTtsMode::Local) && !local_ready;
     Ok(TtsEngineStatus {
         use_cloud,
+        use_local,
         mode: mode_str.to_string(),
         model: cfg.model,
         voice: cfg.voice,
         missing_cloud_key,
+        missing_local_assets,
     })
 }
 
 /// Synthesize a single utterance via the configured Cloud TTS engine (OpenAI-
-/// compatible `/audio/speech` or Fish Audio native `/tts`) and return base64
-/// audio bytes + MIME type for playback in `PlayerBar`.
+/// compatible `/audio/speech` or Fish Audio native `/tts`) or Local NeuTTS
+/// Mini 1 engine and return base64 audio bytes + MIME type for `PlayerBar`.
 #[tauri::command]
 pub async fn synthesize_tts_speech(
     state: State<'_, AppState>,
     text: String,
 ) -> AppResult<SynthesizedTtsAudio> {
     use base64::Engine as _;
+    let models_dir = state.models_dir.clone();
     let cfg = state
         .db
-        .read(|conn| Ok::<_, AppError>(load_briefing_tts_config(conn)))
+        .read(move |conn| Ok::<_, AppError>(load_briefing_tts_config(conn, &models_dir)))
         .await?;
-    if matches!(cfg.mode, papr_core::briefing_audio::BriefingTtsMode::Os) {
-        return Err(AppError::code("ttsCloudFailed"));
-    }
-    let http = state.http();
-    let audio =
-        papr_core::briefing_audio::synthesize_cloud_tts_bytes(&http, &cfg, &text, "mp3").await?;
+    let has_key = cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|k| !k.is_empty());
+    let local_ready = cfg
+        .local
+        .as_ref()
+        .is_some_and(papr_core::briefing_audio::local_tts::is_local_tts_ready);
+
+    let audio = match cfg.mode {
+        papr_core::briefing_audio::BriefingTtsMode::Os => {
+            return Err(AppError::code("ttsCloudFailed"));
+        }
+        papr_core::briefing_audio::BriefingTtsMode::Local => {
+            let local_cfg = cfg
+                .local
+                .as_ref()
+                .filter(|_| local_ready)
+                .ok_or_else(|| {
+                    AppError::other(
+                        "Local NeuTTS runtime or model weights are missing. Download them in Settings → AI.",
+                    )
+                })?;
+            papr_core::briefing_audio::local_tts::synthesize_local_tts_wav(local_cfg, &text, None)
+                .await?
+        }
+        papr_core::briefing_audio::BriefingTtsMode::Cloud => {
+            let http = state.http();
+            papr_core::briefing_audio::synthesize_cloud_tts_bytes(&http, &cfg, &text, "mp3").await?
+        }
+        papr_core::briefing_audio::BriefingTtsMode::Auto => {
+            if has_key {
+                let http = state.http();
+                papr_core::briefing_audio::synthesize_cloud_tts_bytes(&http, &cfg, &text, "mp3")
+                    .await?
+            } else if let Some(local_cfg) = cfg.local.as_ref().filter(|_| local_ready) {
+                papr_core::briefing_audio::local_tts::synthesize_local_tts_wav(
+                    local_cfg, &text, None,
+                )
+                .await?
+            } else {
+                return Err(AppError::code("ttsCloudKeyMissing"));
+            }
+        }
+    };
+
     let audio_base64 = base64::engine::general_purpose::STANDARD.encode(&audio.bytes);
     Ok(SynthesizedTtsAudio {
         audio_base64,
@@ -7766,11 +7831,12 @@ pub async fn export_briefing_audio(
     state: State<'_, AppState>,
     briefing_id: i64,
 ) -> AppResult<Option<String>> {
+    let models_dir = state.models_dir.clone();
     let (briefing, tts_cfg) = state
         .db
         .read(move |conn| {
             let briefing = db::get_ai_briefing(conn, briefing_id)?;
-            let cfg = load_briefing_tts_config(conn);
+            let cfg = load_briefing_tts_config(conn, &models_dir);
             Ok::<_, AppError>((briefing, cfg))
         })
         .await?;

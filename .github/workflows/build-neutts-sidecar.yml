@@ -1,0 +1,265 @@
+name: Build NeuTTS Sidecar (Zero Telemetry)
+
+on:
+  push:
+    tags:
+      - "neutts-v*"
+  workflow_dispatch:
+    inputs:
+      neutts_ref:
+        description: "Upstream neuphonic/neutts git ref (tag, branch, or commit SHA)"
+        required: false
+        default: "508ae30ef672c0c523365d1671fbbd29851ada4d"
+        type: string
+      release_tag:
+        description: "Optional GitHub release tag to publish sidecar archives (e.g. neutts-v1.0.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-neutts-sidecar-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-sidecar:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-14
+            archive_ext: tar.gz
+            bin_name: neutts
+            lib_glob: "libneutts*.dylib"
+            cmake_extra: "-DCMAKE_OSX_ARCHITECTURES=arm64"
+          - target: linux-x64
+            os: ubuntu-24.04
+            archive_ext: tar.gz
+            bin_name: neutts
+            lib_glob: "libneutts*.so*"
+            cmake_extra: ""
+          - target: windows-x64
+            os: windows-latest
+            archive_ext: zip
+            bin_name: neutts.exe
+            lib_glob: "*neutts*.dll"
+            cmake_extra: "-A x64"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Papr repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential git curl
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          brew install cmake ninja
+
+      - name: Clone neuphonic/neutts
+        shell: bash
+        env:
+          NEUTTS_REF: ${{ inputs.neutts_ref || '508ae30ef672c0c523365d1671fbbd29851ada4d' }}
+        run: |
+          set -euo pipefail
+          rm -rf neutts-src
+          git clone --depth 1 --recurse-submodules https://github.com/neuphonic/neutts.git neutts-src
+          cd neutts-src
+          if [ "$NEUTTS_REF" != "main" ]; then
+            git fetch --depth 1 origin "$NEUTTS_REF"
+            git checkout FETCH_HEAD
+            git submodule update --init --recursive --depth 1
+          fi
+          git rev-parse HEAD > ../neutts-commit.txt
+          echo "Checked out neuphonic/neutts at $(cat ../neutts-commit.txt)"
+
+      - name: Configure and build NeuTTS with telemetry disabled
+        shell: bash
+        env:
+          CMAKE_EXTRA: ${{ matrix.cmake_extra }}
+        run: |
+          set -euo pipefail
+          # Mandatory zero-telemetry + portable CPU flags:
+          #   -DNEUTTS_TELEMETRY_DEFAULT=-1  (permanently disabled by default)
+          #   -DNEUTTS_TELEMETRY_URL=""      (no endpoint compiled into binary)
+          #   -DNEUTTS_CLI=ON                (build neutts CLI binary)
+          #   -DNEUTTS_SHARED=ON             (build libneutts shared library)
+          #   -DGGML_NATIVE=OFF              (portable CPU instructions)
+          cmake -S neutts-src/runtime -B neutts-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNEUTTS_TELEMETRY_DEFAULT=-1 \
+            -DNEUTTS_TELEMETRY_URL="" \
+            -DNEUTTS_CLI=ON \
+            -DNEUTTS_SHARED=ON \
+            -DGGML_NATIVE=OFF \
+            ${CMAKE_EXTRA}
+          cmake --build neutts-build --config Release --parallel
+
+      - name: Verify zero-telemetry build configuration and binary
+        shell: bash
+        env:
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          set -euo pipefail
+          echo "Verifying CMakeCache zero-telemetry flags..."
+          grep -E '^NEUTTS_TELEMETRY_DEFAULT(:[A-Z]+)?=-1$' neutts-build/CMakeCache.txt
+          if grep -E '^NEUTTS_TELEMETRY_URL(:[A-Z]+)?=.+$' neutts-build/CMakeCache.txt; then
+            echo "::error::NEUTTS_TELEMETRY_URL must be empty in CMakeCache.txt"
+            exit 1
+          fi
+
+          BIN_PATH="$(find neutts-build -type f -name "$BIN_NAME" | head -n 1)"
+          if [ -z "$BIN_PATH" ]; then
+            echo "::error::Compiled CLI binary '$BIN_NAME' not found"
+            exit 1
+          fi
+          echo "Checking binary for telemetry URLs: $BIN_PATH"
+          python3 - "$BIN_PATH" <<'PY'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          forbidden = [
+              b"telemetry.neuphonic",
+              b"api.neuphonic.com/telemetry",
+              b"supabase.co",
+              b"neutts-telemetry",
+              b"posthog.com",
+              b"sentry.io",
+          ]
+          found = [pat.decode() for pat in forbidden if pat in data]
+          if found:
+              print(f"::error::Forbidden telemetry strings found in binary: {found}", file=sys.stderr)
+              sys.exit(1)
+          print("Zero-telemetry binary check passed.")
+          PY
+
+      - name: Stage sidecar package (CLI + libneutts + neutts-data + 22 .mtv voices)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          LIB_GLOB: ${{ matrix.lib_glob }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          STAGE="stage/neutts-${TARGET}"
+          rm -rf stage dist
+          mkdir -p "$STAGE/voices" "$STAGE/neutts-data" dist
+
+          BIN_PATH="$(find neutts-build -type f -name "$BIN_NAME" | head -n 1)"
+          cp "$BIN_PATH" "$STAGE/$BIN_NAME"
+          chmod +x "$STAGE/$BIN_NAME" || true
+
+          # Copy shared libraries (libneutts + any companion ggml/llama shared libs)
+          while IFS= read -r lib; do
+            [ -n "$lib" ] && cp -P "$lib" "$STAGE/"
+          done < <(find neutts-build -name "$LIB_GLOB" -o -name "libggml*.so*" -o -name "libggml*.dylib" -o -name "*ggml*.dll" -o -name "libllama*.so*" -o -name "libllama*.dylib" -o -name "*llama*.dll")
+
+          # Copy neutts-data excluding optional large Japanese dictionary (downloaded on demand)
+          DATA_SRC="$(find neutts-src neutts-build -maxdepth 4 -type d -name "neutts-data" | head -n 1 || true)"
+          if [ -n "$DATA_SRC" ] && [ -d "$DATA_SRC" ]; then
+            cp -R "$DATA_SRC"/. "$STAGE/neutts-data/"
+            rm -rf "$STAGE/neutts-data/japanese"
+          fi
+
+          # Copy the 22 preset .mtv voice files
+          VOICES=(
+            wei mei hao
+            amelia oscar
+            haruka kenji
+            minji junho
+            camille chloe louis
+            jonas lena felix
+            lucia carmen diego
+            giulia marco
+            rafael beatriz
+          )
+          for voice in "${VOICES[@]}"; do
+            mtv="$(find neutts-src neutts-build -type f -name "${voice}.mtv" | head -n 1 || true)"
+            if [ -n "$mtv" ]; then
+              cp "$mtv" "$STAGE/voices/${voice}.mtv"
+            fi
+          done
+
+          cp neutts-commit.txt "$STAGE/NEUTTS_COMMIT.txt"
+
+          ARCHIVE_NAME="neutts-sidecar-${TARGET}.${ARCHIVE_EXT}"
+          if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
+            tar -czf "dist/${ARCHIVE_NAME}" -C stage "neutts-${TARGET}"
+          else
+            python3 - "stage" "neutts-${TARGET}" "dist/${ARCHIVE_NAME}" <<'PY'
+          import os, pathlib, sys, zipfile
+          base = pathlib.Path(sys.argv[1])
+          root = base / sys.argv[2]
+          out = pathlib.Path(sys.argv[3])
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in sorted(filenames):
+                      full = pathlib.Path(dirpath) / fn
+                      zf.write(full, full.relative_to(base).as_posix())
+          PY
+          fi
+
+          ls -lh "dist/${ARCHIVE_NAME}"
+
+      - name: Upload sidecar archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: neutts-sidecar-${{ matrix.target }}
+          path: dist/neutts-sidecar-${{ matrix.target }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish-sidecar:
+    name: Publish sidecar archives & SHA256SUMS
+    needs: [build-sidecar]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all sidecar archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum neutts-sidecar-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: neutts-sidecar-release-bundle
+          path: release-assets/*
+
+      - name: Publish to GitHub Release (on neutts-v* tag or explicit release_tag)
+        if: startsWith(github.ref, 'refs/tags/neutts-v') || inputs.release_tag != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GH_REPO"
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "$GH_REPO" \
+              --title "NeuTTS Sidecar ${RELEASE_TAG} (Zero Telemetry)" \
+              --notes "Prebuilt zero-telemetry NeuTTS CLI sidecar runtime + libneutts + neutts-data + 22 preset .mtv voices. Built with -DNEUTTS_TELEMETRY_DEFAULT=-1 -DNEUTTS_TELEMETRY_URL=\"\"."
+          fi

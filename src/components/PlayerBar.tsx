@@ -173,8 +173,19 @@ export default function PlayerBar() {
     }
     void Promise.resolve(getStatus())
       .then((status) => {
+        const resolved = status as
+          | (api.TtsEngineStatus & {
+              useLocal?: boolean;
+              missingLocalAssets?: boolean;
+            })
+          | undefined;
         setTtsEngine(
-          status?.useCloud || status?.missingCloudKey ? "cloud" : "os",
+          resolved?.useCloud ||
+            resolved?.missingCloudKey ||
+            resolved?.useLocal ||
+            resolved?.missingLocalAssets
+            ? "cloud"
+            : "os",
         );
       })
       .catch(() => {

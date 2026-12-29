@@ -13,6 +13,9 @@ use crate::podcast_asr::{
     decode_media_source_to_mono_f32, f32_to_pcm_i16, finish_riff_wav, resample_mono_f32,
     start_mono_pcm16_wav, write_riff_chunk,
 };
+
+#[path = "local_tts.rs"]
+pub mod local_tts;
 use reqwest::Client;
 use serde_json::json;
 use std::future::Future;
@@ -44,11 +47,13 @@ pub struct BriefingSection {
 /// TTS engine selection mode resolved from settings (`tts_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BriefingTtsMode {
-    /// Use cloud TTS when an API key is available, otherwise OS speech.
+    /// Use cloud TTS when an API key is available, else ready local NeuTTS, otherwise OS speech.
     #[default]
     Auto,
     /// Require cloud TTS; fail cleanly if no API key is configured.
     Cloud,
+    /// Require local neural TTS (NeuTTS Mini 1); fail cleanly if assets are not installed.
+    Local,
     /// Always use host OS speech synthesis.
     Os,
 }
@@ -57,13 +62,14 @@ impl BriefingTtsMode {
     pub fn from_setting(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("cloud") => Self::Cloud,
+            Some("local") => Self::Local,
             Some("os") => Self::Os,
             _ => Self::Auto,
         }
     }
 }
 
-/// Optional cloud TTS provider configuration resolved from settings.
+/// Optional cloud / local TTS provider configuration resolved from settings.
 #[derive(Debug, Clone, Default)]
 pub struct BriefingTtsConfig {
     pub mode: BriefingTtsMode,
@@ -71,6 +77,7 @@ pub struct BriefingTtsConfig {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub voice: Option<String>,
+    pub local: Option<local_tts::LocalTtsRuntimeConfig>,
 }
 
 /// Decoded mono 16-bit PCM audio segment.
@@ -852,45 +859,91 @@ where
         .and_then(|c| c.api_key.as_deref())
         .map(str::trim)
         .is_some_and(|k| !k.is_empty());
-    let use_cloud_tts = match mode {
-        BriefingTtsMode::Os => false,
+    let local_cfg_ready = tts_cfg
+        .and_then(|c| c.local.as_ref())
+        .filter(|local| local_tts::is_local_tts_ready(local));
+
+    enum ResolvedEngine {
+        Cloud,
+        Local,
+        Os,
+    }
+
+    let engine = match mode {
+        BriefingTtsMode::Os => ResolvedEngine::Os,
         BriefingTtsMode::Cloud => {
             if !has_cloud_key {
                 return Err(AppError::code("ttsCloudKeyMissing"));
             }
-            true
+            ResolvedEngine::Cloud
         }
-        BriefingTtsMode::Auto => has_cloud_key,
+        BriefingTtsMode::Local => {
+            if local_cfg_ready.is_none() {
+                return Err(AppError::other(
+                    "Local NeuTTS runtime or model weights are missing. Download them in Settings → AI.",
+                ));
+            }
+            ResolvedEngine::Local
+        }
+        BriefingTtsMode::Auto => {
+            if has_cloud_key {
+                ResolvedEngine::Cloud
+            } else if local_cfg_ready.is_some() {
+                ResolvedEngine::Local
+            } else {
+                ResolvedEngine::Os
+            }
+        }
     };
 
-    let segments = if use_cloud_tts {
-        // Fail cleanly on cloud TTS errors instead of silently mixing
-        // cloud and OS speech voices inside the same exported WAV.
-        let client_owned = client.clone();
-        let cfg_owned = Arc::new(tts_cfg.expect("cloud TTS requires config").clone());
-        synthesize_sections_concurrent(
-            &sections,
-            CLOUD_TTS_CONCURRENCY,
-            move |_section_idx, _part_idx, chunk| {
-                let client = client_owned.clone();
-                let cfg = Arc::clone(&cfg_owned);
-                async move { synthesize_openai_tts(&client, &cfg, &chunk).await }
-            },
-            on_progress,
-        )
-        .await?
-    } else {
-        let temp_dir = Arc::new(std::env::temp_dir());
-        synthesize_sections_concurrent(
-            &sections,
-            OS_TTS_CONCURRENCY,
-            move |section_idx, part_idx, chunk| {
-                let dir = Arc::clone(&temp_dir);
-                async move { synthesize_os_tts(&chunk, &dir, section_idx * 10 + part_idx).await }
-            },
-            on_progress,
-        )
-        .await?
+    let segments = match engine {
+        ResolvedEngine::Cloud => {
+            // Fail cleanly on cloud TTS errors instead of silently mixing
+            // cloud and OS speech voices inside the same exported WAV.
+            let client_owned = client.clone();
+            let cfg_owned = Arc::new(tts_cfg.expect("cloud TTS requires config").clone());
+            synthesize_sections_concurrent(
+                &sections,
+                CLOUD_TTS_CONCURRENCY,
+                move |_section_idx, _part_idx, chunk| {
+                    let client = client_owned.clone();
+                    let cfg = Arc::clone(&cfg_owned);
+                    async move { synthesize_openai_tts(&client, &cfg, &chunk).await }
+                },
+                on_progress,
+            )
+            .await?
+        }
+        ResolvedEngine::Local => {
+            let local_owned = Arc::new(
+                local_cfg_ready
+                    .expect("local TTS requires ready config")
+                    .clone(),
+            );
+            synthesize_sections_concurrent(
+                &sections,
+                1,
+                move |_section_idx, _part_idx, chunk| {
+                    let local = Arc::clone(&local_owned);
+                    async move { local_tts::synthesize_local_tts_pcm(&local, &chunk).await }
+                },
+                on_progress,
+            )
+            .await?
+        }
+        ResolvedEngine::Os => {
+            let temp_dir = Arc::new(std::env::temp_dir());
+            synthesize_sections_concurrent(
+                &sections,
+                OS_TTS_CONCURRENCY,
+                move |section_idx, part_idx, chunk| {
+                    let dir = Arc::clone(&temp_dir);
+                    async move { synthesize_os_tts(&chunk, &dir, section_idx * 10 + part_idx).await }
+                },
+                on_progress,
+            )
+            .await?
+        }
     };
 
     stitch_wav_with_pauses_and_markers(title, &segments, EXPORT_SAMPLE_RATE, SECTION_PAUSE_MS)
@@ -976,9 +1029,30 @@ mod tests {
             BriefingTtsMode::Cloud
         );
         assert_eq!(
+            BriefingTtsMode::from_setting(Some("local")),
+            BriefingTtsMode::Local
+        );
+        assert_eq!(
+            BriefingTtsMode::from_setting(Some(" LOCAL ")),
+            BriefingTtsMode::Local
+        );
+        assert_eq!(
             BriefingTtsMode::from_setting(Some(" OS ")),
             BriefingTtsMode::Os
         );
+    }
+
+    #[tokio::test]
+    async fn local_mode_without_installed_assets_returns_structured_error() {
+        let client = Client::new();
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Local,
+            ..Default::default()
+        };
+        let err = synthesize_briefing_wav(&client, "Daily", "## News\nHello world.", Some(&cfg))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Local NeuTTS"));
     }
 
     #[tokio::test]
@@ -990,6 +1064,7 @@ mod tests {
             base_url: None,
             model: None,
             voice: None,
+            local: None,
         };
         let err = synthesize_briefing_wav(&client, "Daily", "## News\nHello world.", Some(&cfg))
             .await
@@ -1046,6 +1121,7 @@ mod tests {
             base_url: Some(format!("http://{addr}/v1")),
             model: Some("tts-1".to_string()),
             voice: Some("alloy".to_string()),
+            local: None,
         };
         let md = "## First\nAlpha.\n\n## Second\nBeta.";
         let mut progress = Vec::new();
@@ -1079,6 +1155,7 @@ mod tests {
             base_url: Some("https://api.siliconflow.cn/v1".to_string()),
             model: Some("fishaudio/fish-speech-1.5".to_string()),
             voice: Some("fishaudio/fish-speech-1.5:alex".to_string()),
+            local: None,
         };
         let openai_spec = build_cloud_tts_request_spec(&openai_cfg, "Hello", "mp3");
         assert_eq!(
@@ -1100,6 +1177,7 @@ mod tests {
             base_url: Some("https://api.fish.audio/v1".to_string()),
             model: Some("s1".to_string()),
             voice: Some("ref-123".to_string()),
+            local: None,
         };
         let fish_spec = build_cloud_tts_request_spec(&fish_v1_cfg, "Hi there", "mp3");
         assert_eq!(fish_spec.endpoint, "https://api.fish.audio/v1/tts");
@@ -1114,6 +1192,7 @@ mod tests {
             base_url: Some("https://api.fish.audio".to_string()),
             model: None,
             voice: None,
+            local: None,
         };
         let fish_root_spec = build_cloud_tts_request_spec(&fish_root_cfg, "Hi", "mp3");
         assert_eq!(fish_root_spec.endpoint, "https://api.fish.audio/v1/tts");
@@ -1126,6 +1205,7 @@ mod tests {
             base_url: Some("https://api.fish.audio/v1/audio/speech".to_string()),
             model: Some("fish-speech-1.5".to_string()),
             voice: Some("alex".to_string()),
+            local: None,
         };
         let fish_oai_spec = build_cloud_tts_request_spec(&fish_openai_path_cfg, "Hi", "mp3");
         assert_eq!(
@@ -1168,6 +1248,7 @@ mod tests {
             base_url: Some(format!("http://{addr}/v1")),
             model: Some("fishaudio/fish-speech-1.5".to_string()),
             voice: Some("alex".to_string()),
+            local: None,
         };
         let audio = synthesize_cloud_tts_bytes(&client, &cfg, "Hello world", "mp3")
             .await
@@ -1231,6 +1312,7 @@ mod tests {
             base_url: Some(format!("http://{addr}/v1")),
             model: Some("tts-1".to_string()),
             voice: Some("alloy".to_string()),
+            local: None,
         };
         let err = synthesize_cloud_tts_bytes(&client, &cfg, "Hello", "mp3")
             .await
