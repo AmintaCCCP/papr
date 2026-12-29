@@ -58,6 +58,12 @@ import {
 } from "../lib/podcast";
 import { formatAsrEngineSummary, getCloudAsrPreset } from "../lib/podcastAsr";
 import {
+  computeRemainingMinutes,
+  extractFootnoteData,
+  isFootnoteLink,
+} from "../lib/readerFootnote";
+import { getReaderFootnoteCopy } from "../lib/readerFootnoteI18n";
+import {
   flushReadingSession,
   isArticlePlayingAudio,
   isReadingAnalyticsTrackingPaused,
@@ -110,6 +116,11 @@ import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import ReaderChaptersPopover from "./ReaderChaptersPopover";
+import {
+  type ActiveFootnoteState,
+  ReaderFootnotePopover,
+  ReaderFootnoteReturnBar,
+} from "./ReaderFootnotePopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
@@ -346,6 +357,11 @@ function inPageFragment(raw: string, sourceUrl: string | null): string | null {
 function makeLinkClickHandler(
   sourceUrl: string | null,
   onInternalArticle?: (targetId: number, link: HTMLAnchorElement) => void,
+  onFootnoteClick?: (
+    link: HTMLAnchorElement,
+    hash: string,
+    root: HTMLElement,
+  ) => boolean,
 ) {
   return (e: React.MouseEvent) => {
     const link = (e.target as HTMLElement).closest("a");
@@ -357,7 +373,10 @@ function makeLinkClickHandler(
     const hash = inPageFragment(raw, sourceUrl);
     if (hash != null) {
       if (hash === "") return; // bare `#` — no element to reach
-      const root = link.closest(".article-body, .ai-prose");
+      const root = link.closest<HTMLElement>(".article-body, .ai-prose");
+      if (root && onFootnoteClick?.(link, hash, root)) {
+        return;
+      }
       // getElementById can't be scoped to the body, so match by id or the
       // legacy `<a name>` form within the rendered content.
       const target = root?.querySelector(
@@ -553,6 +572,19 @@ function Reader({ onToast }: Props) {
   }, [id]);
 
   const [reimportingDoc, setReimportingDoc] = useState(false);
+  const [activeFootnote, setActiveFootnote] =
+    useState<ActiveFootnoteState | null>(null);
+  const [footnoteReturnTop, setFootnoteReturnTop] = useState<number | null>(
+    null,
+  );
+  const footnoteJumpIgnoreUntilRef = useRef(0);
+  const footnoteJumpLandedTopRef = useRef<number | null>(null);
+  const scrollRatioRef = useRef(0);
+  const readMinutesRef = useRef(0);
+  const languageRef = useRef(i18n.language);
+  languageRef.current = i18n.language;
+  const remainingTimeRef = useRef<HTMLSpanElement>(null);
+  const lastRemainingTextRef = useRef("");
   const lastProgressPctRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const cancelScrollRaf = useCallback(() => {
@@ -561,16 +593,34 @@ function Reader({ onToast }: Props) {
       scrollRafRef.current = null;
     }
   }, []);
-  const applyScrollProgress = useCallback((ratio: number) => {
-    if (progressFillRef.current) {
-      progressFillRef.current.style.transform = `scaleX(${ratio})`;
-    }
-    const pct = Math.round(ratio * 100);
-    if (pct !== lastProgressPctRef.current) {
-      lastProgressPctRef.current = pct;
-      progressBarRef.current?.setAttribute("aria-valuenow", String(pct));
+  const syncRemainingTimeDom = useCallback((ratio: number) => {
+    const el = remainingTimeRef.current;
+    if (!el) return;
+    const mins = computeRemainingMinutes(readMinutesRef.current, ratio);
+    const text =
+      mins === null
+        ? ""
+        : getReaderFootnoteCopy(languageRef.current).remainingMinutes(mins);
+    if (text !== lastRemainingTextRef.current || el.textContent !== text) {
+      lastRemainingTextRef.current = text;
+      el.textContent = text;
     }
   }, []);
+  const applyScrollProgress = useCallback(
+    (ratio: number) => {
+      scrollRatioRef.current = ratio;
+      if (progressFillRef.current) {
+        progressFillRef.current.style.transform = `scaleX(${ratio})`;
+      }
+      const pct = Math.round(ratio * 100);
+      if (pct !== lastProgressPctRef.current) {
+        lastProgressPctRef.current = pct;
+        progressBarRef.current?.setAttribute("aria-valuenow", String(pct));
+      }
+      syncRemainingTimeDom(ratio);
+    },
+    [syncRemainingTimeDom],
+  );
   const [showBackToTop, setShowBackToTop] = useState(false);
   const showBackToTopRef = useRef(false);
   const updateScrolled = useCallback((next: boolean) => {
@@ -1225,6 +1275,19 @@ function Reader({ onToast }: Props) {
     // replaces the short feed snippet, which keeps the same article id.
   }, [a?.extractedHtml, extractedMeta.plainText, contentMeta.plainText]);
 
+  useEffect(() => {
+    readMinutesRef.current = readMinutes;
+    languageRef.current = i18n.language;
+    if (readerView === "web" || !showReadingTime) return;
+    syncRemainingTimeDom(scrollRatioRef.current);
+  }, [
+    readMinutes,
+    showReadingTime,
+    readerView,
+    i18n.language,
+    syncRemainingTimeDom,
+  ]);
+
   // Reset scroll + extraction view on article change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
@@ -1236,6 +1299,9 @@ function Reader({ onToast }: Props) {
     applyScrollProgress(0);
     updateShowBackToTop(false);
     setOutlineOpen(false);
+    setActiveFootnote(null);
+    setFootnoteReturnTop(null);
+    footnoteJumpLandedTopRef.current = null;
     setActiveHeadingIdx(0);
     setTagPick(null);
     setMutePopover(null);
@@ -2803,6 +2869,18 @@ function Reader({ onToast }: Props) {
       applyScrollProgress(ratio);
       updateShowBackToTop(el.scrollTop > 400);
     }
+    if (footnoteJumpIgnoreUntilRef.current > 0) {
+      if (Date.now() < footnoteJumpIgnoreUntilRef.current) {
+        footnoteJumpLandedTopRef.current = el.scrollTop;
+      } else {
+        const landed = footnoteJumpLandedTopRef.current;
+        if (landed != null && Math.abs(el.scrollTop - landed) > 320) {
+          footnoteJumpIgnoreUntilRef.current = 0;
+          footnoteJumpLandedTopRef.current = null;
+          setFootnoteReturnTop(null);
+        }
+      }
+    }
     const headings = outlineHeadingsRef.current;
     if (outlineOpenRef.current && headings.length > 0) {
       const liveNodes = bodyRef.current?.querySelectorAll<HTMLHeadingElement>(
@@ -2831,6 +2909,9 @@ function Reader({ onToast }: Props) {
       outlineHeadingsRef.current = [];
       setOutlineHeadings((prev) => (prev.length === 0 ? prev : []));
       setOutlineOpen(false);
+      setActiveFootnote(null);
+      setFootnoteReturnTop(null);
+      footnoteJumpLandedTopRef.current = null;
       setActiveHeadingIdx(0);
       applyScrollProgress(0);
       updateShowBackToTop(false);
@@ -3385,6 +3466,7 @@ function Reader({ onToast }: Props) {
     lightbox != null ||
     outlineOpen ||
     typoOpen ||
+    activeFootnote != null ||
     mutePopover != null;
   const ytOverlayOpenRef = useRef(ytOverlayOpen);
   ytOverlayOpenRef.current = ytOverlayOpen;
@@ -3752,7 +3834,64 @@ function Reader({ onToast }: Props) {
     }
   }, [activeYtSec, displayBody]);
 
-  const linkClick = makeLinkClickHandler(a?.url ?? null, handleInternalJump);
+  const handleFootnoteClick = useCallback(
+    (link: HTMLAnchorElement, hash: string, root: HTMLElement): boolean => {
+      if (!isFootnoteLink(link, hash, root)) return false;
+      const extracted = extractFootnoteData(link, hash, root);
+      if (!extracted) return false;
+      setOutlineOpen(false);
+      setTypoOpen(false);
+      setActiveFootnote({
+        data: extracted,
+        anchorEl: link,
+        anchorRect: link.getBoundingClientRect(),
+      });
+      return true;
+    },
+    [],
+  );
+
+  const handleJumpToFootnoteEnd = useCallback(() => {
+    if (!activeFootnote) return;
+    const scroller = scrollRef.current;
+    if (scroller) {
+      setFootnoteReturnTop(scroller.scrollTop);
+      footnoteJumpIgnoreUntilRef.current = Date.now() + 900;
+      footnoteJumpLandedTopRef.current = null;
+    }
+    const targetEl = activeFootnote.data.targetEl;
+    setActiveFootnote(null);
+    if (targetEl.isConnected && typeof targetEl.scrollIntoView === "function") {
+      targetEl.scrollIntoView({
+        behavior: reduceMotion ? "instant" : "smooth",
+        block: "start",
+      });
+    }
+  }, [activeFootnote, reduceMotion]);
+
+  const handleReturnFromFootnote = useCallback(() => {
+    const savedTop = footnoteReturnTop;
+    setFootnoteReturnTop(null);
+    footnoteJumpIgnoreUntilRef.current = 0;
+    footnoteJumpLandedTopRef.current = null;
+    const scroller = scrollRef.current;
+    if (scroller && savedTop != null) {
+      if (typeof scroller.scrollTo === "function") {
+        scroller.scrollTo({
+          top: savedTop,
+          behavior: reduceMotion ? "instant" : "smooth",
+        });
+      } else {
+        scroller.scrollTop = savedTop;
+      }
+    }
+  }, [footnoteReturnTop, reduceMotion]);
+
+  const linkClick = makeLinkClickHandler(
+    a?.url ?? null,
+    handleInternalJump,
+    handleFootnoteClick,
+  );
   const handleBodyClick = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
     const root = bodyRef.current;
@@ -4431,7 +4570,10 @@ function Reader({ onToast }: Props) {
             aria-label={t("reader.tbOutline")}
             aria-expanded={outlineOpen}
             aria-controls={outlineOpen ? "reader-outline-popover" : undefined}
-            onClick={() => setOutlineOpen((v) => !v)}
+            onClick={() => {
+              setActiveFootnote(null);
+              setOutlineOpen((v) => !v);
+            }}
           >
             <Icon name="list" size={16} />
           </button>
@@ -4476,7 +4618,10 @@ function Reader({ onToast }: Props) {
           aria-label={t("reader.tbTypography")}
           aria-haspopup="dialog"
           aria-expanded={typoOpen}
-          onClick={() => setTypoOpen((v) => !v)}
+          onClick={() => {
+            setActiveFootnote(null);
+            setTypoOpen((v) => !v);
+          }}
         >
           Aa
         </button>
@@ -4542,6 +4687,14 @@ function Reader({ onToast }: Props) {
               style={{ transform: "scaleX(0)" }}
             />
           </div>
+        )}
+        {readerView !== "web" && showReadingTime && readMinutes >= 1 && (
+          <span ref={remainingTimeRef} className="reader-remaining-time">
+            {getReaderFootnoteCopy(i18n.language).remainingMinutes(
+              computeRemainingMinutes(readMinutes, scrollRatioRef.current) ??
+                readMinutes,
+            )}
+          </span>
         )}
       </div>
 
@@ -6145,6 +6298,28 @@ function Reader({ onToast }: Props) {
             />
           )}
         </div>
+      )}
+
+      {readerView !== "web" && activeFootnote && (
+        <ReaderFootnotePopover
+          footnote={activeFootnote}
+          language={i18n.language}
+          onClose={() => setActiveFootnote(null)}
+          onJumpToEnd={handleJumpToFootnoteEnd}
+        />
+      )}
+
+      {readerView !== "web" && footnoteReturnTop !== null && !ytDocked && (
+        <ReaderFootnoteReturnBar
+          language={i18n.language}
+          hasBackToTop={showBackToTop}
+          onReturn={handleReturnFromFootnote}
+          onDismiss={() => {
+            setFootnoteReturnTop(null);
+            footnoteJumpIgnoreUntilRef.current = 0;
+            footnoteJumpLandedTopRef.current = null;
+          }}
+        />
       )}
 
       {readerView !== "web" && showBackToTop && !ytDocked && (
