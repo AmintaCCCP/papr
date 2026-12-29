@@ -1,0 +1,226 @@
+.triage-filter-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--hair);
+}
+
+.triage-filter-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.triage-filter-search {
+  position: relative;
+  flex: 1 1 180px;
+  min-width: 140px;
+  display: flex;
+  align-items: center;
+}
+
+.triage-filter-input {
+  width: 100%;
+  height: 26px;
+  padding: 0 24px 0 9px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--ink);
+  font: 400 11.5px var(--ui);
+  transition: border-color var(--transition-fast);
+}
+
+.triage-filter-input::placeholder {
+  color: var(--muted);
+}
+
+.triage-filter-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -1px;
+  border-color: var(--accent);
+}
+
+.triage-filter-clear {
+  position: absolute;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.triage-filter-clear:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.triage-filter-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.triage-filter-count {
+  font: 500 10.5px var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.triage-filter-loaded-hint {
+  font: 400 10.5px var(--ui);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.triage-filter-reset-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  font: 500 11px var(--ui);
+  cursor: pointer;
+}
+
+.triage-filter-reset-btn:hover {
+  background: var(--accent-soft);
+}
+
+.triage-filter-batch-rescue {
+  border: 1px solid var(--accent-ink);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-radius: var(--radius-pill);
+  height: 22px;
+  padding: 0 9px;
+  font: 500 10.5px var(--mono);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.triage-filter-batch-rescue:hover:not(:disabled) {
+  background: var(--accent-ink);
+  color: var(--panel);
+}
+
+.triage-filter-batch-rescue:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.triage-filter-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.triage-filter-group-label {
+  font: 500 10px var(--mono);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-right: 2px;
+}
+
+.triage-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  height: 21px;
+  padding: 0 8px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-pill);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font: 400 10.5px var(--ui);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.triage-filter-chip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.triage-filter-chip.active {
+  border-color: var(--accent-ink);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+.triage-filter-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.triage-filter-chip-count {
+  font: 500 10px var(--mono);
+  color: var(--muted);
+  flex: none;
+}
+
+.triage-filter-chip.active .triage-filter-chip-count {
+  color: var(--accent-ink);
+}
+
+.triage-row-filter-btn {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.triage-row-filter-btn:hover {
+  text-decoration: underline;
+  color: var(--accent-ink);
+}
+
+.triage-filter-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 12px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.triage-filter-chip:focus-visible,
+.triage-filter-clear:focus-visible,
+.triage-filter-reset-btn:focus-visible,
+.triage-filter-batch-rescue:focus-visible,
+.triage-row-filter-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}

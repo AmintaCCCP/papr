@@ -227,4 +227,279 @@ describe("TriageDrawer", () => {
     });
     await waitFor(() => expect(queryByText("榫卯书桌")).toBeNull());
   });
+
+  it("filters by keyword, feed chip, and tag chip intersection and supports row quick-filter", async () => {
+    const richRows: ArticleSummary[] = [
+      {
+        ...lowArticle(10, "Rust async runtime internals"),
+        feedId: 101,
+        feedTitle: "Systems Blog",
+        triage: {
+          status: "low",
+          baseScore: 4.1,
+          interestDelta: 0,
+          finalScore: 4.1,
+          aiTags: ["rust", "systems"],
+          reason: "Deep dive on executors",
+          userRescued: false,
+        },
+      },
+      {
+        ...lowArticle(11, "Spring promo discount"),
+        feedId: 102,
+        feedTitle: "Deal Feed",
+        triage: {
+          status: "low",
+          baseScore: 1.5,
+          interestDelta: 0,
+          finalScore: 1.5,
+          aiTags: ["promo"],
+          reason: "Promotional announcement",
+          userRescued: false,
+        },
+      },
+      {
+        ...lowArticle(12, "Hiring senior Rust engineer"),
+        feedId: 101,
+        feedTitle: "Systems Blog",
+        triage: {
+          status: "low",
+          baseScore: 2.2,
+          interestDelta: 0,
+          finalScore: 2.2,
+          aiTags: ["hiring", "rust"],
+          reason: "Job posting",
+          userRescued: false,
+        },
+      },
+    ];
+    h.listLow.mockResolvedValue(richRows);
+
+    const { getByLabelText, getByText, queryByText, getByRole } =
+      renderDrawer();
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() =>
+      expect(getByText("Rust async runtime internals")).toBeTruthy(),
+    );
+
+    // Click feed chip "Systems Blog" (2 items)
+    const feedChip = getByRole("button", { name: /Systems Blog\s*2/ });
+    fireEvent.click(feedChip);
+    expect(getByText("2 of 3 matched")).toBeTruthy();
+    expect(queryByText("Spring promo discount")).toBeNull();
+    expect(getByText("Rust async runtime internals")).toBeTruthy();
+    expect(getByText("Hiring senior Rust engineer")).toBeTruthy();
+
+    // Intersect with keyword matching AI reason ("executors")
+    const input = getByLabelText("Filter low-relevance articles");
+    fireEvent.change(input, { target: { value: "EXECUTORS" } });
+    expect(getByText("1 of 3 matched")).toBeTruthy();
+    expect(getByText("Rust async runtime internals")).toBeTruthy();
+    expect(queryByText("Hiring senior Rust engineer")).toBeNull();
+
+    // Clear search and test empty match state
+    fireEvent.click(getByRole("button", { name: "Clear search" }));
+    expect(getByText("2 of 3 matched")).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: "nonexistent-xyz" } });
+    expect(getByText("No articles match the current filters")).toBeTruthy();
+    fireEvent.click(getByRole("button", { name: "Clear filters" }));
+    expect(getByText("Spring promo discount")).toBeTruthy();
+
+    // Row quick-filter by clicking #promo tag in row
+    const promoRowTag = getByRole("button", {
+      name: "#promo",
+    });
+    fireEvent.click(promoRowTag);
+    expect(getByText("1 of 3 matched")).toBeTruthy();
+    expect(queryByText("Rust async runtime internals")).toBeNull();
+  });
+
+  it("shows loaded-only boundary hint when lowCount exceeds loaded rows", async () => {
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const { getByText } = render(
+      <QueryClientProvider client={qc}>
+        <TriageDrawer
+          query={{ kind: "all" }}
+          unreadOnly
+          lowCount={150}
+          onOpenArticle={vi.fn()}
+          onRescued={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+    expect(getByText("Filtering 2 of 150 loaded")).toBeTruthy();
+  });
+
+  it("batch rescues only filtered subset and handles partial failure cleanly", async () => {
+    useToasts.getState().clear();
+    const rows: ArticleSummary[] = [
+      {
+        ...lowArticle(21, "Storage engine notes 1"),
+        feedId: 200,
+        feedTitle: "DB Weekly",
+        triage: {
+          status: "low",
+          baseScore: 4.0,
+          interestDelta: 0,
+          finalScore: 4.0,
+          aiTags: ["db"],
+          reason: "Off topic",
+          userRescued: false,
+        },
+      },
+      {
+        ...lowArticle(22, "Storage engine notes 2"),
+        feedId: 200,
+        feedTitle: "DB Weekly",
+        triage: {
+          status: "low",
+          baseScore: 3.9,
+          interestDelta: 0,
+          finalScore: 3.9,
+          aiTags: ["db"],
+          reason: "Off topic",
+          userRescued: false,
+        },
+      },
+      {
+        ...lowArticle(23, "Unrelated ad"),
+        feedId: 201,
+        feedTitle: "Ads",
+        triage: {
+          status: "low",
+          baseScore: 1.0,
+          interestDelta: 0,
+          finalScore: 1.0,
+          aiTags: ["promo"],
+          reason: "Ad",
+          userRescued: false,
+        },
+      },
+    ];
+    h.listLow.mockResolvedValue(rows);
+    h.rescue
+      .mockResolvedValueOnce(["db"])
+      .mockRejectedValueOnce(new Error("timeout"));
+
+    const onRescued = vi.fn();
+    const { getByText, getByRole, queryByText } = renderDrawer(onRescued);
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() =>
+      expect(getByText("Storage engine notes 1")).toBeTruthy(),
+    );
+
+    // Filter to DB Weekly (2 articles)
+    fireEvent.click(getByRole("button", { name: /DB Weekly\s*2/ }));
+    const batchBtn = getByRole("button", { name: "Rescue filtered (2)" });
+    fireEvent.click(batchBtn);
+
+    await waitFor(() => {
+      expect(h.rescue).toHaveBeenCalledTimes(2);
+    });
+    expect(h.rescue).toHaveBeenCalledWith(21);
+    expect(h.rescue).toHaveBeenCalledWith(22);
+    expect(h.rescue).not.toHaveBeenCalledWith(23);
+    expect(onRescued).toHaveBeenCalledWith(["db"]);
+
+    // Partial failure toast shown and failed item stays while succeeded item is removed
+    const lastToast = useToasts.getState().toasts.at(-1);
+    expect(lastToast?.tone).toBe("error");
+    expect(lastToast?.text).toContain("Rescued 1; 1 failed");
+    expect(queryByText("Storage engine notes 2")).toBeTruthy();
+  });
+
+  it("dismisses only filtered subset with undo while keeping unmatched rows visible", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    useToasts.getState().clear();
+    const rows: ArticleSummary[] = [
+      {
+        ...lowArticle(31, "Keep this woodworking post"),
+        feedId: 301,
+        feedTitle: "Craft",
+        triage: {
+          status: "low",
+          baseScore: 4.2,
+          interestDelta: 0,
+          finalScore: 4.2,
+          aiTags: ["craft"],
+          reason: "Low",
+          userRescued: false,
+        },
+      },
+      {
+        ...lowArticle(32, "Flash sale 50% off"),
+        feedId: 302,
+        feedTitle: "Promo",
+        triage: {
+          status: "low",
+          baseScore: 1.2,
+          interestDelta: 0,
+          finalScore: 1.2,
+          aiTags: ["promo"],
+          reason: "Sale",
+          userRescued: false,
+        },
+      },
+    ];
+    h.listLow.mockResolvedValue(rows);
+
+    const { getByText, getByRole, queryByText } = renderDrawer();
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("Flash sale 50% off")).toBeTruthy());
+
+    // Filter to #promo
+    fireEvent.click(getByRole("button", { name: /#promo\s*1/ }));
+    fireEvent.click(getByRole("button", { name: "Mark filtered read (1)" }));
+
+    // Reset filter immediately during undo window: unmatched row 31 must still be present
+    fireEvent.click(getByRole("button", { name: "Reset filters" }));
+    expect(getByText("Keep this woodworking post")).toBeTruthy();
+    expect(queryByText("Flash sale 50% off")).toBeNull();
+
+    // Undo restores row 32 without calling backend dismiss
+    const undoToast = useToasts.getState().toasts.at(-1);
+    expect(undoToast?.action).toBeTruthy();
+    act(() => {
+      undoToast?.action?.run();
+    });
+    await waitFor(() => expect(getByText("Flash sale 50% off")).toBeTruthy());
+
+    await act(async () => {
+      vi.advanceTimersByTime(6100);
+    });
+    expect(h.dismiss).not.toHaveBeenCalled();
+
+    // Now dismiss filtered subset and let undo window expire -> only id 32 dismissed
+    fireEvent.click(getByRole("button", { name: /#promo\s*1/ }));
+    fireEvent.click(getByRole("button", { name: "Mark filtered read (1)" }));
+    await act(async () => {
+      vi.advanceTimersByTime(6100);
+    });
+    await waitFor(() => expect(h.dismiss).toHaveBeenCalledWith([32]));
+  });
+
+  it("localizes filter bar copy for zh and ja", async () => {
+    const { getByText, getByLabelText } = renderDrawer();
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(getByLabelText("筛选低相关度文章")).toBeTruthy();
+
+    await act(async () => {
+      await i18n.changeLanguage("ja");
+    });
+    expect(getByLabelText("低関連度記事を絞り込む")).toBeTruthy();
+  });
 });
