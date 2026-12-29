@@ -1331,6 +1331,33 @@ mod tests {
             assert_eq!(native_spec.payload["reference_id"], "ref-abc");
             assert_eq!(native_spec.payload["format"], "mp3");
         }
+        // OpenAI / custom providers with full `/audio/speech` URL (with or without
+        // trailing slash) must never double-append `/audio/speech`.
+        for full_oai_url in [
+            "https://api.openai.com/v1/audio/speech",
+            "https://api.openai.com/v1/audio/speech/",
+            "https://custom.tts.example/v1/audio/speech",
+        ] {
+            let full_oai_cfg = BriefingTtsConfig {
+                mode: BriefingTtsMode::Cloud,
+                api_key: Some("sk-test".to_string()),
+                base_url: Some(full_oai_url.to_string()),
+                model: Some("tts-1".to_string()),
+                voice: Some("alloy".to_string()),
+                local: None,
+            };
+            let full_oai_spec = build_cloud_tts_request_spec(&full_oai_cfg, "Hello", "mp3");
+            assert_eq!(
+                full_oai_spec.endpoint,
+                full_oai_url.trim_end_matches('/'),
+                "must not double-append /audio/speech for {full_oai_url}"
+            );
+            assert_eq!(full_oai_spec.model_header, None);
+            assert_eq!(full_oai_spec.payload["model"], "tts-1");
+            assert_eq!(full_oai_spec.payload["voice"], "alloy");
+            assert_eq!(full_oai_spec.payload["input"], "Hello");
+            assert_eq!(full_oai_spec.payload["response_format"], "mp3");
+        }
     }
 
     #[tokio::test]
@@ -1362,6 +1389,45 @@ mod tests {
         let body = resp.text().await.unwrap_or_default();
         println!(
             "LIVE_FISH_COMPAT_PROBE_OK endpoint={} status={} body={}",
+            spec.endpoint,
+            status.as_u16(),
+            body
+        );
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "expected HTTP 401 (valid route, missing key) rather than 404; got {status}: {body}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access to api.fish.audio"]
+    async fn live_fish_audio_native_v1_route_probe() {
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            api_key: None,
+            base_url: Some("https://api.fish.audio/v1".to_string()),
+            model: Some("s1".to_string()),
+            voice: None,
+            local: None,
+        };
+        let spec = build_cloud_tts_request_spec(&cfg, "Hello from Papr", "mp3");
+        assert_eq!(spec.endpoint, "https://api.fish.audio/v1/tts");
+        assert_eq!(spec.model_header.as_deref(), Some("s1"));
+
+        let client = Client::builder().use_rustls_tls().build().unwrap();
+        let mut req = client.post(&spec.endpoint).json(&spec.payload);
+        if let Some(model_header) = spec.model_header.as_deref() {
+            req = req.header("model", model_header);
+        }
+        let resp = req
+            .send()
+            .await
+            .expect("live probe to Fish Audio native endpoint should connect");
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        println!(
+            "LIVE_FISH_NATIVE_PROBE_OK endpoint={} status={} body={}",
             spec.endpoint,
             status.as_u16(),
             body
