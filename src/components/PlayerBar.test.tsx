@@ -491,4 +491,71 @@ describe("PlayerBar Web Speech TTS", () => {
       vi.useRealTimers();
     }
   });
+
+  it("debounces OS Web Speech speed slider drags by 150ms, flushes on release, and applies presets/reset/steppers immediately", async () => {
+    vi.useFakeTimers();
+    try {
+      usePlayer.getState().play({
+        kind: "tts",
+        articleId: 10,
+        title: "Speed Debounce Article",
+        feedTitle: "Feed",
+        sentences: ["Sentence alpha.", "Sentence beta."],
+        bodyVersion: "v1",
+      });
+
+      render(<PlayerBar />);
+      expect(spoken.length).toBe(1);
+      expect(spoken[0].rate).toBe(1);
+
+      fireEvent.click(screen.getByRole("button", { name: /Playback speed/i }));
+      const slider = screen.getByRole("slider", {
+        name: /Fine-tune playback speed|精细调节播放倍速|再生速度を微調整/i,
+      });
+
+      // Rapid slider changes must NOT restart speech on every 0.05x tick
+      fireEvent.change(slider, { target: { value: "1.05" } });
+      fireEvent.change(slider, { target: { value: "1.1" } });
+      fireEvent.change(slider, { target: { value: "1.15" } });
+      expect(usePlayer.getState().rate).toBe(1.15);
+      expect(spoken.length).toBe(1);
+
+      // Advancing 150ms commits the final rate once
+      await act(async () => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(spoken.length).toBe(2);
+      expect(spoken[1].rate).toBe(1.15);
+
+      // Releasing pointer commits immediately without waiting 150ms
+      fireEvent.change(slider, { target: { value: "1.45" } });
+      expect(spoken.length).toBe(2);
+      fireEvent.pointerUp(slider);
+      expect(spoken.length).toBe(3);
+      expect(spoken[2].rate).toBe(1.45);
+
+      // Preset button applies immediately without waiting 150ms
+      fireEvent.click(screen.getByRole("button", { name: "1.5×" }));
+      expect(spoken.length).toBe(4);
+      expect(spoken[3].rate).toBe(1.5);
+
+      // Stepper button applies immediately
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: /Increase speed by 0\.05x|提高 0\.05 倍速|0\.05倍速上げる/i,
+        }),
+      );
+      expect(spoken.length).toBe(5);
+      expect(spoken[4].rate).toBe(1.55);
+
+      // Reset 1x button applies immediately
+      fireEvent.click(
+        screen.getByRole("button", { name: /Reset 1×|重置 1×|1×にリセット/i }),
+      );
+      expect(spoken.length).toBe(6);
+      expect(spoken[5].rate).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

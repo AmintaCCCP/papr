@@ -32,6 +32,20 @@ export default function EinkControlPopover() {
   const lcdPanel = useReflectiveLcd((s) => s.panel);
   const toggleLcdEnabled = useReflectiveLcd((s) => s.toggleEnabled);
   const activateLcdPanel = useReflectiveLcd((s) => s.activatePanel);
+  const resetLcd = useReflectiveLcd((s) => s.reset);
+
+  const handleReset = () => {
+    if (lcdEnabled) {
+      resetLcd();
+      return;
+    }
+    if (enabled) {
+      reset();
+      return;
+    }
+    reset();
+    resetLcd();
+  };
 
   const anyActive = enabled || lcdEnabled;
   const modeTitle = lcdEnabled ? t("lcd.sectionTitle") : t("eink.popoverTitle");
@@ -160,7 +174,11 @@ export default function EinkControlPopover() {
               <span className="eink-pop-title">{modeTitle}</span>
               <span className="eink-pop-subtitle">{modeSubtitle}</span>
             </div>
-            <button type="button" className="eink-pop-reset" onClick={reset}>
+            <button
+              type="button"
+              className="eink-pop-reset"
+              onClick={handleReset}
+            >
               {t("eink.reset")}
             </button>
           </div>

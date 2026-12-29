@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyEinkToDom, DEFAULT_EINK_STATE, useEinkMode } from "../einkMode";
@@ -6,6 +8,7 @@ import en from "../locales/en.json";
 import {
   applyReflectiveLcdToDom,
   DEFAULT_REFLECTIVE_LCD_STATE,
+  REFLECTIVE_LCD_STORAGE_KEY,
   useReflectiveLcd,
 } from "../reflectiveLcd";
 import EinkControlPopover from "./EinkControlPopover";
@@ -215,5 +218,89 @@ describe("EinkControlPopover & EinkOverlay", () => {
     });
     expect(lcdTrigger.getAttribute("title")).toBe(en.lcd.sectionTitle);
     expect(screen.getByText(en.lcd.sectionSubtitle)).toBeTruthy();
+  });
+
+  it("resets Reflective LCD panel back to default while keeping LCD enabled and E-Ink untouched", () => {
+    // Customize E-Ink ambient while E-Ink is off
+    useEinkMode.setState({
+      ...DEFAULT_EINK_STATE,
+      enabled: false,
+      ambient: "lamp",
+    });
+    render(<EinkControlPopover />);
+    fireEvent.click(
+      screen.getByRole("button", { name: en.eink.toolbarButton }),
+    );
+
+    const silverBtn = document.querySelector(
+      '[data-lcd-panel-btn="silver-fstn"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(silverBtn);
+    expect(useReflectiveLcd.getState().enabled).toBe(true);
+    expect(useReflectiveLcd.getState().panel).toBe("silver-fstn");
+    expect(document.documentElement.dataset.lcdPanel).toBe("silver-fstn");
+
+    fireEvent.click(screen.getByRole("button", { name: en.eink.reset }));
+
+    expect(useReflectiveLcd.getState().enabled).toBe(true);
+    expect(useReflectiveLcd.getState().panel).toBe(
+      DEFAULT_REFLECTIVE_LCD_STATE.panel,
+    );
+    expect(document.documentElement.dataset.lcdPanel).toBe(
+      DEFAULT_REFLECTIVE_LCD_STATE.panel,
+    );
+    const persisted = window.localStorage.getItem(REFLECTIVE_LCD_STORAGE_KEY);
+    expect(persisted).toContain(DEFAULT_REFLECTIVE_LCD_STATE.panel);
+    // E-Ink settings remain untouched when LCD is active
+    expect(useEinkMode.getState().ambient).toBe("lamp");
+    expect(useEinkMode.getState().enabled).toBe(false);
+  });
+
+  it("resets both E-Ink and Reflective LCD defaults without enabling either when both are off", () => {
+    useEinkMode.setState({
+      ...DEFAULT_EINK_STATE,
+      enabled: false,
+      brightness: 42,
+      ambient: "sunlight",
+    });
+    useReflectiveLcd.setState({
+      ...DEFAULT_REFLECTIVE_LCD_STATE,
+      enabled: false,
+      panel: "silver-fstn",
+    });
+
+    render(<EinkControlPopover />);
+    fireEvent.click(
+      screen.getByRole("button", { name: en.eink.toolbarButton }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: en.eink.reset }));
+
+    expect(useEinkMode.getState().enabled).toBe(false);
+    expect(useEinkMode.getState().brightness).toBe(
+      DEFAULT_EINK_STATE.brightness,
+    );
+    expect(useEinkMode.getState().ambient).toBe(DEFAULT_EINK_STATE.ambient);
+    expect(useReflectiveLcd.getState().enabled).toBe(false);
+    expect(useReflectiveLcd.getState().panel).toBe(
+      DEFAULT_REFLECTIVE_LCD_STATE.panel,
+    );
+  });
+
+  it("disables backdrop blur across modal overlays in einkMode.css and reflectiveLcd.css", () => {
+    const einkCss = readFileSync(
+      resolve(process.cwd(), "src/einkMode.css"),
+      "utf8",
+    );
+    const lcdCss = readFileSync(
+      resolve(process.cwd(), "src/reflectiveLcd.css"),
+      "utf8",
+    );
+
+    for (const css of [einkCss, lcdCss]) {
+      expect(css).toContain("[data-papr-overlay]");
+      expect(css).toContain('[class*="-backdrop"]');
+      expect(css).toContain("backdrop-filter: none;");
+      expect(css).toContain(".reading-analytics-window-btn.is-active");
+    }
   });
 });

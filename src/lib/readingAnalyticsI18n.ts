@@ -12,6 +12,7 @@ export interface ReadingAnalyticsSignalCopy {
   signalErrorDesc: string;
   retry: string;
   recentSummary: (recent: number, unread: number, days: number) => string;
+  allTimeSummary: (total: number, unread: number) => string;
   readRateLabel: (percent: number) => string;
   pauseFeed: string;
   resumeFeed: string;
@@ -45,6 +46,7 @@ export function getReadingAnalyticsSignalCopy(
       retry: "重试",
       recentSummary: (recent, unread, days) =>
         `近 ${days} 天 ${recent} 篇 · 未读 ${unread}`,
+      allTimeSummary: (total, unread) => `历史共 ${total} 篇 · 未读 ${unread}`,
       readRateLabel: (percent) => `阅读率 ${percent}%`,
       pauseFeed: "暂停抓取",
       resumeFeed: "恢复抓取",
@@ -76,6 +78,7 @@ export function getReadingAnalyticsSignalCopy(
       retry: "再試行",
       recentSummary: (recent, unread, days) =>
         `直近${days}日 ${recent}件 · 未読 ${unread}`,
+      allTimeSummary: (total, unread) => `累計 ${total}件 · 未読 ${unread}`,
       readRateLabel: (percent) => `既読率 ${percent}%`,
       pauseFeed: "取得を一時停止",
       resumeFeed: "取得を再開",
@@ -104,6 +107,7 @@ export function getReadingAnalyticsSignalCopy(
     retry: "Retry",
     recentSummary: (recent, unread, days) =>
       `${recent} in ${days}d · ${unread} unread`,
+    allTimeSummary: (total, unread) => `${total} all-time · ${unread} unread`,
     readRateLabel: (percent) => `${percent}% read`,
     pauseFeed: "Pause",
     resumeFeed: "Resume",

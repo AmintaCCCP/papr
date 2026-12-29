@@ -14,6 +14,7 @@ export interface TopicMutedTagsCopy {
 }
 
 const DEFAULT_NOISE_ZH = ["周报汇总", "广告", "招聘", "赞助"] as const;
+const DEFAULT_NOISE_JA = ["週刊まとめ", "広告", "採用", "スポンサー"] as const;
 const DEFAULT_NOISE_EN = [
   "sponsored",
   "hiring",
@@ -40,10 +41,23 @@ const NOISE_KEYWORDS = [
   "周报",
   "活动",
   "推广",
+  "広告",
+  "スポンサー",
+  "採用",
+  "求人",
+  "週刊",
+  "まとめ",
+  "イベント",
+  "プロモーション",
 ];
 
-function isZh(lang: string): boolean {
-  return lang.toLowerCase().startsWith("zh");
+type TopicMutedLocale = "zh" | "ja" | "en";
+
+function resolveTopicMutedLocale(lang: string): TopicMutedLocale {
+  const normalized = lang.toLowerCase();
+  if (normalized.startsWith("zh")) return "zh";
+  if (normalized.startsWith("ja")) return "ja";
+  return "en";
 }
 
 export function normalizeTopicTagToken(raw: string): string {
@@ -63,7 +77,8 @@ export function normalizeMutedTagsList(tags: readonly string[]): string[] {
 }
 
 export function getTopicMutedTagsCopy(lang: string): TopicMutedTagsCopy {
-  if (isZh(lang)) {
+  const locale = resolveTopicMutedLocale(lang);
+  if (locale === "zh") {
     return {
       label: "排除标签",
       hint: "包含以下任意标签的文章将不会出现在本主题中。",
@@ -77,6 +92,22 @@ export function getTopicMutedTagsCopy(lang: string): TopicMutedTagsCopy {
         `已将 #${tag} 从排除标签移至关注标签，避免规则冲突。`,
       excludedCountNote: (count) => `已排除 ${count} 篇`,
       activeMutedBadge: (count) => `已启用 ${count} 个排除标签`,
+    };
+  }
+  if (locale === "ja") {
+    return {
+      label: "除外タグ",
+      hint: "以下のタグを含む記事はこのトピックに表示されません。",
+      placeholder: "除外するタグを入力して Enter またはカンマで追加…",
+      inputAriaLabel: "除外タグを追加",
+      removeAriaLabel: (tag) => `除外タグ #${tag} を削除`,
+      quickLabel: "クイック除外の候補",
+      conflictMovedToMuted: (tag) =>
+        `ルール競合を避けるため、#${tag} を注目タグから除外タグへ移動しました。`,
+      conflictMovedToSeed: (tag) =>
+        `ルール競合を避けるため、#${tag} を除外タグから注目タグへ移動しました。`,
+      excludedCountNote: (count) => `${count} 件を除外`,
+      activeMutedBadge: (count) => `${count} 件の除外タグが有効`,
     };
   }
   return {
@@ -136,7 +167,13 @@ export function pickMutedTagSuggestions(
   }
 
   // Fill remaining slots with curated defaults.
-  const defaults = isZh(lang) ? DEFAULT_NOISE_ZH : DEFAULT_NOISE_EN;
+  const locale = resolveTopicMutedLocale(lang);
+  const defaults =
+    locale === "zh"
+      ? DEFAULT_NOISE_ZH
+      : locale === "ja"
+        ? DEFAULT_NOISE_JA
+        : DEFAULT_NOISE_EN;
   for (const label of defaults) {
     if (out.length >= limit) break;
     pushUnique(normalizeTopicTagToken(label), label);

@@ -92,6 +92,7 @@ interface ReflectiveLcdStore extends ReflectiveLcdState {
   toggleEnabled: () => void;
   setPanel: (panel: ReflectiveLcdPanel) => void;
   activatePanel: (panel: ReflectiveLcdPanel) => void;
+  reset: () => void;
   hydrateFromStorage: () => void;
 }
 
@@ -131,6 +132,14 @@ export const useReflectiveLcd = create<ReflectiveLcdStore>((set, get) => ({
   },
   activatePanel: (panel) => {
     const next = commitState({ enabled: true, panel });
+    set(next);
+  },
+  reset: () => {
+    const cur = extractState(get());
+    const next = commitState({
+      ...DEFAULT_REFLECTIVE_LCD_STATE,
+      enabled: cur.enabled,
+    });
     set(next);
   },
   hydrateFromStorage: () => {
