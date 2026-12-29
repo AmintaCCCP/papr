@@ -1,0 +1,191 @@
+.reader-footnote-popover {
+  position: fixed;
+  z-index: 24;
+  width: min(400px, calc(100vw - 24px));
+  max-height: min(46vh, 320px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-pop);
+  font-family: var(--ui);
+}
+
+.reader-footnote-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.reader-footnote-label {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+
+.reader-footnote-close {
+  width: 24px;
+  height: 24px;
+  margin: -4px -4px -4px 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.reader-footnote-close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.reader-footnote-close:focus-visible,
+.reader-footnote-jump:focus-visible,
+.reader-footnote-return-btn:focus-visible,
+.reader-footnote-return-dismiss:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.reader-footnote-body {
+  overflow-y: auto;
+  font-family: var(--reader-font);
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.reader-footnote-code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  background: var(--paper);
+}
+
+.reader-footnote-link {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.reader-footnote-link:hover {
+  color: var(--accent);
+}
+
+.reader-footnote-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+.reader-footnote-jump {
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--transition-fast);
+}
+
+.reader-footnote-jump:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.reader-footnote-return {
+  position: absolute;
+  right: 20px;
+  bottom: 20px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink-2);
+  box-shadow: var(--shadow-raise);
+  font-family: var(--ui);
+}
+
+.reader-footnote-return.above-back-to-top {
+  bottom: 64px;
+}
+
+.reader-footnote-return-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--transition-fast);
+}
+
+.reader-footnote-return-btn:hover {
+  color: var(--accent-ink);
+}
+
+.reader-footnote-return-dismiss {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.reader-footnote-return-dismiss:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.reader-remaining-time {
+  position: absolute;
+  right: 18px;
+  top: calc(100% + 4px);
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  z-index: 4;
+}

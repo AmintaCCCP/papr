@@ -1523,6 +1523,9 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 OR record_key LIKE '%file://%';
             "#,
         ),
+        // v55: per-feed advanced HTTP fetch options (JSON: custom User-Agent,
+        // Cookie, extra headers, per-feed proxy override, ignore HTTP cache).
+        M::up("ALTER TABLE feeds ADD COLUMN http_fetch_options TEXT;"),
     ])
 });
 
@@ -2581,7 +2584,7 @@ const FEED_COLUMNS: &str = "\
            (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0), \
            f.refresh_interval_min, f.auto_translate, f.open_mode, \
            f.consecutive_failures, f.last_success_at, f.last_error_class, \
-           f.next_retry_at, f.auto_paused_at, f.view_mode \
+           f.next_retry_at, f.auto_paused_at, f.view_mode, f.http_fetch_options \
     FROM feeds f";
 
 pub fn list_feeds(conn: &Connection) -> AppResult<Vec<Feed>> {
@@ -2620,6 +2623,11 @@ pub fn feed_url_by_id(conn: &Connection, id: i64) -> AppResult<Option<String>> {
 }
 
 fn map_feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Feed> {
+    let raw_http_opts: Option<String> = r.get(20)?;
+    let http_fetch_options = raw_http_opts
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<FeedHttpFetchOptions>(json).ok())
+        .and_then(FeedHttpFetchOptions::normalized);
     Ok(Feed {
         id: r.get(0)?,
         feed_url: r.get(1)?,
@@ -2641,6 +2649,7 @@ fn map_feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Feed> {
         last_error_class: r.get(16)?,
         next_retry_at: r.get(17)?,
         auto_paused_at: r.get(18)?,
+        http_fetch_options,
     })
 }
 
@@ -2823,6 +2832,78 @@ pub fn set_feed_view_mode(conn: &Connection, id: i64, mode: Option<&str>) -> App
         params![id, mode],
     )?;
     Ok(())
+}
+
+/// Read one feed's per-feed HTTP fetch overrides, or `None` when the feed
+/// follows the global HTTP client configuration.
+pub fn get_feed_http_fetch_options(
+    conn: &Connection,
+    id: i64,
+) -> AppResult<Option<FeedHttpFetchOptions>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT http_fetch_options FROM feeds WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<FeedHttpFetchOptions>(json).ok())
+        .and_then(FeedHttpFetchOptions::normalized))
+}
+
+/// Persist (or clear) a feed's per-feed HTTP fetch overrides. Also clears
+/// stored conditional-GET revalidators (`etag`, `last_modified`) and historical
+/// fetch errors / backoff state so the next refresh takes effect immediately.
+pub fn set_feed_http_fetch_options(
+    conn: &Connection,
+    id: i64,
+    options: Option<&FeedHttpFetchOptions>,
+) -> AppResult<()> {
+    let serialized = match options.cloned().and_then(FeedHttpFetchOptions::normalized) {
+        Some(norm) => {
+            Some(serde_json::to_string(&norm).map_err(|e| AppError::other(e.to_string()))?)
+        }
+        None => None,
+    };
+    conn.execute(
+        "UPDATE feeds
+            SET http_fetch_options = ?2,
+                etag = NULL,
+                last_modified = NULL,
+                fetch_error = NULL,
+                consecutive_failures = 0,
+                last_error_class = NULL,
+                next_retry_at = NULL,
+                auto_paused_at = NULL
+          WHERE id = ?1",
+        params![id, serialized],
+    )?;
+    Ok(())
+}
+
+/// Load all configured per-feed HTTP fetch overrides keyed by `feed_id`.
+/// Feeds without overrides are omitted so the refresh loop skips them with
+/// zero per-feed overhead.
+pub fn load_feed_http_fetch_options_map(
+    conn: &Connection,
+) -> AppResult<std::collections::HashMap<i64, FeedHttpFetchOptions>> {
+    let mut stmt = conn
+        .prepare("SELECT id, http_fetch_options FROM feeds WHERE http_fetch_options IS NOT NULL")?;
+    let mut out = std::collections::HashMap::new();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, raw) = row?;
+        if let Some(opts) = serde_json::from_str::<FeedHttpFetchOptions>(&raw)
+            .ok()
+            .and_then(FeedHttpFetchOptions::normalized)
+        {
+            out.insert(id, opts);
+        }
+    }
+    Ok(out)
 }
 
 /// Refresh a feed's metadata from its parsed document. A `None` *or empty*
@@ -15758,7 +15839,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -15770,7 +15851,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(54)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(55)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -15782,27 +15863,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 55 {
+            if version == 56 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 55).unwrap();
+                conn.pragma_update(None, "user_version", 56).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 55 {
+            if version == 56 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    55
+                    56
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    54
+                    55
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -27172,5 +27253,104 @@ mod tests {
             )
             .unwrap();
         assert_eq!(other_title, "Unrelated gardening post");
+    }
+
+    #[test]
+    fn feed_http_fetch_options_roundtrip_and_clears_revalidators() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://private.example.com/feed.xml",
+            Some("https://private.example.com"),
+            "Private Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        // Seed cached revalidators and historical failure state.
+        conn.execute(
+            "UPDATE feeds
+                SET etag = '\"v1\"',
+                    last_modified = 'Wed, 21 Oct 2015 07:28:00 GMT',
+                    fetch_error = 'HTTP 403',
+                    consecutive_failures = 3,
+                    last_error_class = 'server_error',
+                    next_retry_at = datetime('now', '+1 hour'),
+                    auto_paused_at = datetime('now')
+              WHERE id = ?1",
+            params![feed_id],
+        )
+        .unwrap();
+
+        assert!(get_feed_http_fetch_options(&conn, feed_id)
+            .unwrap()
+            .is_none());
+
+        let opts = FeedHttpFetchOptions {
+            user_agent: Some("  CustomBot/1.0  ".into()),
+            cookie: Some("session=abc123".into()),
+            headers: vec![
+                FeedHttpHeader {
+                    name: "Referer".into(),
+                    value: "https://private.example.com/".into(),
+                },
+                FeedHttpHeader {
+                    name: "Authorization".into(),
+                    value: "Bearer secret-token".into(),
+                },
+            ],
+            proxy_mode: FeedProxyMode::Custom,
+            proxy_url: Some("http://127.0.0.1:7890".into()),
+            ignore_http_cache: true,
+        };
+        set_feed_http_fetch_options(&conn, feed_id, Some(&opts)).unwrap();
+
+        let loaded = get_feed_http_fetch_options(&conn, feed_id)
+            .unwrap()
+            .expect("saved options");
+        assert_eq!(loaded.user_agent.as_deref(), Some("CustomBot/1.0"));
+        assert_eq!(loaded.cookie.as_deref(), Some("session=abc123"));
+        assert_eq!(loaded.headers.len(), 2);
+        assert_eq!(loaded.proxy_mode, FeedProxyMode::Custom);
+        assert_eq!(loaded.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(loaded.ignore_http_cache);
+
+        // Redacted Debug output must never leak Cookie or header values.
+        let debug_str = format!("{loaded:?}");
+        assert!(!debug_str.contains("abc123"));
+        assert!(!debug_str.contains("secret-token"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Feed row lookup and refresh map both surface the saved options.
+        let feed = feed_by_id(&conn, feed_id).unwrap().unwrap();
+        assert_eq!(feed.http_fetch_options, Some(loaded.clone()));
+        assert!(feed.fetch_error.is_none());
+        assert_eq!(feed.consecutive_failures, 0);
+        assert!(feed.last_error_class.is_none());
+        assert!(feed.next_retry_at.is_none());
+        assert!(feed.auto_paused_at.is_none());
+
+        let (etag, last_mod): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT etag, last_modified FROM feeds WHERE id = ?1",
+                params![feed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(etag.is_none());
+        assert!(last_mod.is_none());
+
+        let map = load_feed_http_fetch_options_map(&conn).unwrap();
+        assert_eq!(map.get(&feed_id), Some(&loaded));
+
+        // Resetting to default stores NULL and drops from map.
+        set_feed_http_fetch_options(&conn, feed_id, Some(&FeedHttpFetchOptions::default()))
+            .unwrap();
+        assert!(get_feed_http_fetch_options(&conn, feed_id)
+            .unwrap()
+            .is_none());
+        assert!(load_feed_http_fetch_options_map(&conn).unwrap().is_empty());
     }
 }

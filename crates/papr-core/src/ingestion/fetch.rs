@@ -4,7 +4,7 @@
 use crate::db;
 use crate::diagnostics::{record_fetch_failure, DiagnosticCategory, DiagnosticLevel, RedirectHop};
 use crate::error::{AppError, AppResult};
-use crate::models::FeedErrorClass;
+use crate::models::{FeedErrorClass, FeedHttpFetchOptions, FeedProxyMode};
 use crate::net_guard::{
     is_same_origin, validate_and_resolve_public_url, validate_public_url, UserEndpointDnsResolver,
 };
@@ -179,7 +179,7 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response) -> AppResult<Vec<u8
 /// accepting unsupported schemes (such as `ftp://`, `file://`, `socks4://`, or
 /// `socks4a://`), which would otherwise skip DNS pinning and fail later at
 /// request time.
-pub(crate) fn parse_validated_proxy(raw: &str) -> Option<reqwest::Proxy> {
+pub fn parse_validated_proxy(raw: &str) -> Option<reqwest::Proxy> {
     let parsed = url::Url::parse(raw).ok()?;
     if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
         return None;
@@ -250,6 +250,68 @@ fn build_client_inner(timeout_secs: u64, proxy: &str, cookie_store: bool) -> Cli
         }
     }
     builder.build().expect("failed to build reqwest client")
+}
+
+/// Build a dedicated jar-less HTTP client honouring one feed's per-feed
+/// fetch overrides (custom User-Agent, per-feed proxy mode/URL, and isolated
+/// cookie handling). Does not impose SSRF IP/hostname blocks so LAN,
+/// loopback (`127.0.0.1`/`localhost`), and local proxy endpoints remain
+/// accessible.
+pub fn build_client_for_feed_options(
+    timeout_secs: u64,
+    global_proxy: &str,
+    options: &FeedHttpFetchOptions,
+) -> AppResult<Client> {
+    let ua = options
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(USER_AGENT);
+    let mut builder = Client::builder()
+        .user_agent(ua)
+        .cookie_store(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 300)))
+        .connect_timeout(Duration::from_secs(10));
+
+    match options.proxy_mode {
+        FeedProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        FeedProxyMode::Custom => {
+            let raw = options
+                .proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::other("Custom proxy URL is required"))?;
+            let proxy = parse_validated_proxy(raw).ok_or_else(|| {
+                AppError::other(
+                    "Invalid proxy URL (expected http://, https://, socks5://, or socks5h://)",
+                )
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        FeedProxyMode::FollowGlobal => match global_proxy.trim() {
+            "system" | "" => {}
+            "none" => {
+                builder = builder.no_proxy();
+            }
+            custom => {
+                if let Some(p) = parse_validated_proxy(custom) {
+                    builder = builder.proxy(p);
+                } else {
+                    builder = builder.no_proxy();
+                }
+            }
+        },
+    }
+
+    builder
+        .build()
+        .map_err(|_| AppError::other("Failed to build per-feed HTTP client"))
 }
 
 /// Build the HTTP client from the persisted network settings.
@@ -1588,6 +1650,167 @@ pub async fn conditional_get(
         etag,
         last_modified,
     })
+}
+
+/// Conditional GET with optional per-feed HTTP fetch overrides.
+///
+/// When `options` is `None` or empty, delegates directly to [`conditional_get`]
+/// with zero overhead. When overrides are present, applies per-feed User-Agent,
+/// Cookie, and custom headers, omits `If-None-Match` / `If-Modified-Since` when
+/// `ignore_http_cache` is enabled, strips sensitive `Cookie`/`Authorization`
+/// headers on cross-origin redirects, and never logs secret header values.
+pub async fn conditional_get_with_options(
+    client: &Client,
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    options: Option<&FeedHttpFetchOptions>,
+) -> AppResult<Fetched> {
+    let Some(opts) = options.filter(|o| !o.is_empty()) else {
+        return conditional_get(client, url, etag, last_modified).await;
+    };
+
+    let origin_parsed = url::Url::parse(url).map_err(|_| AppError::other("Invalid feed URL"))?;
+    if !matches!(origin_parsed.scheme(), "http" | "https") {
+        return Err(AppError::other("Feed URL must use http or https"));
+    }
+
+    let mut current_parsed = origin_parsed.clone();
+    let mut send_conditional = !opts.ignore_http_cache;
+    let mut send_sensitive = true;
+    let mut permanent_redirect: Option<String> = None;
+    let mut prefix_permanent = true;
+    let mut redirect_chain: Vec<RedirectHop> = Vec::new();
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let mut req = client.get(current_parsed.as_str());
+        if send_conditional {
+            if let Some(e) = etag {
+                req = req.header(IF_NONE_MATCH, e);
+            }
+            if let Some(lm) = last_modified {
+                req = req.header(IF_MODIFIED_SINCE, lm);
+            }
+        }
+        if let Some(ua) = opts
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(ua) {
+                req = req.header(reqwest::header::USER_AGENT, val);
+            }
+        }
+        if send_sensitive {
+            if let Some(cookie) = opts
+                .cookie
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(val) = reqwest::header::HeaderValue::from_str(cookie) {
+                    req = req.header(reqwest::header::COOKIE, val);
+                }
+            }
+        }
+        for header in &opts.headers {
+            let name_str = header.name.trim();
+            if name_str.is_empty() {
+                continue;
+            }
+            if !send_sensitive
+                && (name_str.eq_ignore_ascii_case("cookie")
+                    || name_str.eq_ignore_ascii_case("authorization"))
+            {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(name_str.as_bytes()),
+                reqwest::header::HeaderValue::from_str(header.value.trim()),
+            ) {
+                req = req.header(name, val);
+            }
+        }
+
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let class = classify_reqwest_error(&e);
+                let category = if e.to_string().to_ascii_lowercase().contains("proxy") {
+                    DiagnosticCategory::Proxy
+                } else {
+                    DiagnosticCategory::FeedFetch
+                };
+                record_fetch_failure(
+                    DiagnosticLevel::Warn,
+                    category,
+                    format!("HTTP request failed: {e}"),
+                    Some(current_parsed.as_str()),
+                    e.status().map(|s| s.as_u16()),
+                    Some(class.as_str()),
+                    redirect_chain,
+                    None,
+                );
+                return Err(e.into());
+            }
+        };
+
+        if is_redirect_status(resp.status()) {
+            let status = resp.status();
+            let loc = extract_redirect_location(resp.headers())
+                .ok_or_else(|| AppError::other("Redirect missing Location header"))?;
+            let next_parsed = current_parsed
+                .join(loc)
+                .map_err(|_| AppError::other("Invalid redirect URL"))?;
+            if !matches!(next_parsed.scheme(), "http" | "https") {
+                return Err(AppError::other("Redirect target must use http or https"));
+            }
+            redirect_chain.push(RedirectHop::new(
+                status.as_u16(),
+                current_parsed.as_str(),
+                next_parsed.as_str(),
+            ));
+            let is_permanent =
+                status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::PERMANENT_REDIRECT;
+            if prefix_permanent && is_permanent {
+                permanent_redirect = Some(next_parsed.to_string());
+            } else {
+                prefix_permanent = false;
+            }
+            if !is_same_origin(&origin_parsed, &next_parsed) {
+                send_conditional = false;
+                send_sensitive = false;
+            }
+            current_parsed = next_parsed;
+            continue;
+        }
+
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(Fetched::NotModified { permanent_redirect });
+        }
+        let final_url = current_parsed.to_string();
+        record_non_2xx_if_error(&resp, &final_url, &redirect_chain);
+        let resp = resp.error_for_status()?;
+        let read_header = |name: reqwest::header::HeaderName| {
+            resp.headers()
+                .get(&name)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        };
+        let resp_etag = read_header(ETAG);
+        let resp_last_modified = read_header(LAST_MODIFIED);
+        let bytes = read_capped(resp).await?;
+        return Ok(Fetched::Body {
+            bytes,
+            doc_url: final_url,
+            permanent_redirect,
+            etag: resp_etag,
+            last_modified: resp_last_modified,
+        });
+    }
+
+    Err(AppError::other("Too many redirects"))
 }
 
 /// Ensure a loopback engine URL strictly targets `http://127.0.0.1:<port>/...`.
@@ -3658,5 +3881,215 @@ location.replace('/real?a=1')</script></html>";
             .contains("metaSecret77"));
 
         server.abort();
+    }
+
+    async fn spawn_header_echo_server(
+        set_cookie_header: Option<&'static str>,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = tx.send(req);
+                    let body = "<rss><channel><title>Local</title></channel></rss>";
+                    let cookie_line = set_cookie_header
+                        .map(|c| format!("Set-Cookie: {c}\r\n"))
+                        .unwrap_or_default();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"v2\"\r\n{cookie_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, rx, handle)
+    }
+
+    #[tokio::test]
+    async fn feed_http_options_overrides_ua_cookie_and_headers() {
+        use crate::models::{FeedHttpFetchOptions, FeedHttpHeader, FeedProxyMode};
+        let (addr, mut rx, server) = spawn_header_echo_server(None).await;
+        let opts = FeedHttpFetchOptions {
+            user_agent: Some("PaprCustomReader/2.0".into()),
+            cookie: Some("sid=secret-session-42".into()),
+            headers: vec![
+                FeedHttpHeader {
+                    name: "Referer".into(),
+                    value: "https://example.org/portal".into(),
+                },
+                FeedHttpHeader {
+                    name: "Authorization".into(),
+                    value: "Bearer top-secret-token".into(),
+                },
+            ],
+            proxy_mode: FeedProxyMode::Direct,
+            proxy_url: None,
+            ignore_http_cache: false,
+        };
+        let client = super::build_client_for_feed_options(10, "system", &opts).unwrap();
+        let url = format!("http://{addr}/feed.xml");
+        let fetched = super::conditional_get_with_options(
+            &client,
+            &url,
+            Some("\"v1\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(&opts),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(fetched, super::Fetched::Body { .. }));
+
+        let raw_req = rx.recv().await.unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("user-agent: paprcustomreader/2.0"));
+        assert!(raw_req.contains("cookie: sid=secret-session-42"));
+        assert!(raw_req.contains("referer: https://example.org/portal"));
+        assert!(raw_req.contains("authorization: bearer top-secret-token"));
+        assert!(raw_req.contains("if-none-match: \"v1\""));
+        assert!(raw_req.contains("if-modified-since: wed, 21 oct 2015 07:28:00 gmt"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn feed_http_options_ignore_cache_omits_revalidators() {
+        use crate::models::FeedHttpFetchOptions;
+        let (addr, mut rx, server) = spawn_header_echo_server(None).await;
+        let opts = FeedHttpFetchOptions {
+            ignore_http_cache: true,
+            ..Default::default()
+        };
+        let client = super::build_client_for_feed_options(10, "none", &opts).unwrap();
+        let url = format!("http://{addr}/feed.xml");
+        let fetched = super::conditional_get_with_options(
+            &client,
+            &url,
+            Some("\"v1\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(&opts),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(fetched, super::Fetched::Body { .. }));
+
+        let raw_req = rx.recv().await.unwrap().to_ascii_lowercase();
+        assert!(!raw_req.contains("if-none-match"));
+        assert!(!raw_req.contains("if-modified-since"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn feed_http_options_cookie_does_not_pollute_shared_client_jar() {
+        use crate::models::FeedHttpFetchOptions;
+        let (addr, mut rx, server) = spawn_header_echo_server(Some("leaked=1; Path=/")).await;
+        let shared = super::build_client(10, "none");
+
+        // Feed A uses a dedicated jar-less client with a custom Cookie.
+        let opts_a = FeedHttpFetchOptions {
+            cookie: Some("feed_a_auth=private-token".into()),
+            ..Default::default()
+        };
+        assert!(opts_a.needs_dedicated_client());
+        let dedicated = super::build_client_for_feed_options(10, "none", &opts_a).unwrap();
+        let url_a = format!("http://{addr}/feed-a.xml");
+        super::conditional_get_with_options(&dedicated, &url_a, None, None, Some(&opts_a))
+            .await
+            .unwrap();
+        let req_a = rx.recv().await.unwrap().to_ascii_lowercase();
+        assert!(req_a.contains("cookie: feed_a_auth=private-token"));
+
+        // Feed B uses the shared client against the same host: must see neither
+        // Feed A's custom Cookie nor the `Set-Cookie: leaked=1` returned to Feed A.
+        let url_b = format!("http://{addr}/feed-b.xml");
+        let _guard = super::allow_test_loopback_addr(addr);
+        super::conditional_get(&shared, &url_b, None, None)
+            .await
+            .unwrap();
+        let req_b = rx.recv().await.unwrap().to_ascii_lowercase();
+        assert!(!req_b.contains("feed_a_auth"));
+        assert!(!req_b.contains("leaked=1"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn feed_http_options_direct_and_custom_local_proxy_routing() {
+        use crate::models::{FeedHttpFetchOptions, FeedProxyMode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (target_addr, mut target_rx, target_server) = spawn_header_echo_server(None).await;
+
+        // 1. Direct mode bypasses a broken global proxy and reaches 127.0.0.1 directly.
+        let direct_opts = FeedHttpFetchOptions {
+            proxy_mode: FeedProxyMode::Direct,
+            ..Default::default()
+        };
+        let direct_client =
+            super::build_client_for_feed_options(10, "http://127.0.0.1:1", &direct_opts).unwrap();
+        let url = format!("http://{target_addr}/direct.xml");
+        let fetched = super::conditional_get_with_options(
+            &direct_client,
+            &url,
+            None,
+            None,
+            Some(&direct_opts),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(fetched, super::Fetched::Body { .. }));
+        assert!(target_rx.recv().await.unwrap().contains("GET /direct.xml"));
+
+        // 2. Custom proxy mode routes requests to the local proxy listener.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (proxy_tx, mut proxy_rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = proxy_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = "<rss><channel><title>ViaProxy</title></channel></rss>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let custom_opts = FeedHttpFetchOptions {
+            proxy_mode: FeedProxyMode::Custom,
+            proxy_url: Some(format!("http://{proxy_addr}")),
+            ..Default::default()
+        };
+        let proxied_client =
+            super::build_client_for_feed_options(10, "none", &custom_opts).unwrap();
+        let proxied_url = format!("http://{target_addr}/via-proxy.xml");
+        let proxied_fetched = super::conditional_get_with_options(
+            &proxied_client,
+            &proxied_url,
+            None,
+            None,
+            Some(&custom_opts),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(proxied_fetched, super::Fetched::Body { .. }));
+        let proxy_req = proxy_rx.recv().await.unwrap();
+        assert!(proxy_req.contains(&proxied_url));
+
+        proxy_server.abort();
+        target_server.abort();
     }
 }

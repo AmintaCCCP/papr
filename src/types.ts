@@ -31,6 +31,22 @@ export type SourceType =
 
 export type FeedViewMode = "list" | "card" | "gallery";
 
+export type FeedProxyMode = "follow_global" | "direct" | "custom";
+
+export interface FeedHttpHeader {
+  name: string;
+  value: string;
+}
+
+export interface FeedHttpFetchOptions {
+  userAgent?: string | null;
+  cookie?: string | null;
+  headers?: FeedHttpHeader[];
+  proxyMode?: FeedProxyMode;
+  proxyUrl?: string | null;
+  ignoreHttpCache?: boolean;
+}
+
 /** Persisted configuration for a `custom_script` feed. */
 export interface CustomScriptConfig {
   scriptName: string;
@@ -398,6 +414,9 @@ export interface Feed {
   nextRetryAt?: string | null;
   /** Timestamp when this feed was auto-paused after repeated hard failures or HTTP 410. */
   autoPausedAt?: string | null;
+  /** Optional per-feed HTTP fetch overrides (User-Agent, Cookie, custom headers,
+   *  proxy mode/URL, and HTTP cache bypass). */
+  httpFetchOptions?: FeedHttpFetchOptions | null;
 }
 
 export interface FeedHealthCounts {

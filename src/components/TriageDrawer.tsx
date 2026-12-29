@@ -5,16 +5,26 @@
 // In-Scope 3). There is intentionally no extra confirm dialog.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
 import { isComposingKey } from "../lib/ime";
 import { hasActiveOverlay } from "../lib/overlay";
 import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
+import {
+  computeTriageFacets,
+  EMPTY_TRIAGE_FILTER,
+  filterTriageRows,
+  hasActiveTriageFilter,
+  runWithConcurrency,
+  type TriageDrawerFilterState,
+} from "../lib/triageDrawerFilter";
+import { getTriageDrawerFilterCopy } from "../lib/triageDrawerFilterI18n";
 import { useUi } from "../store";
 import { reportError, useToasts, withUndo } from "../toast";
 import type { ArticleQuery, ArticleSummary, TriageCounts } from "../types";
+import "./TriageDrawerFilter.css";
 
 interface Props {
   query: ArticleQuery;
@@ -31,14 +41,19 @@ export default function TriageDrawer({
   onOpenArticle,
   onRescued,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const ft = getTriageDrawerFilterCopy(i18n.language);
   const qc = useQueryClient();
   const [expanded, setExpanded] = useState(false);
   // The drawer pages rather than silently truncating at 100 rows.
   const [limit, setLimit] = useState(100);
+  const [filter, setFilter] =
+    useState<TriageDrawerFilterState>(EMPTY_TRIAGE_FILTER);
   // One in-flight dismiss at a time: a second undo toast would replace the
   // first while its committed timeout still fires.
   const [dismissing, setDismissing] = useState(false);
+  const batchRescuingRef = useRef(false);
+  const [batchRescuing, setBatchRescuing] = useState(false);
   // Guard double-click rescue: a ref catches same-tick repeats, state disables
   // the row button until the request settles.
   const rescuingRef = useRef<Set<number>>(new Set());
@@ -52,6 +67,19 @@ export default function TriageDrawer({
   });
 
   const rows = lowQuery.data ?? [];
+  const filterActive = hasActiveTriageFilter(filter);
+  const facets = useMemo(() => computeTriageFacets(rows), [rows]);
+  const filteredRows = useMemo(
+    () => filterTriageRows(rows, filter),
+    [rows, filter],
+  );
+
+  // Reset client-side filters when the backing list scope changes.
+  const queryScopeKey = JSON.stringify(query);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset filter only when scope changes
+  useEffect(() => {
+    setFilter(EMPTY_TRIAGE_FILTER);
+  }, [queryScopeKey, unreadOnly]);
 
   // `Alt+D` (or user override) and the command palette both toggle the drawer.
   useEffect(() => {
@@ -91,10 +119,19 @@ export default function TriageDrawer({
 
   const runDismiss = (ids: number[]) => {
     if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const previousRows = qc.getQueryData<ArticleSummary[]>(listKey);
+    const previousCounts = qc.getQueryData<TriageCounts>([
+      "triage-counts",
+      query,
+      unreadOnly,
+    ]);
     withUndo({
       text: t("triage.drawerDismissedUndo", { count: ids.length }),
       apply: () => {
-        qc.setQueryData<ArticleSummary[]>(listKey, []);
+        qc.setQueryData<ArticleSummary[]>(listKey, (old) =>
+          old ? old.filter((item) => !idSet.has(item.id)) : [],
+        );
         qc.setQueryData<TriageCounts>(
           ["triage-counts", query, unreadOnly],
           (old) =>
@@ -121,6 +158,15 @@ export default function TriageDrawer({
           });
       },
       revert: () => {
+        if (previousRows) {
+          qc.setQueryData<ArticleSummary[]>(listKey, previousRows);
+        }
+        if (previousCounts) {
+          qc.setQueryData<TriageCounts>(
+            ["triage-counts", query, unreadOnly],
+            previousCounts,
+          );
+        }
         void qc.invalidateQueries({ queryKey: ["triage-low"] });
         void qc.invalidateQueries({ queryKey: ["triage-counts"] });
       },
@@ -135,7 +181,8 @@ export default function TriageDrawer({
     setDismissing(true);
     try {
       if (expanded) {
-        runDismiss(rows.map((r) => r.id));
+        const targetRows = filterActive ? filteredRows : rows;
+        runDismiss(targetRows.map((r) => r.id));
         return;
       }
       const list = await api.triageListLowReview(
@@ -152,7 +199,7 @@ export default function TriageDrawer({
   };
 
   const rescue = async (article: ArticleSummary) => {
-    if (rescuingRef.current.has(article.id)) return;
+    if (rescuingRef.current.has(article.id) || batchRescuingRef.current) return;
     rescuingRef.current.add(article.id);
     setRescuingIds(new Set(rescuingRef.current));
     try {
@@ -194,6 +241,105 @@ export default function TriageDrawer({
     }
   };
 
+  const rescueFiltered = async () => {
+    if (
+      batchRescuingRef.current ||
+      !filterActive ||
+      filteredRows.length === 0
+    ) {
+      return;
+    }
+    const targets = filteredRows.filter((a) => !rescuingRef.current.has(a.id));
+    if (targets.length === 0) return;
+
+    batchRescuingRef.current = true;
+    setBatchRescuing(true);
+    for (const a of targets) rescuingRef.current.add(a.id);
+    setRescuingIds(new Set(rescuingRef.current));
+
+    try {
+      const settled = await runWithConcurrency(targets, 3, (article) =>
+        api.triageRescueArticle(article.id),
+      );
+      const succeededIds = new Set<number>();
+      const collectedTags = new Set<string>();
+      let firstError: unknown = null;
+      let failedCount = 0;
+
+      settled.forEach((res, idx) => {
+        if (res.status === "fulfilled") {
+          succeededIds.add(targets[idx].id);
+          for (const tag of res.value) {
+            if (tag) collectedTags.add(tag);
+          }
+        } else {
+          failedCount += 1;
+          if (firstError === null) firstError = res.reason;
+        }
+      });
+
+      if (succeededIds.size > 0) {
+        qc.setQueryData<ArticleSummary[]>(listKey, (old) =>
+          old ? old.filter((item) => !succeededIds.has(item.id)) : old,
+        );
+        void qc.invalidateQueries({ queryKey: ["triage-low"] });
+        void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+        void qc.invalidateQueries({ queryKey: ["articles"] });
+        onRescued(Array.from(collectedTags));
+      }
+
+      if (failedCount === 0) {
+        useToasts.getState().push({
+          text: ft.batchRescuedToast(succeededIds.size),
+          tone: "default",
+          priority: "high",
+          duration: 4500,
+        });
+      } else if (succeededIds.size > 0) {
+        useToasts.getState().push({
+          text: ft.batchRescuePartialError(succeededIds.size, failedCount),
+          tone: "error",
+          priority: "high",
+          duration: 6000,
+        });
+      } else if (firstError !== null) {
+        reportError(firstError);
+      }
+    } finally {
+      for (const a of targets) rescuingRef.current.delete(a.id);
+      setRescuingIds(new Set(rescuingRef.current));
+      batchRescuingRef.current = false;
+      setBatchRescuing(false);
+    }
+  };
+
+  const toggleFeedFilter = (feedId: number) => {
+    setFilter((prev) => ({
+      ...prev,
+      feedId: prev.feedId === feedId ? null : feedId,
+    }));
+  };
+
+  const toggleTagFilter = (tag: string) => {
+    setFilter((prev) => ({
+      ...prev,
+      tag: prev.tag === tag ? null : tag,
+    }));
+  };
+
+  const resetFilter = () => setFilter(EMPTY_TRIAGE_FILTER);
+
+  const dismissCount = expanded
+    ? filterActive
+      ? filteredRows.length
+      : rows.length
+    : lowCount;
+  const dismissLabel =
+    expanded && filterActive
+      ? ft.dismissFiltered(filteredRows.length)
+      : t("triage.drawerDismissAll", { count: dismissCount });
+  const visibleRows = filterActive ? filteredRows : rows;
+
   return (
     <div className={`triage-drawer ${expanded ? "expanded" : ""}`}>
       <div className="triage-drawer-head">
@@ -225,13 +371,9 @@ export default function TriageDrawer({
             type="button"
             className="triage-dismiss-btn"
             onClick={() => void dismiss()}
-            disabled={
-              dismissing || (expanded ? rows.length === 0 : lowCount === 0)
-            }
+            disabled={dismissing || batchRescuing || dismissCount === 0}
           >
-            {t("triage.drawerDismissAll", {
-              count: expanded ? rows.length : lowCount,
-            })}
+            {dismissLabel}
           </button>
           <button
             type="button"
@@ -244,6 +386,122 @@ export default function TriageDrawer({
       </div>
       {expanded && (
         <div className="triage-drawer-list">
+          {!lowQuery.isLoading && !lowQuery.isError && rows.length > 0 && (
+            <div className="triage-filter-bar">
+              <div className="triage-filter-top">
+                <div className="triage-filter-search">
+                  <input
+                    type="text"
+                    className="triage-filter-input"
+                    value={filter.query}
+                    aria-label={ft.searchAriaLabel}
+                    placeholder={ft.searchPlaceholder}
+                    onChange={(e) =>
+                      setFilter((prev) => ({ ...prev, query: e.target.value }))
+                    }
+                  />
+                  {filter.query.length > 0 && (
+                    <button
+                      type="button"
+                      className="triage-filter-clear"
+                      aria-label={ft.clearSearch}
+                      title={ft.clearSearch}
+                      onClick={() =>
+                        setFilter((prev) => ({ ...prev, query: "" }))
+                      }
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+                <div className="triage-filter-meta">
+                  {filterActive && (
+                    <span className="triage-filter-count">
+                      {ft.matchCount(filteredRows.length, rows.length)}
+                    </span>
+                  )}
+                  {lowCount > rows.length && (
+                    <span className="triage-filter-loaded-hint">
+                      {ft.loadedOnlyHint(rows.length, lowCount)}
+                    </span>
+                  )}
+                  {filterActive && (
+                    <button
+                      type="button"
+                      className="triage-filter-reset-btn"
+                      onClick={resetFilter}
+                    >
+                      {ft.resetFilter}
+                    </button>
+                  )}
+                  {filterActive && filteredRows.length > 0 && (
+                    <button
+                      type="button"
+                      className="triage-filter-batch-rescue"
+                      disabled={batchRescuing || dismissing}
+                      onClick={() => void rescueFiltered()}
+                    >
+                      {batchRescuing
+                        ? ft.batchRescuing
+                        : ft.batchRescue(filteredRows.length)}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {facets.feeds.length > 0 && (
+                <div className="triage-filter-chips-row">
+                  <span className="triage-filter-group-label">
+                    {ft.feedsLabel}
+                  </span>
+                  {facets.feeds.slice(0, 8).map((feed) => {
+                    const active = filter.feedId === feed.key;
+                    return (
+                      <button
+                        type="button"
+                        key={feed.key}
+                        className={`triage-filter-chip${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => toggleFeedFilter(feed.key)}
+                      >
+                        <span className="triage-filter-chip-label">
+                          {feed.label}
+                        </span>
+                        <span className="triage-filter-chip-count">
+                          {feed.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {facets.tags.length > 0 && (
+                <div className="triage-filter-chips-row">
+                  <span className="triage-filter-group-label">
+                    {ft.tagsLabel}
+                  </span>
+                  {facets.tags.slice(0, 10).map((tag) => {
+                    const active = filter.tag === tag.key;
+                    return (
+                      <button
+                        type="button"
+                        key={tag.key}
+                        className={`triage-filter-chip${active ? " active" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => toggleTagFilter(tag.key)}
+                      >
+                        <span className="triage-filter-chip-label">
+                          #{tag.label}
+                        </span>
+                        <span className="triage-filter-chip-count">
+                          {tag.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
           {lowQuery.isLoading && (
             <div className="triage-drawer-empty">{t("common.loading")}</div>
           )}
@@ -258,7 +516,23 @@ export default function TriageDrawer({
           {!lowQuery.isLoading && !lowQuery.isError && rows.length === 0 && (
             <div className="triage-drawer-empty">{t("triage.drawerEmpty")}</div>
           )}
-          {rows.map((a) => (
+          {!lowQuery.isLoading &&
+            !lowQuery.isError &&
+            rows.length > 0 &&
+            filterActive &&
+            filteredRows.length === 0 && (
+              <div className="triage-filter-empty">
+                <span>{ft.noMatches}</span>
+                <button
+                  type="button"
+                  className="triage-filter-reset-btn"
+                  onClick={resetFilter}
+                >
+                  {ft.clearFilters}
+                </button>
+              </div>
+            )}
+          {visibleRows.map((a) => (
             <div className="triage-drawer-row" key={a.id}>
               <span className="triage-drawer-score">
                 {a.triage?.finalScore != null
@@ -273,7 +547,14 @@ export default function TriageDrawer({
                 {a.title}
               </button>
               <span className="triage-drawer-meta">
-                <span className="triage-drawer-feed">{a.feedTitle}</span>
+                <button
+                  type="button"
+                  className="triage-drawer-feed triage-row-filter-btn"
+                  title={ft.filterByFeed(a.feedTitle)}
+                  onClick={() => toggleFeedFilter(a.feedId)}
+                >
+                  {a.feedTitle}
+                </button>
                 {a.triage?.reason && (
                   <span className="triage-drawer-reason">
                     {" "}
@@ -281,16 +562,22 @@ export default function TriageDrawer({
                   </span>
                 )}
                 {a.triage?.aiTags.map((tag) => (
-                  <span className="triage-tag" key={tag}>
+                  <button
+                    type="button"
+                    className="triage-tag triage-row-filter-btn"
+                    key={tag}
+                    title={ft.filterByTag(tag)}
+                    onClick={() => toggleTagFilter(tag)}
+                  >
                     #{tag}
-                  </span>
+                  </button>
                 ))}
               </span>
               <button
                 type="button"
                 className="triage-rescue-btn"
                 onClick={() => void rescue(a)}
-                disabled={rescuingIds.has(a.id)}
+                disabled={rescuingIds.has(a.id) || batchRescuing}
               >
                 {t("triage.rescueShort")}
               </button>
