@@ -18,6 +18,7 @@ export interface LocalTtsCopy {
   assetsHeading: string;
   runtimeLabel: string;
   runtimeDesc: string;
+  runtimeNotPublishedHint: (runtimeDir: string) => string;
   modelsLabel: string;
   modelsDesc: string;
   modelsCustomBadge: string;
@@ -103,6 +104,8 @@ const ZH_COPY: LocalTtsCopy = {
   assetsHeading: "按需资源管理",
   runtimeLabel: "NeuTTS 运行时（Sidecar）",
   runtimeDesc: "零遥测 CLI + libneutts + 22 个预设音色（约 11.5 MB）",
+  runtimeNotPublishedHint: (runtimeDir) =>
+    `未找到预编译的 NeuTTS 运行时发布（neutts-v1，HTTP 404）。请在 GitHub Actions 中手动触发「Build NeuTTS Sidecar (Zero Telemetry)」工作流以发布 neutts-v1，或在本地使用 -DNEUTTS_TELEMETRY_DEFAULT=-1 编译 neutts 并放入 ${runtimeDir || "运行时目录"}、自定义模型目录或系统 PATH。`,
   modelsLabel: "NeuTTS Mini 1 模型权重（CPU GGUF）",
   modelsDesc: "包含 backbone 与 decoder，下载后自动校验 SHA256SUMS",
   modelsCustomBadge: "使用本地目录",
@@ -202,6 +205,8 @@ const EN_COPY: LocalTtsCopy = {
   assetsHeading: "On-Demand Assets",
   runtimeLabel: "NeuTTS Runtime (Sidecar)",
   runtimeDesc: "Zero-telemetry CLI + libneutts + 22 preset voices (~11.5 MB)",
+  runtimeNotPublishedHint: (runtimeDir) =>
+    `Prebuilt NeuTTS runtime release (neutts-v1) was not found (HTTP 404). Trigger the "Build NeuTTS Sidecar (Zero Telemetry)" GitHub Actions workflow to publish neutts-v1, or build neutts locally with -DNEUTTS_TELEMETRY_DEFAULT=-1 and place it in ${runtimeDir || "the runtime directory"}, your custom model folder, or system PATH.`,
   modelsLabel: "NeuTTS Mini 1 Model Weights (CPU GGUF)",
   modelsDesc: "Backbone + decoder GGUF files verified against SHA256SUMS",
   modelsCustomBadge: "Custom Folder",
@@ -306,6 +311,8 @@ const JA_COPY: LocalTtsCopy = {
   runtimeLabel: "NeuTTS ランタイム（Sidecar）",
   runtimeDesc:
     "ゼロテレメトリ CLI + libneutts + 22 プリセット音声（約 11.5 MB）",
+  runtimeNotPublishedHint: (runtimeDir) =>
+    `ビルド済み NeuTTS ランタイムリリース（neutts-v1）が見つかりません（HTTP 404）。GitHub Actions で「Build NeuTTS Sidecar (Zero Telemetry)」ワークフローを実行して neutts-v1 を公開するか、-DNEUTTS_TELEMETRY_DEFAULT=-1 でローカルビルドした neutts を ${runtimeDir || "ランタイムフォルダ"}・カスタムモデルフォルダ・システム PATH に配置してください。`,
   modelsLabel: "NeuTTS Mini 1 モデル（CPU GGUF）",
   modelsDesc: "backbone + decoder（SHA256SUMS 検証付き）",
   modelsCustomBadge: "ローカルフォルダ使用中",

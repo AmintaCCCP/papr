@@ -26,6 +26,7 @@ import type {
   ArticleSummary,
   BudgetStatus,
   PodcastAsrCloudProvider,
+  PodcastAsrLocalEngine,
   PodcastAsrMode,
   SearchMode,
   TriageFilter,
@@ -296,6 +297,8 @@ export interface Prefs {
   podcastStudyTabsEnabled: boolean;
   /** Podcast audio transcription (ASR) mode: local on-device vs cloud. */
   podcastAsrMode: PodcastAsrMode;
+  /** Local podcast ASR engine (`qwen3` vs `tinyasr`). */
+  podcastAsrLocalEngine: PodcastAsrLocalEngine;
   /** Language hint for podcast audio transcription (`auto`, `zh`, `en`, `ja`, etc.). */
   podcastAsrLanguage: string;
   /** Selected cloud ASR provider preset when `podcastAsrMode === "cloud"`. */
@@ -767,6 +770,7 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "podcastDefaultTab",
   "podcastStudyTabsEnabled",
   "podcastAsrMode",
+  "podcastAsrLocalEngine",
   "podcastAsrLanguage",
   "podcastAsrCloudProvider",
   "characterShortcutsMode",
@@ -927,6 +931,11 @@ function loadPrefs(): Prefs {
       "pref.podcastAsrMode",
       ["local", "cloud"],
       "local",
+    ),
+    podcastAsrLocalEngine: ls.oneOf<PodcastAsrLocalEngine>(
+      "pref.podcastAsrLocalEngine",
+      ["qwen3", "tinyasr"],
+      "qwen3",
     ),
     podcastAsrLanguage: ls.get("pref.podcastAsrLanguage", "auto"),
     podcastAsrCloudProvider: ls.oneOf<PodcastAsrCloudProvider>(

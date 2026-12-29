@@ -1422,4 +1422,68 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("silero_vad.onnx"));
     }
+
+    #[tokio::test]
+    async fn download_tinyasr_pack_follows_cross_origin_302_redirect_and_gunzips() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let raw_payload = b"TINYASR-VAD-ONNX-REAL-REDIRECT-TEST-BYTES";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw_payload).unwrap();
+        let gz_bytes = encoder.finish().unwrap();
+
+        // CDN server (distinct port) serving the gzipped payload.
+        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn_listener.local_addr().unwrap().port();
+        let gz_clone = gz_bytes.clone();
+        let cdn_task = tokio::spawn(async move {
+            let (mut sock, _) = cdn_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_clone.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(&gz_clone).await.unwrap();
+        });
+
+        // HF hub server returning 302 Found -> CDN.
+        let hf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hf_port = hf_listener.local_addr().unwrap().port();
+        let hf_task = tokio::spawn(async move {
+            let (mut sock, _) = hf_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/cdn/silero_vad.onnx.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let client = build_tinyasr_download_client("none");
+        let cancel = CancelSignal::new();
+        let base_url = format!("http://127.0.0.1:{hf_port}/models");
+
+        let out_path = download_tinyasr_pack(
+            &client,
+            tmp.path(),
+            "vad",
+            Some(&base_url),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .expect("TinyASR pack 302 redirect download should succeed");
+
+        hf_task.await.unwrap();
+        cdn_task.await.unwrap();
+
+        assert_eq!(std::fs::read(&out_path).unwrap(), raw_payload);
+        assert!(has_vad_model(tmp.path()));
+    }
 }

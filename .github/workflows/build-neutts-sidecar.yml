@@ -12,9 +12,9 @@ on:
         default: "508ae30ef672c0c523365d1671fbbd29851ada4d"
         type: string
       release_tag:
-        description: "Optional GitHub release tag to publish sidecar archives (e.g. neutts-v1.0.0)"
+        description: "GitHub release tag to publish sidecar archives (default: neutts-v1)"
         required: false
-        default: ""
+        default: "neutts-v1"
         type: string
 
 permissions:
@@ -25,18 +25,107 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Decide whether the macOS arm64 leg should route to a local self-hosted Mac
+  # runner (controlled via LOCAL_RUNNER_ENABLED) or fall back to GitHub-hosted
+  # multi-pool racing (matching .github/workflows/build.yml).
+  resolve-macos-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      use_local: ${{ steps.resolve.outputs.use_local }}
+      local_runner_label: ${{ steps.resolve.outputs.local_runner_label }}
+    steps:
+      - name: Resolve local vs hosted macOS runner
+        id: resolve
+        env:
+          LOCAL_RUNNER_ENABLED: ${{ vars.LOCAL_RUNNER_ENABLED }}
+          LOCAL_RUNNER_LABEL: ${{ vars.LOCAL_RUNNER_LABEL }}
+          CHECK_TOKEN: ${{ secrets.LOCAL_RUNNER_CHECK_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          label="$(printf '%s' "${LOCAL_RUNNER_LABEL:-}" | tr '\r\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -z "$label" ]; then
+            label="local-mac-runner"
+          fi
+          echo "local_runner_label=$label" >> "$GITHUB_OUTPUT"
+
+          enabled="$(printf '%s' "${LOCAL_RUNNER_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ "$enabled" != "true" ]; then
+            echo "use_local=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "${CHECK_TOKEN:-}" ]; then
+            if runners_json=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${CHECK_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/actions/runners?per_page=100"); then
+              online_count=$(printf '%s' "$runners_json" | jq --arg label "$label" '
+                [(.runners // [])[]
+                 | select(.status == "online"
+                          and any((.labels // [])[]; .name == $label))]
+                | length
+              ' 2>/dev/null || echo 0)
+              if [ "$online_count" -gt 0 ]; then
+                echo "use_local=true" >> "$GITHUB_OUTPUT"
+                echo "::notice::Detected $online_count online local macOS runner(s) with label '$label'; routing macOS sidecar build to local Mac."
+              else
+                echo "use_local=false" >> "$GITHUB_OUTPUT"
+                echo "::notice::LOCAL_RUNNER_ENABLED=true, but no online self-hosted runner with label '$label' was detected; falling back to GitHub-hosted macOS runner pools."
+              fi
+            else
+              echo "use_local=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Failed to query self-hosted runners via LOCAL_RUNNER_CHECK_TOKEN; falling back to GitHub-hosted macOS runner pools."
+            fi
+          else
+            echo "use_local=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::LOCAL_RUNNER_ENABLED=true; routing macOS sidecar build to local Mac runner '$label'."
+          fi
+
+  select-macos-runner:
+    needs: [resolve-macos-runner]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      macos: ${{ steps.select.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select fastest available macOS runner pool
+        id: select
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          USE_LOCAL: ${{ needs.resolve-macos-runner.outputs.use_local }}
+          LOCAL_RUNNER_LABEL: ${{ needs.resolve-macos-runner.outputs.local_runner_label }}
+        run: |
+          set -euo pipefail
+          MACOS_TARGETS='[{"target":"macos-arm64","candidates":["macos-15","macos-26","xcode-27"],"archive_ext":"tar.gz","bin_name":"neutts","lib_glob":"libneutts*.dylib","cmake_extra":"-DCMAKE_OSX_ARCHITECTURES=arm64"}]'
+          python3 scripts/select-macos-runner.py \
+            --repo "$REPO" \
+            --targets "$MACOS_TARGETS" \
+            --request-prefix "neutts-sidecar-${RUN_ID}-${RUN_ATTEMPT}" \
+            --timeout-seconds 240 \
+            --output-name macos \
+            --use-local "${USE_LOCAL}" \
+            --local-runner-label "${LOCAL_RUNNER_LABEL}"
+
   build-sidecar:
     name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: macos-arm64
-            os: macos-14
-            archive_ext: tar.gz
-            bin_name: neutts
-            lib_glob: "libneutts*.dylib"
-            cmake_extra: "-DCMAKE_OSX_ARCHITECTURES=arm64"
           - target: linux-x64
             os: ubuntu-24.04
             archive_ext: tar.gz
@@ -48,10 +137,10 @@ jobs:
             archive_ext: zip
             bin_name: neutts.exe
             lib_glob: "*neutts*.dll"
-            cmake_extra: "-A x64"
+            cmake_extra: "-A x64 -T ClangCL"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    steps:
+    steps: &neutts-build-steps
       - name: Checkout Papr repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -67,6 +156,17 @@ jobs:
         run: |
           set -euo pipefail
           brew install cmake ninja
+
+      - name: Verify ClangCL toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v clang-cl >/dev/null 2>&1; then
+            clang-cl --version
+          else
+            echo "::notice::clang-cl not on default PATH; relying on Visual Studio -T ClangCL toolset"
+          fi
 
       - name: Clone neuphonic/neutts
         shell: bash
@@ -220,9 +320,21 @@ jobs:
           path: dist/neutts-sidecar-${{ matrix.target }}.${{ matrix.archive_ext }}
           if-no-files-found: error
 
+  build-sidecar-macos:
+    name: Build (${{ matrix.target }})
+    needs: [select-macos-runner]
+    if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps: *neutts-build-steps
+
   publish-sidecar:
     name: Publish sidecar archives & SHA256SUMS
-    needs: [build-sidecar]
+    needs: [build-sidecar, build-sidecar-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

@@ -191,7 +191,12 @@ export default function LocalTtsSettingsPanel({
       onReadyChange?.(nextStatus.ready);
       notifyTtsConfigChanged();
     } catch (err) {
-      setActionError(errorText(err));
+      const msg = errorText(err);
+      if (kind === "runtime" && /\b404\b/.test(msg)) {
+        setActionError(copy.runtimeNotPublishedHint(status.runtimeDir));
+      } else {
+        setActionError(msg);
+      }
     } finally {
       setActiveRun(null);
     }

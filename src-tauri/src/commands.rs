@@ -3645,15 +3645,18 @@ pub async fn get_podcast_audio_url(
     )))
 }
 
-/// Inspect local Qwen3-ASR 0.6B model & CrispASR binary install status.
+/// Inspect local ASR install status (Qwen3-ASR 0.6B + active local engine / TinyASR readiness).
 #[tauri::command]
 pub async fn get_podcast_asr_status(
     state: State<'_, AppState>,
 ) -> AppResult<papr_core::podcast_asr::PodcastAsrStatus> {
+    let cfg = state.db.read(papr_core::podcast_asr::load_asr_config).await;
     let models_dir = state.models_dir.clone();
-    tokio::task::spawn_blocking(move || papr_core::podcast_asr::inspect_asr_status(&models_dir))
-        .await
-        .map_err(|e| AppError::other(format!("asr status task: {e}")))
+    tokio::task::spawn_blocking(move || {
+        papr_core::podcast_asr::inspect_asr_status_for_config(&models_dir, &cfg)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("asr status task: {e}")))
 }
 
 /// Download the CrispASR binary and Qwen3-ASR 0.6B GGUF model on demand

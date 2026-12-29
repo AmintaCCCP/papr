@@ -87,7 +87,10 @@ pub async fn download_local_tts_runtime(
     on_event: Channel<LocalTtsProgressEvent>,
 ) -> AppResult<LocalTtsStatus> {
     let cancel = register_download_run(&run_id);
-    let http = state.http();
+    let http = state
+        .db
+        .read(local_tts::build_local_tts_download_client_from_settings)
+        .await;
     let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
 
@@ -144,7 +147,10 @@ pub async fn download_local_tts_models(
 ) -> AppResult<LocalTtsStatus> {
     let cancel = register_download_run(&run_id);
     let cfg = state.db.read(local_tts::load_local_tts_config).await;
-    let http = state.http();
+    let http = state
+        .db
+        .read(local_tts::build_local_tts_download_client_from_settings)
+        .await;
     let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
 
@@ -202,7 +208,10 @@ pub async fn download_local_tts_ja_dict(
 ) -> AppResult<LocalTtsStatus> {
     let cancel = register_download_run(&run_id);
     let cfg = state.db.read(local_tts::load_local_tts_config).await;
-    let http = state.http();
+    let http = state
+        .db
+        .read(local_tts::build_local_tts_download_client_from_settings)
+        .await;
     let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
 

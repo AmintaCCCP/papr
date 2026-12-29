@@ -841,6 +841,50 @@ pub fn platform_sidecar_archive_name() -> AppResult<&'static str> {
 
 // ─────────────────────────── Streaming Download & Extraction ───────────────────────────
 
+/// Connect timeout for local TTS asset downloads.
+const LOCAL_TTS_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Build a dedicated HTTP client for NeuTTS runtime, GGUF weight, and Japanese
+/// dictionary downloads:
+/// - Follows up to 10 HTTP redirects (`Policy::limited(10)`) so Hugging Face
+///   `resolve/<commit>/<file>` (`302 Found` -> Xet/LFS CDN) and GitHub Release
+///   downloads (`302 Found` -> `objects.githubusercontent.com`) succeed cleanly.
+///   `reqwest` automatically strips `Authorization` on cross-origin redirects
+///   while preserving it on same-origin redirects.
+/// - Disables transparent gzip/brotli decompression so `Content-Length` is exact
+///   and binary archives/GGUF streams are written verbatim.
+/// - Honors Papr's `net_proxy` setting (`"system"`, `"none"`, or proxy URL) with
+///   NO SSRF / loopback / LAN host restrictions so custom mirrors work freely.
+pub fn build_local_tts_download_client(proxy: &str) -> Client {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .no_gzip()
+        .no_brotli()
+        .connect_timeout(LOCAL_TTS_DOWNLOAD_CONNECT_TIMEOUT);
+    match proxy {
+        "system" | "" => {}
+        "none" => builder = builder.no_proxy(),
+        custom => {
+            if let Ok(p) = reqwest::Proxy::all(custom) {
+                builder = builder.proxy(p);
+            }
+        }
+    }
+    builder
+        .build()
+        .expect("failed to build local TTS download client")
+}
+
+/// Build the dedicated local TTS download client using the persisted `net_proxy` setting.
+pub fn build_local_tts_download_client_from_settings(conn: &Connection) -> Client {
+    let proxy = db::get_setting(conn, "net_proxy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+    build_local_tts_download_client(&proxy)
+}
+
 /// Sentinel error text returned when a local TTS download is cancelled.
 pub const LOCAL_TTS_CANCELLED_MSG: &str = "Local TTS download cancelled";
 
@@ -2079,5 +2123,269 @@ mod tests {
 
         let found = find_neutts_binary_in(managed.path(), Some(custom.path()));
         assert_eq!(found.as_deref(), Some(custom_bin.as_path()));
+    }
+
+    async fn read_http_request_head(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn extract_header(req_head: &str, name: &str) -> Option<String> {
+        let target = format!("{}:", name.to_ascii_lowercase());
+        for line in req_head.lines().skip(1) {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with(&target) {
+                return Some(line[target.len()..].trim().to_string());
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn download_local_tts_models_follows_cross_origin_302_and_strips_auth_on_cdn() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let backbone_bytes = b"FAKE-GGUF-BACKBONE-PAYLOAD-0123456789".to_vec();
+        let decoder_bytes = b"FAKE-GGUF-DECODER-PAYLOAD-9876543210".to_vec();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_backbone = tmp.path().join("tmp_backbone");
+        let tmp_decoder = tmp.path().join("tmp_decoder");
+        std::fs::write(&tmp_backbone, &backbone_bytes).unwrap();
+        std::fs::write(&tmp_decoder, &decoder_bytes).unwrap();
+        let backbone_sha = compute_file_sha256(&tmp_backbone).unwrap();
+        let decoder_sha = compute_file_sha256(&tmp_decoder).unwrap();
+        let sums_body = format!(
+            "{backbone_sha}  {NEUTTS_BACKBONE_FILE}\n{decoder_sha}  {NEUTTS_DECODER_FILE}\n"
+        );
+
+        // Server 2: distinct-origin CDN server (different port) simulating cas-bridge.xethub.hf.co.
+        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn_listener.local_addr().unwrap().port();
+        let cdn_auth_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cdn_auth_clone = Arc::clone(&cdn_auth_headers);
+        let b_bytes = backbone_bytes.clone();
+        let d_bytes = decoder_bytes.clone();
+        let cdn_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = cdn_listener.accept().await.unwrap();
+                let head = read_http_request_head(&mut sock).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = extract_header(&head, "authorization");
+                cdn_auth_clone.lock().unwrap().push(auth);
+                let body = if path.contains("backbone") {
+                    &b_bytes
+                } else {
+                    &d_bytes
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+        });
+
+        // Server 1: HF hub server returning 200 for SHA256SUMS and 302 Found -> CDN for GGUF files.
+        let hf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hf_port = hf_listener.local_addr().unwrap().port();
+        let hf_auth_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let hf_auth_clone = Arc::clone(&hf_auth_headers);
+        let hf_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = hf_listener.accept().await.unwrap();
+                let head = read_http_request_head(&mut sock).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = extract_header(&head, "authorization");
+                hf_auth_clone.lock().unwrap().push(auth);
+                if path.ends_with(NEUTTS_SHA256SUMS_FILE) {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sums_body.len(),
+                        sums_body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if path.ends_with(NEUTTS_BACKBONE_FILE) {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/cdn/backbone.gguf?sig=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/cdn/decoder.gguf?sig=def\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let client = build_local_tts_download_client("none");
+        let models_dir = tmp.path().join("models");
+        let cfg = LocalTtsConfig {
+            hf_token: "hf_test_secret_token_302".to_string(),
+            has_hf_token: true,
+            hf_endpoint: format!("http://127.0.0.1:{hf_port}"),
+            ..Default::default()
+        };
+        let cancel = CancelSignal::new();
+
+        download_local_tts_models(&client, &models_dir, &cfg, &cancel, |_, _, _, _| {})
+            .await
+            .expect("302 redirect download should succeed");
+
+        hf_task.await.unwrap();
+        cdn_task.await.unwrap();
+
+        // HF hub received Authorization on all 3 requests (SHA256SUMS + backbone + decoder).
+        let hf_auths = hf_auth_headers.lock().unwrap();
+        assert_eq!(hf_auths.len(), 3);
+        for auth in hf_auths.iter() {
+            assert_eq!(auth.as_deref(), Some("Bearer hf_test_secret_token_302"));
+        }
+
+        // Cross-origin CDN server MUST NOT receive Authorization header.
+        let cdn_auths = cdn_auth_headers.lock().unwrap();
+        assert_eq!(cdn_auths.len(), 2);
+        for auth in cdn_auths.iter() {
+            assert_eq!(
+                auth.as_deref(),
+                None,
+                "Authorization must be stripped on cross-origin redirect"
+            );
+        }
+
+        // Verify downloaded files on disk and SHA-256 match.
+        let dest_dir = neutts_default_models_dir(&models_dir);
+        assert_eq!(
+            std::fs::read(dest_dir.join(NEUTTS_BACKBONE_FILE)).unwrap(),
+            backbone_bytes
+        );
+        assert_eq!(
+            std::fs::read(dest_dir.join(NEUTTS_DECODER_FILE)).unwrap(),
+            decoder_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn download_file_streaming_preserves_auth_on_same_origin_redirect() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let auths_clone = Arc::clone(&auths);
+        let payload = b"SAME-ORIGIN-REDIRECT-OK";
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let head = read_http_request_head(&mut sock).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                auths_clone
+                    .lock()
+                    .unwrap()
+                    .push(extract_header(&head, "authorization"));
+                if path == "/first" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(payload).await.unwrap();
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out.bin");
+        let client = build_local_tts_download_client("none");
+        let cancel = CancelSignal::new();
+
+        download_file_streaming(
+            &client,
+            &format!("http://127.0.0.1:{port}/first"),
+            &dest,
+            Some("hf_same_origin_tok"),
+            &cancel,
+            "test",
+            |_, _, _, _| {},
+        )
+        .await
+        .expect("same-origin redirect should succeed");
+
+        server.await.unwrap();
+        let recorded = auths.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].as_deref(), Some("Bearer hf_same_origin_tok"));
+        assert_eq!(recorded[1].as_deref(), Some("Bearer hf_same_origin_tok"));
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    #[ignore = "live-network test against huggingface.co — run with --ignored --nocapture"]
+    async fn live_hf_302_download_via_local_tts_client() {
+        let url =
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz";
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("silero_vad.onnx.gz");
+        let client = build_local_tts_download_client("none");
+        let cancel = CancelSignal::new();
+
+        download_file_streaming(
+            &client,
+            url,
+            &dest,
+            None,
+            &cancel,
+            "live-hf-302",
+            |_, _, _, _| {},
+        )
+        .await
+        .expect("live HF 302 -> CDN 200 download should succeed");
+
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(
+            bytes.len() > 100_000,
+            "unexpectedly small download: {}",
+            bytes.len()
+        );
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "expected valid gzip header");
+        let digest = compute_file_sha256(&dest).unwrap();
+        println!(
+            "LIVE_HF_302_OK url={url} bytes={} sha256={digest}",
+            bytes.len()
+        );
     }
 }

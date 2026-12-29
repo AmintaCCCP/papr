@@ -33,7 +33,11 @@ import { dispatchOpenSettings } from "../lib/settingsNav";
 import { type AudioTrack, usePlayer } from "../player";
 import type { ReaderTranslationMode } from "../store";
 import { reportError, toast } from "../toast";
-import type { PodcastAsrProgressEvent, PodcastTranscriptCue } from "../types";
+import type {
+  PodcastAsrLocalEngine,
+  PodcastAsrProgressEvent,
+  PodcastTranscriptCue,
+} from "../types";
 import Icon from "./Icon";
 import PodcastSelectionBar from "./PodcastSelectionBar";
 
@@ -63,10 +67,14 @@ interface Props {
   loadingOfficialTranscript?: boolean;
   /** Error message from the most recent failed official transcript fetch. */
   officialTranscriptError?: string | null;
-  /** Active ASR engine label shown in the fallback state (e.g. Local · Qwen3-ASR 0.6B). */
+  /** Active ASR engine label shown in the fallback state (e.g. Local · TinyASR or Local · Qwen3-ASR 0.6B). */
   asrEngineLabel?: string;
-  /** True when Cloud ASR is active and missing a required API key / base URL. */
+  /** Active local ASR engine (`qwen3` | `tinyasr`) for stage labels and fallback copy. */
+  asrLocalEngine?: PodcastAsrLocalEngine;
+  /** True when the active ASR engine is missing required config or model packs. */
   asrNeedsConfig?: boolean;
+  /** Optional custom warning message when `asrNeedsConfig` is true. */
+  asrMissingConfigMessage?: string;
   /** True while audio transcription is currently running. */
   asrRunning?: boolean;
   /** Live stage/progress event emitted by the Rust ASR pipeline. */
@@ -233,7 +241,9 @@ export default function PodcastTranscriptView({
   loadingOfficialTranscript = false,
   officialTranscriptError = null,
   asrEngineLabel,
+  asrLocalEngine,
   asrNeedsConfig = false,
+  asrMissingConfigMessage,
   asrRunning = false,
   asrProgress = null,
   asrError = null,
@@ -562,7 +572,10 @@ export default function PodcastTranscriptView({
               <span>
                 {hasOfficialTranscript && !asrRunning
                   ? t("reader.podcastOfficialTranscript")
-                  : (asrEngineLabel ?? t("reader.podcastAsrEngineLocal"))}
+                  : (asrEngineLabel ??
+                    (asrLocalEngine === "tinyasr"
+                      ? t("reader.podcastAsrEngineLocalTinyAsr")
+                      : t("reader.podcastAsrEngineLocal")))}
               </span>
             </span>
           </div>
@@ -582,7 +595,12 @@ export default function PodcastTranscriptView({
             <div className="podcast-asr-progress-box" aria-live="polite">
               <div className="podcast-asr-progress-meta">
                 <span className="podcast-asr-stage">
-                  {t(asrStageLabelKey(asrProgress?.stage ?? "transcribing"))}
+                  {t(
+                    asrStageLabelKey(
+                      asrProgress?.stage ?? "transcribing",
+                      asrLocalEngine,
+                    ),
+                  )}
                 </span>
                 <span className="podcast-asr-stats">
                   {bytesSummary ? `${bytesSummary} · ` : ""}
@@ -640,7 +658,8 @@ export default function PodcastTranscriptView({
               )}
               {asrNeedsConfig && (
                 <p className="podcast-asr-warn">
-                  {t("reader.podcastAsrMissingConfig")}
+                  {asrMissingConfigMessage ??
+                    t("reader.podcastAsrMissingConfig")}
                 </p>
               )}
               {asrError && (
