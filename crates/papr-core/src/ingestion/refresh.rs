@@ -245,8 +245,39 @@ async fn fetch_one(
     url: &str,
     etag: Option<String>,
     last_modified: Option<String>,
+    http_options: Option<crate::models::FeedHttpFetchOptions>,
+    timeout_secs: u64,
+    global_proxy: &str,
 ) -> Outcome {
-    match fetch::conditional_get(client, url, etag.as_deref(), last_modified.as_deref()).await {
+    let fetch_result = if let Some(opts) = http_options.filter(|o| !o.is_empty()) {
+        if opts.needs_dedicated_client() {
+            match fetch::build_client_for_feed_options(timeout_secs, global_proxy, &opts) {
+                Ok(dedicated) => {
+                    fetch::conditional_get_with_options(
+                        &dedicated,
+                        url,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        Some(&opts),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            fetch::conditional_get_with_options(
+                client,
+                url,
+                etag.as_deref(),
+                last_modified.as_deref(),
+                Some(&opts),
+            )
+            .await
+        }
+    } else {
+        fetch::conditional_get(client, url, etag.as_deref(), last_modified.as_deref()).await
+    };
+    match fetch_result {
         Ok(fetch::Fetched::NotModified { permanent_redirect }) => {
             Outcome::NotModified { permanent_redirect }
         }
@@ -684,6 +715,9 @@ pub async fn refresh_core(
         rules,
         retention_due,
         maintenance_due,
+        mut feed_http_options,
+        net_timeout_sec,
+        net_proxy,
     ) = db
         .read(move |conn| -> AppResult<_> {
             // One read snapshot for the feed sets, settings and rules: readers
@@ -771,6 +805,12 @@ pub async fn refresh_core(
                 let last_run = db::setting_parsed::<i64>(conn, MAINTENANCE_LAST_RUN_KEY, 0);
                 now.saturating_sub(last_run) >= global_min.saturating_mul(60)
             };
+            let feed_http_options = db::load_feed_http_fetch_options_map(conn).unwrap_or_default();
+            let net_timeout_sec = db::setting_parsed::<u64>(conn, "net_timeout_sec", 30);
+            let net_proxy = db::get_setting(conn, "net_proxy")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "system".to_string());
             Ok((
                 feeds,
                 newsletters,
@@ -784,6 +824,9 @@ pub async fn refresh_core(
                 rules,
                 retention_due,
                 maintenance_due,
+                feed_http_options,
+                net_timeout_sec,
+                net_proxy,
             ))
         })
         .await?;
@@ -825,12 +868,24 @@ pub async fn refresh_core(
     // The feed URL travels back out alongside the outcome — `refine_source_type`
     // needs it for the Mastodon `/@user.rss` pattern check below.
     let mut set: JoinSet<(i64, String, Outcome)> = JoinSet::new();
+    let global_proxy: Arc<str> = Arc::from(net_proxy);
     for (id, url, etag, last_modified) in feeds {
         let client = client.clone();
         let sem = sem.clone();
+        let http_options = feed_http_options.remove(&id);
+        let global_proxy = global_proxy.clone();
         set.spawn(async move {
             let _permit = sem.acquire().await;
-            let outcome = fetch_one(&client, &url, etag, last_modified).await;
+            let outcome = fetch_one(
+                &client,
+                &url,
+                etag,
+                last_modified,
+                http_options,
+                net_timeout_sec,
+                &global_proxy,
+            )
+            .await;
             (id, url, outcome)
         });
     }

@@ -207,6 +207,7 @@ fn build_feed_response(
         last_error_class: None,
         next_retry_at: None,
         auto_paused_at: None,
+        http_fetch_options: None,
     }
 }
 
@@ -5006,8 +5007,122 @@ pub async fn export_a4_pdf(
 
 // ─────────────────────────── settings ───────────────────────────
 
+/// Reserved key prefix routed through `get_setting`/`set_setting` to read and
+/// persist per-feed HTTP fetch overrides directly on `feeds.http_fetch_options`
+/// without storing sensitive cookies/headers in the `settings` table.
+const FEED_HTTP_OPTIONS_KEY_PREFIX: &str = "feed_http_options:";
+
+fn parse_feed_http_options_key(key: &str) -> AppResult<Option<i64>> {
+    let Some(raw_id) = key.strip_prefix(FEED_HTTP_OPTIONS_KEY_PREFIX) else {
+        return Ok(None);
+    };
+    let id = raw_id
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| AppError::other("Invalid feed id for HTTP fetch options"))?;
+    Ok(Some(id))
+}
+
+/// Validate and normalize per-feed HTTP fetch overrides before saving.
+///
+/// Validates header names/values and proxy scheme (`http`, `https`, `socks5`,
+/// `socks5h`) without imposing any SSRF / private-network restrictions so
+/// loopback (`127.0.0.1`, `localhost`) and LAN endpoints remain accessible.
+/// Error messages never echo Cookie or header values.
+pub(crate) fn validate_and_normalize_http_fetch_options(
+    options: FeedHttpFetchOptions,
+) -> AppResult<Option<FeedHttpFetchOptions>> {
+    for header in &options.headers {
+        let name = header.name.trim();
+        let value = header.value.trim();
+        if name.is_empty() && value.is_empty() {
+            continue;
+        }
+        if name.is_empty() {
+            return Err(AppError::other("Custom HTTP header name cannot be empty"));
+        }
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(AppError::other(format!(
+                "Invalid custom HTTP header name: {name}"
+            )));
+        }
+        if reqwest::header::HeaderValue::from_str(value).is_err() {
+            return Err(AppError::other(format!(
+                "Invalid value for custom HTTP header: {name}"
+            )));
+        }
+    }
+
+    if let Some(ua) = options
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if reqwest::header::HeaderValue::from_str(ua).is_err() {
+            return Err(AppError::other("Invalid User-Agent header value"));
+        }
+    }
+
+    if let Some(cookie) = options
+        .cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if reqwest::header::HeaderValue::from_str(cookie).is_err() {
+            return Err(AppError::other("Invalid Cookie header value"));
+        }
+    }
+
+    if options.proxy_mode == FeedProxyMode::Custom {
+        let raw_proxy = options
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::other("Custom proxy URL is required"))?;
+        if fetch::parse_validated_proxy(raw_proxy).is_none() {
+            return Err(AppError::other(
+                "Invalid proxy URL (supported protocols: http://, https://, socks5://, socks5h://)",
+            ));
+        }
+    }
+
+    Ok(options.normalized())
+}
+
+/// Validate and persist per-feed HTTP fetch overrides, clearing `etag`,
+/// `last_modified`, and historical fetch errors on the feed.
+pub(crate) async fn save_feed_http_fetch_options(
+    state: &AppState,
+    id: i64,
+    options: Option<FeedHttpFetchOptions>,
+) -> AppResult<()> {
+    let normalized = match options {
+        Some(opts) => validate_and_normalize_http_fetch_options(opts)?,
+        None => None,
+    };
+    state
+        .db
+        .write(move |conn| db::set_feed_http_fetch_options(conn, id, normalized.as_ref()))
+        .await
+}
+
 #[tauri::command]
 pub async fn get_setting(state: State<'_, AppState>, key: String) -> AppResult<Option<String>> {
+    if let Some(feed_id) = parse_feed_http_options_key(&key)? {
+        let opts = state
+            .db
+            .read(move |conn| db::get_feed_http_fetch_options(conn, feed_id))
+            .await?;
+        return match opts {
+            Some(o) => Ok(Some(
+                serde_json::to_string(&o).map_err(|e| AppError::other(e.to_string()))?,
+            )),
+            None => Ok(None),
+        };
+    }
     state.db.read(move |conn| db::get_setting(conn, &key)).await
 }
 
@@ -5046,6 +5161,18 @@ pub async fn set_setting(
     key: String,
     value: String,
 ) -> AppResult<()> {
+    if let Some(feed_id) = parse_feed_http_options_key(&key)? {
+        let trimmed = value.trim();
+        let parsed: Option<FeedHttpFetchOptions> =
+            if trimmed.is_empty() || trimmed == "null" {
+                None
+            } else {
+                Some(serde_json::from_str(trimmed).map_err(|e| {
+                    AppError::other(format!("Invalid HTTP fetch options JSON: {e}"))
+                })?)
+            };
+        return save_feed_http_fetch_options(state.inner(), feed_id, parsed).await;
+    }
     let embedding_model_changed = matches!(
         key.as_str(),
         crate::embeddings::SETTING_ENGINE
@@ -12389,5 +12516,76 @@ mod tests {
         );
         assert!(normalize_clip_url("file:///etc/passwd").is_err());
         assert!(normalize_clip_url("   ").is_err());
+    }
+
+    #[test]
+    fn validate_http_fetch_options_checks_headers_and_proxy_protocols() {
+        // Local loopback & LAN proxies with http/https/socks5/socks5h are all allowed.
+        for proxy in [
+            "http://127.0.0.1:7890",
+            "https://localhost:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://192.168.1.10:1080",
+        ] {
+            let opts = FeedHttpFetchOptions {
+                user_agent: Some("CustomUA/1.0".into()),
+                cookie: Some("sid=super-secret-value".into()),
+                headers: vec![FeedHttpHeader {
+                    name: "Authorization".into(),
+                    value: "Bearer secret-abc".into(),
+                }],
+                proxy_mode: FeedProxyMode::Custom,
+                proxy_url: Some(proxy.into()),
+                ignore_http_cache: true,
+            };
+            let normalized = validate_and_normalize_http_fetch_options(opts)
+                .unwrap()
+                .expect("non-empty normalized options");
+            assert_eq!(normalized.proxy_url.as_deref(), Some(proxy));
+        }
+
+        // Unsupported proxy scheme is rejected.
+        let bad_proxy = FeedHttpFetchOptions {
+            proxy_mode: FeedProxyMode::Custom,
+            proxy_url: Some("ftp://127.0.0.1:21".into()),
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_http_fetch_options(bad_proxy).is_err());
+
+        // Missing custom proxy URL is rejected.
+        let missing_proxy = FeedHttpFetchOptions {
+            proxy_mode: FeedProxyMode::Custom,
+            proxy_url: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_http_fetch_options(missing_proxy).is_err());
+
+        // Empty header name with non-empty value is rejected.
+        let empty_header_name = FeedHttpFetchOptions {
+            headers: vec![FeedHttpHeader {
+                name: "  ".into(),
+                value: "secret".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_http_fetch_options(empty_header_name).is_err());
+
+        // Invalid header name characters are rejected.
+        let bad_header_name = FeedHttpFetchOptions {
+            headers: vec![FeedHttpHeader {
+                name: "Bad Header Name".into(),
+                value: "val".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_http_fetch_options(bad_header_name).is_err());
+
+        // Control characters in cookie / header value are rejected without leaking the secret.
+        let bad_cookie = FeedHttpFetchOptions {
+            cookie: Some("secret_token\r\nInjected: 1".into()),
+            ..Default::default()
+        };
+        let err = validate_and_normalize_http_fetch_options(bad_cookie).unwrap_err();
+        assert!(!err.to_string().contains("secret_token"));
     }
 }
