@@ -89,6 +89,7 @@ mod platform_auth;
 mod scheduler;
 mod server_lifecycle;
 mod state;
+mod tinyasr_commands;
 mod translate;
 mod tray;
 mod triage_criteria_commands;
@@ -546,6 +547,10 @@ pub fn run() {
             commands::save_podcast_asr_config,
             commands::transcribe_podcast_audio,
             commands::cancel_podcast_asr,
+            tinyasr_commands::get_tinyasr_status,
+            tinyasr_commands::download_tinyasr_pack,
+            tinyasr_commands::delete_tinyasr_pack,
+            tinyasr_commands::download_tinyasr_binary,
             commands::fetch_image,
             commands::copy_image,
             commands::save_image,
