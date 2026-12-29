@@ -3,8 +3,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
 import { reportError } from "../toast";
 import type { HighlightWithArticle } from "../types";
@@ -98,6 +100,8 @@ export interface WikiCompileDialogProps {
   onToast: (msg: string) => void;
 }
 
+type PendingGuardAction = "close" | "switchVault" | null;
+
 const DEFAULT_DOMAINS = [
   "systems",
   "design",
@@ -154,11 +158,12 @@ function withUniqueKeys<T>(
 
 function toSourceHighlights(
   highlights: HighlightWithArticle[],
+  untitledArticleLabel: string,
 ): WikiSourceHighlightInput[] {
   return highlights.map((h) => ({
     highlightId: h.id,
     articleId: h.articleId,
-    articleTitle: h.articleTitle || "未命名文章",
+    articleTitle: h.articleTitle || untitledArticleLabel,
     articleUrl: h.articleUrl ?? null,
     feedTitle: h.feedTitle || "",
     quote: h.quote,
@@ -167,17 +172,34 @@ function toSourceHighlights(
   }));
 }
 
+function formatSavedTime(raw: string | null | undefined, locale: string) {
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return null;
+  try {
+    return parsed.toLocaleString(locale, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return parsed.toISOString().slice(0, 16).replace("T", " ");
+  }
+}
+
 export default function WikiCompileDialog({
   highlights,
   initialVaultPath,
   onClose,
   onToast,
 }: WikiCompileDialogProps) {
+  const { t, i18n } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   useFocusTrap(dialogRef);
-  const backdropProps = useBackdropClose(onClose);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -197,68 +219,117 @@ export default function WikiCompileDialog({
     null,
   );
   const [tagDraft, setTagDraft] = useState("");
+  const [isDirty, setIsDirty] = useState(false);
+  const [pendingGuard, setPendingGuard] = useState<PendingGuardAction>(null);
 
   const [compiling, setCompiling] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [approving, setApproving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [scanNonce, setScanNonce] = useState(0);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
-  useEffect(() => registerOverlayEscape(onClose), [onClose]);
+  const isBusy = compiling || savingDraft || approving;
+  const hasUnsavedChanges =
+    batch !== null && (isDirty || tagDraft.trim().length > 0);
 
-  // Scan existing vault pages & check `.drafts/` for interruption recovery
-  // whenever the target vault directory changes.
+  const handleRequestClose = useCallback(() => {
+    if (isBusy) return;
+    if (hasUnsavedChanges) {
+      setPendingGuard("close");
+      return;
+    }
+    onClose();
+  }, [isBusy, hasUnsavedChanges, onClose]);
+
+  const handleEscape = useCallback(() => {
+    if (isBusy) return;
+    if (pendingGuard !== null) {
+      setPendingGuard(null);
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setPendingGuard("close");
+      return;
+    }
+    onClose();
+  }, [isBusy, pendingGuard, hasUnsavedChanges, onClose]);
+
+  const backdropProps = useBackdropClose(handleRequestClose);
+  useEffect(() => registerOverlayEscape(handleEscape), [handleEscape]);
+
+  // Scan existing vault pages & check saved drafts for interruption recovery
+  // whenever the target vault directory changes or user retries.
   useEffect(() => {
+    void scanNonce;
     if (!vaultPath) {
       setExistingPages([]);
       setSavedBatches([]);
+      setScanError(null);
       return;
     }
     let cancelled = false;
     setDismissedRecovery(false);
+    setScanError(null);
     void Promise.allSettled([
       invoke<WikiExistingPage[]>("wiki_scan_vault", { vaultPath }),
       invoke<WikiDraftBatch[]>("wiki_list_drafts", { vaultPath }),
     ]).then(([pagesRes, draftsRes]) => {
       if (cancelled) return;
+      const errors: string[] = [];
       if (pagesRes.status === "fulfilled") {
         setExistingPages(pagesRes.value ?? []);
       } else {
         setExistingPages([]);
+        errors.push(errorText(pagesRes.reason));
       }
       if (draftsRes.status === "fulfilled") {
         setSavedBatches(draftsRes.value ?? []);
       } else {
         setSavedBatches([]);
+        errors.push(errorText(draftsRes.reason));
       }
+      setScanError(errors.length > 0 ? errors.join(" / ") : null);
     });
     return () => {
       cancelled = true;
     };
-  }, [vaultPath]);
+  }, [vaultPath, scanNonce]);
 
   const activeDraft = batch?.drafts[activeIndex] ?? null;
 
   // Fetch live merge/overwrite diff summary for the currently viewed draft.
   useEffect(() => {
+    void previewNonce;
     if (!vaultPath || !activeDraft) {
       setMergePreview(null);
+      setPreviewError(null);
       return;
     }
     let cancelled = false;
+    setPreviewError(null);
     void invoke<WikiMergePreview>("wiki_preview_merge", {
       vaultPath,
       draft: activeDraft,
     })
       .then((res) => {
-        if (!cancelled) setMergePreview(res);
+        if (!cancelled) {
+          setMergePreview(res);
+          setPreviewError(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setMergePreview(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setMergePreview(null);
+          setPreviewError(errorText(err));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [vaultPath, activeDraft]);
+  }, [vaultPath, activeDraft, previewNonce]);
 
   const domainOptions = useMemo(() => {
     const set = new Set<string>(DEFAULT_DOMAINS);
@@ -288,6 +359,7 @@ export default function WikiCompileDialog({
         );
         return { ...prev, drafts: nextDrafts };
       });
+      setIsDirty(true);
     },
     [activeIndex],
   );
@@ -320,7 +392,7 @@ export default function WikiCompileDialog({
     }
   };
 
-  const handlePickVaultFolder = async () => {
+  const executePickVaultFolder = async () => {
     setErrorMsg(null);
     try {
       const picked = await invoke<string | null>("wiki_pick_vault_folder");
@@ -331,47 +403,61 @@ export default function WikiCompileDialog({
         setBatch(null);
         setActiveIndex(0);
         setMergePreview(null);
+        setPreviewError(null);
         setTagDraft("");
+        setIsDirty(false);
+        setPendingGuard(null);
         setErrorMsg(null);
       }
     } catch (err) {
-      if (mountedRef.current) reportError(err);
+      if (mountedRef.current) {
+        setErrorMsg(errorText(err));
+        reportError(err);
+      }
     }
+  };
+
+  const handleRequestPickVaultFolder = () => {
+    if (isBusy) return;
+    if (hasUnsavedChanges) {
+      setPendingGuard("switchVault");
+      return;
+    }
+    void executePickVaultFolder();
   };
 
   const handleStartCompile = async () => {
     if (!vaultPath) {
-      setErrorMsg("请先选择本地 Obsidian / Markdown Vault 目录。");
+      setErrorMsg(t("wikiCompile.selectVaultFirst"));
       return;
     }
     if (highlights.length === 0) {
-      setErrorMsg("当前没有可编译的高亮或批注。");
+      setErrorMsg(t("wikiCompile.noHighlightsError"));
       return;
     }
     setCompiling(true);
     setErrorMsg(null);
+    setPendingGuard(null);
     try {
       const compiled = await invoke<WikiDraftBatch>("wiki_compile_highlights", {
         vaultPath,
-        highlights: toSourceHighlights(highlights),
+        highlights: toSourceHighlights(
+          highlights,
+          t("wikiCompile.untitledArticle"),
+        ),
       });
       if (!mountedRef.current) return;
       setBatch(compiled);
       setActiveIndex(0);
       setTagDraft("");
+      setIsDirty(false);
       setSavedBatches((prev) => [
         compiled,
         ...prev.filter((b) => b.batchId !== compiled.batchId),
       ]);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg =
-        err instanceof Error
-          ? err.message
-          : typeof err === "object" && err !== null && "detail" in err
-            ? String((err as { detail?: unknown }).detail ?? "编译失败")
-            : String(err);
-      setErrorMsg(msg);
+      setErrorMsg(errorText(err));
       reportError(err);
     } finally {
       if (mountedRef.current) setCompiling(false);
@@ -382,8 +468,10 @@ export default function WikiCompileDialog({
     setBatch(saved);
     setActiveIndex(0);
     setTagDraft("");
+    setIsDirty(false);
+    setPendingGuard(null);
     setErrorMsg(null);
-    onToast(`已恢复草稿批次（共 ${saved.drafts.length} 篇）`);
+    onToast(t("wikiCompile.restoredToast", { count: saved.drafts.length }));
   };
 
   const handleTitleChange = (newTitle: string) => {
@@ -480,7 +568,7 @@ export default function WikiCompileDialog({
   const handleRemoveTag = (tag: string) => {
     updateActiveDraft((draft) => ({
       ...draft,
-      tags: draft.tags.filter((t) => t !== tag),
+      tags: draft.tags.filter((tItem) => tItem !== tag),
     }));
   };
 
@@ -496,8 +584,8 @@ export default function WikiCompileDialog({
     return { ...currentBatch, vaultPath, drafts: nextDrafts };
   };
 
-  const handleSaveDraft = async () => {
-    if (!vaultPath || !batch || savingDraft) return;
+  const handleSaveDraft = async (): Promise<boolean> => {
+    if (!vaultPath || !batch || savingDraft) return false;
     const payloadBatch = buildBatchWithPendingTag(batch);
     if (tagDraft.trim()) {
       setBatch(payloadBatch);
@@ -510,17 +598,47 @@ export default function WikiCompileDialog({
         vaultPath,
         batch: payloadBatch,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       setBatch(saved);
+      setIsDirty(false);
       setSavedBatches((prev) => [
         saved,
         ...prev.filter((b) => b.batchId !== saved.batchId),
       ]);
-      onToast("草稿已暂存至 .drafts，下次打开可继续审批");
+      onToast(t("wikiCompile.savedDraftToast"));
+      return true;
     } catch (err) {
-      if (mountedRef.current) reportError(err);
+      if (mountedRef.current) {
+        setErrorMsg(errorText(err));
+        reportError(err);
+      }
+      return false;
     } finally {
       if (mountedRef.current) setSavingDraft(false);
+    }
+  };
+
+  const handleGuardSaveAndContinue = async () => {
+    const action = pendingGuard;
+    const ok = await handleSaveDraft();
+    if (!ok || !mountedRef.current) return;
+    setPendingGuard(null);
+    if (action === "close") {
+      onClose();
+    } else if (action === "switchVault") {
+      void executePickVaultFolder();
+    }
+  };
+
+  const handleGuardDiscard = () => {
+    const action = pendingGuard;
+    setPendingGuard(null);
+    if (action === "close") {
+      setIsDirty(false);
+      setTagDraft("");
+      onClose();
+    } else if (action === "switchVault") {
+      void executePickVaultFolder();
     }
   };
 
@@ -533,29 +651,32 @@ export default function WikiCompileDialog({
     }
     setApproving(true);
     setErrorMsg(null);
+    setPendingGuard(null);
     try {
       const res = await invoke<WikiWriteResult>("wiki_approve_batch", {
         vaultPath,
         batch: payloadBatch,
       });
       if (!mountedRef.current) return;
-      const backupNote =
-        res.backupPaths.length > 0
-          ? `（已备份 ${res.backupPaths.length} 份原文）`
-          : "";
-      onToast(
-        `已写入 ${res.writtenPaths.length} 篇 Wiki 页面并同步 index.md${backupNote}`,
-      );
+      setIsDirty(false);
+      if (res.backupPaths.length > 0) {
+        onToast(
+          t("wikiCompile.writtenToastWithBackups", {
+            count: res.writtenPaths.length,
+            backups: res.backupPaths.length,
+          }),
+        );
+      } else {
+        onToast(
+          t("wikiCompile.writtenToast", {
+            count: res.writtenPaths.length,
+          }),
+        );
+      }
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg =
-        err instanceof Error
-          ? err.message
-          : typeof err === "object" && err !== null && "detail" in err
-            ? String((err as { detail?: unknown }).detail ?? "写入 Vault 失败")
-            : String(err);
-      setErrorMsg(msg);
+      setErrorMsg(errorText(err));
       reportError(err);
     } finally {
       if (mountedRef.current) setApproving(false);
@@ -570,6 +691,13 @@ export default function WikiCompileDialog({
     !batch && !dismissedRecovery && savedBatches.length > 0
       ? savedBatches[0]
       : null;
+
+  const latestSavedTime = latestRecoverable
+    ? formatSavedTime(
+        latestRecoverable.updatedAt || latestRecoverable.createdAt,
+        i18n.language,
+      )
+    : null;
 
   return (
     <div
@@ -589,31 +717,40 @@ export default function WikiCompileDialog({
         <header className="wiki-compile-header">
           <div>
             <h2 id="wiki-compile-dialog-title" className="wiki-compile-title">
-              编译高亮到知识库
+              {t("wikiCompile.dialogTitle")}
             </h2>
             <div className="wiki-compile-subtitle-row">
               <span className="wiki-compile-meta-mono">
                 {batch
-                  ? `已选 ${batch.sourceHighlightCount} 条跨文章高亮`
-                  : `已选 ${highlights.length} 条高亮（${uniqueArticleCount} 篇文章）`}
-                {" · 目标目录 "}
-                {vaultPath || "未选择本地 Vault"}
+                  ? t("wikiCompile.subtitleBatch", {
+                      count: batch.sourceHighlightCount,
+                    })
+                  : t("wikiCompile.subtitleSelection", {
+                      count: highlights.length,
+                      articles: uniqueArticleCount,
+                    })}
+                {" · "}
+                {t("wikiCompile.subtitleTarget")}{" "}
+                {vaultPath || t("wikiCompile.noVaultSelected")}
               </span>
               <button
                 type="button"
                 className="wiki-compile-link-btn"
-                onClick={() => void handlePickVaultFolder()}
-                disabled={compiling || approving}
+                onClick={handleRequestPickVaultFolder}
+                disabled={isBusy}
               >
-                {vaultPath ? "更换目录" : "选择目录"}
+                {vaultPath
+                  ? t("wikiCompile.changeFolder")
+                  : t("wikiCompile.chooseFolder")}
               </button>
             </div>
           </div>
           <button
             type="button"
             className="wiki-compile-close-btn"
-            aria-label="关闭"
-            onClick={onClose}
+            aria-label={t("wikiCompile.closeLabel")}
+            disabled={isBusy}
+            onClick={handleRequestClose}
           >
             <Icon name="x" size={16} />
           </button>
@@ -624,12 +761,14 @@ export default function WikiCompileDialog({
           <div
             className="wiki-compile-tabs"
             role="tablist"
-            aria-label="已编译草稿列表"
+            aria-label={t("wikiCompile.draftListLabel")}
           >
             {batch.drafts.map((draft, idx) => {
               const isActive = idx === activeIndex;
               const modeLabel =
-                draft.mode === "merge" ? "合并已有页面" : "新建页面";
+                draft.mode === "merge"
+                  ? t("wikiCompile.modeMergeShort")
+                  : t("wikiCompile.modeCreateShort");
               return (
                 <button
                   key={draft.id}
@@ -651,11 +790,52 @@ export default function WikiCompileDialog({
                     aria-hidden="true"
                   />
                   <span>
-                    {draft.title || "未命名主题"} ({modeLabel})
+                    {draft.title || t("wikiCompile.untitledTopic")} ({modeLabel}
+                    )
                   </span>
                 </button>
               );
             })}
+          </div>
+        )}
+
+        {pendingGuard && (
+          <div className="wiki-compile-error-slot">
+            <div className="wiki-compile-banner confirm" role="alert">
+              <div className="wiki-compile-banner-text">
+                <span>
+                  {pendingGuard === "close"
+                    ? t("wikiCompile.unsavedTitleClose")
+                    : t("wikiCompile.unsavedTitleSwitch")}
+                </span>
+              </div>
+              <div className="wiki-compile-banner-actions">
+                <button
+                  type="button"
+                  className="wiki-compile-btn ghost"
+                  disabled={isBusy}
+                  onClick={() => setPendingGuard(null)}
+                >
+                  {t("wikiCompile.unsavedCancel")}
+                </button>
+                <button
+                  type="button"
+                  className="wiki-compile-btn secondary"
+                  disabled={isBusy}
+                  onClick={() => void handleGuardSaveAndContinue()}
+                >
+                  {t("wikiCompile.unsavedSaveAndContinue")}
+                </button>
+                <button
+                  type="button"
+                  className="wiki-compile-btn primary"
+                  disabled={isBusy}
+                  onClick={handleGuardDiscard}
+                >
+                  {t("wikiCompile.unsavedDiscard")}
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
@@ -667,34 +847,59 @@ export default function WikiCompileDialog({
           </div>
         )}
 
+        {scanError && (
+          <div className="wiki-compile-error-slot">
+            <div className="wiki-compile-banner error" role="alert">
+              <span>
+                {t("wikiCompile.scanErrorPrefix", { error: scanError })}
+              </span>
+              <div className="wiki-compile-banner-actions">
+                <button
+                  type="button"
+                  className="wiki-compile-btn secondary"
+                  disabled={isBusy}
+                  onClick={() => setScanNonce((n) => n + 1)}
+                >
+                  {t("wikiCompile.retry")}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 3. Main Scrollable Content Area */}
         <div className="wiki-compile-body">
           {latestRecoverable && (
             <div className="wiki-compile-banner recovery">
               <div className="wiki-compile-banner-text">
                 <span>
-                  检测到 `.drafts/` 中有 {savedBatches.length}{" "}
-                  份未提交的草稿批次（含 {latestRecoverable.drafts.length}{" "}
-                  篇主题草稿）
+                  {t("wikiCompile.recoveryTitle", {
+                    batches: savedBatches.length,
+                    drafts: latestRecoverable.drafts.length,
+                  })}
                 </span>
                 <span className="wiki-compile-banner-sub">
-                  最近暂存：{latestRecoverable.batchId}
+                  {latestSavedTime
+                    ? t("wikiCompile.recoverySub", { time: latestSavedTime })
+                    : t("wikiCompile.recoverySubUnknown")}
                 </span>
               </div>
               <div className="wiki-compile-banner-actions">
                 <button
                   type="button"
                   className="wiki-compile-btn secondary"
+                  disabled={isBusy}
                   onClick={() => handleRestoreBatch(latestRecoverable)}
                 >
-                  恢复上次草稿
+                  {t("wikiCompile.restoreLastDraft")}
                 </button>
                 <button
                   type="button"
                   className="wiki-compile-btn ghost"
+                  disabled={isBusy}
                   onClick={() => setDismissedRecovery(true)}
                 >
-                  忽略
+                  {t("wikiCompile.dismissRecovery")}
                 </button>
               </div>
             </div>
@@ -704,37 +909,63 @@ export default function WikiCompileDialog({
             <div className="wiki-compile-stage">
               <h3 className="wiki-compile-stage-title">
                 {compiling
-                  ? "正在聚类高亮并执行逐字原话核验…"
-                  : "从跨文章划线与批注编译结构化专题 Wiki"}
+                  ? t("wikiCompile.stageTitleCompiling")
+                  : t("wikiCompile.stageTitleReady")}
               </h3>
               <p className="wiki-compile-stage-desc">
                 {compiling
-                  ? "模型仅基于你选中的划线与批注生成原子概念草稿，程序级逐字引文守卫将自动拦截任何非原文幻觉引文。"
-                  : "所有草稿会先暂存于 Vault 的 .drafts/ 目录，经你逐份核对、编辑元数据并确认后才写入 wiki/、index.md 与 meta/sources.json。"}
+                  ? t("wikiCompile.stageDescCompiling")
+                  : t("wikiCompile.stageDescReady")}
               </p>
               <div className="wiki-compile-stage-actions">
                 {!vaultPath && (
                   <button
                     type="button"
                     className="wiki-compile-btn secondary"
-                    onClick={() => void handlePickVaultFolder()}
-                    disabled={compiling}
+                    onClick={handleRequestPickVaultFolder}
+                    disabled={isBusy}
                   >
                     <Icon name="folder" size={14} />
-                    <span>选择本地 Vault 目录</span>
+                    <span>{t("wikiCompile.chooseVaultButton")}</span>
                   </button>
                 )}
                 <button
                   type="button"
                   className="wiki-compile-btn primary"
                   onClick={() => void handleStartCompile()}
-                  disabled={compiling || !vaultPath || highlights.length === 0}
+                  disabled={isBusy || !vaultPath || highlights.length === 0}
                 >
                   <Icon name="sparkle" size={14} />
                   <span>
                     {compiling
-                      ? "编译中…"
-                      : `开始编译 (${highlights.length} 条高亮)`}
+                      ? t("wikiCompile.compilingButton")
+                      : t("wikiCompile.startCompileButton", {
+                          count: highlights.length,
+                        })}
+                  </span>
+                </button>
+              </div>
+            </div>
+          ) : batch.drafts.length === 0 ? (
+            <div className="wiki-compile-stage">
+              <h3 className="wiki-compile-stage-title">
+                {t("wikiCompile.emptyDraftsTitle")}
+              </h3>
+              <p className="wiki-compile-stage-desc">
+                {t("wikiCompile.emptyDraftsDesc")}
+              </p>
+              <div className="wiki-compile-stage-actions">
+                <button
+                  type="button"
+                  className="wiki-compile-btn primary"
+                  onClick={() => void handleStartCompile()}
+                  disabled={isBusy || !vaultPath || highlights.length === 0}
+                >
+                  <Icon name="sparkle" size={14} />
+                  <span>
+                    {compiling
+                      ? t("wikiCompile.compilingButton")
+                      : t("wikiCompile.recompileButton")}
                   </span>
                 </button>
               </div>
@@ -755,7 +986,7 @@ export default function WikiCompileDialog({
                         htmlFor="wiki-draft-title"
                         className="wiki-compile-field-label"
                       >
-                        标题
+                        {t("wikiCompile.fieldTitle")}
                       </label>
                       <input
                         id="wiki-draft-title"
@@ -770,7 +1001,7 @@ export default function WikiCompileDialog({
                         htmlFor="wiki-draft-path"
                         className="wiki-compile-field-label"
                       >
-                        路径
+                        {t("wikiCompile.fieldPath")}
                       </label>
                       <input
                         id="wiki-draft-path"
@@ -785,7 +1016,7 @@ export default function WikiCompileDialog({
                         htmlFor="wiki-draft-domain"
                         className="wiki-compile-field-label"
                       >
-                        领域
+                        {t("wikiCompile.fieldDomain")}
                       </label>
                       <select
                         id="wiki-draft-domain"
@@ -804,14 +1035,18 @@ export default function WikiCompileDialog({
 
                   <div className="wiki-compile-meta-row">
                     <div className="wiki-compile-tags-wrap">
-                      <span className="wiki-compile-field-label">标签</span>
+                      <span className="wiki-compile-field-label">
+                        {t("wikiCompile.fieldTags")}
+                      </span>
                       {activeDraft.tags.map((tag) => (
                         <span key={tag} className="wiki-compile-tag-pill">
                           <span>{tag}</span>
                           <button
                             type="button"
                             className="wiki-compile-tag-remove"
-                            aria-label={`移除标签 ${tag}`}
+                            aria-label={t("wikiCompile.removeTagLabel", {
+                              tag,
+                            })}
                             onClick={() => handleRemoveTag(tag)}
                           >
                             <Icon name="x" size={10} />
@@ -821,8 +1056,8 @@ export default function WikiCompileDialog({
                       <input
                         type="text"
                         className="wiki-compile-tag-input"
-                        placeholder="+ 标签"
-                        aria-label="添加标签"
+                        placeholder={t("wikiCompile.addTagPlaceholder")}
+                        aria-label={t("wikiCompile.addTagLabel")}
                         value={tagDraft}
                         onChange={(e) => setTagDraft(e.target.value)}
                         onKeyDown={(e) => {
@@ -838,7 +1073,7 @@ export default function WikiCompileDialog({
                     <div className="wiki-compile-mode-row">
                       <fieldset className="wiki-compile-seg">
                         <legend className="wiki-compile-sr-only">
-                          页面写入方式
+                          {t("wikiCompile.writeModeLegend")}
                         </legend>
                         <button
                           type="button"
@@ -846,7 +1081,7 @@ export default function WikiCompileDialog({
                           aria-pressed={activeDraft.mode === "create"}
                           onClick={() => handleModeChange("create")}
                         >
-                          新建页面
+                          {t("wikiCompile.modeCreate")}
                         </button>
                         <button
                           type="button"
@@ -858,14 +1093,14 @@ export default function WikiCompileDialog({
                           }
                           onClick={() => handleModeChange("merge")}
                         >
-                          并入已有页面
+                          {t("wikiCompile.modeMerge")}
                         </button>
                       </fieldset>
                       {activeDraft.mode === "merge" &&
                         existingPages.length > 0 && (
                           <select
                             className="wiki-compile-select wiki-compile-target-select"
-                            aria-label="选择要并入的已有页面"
+                            aria-label={t("wikiCompile.selectMergeTargetLabel")}
                             value={currentRelPath}
                             onChange={(e) =>
                               handleSelectMergeTarget(e.target.value)
@@ -885,6 +1120,27 @@ export default function WikiCompileDialog({
                   </div>
                 </div>
 
+                {/* Inline Merge Preview Error Banner */}
+                {previewError && (
+                  <div className="wiki-compile-banner error" role="alert">
+                    <span>
+                      {t("wikiCompile.previewErrorPrefix", {
+                        error: previewError,
+                      })}
+                    </span>
+                    <div className="wiki-compile-banner-actions">
+                      <button
+                        type="button"
+                        className="wiki-compile-btn secondary"
+                        disabled={isBusy}
+                        onClick={() => setPreviewNonce((n) => n + 1)}
+                      >
+                        {t("wikiCompile.retry")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Calm Inline Merge Notice Banner */}
                 {(activeDraft.mode === "merge" ||
                   mergePreview?.targetExists) && (
@@ -897,11 +1153,9 @@ export default function WikiCompileDialog({
                     </span>
                     <div className="wiki-compile-banner-text">
                       <span>
-                        检测到已有页面{" "}
-                        <span className="wiki-compile-meta-mono">
-                          {currentRelPath}
-                        </span>
-                        ，审批写入前将自动备份原文并增量合并新引文
+                        {t("wikiCompile.mergeNotice", {
+                          path: currentRelPath,
+                        })}
                       </span>
                       {mergePreview?.summary && (
                         <span className="wiki-compile-banner-sub">
@@ -914,7 +1168,9 @@ export default function WikiCompileDialog({
 
                 {/* Verbatim Verification Header */}
                 <div className="wiki-compile-section-head">
-                  <h3 className="wiki-compile-section-title">逐字原话核验</h3>
+                  <h3 className="wiki-compile-section-title">
+                    {t("wikiCompile.verbatimHeading")}
+                  </h3>
                   <span
                     className={`wiki-compile-verify-badge${activeDraft.rejectedQuotes.length > 0 ? " warn" : ""}`}
                   >
@@ -927,8 +1183,10 @@ export default function WikiCompileDialog({
                       size={13}
                     />
                     <span>
-                      已通过 {activeDraft.verifiedCount}/
-                      {activeDraft.totalCandidateQuotes} 条原话逐字核验
+                      {t("wikiCompile.verifiedBadge", {
+                        verified: activeDraft.verifiedCount,
+                        total: activeDraft.totalCandidateQuotes,
+                      })}
                     </span>
                   </span>
                 </div>
@@ -936,8 +1194,9 @@ export default function WikiCompileDialog({
                 {activeDraft.rejectedQuotes.length > 0 && (
                   <div className="wiki-compile-rejected-box" role="status">
                     <div className="wiki-compile-rejected-title">
-                      已自动拦截 {activeDraft.rejectedQuotes.length}{" "}
-                      条未通过逐字核验的候选引文（不会写入正式稿件）
+                      {t("wikiCompile.rejectedHeading", {
+                        count: activeDraft.rejectedQuotes.length,
+                      })}
                     </div>
                     {withUniqueKeys(
                       activeDraft.rejectedQuotes,
@@ -945,8 +1204,11 @@ export default function WikiCompileDialog({
                         `${rq.articleId}-${rq.quote}-${rq.rejectionReason ?? ""}`,
                     ).map(({ key, item: rq }) => (
                       <p key={key} className="wiki-compile-rejected-item">
-                        • 「{rq.quote || "(空引文)"}」 —{" "}
-                        {rq.rejectionReason || "未通过原话匹配"}
+                        •{" "}
+                        {`\u201c${rq.quote || t("wikiCompile.emptyQuote")}\u201d`}{" "}
+                        —{" "}
+                        {rq.rejectionReason ||
+                          t("wikiCompile.defaultRejectionReason")}
                       </p>
                     ))}
                   </div>
@@ -976,10 +1238,14 @@ export default function WikiCompileDialog({
                         {`\u201c${q.quote}\u201d`}
                       </p>
                       <div className="wiki-compile-quote-meta">
-                        <span>来源：{q.articleTitle}</span>
+                        <span>
+                          {t("wikiCompile.quoteSource", {
+                            title: q.articleTitle,
+                          })}
+                        </span>
                         {q.note.trim() && (
                           <span className="wiki-compile-quote-note">
-                            笔记：{q.note}
+                            {t("wikiCompile.quoteNote", { note: q.note })}
                           </span>
                         )}
                       </div>
@@ -1006,36 +1272,40 @@ export default function WikiCompileDialog({
                     }))
                   }
                 />
-                <span>保留此草稿入库</span>
+                <span>{t("wikiCompile.keepDraftLabel")}</span>
               </label>
             ) : (
               <span className="wiki-compile-footer-hint">
-                纯文件系统存储 · 不修改 SQLite
+                {t("wikiCompile.footerHintLocal")}
               </span>
             )}
             <span className="wiki-compile-footer-hint">
-              同步更新 index.md 与 sources.json
+              {t("wikiCompile.footerHintIndex")}
             </span>
           </div>
 
           <div className="wiki-compile-footer-actions">
-            {batch && (
+            {batch && batch.drafts.length > 0 && (
               <>
                 <button
                   type="button"
                   className="wiki-compile-btn ghost"
-                  disabled={savingDraft || approving}
+                  disabled={isBusy}
                   onClick={() => void handleSaveDraft()}
                 >
-                  {savingDraft ? "暂存中…" : "暂存至 .drafts"}
+                  {savingDraft
+                    ? t("wikiCompile.savingDraftButton")
+                    : t("wikiCompile.saveDraftButton")}
                 </button>
                 <button
                   type="button"
                   className="wiki-compile-btn primary"
-                  disabled={approving || keptCount === 0}
+                  disabled={isBusy || keptCount === 0}
                   onClick={() => void handleApproveAndWrite()}
                 >
-                  {approving ? "写入中…" : `审批并写入 Vault (${keptCount} 篇)`}
+                  {approving
+                    ? t("wikiCompile.approvingButton")
+                    : t("wikiCompile.approveButton", { count: keptCount })}
                 </button>
               </>
             )}

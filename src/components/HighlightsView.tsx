@@ -1208,11 +1208,13 @@ export default function HighlightsView({ onToast }: Props) {
             type="button"
             className="hl-wiki-compile-btn"
             disabled={exportTargets.length === 0}
-            aria-label="编译高亮到知识库"
+            aria-label={t("wikiCompile.entryAriaLabel")}
             title={
               obsidianVaultPath
-                ? `编译到 Wiki · ${obsidianVaultPath}`
-                : "编译高亮到知识库"
+                ? t("wikiCompile.entryTitleWithVault", {
+                    vault: obsidianVaultPath,
+                  })
+                : t("wikiCompile.entryAriaLabel")
             }
             onClick={() => {
               setExportOpen(false);
@@ -1220,7 +1222,7 @@ export default function HighlightsView({ onToast }: Props) {
             }}
           >
             <Icon name="sparkle" size={13} />
-            <span>编译到 Wiki</span>
+            <span>{t("wikiCompile.entryButton")}</span>
           </button>
           <div className="hl-export-wrap" ref={exportWrapRef}>
             <button

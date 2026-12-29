@@ -338,9 +338,9 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
       "wiki/local-first/local-first-data-ownership.md",
     );
 
-    // Save draft to .drafts
+    // Save draft locally
     const saveDraftBtn = screen.getByRole("button", {
-      name: "暂存至 .drafts",
+      name: "保存草稿",
     });
     fireEvent.click(saveDraftBtn);
     await waitFor(() => {
@@ -443,8 +443,13 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     fireEvent.change(tagInput, { target: { value: "unsaved-tag" } });
     expect(tagInput.value).toBe("unsaved-tag");
 
-    // Pick a different vault directory -> resets batch back to empty stage
+    // Pick a different vault directory while tagDraft is dirty -> triggers unsaved confirmation
     fireEvent.click(screen.getByRole("button", { name: "更换目录" }));
+    expect(
+      await screen.findByText(/当前草稿有未保存的改动，确定切换 Vault 目录吗/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "放弃改动" }));
+
     await waitFor(() => {
       expect(screen.getByText(/\/tmp\/picked-vault/)).toBeTruthy();
       expect(screen.queryByRole("tabpanel")).toBeNull();
@@ -553,7 +558,7 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     fireEvent.change(tagInput, { target: { value: "PendingTag" } });
 
     // Click save directly without pressing Enter or firing blur first
-    fireEvent.click(screen.getByRole("button", { name: "暂存至 .drafts" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
     await waitFor(() => {
       expect(tauriMocks.invoke).toHaveBeenCalledWith(
         "wiki_save_draft",
@@ -593,5 +598,312 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
       );
       expect(onClose).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("blocks close, Escape, backdrop click, and vault switch during compiling, savingDraft, and approving", async () => {
+    let resolveCompile!: (v: WikiDraftBatch) => void;
+    let resolveSave!: (v: WikiDraftBatch) => void;
+    let resolveApprove!: (v: WikiWriteResult) => void;
+
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "wiki_scan_vault") return EXISTING_PAGES;
+      if (cmd === "wiki_list_drafts") return [];
+      if (cmd === "wiki_compile_highlights") {
+        return new Promise<WikiDraftBatch>((r) => {
+          resolveCompile = r;
+        });
+      }
+      if (cmd === "wiki_preview_merge") return null;
+      if (cmd === "wiki_save_draft") {
+        return new Promise<WikiDraftBatch>((r) => {
+          resolveSave = r;
+        });
+      }
+      if (cmd === "wiki_approve_batch") {
+        return new Promise<WikiWriteResult>((r) => {
+          resolveApprove = r;
+        });
+      }
+      return null;
+    });
+
+    const onClose = vi.fn();
+    const { container } = render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={onClose}
+        onToast={vi.fn()}
+      />,
+    );
+
+    const assertBlocked = () => {
+      const closeBtn = screen.getByRole("button", {
+        name: "关闭",
+      }) as HTMLButtonElement;
+      const folderBtn = screen.getByRole("button", {
+        name: "更换目录",
+      }) as HTMLButtonElement;
+      expect(closeBtn.disabled).toBe(true);
+      expect(folderBtn.disabled).toBe(true);
+
+      fireEvent.click(closeBtn);
+      const backdrop = container.querySelector(
+        ".wiki-compile-backdrop",
+      ) as HTMLElement;
+      fireEvent.mouseDown(backdrop);
+      fireEvent.mouseUp(backdrop);
+      fireEvent.click(backdrop);
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(onClose).not.toHaveBeenCalled();
+    };
+
+    // 1. compiling
+    fireEvent.click(
+      screen.getByRole("button", { name: /开始编译 \(2 条高亮\)/ }),
+    );
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    });
+    assertBlocked();
+
+    await act(async () => {
+      resolveCompile(SAMPLE_BATCH);
+    });
+    expect(await screen.findByRole("tabpanel")).toBeTruthy();
+
+    // 2. savingDraft
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    });
+    assertBlocked();
+
+    await act(async () => {
+      resolveSave(SAMPLE_BATCH);
+    });
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+    });
+
+    // 3. approving
+    fireEvent.click(
+      screen.getByRole("button", { name: /审批并写入 Vault \(2 篇\)/ }),
+    );
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    });
+    assertBlocked();
+
+    await act(async () => {
+      resolveApprove({
+        batchId: SAMPLE_BATCH.batchId,
+        writtenPaths: ["wiki/systems/raft-consensus.md"],
+        backupPaths: [],
+        indexUpdated: true,
+        sourcesUpdated: true,
+      });
+    });
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("prompts for confirmation when closing with unsaved edits and supports cancel, save-and-close, and discard", async () => {
+    setupDefaultInvokeMocks({ savedBatches: [SAMPLE_BATCH] });
+    const onClose = vi.fn();
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={onClose}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+    const titleInput = (await screen.findByLabelText(
+      "标题",
+    )) as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "Edited Title" } });
+
+    // Attempt to close -> confirmation appears, dialog stays open
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(
+      await screen.findByText(/当前草稿有未保存的改动，确定关闭吗/),
+    ).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Cancel keeps editing state intact
+    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
+    expect(screen.queryByText(/当前草稿有未保存的改动，确定关闭吗/)).toBeNull();
+    expect(titleInput.value).toBe("Edited Title");
+
+    // Trigger close again -> Save draft & continue saves then closes
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "保存草稿并继续" }),
+    );
+    await waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+        "wiki_save_draft",
+        expect.objectContaining({ vaultPath: "/tmp/reading-wiki" }),
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("shows an explicit empty state with recompile button when batch.drafts is empty", async () => {
+    const emptyBatch: WikiDraftBatch = {
+      ...SAMPLE_BATCH,
+      drafts: [],
+    };
+    let compileCalls = 0;
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "wiki_scan_vault") return EXISTING_PAGES;
+      if (cmd === "wiki_list_drafts") return [];
+      if (cmd === "wiki_compile_highlights") {
+        compileCalls += 1;
+        return compileCalls === 1 ? emptyBatch : SAMPLE_BATCH;
+      }
+      return null;
+    });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /开始编译 \(2 条高亮\)/ }),
+    );
+    expect(await screen.findByText("本次编译未生成可用草稿")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "重新编译" }));
+    expect(await screen.findByRole("tabpanel")).toBeTruthy();
+  });
+
+  it("surfaces wiki_scan_vault, wiki_list_drafts, and wiki_preview_merge errors via errorText with retry buttons", async () => {
+    let scanShouldFail = true;
+    let previewShouldFail = true;
+
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "wiki_scan_vault") {
+        if (scanShouldFail) {
+          throw { code: "wikiVaultNotFound", detail: "/tmp/reading-wiki" };
+        }
+        return EXISTING_PAGES;
+      }
+      if (cmd === "wiki_list_drafts") return [SAMPLE_BATCH];
+      if (cmd === "wiki_preview_merge") {
+        if (previewShouldFail) {
+          throw { code: "wikiPreviewMergeFailed", detail: "io timeout" };
+        }
+        return {
+          relativePath: "wiki/systems/raft-consensus.md",
+          targetExists: true,
+          existingLineCount: 10,
+          newLineCount: 20,
+          addedQuoteCount: 1,
+          summary: "Preview loaded",
+          renderedMarkdown: "# ok",
+        } satisfies WikiMergePreview;
+      }
+      return null;
+    });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    // Scan error banner appears with localized errorText and Retry button
+    expect(
+      await screen.findByText(/Vault 目录不存在：\/tmp\/reading-wiki/),
+    ).toBeTruthy();
+
+    scanShouldFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Vault 目录不存在：\/tmp\/reading-wiki/),
+      ).toBeNull();
+    });
+
+    // Restore batch -> preview fails -> inline error banner with Retry appears
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+    expect(
+      await screen.findByText(/生成合并预览失败：io timeout/),
+    ).toBeTruthy();
+
+    previewShouldFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("Preview loaded")).toBeTruthy();
+  });
+
+  it("renders WikiCompileDialog and HighlightsView entry cleanly in English and Japanese without hardcoded Chinese or raw batchId", async () => {
+    setupDefaultInvokeMocks({ savedBatches: [SAMPLE_BATCH] });
+
+    for (const [lang, expectedTitle, expectedRestore] of [
+      ["en", "Compile Highlights to Wiki", "Restore draft"],
+      ["ja", "ハイライトを Wiki にコンパイル", "前回の下書きを復元"],
+    ] as const) {
+      await i18n.changeLanguage(lang);
+      const { container, unmount } = render(
+        <WikiCompileDialog
+          highlights={SAMPLE_HIGHLIGHTS}
+          initialVaultPath="/tmp/reading-wiki"
+          onClose={vi.fn()}
+          onToast={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByText(expectedTitle)).toBeTruthy();
+      expect(
+        await screen.findByRole("button", { name: expectedRestore }),
+      ).toBeTruthy();
+
+      const text = container.textContent ?? "";
+      expect(text).not.toContain(SAMPLE_BATCH.batchId);
+      expect(text).not.toContain("SQLite");
+      expect(text).not.toContain(".drafts");
+      if (lang === "en") {
+        expect(text).not.toMatch(/[\u4e00-\u9fff]/);
+      }
+      unmount();
+    }
   });
 });

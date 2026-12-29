@@ -183,37 +183,38 @@ struct SourcesIndexFile {
 pub fn resolve_vault_root(vault_path: &str) -> AppResult<PathBuf> {
     let trimmed = vault_path.trim();
     if trimmed.is_empty() {
-        return Err(AppError::other("Vault 目录路径不能为空"));
+        return Err(AppError::code("wikiVaultPathEmpty"));
     }
     if trimmed.contains('\0') {
-        return Err(AppError::other("Vault 目录路径包含非法字符"));
+        return Err(AppError::code("wikiVaultPathInvalid"));
     }
     let path = PathBuf::from(trimmed);
     if !path.exists() {
-        return Err(AppError::other(format!(
-            "Vault 目录不存在：{}",
-            path.display()
-        )));
+        return Err(AppError::coded_detail(
+            "wikiVaultNotFound",
+            path.display().to_string(),
+        ));
     }
     if !path.is_dir() {
-        return Err(AppError::other(format!(
-            "Vault 路径不是目录：{}",
-            path.display()
-        )));
+        return Err(AppError::coded_detail(
+            "wikiVaultNotDir",
+            path.display().to_string(),
+        ));
     }
-    fs::canonicalize(&path)
-        .map_err(|e| AppError::other(format!("无法访问 Vault 目录 {}：{e}", path.display())))
+    fs::canonicalize(&path).map_err(|e| {
+        AppError::coded_detail("wikiVaultAccessFailed", format!("{}: {e}", path.display()))
+    })
 }
 
 /// Resolve a relative path strictly inside `vault_root`, rejecting `..`,
 /// absolute roots, NUL bytes, and symlink escapes.
 pub fn resolve_safe_vault_path(vault_root: &Path, rel: &Path) -> AppResult<PathBuf> {
     let canon_root = fs::canonicalize(vault_root)
-        .map_err(|e| AppError::other(format!("无效的 Vault 根目录：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiVaultAccessFailed", e.to_string()))?;
 
     let rel_str = rel.to_string_lossy();
     if rel_str.is_empty() || rel_str.contains('\0') {
-        return Err(AppError::other("目标相对路径无效"));
+        return Err(AppError::code("wikiPathInvalid"));
     }
 
     let mut clean_rel = PathBuf::new();
@@ -222,22 +223,22 @@ pub fn resolve_safe_vault_path(vault_root: &Path, rel: &Path) -> AppResult<PathB
             Component::Normal(part) => {
                 let s = part.to_string_lossy();
                 if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') {
-                    return Err(AppError::other(format!("非法路径片段：{s}")));
+                    return Err(AppError::coded_detail("wikiPathInvalid", s.into_owned()));
                 }
                 clean_rel.push(part);
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(AppError::other(format!(
-                    "拒绝越界路径访问：{}",
-                    rel.display()
-                )));
+                return Err(AppError::coded_detail(
+                    "wikiPathOutsideVault",
+                    rel.display().to_string(),
+                ));
             }
         }
     }
 
     if clean_rel.as_os_str().is_empty() {
-        return Err(AppError::other("目标相对路径不能为空"));
+        return Err(AppError::code("wikiPathInvalid"));
     }
 
     let candidate = canon_root.join(&clean_rel);
@@ -251,18 +252,18 @@ pub fn resolve_safe_vault_path(vault_root: &Path, rel: &Path) -> AppResult<PathB
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(AppError::other(format!(
-                        "拒绝越界路径（路径中包含符号链接）：{}",
-                        rel.display()
-                    )));
+                    return Err(AppError::coded_detail(
+                        "wikiPathOutsideVault",
+                        rel.display().to_string(),
+                    ));
                 }
                 let canon_current = fs::canonicalize(&current)
-                    .map_err(|e| AppError::other(format!("无法校验目标路径安全性：{e}")))?;
+                    .map_err(|e| AppError::coded_detail("wikiPathVerifyFailed", e.to_string()))?;
                 if !canon_current.starts_with(&canon_root) {
-                    return Err(AppError::other(format!(
-                        "拒绝越界路径（符号链接指向 Vault 外部）：{}",
-                        rel.display()
-                    )));
+                    return Err(AppError::coded_detail(
+                        "wikiPathOutsideVault",
+                        rel.display().to_string(),
+                    ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -271,7 +272,10 @@ pub fn resolve_safe_vault_path(vault_root: &Path, rel: &Path) -> AppResult<PathB
                 break;
             }
             Err(e) => {
-                return Err(AppError::other(format!("无法校验目标路径安全性：{e}")));
+                return Err(AppError::coded_detail(
+                    "wikiPathVerifyFailed",
+                    e.to_string(),
+                ));
             }
         }
     }
@@ -356,7 +360,7 @@ fn validate_batch_id(batch_id: &str) -> AppResult<&str> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(AppError::other(format!("非法的草稿批次 ID：{batch_id}")));
+        return Err(AppError::coded_detail("wikiInvalidBatchId", batch_id));
     }
     Ok(trimmed)
 }
@@ -771,13 +775,13 @@ fn walk_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<()> {
         return Ok(());
     }
     let entries = fs::read_dir(dir)
-        .map_err(|e| AppError::other(format!("读取目录 {} 失败：{e}", dir.display())))?;
+        .map_err(|e| AppError::coded_detail("wikiScanFailed", format!("{}: {e}", dir.display())))?;
     for entry in entries {
-        let entry = entry.map_err(|e| AppError::other(format!("遍历目录失败：{e}")))?;
+        let entry = entry.map_err(|e| AppError::coded_detail("wikiScanFailed", e.to_string()))?;
         let path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|e| AppError::other(format!("读取文件类型失败：{e}")))?;
+            .map_err(|e| AppError::coded_detail("wikiScanFailed", e.to_string()))?;
         // Never follow symlinks when scanning vault directories.
         if file_type.is_symlink() {
             continue;
@@ -799,7 +803,7 @@ fn walk_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<()> {
 /// Scan `<vault>/wiki/**/*.md` and return metadata for all existing Wiki pages.
 pub fn scan_vault_pages(vault_root: &Path) -> AppResult<Vec<WikiExistingPage>> {
     let canon_root = fs::canonicalize(vault_root)
-        .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiVaultAccessFailed", e.to_string()))?;
     let wiki_dir = resolve_safe_vault_path(&canon_root, Path::new("wiki"))?;
     if !wiki_dir.exists() || !wiki_dir.is_dir() {
         return Ok(Vec::new());
@@ -1003,10 +1007,10 @@ pub fn parse_and_verify_compile_response(
 ) -> AppResult<WikiDraftBatch> {
     let json_str = extract_json_block(raw_response);
     let parsed: RawCompilePayload = serde_json::from_str(json_str)
-        .map_err(|e| AppError::other(format!("解析 AI Wiki 编译结果 JSON 失败：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiCompileParseFailed", e.to_string()))?;
 
     if parsed.drafts.is_empty() {
-        return Err(AppError::other("AI 未生成任何可用的 Wiki 草稿"));
+        return Err(AppError::code("wikiCompileEmpty"));
     }
 
     let now = Utc::now();
@@ -1111,17 +1115,17 @@ pub async fn compile_highlights_to_drafts(
     cancel: Option<&CancelSignal>,
 ) -> AppResult<(WikiDraftBatch, TokenUsage)> {
     if highlights.is_empty() {
-        return Err(AppError::other("请至少选择一条高亮后再编译到 Wiki"));
+        return Err(AppError::code("wikiNoHighlights"));
     }
     let root_owned = vault_root.to_path_buf();
     let (canon_root, existing_pages) = tokio::task::spawn_blocking(move || {
         let canon_root = fs::canonicalize(&root_owned)
-            .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
+            .map_err(|e| AppError::coded_detail("wikiVaultAccessFailed", e.to_string()))?;
         let existing_pages = scan_vault_pages(&canon_root)?;
         Ok::<_, AppError>((canon_root, existing_pages))
     })
     .await
-    .map_err(|e| AppError::other(format!("扫描 Vault 目录失败：{e}")))??;
+    .map_err(|e| AppError::coded_detail("wikiScanFailed", e.to_string()))??;
 
     let (system, user) = build_compile_prompt(highlights, &existing_pages);
 
@@ -1130,7 +1134,7 @@ pub async fn compile_highlights_to_drafts(
             .await?;
 
     if !outcome.completed {
-        return Err(AppError::other("Wiki 编译已取消"));
+        return Err(AppError::code("wikiCompileCancelled"));
     }
 
     let batch = parse_and_verify_compile_response(
@@ -1144,7 +1148,7 @@ pub async fn compile_highlights_to_drafts(
     let save_batch = batch.clone();
     tokio::task::spawn_blocking(move || save_draft_batch(&save_root, &save_batch))
         .await
-        .map_err(|e| AppError::other(format!("保存草稿批次失败：{e}")))??;
+        .map_err(|e| AppError::coded_detail("wikiDraftSaveFailed", e.to_string()))??;
 
     Ok((batch, outcome.usage))
 }
@@ -1160,12 +1164,12 @@ pub fn save_draft_batch(vault_root: &Path, batch: &WikiDraftBatch) -> AppResult<
     let target = resolve_safe_vault_path(vault_root, &rel)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| AppError::other(format!("创建 .drafts 目录失败：{e}")))?;
+            .map_err(|e| AppError::coded_detail("wikiDraftSaveFailed", e.to_string()))?;
     }
     let mut updated = batch.clone();
     updated.updated_at = Utc::now().to_rfc3339();
     let json = serde_json::to_string_pretty(&updated)
-        .map_err(|e| AppError::other(format!("序列化草稿失败：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiDraftSaveFailed", e.to_string()))?;
     write_file_atomic(&target, &json)?;
     Ok(target)
 }
@@ -1173,16 +1177,17 @@ pub fn save_draft_batch(vault_root: &Path, batch: &WikiDraftBatch) -> AppResult<
 /// Load all persisted draft batches from `<vault>/.drafts/*.json` (newest first).
 pub fn list_draft_batches(vault_root: &Path) -> AppResult<Vec<WikiDraftBatch>> {
     let canon_root = fs::canonicalize(vault_root)
-        .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiVaultAccessFailed", e.to_string()))?;
     let drafts_dir = resolve_safe_vault_path(&canon_root, Path::new(".drafts"))?;
     if !drafts_dir.exists() || !drafts_dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut batches = Vec::new();
     let entries = fs::read_dir(&drafts_dir)
-        .map_err(|e| AppError::other(format!("读取 .drafts 目录失败：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiDraftListFailed", e.to_string()))?;
     for entry in entries {
-        let entry = entry.map_err(|e| AppError::other(format!("读取草稿文件失败：{e}")))?;
+        let entry =
+            entry.map_err(|e| AppError::coded_detail("wikiDraftListFailed", e.to_string()))?;
         let path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -1213,7 +1218,8 @@ pub fn delete_draft_batch(vault_root: &Path, batch_id: &str) -> AppResult<()> {
     let rel = PathBuf::from(".drafts").join(format!("{batch_id}.json"));
     let target = resolve_safe_vault_path(vault_root, &rel)?;
     if target.exists() {
-        fs::remove_file(&target).map_err(|e| AppError::other(format!("删除草稿文件失败：{e}")))?;
+        fs::remove_file(&target)
+            .map_err(|e| AppError::coded_detail("wikiDraftDeleteFailed", e.to_string()))?;
     }
     Ok(())
 }
@@ -1462,7 +1468,7 @@ pub fn preview_draft_merge(
     let existing_content = if target.exists() {
         Some(
             fs::read_to_string(&target)
-                .map_err(|e| AppError::other(format!("读取已有页面失败：{e}")))?,
+                .map_err(|e| AppError::coded_detail("wikiPageReadFailed", e.to_string()))?,
         )
     } else {
         None
@@ -1511,10 +1517,11 @@ pub fn preview_draft_merge(
 
 fn write_file_atomic(target: &Path, content: &str) -> AppResult<()> {
     let Some(parent) = target.parent() else {
-        return Err(AppError::other("目标文件路径缺少父目录"));
+        return Err(AppError::code("wikiPathInvalid"));
     };
-    fs::create_dir_all(parent)
-        .map_err(|e| AppError::other(format!("创建目录 {} 失败：{e}", parent.display())))?;
+    fs::create_dir_all(parent).map_err(|e| {
+        AppError::coded_detail("wikiFileWriteFailed", format!("{}: {e}", parent.display()))
+    })?;
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -1526,10 +1533,10 @@ fn write_file_atomic(target: &Path, content: &str) -> AppResult<()> {
         Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
     fs::write(&tmp, content.as_bytes())
-        .map_err(|e| AppError::other(format!("写入临时文件失败：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiFileWriteFailed", e.to_string()))?;
     fs::rename(&tmp, target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        AppError::other(format!("原子落盘 {} 失败：{e}", target.display()))
+        AppError::coded_detail("wikiFileWriteFailed", format!("{}: {e}", target.display()))
     })
 }
 
@@ -1582,7 +1589,7 @@ fn update_sources_json(
     let target = resolve_safe_vault_path(vault_root, Path::new("meta/sources.json"))?;
     let mut index: SourcesIndexFile = if target.exists() {
         let raw = fs::read_to_string(&target)
-            .map_err(|e| AppError::other(format!("读取已有 meta/sources.json 失败：{e}")))?;
+            .map_err(|e| AppError::coded_detail("wikiSourcesIndexFailed", e.to_string()))?;
         match serde_json::from_str::<SourcesIndexFile>(&raw) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -1629,7 +1636,7 @@ fn update_sources_json(
     }
 
     let json = serde_json::to_string_pretty(&index)
-        .map_err(|e| AppError::other(format!("序列化 meta/sources.json 失败：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiSourcesIndexFailed", e.to_string()))?;
     write_file_atomic(&target, &json)
 }
 
@@ -1645,10 +1652,10 @@ pub fn approve_and_write_batch(
     batch: &WikiDraftBatch,
 ) -> AppResult<WikiWriteResult> {
     let canon_root = fs::canonicalize(vault_root)
-        .map_err(|e| AppError::other(format!("无法访问 Vault 目录：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiVaultAccessFailed", e.to_string()))?;
     let kept: Vec<&WikiDraftPage> = batch.drafts.iter().filter(|d| d.keep).collect();
     if kept.is_empty() {
-        return Err(AppError::other("请至少保留一篇草稿再写入 Vault"));
+        return Err(AppError::code("wikiNoKeptDrafts"));
     }
 
     let now = Utc::now();
@@ -1670,12 +1677,11 @@ pub fn approve_and_write_batch(
         } else {
             draft.title.trim().to_string()
         };
-        if let Some(prev_label) =
-            seen_targets.insert((safe_domain.clone(), safe_slug.clone()), label.clone())
+        if seen_targets
+            .insert((safe_domain.clone(), safe_slug.clone()), label)
+            .is_some()
         {
-            return Err(AppError::other(format!(
-                "检测到重复的目标路径 {rel_str}（草稿「{prev_label}」与「{label}」冲突），请修改标题或领域后再审批写入"
-            )));
+            return Err(AppError::coded_detail("wikiDuplicateTargetPath", rel_str));
         }
         let target = resolve_safe_vault_path(&canon_root, Path::new(&rel_str))?;
         prepared.push((safe_domain, safe_slug, rel_str, target, draft));
@@ -1689,7 +1695,7 @@ pub fn approve_and_write_batch(
     {
         let existing_content = if target.exists() {
             let content = fs::read_to_string(&target)
-                .map_err(|e| AppError::other(format!("读取已有页面失败：{e}")))?;
+                .map_err(|e| AppError::coded_detail("wikiPageReadFailed", e.to_string()))?;
             // Mandatory pre-overwrite backup to `.drafts/.backups/` with unique
             // index + counter so backups can never collide.
             let seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2293,5 +2299,70 @@ author: \"Tamina\"
             serde_json::from_str(&fs::read_to_string(meta_dir.join("sources.json")).unwrap())
                 .unwrap();
         assert_eq!(updated["sources"]["101"]["title"], "Test Article");
+    }
+
+    #[test]
+    fn emits_structured_error_codes_for_vault_and_batch_failures() {
+        let dir = TempDir::new().unwrap();
+
+        assert_eq!(
+            resolve_vault_root("   ").unwrap_err().code_str(),
+            "wikiVaultPathEmpty"
+        );
+        assert_eq!(
+            resolve_vault_root("bad\0path").unwrap_err().code_str(),
+            "wikiVaultPathInvalid"
+        );
+        assert_eq!(
+            resolve_vault_root(dir.path().join("missing").to_str().unwrap())
+                .unwrap_err()
+                .code_str(),
+            "wikiVaultNotFound"
+        );
+
+        let regular_file = dir.path().join("not-a-dir.txt");
+        fs::write(&regular_file, "hi").unwrap();
+        assert_eq!(
+            resolve_vault_root(regular_file.to_str().unwrap())
+                .unwrap_err()
+                .code_str(),
+            "wikiVaultNotDir"
+        );
+
+        assert_eq!(
+            resolve_safe_vault_path(dir.path(), Path::new("../escape.md"))
+                .unwrap_err()
+                .code_str(),
+            "wikiPathOutsideVault"
+        );
+        assert_eq!(
+            resolve_safe_vault_path(dir.path(), Path::new(""))
+                .unwrap_err()
+                .code_str(),
+            "wikiPathInvalid"
+        );
+
+        assert_eq!(
+            parse_and_verify_compile_response(r#"{"drafts":[]}"#, &[], &[], "/tmp")
+                .unwrap_err()
+                .code_str(),
+            "wikiCompileEmpty"
+        );
+
+        let empty_batch = WikiDraftBatch {
+            batch_id: "draft-empty".to_string(),
+            vault_path: dir.path().to_string_lossy().to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            updated_at: "2026-12-26T00:00:00Z".to_string(),
+            source_highlight_count: 0,
+            source_article_count: 0,
+            drafts: vec![],
+        };
+        assert_eq!(
+            approve_and_write_batch(dir.path(), &empty_batch)
+                .unwrap_err()
+                .code_str(),
+            "wikiNoKeptDrafts"
+        );
     }
 }

@@ -19,13 +19,13 @@ use tauri_plugin_dialog::DialogExt;
 pub async fn wiki_pick_vault_folder(app: AppHandle) -> AppResult<Option<String>> {
     let picked = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
         .await
-        .map_err(|e| AppError::other(format!("选择目录失败：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiPickFolderFailed", e.to_string()))?;
     let Some(path) = picked else {
         return Ok(None);
     };
     let path = path
         .into_path()
-        .map_err(|e| AppError::other(format!("无效的目录路径：{e}")))?;
+        .map_err(|e| AppError::coded_detail("wikiPickFolderInvalidPath", e.to_string()))?;
     Ok(Some(path.to_string_lossy().to_string()))
 }
 
@@ -38,7 +38,7 @@ pub async fn wiki_scan_vault(vault_path: String) -> AppResult<Vec<WikiExistingPa
         wiki_compile::scan_vault_pages(&root)
     })
     .await
-    .map_err(|e| AppError::other(format!("扫描 Vault 失败：{e}")))?
+    .map_err(|e| AppError::coded_detail("wikiScanFailed", e.to_string()))?
 }
 
 /// Load all persisted unapproved draft batches from `<vault>/.drafts/*.json`.
@@ -49,7 +49,7 @@ pub async fn wiki_list_drafts(vault_path: String) -> AppResult<Vec<WikiDraftBatc
         wiki_compile::list_draft_batches(&root)
     })
     .await
-    .map_err(|e| AppError::other(format!("加载草稿列表失败：{e}")))?
+    .map_err(|e| AppError::coded_detail("wikiDraftListFailed", e.to_string()))?
 }
 
 /// Save (or update) a draft batch to `<vault>/.drafts/<batch_id>.json` for
@@ -65,7 +65,7 @@ pub async fn wiki_save_draft(
         Ok(batch)
     })
     .await
-    .map_err(|e| AppError::other(format!("保存草稿失败：{e}")))?
+    .map_err(|e| AppError::coded_detail("wikiDraftSaveFailed", e.to_string()))?
 }
 
 /// Delete a persisted draft batch from `<vault>/.drafts/<batch_id>.json`.
@@ -76,7 +76,7 @@ pub async fn wiki_delete_draft(vault_path: String, batch_id: String) -> AppResul
         wiki_compile::delete_draft_batch(&root, &batch_id)
     })
     .await
-    .map_err(|e| AppError::other(format!("删除草稿失败：{e}")))?
+    .map_err(|e| AppError::coded_detail("wikiDraftDeleteFailed", e.to_string()))?
 }
 
 /// Compile selected highlights & notes into structured Wiki drafts, run the
@@ -91,11 +91,11 @@ pub async fn wiki_compile_highlights(
     bypass_budget_once: Option<bool>,
 ) -> AppResult<WikiDraftBatch> {
     if highlights.is_empty() {
-        return Err(AppError::other("请至少选择一条高亮后再编译到 Wiki"));
+        return Err(AppError::code("wikiNoHighlights"));
     }
     let root = tokio::task::spawn_blocking(move || wiki_compile::resolve_vault_root(&vault_path))
         .await
-        .map_err(|e| AppError::other(format!("解析 Vault 目录失败：{e}")))??;
+        .map_err(|e| AppError::coded_detail("wikiVaultAccessFailed", e.to_string()))??;
     let app_db = app.clone();
     let bypass = bypass_budget_once.unwrap_or(false);
     let resolved = state
@@ -133,7 +133,7 @@ pub async fn wiki_preview_merge(
         wiki_compile::preview_draft_merge(&root, &draft)
     })
     .await
-    .map_err(|e| AppError::other(format!("生成合并预览失败：{e}")))?
+    .map_err(|e| AppError::coded_detail("wikiPreviewMergeFailed", e.to_string()))?
 }
 
 /// Approve and atomically write all kept drafts in `batch` into the Vault,
@@ -149,5 +149,5 @@ pub async fn wiki_approve_batch(
         wiki_compile::approve_and_write_batch(&root, &batch)
     })
     .await
-    .map_err(|e| AppError::other(format!("审批写入 Vault 失败：{e}")))?
+    .map_err(|e| AppError::coded_detail("wikiApproveFailed", e.to_string()))?
 }

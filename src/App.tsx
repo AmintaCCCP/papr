@@ -1328,6 +1328,11 @@ export default function App() {
               onToast={showToast}
               initialUrl={addFeedUrl}
               initialTab={addSource.tab}
+              onOpenArticle={(articleId) => {
+                setAddSource({ open: false });
+                setAddFeedUrl(undefined);
+                useUi.getState().openArticle(articleId);
+              }}
               onOpenEngineSettings={() => {
                 // Both the RSSHub route marketplace entry and the local engine
                 // installer live together in Settings → Parsers.
