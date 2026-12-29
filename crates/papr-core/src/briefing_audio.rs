@@ -388,13 +388,25 @@ fn is_fish_audio_native_base(base: &str) -> bool {
     if trimmed.to_ascii_lowercase().ends_with("/audio/speech") {
         return false;
     }
-    reqwest::Url::parse(trimmed)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| h.eq_ignore_ascii_case("api.fish.audio"))
-        })
-        .unwrap_or(false)
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("api.fish.audio"))
+    {
+        return false;
+    }
+    // Fish Audio's OpenAI-compatible API lives under `/compat/v1` (e.g.
+    // `https://api.fish.audio/compat/v1` -> `/compat/v1/audio/speech`) and
+    // rejects `/tts` with HTTP 404. Only route to native `/v1/tts` when the
+    // URL is not an OpenAI-compatible `/compat` path.
+    let is_openai_compat_path = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .any(|seg| seg.eq_ignore_ascii_case("compat"));
+    !is_openai_compat_path
 }
 
 fn build_cloud_tts_request_spec(
@@ -526,9 +538,9 @@ fn sanitize_cloud_tts_error_body(body: &str) -> String {
 /// returning raw audio bytes and MIME type (e.g. `audio/mpeg` or `audio/wav`).
 ///
 /// Supports both OpenAI-compatible `{base}/audio/speech` endpoints (OpenAI,
-/// SiliconFlow, OneAPI/NewAPI hosting Fish Audio models, etc.) and Fish
-/// Audio's native `{base}/tts` endpoint when `base_url` targets
-/// `api.fish.audio`.
+/// SiliconFlow, OneAPI/NewAPI, and Fish Audio's `/compat/v1` OpenAI-compatible
+/// endpoint) and Fish Audio's native `{base}/tts` endpoint when `base_url`
+/// targets `api.fish.audio` outside `/compat`.
 pub async fn synthesize_cloud_tts_bytes(
     client: &Client,
     cfg: &BriefingTtsConfig,
@@ -1261,6 +1273,104 @@ mod tests {
         );
         assert_eq!(fish_oai_spec.model_header, None);
         assert_eq!(fish_oai_spec.payload["input"], "Hi");
+
+        // Fish Audio OpenAI-compatible `/compat/v1` base URL must route to
+        // `/compat/v1/audio/speech` with OpenAI payload (NOT `/compat/v1/tts`).
+        for compat_url in [
+            "https://api.fish.audio/compat/v1",
+            "https://api.fish.audio/compat/v1/",
+            "https://api.fish.audio/compat/v1/audio/speech",
+            "https://api.fish.audio/compat/v1/audio/speech/",
+        ] {
+            let fish_compat_cfg = BriefingTtsConfig {
+                mode: BriefingTtsMode::Cloud,
+                api_key: Some("fish-key".to_string()),
+                base_url: Some(compat_url.to_string()),
+                model: Some("s3-pro-free".to_string()),
+                voice: Some("alloy".to_string()),
+                local: None,
+            };
+            let compat_spec =
+                build_cloud_tts_request_spec(&fish_compat_cfg, "Hello Fish compat", "mp3");
+            assert_eq!(
+                compat_spec.endpoint, "https://api.fish.audio/compat/v1/audio/speech",
+                "unexpected endpoint for {compat_url}"
+            );
+            assert_eq!(compat_spec.model_header, None);
+            assert_eq!(compat_spec.payload["model"], "s3-pro-free");
+            assert_eq!(compat_spec.payload["voice"], "alloy");
+            assert_eq!(compat_spec.payload["input"], "Hello Fish compat");
+            assert_eq!(compat_spec.payload["response_format"], "mp3");
+            assert!(compat_spec.payload.get("text").is_none());
+            assert!(compat_spec.payload.get("reference_id").is_none());
+        }
+
+        // Fish Audio native `/v1` and full `/v1/tts` (with or without trailing slash)
+        // must route to `/v1/tts` without double-appending `/tts`.
+        for native_url in [
+            "https://api.fish.audio/",
+            "https://api.fish.audio/v1/",
+            "https://api.fish.audio/v1/tts",
+            "https://api.fish.audio/v1/tts/",
+        ] {
+            let native_cfg = BriefingTtsConfig {
+                mode: BriefingTtsMode::Cloud,
+                api_key: Some("fish-key".to_string()),
+                base_url: Some(native_url.to_string()),
+                model: Some("s1".to_string()),
+                voice: Some("ref-abc".to_string()),
+                local: None,
+            };
+            let native_spec = build_cloud_tts_request_spec(&native_cfg, "Hello native", "mp3");
+            assert_eq!(
+                native_spec.endpoint, "https://api.fish.audio/v1/tts",
+                "unexpected native endpoint for {native_url}"
+            );
+            assert_eq!(native_spec.model_header.as_deref(), Some("s1"));
+            assert_eq!(native_spec.payload["text"], "Hello native");
+            assert_eq!(native_spec.payload["reference_id"], "ref-abc");
+            assert_eq!(native_spec.payload["format"], "mp3");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access to api.fish.audio"]
+    async fn live_fish_audio_compat_v1_route_probe() {
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            api_key: None,
+            base_url: Some("https://api.fish.audio/compat/v1".to_string()),
+            model: Some("s3-pro-free".to_string()),
+            voice: Some("alloy".to_string()),
+            local: None,
+        };
+        let spec = build_cloud_tts_request_spec(&cfg, "Hello from Papr", "mp3");
+        assert_eq!(
+            spec.endpoint,
+            "https://api.fish.audio/compat/v1/audio/speech"
+        );
+        assert_eq!(spec.model_header, None);
+
+        let client = Client::builder().use_rustls_tls().build().unwrap();
+        let resp = client
+            .post(&spec.endpoint)
+            .json(&spec.payload)
+            .send()
+            .await
+            .expect("live probe to Fish Audio compat endpoint should connect");
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        println!(
+            "LIVE_FISH_COMPAT_PROBE_OK endpoint={} status={} body={}",
+            spec.endpoint,
+            status.as_u16(),
+            body
+        );
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "expected HTTP 401 (valid route, missing key) rather than 404; got {status}: {body}"
+        );
     }
 
     #[tokio::test]
