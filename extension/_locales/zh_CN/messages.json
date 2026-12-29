@@ -126,5 +126,9 @@
   "clipPageSent": {
     "message": "已发送到 Papr",
     "description": "Transient confirmation label after clipping the active page."
+  },
+  "clipHandoffHint": {
+    "message": "已向 Papr 发送稍后阅读保存请求。如果桌面端未自动打开，请确认 Papr 已安装并运行。",
+    "description": "Non-blocking guidance shown after triggering the papr:// clip protocol handoff."
   }
 }

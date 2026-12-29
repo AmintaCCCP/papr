@@ -135,7 +135,9 @@ function installMockFetch(server: MockServer) {
 
       if (url.startsWith("/api/articles?") && method === "GET") {
         const parsed = new URL(url, "http://localhost");
-        const unreadOnly = parsed.searchParams.get("unread") === "1";
+        const unreadOnly =
+          parsed.searchParams.get("unread") === "1" ||
+          parsed.searchParams.get("unreadOnly") === "true";
         const items = unreadOnly
           ? server.articles.filter((a) => !a.isRead)
           : server.articles;
@@ -666,5 +668,180 @@ describe("mobile-web article list swipe gestures and pull-to-refresh", () => {
       expect(indicator.dataset.state).toBe("idle");
       expect(indicator.getAttribute("aria-hidden")).toBe("true");
     }
+  });
+
+  it("collapses an open swipe card when tapping another card without opening the tapped article", async () => {
+    const server = createServer("en");
+    bootMobileApp(server);
+    await flushMicrotasks();
+
+    const card1 = document.querySelector(
+      '.article-card[data-id="1"]',
+    ) as HTMLElement;
+    const item1 = card1.closest(".article-swipe-item") as HTMLElement;
+    const card2 = document.querySelector(
+      '.article-card[data-id="2"]',
+    ) as HTMLElement;
+    const readerView = document.getElementById("reader-view") as HTMLElement;
+
+    // Swipe card 1 left to open its action bar.
+    dispatchTouch(card1, "touchstart", 280, 200);
+    dispatchTouch(card1, "touchmove", 180, 202);
+    dispatchTouch(card1, "touchend", 180, 202);
+    expect(item1.classList.contains("is-swiped-left")).toBe(true);
+
+    // Wait past the first swipe's click suppression window so only the tap on card 2 is tested.
+    vi.advanceTimersByTime(450);
+
+    // Tap card 2 (touchstart -> touchend -> synthetic click).
+    dispatchTouch(card2, "touchstart", 180, 280);
+    dispatchTouch(card2, "touchend", 180, 280);
+    card2.click();
+    await flushMicrotasks();
+
+    expect(item1.classList.contains("is-swiped-left")).toBe(false);
+    expect(readerView.classList.contains("active")).toBe(false);
+    expect(server.requests.some((r) => r.url === "/api/articles/2")).toBe(
+      false,
+    );
+
+    // A subsequent tap on card 2 after suppression clears opens the article normally.
+    vi.advanceTimersByTime(450);
+    card2.click();
+    await flushMicrotasks();
+    expect(readerView.classList.contains("active")).toBe(true);
+  });
+
+  it("restores unread state on undo even after the 15s background sync removes the article in unread view, and rolls back on failure", async () => {
+    const server = createServer("zh");
+    bootMobileApp(server);
+    await flushMicrotasks();
+
+    // Switch to unread filter so marked-read articles disappear on background sync.
+    const unreadBtn = document.getElementById(
+      "unread-filter-btn",
+    ) as HTMLButtonElement;
+    unreadBtn.click();
+    await flushMicrotasks();
+
+    const card1 = document.querySelector(
+      '.article-card[data-id="1"]',
+    ) as HTMLElement;
+    expect(card1).not.toBeNull();
+
+    // Right swipe article 1 to mark read.
+    dispatchTouch(card1, "touchstart", 80, 200);
+    dispatchTouch(card1, "touchmove", 170, 204);
+    dispatchTouch(card1, "touchend", 170, 204);
+    await flushMicrotasks();
+
+    const toast = document.getElementById("toast") as HTMLElement;
+    const undoBtn = toast.querySelector(
+      ".toast-action-btn",
+    ) as HTMLButtonElement;
+    expect(undoBtn).not.toBeNull();
+
+    // Keep the toast action reachable across a 15s periodic background sync that
+    // removes article 1 from state.articles.
+    // Note: in real usage the 15s timer can fire 1-2s after the swipe; here we
+    // advance 15s (which triggers syncNow(true, true)) and invoke the toast button
+    // handler directly as if clicked inside the 4.5s window right after sync.
+    vi.advanceTimersByTime(15000);
+    await flushMicrotasks();
+    expect(document.querySelector('.article-card[data-id="1"]')).toBeNull();
+
+    // Click undo -> should still POST { read: false } and restore article 1 & unread count.
+    undoBtn.click();
+    await flushMicrotasks();
+
+    expect(
+      server.requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.url === "/api/articles/1/read" &&
+          (r.body as { read?: boolean })?.read === false,
+      ),
+    ).toBe(true);
+    expect(document.querySelector('.article-card[data-id="1"]')).not.toBeNull();
+    expect(server.articles.find((a) => a.id === 1)?.isRead).toBe(false);
+
+    // Now test rollback when undo POST fails after background sync removes article 1.
+    const restoredCard1 = document.querySelector(
+      '.article-card[data-id="1"]',
+    ) as HTMLElement;
+    dispatchTouch(restoredCard1, "touchstart", 80, 200);
+    dispatchTouch(restoredCard1, "touchmove", 170, 204);
+    dispatchTouch(restoredCard1, "touchend", 170, 204);
+    await flushMicrotasks();
+
+    const undoBtn2 = toast.querySelector(
+      ".toast-action-btn",
+    ) as HTMLButtonElement;
+    vi.advanceTimersByTime(15000);
+    await flushMicrotasks();
+    expect(document.querySelector('.article-card[data-id="1"]')).toBeNull();
+
+    server.failEndpoints.add("POST /api/articles/1/read");
+    undoBtn2.click();
+    await flushMicrotasks();
+
+    // Failed undo rolls back the optimistically re-inserted card.
+    expect(document.querySelector('.article-card[data-id="1"]')).toBeNull();
+  });
+
+  it("guards reader horizontal swipe against screen edges, touchcancel, and active text selection", async () => {
+    const server = createServer("en");
+    bootMobileApp(server);
+    await flushMicrotasks();
+
+    // Open article 2 so both prev (1) and next (3) exist.
+    const card2 = document.querySelector(
+      '.article-card[data-id="2"]',
+    ) as HTMLElement;
+    card2.click();
+    await flushMicrotasks();
+
+    const readerScroll = document.getElementById(
+      "reader-scroll",
+    ) as HTMLElement;
+    const readerArticle = document.getElementById(
+      "reader-article",
+    ) as HTMLElement;
+    expect(readerArticle.textContent).toContain("Article Title 2");
+
+    // 1. Left edge swipe (clientX < 20) must not navigate to previous article.
+    dispatchTouch(readerScroll, "touchstart", 10, 200);
+    dispatchTouch(readerScroll, "touchend", 150, 204);
+    await flushMicrotasks();
+    expect(readerArticle.textContent).toContain("Article Title 2");
+
+    // 2. Right edge swipe (clientX > innerWidth - 20 = 370) must not navigate to next article.
+    dispatchTouch(readerScroll, "touchstart", 380, 200);
+    dispatchTouch(readerScroll, "touchend", 240, 204);
+    await flushMicrotasks();
+    expect(readerArticle.textContent).toContain("Article Title 2");
+
+    // 3. touchcancel clears navTouch so a stray touchend does not navigate.
+    dispatchTouch(readerScroll, "touchstart", 260, 200);
+    dispatchTouch(readerScroll, "touchcancel", 220, 200);
+    dispatchTouch(readerScroll, "touchend", 120, 202);
+    await flushMicrotasks();
+    expect(readerArticle.textContent).toContain("Article Title 2");
+
+    // 4. Non-empty window.getSelection() on touchend cancels article navigation.
+    const getSelSpy = vi
+      .spyOn(window, "getSelection")
+      .mockReturnValue({ toString: () => "selected text" } as Selection);
+    dispatchTouch(readerScroll, "touchstart", 260, 200);
+    dispatchTouch(readerScroll, "touchend", 120, 202);
+    await flushMicrotasks();
+    expect(readerArticle.textContent).toContain("Article Title 2");
+    getSelSpy.mockRestore();
+
+    // 5. Normal mid-screen horizontal swipe with empty selection navigates to next article.
+    dispatchTouch(readerScroll, "touchstart", 260, 200);
+    dispatchTouch(readerScroll, "touchend", 120, 202);
+    await flushMicrotasks();
+    expect(readerArticle.textContent).toContain("Article Title 3");
   });
 });
