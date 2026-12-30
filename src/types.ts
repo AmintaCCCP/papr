@@ -1100,7 +1100,8 @@ export type TranslateEvent =
       data: { html: string; done: number; blocks?: TranslatedBlock[] };
     }
   | { type: "done"; data: { html: string; blocks?: TranslatedBlock[] } }
-  | { type: "discarded" };
+  | { type: "discarded" }
+  | { type: "cancelled"; data: { done: number; total: number } };
 
 export type RefreshProgress =
   | { event: "started"; data: { total: number } }

@@ -1,0 +1,118 @@
+/* Inline translation progress, cancel, resume, and retranslate controls.
+   Mounted on the right side of Reader's `.tr-toggle` row; uses Papr's existing
+   semantic design tokens exclusively so light, dark, and curated themes stay
+   visually coherent without hardcoded colors. */
+
+.tr-ctrl-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.tr-ctrl-progress {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 58px;
+  gap: 3px;
+}
+
+.tr-ctrl-status {
+  font-size: 11px;
+  line-height: 1.25;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tr-ctrl-track {
+  width: 100%;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--hair-strong);
+  overflow: hidden;
+}
+
+.tr-ctrl-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width var(--transition-base);
+}
+
+.tr-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target-min);
+  padding: 3px 8px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
+.tr-ctrl-btn:hover {
+  background: var(--panel-2);
+  color: var(--ink);
+  border-color: var(--ink-2);
+}
+
+.tr-ctrl-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.tr-ctrl-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.tr-ctrl-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target-min);
+  padding: 3px 9px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--on-accent);
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
+.tr-ctrl-btn-primary:hover {
+  background: var(--accent-ink);
+  border-color: var(--accent-ink);
+}
+
+.tr-ctrl-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.tr-ctrl-btn-primary:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}

@@ -637,6 +637,7 @@ pub fn run() {
             commands::dedup_cleanup_digests,
             commands::dedup_digest_stats,
             commands::ai_translate,
+            commands::ai_cancel_translation,
             commands::translate_article_preview,
             commands::storage_stats,
             commands::clear_media_cache,

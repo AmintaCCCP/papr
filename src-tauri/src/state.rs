@@ -321,6 +321,8 @@ pub struct AppState {
     asr_cancels: std::sync::Mutex<HashMap<String, Arc<CancelSignal>>>,
     /// Active offline podcast episode downloads, keyed by article_id.
     podcast_download_cancels: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>>,
+    /// Active article translation runs, keyed by article_id.
+    translation_cancels: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>>,
     /// Single-flight lock for AI deduplication runs: `compare_exchange(false,
     /// true)` admits exactly one run at a time; the command releases it through
     /// a RAII guard, so early errors, cancellation and panics can never strand
@@ -398,6 +400,7 @@ impl AppState {
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
             asr_cancels: std::sync::Mutex::new(HashMap::new()),
             podcast_download_cancels: std::sync::Mutex::new(HashMap::new()),
+            translation_cancels: std::sync::Mutex::new(HashMap::new()),
             dedup_running: Arc::new(AtomicBool::new(false)),
             dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
@@ -578,6 +581,44 @@ impl AppState {
     pub fn finish_podcast_download(&self, article_id: i64, sig: &Arc<CancelSignal>) {
         let mut map = self
             .podcast_download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = map.get(&article_id) {
+            if Arc::ptr_eq(current, sig) {
+                map.remove(&article_id);
+            }
+        }
+    }
+
+    pub fn register_translation_run(&self, article_id: i64) -> Arc<CancelSignal> {
+        let sig = Arc::new(CancelSignal::new());
+        let mut map = self
+            .translation_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(article_id, Arc::clone(&sig)) {
+            prev.cancel();
+        }
+        sig
+    }
+
+    pub fn cancel_translation_run(&self, article_id: i64) -> bool {
+        if let Some(sig) = self
+            .translation_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&article_id)
+        {
+            sig.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish_translation_run(&self, article_id: i64, sig: &Arc<CancelSignal>) {
+        let mut map = self
+            .translation_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(current) = map.get(&article_id) {
@@ -1052,5 +1093,58 @@ mod tests {
         assert_eq!(after_reset, DEFAULT_CLOSE_TO_TRAY);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translation_cancel_table_replaces_cancels_and_guards_cleanup() {
+        let map: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>> =
+            std::sync::Mutex::new(HashMap::new());
+
+        let register = |article_id: i64| -> Arc<CancelSignal> {
+            let sig = Arc::new(CancelSignal::new());
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.insert(article_id, Arc::clone(&sig)) {
+                prev.cancel();
+            }
+            sig
+        };
+        let cancel = |article_id: i64| -> bool {
+            if let Some(sig) = map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&article_id)
+            {
+                sig.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        let finish = |article_id: i64, sig: &Arc<CancelSignal>| {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current) = guard.get(&article_id) {
+                if Arc::ptr_eq(current, sig) {
+                    guard.remove(&article_id);
+                }
+            }
+        };
+
+        assert!(!cancel(99));
+        let first = register(42);
+        assert!(!first.is_cancelled());
+
+        // Replacing the run for the same article cancels the previous signal.
+        let second = register(42);
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+
+        // Finishing the stale run must not remove the active replacement.
+        finish(42, &first);
+        assert!(cancel(42));
+        assert!(second.is_cancelled());
+
+        // Finishing the active run removes the entry cleanly.
+        finish(42, &second);
+        assert!(!cancel(42));
     }
 }

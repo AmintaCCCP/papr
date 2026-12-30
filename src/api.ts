@@ -1060,6 +1060,12 @@ export function aiTranslate(
   });
 }
 
+/** Request graceful inter-batch cancellation for an in-flight article
+ *  translation. Returns `true` if an active run was signalled. */
+export function aiCancelTranslation(articleId: number): Promise<boolean> {
+  return invoke<boolean>("ai_cancel_translation", { articleId });
+}
+
 /** Translate only the list preview fields for an article and persist them in the
  *  preview cache. */
 export const translateArticlePreview = (

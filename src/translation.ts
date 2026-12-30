@@ -8,13 +8,17 @@ import { create } from "zustand";
 import * as api from "./api";
 import { useUi } from "./store";
 import { reportError } from "./toast";
-import type { TranslatedBlock } from "./types";
+import type { ArticleDetail, TranslatedBlock } from "./types";
 
 /** `"aborted"` is a non-terminal state: the IPC call returned without a `done`
  *  event yet, so the reader stops waiting — but a late `done` may still arrive
- *  and flip the job back to `"done"`. Only a rejected call or a `discarded`
- *  event is a terminal `"error"`. */
-export type JobStatus = "translating" | "done" | "error" | "aborted";
+ *  and flip the job back to `"done"`. `"cancelling"` means the user requested
+ *  inter-batch stop and we are waiting for the in-flight batch to finish;
+ *  `"cancelled"` means the backend stopped cleanly while preserving all
+ *  completed blocks in memory and SQLite. Only a rejected call or a
+ *  `discarded` event is a terminal `"error"`. */
+export type JobStatus =
+  "translating" | "cancelling" | "cancelled" | "done" | "error" | "aborted";
 
 export interface TranslationJob {
   status: JobStatus;
@@ -52,6 +56,103 @@ function mergeBlocks(
   return next;
 }
 
+const UNWRAP_TAGS = new Set(["div", "article", "section", "main"]);
+const SKIP_TEXT_TAGS = new Set([
+  "script",
+  "style",
+  "code",
+  "pre",
+  "kbd",
+  "samp",
+]);
+const TRANSLATABLE_BLOCK_TAGS = new Set([
+  "p",
+  "li",
+  "blockquote",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "figcaption",
+]);
+
+function hasNodeTranslatableText(node: Node): boolean {
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType === 3) {
+      if ((child.textContent ?? "").trim().length > 0) return true;
+    } else if (child.nodeType === 1) {
+      const tag = (child as Element).tagName.toLowerCase();
+      if (!SKIP_TEXT_TAGS.has(tag) && hasNodeTranslatableText(child)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Count translatable source blocks in `sourceHtml` using the same traversal
+ *  rules as `interleaveBilingualHtml` / `translate::extract_translatable_blocks`,
+ *  used to compute remaining segments when reopening a partially-translated
+ *  article from SQLite checkpoints. */
+export function countTranslatableBlocks(sourceHtml: string): number {
+  if (!sourceHtml.trim() || typeof DOMParser === "undefined") return 0;
+  const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
+  const tweetBodies = doc.body.querySelectorAll(".x-tweet-body");
+  if (tweetBodies.length > 0) return tweetBodies.length;
+
+  let nodes: ChildNode[] = Array.from(doc.body.childNodes);
+  while (true) {
+    const elems = nodes.filter((n): n is HTMLElement => n.nodeType === 1);
+    if (elems.length === 1 && UNWRAP_TAGS.has(elems[0].tagName.toLowerCase())) {
+      nodes = Array.from(elems[0].childNodes);
+    } else {
+      break;
+    }
+  }
+
+  let count = 0;
+  const walk = (list: ChildNode[]) => {
+    for (const node of list) {
+      if (node.nodeType !== 1) continue;
+      const el = node as Element;
+      const tag = el.tagName.toLowerCase();
+      if (SKIP_TEXT_TAGS.has(tag)) continue;
+      if (TRANSLATABLE_BLOCK_TAGS.has(tag)) {
+        if (hasNodeTranslatableText(el)) count += 1;
+        continue;
+      }
+      if (el.childNodes.length > 0) {
+        walk(Array.from(el.childNodes));
+      }
+    }
+  };
+  walk(nodes);
+  return count;
+}
+
+/** Returns `true` when an article loaded from SQLite has checkpointed partial
+ *  translation blocks for `targetLang` without a completed full-article
+ *  `translatedHtml` cache (i.e. resumable after cancellation or restart). */
+export function hasPartialTranslationCache(
+  article:
+    | Pick<
+        ArticleDetail,
+        "translatedHtml" | "translatedLang" | "translatedBlocks"
+      >
+    | null
+    | undefined,
+  targetLang: string,
+): boolean {
+  if (!article) return false;
+  if (article.translatedHtml?.trim()) return false;
+  return (
+    article.translatedLang === targetLang &&
+    (article.translatedBlocks?.length ?? 0) > 0
+  );
+}
+
 interface TranslationState {
   jobs: Record<number, TranslationJob>;
   /** Start a background translation for an article into `lang` with `engine`. A
@@ -63,6 +164,8 @@ interface TranslationState {
     engine: string,
     force?: boolean,
   ) => void;
+  /** Request graceful inter-batch cancellation for an in-flight translation. */
+  cancel: (articleId: number) => void;
   /** Drop a job (e.g. after its cached result has been read back from the DB). */
   clear: (articleId: number) => void;
 }
@@ -88,25 +191,27 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
 
     translate: (articleId, lang, engine, force = false) => {
       const cur = get().jobs[articleId];
-      // An identical job already streaming — leave it alone unless forced.
+      // An identical job already streaming (or stopping) — leave it alone unless forced.
       if (
         !force &&
-        cur?.status === "translating" &&
+        (cur?.status === "translating" || cur?.status === "cancelling") &&
         cur.lang === lang &&
         cur.engine === engine
       )
         return;
+      const resumingCancelled =
+        !force && cur?.status === "cancelled" && cur.lang === lang;
       const token = nextToken++;
       set((s) => ({
         jobs: {
           ...s.jobs,
           [articleId]: {
             status: "translating",
-            done: 0,
-            total: 0,
+            done: resumingCancelled ? cur.done : 0,
+            total: resumingCancelled ? cur.total : 0,
             html: "",
-            blocks: {},
-            title: "",
+            blocks: resumingCancelled ? { ...cur.blocks } : {},
+            title: resumingCancelled ? cur.title : "",
             lang,
             engine,
             token,
@@ -156,6 +261,16 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
             title: j.title || latestTitle,
             status: "done",
           }));
+        } else if (e.type === "cancelled") {
+          settled = true;
+          clearSettleTimer();
+          patchIfCurrent(articleId, token, (j) => ({
+            ...j,
+            done: e.data.done,
+            total: e.data.total,
+            title: j.title || latestTitle,
+            status: "cancelled",
+          }));
         } else if (e.type === "discarded") {
           settled = true;
           clearSettleTimer();
@@ -194,11 +309,18 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
               // terminal. Mark the job "aborted" (the reader leaves the
               // translating state) while keeping the job record alive so a late
               // `done` can still land its html and flip it back to "done".
-              patchIfCurrent(articleId, token, (j) =>
-                j.status === "translating"
+              patchIfCurrent(articleId, token, (j) => {
+                if (j.status === "cancelling") {
+                  return {
+                    ...j,
+                    title: j.title || latestTitle,
+                    status: "cancelled",
+                  };
+                }
+                return j.status === "translating"
                   ? { ...j, html: "", blocks: {}, title: "", status: "aborted" }
-                  : j,
-              );
+                  : j;
+              });
             }, 200);
           }
         })
@@ -208,6 +330,15 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
           patchIfCurrent(articleId, token, (j) => ({ ...j, status: "error" }));
           reportError(err);
         });
+    },
+
+    cancel: (articleId) => {
+      const cur = get().jobs[articleId];
+      if (!cur || cur.status !== "translating") return;
+      patchIfCurrent(articleId, cur.token, (j) =>
+        j.status === "translating" ? { ...j, status: "cancelling" } : j,
+      );
+      void api.aiCancelTranslation(articleId).catch(() => {});
     },
 
     clear: (articleId) =>
