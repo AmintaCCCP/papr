@@ -21,7 +21,7 @@ Upstream license files (`LICENSE` and `LICENSE-EXCEPTION.md`) are preserved verb
 
 ## Formatting
 
-`cargo fmt --all` formats local path dependencies alongside workspace members, so `vendor/tinyasr/src/**` is formatted with standard `rustfmt` (whitespace-only, zero semantic changes) to keep `cargo fmt --all -- --check` passing in CI and pre-commit hooks.
+`vendor/tinyasr` is excluded from the Cargo workspace, so `cargo fmt --all -- --check` does not inspect this directory. `vendor/tinyasr/src/**` is still formatted with standard `rustfmt --edition 2024` (whitespace-only, zero semantic changes) for consistency with the rest of the repository.
 
 ## Updating
 
@@ -33,7 +33,7 @@ git -C /tmp/tinyasr-upstream archive <COMMIT_SHA> -- \
   Cargo.toml README.md LICENSE LICENSE-EXCEPTION.md include src \
   | tar -x -C vendor/tinyasr
 cargo metadata --format-version 1 > /dev/null
-cargo fmt --all
+rustfmt --edition 2024 $(find vendor/tinyasr/src -name '*.rs')
 ```
 
 Then update the pinned commit SHA in this file and run the workspace checks (`cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`).
