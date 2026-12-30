@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { useUi } from "../store";
 import { useToasts } from "../toast";
-import type { Highlight } from "../types";
+import type { AiContextRef, AiEvent, Highlight } from "../types";
 import HighlightLayer from "./HighlightLayer";
 
 const h = vi.hoisted(() => ({
@@ -27,6 +27,18 @@ const h = vi.hoisted(() => ({
     url: "https://notion.so/page-123",
   })),
   exportHighlightsSiyuan: vi.fn(async () => "/Papr/Test - Highlights"),
+  aiGlobalChat:
+    vi.fn<
+      (
+        runId: string,
+        sessionId: number | null,
+        contexts: AiContextRef[],
+        history: unknown[],
+        question: string,
+        onToken: (ev: AiEvent) => void,
+      ) => Promise<void>
+    >(),
+  aiChatAbort: vi.fn<(runId: string) => Promise<void>>(async () => {}),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -41,6 +53,8 @@ vi.mock("../api", async (importOriginal) => {
     getSetting: h.getSetting,
     exportHighlightsNotion: h.exportHighlightsNotion,
     exportHighlightsSiyuan: h.exportHighlightsSiyuan,
+    aiGlobalChat: h.aiGlobalChat,
+    aiChatAbort: h.aiChatAbort,
   };
 });
 
@@ -60,6 +74,13 @@ beforeEach(async () => {
   h.exportHighlightsSiyuan
     .mockReset()
     .mockResolvedValue("/Papr/Test - Highlights");
+  h.aiGlobalChat
+    .mockReset()
+    .mockImplementation(async (_r, _s, _c, _h, _q, onToken) => {
+      onToken({ type: "delta", data: "Mocked AI answer" });
+      onToken({ type: "done" });
+    });
+  h.aiChatAbort.mockReset().mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -744,5 +765,210 @@ describe("HighlightLayer", () => {
         }),
       ),
     );
+  });
+
+  it("opens SelectionLookupPopover from toolbar, creates or appends highlight note, and hands off to AI Chat", async () => {
+    const html = "<p>Hello world today.</p>";
+    const { container, bodyRef } = renderLayer([], html);
+
+    const selectWorld = async () => {
+      const bodyEl = bodyRef.current;
+      const textNode = bodyEl?.querySelector("p")?.firstChild;
+      if (!bodyEl || !textNode) throw new Error("missing text node");
+      const range = document.createRange();
+      range.setStart(textNode, 6);
+      range.setEnd(textNode, 11);
+      range.getBoundingClientRect = () =>
+        ({
+          left: 120,
+          top: 140,
+          width: 48,
+          height: 16,
+          right: 168,
+          bottom: 156,
+          x: 120,
+          y: 140,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      await act(async () => {
+        fireEvent.mouseUp(bodyEl);
+        await new Promise((r) => window.setTimeout(r, 10));
+      });
+    };
+
+    await selectWorld();
+    const translateBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        '.hl-toolbar button[aria-label="Translate"]',
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    expect(
+      container.querySelector(
+        '.hl-toolbar button[aria-label="Explain in context"]',
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(translateBtn);
+    await waitFor(() => {
+      expect(container.querySelector(".sel-lookup-result")?.textContent).toBe(
+        "Mocked AI answer",
+      );
+    });
+
+    // Save as note creates a new highlight with formatted translation note
+    const saveNoteBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".sel-lookup-action-btn"),
+    ).find((b) => b.textContent?.includes("Save as note"));
+    expect(saveNoteBtn).toBeTruthy();
+    fireEvent.click(saveNoteBtn!);
+    await waitFor(() => {
+      expect(h.createHighlight).toHaveBeenCalledWith(
+        expect.objectContaining({
+          articleId: 1,
+          quote: "world",
+          textOffset: 6,
+          note: "[Translation] Mocked AI answer",
+        }),
+      );
+    });
+
+    // Continue in AI Chat opens AI chat with selection and closes popover
+    const askSpy = vi.spyOn(useUi.getState(), "askAiAboutSelection");
+    const continueBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".sel-lookup-action-btn"),
+    ).find((b) => b.textContent?.includes("Continue in AI Chat"));
+    expect(continueBtn).toBeTruthy();
+    fireEvent.click(continueBtn!);
+    expect(askSpy).toHaveBeenCalledWith(1, "Test", "world");
+    expect(container.querySelector(".sel-lookup-popover")).toBeNull();
+    askSpy.mockRestore();
+    window.getSelection()?.removeAllRanges();
+  });
+
+  it("appends lookup note to an existing matching highlight and dismisses popover on article change", async () => {
+    const html = "<p>Hello world today.</p>";
+    const existing: Highlight = {
+      id: 77,
+      articleId: 1,
+      quote: "world",
+      prefix: "Hello ",
+      suffix: " today.",
+      textOffset: 6,
+      color: "yellow",
+      note: "Existing note",
+      createdAt: "2026-12-22T00:00:00Z",
+    };
+    let resolveHighlights!: (rows: Highlight[]) => void;
+    h.listHighlights.mockImplementationOnce(
+      () =>
+        new Promise<Highlight[]>((resolve) => {
+          resolveHighlights = resolve;
+        }),
+    );
+    const bodyRef = createRef<HTMLDivElement>();
+    const { container, rerender } = render(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer
+          articleId={1}
+          articleTitle="Test"
+          bodyRef={bodyRef}
+          bodyVersion={html}
+        />
+      </>,
+    );
+
+    const textNode = bodyRef.current?.querySelector("p")?.firstChild;
+    if (!bodyRef.current || !textNode) throw new Error("missing text node");
+    const range = document.createRange();
+    range.setStart(textNode, 6);
+    range.setEnd(textNode, 11);
+    range.getBoundingClientRect = () =>
+      ({
+        left: 120,
+        top: 140,
+        width: 48,
+        height: 16,
+        right: 168,
+        bottom: 156,
+        x: 120,
+        y: 140,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    await act(async () => {
+      fireEvent.mouseUp(bodyRef.current!);
+      await new Promise((r) => window.setTimeout(r, 10));
+    });
+
+    const explainBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        '.hl-toolbar button[aria-label="Explain in context"]',
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+
+    // Resolve existing highlight before saving note so saveLookupAsNote finds it and appends
+    await act(async () => {
+      resolveHighlights([existing]);
+    });
+    await waitFor(() => {
+      expect(container.querySelector('mark[data-hl="77"]')).toBeTruthy();
+    });
+
+    fireEvent.click(explainBtn);
+    await waitFor(() => {
+      expect(container.querySelector(".sel-lookup-result")?.textContent).toBe(
+        "Mocked AI answer",
+      );
+    });
+
+    const saveNoteBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".sel-lookup-action-btn"),
+    ).find((b) => b.textContent?.includes("Save as note"));
+    fireEvent.click(saveNoteBtn!);
+    await waitFor(() => {
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(
+        77,
+        "Existing note\n\n[Context] Mocked AI answer",
+      );
+    });
+    expect(h.createHighlight).not.toHaveBeenCalled();
+
+    // Switching article dismisses the lookup popover
+    rerender(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer
+          articleId={2}
+          articleTitle="Next"
+          bodyRef={bodyRef}
+          bodyVersion={html}
+        />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".sel-lookup-popover")).toBeNull();
+    });
+    window.getSelection()?.removeAllRanges();
   });
 });

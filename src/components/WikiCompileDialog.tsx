@@ -8,6 +8,14 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
+import {
+  moveQuoteToDraft,
+  moveQuoteToExistingPage,
+  removeQuoteFromDraft,
+  splitQuoteToNewDraft,
+  type WikiQuoteMoveResult,
+} from "../lib/wikiQuoteMove";
+import { getWikiQuoteMoveCopy } from "../lib/wikiQuoteMoveI18n";
 import { reportError } from "../toast";
 import type { HighlightWithArticle } from "../types";
 import Icon from "./Icon";
@@ -101,6 +109,18 @@ export interface WikiCompileDialogProps {
 }
 
 type PendingGuardAction = "close" | "switchVault" | null;
+
+interface QuoteUndoSnapshot {
+  batch: WikiDraftBatch;
+  activeIndex: number;
+  message: string;
+  targetDraftIndex: number | null;
+}
+
+interface QuoteMenuState {
+  quoteIndex: number;
+  flipUp: boolean;
+}
 
 const DEFAULT_DOMAINS = [
   "systems",
@@ -196,7 +216,13 @@ export default function WikiCompileDialog({
   onToast,
 }: WikiCompileDialogProps) {
   const { t, i18n } = useTranslation();
+  const moveCopy = useMemo(
+    () => getWikiQuoteMoveCopy(i18n.language),
+    [i18n.language],
+  );
   const dialogRef = useRef<HTMLDivElement>(null);
+  const bodyScrollRef = useRef<HTMLDivElement>(null);
+  const quoteMenuRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   useFocusTrap(dialogRef);
@@ -221,6 +247,11 @@ export default function WikiCompileDialog({
   const [tagDraft, setTagDraft] = useState("");
   const [isDirty, setIsDirty] = useState(false);
   const [pendingGuard, setPendingGuard] = useState<PendingGuardAction>(null);
+  const [quoteMenu, setQuoteMenu] = useState<QuoteMenuState | null>(null);
+  const [existingPageQuery, setExistingPageQuery] = useState("");
+  const [undoSnapshot, setUndoSnapshot] = useState<QuoteUndoSnapshot | null>(
+    null,
+  );
 
   const [compiling, setCompiling] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
@@ -244,8 +275,17 @@ export default function WikiCompileDialog({
     onClose();
   }, [isBusy, hasUnsavedChanges, onClose]);
 
+  const closeQuoteMenu = useCallback(() => {
+    setQuoteMenu(null);
+    setExistingPageQuery("");
+  }, []);
+
   const handleEscape = useCallback(() => {
     if (isBusy) return;
+    if (quoteMenu !== null) {
+      closeQuoteMenu();
+      return;
+    }
     if (pendingGuard !== null) {
       setPendingGuard(null);
       return;
@@ -255,7 +295,31 @@ export default function WikiCompileDialog({
       return;
     }
     onClose();
-  }, [isBusy, pendingGuard, hasUnsavedChanges, onClose]);
+  }, [
+    isBusy,
+    quoteMenu,
+    closeQuoteMenu,
+    pendingGuard,
+    hasUnsavedChanges,
+    onClose,
+  ]);
+
+  // Close the quote routing menu when clicking outside of it.
+  useEffect(() => {
+    if (quoteMenu === null) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (quoteMenuRef.current?.contains(target)) return;
+      const el = target instanceof Element ? target : target.parentElement;
+      if (el?.closest("[data-wiki-quote-menu-trigger]")) return;
+      closeQuoteMenu();
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [quoteMenu, closeQuoteMenu]);
 
   const backdropProps = useBackdropClose(handleRequestClose);
   useEffect(() => registerOverlayEscape(handleEscape), [handleEscape]);
@@ -364,10 +428,14 @@ export default function WikiCompileDialog({
     [activeIndex],
   );
 
-  const selectTab = useCallback((idx: number) => {
-    setActiveIndex(idx);
-    setTagDraft("");
-  }, []);
+  const selectTab = useCallback(
+    (idx: number) => {
+      setActiveIndex(idx);
+      setTagDraft("");
+      closeQuoteMenu();
+    },
+    [closeQuoteMenu],
+  );
 
   const handleTabKeyDown = (
     e: React.KeyboardEvent<HTMLButtonElement>,
@@ -408,6 +476,8 @@ export default function WikiCompileDialog({
         setIsDirty(false);
         setPendingGuard(null);
         setErrorMsg(null);
+        setUndoSnapshot(null);
+        closeQuoteMenu();
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -451,6 +521,8 @@ export default function WikiCompileDialog({
       setActiveIndex(0);
       setTagDraft("");
       setIsDirty(false);
+      setUndoSnapshot(null);
+      closeQuoteMenu();
       setSavedBatches((prev) => [
         compiled,
         ...prev.filter((b) => b.batchId !== compiled.batchId),
@@ -471,6 +543,8 @@ export default function WikiCompileDialog({
     setIsDirty(false);
     setPendingGuard(null);
     setErrorMsg(null);
+    setUndoSnapshot(null);
+    closeQuoteMenu();
     onToast(t("wikiCompile.restoredToast", { count: saved.drafts.length }));
   };
 
@@ -586,6 +660,7 @@ export default function WikiCompileDialog({
 
   const handleSaveDraft = async (): Promise<boolean> => {
     if (!vaultPath || !batch || savingDraft) return false;
+    closeQuoteMenu();
     const payloadBatch = buildBatchWithPendingTag(batch);
     if (tagDraft.trim()) {
       setBatch(payloadBatch);
@@ -644,6 +719,7 @@ export default function WikiCompileDialog({
 
   const handleApproveAndWrite = async () => {
     if (!vaultPath || !batch || approving || keptCount === 0) return;
+    closeQuoteMenu();
     const payloadBatch = buildBatchWithPendingTag(batch);
     if (tagDraft.trim()) {
       setBatch(payloadBatch);
@@ -682,6 +758,130 @@ export default function WikiCompileDialog({
       if (mountedRef.current) setApproving(false);
     }
   };
+
+  const applyQuoteMove = (res: WikiQuoteMoveResult, message: string) => {
+    if (!batch || !res.movedQuote) return;
+    setUndoSnapshot({
+      batch,
+      activeIndex,
+      message,
+      targetDraftIndex: res.targetDraftIndex,
+    });
+    setBatch(res.batch);
+    setIsDirty(true);
+    closeQuoteMenu();
+  };
+
+  const handleToggleQuoteMenu = (
+    quoteIndex: number,
+    triggerEl: HTMLButtonElement,
+  ) => {
+    if (quoteMenu?.quoteIndex === quoteIndex) {
+      closeQuoteMenu();
+      return;
+    }
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const containerRect = bodyScrollRef.current?.getBoundingClientRect();
+    const bottomEdge = containerRect
+      ? Math.min(containerRect.bottom, window.innerHeight)
+      : window.innerHeight;
+    const spaceBelow = bottomEdge - triggerRect.bottom;
+    const spaceAbove =
+      triggerRect.top - (containerRect ? containerRect.top : 0);
+    const flipUp = spaceBelow < 260 && spaceAbove > spaceBelow;
+    setExistingPageQuery("");
+    setQuoteMenu({ quoteIndex, flipUp });
+  };
+
+  const handleMoveQuoteToDraft = (
+    quoteIndex: number,
+    targetDraftIndex: number,
+  ) => {
+    if (!batch) return;
+    const targetDraft = batch.drafts[targetDraftIndex];
+    if (!targetDraft) return;
+    const res = moveQuoteToDraft(
+      batch,
+      activeIndex,
+      quoteIndex,
+      targetDraftIndex,
+    );
+    applyQuoteMove(
+      res,
+      moveCopy.movedToDraftMessage(
+        targetDraft.title || t("wikiCompile.untitledTopic"),
+      ),
+    );
+  };
+
+  const handleMoveQuoteToExistingPage = (
+    quoteIndex: number,
+    page: WikiExistingPage,
+  ) => {
+    if (!batch) return;
+    const res = moveQuoteToExistingPage(batch, activeIndex, quoteIndex, page);
+    applyQuoteMove(res, moveCopy.mergedToExistingMessage(page.title));
+  };
+
+  const handleSplitQuoteToNewDraft = (quoteIndex: number) => {
+    if (!batch || !activeDraft) return;
+    const defaultTitle = moveCopy.newDraftDefaultTitle(activeDraft.title);
+    const res = splitQuoteToNewDraft(
+      batch,
+      activeIndex,
+      quoteIndex,
+      defaultTitle,
+    );
+    const created =
+      res.targetDraftIndex !== null
+        ? res.batch.drafts[res.targetDraftIndex]
+        : null;
+    applyQuoteMove(
+      res,
+      moveCopy.splitToNewDraftMessage(created?.title ?? defaultTitle),
+    );
+  };
+
+  const handleRemoveQuoteFromDraft = (quoteIndex: number) => {
+    if (!batch) return;
+    const res = removeQuoteFromDraft(batch, activeIndex, quoteIndex);
+    applyQuoteMove(res, moveCopy.removedQuoteMessage);
+  };
+
+  const handleUndoQuoteMove = () => {
+    if (!undoSnapshot) return;
+    setBatch(undoSnapshot.batch);
+    setActiveIndex(undoSnapshot.activeIndex);
+    setUndoSnapshot(null);
+    closeQuoteMenu();
+    setIsDirty(true);
+  };
+
+  const otherDraftTargets = useMemo(() => {
+    if (!batch) return [];
+    return batch.drafts
+      .map((draft, index) => ({ draft, index }))
+      .filter(({ index }) => index !== activeIndex);
+  }, [batch, activeIndex]);
+
+  const routableExistingPages = useMemo(() => {
+    const activeMergePath =
+      activeDraft?.mode === "merge"
+        ? (activeDraft.existingMatch?.relativePath ?? null)
+        : null;
+    return existingPages.filter((p) => p.relativePath !== activeMergePath);
+  }, [existingPages, activeDraft]);
+
+  const filteredExistingPages = useMemo(() => {
+    const needle = existingPageQuery.trim().toLowerCase();
+    if (!needle) return routableExistingPages;
+    return routableExistingPages.filter(
+      (p) =>
+        p.title.toLowerCase().includes(needle) ||
+        p.relativePath.toLowerCase().includes(needle) ||
+        p.domain.toLowerCase().includes(needle),
+    );
+  }, [routableExistingPages, existingPageQuery]);
 
   const currentRelPath = activeDraft
     ? `wiki/${slugifyWikiTitle(activeDraft.domain, "general")}/${slugifyWikiTitle(activeDraft.slug, "untitled")}.md`
@@ -868,7 +1068,7 @@ export default function WikiCompileDialog({
         )}
 
         {/* 3. Main Scrollable Content Area */}
-        <div className="wiki-compile-body">
+        <div className="wiki-compile-body" ref={bodyScrollRef}>
           {latestRecoverable && (
             <div className="wiki-compile-banner recovery">
               <div className="wiki-compile-banner-text">
@@ -1226,31 +1426,252 @@ export default function WikiCompileDialog({
                   </div>
                 )}
 
+                {/* Inline Single-Step Undo Banner */}
+                {undoSnapshot && (
+                  <div className="wiki-compile-undo-bar" role="status">
+                    <div className="wiki-compile-undo-text">
+                      <Icon name="info" size={15} />
+                      <span>{undoSnapshot.message}</span>
+                    </div>
+                    <div className="wiki-compile-undo-actions">
+                      {undoSnapshot.targetDraftIndex !== null &&
+                        undoSnapshot.targetDraftIndex !== activeIndex &&
+                        batch.drafts[undoSnapshot.targetDraftIndex] && (
+                          <button
+                            type="button"
+                            className="wiki-compile-link-btn"
+                            onClick={() =>
+                              selectTab(undoSnapshot.targetDraftIndex!)
+                            }
+                          >
+                            {moveCopy.viewTargetPage}
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        className="wiki-compile-undo-btn"
+                        onClick={handleUndoQuoteMove}
+                      >
+                        {moveCopy.undo}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Left-Bordered Verbatim Quote Blocks */}
                 <div className="wiki-compile-quotes">
-                  {withUniqueKeys(
-                    activeDraft.quotes,
-                    (q) =>
-                      `${q.articleId}-${q.highlightId ?? "none"}-${q.quote}`,
-                  ).map(({ key, item: q }) => (
-                    <blockquote key={key} className="wiki-compile-quote-block">
-                      <p className="wiki-compile-quote-text">
-                        {`\u201c${q.quote}\u201d`}
-                      </p>
-                      <div className="wiki-compile-quote-meta">
-                        <span>
-                          {t("wikiCompile.quoteSource", {
-                            title: q.articleTitle,
-                          })}
-                        </span>
-                        {q.note.trim() && (
-                          <span className="wiki-compile-quote-note">
-                            {t("wikiCompile.quoteNote", { note: q.note })}
-                          </span>
-                        )}
-                      </div>
-                    </blockquote>
-                  ))}
+                  {activeDraft.quotes.length === 0 ? (
+                    <div className="wiki-compile-empty-quotes" role="status">
+                      <span>{moveCopy.emptyDraftNotice}</span>
+                      {undoSnapshot && (
+                        <button
+                          type="button"
+                          className="wiki-compile-undo-btn"
+                          onClick={handleUndoQuoteMove}
+                        >
+                          {moveCopy.undo}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    withUniqueKeys(
+                      activeDraft.quotes,
+                      (q) =>
+                        `${q.articleId}-${q.highlightId ?? "none"}-${q.quote}`,
+                    ).map(({ key, item: q }, quoteIdx) => {
+                      const isMenuOpen = quoteMenu?.quoteIndex === quoteIdx;
+                      const snippet =
+                        q.quote.length > 24
+                          ? `${q.quote.slice(0, 24)}…`
+                          : q.quote;
+                      return (
+                        <blockquote
+                          key={key}
+                          className="wiki-compile-quote-block"
+                        >
+                          <div className="wiki-compile-quote-top">
+                            <p className="wiki-compile-quote-text">
+                              {`\u201c${q.quote}\u201d`}
+                            </p>
+                            <div className="wiki-compile-quote-menu-wrap">
+                              <button
+                                type="button"
+                                data-wiki-quote-menu-trigger={quoteIdx}
+                                className={`wiki-compile-quote-menu-btn${isMenuOpen ? " active" : ""}`}
+                                aria-haspopup="menu"
+                                aria-expanded={isMenuOpen}
+                                aria-label={moveCopy.menuButtonAria(snippet)}
+                                disabled={isBusy}
+                                onClick={(e) =>
+                                  handleToggleQuoteMenu(
+                                    quoteIdx,
+                                    e.currentTarget,
+                                  )
+                                }
+                              >
+                                <Icon name="more" size={15} />
+                              </button>
+                              {isMenuOpen && (
+                                <div
+                                  ref={quoteMenuRef}
+                                  className={`wiki-compile-quote-menu${quoteMenu.flipUp ? " flip-up" : ""}`}
+                                  role="menu"
+                                  aria-label={moveCopy.menuAriaLabel}
+                                  data-papr-overlay="menu"
+                                >
+                                  {otherDraftTargets.length > 0 && (
+                                    <div className="wiki-compile-quote-menu-group">
+                                      <div className="wiki-compile-quote-menu-label">
+                                        {moveCopy.groupMoveToDraft}
+                                      </div>
+                                      {otherDraftTargets.map(
+                                        ({
+                                          draft: target,
+                                          index: targetIdx,
+                                        }) => {
+                                          const modeLabel =
+                                            target.mode === "merge"
+                                              ? t("wikiCompile.modeMergeShort")
+                                              : t(
+                                                  "wikiCompile.modeCreateShort",
+                                                );
+                                          return (
+                                            <button
+                                              key={target.id}
+                                              type="button"
+                                              role="menuitem"
+                                              className="wiki-compile-quote-menu-item"
+                                              onClick={() =>
+                                                handleMoveQuoteToDraft(
+                                                  quoteIdx,
+                                                  targetIdx,
+                                                )
+                                              }
+                                            >
+                                              {target.title ||
+                                                t(
+                                                  "wikiCompile.untitledTopic",
+                                                )}{" "}
+                                              ({modeLabel})
+                                            </button>
+                                          );
+                                        },
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {routableExistingPages.length > 0 && (
+                                    <>
+                                      {otherDraftTargets.length > 0 && (
+                                        <div className="wiki-compile-quote-menu-sep" />
+                                      )}
+                                      <div className="wiki-compile-quote-menu-group">
+                                        <div className="wiki-compile-quote-menu-label">
+                                          {moveCopy.groupMergeExisting}
+                                        </div>
+                                        {routableExistingPages.length > 6 && (
+                                          <div className="wiki-compile-quote-menu-search">
+                                            <input
+                                              type="text"
+                                              className="wiki-compile-quote-menu-search-input"
+                                              placeholder={
+                                                moveCopy.searchExistingPlaceholder
+                                              }
+                                              aria-label={
+                                                moveCopy.searchExistingAria
+                                              }
+                                              value={existingPageQuery}
+                                              onChange={(e) =>
+                                                setExistingPageQuery(
+                                                  e.target.value,
+                                                )
+                                              }
+                                            />
+                                          </div>
+                                        )}
+                                        <div className="wiki-compile-quote-menu-list">
+                                          {filteredExistingPages.length ===
+                                          0 ? (
+                                            <div className="wiki-compile-quote-menu-empty">
+                                              {moveCopy.noMatchingPages}
+                                            </div>
+                                          ) : (
+                                            filteredExistingPages.map(
+                                              (page) => (
+                                                <button
+                                                  key={page.relativePath}
+                                                  type="button"
+                                                  role="menuitem"
+                                                  className="wiki-compile-quote-menu-item"
+                                                  onClick={() =>
+                                                    handleMoveQuoteToExistingPage(
+                                                      quoteIdx,
+                                                      page,
+                                                    )
+                                                  }
+                                                >
+                                                  <span className="wiki-compile-quote-menu-item-title">
+                                                    {page.title}
+                                                  </span>
+                                                  <span className="wiki-compile-quote-menu-item-path">
+                                                    {page.relativePath}
+                                                  </span>
+                                                </button>
+                                              ),
+                                            )
+                                          )}
+                                        </div>
+                                      </div>
+                                    </>
+                                  )}
+
+                                  {(otherDraftTargets.length > 0 ||
+                                    routableExistingPages.length > 0) && (
+                                    <div className="wiki-compile-quote-menu-sep" />
+                                  )}
+
+                                  <div className="wiki-compile-quote-menu-group">
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="wiki-compile-quote-menu-item"
+                                      onClick={() =>
+                                        handleSplitQuoteToNewDraft(quoteIdx)
+                                      }
+                                    >
+                                      {moveCopy.splitToNewDraft}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="wiki-compile-quote-menu-item danger"
+                                      onClick={() =>
+                                        handleRemoveQuoteFromDraft(quoteIdx)
+                                      }
+                                    >
+                                      {moveCopy.removeFromPage}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <div className="wiki-compile-quote-meta">
+                            <span>
+                              {t("wikiCompile.quoteSource", {
+                                title: q.articleTitle,
+                              })}
+                            </span>
+                            {q.note.trim() && (
+                              <span className="wiki-compile-quote-note">
+                                {t("wikiCompile.quoteNote", { note: q.note })}
+                              </span>
+                            )}
+                          </div>
+                        </blockquote>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             )

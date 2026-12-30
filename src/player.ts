@@ -13,7 +13,15 @@ import {
   setActiveAudioPlayback,
   subscribeTrackingPaused,
 } from "./lib/readingSessionTracker";
-import type { PodcastChapter } from "./types";
+import type { PodcastChapter, PodcastTranscriptCue } from "./types";
+
+export type PodcastTranscriptStatus =
+  "idle" | "loading" | "ready" | "empty" | "error";
+
+export interface PodcastTranscriptCacheEntry {
+  status: PodcastTranscriptStatus;
+  cues: PodcastTranscriptCue[];
+}
 
 export interface AudioTrack {
   kind: "audio";
@@ -67,6 +75,7 @@ const VOLUME_KEY = "player.volume";
 const MUTED_KEY = "player.muted";
 const VOICE_URI_KEY = "player.ttsVoiceUri";
 const AUTO_SCROLL_KEY = "player.ttsAutoScroll";
+const CAPTIONS_ENABLED_KEY = "player.captionsEnabled";
 const POSITIONS_KEY = "player.positions";
 const QUEUE_KEY = "player.queue";
 const MAX_SAVED_POSITIONS = 200;
@@ -79,6 +88,7 @@ interface StoredPosition {
 }
 
 const lastServerSyncAt = new Map<number, number>();
+let transcriptRequestSeq = 0;
 
 interface PlayerState {
   track: Track | null;
@@ -110,6 +120,10 @@ interface PlayerState {
   voiceUri: string;
   /** Whether Reader auto-scrolls the active TTS sentence into view. */
   autoScroll: boolean;
+  /** Whether the attached podcast live caption strip is enabled (persisted, default true). */
+  captionsEnabled: boolean;
+  /** Per-articleId cached podcast transcript cues and loading status. */
+  transcriptCache: Record<number, PodcastTranscriptCacheEntry>;
 
   /** Load a track and start playing it. Re-playing the same track toggles. */
   play: (track: Track) => void;
@@ -148,6 +162,10 @@ interface PlayerState {
   jumpToSentence: (index: number) => void;
   setVoiceUri: (uri: string) => void;
   setAutoScroll: (enabled: boolean) => void;
+  setCaptionsEnabled: (enabled: boolean) => void;
+  toggleCaptions: () => void;
+  loadPodcastTranscript: (articleId: number) => Promise<void>;
+  clearTranscriptCache: () => void;
   /** Update chapters on the active audio track when chapters resolve asynchronously. */
   setTrackChapters: (articleId: number, chapters: PodcastChapter[]) => void;
   /** Stop playback and tear the player down. */
@@ -198,6 +216,11 @@ function loadVoiceUri(): string {
 
 function loadAutoScroll(): boolean {
   const raw = localStorage.getItem(AUTO_SCROLL_KEY);
+  return raw === null ? true : raw !== "false";
+}
+
+function loadCaptionsEnabled(): boolean {
+  const raw = localStorage.getItem(CAPTIONS_ENABLED_KEY);
   return raw === null ? true : raw !== "false";
 }
 
@@ -330,6 +353,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   ttsRevision: 0,
   voiceUri: loadVoiceUri(),
   autoScroll: loadAutoScroll(),
+  captionsEnabled: loadCaptionsEnabled(),
+  transcriptCache: {},
 
   play: (track) => {
     const cur = get().track;
@@ -664,6 +689,106 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   setAutoScroll: (enabled) => {
     localStorage.setItem(AUTO_SCROLL_KEY, String(enabled));
     set({ autoScroll: enabled });
+  },
+  setCaptionsEnabled: (enabled) => {
+    const next = Boolean(enabled);
+    try {
+      localStorage.setItem(CAPTIONS_ENABLED_KEY, String(next));
+    } catch {
+      // Ignore storage quota errors.
+    }
+    set({ captionsEnabled: next });
+  },
+  toggleCaptions: () => {
+    get().setCaptionsEnabled(!get().captionsEnabled);
+  },
+  loadPodcastTranscript: async (articleId) => {
+    const existing = get().transcriptCache[articleId];
+    if (
+      existing &&
+      (existing.status === "ready" ||
+        existing.status === "empty" ||
+        existing.status === "loading")
+    ) {
+      return;
+    }
+
+    let fetchFn: typeof api.fetchPodcastTranscript | undefined;
+    try {
+      fetchFn = api.fetchPodcastTranscript;
+    } catch {
+      return;
+    }
+    if (typeof fetchFn !== "function") {
+      set((s) => ({
+        transcriptCache: {
+          ...s.transcriptCache,
+          [articleId]: { status: "empty", cues: [] },
+        },
+      }));
+      return;
+    }
+
+    const reqSeq = ++transcriptRequestSeq;
+    set((s) => ({
+      transcriptCache: {
+        ...s.transcriptCache,
+        [articleId]: { status: "loading", cues: [] },
+      },
+    }));
+
+    const isStale = () => {
+      const curTrack = get().track;
+      return (
+        transcriptRequestSeq !== reqSeq ||
+        curTrack?.kind !== "audio" ||
+        curTrack.articleId !== articleId
+      );
+    };
+
+    try {
+      const result = await fetchFn(articleId);
+      if (isStale()) {
+        // Clear dangling loading state so returning to this episode later can retry.
+        set((s) => {
+          if (s.transcriptCache[articleId]?.status !== "loading") return s;
+          const next = { ...s.transcriptCache };
+          delete next[articleId];
+          return { transcriptCache: next };
+        });
+        return;
+      }
+      const cues = Array.isArray(result?.cues) ? result.cues : [];
+      set((s) => ({
+        transcriptCache: {
+          ...s.transcriptCache,
+          [articleId]: {
+            status: cues.length > 0 ? "ready" : "empty",
+            cues,
+          },
+        },
+      }));
+    } catch {
+      if (isStale()) {
+        set((s) => {
+          if (s.transcriptCache[articleId]?.status !== "loading") return s;
+          const next = { ...s.transcriptCache };
+          delete next[articleId];
+          return { transcriptCache: next };
+        });
+        return;
+      }
+      set((s) => ({
+        transcriptCache: {
+          ...s.transcriptCache,
+          [articleId]: { status: "error", cues: [] },
+        },
+      }));
+    }
+  },
+  clearTranscriptCache: () => {
+    transcriptRequestSeq += 1;
+    set({ transcriptCache: {} });
   },
   setTrackChapters: (articleId, chapters) =>
     set((s) => {
