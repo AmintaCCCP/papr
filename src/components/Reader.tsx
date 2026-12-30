@@ -1859,9 +1859,17 @@ function Reader({ onToast }: Props) {
     !hasBlocks &&
     !translationActive;
   const sourceBlockCount = useMemo(
-    () => (isPaused && !pausedByJob ? countTranslatableBlocks(baseBody) : 0),
-    [isPaused, pausedByJob, baseBody],
+    () => (isPaused ? countTranslatableBlocks(baseBody) : 0),
+    [isPaused, baseBody],
   );
+  // A reopened article (or one whose job was cleared) has no in-memory
+  // counters, so derive the paused progress from the cached blocks instead of
+  // showing "Paused 0/N".
+  const needsCachedPauseCounters =
+    isPaused &&
+    !pausedByJob &&
+    sourceBlockCount > 0 &&
+    Object.keys(translatedBlocks).length > 0;
   const statusPhase: TranslationControlPhase = cancelling
     ? "cancelling"
     : translating
@@ -1869,12 +1877,14 @@ function Reader({ onToast }: Props) {
       : isPaused
         ? "paused"
         : "done";
-  const statusDone =
-    translationActive || pausedByJob
+  const statusDone = needsCachedPauseCounters
+    ? Object.keys(translatedBlocks).length
+    : translationActive || pausedByJob
       ? (jobForTarget?.done ?? 0)
       : Object.keys(translatedBlocks).length;
-  const statusTotal =
-    translationActive || pausedByJob
+  const statusTotal = needsCachedPauseCounters
+    ? sourceBlockCount
+    : translationActive || pausedByJob
       ? (jobForTarget?.total ?? 0)
       : sourceBlockCount;
   const statusRemaining =

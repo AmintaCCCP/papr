@@ -1,5 +1,4 @@
 export interface TranslationControlCopy {
-  statusGroupAria: string;
   translating: (done: number, total: number) => string;
   stopping: string;
   cancel: string;
@@ -23,7 +22,6 @@ function resolveLang(language?: string): Lang {
 
 const DICT: Record<Lang, TranslationControlCopy> = {
   zh: {
-    statusGroupAria: "翻译进度与控制",
     translating: (done, total) =>
       total > 0 ? `翻译中 ${done}/${total}` : "翻译中…",
     stopping: "正在停止…",
@@ -39,7 +37,6 @@ const DICT: Record<Lang, TranslationControlCopy> = {
     retranslateAria: "重新翻译全文",
   },
   en: {
-    statusGroupAria: "Translation progress and controls",
     translating: (done, total) =>
       total > 0 ? `Translating ${done}/${total}` : "Translating…",
     stopping: "Stopping…",
@@ -57,7 +54,6 @@ const DICT: Record<Lang, TranslationControlCopy> = {
     retranslateAria: "Retranslate full article",
   },
   ja: {
-    statusGroupAria: "翻訳の進捗と操作",
     translating: (done, total) =>
       total > 0 ? `翻訳中 ${done}/${total}` : "翻訳中…",
     stopping: "停止中…",

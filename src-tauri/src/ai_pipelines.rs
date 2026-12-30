@@ -946,6 +946,14 @@ fn emit_translation_cancelled(
     }
 }
 
+// A run can start holding an already-cancelled signal: `register_translation_run`
+// cancels the previous same-article run, and a Resume reuses that signal. So a
+// cancel seen before the first batch is stale — run the first batch so the next
+// per-batch check is a real stop point instead of a dead-end Resume.
+fn cancelled_between_batches(cancel: &Option<Arc<CancelSignal>>, batch_index: usize) -> bool {
+    batch_index > 0 && is_translation_cancelled(cancel)
+}
+
 pub(crate) async fn run_translation(
     app: &AppHandle,
     req: TranslateRequest,
@@ -1137,23 +1145,14 @@ pub(crate) async fn run_translation_with_cancel(
     let system = translate::translate_system_prompt(target_name);
     let block_system = translate::translate_blocks_system_prompt(target_name);
 
-    if is_translation_cancelled(&cancel) {
-        emit_translation_cancelled(&on_event, 0, total);
-        return Ok(TranslateOutcome::Completed {
-            translated_html: String::new(),
-            translated_title: None,
-            translated_lang: target,
-            translated_blocks: Vec::new(),
-            saved: false,
-        });
-    }
-
     // Translate the title alongside the body via a one-line `<h1>` fragment.
     // Skipped for tweet cards; a failed title request never sinks the body.
-    check_translation_budget(app, &state, budget, &mut backend, &mut stamp).await?;
-    let translated_title = if is_card || article_title.trim().is_empty() {
+    // A run cancelled before it starts skips the title so no budget is spent.
+    let pre_title_cancel = is_translation_cancelled(&cancel);
+    let translated_title = if is_card || article_title.trim().is_empty() || pre_title_cancel {
         None
     } else {
+        check_translation_budget(app, &state, budget, &mut backend, &mut stamp).await?;
         let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
         let title_stamp = stamp.as_ref().map(UsageStamp::restart);
         match backend
@@ -1199,7 +1198,7 @@ pub(crate) async fn run_translation_with_cancel(
 
     if is_card {
         for (i, batch) in card_batches.iter().enumerate() {
-            if is_translation_cancelled(&cancel) {
+            if cancelled_between_batches(&cancel, i) {
                 emit_translation_cancelled(&on_event, i, total);
                 return Ok(TranslateOutcome::Completed {
                     translated_html: String::new(),
@@ -1255,7 +1254,7 @@ pub(crate) async fn run_translation_with_cancel(
         }
     } else if !indexed_batches.is_empty() {
         for (i, batch) in indexed_batches.iter().enumerate() {
-            if is_translation_cancelled(&cancel) {
+            if cancelled_between_batches(&cancel, i) {
                 emit_translation_cancelled(&on_event, i, total);
                 return Ok(TranslateOutcome::Completed {
                     translated_html: String::new(),
@@ -1346,7 +1345,7 @@ pub(crate) async fn run_translation_with_cancel(
         }
     } else {
         for (i, batch) in legacy_batches.iter().enumerate() {
-            if is_translation_cancelled(&cancel) {
+            if cancelled_between_batches(&cancel, i) {
                 emit_translation_cancelled(&on_event, i, total);
                 return Ok(TranslateOutcome::Completed {
                     translated_html: String::new(),
@@ -2130,6 +2129,18 @@ mod tests {
             Ok(_) => panic!("expected noArticleBody error when body is empty"),
         };
         assert_eq!(err.code_str(), "noArticleBody");
+    }
+
+    #[test]
+    fn a_cancel_seen_before_the_first_batch_does_not_stop_it() {
+        let cancel = Some(Arc::new(CancelSignal::new()));
+        // Already cancelled on entry (stale signal from a replaced Resume run).
+        if let Some(sig) = &cancel {
+            sig.cancel();
+        }
+        assert!(!cancelled_between_batches(&cancel, 0));
+        assert!(cancelled_between_batches(&cancel, 1));
+        assert!(!cancelled_between_batches(&None, 3));
     }
 
     #[test]
