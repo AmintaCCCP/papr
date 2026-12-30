@@ -12,16 +12,26 @@ on:
         default: "508ae30ef672c0c523365d1671fbbd29851ada4d"
         type: string
       release_tag:
-        description: "GitHub release tag to publish sidecar archives (default: neutts-v1)"
+        description: "GitHub release tag to publish sidecar archives (must match ^neutts-v[0-9A-Za-z._-]+$; required when publish_release is true)"
         required: false
-        default: "neutts-v1"
+        default: ""
         type: string
+      publish_release:
+        description: "Publish sidecar archives to a GitHub Release (default: false; build & upload short-lived artifacts only)"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create new manual GitHub Releases as drafts (default: true; non-draft publishing requires main branch)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-neutts-sidecar-${{ github.ref }}
+  group: build-neutts-sidecar-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -143,6 +153,8 @@ jobs:
     steps: &neutts-build-steps
       - name: Checkout Papr repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -155,7 +167,14 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          brew install cmake ninja
+          missing=()
+          command -v cmake >/dev/null 2>&1 || missing+=(cmake)
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "cmake and ninja are already installed; skipping Homebrew."
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${missing[@]}"
+          fi
 
       - name: Verify ClangCL toolchain (Windows)
         if: runner.os == 'Windows'
@@ -319,6 +338,7 @@ jobs:
           name: neutts-sidecar-${{ matrix.target }}
           path: dist/neutts-sidecar-${{ matrix.target }}.${{ matrix.archive_ext }}
           if-no-files-found: error
+          retention-days: 3
 
   build-sidecar-macos:
     name: Build (${{ matrix.target }})
@@ -339,18 +359,126 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Validate release publish gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/neutts-v* ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^neutts-v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}'. Sidecar release tags must match ^neutts-v[0-9A-Za-z._-]+$."
+              exit 1
+            fi
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "is_draft=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag push '${GITHUB_REF}' authorized to publish release '${GITHUB_REF_NAME}'."
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "${INPUT_PUBLISH_RELEASE:-false}" != "true" ]; then
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              echo "release_tag=" >> "$GITHUB_OUTPUT"
+              echo "is_draft=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::publish_release is false; skipping GitHub Release publish and uploading short-lived artifacts only."
+              exit 0
+            fi
+
+            release_tag="$(printf '%s' "${INPUT_RELEASE_TAG:-}" | tr '\r\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -z "$release_tag" ]; then
+              echo "::error::publish_release=true requires a non-empty release_tag input."
+              exit 1
+            fi
+
+            if [[ ! "$release_tag" =~ ^neutts-v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release_tag '${release_tag}'. Sidecar release tags must match ^neutts-v[0-9A-Za-z._-]+$ (e.g., neutts-v1, neutts-v1-rc1, neutts-v2.0.0-beta.1)."
+              exit 1
+            fi
+
+            is_draft="true"
+            if [ "${INPUT_DRAFT:-true}" = "false" ]; then
+              is_draft="false"
+            fi
+
+            if [ "$is_draft" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::Publishing a non-draft public GitHub Release via workflow_dispatch is restricted to refs/heads/main (current ref: ${GITHUB_REF}). Re-run from main or set draft=true."
+              exit 1
+            fi
+
+            if [ "$is_draft" = "true" ]; then
+              err_file="$(mktemp)"
+              trap 'rm -f "$err_file"' EXIT
+              gh_rc=0
+              existing_draft="$(gh release view "$release_tag" --repo "$GH_REPO" --json isDraft -q .isDraft 2>"$err_file")" || gh_rc=$?
+              gh_err="$(cat "$err_file")"
+              rm -f "$err_file"
+              trap - EXIT
+
+              if [ "$gh_rc" -eq 0 ]; then
+                existing_draft="$(printf '%s' "$existing_draft" | tr -d '[:space:]')"
+                if [ "$existing_draft" = "false" ]; then
+                  echo "::error::Release '${release_tag}' already exists as a published (non-draft) GitHub Release; draft=true cannot overwrite an existing published release. Re-run from refs/heads/main with draft=false to update a published release, or use a new release_tag for a draft."
+                  exit 1
+                elif [ "$existing_draft" != "true" ]; then
+                  echo "::error::Unexpected isDraft value '${existing_draft}' returned by 'gh release view' for '${release_tag}'."
+                  exit 1
+                fi
+              elif printf '%s' "$gh_err" | grep -qi 'release not found'; then
+                : # Release does not exist yet; safe to create as draft.
+              else
+                gh_err_msg="$(printf '%s' "$gh_err" | tr '\r\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                echo "::error::Failed to query existing release '${release_tag}' (exit ${gh_rc}): ${gh_err_msg:-no error output}"
+                exit 1
+              fi
+            fi
+
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+            echo "is_draft=${is_draft}" >> "$GITHUB_OUTPUT"
+            echo "::notice::Manual publish authorized for release '${release_tag}' (draft=${is_draft}, ref=${GITHUB_REF})."
+            exit 0
+          fi
+
+          echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          echo "release_tag=" >> "$GITHUB_OUTPUT"
+          echo "is_draft=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::Event '${EVENT_NAME}' on ref '${GITHUB_REF}' does not publish a GitHub Release."
+
       - name: Download all sidecar archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate and verify SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum neutts-sidecar-* > SHA256SUMS.txt
+          expected_archives=(
+            neutts-sidecar-linux-x64.tar.gz
+            neutts-sidecar-macos-arm64.tar.gz
+            neutts-sidecar-windows-x64.zip
+          )
+          for archive in "${expected_archives[@]}"; do
+            if [ ! -s "$archive" ]; then
+              echo "::error::Expected sidecar archive '${archive}' is missing or empty."
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${expected_archives[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload combined release bundle artifact
@@ -358,20 +486,65 @@ jobs:
         with:
           name: neutts-sidecar-release-bundle
           path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
-      - name: Publish to GitHub Release (on neutts-v* tag or explicit release_tag)
-        if: startsWith(github.ref, 'refs/tags/neutts-v') || inputs.release_tag != ''
+      - name: Attest build provenance
+        if: steps.gate.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-assets/*
+
+      - name: Publish to GitHub Release (on neutts-v* tag or explicit publish_release)
+        if: steps.gate.outputs.should_publish == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ steps.gate.outputs.release_tag }}
+          IS_DRAFT: ${{ steps.gate.outputs.is_draft }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+          (
+            cd release-assets
+            if [ ! -s SHA256SUMS.txt ]; then
+              echo "::error::SHA256SUMS.txt is missing or empty before release upload."
+              exit 1
+            fi
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          gh_rc=0
+          existing_draft="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft -q .isDraft 2>"$err_file")" || gh_rc=$?
+          gh_err="$(cat "$err_file")"
+          rm -f "$err_file"
+          trap - EXIT
+
+          if [ "$gh_rc" -eq 0 ]; then
+            existing_draft="$(printf '%s' "$existing_draft" | tr -d '[:space:]')"
+            if [ "$existing_draft" != "true" ] && [ "$existing_draft" != "false" ]; then
+              echo "::error::Unexpected isDraft value '${existing_draft}' returned by 'gh release view' for '${RELEASE_TAG}'."
+              exit 1
+            fi
+            if [ "$IS_DRAFT" = "true" ] && [ "$existing_draft" = "false" ]; then
+              echo "::error::Refusing to upload with IS_DRAFT=true to existing published (non-draft) release '${RELEASE_TAG}'."
+              exit 1
+            fi
             gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GH_REPO"
-          else
-            gh release create "$RELEASE_TAG" release-assets/* \
-              --repo "$GH_REPO" \
-              --title "NeuTTS Sidecar ${RELEASE_TAG} (Zero Telemetry)" \
+          elif printf '%s' "$gh_err" | grep -qi 'release not found'; then
+            create_args=(
+              --repo "$GH_REPO"
+              --title "NeuTTS Sidecar ${RELEASE_TAG} (Zero Telemetry)"
               --notes "Prebuilt zero-telemetry NeuTTS CLI sidecar runtime + libneutts + neutts-data + 22 preset .mtv voices. Built with -DNEUTTS_TELEMETRY_DEFAULT=-1 -DNEUTTS_TELEMETRY_URL=\"\"."
+            )
+            if [ "$IS_DRAFT" = "true" ]; then
+              create_args+=(--draft)
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* "${create_args[@]}"
+          else
+            gh_err_msg="$(printf '%s' "$gh_err" | tr '\r\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            echo "::error::Failed to query GitHub Release '${RELEASE_TAG}' (exit ${gh_rc}): ${gh_err_msg:-no error output}"
+            exit 1
           fi
