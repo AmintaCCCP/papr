@@ -56,9 +56,18 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     assert!(a.len() >= m * k);
     let mut out = vec![0.0; m * n];
     // row blocks, each on one thread (when the step is worth splitting): every value is computed the same way
-    let rows = if m < 2 * MB { m.max(1) } else { crate::par::block_rows(m, m).next_multiple_of(MR) };
+    let rows = if m < 2 * MB {
+        m.max(1)
+    } else {
+        crate::par::block_rows(m, m).next_multiple_of(MR)
+    };
     crate::par::chunks_mut(&mut out, rows * n, m * n * k, |i, out| {
-        gemm_rows(&a[i * rows * k..(i * rows + out.len() / n.max(1)) * k], b, bias, out)
+        gemm_rows(
+            &a[i * rows * k..(i * rows + out.len() / n.max(1)) * k],
+            b,
+            bias,
+            out,
+        )
     });
     out
 }
@@ -90,7 +99,8 @@ fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
                     }
                 }
                 for r in 0..rows {
-                    out[(i + r) * n + j0..(i + r) * n + j0 + cols].copy_from_slice(&tile[r][..cols]);
+                    out[(i + r) * n + j0..(i + r) * n + j0 + cols]
+                        .copy_from_slice(&tile[r][..cols]);
                 }
                 i += rows;
             }
@@ -99,9 +109,18 @@ fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
 }
 
 /// out = init + rows(a) x panel, for R rows of `a` (each k long) and one panel of NR columns.
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")))))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", any(target_os = "android", target_os = "linux"))
+)))]
 #[inline(always)]
-fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
+fn kernel<const R: usize>(
+    a: &[f32],
+    k: usize,
+    panel: &[f32],
+    init: &[f32; NR],
+    out: &mut [[f32; NR]; R],
+) {
     let rows: [&[f32]; R] = core::array::from_fn(|r| &a[r * k..(r + 1) * k]);
     let mut acc = [*init; R];
     for (p, b) in panel[..k * NR].chunks_exact(NR).enumerate() {
@@ -119,7 +138,13 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
 #[inline(always)]
 #[allow(unsafe_code)]
-fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
+fn kernel<const R: usize>(
+    a: &[f32],
+    k: usize,
+    panel: &[f32],
+    init: &[f32; NR],
+    out: &mut [[f32; NR]; R],
+) {
     const { assert!(NR == 16 && (R == 1 || R == 2)) };
     assert!(a.len() >= R * k && panel.len() >= k * NR);
     if k == 0 {
@@ -202,7 +227,13 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(unsafe_code)]
-fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
+fn kernel<const R: usize>(
+    a: &[f32],
+    k: usize,
+    panel: &[f32],
+    init: &[f32; NR],
+    out: &mut [[f32; NR]; R],
+) {
     use core::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
     const { assert!(NR == 16) };
     assert!(a.len() >= R * k && panel.len() >= k * NR);
@@ -210,12 +241,22 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
     // (row r reads a[r*k + p], p < k; panel reads panel[p*16 .. p*16+16], p < k).
     unsafe {
         let ip = init.as_ptr();
-        let start: [float32x4_t; 4] = [vld1q_f32(ip), vld1q_f32(ip.add(4)), vld1q_f32(ip.add(8)), vld1q_f32(ip.add(12))];
+        let start: [float32x4_t; 4] = [
+            vld1q_f32(ip),
+            vld1q_f32(ip.add(4)),
+            vld1q_f32(ip.add(8)),
+            vld1q_f32(ip.add(12)),
+        ];
         let mut acc = [start; R];
         let (ap, bp) = (a.as_ptr(), panel.as_ptr());
         for p in 0..k {
             let b = bp.add(p * NR);
-            let (b0, b1, b2, b3) = (vld1q_f32(b), vld1q_f32(b.add(4)), vld1q_f32(b.add(8)), vld1q_f32(b.add(12)));
+            let (b0, b1, b2, b3) = (
+                vld1q_f32(b),
+                vld1q_f32(b.add(4)),
+                vld1q_f32(b.add(8)),
+                vld1q_f32(b.add(12)),
+            );
             for (r, acc) in acc.iter_mut().enumerate() {
                 let x = vdupq_n_f32(*ap.add(r * k + p));
                 acc[0] = vfmaq_f32(acc[0], b0, x);
@@ -231,4 +272,3 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
         }
     }
 }
-
