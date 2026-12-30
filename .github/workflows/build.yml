@@ -302,11 +302,12 @@ jobs:
         with:
           workspaces: .
           key: ${{ matrix.target }}
-          # Only main writes. Every branch writing its own copy is what filled
-          # the 10 GB repo cache budget and made the next build start cold;
-          # branch runs still restore main's entry, which is the part that
-          # saves the dependency compile.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only main on non-local runners writes. Every branch writing its own
+          # copy filled the 10 GB repo cache budget and made the next build start
+          # cold, and local self-hosted Mac runners (`mac-local-*`) should not
+          # upload large Rust caches back to GitHub/Azure Blob Storage; branch
+          # and local runs still restore main's entry.
+          save-if: ${{ github.ref == 'refs/heads/main' && !startsWith(runner.name, 'mac-local-') }}
 
       # tauri-action shells out to `pnpm tauri build`, so node_modules must
       # exist even though the frontend is not rebuilt here.

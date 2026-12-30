@@ -299,6 +299,10 @@ jobs:
         with:
           workspaces: .
           key: ${{ matrix.cli_target }}
+          # Restore warm caches if available, but never upload tag-only caches
+          # during Post Cache Rust build (large ~640+ MB uploads to GitHub/Azure
+          # Blob Storage can fail local Mac runners after release uploads succeed).
+          save-if: false
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
