@@ -1102,15 +1102,76 @@ async fn synthesize_os_tts(text: &str, temp_dir: &Path, idx: usize) -> AppResult
     decode_audio_to_mono_pcm(status_res, Some("wav"), EXPORT_SAMPLE_RATE)
 }
 
-#[cfg(target_os = "macos")]
-fn run_os_speech_to_wav(text: &str, out_wav: &Path) -> AppResult<()> {
-    let status = std::process::Command::new("say")
-        .arg("-o")
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_command_with_stdin(
+    cmd: &mut std::process::Command,
+    input: &[u8],
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let res = stdin.write_all(input);
+        drop(stdin);
+        res
+    } else {
+        Ok(())
+    };
+    let status = child.wait()?;
+    match write_res {
+        Ok(()) => Ok(status),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            if status.success() {
+                Err(err)
+            } else {
+                Ok(status)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_say_command(out_wav: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("say");
+    cmd.arg("-o")
         .arg(out_wav)
         .arg("--file-format=WAVE")
         .arg("--data-format=LEI16@22050")
-        .arg(text)
-        .status()
+        .arg("-f")
+        .arg("-");
+    cmd
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_espeak_command(bin: &str, out_wav: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("-w").arg(out_wav).arg("--stdin");
+    cmd
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sanitize_pico2wave_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.starts_with('-') {
+        std::borrow::Cow::Owned(format!(" {text}"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_pico2wave_command(text: &str, out_wav: &Path) -> std::process::Command {
+    let safe_text = sanitize_pico2wave_text(text);
+    let mut cmd = std::process::Command::new("pico2wave");
+    cmd.arg("-w").arg(out_wav).arg("--").arg(safe_text.as_ref());
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn run_os_speech_to_wav(text: &str, out_wav: &Path) -> AppResult<()> {
+    let mut cmd = build_macos_say_command(out_wav);
+    let status = run_command_with_stdin(&mut cmd, text.as_bytes())
         .map_err(|e| AppError::other(format!("macOS `say` failed: {e}")))?;
     if !status.success() {
         return Err(AppError::other(format!("macOS `say` exited with {status}")));
@@ -1121,23 +1182,14 @@ fn run_os_speech_to_wav(text: &str, out_wav: &Path) -> AppResult<()> {
 #[cfg(target_os = "linux")]
 fn run_os_speech_to_wav(text: &str, out_wav: &Path) -> AppResult<()> {
     for bin in ["espeak-ng", "espeak"] {
-        if let Ok(status) = std::process::Command::new(bin)
-            .arg("-w")
-            .arg(out_wav)
-            .arg(text)
-            .status()
-        {
+        let mut cmd = build_linux_espeak_command(bin, out_wav);
+        if let Ok(status) = run_command_with_stdin(&mut cmd, text.as_bytes()) {
             if status.success() {
                 return Ok(());
             }
         }
     }
-    if let Ok(status) = std::process::Command::new("pico2wave")
-        .arg("-w")
-        .arg(out_wav)
-        .arg(text)
-        .status()
-    {
+    if let Ok(status) = build_linux_pico2wave_command(text, out_wav).status() {
         if status.success() {
             return Ok(());
         }
@@ -2283,5 +2335,340 @@ mod tests {
 
         assert_eq!(err.code_str(), "ttsCloudFailed");
         assert_eq!(finished.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn macos_say_command_reads_text_from_stdin_only() {
+        let out_wav = Path::new("/tmp/briefing-test.wav");
+        let cmd = build_macos_say_command(out_wav);
+        assert_eq!(cmd.get_program(), "say");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("-o"),
+                out_wav.as_os_str(),
+                std::ffi::OsStr::new("--file-format=WAVE"),
+                std::ffi::OsStr::new("--data-format=LEI16@22050"),
+                std::ffi::OsStr::new("-f"),
+                std::ffi::OsStr::new("-"),
+            ]
+        );
+    }
+
+    #[test]
+    fn linux_espeak_commands_use_stdin_only() {
+        let out_wav = Path::new("/tmp/briefing-test.wav");
+        for bin in ["espeak-ng", "espeak"] {
+            let cmd = build_linux_espeak_command(bin, out_wav);
+            assert_eq!(cmd.get_program(), bin);
+            let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+            assert_eq!(
+                args,
+                vec![
+                    std::ffi::OsStr::new("-w"),
+                    out_wav.as_os_str(),
+                    std::ffi::OsStr::new("--stdin"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn linux_pico2wave_command_terminates_options_and_prefixes_leading_dash() {
+        let out_wav = Path::new("/tmp/briefing-test.wav");
+        let dash_payloads = [
+            "-f/tmp/marker.txt",
+            "-o/tmp/out.wav",
+            "-w/tmp/out.wav",
+            "--help",
+            "--stdin",
+        ];
+
+        for payload in dash_payloads {
+            let cmd = build_linux_pico2wave_command(payload, out_wav);
+            assert_eq!(cmd.get_program(), "pico2wave");
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "-w".to_string(),
+                    out_wav.to_string_lossy().into_owned(),
+                    "--".to_string(),
+                    format!(" {payload}"),
+                ]
+            );
+            // Verify no argument before "--" starts with "-" and carries the payload.
+            let sep_idx = args.iter().position(|a| a == "--").unwrap();
+            for opt in &args[..sep_idx] {
+                assert!(!opt.contains(payload));
+            }
+            assert!(args[sep_idx + 1].starts_with(" -"));
+        }
+
+        let normal_cmd = build_linux_pico2wave_command("Daily briefing summary", out_wav);
+        let normal_args: Vec<String> = normal_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            normal_args,
+            vec![
+                "-w".to_string(),
+                out_wav.to_string_lossy().into_owned(),
+                "--".to_string(),
+                "Daily briefing summary".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_os_tts_arg_isolation_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        static PATH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        struct ScopedPathOverride {
+            _lock: tokio::sync::MutexGuard<'static, ()>,
+            previous_path: Option<std::ffi::OsString>,
+        }
+
+        impl ScopedPathOverride {
+            fn apply_with_guard(lock: tokio::sync::MutexGuard<'static, ()>, dir: &Path) -> Self {
+                let previous_path = std::env::var_os("PATH");
+                let mut new_path = std::ffi::OsString::from(dir.as_os_str());
+                if let Some(ref prev) = previous_path {
+                    new_path.push(":");
+                    new_path.push(prev);
+                }
+                std::env::set_var("PATH", &new_path);
+                Self {
+                    _lock: lock,
+                    previous_path,
+                }
+            }
+
+            fn prepend(dir: &Path) -> Self {
+                Self::apply_with_guard(PATH_ENV_LOCK.blocking_lock(), dir)
+            }
+
+            async fn prepend_async(dir: &Path) -> Self {
+                Self::apply_with_guard(PATH_ENV_LOCK.lock().await, dir)
+            }
+        }
+
+        impl Drop for ScopedPathOverride {
+            fn drop(&mut self) {
+                match &self.previous_path {
+                    Some(prev) => std::env::set_var("PATH", prev),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        fn write_executable(path: &Path, script: &str) {
+            std::fs::write(path, script).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+
+        fn sample_valid_wav() -> Vec<u8> {
+            let seg = PcmSegment {
+                label: "stub".to_string(),
+                sample_rate: EXPORT_SAMPLE_RATE,
+                samples: vec![120; 441],
+            };
+            stitch_wav_with_pauses_and_markers("Stub", &[seg], EXPORT_SAMPLE_RATE, 0).unwrap()
+        }
+
+        #[tokio::test]
+        async fn synthesize_briefing_wav_isolates_dash_prefixed_headings_and_bodies_via_stdin() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sample_wav = tmp.path().join("sample.wav");
+            std::fs::write(&sample_wav, sample_valid_wav()).unwrap();
+            let log_dir = tmp.path().join("logs");
+            std::fs::create_dir(&log_dir).unwrap();
+
+            let stub_script = format!(
+                r#"#!/bin/sh
+set -eu
+out=""
+seen_sep=0
+idx=0
+out_log="$(mktemp "{log_dir}/call.XXXXXX")"
+stdin_log="${{out_log}}.stdin"
+cat > "$stdin_log"
+for arg in "$@"; do
+    printf '%s\n' "$arg" >> "$out_log"
+    if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
+        seen_sep=1
+        continue
+    fi
+    if [ "$idx" -eq 1 ]; then
+        out="$arg"
+    fi
+    idx=$((idx + 1))
+done
+cp "{sample_wav}" "$out"
+"#,
+                log_dir = log_dir.display(),
+                sample_wav = sample_wav.display(),
+            );
+            write_executable(&tmp.path().join("espeak-ng"), &stub_script);
+
+            let _path_guard = ScopedPathOverride::prepend_async(tmp.path()).await;
+
+            let payloads = [
+                "-f/tmp/marker.txt",
+                "-o/tmp/out.wav",
+                "-w/tmp/out.wav",
+                "--help",
+                "--stdin",
+            ];
+            let markdown = format!(
+                "## {}\n{}\n\n## {}\n{}\n\n## {}\n{}\n",
+                payloads[0], payloads[1], payloads[2], payloads[3], payloads[4], payloads[0]
+            );
+
+            let client = loopback_client();
+            let wav = synthesize_briefing_wav(&client, "Daily Briefing", &markdown, None)
+                .await
+                .unwrap();
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+
+            let mut captured_stdin: Vec<String> = Vec::new();
+            let mut call_count = 0usize;
+            for entry in std::fs::read_dir(&log_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) == Some("stdin") {
+                    captured_stdin.push(std::fs::read_to_string(&path).unwrap());
+                    continue;
+                }
+                call_count += 1;
+                let argv: Vec<String> = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                assert_eq!(
+                    argv.len(),
+                    3,
+                    "expected [-w, out_wav, --stdin], got {argv:?}"
+                );
+                assert_eq!(argv[0], "-w");
+                assert_eq!(argv[2], "--stdin");
+                for payload in payloads {
+                    if payload != "--stdin" {
+                        assert!(
+                            !argv.iter().any(|a| a.contains(payload)),
+                            "payload {payload} leaked into argv: {argv:?}"
+                        );
+                    }
+                }
+            }
+
+            assert_eq!(call_count, 6);
+            for payload in payloads {
+                assert!(
+                    captured_stdin.iter().any(|s| s == payload),
+                    "expected stdin to receive {payload:?}, captured: {captured_stdin:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn run_os_speech_to_wav_falls_back_from_espeak_ng_to_espeak_via_stdin() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sample_wav = tmp.path().join("sample.wav");
+            std::fs::write(&sample_wav, sample_valid_wav()).unwrap();
+            let argv_log = tmp.path().join("espeak.argv");
+            let stdin_log = tmp.path().join("espeak.stdin");
+
+            write_executable(&tmp.path().join("espeak-ng"), "#!/bin/sh\nexit 1\n");
+            let espeak_script = format!(
+                r#"#!/bin/sh
+set -eu
+cat > "{stdin_log}"
+for arg in "$@"; do
+    printf '%s\n' "$arg" >> "{argv_log}"
+done
+cp "{sample_wav}" "$2"
+"#,
+                stdin_log = stdin_log.display(),
+                argv_log = argv_log.display(),
+                sample_wav = sample_wav.display(),
+            );
+            write_executable(&tmp.path().join("espeak"), &espeak_script);
+
+            let _path_guard = ScopedPathOverride::prepend(tmp.path());
+
+            let out_wav = tmp.path().join("out.wav");
+            let payload = "-o/tmp/out.wav";
+            run_os_speech_to_wav(payload, &out_wav).unwrap();
+
+            let argv: Vec<String> = std::fs::read_to_string(&argv_log)
+                .unwrap()
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            assert_eq!(
+                argv,
+                vec![
+                    "-w".to_string(),
+                    out_wav.to_string_lossy().into_owned(),
+                    "--stdin".to_string(),
+                ]
+            );
+            assert_eq!(std::fs::read_to_string(&stdin_log).unwrap(), payload);
+        }
+
+        #[test]
+        fn run_os_speech_to_wav_handles_broken_pipe_and_falls_back_to_pico2wave_safely() {
+            let tmp = tempfile::tempdir().unwrap();
+            let sample_wav = tmp.path().join("sample.wav");
+            std::fs::write(&sample_wav, sample_valid_wav()).unwrap();
+            let pico_argv_log = tmp.path().join("pico2wave.argv");
+
+            // Exit immediately without reading stdin to trigger BrokenPipe on large writes.
+            write_executable(&tmp.path().join("espeak-ng"), "#!/bin/sh\nexit 1\n");
+            write_executable(&tmp.path().join("espeak"), "#!/bin/sh\nexit 1\n");
+            let pico_script = format!(
+                r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+    printf '%s\n' "$arg" >> "{pico_argv_log}"
+done
+cp "{sample_wav}" "$2"
+"#,
+                pico_argv_log = pico_argv_log.display(),
+                sample_wav = sample_wav.display(),
+            );
+            write_executable(&tmp.path().join("pico2wave"), &pico_script);
+
+            let _path_guard = ScopedPathOverride::prepend(tmp.path());
+
+            let out_wav = tmp.path().join("out.wav");
+            // Exceed typical 64 KiB Linux pipe capacity so write_all hits BrokenPipe,
+            // while staying below Linux's 128 KiB MAX_ARG_STRLEN for pico2wave argv fallback.
+            let large_dash_payload = format!("-f/tmp/marker.txt {}", "a".repeat(96 * 1024));
+            run_os_speech_to_wav(&large_dash_payload, &out_wav).unwrap();
+
+            let argv: Vec<String> = std::fs::read_to_string(&pico_argv_log)
+                .unwrap()
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            assert_eq!(argv.len(), 4);
+            assert_eq!(argv[0], "-w");
+            assert_eq!(argv[1], out_wav.to_string_lossy());
+            assert_eq!(argv[2], "--");
+            assert_eq!(argv[3], format!(" {large_dash_payload}"));
+        }
     }
 }
