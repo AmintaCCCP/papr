@@ -263,6 +263,14 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      # Release helper scripts come from the workflow ref: a branch dispatch may
+      # build an older tag whose tree predates them.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-workflow
+          persist-credentials: false
+
       # tauri.conf.json points frontendDist at ../dist; the build below disables
       # beforeBuildCommand so this vendored copy is what gets bundled.
       - name: Download frontend dist
@@ -395,7 +403,7 @@ jobs:
           else
             PYTHON=python
           fi
-          "$PYTHON" scripts/upload-release-assets.py upload \
+          "$PYTHON" .release-workflow/scripts/upload-release-assets.py upload \
             --tag "$RELEASE_TAG" \
             --repo "$GH_REPO" \
             --bundle-dir "target/${CLI_TARGET}/release/bundle" \
@@ -460,7 +468,7 @@ jobs:
           fi
           # Exactly one of .tar.gz (Unix) / .zip (Windows) exists for this target.
           asset=$(echo papr-${CLI_TARGET}.*)
-          "$PYTHON" scripts/upload-release-assets.py upload \
+          "$PYTHON" .release-workflow/scripts/upload-release-assets.py upload \
             --tag "$RELEASE_TAG" \
             --repo "$GH_REPO" \
             "$asset"
@@ -542,6 +550,14 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
+      # Release helper scripts come from the workflow ref: a branch dispatch may
+      # build an older tag whose tree predates them.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-workflow
+          persist-credentials: false
+
       - name: Resolve signing environment
         id: signing
         shell: bash
@@ -596,7 +612,7 @@ jobs:
           # All matrix uploads have finished, so latest.json cannot be replaced
           # by another platform while we patch its Linux signatures.
           mkdir -p target/release/bundle/appimage
-          python3 scripts/upload-release-assets.py download \
+          python3 .release-workflow/scripts/upload-release-assets.py download \
             --tag "$RELEASE_TAG" \
             --repo "$GH_REPO" \
             --pattern '*.AppImage' \
@@ -694,15 +710,15 @@ jobs:
           # Generate latest.json deterministically from every final signature
           # after all platform legs complete. Keep the newly generated AppImage
           # signature instead of downloading its stale predecessor.
-          python3 "$GITHUB_WORKSPACE/scripts/upload-release-assets.py" download \
+          python3 "$GITHUB_WORKSPACE/.release-workflow/scripts/upload-release-assets.py" download \
             --tag "$RELEASE_TAG" \
             --repo "$GH_REPO" \
             --pattern '*.sig' \
             --clobber
           cp "$APPIMAGE_PATH.sig" "$APPIMAGE_NAME.sig"
-          python3 "$GITHUB_WORKSPACE/scripts/finalize-updater.py" \
+          python3 "$GITHUB_WORKSPACE/.release-workflow/scripts/finalize-updater.py" \
             . "$RELEASE_TAG" "$GH_REPO"
-          python3 "$GITHUB_WORKSPACE/scripts/upload-release-assets.py" upload \
+          python3 "$GITHUB_WORKSPACE/.release-workflow/scripts/upload-release-assets.py" upload \
             --tag "$RELEASE_TAG" \
             --repo "$GH_REPO" \
             "$APPIMAGE_PATH" "$APPIMAGE_PATH.sig" latest.json
@@ -716,7 +732,7 @@ jobs:
           APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
         run: |
           set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/scripts/upload-release-assets.py" upload \
+          python3 "$GITHUB_WORKSPACE/.release-workflow/scripts/upload-release-assets.py" upload \
             --tag "$RELEASE_TAG" \
             --repo "$GH_REPO" \
             "$APPIMAGE_PATH"
