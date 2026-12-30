@@ -12,7 +12,7 @@ on:
         default: "508ae30ef672c0c523365d1671fbbd29851ada4d"
         type: string
       release_tag:
-        description: "GitHub release tag to publish sidecar archives (required when publish_release is true)"
+        description: "GitHub release tag to publish sidecar archives (must match ^neutts-v[0-9A-Za-z._-]+$; required when publish_release is true)"
         required: false
         default: ""
         type: string
@@ -376,6 +376,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/neutts-v* ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^neutts-v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}'. Sidecar release tags must match ^neutts-v[0-9A-Za-z._-]+$."
+              exit 1
+            fi
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
             echo "release_tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "is_draft=false" >> "$GITHUB_OUTPUT"
@@ -398,6 +402,11 @@ jobs:
               exit 1
             fi
 
+            if [[ ! "$release_tag" =~ ^neutts-v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release_tag '${release_tag}'. Sidecar release tags must match ^neutts-v[0-9A-Za-z._-]+$ (e.g., neutts-v1, neutts-v1-rc1, neutts-v2.0.0-beta.1)."
+              exit 1
+            fi
+
             is_draft="true"
             if [ "${INPUT_DRAFT:-true}" = "false" ]; then
               is_draft="false"
@@ -408,10 +417,29 @@ jobs:
               exit 1
             fi
 
-            if [ "$is_draft" = "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
-              existing_draft="$(gh release view "$release_tag" --repo "$GH_REPO" --json isDraft -q .isDraft 2>/dev/null || true)"
-              if [ "$existing_draft" = "false" ]; then
-                echo "::error::Release '${release_tag}' already exists as a published (non-draft) GitHub Release and cannot be overwritten from non-main ref '${GITHUB_REF}'."
+            if [ "$is_draft" = "true" ]; then
+              err_file="$(mktemp)"
+              trap 'rm -f "$err_file"' EXIT
+              gh_rc=0
+              existing_draft="$(gh release view "$release_tag" --repo "$GH_REPO" --json isDraft -q .isDraft 2>"$err_file")" || gh_rc=$?
+              gh_err="$(cat "$err_file")"
+              rm -f "$err_file"
+              trap - EXIT
+
+              if [ "$gh_rc" -eq 0 ]; then
+                existing_draft="$(printf '%s' "$existing_draft" | tr -d '[:space:]')"
+                if [ "$existing_draft" = "false" ]; then
+                  echo "::error::Release '${release_tag}' already exists as a published (non-draft) GitHub Release; draft=true cannot overwrite an existing published release. Re-run from refs/heads/main with draft=false to update a published release, or use a new release_tag for a draft."
+                  exit 1
+                elif [ "$existing_draft" != "true" ]; then
+                  echo "::error::Unexpected isDraft value '${existing_draft}' returned by 'gh release view' for '${release_tag}'."
+                  exit 1
+                fi
+              elif printf '%s' "$gh_err" | grep -qi 'release not found'; then
+                : # Release does not exist yet; safe to create as draft.
+              else
+                gh_err_msg="$(printf '%s' "$gh_err" | tr '\r\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                echo "::error::Failed to query existing release '${release_tag}' (exit ${gh_rc}): ${gh_err_msg:-no error output}"
                 exit 1
               fi
             fi
@@ -460,6 +488,7 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
 
       - name: Attest build provenance
         if: steps.gate.outputs.should_publish == 'true'
@@ -485,9 +514,26 @@ jobs:
             sha256sum -c SHA256SUMS.txt
           )
 
-          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          gh_rc=0
+          existing_draft="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft -q .isDraft 2>"$err_file")" || gh_rc=$?
+          gh_err="$(cat "$err_file")"
+          rm -f "$err_file"
+          trap - EXIT
+
+          if [ "$gh_rc" -eq 0 ]; then
+            existing_draft="$(printf '%s' "$existing_draft" | tr -d '[:space:]')"
+            if [ "$existing_draft" != "true" ] && [ "$existing_draft" != "false" ]; then
+              echo "::error::Unexpected isDraft value '${existing_draft}' returned by 'gh release view' for '${RELEASE_TAG}'."
+              exit 1
+            fi
+            if [ "$IS_DRAFT" = "true" ] && [ "$existing_draft" = "false" ]; then
+              echo "::error::Refusing to upload with IS_DRAFT=true to existing published (non-draft) release '${RELEASE_TAG}'."
+              exit 1
+            fi
             gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GH_REPO"
-          else
+          elif printf '%s' "$gh_err" | grep -qi 'release not found'; then
             create_args=(
               --repo "$GH_REPO"
               --title "NeuTTS Sidecar ${RELEASE_TAG} (Zero Telemetry)"
@@ -497,4 +543,8 @@ jobs:
               create_args+=(--draft)
             fi
             gh release create "$RELEASE_TAG" release-assets/* "${create_args[@]}"
+          else
+            gh_err_msg="$(printf '%s' "$gh_err" | tr '\r\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            echo "::error::Failed to query GitHub Release '${RELEASE_TAG}' (exit ${gh_rc}): ${gh_err_msg:-no error output}"
+            exit 1
           fi
