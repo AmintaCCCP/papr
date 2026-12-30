@@ -208,7 +208,7 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && !startsWith(runner.name, 'mac-local-') }}
 
       - name: Lint (clippy)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -252,7 +252,7 @@ jobs:
         with:
           workspaces: .
           key: ci-windows-cli
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && !startsWith(runner.name, 'mac-local-') }}
 
       - name: Check core and CLI (Windows)
         run: cargo check --locked -p papr-core -p papr-cli --all-targets

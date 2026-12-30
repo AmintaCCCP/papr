@@ -208,8 +208,35 @@ jobs:
           # Re-run failed jobs is available for 30 days; dist must outlive it.
           retention-days: 30
 
-  release:
+  # Ensure the draft release exists before parallel matrix jobs upload assets,
+  # preventing race conditions while keeping `frontend` at `contents: read`.
+  ensure-release:
     needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure draft release exists
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/upload-release-assets.py ensure-release \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --title "Papr $RELEASE_TAG" \
+            --notes "See the assets below to download and install this version." \
+            --draft
+
+  release:
+    needs: [frontend, ensure-release]
     permissions:
       contents: write
     timeout-minutes: 75
@@ -272,6 +299,10 @@ jobs:
         with:
           workspaces: .
           key: ${{ matrix.cli_target }}
+          # Restore warm caches if available, but never upload tag-only caches
+          # during Post Cache Rust build (large ~640+ MB uploads to GitHub/Azure
+          # Blob Storage can fail local Mac runners after release uploads succeed).
+          save-if: false
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -330,12 +361,14 @@ jobs:
             export_value "$IN_TEAM" APPLE_TEAM_ID
           fi
 
-      # Updater signing — tauri-action signs each bundle with this key and
-      # emits the latest.json the in-app updater polls. Must match the
-      # pubkey baked into tauri.conf.json. The signing env vars come from the
-      # "Resolve signing environment" step above, never straight from secrets,
-      # so an unset secret stays unset instead of arriving as an empty string.
-      - name: Build and release
+      # Build, bundle, and sign desktop artifacts without uploading via
+      # tauri-action (whose Node.js undici client uses a 300s headers timeout
+      # with no retry). Asset uploads happen in the next step with exponential
+      # backoff so transient network failures never waste a completed build.
+      # The signing env vars come from "Resolve signing environment" above,
+      # never straight from secrets, so an unset secret stays unset instead of
+      # arriving as an empty string.
+      - name: Build desktop bundles
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         # GITHUB_ENV already passes the resolved signing vars to every later
         # step; do not re-map env.X here — an empty evaluation still defines
@@ -344,18 +377,33 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ needs.frontend.outputs.release_tag }}
-          releaseName: "Papr ${{ needs.frontend.outputs.release_tag }}"
-          releaseBody: "See the assets below to download and install this version."
-          releaseDraft: true
-          prerelease: false
           # Quoted as one shell-style argument: tauri-action tokenizes `args`
           # with string-argv and must hand Tauri a single valid JSON value.
           args: ${{ matrix.args }} --config '{"build":{"beforeBuildCommand":""}}' ${{ env.EXTRA_BUILD_ARGS }} -- --locked
 
+      - name: Upload desktop bundles to the release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+          CLI_TARGET: ${{ matrix.cli_target }}
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+          "$PYTHON" scripts/upload-release-assets.py upload \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --bundle-dir "target/${CLI_TARGET}/release/bundle" \
+            --target "$CLI_TARGET"
+
       # ---------------------------------------------------------------------
       # papr CLI — built from the same workspace, signed/notarized on macOS,
-      # and uploaded to the same draft release tauri-action just created.
+      # and uploaded to the draft release ensured by `ensure-release`.
       # ---------------------------------------------------------------------
       # Each leg runs on its native runner, so cli_target is the host triple —
       # no `rustup target add` needed.
@@ -402,11 +450,20 @@ jobs:
           # tag name can't break out into shell syntax (template injection).
           RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
+          CLI_TARGET: ${{ matrix.cli_target }}
         run: |
           set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
           # Exactly one of .tar.gz (Unix) / .zip (Windows) exists for this target.
-          asset=$(echo papr-${{ matrix.cli_target }}.*)
-          gh release upload "$RELEASE_TAG" "$asset" --clobber --repo "$GH_REPO"
+          asset=$(echo papr-${CLI_TARGET}.*)
+          "$PYTHON" scripts/upload-release-assets.py upload \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            "$asset"
 
   # Race candidate macOS runner pools in parallel with `frontend` so releases
   # automatically avoid a starved hosted macOS image without delaying Linux or
@@ -459,7 +516,7 @@ jobs:
   # deterministically after all platform legs complete. Steps are shared with
   # the job above via the YAML anchor so the two cannot drift apart.
   release-macos:
-    needs: [frontend, select-macos-runner]
+    needs: [frontend, ensure-release, select-macos-runner]
     if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
     permissions:
       contents: write
@@ -539,8 +596,12 @@ jobs:
           # All matrix uploads have finished, so latest.json cannot be replaced
           # by another platform while we patch its Linux signatures.
           mkdir -p target/release/bundle/appimage
-          gh release download "$RELEASE_TAG" --pattern '*.AppImage' \
-            --dir target/release/bundle/appimage --repo "$GH_REPO"
+          python3 scripts/upload-release-assets.py download \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --pattern '*.AppImage' \
+            --dir target/release/bundle/appimage \
+            --clobber
           shopt -s nullglob
           images=(target/release/bundle/appimage/*.AppImage)
           if [ "${#images[@]}" -ne 1 ]; then
@@ -630,18 +691,21 @@ jobs:
           APPIMAGE_NAME: ${{ steps.download.outputs.appname }}
         run: |
           set -euo pipefail
-          # Concurrent tauri-action jobs can overwrite each other's platform
-          # entries. Rebuild from every final signature after the matrix ends.
-          # Keep the newly generated AppImage signature instead of downloading
-          # its stale predecessor from the release.
-          gh release download "$RELEASE_TAG" --pattern latest.json --pattern '*.sig' \
-            --clobber --repo "$GH_REPO"
+          # Generate latest.json deterministically from every final signature
+          # after all platform legs complete. Keep the newly generated AppImage
+          # signature instead of downloading its stale predecessor.
+          python3 "$GITHUB_WORKSPACE/scripts/upload-release-assets.py" download \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --pattern '*.sig' \
+            --clobber
           cp "$APPIMAGE_PATH.sig" "$APPIMAGE_NAME.sig"
           python3 "$GITHUB_WORKSPACE/scripts/finalize-updater.py" \
             . "$RELEASE_TAG" "$GH_REPO"
-          gh release upload "$RELEASE_TAG" \
-            "$APPIMAGE_PATH" "$APPIMAGE_PATH.sig" latest.json \
-            --clobber --repo "$GH_REPO"
+          python3 "$GITHUB_WORKSPACE/scripts/upload-release-assets.py" upload \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            "$APPIMAGE_PATH" "$APPIMAGE_PATH.sig" latest.json
 
       - name: Upload repacked AppImage (unsigned)
         if: steps.signing.outputs.signing_enabled != 'true'
@@ -652,7 +716,10 @@ jobs:
           APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" "$APPIMAGE_PATH" --clobber --repo "$GH_REPO"
+          python3 "$GITHUB_WORKSPACE/scripts/upload-release-assets.py" upload \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            "$APPIMAGE_PATH"
 
   publish-integrity:
     needs: [frontend, finalize-appimage]
@@ -663,6 +730,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download finalized release assets and generate SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -672,7 +743,11 @@ jobs:
           set -euo pipefail
           rm -rf release-assets
           mkdir -p release-assets
-          gh release download "$RELEASE_TAG" --dir release-assets --clobber --repo "$GH_REPO"
+          python3 scripts/upload-release-assets.py download \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --dir release-assets \
+            --clobber
           rm -f release-assets/SHA256SUMS.txt
 
           cd release-assets
@@ -696,4 +771,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS.txt --clobber --repo "$GH_REPO"
+          python3 scripts/upload-release-assets.py upload \
+            --tag "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            release-assets/SHA256SUMS.txt
