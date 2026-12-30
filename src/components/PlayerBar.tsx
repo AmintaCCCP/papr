@@ -5,6 +5,7 @@ import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
+import { getPlayerCaptionCopy } from "../lib/playerCaptionI18n";
 import { getPlayerControlsCopy } from "../lib/playerControlsI18n";
 import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
 import {
@@ -23,6 +24,7 @@ import {
 import { useUi } from "../store";
 import Icon from "./Icon";
 import "./PlayerBarControls.css";
+import PlayerCaptionStrip from "./PlayerCaptionStrip";
 
 /** m:ss for a seconds value, or h:mm:ss past an hour (podcasts run long);
  *  "–:––" while the duration is unknown. */
@@ -52,11 +54,14 @@ function isTauriRuntime(): boolean {
 export default function PlayerBar() {
   const { t, i18n } = useTranslation();
   const ctrlCopy = getPlayerControlsCopy(i18n.language);
+  const captionCopy = getPlayerCaptionCopy(i18n.language);
   const track = usePlayer((s) => s.track);
   const playing = usePlayer((s) => s.playing);
   const rate = usePlayer((s) => s.rate);
   const volume = usePlayer((s) => s.volume);
   const muted = usePlayer((s) => s.muted);
+  const captionsEnabled = usePlayer((s) => s.captionsEnabled);
+  const transcriptCache = usePlayer((s) => s.transcriptCache);
   const seekTarget = usePlayer((s) => s.seekTarget);
   const seekRevision = usePlayer((s) => s.seekRevision);
   const queue = usePlayer((s) => s.queue);
@@ -72,7 +77,10 @@ export default function PlayerBar() {
   const toggleMuted = usePlayer((s) => s.toggleMuted);
   const setCurrentTime = usePlayer((s) => s.setCurrentTime);
   const setStoreDuration = usePlayer((s) => s.setDuration);
+  const seekTo = usePlayer((s) => s.seekTo);
   const clearSeekTarget = usePlayer((s) => s.clearSeekTarget);
+  const toggleCaptions = usePlayer((s) => s.toggleCaptions);
+  const loadPodcastTranscript = usePlayer((s) => s.loadPodcastTranscript);
   const savePosition = usePlayer((s) => s.savePosition);
   const getSavedPosition = usePlayer((s) => s.getSavedPosition);
   const syncSavedPosition = usePlayer((s) => s.syncSavedPosition);
@@ -931,6 +939,19 @@ export default function PlayerBar() {
     t,
   ]);
 
+  useEffect(() => {
+    if (audioArticleId === null || !captionsEnabled) return;
+    void loadPodcastTranscript(audioArticleId);
+  }, [audioArticleId, captionsEnabled, loadPodcastTranscript]);
+
+  const handleJumpToCaptionCue = useCallback(
+    (startSec: number) => {
+      seekTo(startSec);
+      setPlaying(true);
+    },
+    [seekTo, setPlaying],
+  );
+
   if (!track) return null;
 
   const seekMax = Number.isFinite(duration) && duration > 0 ? duration : 0;
@@ -1024,832 +1045,882 @@ export default function PlayerBar() {
         }) ?? null)
       : null;
 
+  const transcriptEntry =
+    audioArticleId !== null ? (transcriptCache[audioArticleId] ?? null) : null;
+  const transcriptCues = transcriptEntry?.cues ?? [];
+  const hasTranscript =
+    transcriptEntry?.status === "ready" && transcriptCues.length > 0;
+  const noTranscriptAvailable =
+    transcriptEntry?.status === "empty" || transcriptEntry?.status === "error";
+  const captionsLoading = transcriptEntry?.status === "loading";
+
+  const captionToggleTitle = noTranscriptAvailable
+    ? captionCopy.toggleNoTranscriptTitle
+    : captionsLoading
+      ? captionCopy.toggleLoadingTitle
+      : captionsEnabled
+        ? captionCopy.toggleHideTitle
+        : captionCopy.toggleShowTitle;
+
   return (
-    <div className="player-bar" ref={barRef}>
-      {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
-      <audio
-        ref={audioRef}
-        onTimeUpdate={(e) => {
-          const cur = e.currentTarget.currentTime;
-          const dur = e.currentTarget.duration;
-          setTime(cur);
-          setCurrentTime(cur);
-          if (isAudio && track) {
-            const now = Date.now();
-            if (now - lastSavedAtRef.current >= SAVE_THROTTLE_MS) {
-              savePosition(
-                track.articleId,
-                cur,
-                Number.isFinite(dur) ? dur : undefined,
-              );
-              lastSavedAtRef.current = now;
-            }
-          }
-        }}
-        onLoadedMetadata={(e) => {
-          loadingRef.current = false;
-          const dur = e.currentTarget.duration;
-          setDuration(dur);
-          setStoreDuration(dur);
-          e.currentTarget.playbackRate = rate;
-          e.currentTarget.volume = volume;
-          e.currentTarget.muted = muted;
-
-          if (isAudio && track) {
-            const pendingSeek = usePlayer.getState().seekTarget;
-            if (pendingSeek !== null) {
-              fallbackResumeTimeRef.current = null;
-              const clamped =
-                Number.isFinite(dur) && dur > 0
-                  ? Math.min(dur, Math.max(0, pendingSeek))
-                  : Math.max(0, pendingSeek);
-              e.currentTarget.currentTime = clamped;
-              setTime(clamped);
-              setCurrentTime(clamped);
-              clearSeekTarget();
-            } else if (fallbackResumeTimeRef.current !== null) {
-              const resumeAt = fallbackResumeTimeRef.current;
-              fallbackResumeTimeRef.current = null;
-              const clamped =
-                Number.isFinite(dur) && dur > 0
-                  ? Math.min(dur, Math.max(0, resumeAt))
-                  : Math.max(0, resumeAt);
-              e.currentTarget.currentTime = clamped;
-              setTime(clamped);
-              setCurrentTime(clamped);
-            } else {
-              const saved = getSavedPosition(track.articleId);
-              if (
-                saved !== null &&
-                saved > 0 &&
-                (!Number.isFinite(dur) || dur <= 0 || saved < dur - 15)
-              ) {
-                e.currentTarget.currentTime = saved;
-                setTime(saved);
-                setCurrentTime(saved);
+    <>
+      {isAudio && (
+        <PlayerCaptionStrip
+          cues={transcriptCues}
+          currentTime={time}
+          visible={captionsEnabled && hasTranscript}
+          onJumpToCue={handleJumpToCaptionCue}
+        />
+      )}
+      <div className="player-bar" ref={barRef}>
+        {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
+        <audio
+          ref={audioRef}
+          onTimeUpdate={(e) => {
+            const cur = e.currentTarget.currentTime;
+            const dur = e.currentTarget.duration;
+            setTime(cur);
+            setCurrentTime(cur);
+            if (isAudio && track) {
+              const now = Date.now();
+              if (now - lastSavedAtRef.current >= SAVE_THROTTLE_MS) {
+                savePosition(
+                  track.articleId,
+                  cur,
+                  Number.isFinite(dur) ? dur : undefined,
+                );
+                lastSavedAtRef.current = now;
               }
-            }
-          }
-        }}
-        onEnded={() => {
-          if (isAudio && track) {
-            endedArticleIdRef.current = track.articleId;
-            clearSavedPosition(track.articleId);
-            const activeSleep = usePlayer.getState().sleepTimer;
-            if (activeSleep?.mode === "end_of_episode") {
-              clearSleepTimer();
-              setPlaying(false);
-              return;
-            }
-            const autoPlayNext = useUi.getState().prefs.podcastAutoPlayNext;
-            if (autoPlayNext) {
-              if (playNextFromQueue()) {
-                return;
-              }
-              if (track.feedId != null) {
-                const finishedId = track.articleId;
-                const feedId = track.feedId;
-                setPlaying(false);
-                void api
-                  .listArticles(
-                    { kind: "feed", value: feedId },
-                    false,
-                    null,
-                    false,
-                    40,
-                    0,
-                  )
-                  .then(async (items) => {
-                    if (!Array.isArray(items) || items.length < 2) return;
-                    const idx = items.findIndex((it) => it.id === finishedId);
-                    const nextSummary =
-                      idx >= 0 && idx + 1 < items.length
-                        ? items[idx + 1]
-                        : idx > 0
-                          ? items[idx - 1]
-                          : null;
-                    if (!nextSummary) return;
-                    const detail = await api.getArticle(nextSummary.id);
-                    const audio = detail.enclosures.find(
-                      (enc) =>
-                        enc.mimeType?.startsWith("audio") ||
-                        /\.(mp3|m4a|ogg|opus|wav|aac)(\?|$)/i.test(enc.url),
-                    );
-                    if (!audio) return;
-                    // Only start if the finished audio track is still the one
-                    // loaded — the user may have closed the player, switched
-                    // articles or started TTS while we were fetching.
-                    const cur = usePlayer.getState().track;
-                    if (
-                      !cur ||
-                      cur.kind !== "audio" ||
-                      cur.articleId !== finishedId
-                    ) {
-                      return;
-                    }
-                    const resolved = resolvePodcastChapters({
-                      chaptersJson: detail.chaptersJson,
-                      showNotesHtml: detail.contentHtml,
-                    });
-                    usePlayer.getState().play({
-                      kind: "audio",
-                      articleId: detail.id,
-                      feedId: detail.feedId,
-                      title: detail.title,
-                      feedTitle: detail.feedTitle,
-                      src: audio.url,
-                      artwork: detail.imageUrl,
-                      durationSecs: detail.durationSecs ?? null,
-                      chapters:
-                        resolved.chapters.length > 0
-                          ? resolved.chapters
-                          : undefined,
-                    });
-                    if (
-                      detail.chaptersUrl &&
-                      !detail.chaptersJson &&
-                      typeof api.fetchPodcastChapters === "function"
-                    ) {
-                      const nextArticleId = detail.id;
-                      void Promise.resolve(
-                        api.fetchPodcastChapters(nextArticleId),
-                      )
-                        .then((fetchedChapters) => {
-                          const activeTrack = usePlayer.getState().track;
-                          if (
-                            !activeTrack ||
-                            activeTrack.kind !== "audio" ||
-                            activeTrack.articleId !== nextArticleId
-                          ) {
-                            return;
-                          }
-                          const updated = resolvePodcastChapters({
-                            fetchedChapters,
-                            chaptersJson: detail.chaptersJson,
-                            showNotesHtml: detail.contentHtml,
-                          });
-                          if (updated.chapters.length > 0) {
-                            usePlayer
-                              .getState()
-                              .setTrackChapters(
-                                nextArticleId,
-                                updated.chapters,
-                              );
-                          }
-                        })
-                        .catch(() => {});
-                    }
-                  })
-                  .catch(() => {});
-                return;
-              }
-            }
-          }
-          setPlaying(false);
-        }}
-        onPlay={() => {
-          loadingRef.current = false;
-          if (isAudio) setPlaying(true);
-        }}
-        onPause={() => {
-          if (!loadingRef.current && isAudio) {
-            if (track) persistCurrentPosition(track.articleId);
-            setPlaying(false);
-          }
-        }}
-        onError={(e) => {
-          if (!isAudio) return;
-          if (
-            activeSourceKindRef.current === "local" &&
-            !remoteFallbackUsedRef.current &&
-            audioSrc
-          ) {
-            const el = e.currentTarget;
-            const pendingSeek = usePlayer.getState().seekTarget;
-            if (pendingSeek === null) {
-              const curPos =
-                Number.isFinite(el.currentTime) && el.currentTime > 0
-                  ? el.currentTime
-                  : time > 0
-                    ? time
-                    : null;
-              fallbackResumeTimeRef.current = curPos;
-            }
-            remoteFallbackUsedRef.current = true;
-            activeSourceKindRef.current = "remote";
-            sourceReadyRef.current = true;
-            loadingRef.current = true;
-            setFailed(false);
-            el.src = audioSrc;
-            el.load();
-            const playerState = usePlayer.getState();
-            el.defaultPlaybackRate = playerState.rate;
-            el.playbackRate = playerState.rate;
-            el.volume = playerState.volume;
-            el.muted = playerState.muted;
-            setSourceReadyRev((r) => r + 1);
-            return;
-          }
-          setFailed(true);
-          setPlaying(false);
-        }}
-        preload="metadata"
-      />
-      {/* biome-ignore lint/a11y/useMediaCaption: dedicated audio element for Cloud TTS sentence playback */}
-      <audio
-        ref={cloudAudioRef}
-        onEnded={() => {
-          const state = usePlayer.getState();
-          if (!state.playing || !state.track || state.track.kind !== "tts") {
-            return;
-          }
-          if (state.sentenceIndex + 1 < state.track.sentences.length) {
-            setSentenceIndex(state.sentenceIndex + 1, false);
-          } else {
-            ttsEndedRef.current = true;
-            setPlaying(false);
-          }
-        }}
-        onError={() => {
-          if (!cloudBlobUrlRef.current) return;
-          cloudSynthActiveRef.current = false;
-          setCloudSynthesizing(false);
-          stopCloudTts();
-          cloudPrefetchRef.current = null;
-          setTtsError(t("player.ttsError"));
-          setPlaying(false);
-        }}
-        preload="auto"
-      />
-
-      <span className="player-ico">
-        <Icon name={isTts ? "volume" : "headphones"} size={15} />
-      </span>
-
-      <div className="player-meta">
-        <button
-          type="button"
-          className="player-title"
-          onClick={() => {
-            if (track.kind === "tts" && track.briefingId != null) {
-              useUi.getState().openBriefing(track.briefingId);
-            } else if (track.articleId != null) {
-              useUi.getState().openArticle(track.articleId);
             }
           }}
-          title={track.title}
-          aria-label={t("player.openArticle", { title: track.title })}
-        >
-          {track.title}
-        </button>
-        <span className="player-feed">{track.feedTitle}</span>
-      </div>
+          onLoadedMetadata={(e) => {
+            loadingRef.current = false;
+            const dur = e.currentTarget.duration;
+            setDuration(dur);
+            setStoreDuration(dur);
+            e.currentTarget.playbackRate = rate;
+            e.currentTarget.volume = volume;
+            e.currentTarget.muted = muted;
 
-      <div className="player-controls">
-        {isTts ? (
+            if (isAudio && track) {
+              const pendingSeek = usePlayer.getState().seekTarget;
+              if (pendingSeek !== null) {
+                fallbackResumeTimeRef.current = null;
+                const clamped =
+                  Number.isFinite(dur) && dur > 0
+                    ? Math.min(dur, Math.max(0, pendingSeek))
+                    : Math.max(0, pendingSeek);
+                e.currentTarget.currentTime = clamped;
+                setTime(clamped);
+                setCurrentTime(clamped);
+                clearSeekTarget();
+              } else if (fallbackResumeTimeRef.current !== null) {
+                const resumeAt = fallbackResumeTimeRef.current;
+                fallbackResumeTimeRef.current = null;
+                const clamped =
+                  Number.isFinite(dur) && dur > 0
+                    ? Math.min(dur, Math.max(0, resumeAt))
+                    : Math.max(0, resumeAt);
+                e.currentTarget.currentTime = clamped;
+                setTime(clamped);
+                setCurrentTime(clamped);
+              } else {
+                const saved = getSavedPosition(track.articleId);
+                if (
+                  saved !== null &&
+                  saved > 0 &&
+                  (!Number.isFinite(dur) || dur <= 0 || saved < dur - 15)
+                ) {
+                  e.currentTarget.currentTime = saved;
+                  setTime(saved);
+                  setCurrentTime(saved);
+                }
+              }
+            }
+          }}
+          onEnded={() => {
+            if (isAudio && track) {
+              endedArticleIdRef.current = track.articleId;
+              clearSavedPosition(track.articleId);
+              const activeSleep = usePlayer.getState().sleepTimer;
+              if (activeSleep?.mode === "end_of_episode") {
+                clearSleepTimer();
+                setPlaying(false);
+                return;
+              }
+              const autoPlayNext = useUi.getState().prefs.podcastAutoPlayNext;
+              if (autoPlayNext) {
+                if (playNextFromQueue()) {
+                  return;
+                }
+                if (track.feedId != null) {
+                  const finishedId = track.articleId;
+                  const feedId = track.feedId;
+                  setPlaying(false);
+                  void api
+                    .listArticles(
+                      { kind: "feed", value: feedId },
+                      false,
+                      null,
+                      false,
+                      40,
+                      0,
+                    )
+                    .then(async (items) => {
+                      if (!Array.isArray(items) || items.length < 2) return;
+                      const idx = items.findIndex((it) => it.id === finishedId);
+                      const nextSummary =
+                        idx >= 0 && idx + 1 < items.length
+                          ? items[idx + 1]
+                          : idx > 0
+                            ? items[idx - 1]
+                            : null;
+                      if (!nextSummary) return;
+                      const detail = await api.getArticle(nextSummary.id);
+                      const audio = detail.enclosures.find(
+                        (enc) =>
+                          enc.mimeType?.startsWith("audio") ||
+                          /\.(mp3|m4a|ogg|opus|wav|aac)(\?|$)/i.test(enc.url),
+                      );
+                      if (!audio) return;
+                      // Only start if the finished audio track is still the one
+                      // loaded — the user may have closed the player, switched
+                      // articles or started TTS while we were fetching.
+                      const cur = usePlayer.getState().track;
+                      if (
+                        !cur ||
+                        cur.kind !== "audio" ||
+                        cur.articleId !== finishedId
+                      ) {
+                        return;
+                      }
+                      const resolved = resolvePodcastChapters({
+                        chaptersJson: detail.chaptersJson,
+                        showNotesHtml: detail.contentHtml,
+                      });
+                      usePlayer.getState().play({
+                        kind: "audio",
+                        articleId: detail.id,
+                        feedId: detail.feedId,
+                        title: detail.title,
+                        feedTitle: detail.feedTitle,
+                        src: audio.url,
+                        artwork: detail.imageUrl,
+                        durationSecs: detail.durationSecs ?? null,
+                        chapters:
+                          resolved.chapters.length > 0
+                            ? resolved.chapters
+                            : undefined,
+                      });
+                      if (
+                        detail.chaptersUrl &&
+                        !detail.chaptersJson &&
+                        typeof api.fetchPodcastChapters === "function"
+                      ) {
+                        const nextArticleId = detail.id;
+                        void Promise.resolve(
+                          api.fetchPodcastChapters(nextArticleId),
+                        )
+                          .then((fetchedChapters) => {
+                            const activeTrack = usePlayer.getState().track;
+                            if (
+                              !activeTrack ||
+                              activeTrack.kind !== "audio" ||
+                              activeTrack.articleId !== nextArticleId
+                            ) {
+                              return;
+                            }
+                            const updated = resolvePodcastChapters({
+                              fetchedChapters,
+                              chaptersJson: detail.chaptersJson,
+                              showNotesHtml: detail.contentHtml,
+                            });
+                            if (updated.chapters.length > 0) {
+                              usePlayer
+                                .getState()
+                                .setTrackChapters(
+                                  nextArticleId,
+                                  updated.chapters,
+                                );
+                            }
+                          })
+                          .catch(() => {});
+                      }
+                    })
+                    .catch(() => {});
+                  return;
+                }
+              }
+            }
+            setPlaying(false);
+          }}
+          onPlay={() => {
+            loadingRef.current = false;
+            if (isAudio) setPlaying(true);
+          }}
+          onPause={() => {
+            if (!loadingRef.current && isAudio) {
+              if (track) persistCurrentPosition(track.articleId);
+              setPlaying(false);
+            }
+          }}
+          onError={(e) => {
+            if (!isAudio) return;
+            if (
+              activeSourceKindRef.current === "local" &&
+              !remoteFallbackUsedRef.current &&
+              audioSrc
+            ) {
+              const el = e.currentTarget;
+              const pendingSeek = usePlayer.getState().seekTarget;
+              if (pendingSeek === null) {
+                const curPos =
+                  Number.isFinite(el.currentTime) && el.currentTime > 0
+                    ? el.currentTime
+                    : time > 0
+                      ? time
+                      : null;
+                fallbackResumeTimeRef.current = curPos;
+              }
+              remoteFallbackUsedRef.current = true;
+              activeSourceKindRef.current = "remote";
+              sourceReadyRef.current = true;
+              loadingRef.current = true;
+              setFailed(false);
+              el.src = audioSrc;
+              el.load();
+              const playerState = usePlayer.getState();
+              el.defaultPlaybackRate = playerState.rate;
+              el.playbackRate = playerState.rate;
+              el.volume = playerState.volume;
+              el.muted = playerState.muted;
+              setSourceReadyRev((r) => r + 1);
+              return;
+            }
+            setFailed(true);
+            setPlaying(false);
+          }}
+          preload="metadata"
+        />
+        {/* biome-ignore lint/a11y/useMediaCaption: dedicated audio element for Cloud TTS sentence playback */}
+        <audio
+          ref={cloudAudioRef}
+          onEnded={() => {
+            const state = usePlayer.getState();
+            if (!state.playing || !state.track || state.track.kind !== "tts") {
+              return;
+            }
+            if (state.sentenceIndex + 1 < state.track.sentences.length) {
+              setSentenceIndex(state.sentenceIndex + 1, false);
+            } else {
+              ttsEndedRef.current = true;
+              setPlaying(false);
+            }
+          }}
+          onError={() => {
+            if (!cloudBlobUrlRef.current) return;
+            cloudSynthActiveRef.current = false;
+            setCloudSynthesizing(false);
+            stopCloudTts();
+            cloudPrefetchRef.current = null;
+            setTtsError(t("player.ttsError"));
+            setPlaying(false);
+          }}
+          preload="auto"
+        />
+
+        <span className="player-ico">
+          <Icon name={isTts ? "volume" : "headphones"} size={15} />
+        </span>
+
+        <div className="player-meta">
           <button
             type="button"
-            className="player-btn"
+            className="player-title"
             onClick={() => {
-              ttsEndedRef.current = false;
-              stepSentence(-1);
+              if (track.kind === "tts" && track.briefingId != null) {
+                useUi.getState().openBriefing(track.briefingId);
+              } else if (track.articleId != null) {
+                useUi.getState().openArticle(track.articleId);
+              }
             }}
-            title={t("player.prevSentence")}
-            aria-label={t("player.prevSentence")}
-            disabled={hasError || clampedSentence <= 0}
+            title={track.title}
+            aria-label={t("player.openArticle", { title: track.title })}
           >
-            <Icon name="skip-prev" size={14} />
+            {track.title}
           </button>
-        ) : (
-          <button
-            type="button"
-            className="player-btn"
-            onClick={() => nudge(-15)}
-            title={t("player.back15")}
-            aria-label={t("player.back15")}
-            disabled={failed}
-          >
-            <Icon name="skip-back" size={15} />
-          </button>
-        )}
-        <button
-          type="button"
-          className={`player-btn play${isCloudLoading ? " is-loading" : ""}`}
-          onClick={handlePlayToggle}
-          title={playLabel}
-          aria-label={playLabel}
-          aria-busy={isCloudLoading || undefined}
-        >
-          {isCloudLoading ? (
-            <span className="player-spinner" aria-hidden="true" />
+          <span className="player-feed">{track.feedTitle}</span>
+        </div>
+
+        <div className="player-controls">
+          {isTts ? (
+            <button
+              type="button"
+              className="player-btn"
+              onClick={() => {
+                ttsEndedRef.current = false;
+                stepSentence(-1);
+              }}
+              title={t("player.prevSentence")}
+              aria-label={t("player.prevSentence")}
+              disabled={hasError || clampedSentence <= 0}
+            >
+              <Icon name="skip-prev" size={14} />
+            </button>
           ) : (
-            <Icon name={playing ? "pause" : "play"} size={15} />
+            <button
+              type="button"
+              className="player-btn"
+              onClick={() => nudge(-15)}
+              title={t("player.back15")}
+              aria-label={t("player.back15")}
+              disabled={failed}
+            >
+              <Icon name="skip-back" size={15} />
+            </button>
           )}
-        </button>
-        {isTts ? (
           <button
             type="button"
-            className="player-btn"
-            onClick={() => {
-              ttsEndedRef.current = false;
-              stepSentence(1);
-            }}
-            title={t("player.nextSentence")}
-            aria-label={t("player.nextSentence")}
-            disabled={hasError || clampedSentence >= totalSentences - 1}
+            className={`player-btn play${isCloudLoading ? " is-loading" : ""}`}
+            onClick={handlePlayToggle}
+            title={playLabel}
+            aria-label={playLabel}
+            aria-busy={isCloudLoading || undefined}
           >
-            <Icon name="skip-next" size={14} />
+            {isCloudLoading ? (
+              <span className="player-spinner" aria-hidden="true" />
+            ) : (
+              <Icon name={playing ? "pause" : "play"} size={15} />
+            )}
           </button>
-        ) : (
-          <button
-            type="button"
-            className="player-btn"
-            onClick={() => nudge(30)}
-            title={t("player.fwd30")}
-            aria-label={t("player.fwd30")}
-            disabled={failed}
-          >
-            <Icon name="skip-fwd" size={15} />
-          </button>
-        )}
-      </div>
+          {isTts ? (
+            <button
+              type="button"
+              className="player-btn"
+              onClick={() => {
+                ttsEndedRef.current = false;
+                stepSentence(1);
+              }}
+              title={t("player.nextSentence")}
+              aria-label={t("player.nextSentence")}
+              disabled={hasError || clampedSentence >= totalSentences - 1}
+            >
+              <Icon name="skip-next" size={14} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="player-btn"
+              onClick={() => nudge(30)}
+              title={t("player.fwd30")}
+              aria-label={t("player.fwd30")}
+              disabled={failed}
+            >
+              <Icon name="skip-fwd" size={15} />
+            </button>
+          )}
+        </div>
 
-      {isAudio ? (
-        failed ? (
+        {isAudio ? (
+          failed ? (
+            <span className="player-error" role="status">
+              <Icon name="alert" size={13} />
+              <span className="player-error-text" title={t("player.loadError")}>
+                {t("player.loadError")}
+              </span>
+            </span>
+          ) : (
+            <>
+              <span className="player-time">{clock(time)}</span>
+              <input
+                className="player-scrub"
+                type="range"
+                min={0}
+                max={seekMax}
+                step={1}
+                value={Math.min(time, seekMax)}
+                disabled={!seekable}
+                onChange={(e) => seek(Number(e.target.value))}
+                aria-label={t("player.seek")}
+                aria-valuetext={clock(time)}
+              />
+              <span className="player-time">{clock(duration)}</span>
+            </>
+          )
+        ) : ttsError ? (
           <span className="player-error" role="status">
             <Icon name="alert" size={13} />
-            <span className="player-error-text" title={t("player.loadError")}>
-              {t("player.loadError")}
+            <span className="player-error-text" title={ttsError}>
+              {ttsError}
             </span>
+            {ttsEngine === "cloud" && (
+              <button
+                type="button"
+                className="player-error-action"
+                onClick={() => {
+                  requestSettingsScrollTarget("briefing-tts-section");
+                  dispatchOpenSettings("ai");
+                }}
+                title={t("player.ttsOpenSettings")}
+              >
+                <Icon name="settings" size={12} />
+                <span>{t("player.ttsOpenSettings")}</span>
+              </button>
+            )}
           </span>
         ) : (
           <>
-            <span className="player-time">{clock(time)}</span>
             <input
               className="player-scrub"
               type="range"
               min={0}
-              max={seekMax}
+              max={Math.max(0, totalSentences - 1)}
               step={1}
-              value={Math.min(time, seekMax)}
-              disabled={!seekable}
-              onChange={(e) => seek(Number(e.target.value))}
-              aria-label={t("player.seek")}
-              aria-valuetext={clock(time)}
+              value={clampedSentence}
+              disabled={totalSentences <= 1}
+              onChange={(e) => {
+                ttsEndedRef.current = false;
+                setSentenceIndex(Number(e.target.value), true);
+              }}
+              aria-label={t("player.seekSentence")}
+              aria-valuetext={t("player.sentenceProgress", {
+                current: totalSentences > 0 ? clampedSentence + 1 : 0,
+                total: totalSentences,
+              })}
             />
-            <span className="player-time">{clock(duration)}</span>
+            <span className="player-time">
+              {totalSentences > 0 ? clampedSentence + 1 : 0} / {totalSentences}
+            </span>
           </>
-        )
-      ) : ttsError ? (
-        <span className="player-error" role="status">
-          <Icon name="alert" size={13} />
-          <span className="player-error-text" title={ttsError}>
-            {ttsError}
-          </span>
-          {ttsEngine === "cloud" && (
+        )}
+
+        {isTts && ttsEngine !== "cloud" && voices.length > 0 && (
+          <select
+            className="player-voice"
+            value={voiceUri}
+            onChange={(e) => setVoiceUri(e.target.value)}
+            title={t("player.voice")}
+            aria-label={t("player.voice")}
+          >
+            <option value="">{t("player.voiceDefault")}</option>
+            {voices.map((v) => (
+              <option key={v.voiceURI} value={v.voiceURI}>
+                {v.name} ({v.lang})
+              </option>
+            ))}
+          </select>
+        )}
+
+        {isAudio && track.chapters && track.chapters.length > 0 && (
+          <div className="player-popover-wrap">
             <button
               type="button"
-              className="player-error-action"
-              onClick={() => {
-                requestSettingsScrollTarget("briefing-tts-section");
-                dispatchOpenSettings("ai");
-              }}
-              title={t("player.ttsOpenSettings")}
-            >
-              <Icon name="settings" size={12} />
-              <span>{t("player.ttsOpenSettings")}</span>
-            </button>
-          )}
-        </span>
-      ) : (
-        <>
-          <input
-            className="player-scrub"
-            type="range"
-            min={0}
-            max={Math.max(0, totalSentences - 1)}
-            step={1}
-            value={clampedSentence}
-            disabled={totalSentences <= 1}
-            onChange={(e) => {
-              ttsEndedRef.current = false;
-              setSentenceIndex(Number(e.target.value), true);
-            }}
-            aria-label={t("player.seekSentence")}
-            aria-valuetext={t("player.sentenceProgress", {
-              current: totalSentences > 0 ? clampedSentence + 1 : 0,
-              total: totalSentences,
-            })}
-          />
-          <span className="player-time">
-            {totalSentences > 0 ? clampedSentence + 1 : 0} / {totalSentences}
-          </span>
-        </>
-      )}
-
-      {isTts && ttsEngine !== "cloud" && voices.length > 0 && (
-        <select
-          className="player-voice"
-          value={voiceUri}
-          onChange={(e) => setVoiceUri(e.target.value)}
-          title={t("player.voice")}
-          aria-label={t("player.voice")}
-        >
-          <option value="">{t("player.voiceDefault")}</option>
-          {voices.map((v) => (
-            <option key={v.voiceURI} value={v.voiceURI}>
-              {v.name} ({v.lang})
-            </option>
-          ))}
-        </select>
-      )}
-
-      {isAudio && track.chapters && track.chapters.length > 0 && (
-        <div className="player-popover-wrap">
-          <button
-            type="button"
-            className={`player-btn player-pill-btn${openMenu === "chapters" ? " active" : ""}`}
-            onClick={() =>
-              setOpenMenu((prev) => (prev === "chapters" ? null : "chapters"))
-            }
-            title={
-              activeChapter
-                ? `${t("player.chapters")}: ${activeChapter.title}`
-                : t("player.chapters")
-            }
-            aria-label={t("player.chapters")}
-            aria-expanded={openMenu === "chapters"}
-          >
-            <Icon name="bookmark" size={14} />
-            <span
-              className={`player-pill-text${activeChapter ? " player-chapter-pill-text" : ""}`}
-            >
-              {activeChapter ? activeChapter.title : track.chapters.length}
-            </span>
-          </button>
-          {openMenu === "chapters" && (
-            <div
-              ref={popoverRef}
-              className="player-popover player-chapters-popover"
-              role="menu"
+              className={`player-btn player-pill-btn${openMenu === "chapters" ? " active" : ""}`}
+              onClick={() =>
+                setOpenMenu((prev) => (prev === "chapters" ? null : "chapters"))
+              }
+              title={
+                activeChapter
+                  ? `${t("player.chapters")}: ${activeChapter.title}`
+                  : t("player.chapters")
+              }
               aria-label={t("player.chapters")}
-              tabIndex={-1}
-              data-papr-overlay="popover"
+              aria-expanded={openMenu === "chapters"}
             >
-              <div className="player-popover-header">
-                <span>
-                  {t("player.chapters")} ({track.chapters.length})
-                </span>
-              </div>
-              <ul className="player-chapters-list">
-                {track.chapters.map((ch, idx) => {
-                  const nextStart =
-                    idx + 1 < (track.chapters?.length ?? 0)
-                      ? (track.chapters?.[idx + 1]?.startSec ??
-                        Number.POSITIVE_INFINITY)
-                      : Number.POSITIVE_INFINITY;
-                  const active = time >= ch.startSec && time < nextStart;
-                  return (
-                    <li
-                      key={`${ch.startSec}-${ch.title}`}
-                      className="player-chapter-item"
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className={`player-chapter-btn${active ? " active" : ""}`}
-                        onClick={() => {
-                          seek(ch.startSec);
-                          setPlaying(true);
-                          setOpenMenu(null);
-                        }}
+              <Icon name="bookmark" size={14} />
+              <span
+                className={`player-pill-text${activeChapter ? " player-chapter-pill-text" : ""}`}
+              >
+                {activeChapter ? activeChapter.title : track.chapters.length}
+              </span>
+            </button>
+            {openMenu === "chapters" && (
+              <div
+                ref={popoverRef}
+                className="player-popover player-chapters-popover"
+                role="menu"
+                aria-label={t("player.chapters")}
+                tabIndex={-1}
+                data-papr-overlay="popover"
+              >
+                <div className="player-popover-header">
+                  <span>
+                    {t("player.chapters")} ({track.chapters.length})
+                  </span>
+                </div>
+                <ul className="player-chapters-list">
+                  {track.chapters.map((ch, idx) => {
+                    const nextStart =
+                      idx + 1 < (track.chapters?.length ?? 0)
+                        ? (track.chapters?.[idx + 1]?.startSec ??
+                          Number.POSITIVE_INFINITY)
+                        : Number.POSITIVE_INFINITY;
+                    const active = time >= ch.startSec && time < nextStart;
+                    return (
+                      <li
+                        key={`${ch.startSec}-${ch.title}`}
+                        className="player-chapter-item"
                       >
-                        <span className="player-chapter-ts">
-                          {formatTimestamp(ch.startSec)}
-                        </span>
-                        <span className="player-chapter-title">{ch.title}</span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="player-popover-wrap">
-        <button
-          type="button"
-          className={`player-btn player-pill-btn${sleepTimer ? " active" : ""}`}
-          onClick={() =>
-            setOpenMenu((prev) => (prev === "sleep" ? null : "sleep"))
-          }
-          title={t("player.sleepTimer")}
-          aria-label={t("player.sleepTimer")}
-          aria-expanded={openMenu === "sleep"}
-        >
-          <Icon name="clock" size={14} />
-          {sleepLabel && <span className="player-pill-text">{sleepLabel}</span>}
-        </button>
-        {openMenu === "sleep" && (
-          <div
-            ref={popoverRef}
-            className="player-popover player-sleep-popover"
-            role="menu"
-            aria-label={t("player.sleepTimer")}
-            tabIndex={-1}
-            data-papr-overlay="popover"
-          >
-            <div className="player-popover-header">
-              <span>{t("player.sleepTimer")}</span>
-            </div>
-            <div className="player-sleep-options">
-              {SLEEP_PRESETS_MIN.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  role="menuitem"
-                  className="player-sleep-option"
-                  onClick={() => {
-                    setSleepTimerMinutes(m);
-                    setOpenMenu(null);
-                  }}
-                >
-                  {t("player.sleepMinutes", { minutes: m })}
-                </button>
-              ))}
-              {isAudio && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`player-sleep-option${sleepTimer?.mode === "end_of_episode" ? " active" : ""}`}
-                  onClick={() => {
-                    setSleepTimerEndOfEpisode();
-                    setOpenMenu(null);
-                  }}
-                >
-                  {t("player.sleepEndOfEpisode")}
-                </button>
-              )}
-              {sleepTimer && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="player-sleep-option danger"
-                  onClick={() => {
-                    clearSleepTimer();
-                    setOpenMenu(null);
-                  }}
-                >
-                  {t("player.sleepCancel")}
-                </button>
-              )}
-            </div>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={`player-chapter-btn${active ? " active" : ""}`}
+                          onClick={() => {
+                            seek(ch.startSec);
+                            setPlaying(true);
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="player-chapter-ts">
+                            {formatTimestamp(ch.startSec)}
+                          </span>
+                          <span className="player-chapter-title">
+                            {ch.title}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
           </div>
         )}
-      </div>
 
-      {isAudio && (
         <div className="player-popover-wrap">
           <button
             type="button"
-            className={`player-btn player-pill-btn${queue.length > 0 ? " active" : ""}`}
+            className={`player-btn player-pill-btn${sleepTimer ? " active" : ""}`}
             onClick={() =>
-              setOpenMenu((prev) => (prev === "queue" ? null : "queue"))
+              setOpenMenu((prev) => (prev === "sleep" ? null : "sleep"))
             }
-            title={t("player.queue")}
-            aria-label={t("player.queue")}
-            aria-expanded={openMenu === "queue"}
+            title={t("player.sleepTimer")}
+            aria-label={t("player.sleepTimer")}
+            aria-expanded={openMenu === "sleep"}
           >
-            <Icon name="list" size={14} />
-            {queue.length > 0 && (
-              <span className="player-pill-text">{queue.length}</span>
+            <Icon name="clock" size={14} />
+            {sleepLabel && (
+              <span className="player-pill-text">{sleepLabel}</span>
             )}
           </button>
-          {openMenu === "queue" && (
+          {openMenu === "sleep" && (
             <div
               ref={popoverRef}
-              className="player-popover player-queue-popover"
-              role="dialog"
-              aria-label={t("player.queue")}
+              className="player-popover player-sleep-popover"
+              role="menu"
+              aria-label={t("player.sleepTimer")}
               tabIndex={-1}
               data-papr-overlay="popover"
             >
               <div className="player-popover-header">
-                <span>
-                  {t("player.queue")}
-                  {queue.length > 0 ? ` (${queue.length})` : ""}
-                </span>
-                {queue.length > 0 && (
+                <span>{t("player.sleepTimer")}</span>
+              </div>
+              <div className="player-sleep-options">
+                {SLEEP_PRESETS_MIN.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    role="menuitem"
+                    className="player-sleep-option"
+                    onClick={() => {
+                      setSleepTimerMinutes(m);
+                      setOpenMenu(null);
+                    }}
+                  >
+                    {t("player.sleepMinutes", { minutes: m })}
+                  </button>
+                ))}
+                {isAudio && (
                   <button
                     type="button"
-                    className="player-popover-clear"
-                    onClick={clearQueue}
+                    role="menuitem"
+                    className={`player-sleep-option${sleepTimer?.mode === "end_of_episode" ? " active" : ""}`}
+                    onClick={() => {
+                      setSleepTimerEndOfEpisode();
+                      setOpenMenu(null);
+                    }}
                   >
-                    {t("player.queueClear")}
+                    {t("player.sleepEndOfEpisode")}
+                  </button>
+                )}
+                {sleepTimer && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="player-sleep-option danger"
+                    onClick={() => {
+                      clearSleepTimer();
+                      setOpenMenu(null);
+                    }}
+                  >
+                    {t("player.sleepCancel")}
                   </button>
                 )}
               </div>
-              {queue.length === 0 ? (
-                <div className="player-popover-empty">
-                  {t("player.queueEmpty")}
-                </div>
-              ) : (
-                <ul className="player-queue-list">
-                  {queue.map((item, idx) => (
-                    <li key={item.articleId} className="player-queue-item">
-                      <button
-                        type="button"
-                        className="player-queue-play"
-                        onClick={() => handlePlayQueued(item)}
-                        title={item.title}
-                      >
-                        <span className="player-queue-title">{item.title}</span>
-                        <span className="player-queue-feed">
-                          {item.feedTitle}
-                        </span>
-                      </button>
-                      <div className="player-queue-actions">
-                        <button
-                          type="button"
-                          className="player-queue-act"
-                          disabled={idx === 0}
-                          onClick={() => moveQueueItem(idx, idx - 1)}
-                          aria-label={t("player.queueMoveUp")}
-                          title={t("player.queueMoveUp")}
-                        >
-                          <Icon name="arrow-up" size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="player-queue-act"
-                          disabled={idx === queue.length - 1}
-                          onClick={() => moveQueueItem(idx, idx + 1)}
-                          aria-label={t("player.queueMoveDown")}
-                          title={t("player.queueMoveDown")}
-                        >
-                          <Icon name="arrow-down" size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="player-queue-act"
-                          onClick={() => removeFromQueue(item.articleId)}
-                          aria-label={t("player.queueRemove")}
-                          title={t("player.queueRemove")}
-                        >
-                          <Icon name="x" size={12} />
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
             </div>
           )}
         </div>
-      )}
 
-      <div className="player-volume-group">
-        <button
-          type="button"
-          className={`player-btn player-volume-btn${muted || volume === 0 ? " is-muted" : ""}`}
-          onClick={toggleMuted}
-          title={muted ? ctrlCopy.unmute : ctrlCopy.mute}
-          aria-label={muted ? ctrlCopy.unmute : ctrlCopy.mute}
-          aria-pressed={muted}
-        >
-          <Icon name={muted || volume === 0 ? "mute" : "volume"} size={14} />
-        </button>
-        <input
-          type="range"
-          className="player-volume-slider"
-          min={0}
-          max={1}
-          step={0.01}
-          value={muted ? 0 : volume}
-          onChange={(e) => {
-            const next = Number.parseFloat(e.currentTarget.value);
-            if (Number.isFinite(next)) {
-              setVolume(next);
-            }
-          }}
-          onPointerUp={flushTtsVolume}
-          onMouseUp={flushTtsVolume}
-          onKeyUp={flushTtsVolume}
-          onBlur={flushTtsVolume}
-          aria-label={ctrlCopy.volumeSlider}
-          aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
-        />
-      </div>
-
-      <div className="player-popover-wrap">
-        <button
-          type="button"
-          className={`player-btn rate${openMenu === "speed" ? " active" : ""}`}
-          onClick={() =>
-            setOpenMenu((prev) => (prev === "speed" ? null : "speed"))
-          }
-          title={t("player.speed")}
-          aria-label={t("player.speedValue", { rate })}
-          aria-expanded={openMenu === "speed"}
-        >
-          {rate}×
-        </button>
-        {openMenu === "speed" && (
-          <div
-            ref={popoverRef}
-            className="player-popover player-speed-popover"
-            role="dialog"
-            aria-label={ctrlCopy.speedTitle}
-            tabIndex={-1}
-            data-papr-overlay="popover"
-          >
-            <div className="player-popover-header">
-              <span>{ctrlCopy.speedTitle}</span>
-              <button
-                type="button"
-                className="player-speed-header-reset"
-                disabled={rate === 1}
-                onClick={() => setRateImmediate(1)}
-                title={ctrlCopy.speedReset}
-                aria-label={ctrlCopy.speedReset}
+        {isAudio && (
+          <div className="player-popover-wrap">
+            <button
+              type="button"
+              className={`player-btn player-pill-btn${queue.length > 0 ? " active" : ""}`}
+              onClick={() =>
+                setOpenMenu((prev) => (prev === "queue" ? null : "queue"))
+              }
+              title={t("player.queue")}
+              aria-label={t("player.queue")}
+              aria-expanded={openMenu === "queue"}
+            >
+              <Icon name="list" size={14} />
+              {queue.length > 0 && (
+                <span className="player-pill-text">{queue.length}</span>
+              )}
+            </button>
+            {openMenu === "queue" && (
+              <div
+                ref={popoverRef}
+                className="player-popover player-queue-popover"
+                role="dialog"
+                aria-label={t("player.queue")}
+                tabIndex={-1}
+                data-papr-overlay="popover"
               >
-                {ctrlCopy.speedReset}
-              </button>
-            </div>
-            <div className="player-speed-grid">
-              {PLAYBACK_RATES.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className={`player-speed-preset${rate === preset ? " active" : ""}`}
-                  aria-pressed={rate === preset}
-                  onClick={() => setRateImmediate(preset)}
-                  title={`${preset}×`}
-                  aria-label={`${preset}×`}
-                >
-                  {preset}×
-                </button>
-              ))}
-            </div>
-            <div className="player-speed-fine">
-              <div className="player-speed-stepper">
-                <button
-                  type="button"
-                  className="player-speed-step-btn"
-                  disabled={rate <= MIN_PLAYBACK_RATE}
-                  onClick={() => stepRate(-PLAYBACK_RATE_STEP)}
-                  title={ctrlCopy.speedDecrease}
-                  aria-label={ctrlCopy.speedDecrease}
-                >
-                  -0.05×
-                </button>
-                <span className="player-speed-readout">{rate}×</span>
-                <button
-                  type="button"
-                  className="player-speed-step-btn"
-                  disabled={rate >= MAX_PLAYBACK_RATE}
-                  onClick={() => stepRate(PLAYBACK_RATE_STEP)}
-                  title={ctrlCopy.speedIncrease}
-                  aria-label={ctrlCopy.speedIncrease}
-                >
-                  +0.05×
-                </button>
+                <div className="player-popover-header">
+                  <span>
+                    {t("player.queue")}
+                    {queue.length > 0 ? ` (${queue.length})` : ""}
+                  </span>
+                  {queue.length > 0 && (
+                    <button
+                      type="button"
+                      className="player-popover-clear"
+                      onClick={clearQueue}
+                    >
+                      {t("player.queueClear")}
+                    </button>
+                  )}
+                </div>
+                {queue.length === 0 ? (
+                  <div className="player-popover-empty">
+                    {t("player.queueEmpty")}
+                  </div>
+                ) : (
+                  <ul className="player-queue-list">
+                    {queue.map((item, idx) => (
+                      <li key={item.articleId} className="player-queue-item">
+                        <button
+                          type="button"
+                          className="player-queue-play"
+                          onClick={() => handlePlayQueued(item)}
+                          title={item.title}
+                        >
+                          <span className="player-queue-title">
+                            {item.title}
+                          </span>
+                          <span className="player-queue-feed">
+                            {item.feedTitle}
+                          </span>
+                        </button>
+                        <div className="player-queue-actions">
+                          <button
+                            type="button"
+                            className="player-queue-act"
+                            disabled={idx === 0}
+                            onClick={() => moveQueueItem(idx, idx - 1)}
+                            aria-label={t("player.queueMoveUp")}
+                            title={t("player.queueMoveUp")}
+                          >
+                            <Icon name="arrow-up" size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="player-queue-act"
+                            disabled={idx === queue.length - 1}
+                            onClick={() => moveQueueItem(idx, idx + 1)}
+                            aria-label={t("player.queueMoveDown")}
+                            title={t("player.queueMoveDown")}
+                          >
+                            <Icon name="arrow-down" size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="player-queue-act"
+                            onClick={() => removeFromQueue(item.articleId)}
+                            aria-label={t("player.queueRemove")}
+                            title={t("player.queueRemove")}
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
-              <input
-                type="range"
-                className="player-speed-slider"
-                min={MIN_PLAYBACK_RATE}
-                max={MAX_PLAYBACK_RATE}
-                step={PLAYBACK_RATE_STEP}
-                value={rate}
-                onChange={(e) => {
-                  const next = Number.parseFloat(e.currentTarget.value);
-                  if (Number.isFinite(next)) {
-                    setRate(next);
-                  }
-                }}
-                onPointerUp={flushTtsRate}
-                onMouseUp={flushTtsRate}
-                onKeyUp={flushTtsRate}
-                onBlur={flushTtsRate}
-                aria-label={ctrlCopy.speedSlider}
-                aria-valuetext={`${rate}×`}
-              />
-            </div>
+            )}
           </div>
         )}
+
+        <div className="player-volume-group">
+          <button
+            type="button"
+            className={`player-btn player-volume-btn${muted || volume === 0 ? " is-muted" : ""}`}
+            onClick={toggleMuted}
+            title={muted ? ctrlCopy.unmute : ctrlCopy.mute}
+            aria-label={muted ? ctrlCopy.unmute : ctrlCopy.mute}
+            aria-pressed={muted}
+          >
+            <Icon name={muted || volume === 0 ? "mute" : "volume"} size={14} />
+          </button>
+          <input
+            type="range"
+            className="player-volume-slider"
+            min={0}
+            max={1}
+            step={0.01}
+            value={muted ? 0 : volume}
+            onChange={(e) => {
+              const next = Number.parseFloat(e.currentTarget.value);
+              if (Number.isFinite(next)) {
+                setVolume(next);
+              }
+            }}
+            onPointerUp={flushTtsVolume}
+            onMouseUp={flushTtsVolume}
+            onKeyUp={flushTtsVolume}
+            onBlur={flushTtsVolume}
+            aria-label={ctrlCopy.volumeSlider}
+            aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
+          />
+        </div>
+
+        {isAudio && (
+          <button
+            type="button"
+            className={`player-btn player-pill-btn${captionsEnabled && hasTranscript ? " active" : ""}`}
+            onClick={toggleCaptions}
+            disabled={noTranscriptAvailable}
+            title={captionToggleTitle}
+            aria-label={captionCopy.toggleLabel}
+            aria-pressed={captionsEnabled && !noTranscriptAvailable}
+          >
+            <Icon name="text" size={14} />
+            <span className="player-pill-text">
+              {captionCopy.toggleShortLabel}
+            </span>
+          </button>
+        )}
+
+        <div className="player-popover-wrap">
+          <button
+            type="button"
+            className={`player-btn rate${openMenu === "speed" ? " active" : ""}`}
+            onClick={() =>
+              setOpenMenu((prev) => (prev === "speed" ? null : "speed"))
+            }
+            title={t("player.speed")}
+            aria-label={t("player.speedValue", { rate })}
+            aria-expanded={openMenu === "speed"}
+          >
+            {rate}×
+          </button>
+          {openMenu === "speed" && (
+            <div
+              ref={popoverRef}
+              className="player-popover player-speed-popover"
+              role="dialog"
+              aria-label={ctrlCopy.speedTitle}
+              tabIndex={-1}
+              data-papr-overlay="popover"
+            >
+              <div className="player-popover-header">
+                <span>{ctrlCopy.speedTitle}</span>
+                <button
+                  type="button"
+                  className="player-speed-header-reset"
+                  disabled={rate === 1}
+                  onClick={() => setRateImmediate(1)}
+                  title={ctrlCopy.speedReset}
+                  aria-label={ctrlCopy.speedReset}
+                >
+                  {ctrlCopy.speedReset}
+                </button>
+              </div>
+              <div className="player-speed-grid">
+                {PLAYBACK_RATES.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`player-speed-preset${rate === preset ? " active" : ""}`}
+                    aria-pressed={rate === preset}
+                    onClick={() => setRateImmediate(preset)}
+                    title={`${preset}×`}
+                    aria-label={`${preset}×`}
+                  >
+                    {preset}×
+                  </button>
+                ))}
+              </div>
+              <div className="player-speed-fine">
+                <div className="player-speed-stepper">
+                  <button
+                    type="button"
+                    className="player-speed-step-btn"
+                    disabled={rate <= MIN_PLAYBACK_RATE}
+                    onClick={() => stepRate(-PLAYBACK_RATE_STEP)}
+                    title={ctrlCopy.speedDecrease}
+                    aria-label={ctrlCopy.speedDecrease}
+                  >
+                    -0.05×
+                  </button>
+                  <span className="player-speed-readout">{rate}×</span>
+                  <button
+                    type="button"
+                    className="player-speed-step-btn"
+                    disabled={rate >= MAX_PLAYBACK_RATE}
+                    onClick={() => stepRate(PLAYBACK_RATE_STEP)}
+                    title={ctrlCopy.speedIncrease}
+                    aria-label={ctrlCopy.speedIncrease}
+                  >
+                    +0.05×
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  className="player-speed-slider"
+                  min={MIN_PLAYBACK_RATE}
+                  max={MAX_PLAYBACK_RATE}
+                  step={PLAYBACK_RATE_STEP}
+                  value={rate}
+                  onChange={(e) => {
+                    const next = Number.parseFloat(e.currentTarget.value);
+                    if (Number.isFinite(next)) {
+                      setRate(next);
+                    }
+                  }}
+                  onPointerUp={flushTtsRate}
+                  onMouseUp={flushTtsRate}
+                  onKeyUp={flushTtsRate}
+                  onBlur={flushTtsRate}
+                  aria-label={ctrlCopy.speedSlider}
+                  aria-valuetext={`${rate}×`}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          className="player-btn"
+          onClick={handleClose}
+          title={t("player.close")}
+          aria-label={t("player.close")}
+        >
+          <Icon name="x" size={14} />
+        </button>
       </div>
-      <button
-        type="button"
-        className="player-btn"
-        onClick={handleClose}
-        title={t("player.close")}
-        aria-label={t("player.close")}
-      >
-        <Icon name="x" size={14} />
-      </button>
-    </div>
+    </>
   );
 }

@@ -5,10 +5,13 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "../api";
 import "../i18n";
 import { usePlayer } from "../player";
+import type { PodcastTranscriptResult } from "../types";
 import PlayerBar from "./PlayerBar";
 
 class MockUtterance {
@@ -57,6 +60,8 @@ describe("PlayerBar Web Speech TTS", () => {
     usePlayer.getState().setMuted(false);
     usePlayer.getState().setVoiceUri("");
     usePlayer.getState().setAutoScroll(true);
+    usePlayer.getState().setCaptionsEnabled(true);
+    usePlayer.getState().clearTranscriptCache();
 
     spoken = [];
     voicesChangedListeners = new Set();
@@ -557,5 +562,158 @@ describe("PlayerBar Web Speech TTS", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders attached podcast caption strip for audio tracks, persists toggle, caches transcripts, and hides for TTS", async () => {
+    const ep1Transcript: PodcastTranscriptResult = {
+      cues: [
+        { startSec: 0, endSec: 10, speaker: "Alice", text: "Intro line." },
+        { startSec: 10, endSec: 20, speaker: "Bob", text: "Second line." },
+      ],
+      html: "",
+      format: "vtt",
+    };
+    const fetchSpy = vi
+      .spyOn(api, "fetchPodcastTranscript")
+      .mockResolvedValue(ep1Transcript);
+
+    // TTS track must NOT render captions toggle or caption strip
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 100,
+      title: "TTS Only",
+      feedTitle: "Blog",
+      sentences: ["Hello world."],
+      bodyVersion: "v1",
+    });
+    const { rerender } = render(<PlayerBar />);
+    expect(
+      screen.queryByRole("button", { name: /Podcast captions|播客字幕/i }),
+    ).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Switch to audio track -> fetches transcript and renders current + next cue
+    act(() => {
+      usePlayer.getState().play({
+        kind: "audio",
+        articleId: 201,
+        title: "Episode 201",
+        feedTitle: "Tech Talk",
+        src: "https://example.com/ep201.mp3",
+      });
+    });
+
+    expect(await screen.findByText("Intro line.")).toBeTruthy();
+    expect(screen.getByText("Second line.")).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledWith(201);
+
+    // Clicking next cue seeks to its startSec and ensures playing = true
+    act(() => {
+      usePlayer.getState().setPlaying(false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Second line\./ }));
+    expect(usePlayer.getState().seekTarget).toBe(10);
+    expect(usePlayer.getState().playing).toBe(true);
+
+    // Toggling captions off hides strip and persists to localStorage
+    const toggleBtn = screen.getByRole("button", {
+      name: /Podcast captions|播客字幕/i,
+    });
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(toggleBtn);
+    expect(localStorage.getItem("player.captionsEnabled")).toBe("false");
+    expect(screen.queryByText("Intro line.")).toBeNull();
+
+    // Toggling back on reuses cached transcript without re-fetching
+    fireEvent.click(toggleBtn);
+    expect(localStorage.getItem("player.captionsEnabled")).toBe("true");
+    expect(screen.getByText("Intro line.")).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    rerender(<PlayerBar />);
+  });
+
+  it("prevents stale transcript response from overwriting a newer episode on fast switch and disables toggle when no transcript exists", async () => {
+    let resolveSlow!: (v: PodcastTranscriptResult) => void;
+    const slowPromise = new Promise<PodcastTranscriptResult>((r) => {
+      resolveSlow = r;
+    });
+
+    vi.spyOn(api, "fetchPodcastTranscript").mockImplementation(
+      async (articleId: number) => {
+        if (articleId === 301) return slowPromise;
+        if (articleId === 302) {
+          return {
+            cues: [
+              {
+                startSec: 0,
+                endSec: 15,
+                speaker: null,
+                text: "Episode 302 cue.",
+              },
+            ],
+            html: "",
+            format: "vtt",
+          };
+        }
+        return { cues: [], html: "", format: "none" };
+      },
+    );
+
+    usePlayer.getState().play({
+      kind: "audio",
+      articleId: 301,
+      title: "Episode 301",
+      feedTitle: "Podcast",
+      src: "https://example.com/301.mp3",
+    });
+    render(<PlayerBar />);
+
+    // Quickly switch to episode 302 before 301 resolves
+    act(() => {
+      usePlayer.getState().play({
+        kind: "audio",
+        articleId: 302,
+        title: "Episode 302",
+        feedTitle: "Podcast",
+        src: "https://example.com/302.mp3",
+      });
+    });
+
+    expect(await screen.findByText("Episode 302 cue.")).toBeTruthy();
+
+    // Now episode 301's slow request resolves -> must NOT overwrite 302
+    await act(async () => {
+      resolveSlow({
+        cues: [
+          { startSec: 0, endSec: 10, speaker: null, text: "Stale 301 cue." },
+        ],
+        html: "",
+        format: "vtt",
+      });
+      await slowPromise;
+    });
+
+    expect(screen.getByText("Episode 302 cue.")).toBeTruthy();
+    expect(screen.queryByText("Stale 301 cue.")).toBeNull();
+
+    // Switch to episode 303 with empty transcript -> strip hidden, toggle disabled
+    act(() => {
+      usePlayer.getState().play({
+        kind: "audio",
+        articleId: 303,
+        title: "Episode 303",
+        feedTitle: "Podcast",
+        src: "https://example.com/303.mp3",
+      });
+    });
+
+    await waitFor(() => {
+      const btn = screen.getByRole("button", {
+        name: /Podcast captions|播客字幕/i,
+      }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+    });
+    expect(screen.queryByText("Episode 302 cue.")).toBeNull();
   });
 });

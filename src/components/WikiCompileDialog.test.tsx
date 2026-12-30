@@ -906,4 +906,181 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
       unmount();
     }
   });
+
+  it("moves a quote to another draft, auto-discards emptied source, supports View target page and Undo, and submits updated batch", async () => {
+    setupDefaultInvokeMocks({ savedBatches: [SAMPLE_BATCH] });
+    const onClose = vi.fn();
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={onClose}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+
+    // Open quote menu on Draft 0's only quote
+    const trigger = await screen.findByRole("button", {
+      name: /调度引文：/,
+    });
+    expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("menu", { name: "引文调度操作" })).toBeTruthy();
+
+    // Pressing Escape closes the menu only — dialog stays open without unsaved prompt
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(screen.queryByRole("menu", { name: "引文调度操作" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Re-open menu and move quote to Draft 1
+    fireEvent.click(trigger);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: /本地优先软件的数据主权/ }),
+    );
+
+    // Source draft is now empty -> auto-discarded notice & undo banner appear
+    expect(
+      screen.getByText("已将 1 条引文移至「本地优先软件的数据主权」"),
+    ).toBeTruthy();
+    expect(screen.getByText("本页已无保留引文，已自动标为弃用")).toBeTruthy();
+    expect(
+      screen.getByRole("tab", { name: /分布式共识与 Raft 演进/ }).className,
+    ).toContain("discarded");
+    expect(
+      screen.getByRole("button", { name: /审批并写入 Vault \(1 篇\)/ }),
+    ).toBeTruthy();
+
+    // Click "查看目标页" -> switches to Draft 1 with 2 verified quotes
+    fireEvent.click(screen.getByRole("button", { name: "查看目标页" }));
+    expect(screen.getByText("已通过 2/2 条原话逐字核验")).toBeTruthy();
+
+    // Click "撤销" -> restores original batch and returns to Draft 0
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(screen.getByText("已通过 1/2 条原话逐字核验")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /审批并写入 Vault \(2 篇\)/ }),
+    ).toBeTruthy();
+
+    // Move again and save draft -> wiki_save_draft receives updated quotes
+    fireEvent.click(screen.getByRole("button", { name: /调度引文：/ }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: /本地优先软件的数据主权/ }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith(
+        "wiki_save_draft",
+        expect.objectContaining({
+          batch: expect.objectContaining({
+            drafts: expect.arrayContaining([
+              expect.objectContaining({
+                id: "d1-raft-consensus",
+                keep: false,
+                quotes: [],
+              }),
+              expect.objectContaining({
+                id: "d2-local-first-sovereignty",
+                verifiedCount: 2,
+              }),
+            ]),
+          }),
+        }),
+      );
+    });
+  });
+
+  it("merges a quote into an existing vault page with search filter when > 6 pages exist, and supports splitting and removing", async () => {
+    const manyExistingPages: WikiExistingPage[] = [
+      ...EXISTING_PAGES,
+      ...Array.from({ length: 7 }, (_, idx) => ({
+        relativePath: `wiki/design/topic-${idx + 1}.md`,
+        title: `设计规范 ${idx + 1}`,
+        domain: "design",
+        slug: `topic-${idx + 1}`,
+        tags: ["design"],
+        sources: [],
+        updated: "2026-12-20",
+        excerpt: "",
+        lineCount: 15,
+      })),
+    ];
+
+    tauriMocks.invoke.mockImplementation(
+      async (cmd: string, args?: unknown) => {
+        if (cmd === "wiki_scan_vault") return manyExistingPages;
+        if (cmd === "wiki_list_drafts") return [SAMPLE_BATCH];
+        if (cmd === "wiki_preview_merge") {
+          const draft = (args as { draft: WikiDraftBatch["drafts"][0] }).draft;
+          return {
+            relativePath: `wiki/${draft.domain}/${draft.slug}.md`,
+            targetExists: draft.mode === "merge",
+            existingLineCount: 15,
+            newLineCount: 22,
+            addedQuoteCount: draft.quotes.length,
+            summary: `Preview for ${draft.slug}`,
+            renderedMarkdown: "# ok",
+          } satisfies WikiMergePreview;
+        }
+        return null;
+      },
+    );
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+
+    // Open menu on Draft 0's quote -> > 6 routable existing pages shows search input
+    fireEvent.click(await screen.findByRole("button", { name: /调度引文：/ }));
+    const searchInput = screen.getByLabelText(
+      "搜索已有知识库页面",
+    ) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "设计规范 7" } });
+    fireEvent.click(screen.getByRole("menuitem", { name: /设计规范 7/ }));
+
+    expect(
+      screen.getByText("已将 1 条引文并入已有页「设计规范 7」"),
+    ).toBeTruthy();
+
+    // Jump to newly created merge draft and verify wiki_preview_merge is triggered
+    fireEvent.click(screen.getByRole("button", { name: "查看目标页" }));
+    expect(await screen.findByText("Preview for topic-7")).toBeTruthy();
+
+    // Split that quote into a new draft
+    fireEvent.click(screen.getByRole("button", { name: /调度引文：/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "拆分为新草稿" }));
+    expect(
+      screen.getByText(/已将 1 条引文拆分为新草稿「设计规范 7（拆分）」/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "查看目标页" }));
+
+    // Remove the quote from the split draft
+    fireEvent.click(screen.getByRole("button", { name: /调度引文：/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "移出本页" }));
+    expect(screen.getByText("已将 1 条引文移出本页")).toBeTruthy();
+    expect(screen.getByText("本页已无保留引文，已自动标为弃用")).toBeTruthy();
+  });
 });

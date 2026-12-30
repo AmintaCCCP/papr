@@ -45,11 +45,18 @@ import { type BuiltinConfig, parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
+import {
+  clearLookupCacheForArticle,
+  formatLookupNote,
+  type LookupMode,
+} from "../lib/selectionLookup";
+import { getSelectionLookupCopy } from "../lib/selectionLookupI18n";
 import { clampAxis } from "../lib/viewport";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
 import type { Highlight, HighlightWithArticle } from "../types";
 import Icon from "./Icon";
+import SelectionLookupPopover from "./SelectionLookupPopover";
 
 const QuotePosterModal = lazy(() => import("./QuotePosterModal"));
 
@@ -108,9 +115,20 @@ export default function HighlightLayer({
   onMutePhrase,
   onProbeHighlightVariant,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const lookupCopy = useMemo(
+    () => getSelectionLookupCopy(i18n.language),
+    [i18n.language],
+  );
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [toolbar, setToolbar] = useState<ToolbarPos | null>(null);
+  const [lookupState, setLookupState] = useState<{
+    quote: string;
+    rawQuote: string;
+    textOffset: number;
+    pos: ToolbarPos;
+    initialMode: LookupMode;
+  } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
   const [obsidianVaultPath, setObsidianVaultPath] = useState("");
@@ -212,7 +230,11 @@ export default function HighlightLayer({
     probedJumpRef.current = null;
     reload(articleId);
     setEditing(null);
+    setLookupState(null);
     setExportOpen(false);
+    return () => {
+      clearLookupCacheForArticle(articleId);
+    };
   }, [articleId]);
 
   // Stay in sync when HighlightsView edits, recolours, or deletes a highlight.
@@ -398,6 +420,7 @@ export default function HighlightLayer({
     if (!bodyRef.current) {
       pendingRef.current = null;
       setToolbar(null);
+      setLookupState(null);
     }
   }, [bodyRef, bodyMountVersion]);
 
@@ -652,6 +675,72 @@ export default function HighlightLayer({
     pendingRef.current = null;
   };
 
+  const openSelectionLookup = (mode: LookupMode) => {
+    const pending = pendingRef.current;
+    if (!pending?.quote.trim()) return;
+    const pos = toolbar ?? { x: window.innerWidth / 2, y: 120 };
+    setLookupState({
+      quote: pending.quote.trim(),
+      rawQuote: pending.quote,
+      textOffset: pending.textOffset,
+      pos,
+      initialMode: mode,
+    });
+    window.getSelection()?.removeAllRanges();
+    setToolbar(null);
+    pendingRef.current = null;
+  };
+
+  const saveLookupAsNote = async (mode: LookupMode, result: string) => {
+    if (!lookupState || !result.trim()) return;
+    const formatted = formatLookupNote(mode, result, i18n.language);
+    const existing = visibleHighlights.find(
+      (h) =>
+        h.textOffset === lookupState.textOffset &&
+        h.quote === lookupState.rawQuote,
+    );
+    try {
+      if (existing) {
+        const merged = existing.note.trim()
+          ? `${existing.note.trim()}\n\n${formatted}`
+          : formatted;
+        await api.updateHighlightNote(existing.id, merged);
+      } else {
+        const el = bodyRef.current;
+        const ctx = el
+          ? captureContext(
+              plainText(el),
+              lookupState.textOffset,
+              lookupState.textOffset + lookupState.rawQuote.length,
+            )
+          : { prefix: "", suffix: "" };
+        await api.createHighlight({
+          articleId,
+          quote: lookupState.rawQuote,
+          prefix: ctx.prefix,
+          suffix: ctx.suffix,
+          textOffset: lookupState.textOffset,
+          color: "yellow",
+          note: formatted,
+        });
+      }
+      reload();
+      bumpHighlights();
+      onToast?.(lookupCopy.savedAsNote);
+    } catch (e) {
+      reportError(e);
+      throw e;
+    }
+  };
+
+  const continueLookupInChat = () => {
+    if (!lookupState?.quote.trim()) return;
+    useUi
+      .getState()
+      .askAiAboutSelection(articleId, articleTitle, lookupState.quote);
+    setLookupState(null);
+  };
+
   const muteSelection = () => {
     const pending = pendingRef.current;
     if (!pending?.quote.trim() || !onMutePhrase) return;
@@ -779,10 +868,25 @@ export default function HighlightLayer({
         <SelectionToolbar
           pos={toolbar}
           onPick={createHighlight}
+          onTranslate={() => openSelectionLookup("translate")}
+          onExplain={() => openSelectionLookup("explain")}
           onAskAi={askAiSelection}
           onQuotePoster={openSelectionPoster}
           onMute={onMutePhrase ? muteSelection : undefined}
           onDismiss={() => setToolbar(null)}
+        />
+      )}
+      {lookupState && (
+        <SelectionLookupPopover
+          key={`${articleId}:${lookupState.textOffset}:${lookupState.quote}`}
+          articleId={articleId}
+          articleTitle={articleTitle}
+          quote={lookupState.quote}
+          anchorPos={lookupState.pos}
+          initialMode={lookupState.initialMode}
+          onClose={() => setLookupState(null)}
+          onSaveAsNote={saveLookupAsNote}
+          onContinueInChat={continueLookupInChat}
         />
       )}
       {editingHl && editing && (
@@ -829,6 +933,8 @@ export default function HighlightLayer({
 function SelectionToolbar({
   pos,
   onPick,
+  onTranslate,
+  onExplain,
   onAskAi,
   onQuotePoster,
   onMute,
@@ -836,12 +942,18 @@ function SelectionToolbar({
 }: {
   pos: ToolbarPos;
   onPick: (color: string) => void;
+  onTranslate: () => void;
+  onExplain: () => void;
   onAskAi: () => void;
   onQuotePoster: () => void;
   onMute?: () => void;
   onDismiss: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const lookupCopy = useMemo(
+    () => getSelectionLookupCopy(i18n.language),
+    [i18n.language],
+  );
   const ref = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState({ left: pos.x, top: pos.y });
 
@@ -891,6 +1003,26 @@ function SelectionToolbar({
         />
       ))}
       <span className="hl-toolbar-sep" aria-hidden="true" />
+      <button
+        type="button"
+        className="hl-ask-btn"
+        title={lookupCopy.toolbarTranslate}
+        aria-label={lookupCopy.toolbarTranslate}
+        onClick={onTranslate}
+      >
+        <Icon name="globe" size={12} />
+        <span>{lookupCopy.toolbarTranslate}</span>
+      </button>
+      <button
+        type="button"
+        className="hl-ask-btn"
+        title={lookupCopy.toolbarExplain}
+        aria-label={lookupCopy.toolbarExplain}
+        onClick={onExplain}
+      >
+        <Icon name="book-open" size={12} />
+        <span>{lookupCopy.toolbarExplain}</span>
+      </button>
       <button
         type="button"
         className="hl-ask-btn"
