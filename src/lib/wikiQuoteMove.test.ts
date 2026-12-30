@@ -124,7 +124,7 @@ describe("wikiQuoteMove pure engine", () => {
     // Updated batch has recalculated counts
     expect(res.batch.drafts[0].quotes).toHaveLength(1);
     expect(res.batch.drafts[0].verifiedCount).toBe(1);
-    expect(res.batch.drafts[0].totalCandidateQuotes).toBe(2); // 1 quote + 1 rejected
+    expect(res.batch.drafts[0].totalCandidateQuotes).toBe(2); // 1 remaining quote + 1 rejected
     expect(res.batch.drafts[0].keep).toBe(true);
 
     expect(res.batch.drafts[1].quotes).toHaveLength(2);

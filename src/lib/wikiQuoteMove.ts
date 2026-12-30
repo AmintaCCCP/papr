@@ -270,10 +270,12 @@ export function moveQuoteToExistingPage(
     [removed],
   );
 
-  const nextDrafts = batch.drafts.map((d, idx) =>
-    idx === sourceDraftIndex ? nextSource : d,
-  );
-  nextDrafts.push(newMergeDraft);
+  const nextDrafts = [
+    ...batch.drafts.slice(0, sourceDraftIndex),
+    nextSource,
+    ...batch.drafts.slice(sourceDraftIndex + 1),
+    newMergeDraft,
+  ];
 
   return {
     batch: { ...batch, drafts: nextDrafts },
@@ -327,10 +329,12 @@ export function splitQuoteToNewDraft(
     [removed],
   );
 
-  const nextDrafts = batch.drafts.map((d, idx) =>
-    idx === sourceDraftIndex ? nextSource : d,
-  );
-  nextDrafts.push(newCreateDraft);
+  const nextDrafts = [
+    ...batch.drafts.slice(0, sourceDraftIndex),
+    nextSource,
+    ...batch.drafts.slice(sourceDraftIndex + 1),
+    newCreateDraft,
+  ];
 
   return {
     batch: { ...batch, drafts: nextDrafts },

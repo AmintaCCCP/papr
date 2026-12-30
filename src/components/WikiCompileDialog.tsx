@@ -1440,9 +1440,10 @@ export default function WikiCompileDialog({
                           <button
                             type="button"
                             className="wiki-compile-link-btn"
-                            onClick={() =>
-                              selectTab(undoSnapshot.targetDraftIndex!)
-                            }
+                            onClick={() => {
+                              const idx = undoSnapshot.targetDraftIndex;
+                              if (idx !== null) selectTab(idx);
+                            }}
                           >
                             {moveCopy.viewTargetPage}
                           </button>
