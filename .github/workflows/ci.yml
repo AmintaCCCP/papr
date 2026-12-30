@@ -97,7 +97,7 @@ jobs:
               src/* | extension/* | public/* | scripts/*.js | scripts/*.mjs | scripts/*.ts | scripts/*.cjs | index.html | package.json | pnpm-lock.yaml | biome.json | tsconfig*.json | vite.config.ts | vitest.config.ts)
                 frontend=true
                 ;;
-              Cargo.toml | Cargo.lock | crates/* | src-tauri/*)
+              Cargo.toml | Cargo.lock | crates/* | src-tauri/* | vendor/*)
                 rust=true
                 ;;
               *)

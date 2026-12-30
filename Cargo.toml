@@ -1,5 +1,6 @@
 [workspace]
 members = ["src-tauri", "crates/papr-core", "crates/papr-cli"]
+exclude = ["vendor/tinyasr"]
 resolver = "2"
 
 # Shared dependency versions, inherited by the member crates via
@@ -70,8 +71,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
-# In-process lightweight multilingual podcast ASR (dkaraush/tinyasr).
-tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0" }
+# In-process lightweight multilingual podcast ASR (vendored in vendor/tinyasr;
+# see vendor/tinyasr/VENDOR.md for upstream provenance and license details).
+tinyasr = { path = "vendor/tinyasr" }
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).
