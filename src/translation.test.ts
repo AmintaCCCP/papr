@@ -33,6 +33,7 @@ const h = vi.hoisted(() => {
           });
         }),
     ),
+    aiCancelTranslation: vi.fn(async (_articleId: number) => true),
   };
 });
 
@@ -41,16 +42,22 @@ vi.mock("./api", async (importOriginal) => {
   return {
     ...actual,
     aiTranslate: h.aiTranslate,
+    aiCancelTranslation: h.aiCancelTranslation,
   };
 });
 
-import { useTranslationJobs } from "./translation";
+import {
+  countTranslatableBlocks,
+  hasPartialTranslationCache,
+  useTranslationJobs,
+} from "./translation";
 
 describe("useTranslationJobs completion ordering", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     h.calls.length = 0;
     h.aiTranslate.mockClear();
+    h.aiCancelTranslation.mockClear();
     useTranslationJobs.setState({ jobs: {} });
   });
 
@@ -179,5 +186,132 @@ describe("useTranslationJobs completion ordering", () => {
 
     vi.advanceTimersByTime(300);
     expect(useTranslationJobs.getState().jobs[44]?.status).toBe("translating");
+  });
+
+  it("transitions translating -> cancelling -> cancelled while preserving completed blocks and html", async () => {
+    useTranslationJobs.getState().translate(50, "zh", "llm");
+    const call = h.calls[0];
+
+    call.emit({ type: "start", data: { total: 6 } });
+    call.emit({ type: "title", data: { title: "构建可靠的本地优先应用" } });
+    call.emit({
+      type: "batch",
+      data: {
+        done: 2,
+        html: "<p>第一段。</p><p>第二段。</p>",
+        blocks: [
+          { key: "b0", html: "<p>第一段。</p>" },
+          { key: "b1", html: "<p>第二段。</p>" },
+        ],
+      },
+    });
+
+    useTranslationJobs.getState().cancel(50);
+    expect(h.aiCancelTranslation).toHaveBeenCalledWith(50);
+    expect(useTranslationJobs.getState().jobs[50]?.status).toBe("cancelling");
+
+    // In-flight batch finishes and lands before backend exits between batches.
+    call.emit({
+      type: "batch",
+      data: {
+        done: 3,
+        html: "<p>第三段。</p>",
+        blocks: [{ key: "b2", html: "<p>第三段。</p>" }],
+      },
+    });
+    expect(useTranslationJobs.getState().jobs[50]?.status).toBe("cancelling");
+
+    call.emit({ type: "cancelled", data: { done: 3, total: 6 } });
+    call.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(300);
+
+    const paused = useTranslationJobs.getState().jobs[50];
+    expect(paused?.status).toBe("cancelled");
+    expect(paused?.done).toBe(3);
+    expect(paused?.total).toBe(6);
+    expect(paused?.title).toBe("构建可靠的本地优先应用");
+    expect(paused?.html).toBe("<p>第一段。</p><p>第二段。</p><p>第三段。</p>");
+    expect(paused?.blocks).toEqual({
+      b0: "<p>第一段。</p>",
+      b1: "<p>第二段。</p>",
+      b2: "<p>第三段。</p>",
+    });
+
+    // Resuming starts a new non-forced translation while keeping existing blocks visible.
+    useTranslationJobs.getState().translate(50, "zh", "llm", false);
+    expect(h.calls).toHaveLength(2);
+    const resumed = useTranslationJobs.getState().jobs[50];
+    expect(resumed?.status).toBe("translating");
+    expect(resumed?.blocks).toEqual({
+      b0: "<p>第一段。</p>",
+      b1: "<p>第二段。</p>",
+      b2: "<p>第三段。</p>",
+    });
+  });
+
+  it("settles a cancelling job to cancelled after the grace window if invoke resolves first", async () => {
+    useTranslationJobs.getState().translate(51, "zh", "llm");
+    const call = h.calls[0];
+    call.emit({ type: "start", data: { total: 4 } });
+    call.emit({
+      type: "batch",
+      data: {
+        done: 1,
+        html: "<p>已翻段落</p>",
+        blocks: [{ key: "b0", html: "<p>已翻段落</p>" }],
+      },
+    });
+
+    useTranslationJobs.getState().cancel(51);
+    call.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(250);
+
+    const job = useTranslationJobs.getState().jobs[51];
+    expect(job?.status).toBe("cancelled");
+    expect(job?.done).toBe(1);
+    expect(job?.total).toBe(4);
+    expect(job?.blocks).toEqual({ b0: "<p>已翻段落</p>" });
+  });
+
+  it("detects resumable partial SQLite block caches and counts source blocks", () => {
+    expect(
+      hasPartialTranslationCache(
+        {
+          translatedHtml: null,
+          translatedLang: "zh",
+          translatedBlocks: [{ key: "b0", html: "<p>第一段</p>" }],
+        },
+        "zh",
+      ),
+    ).toBe(true);
+    expect(
+      hasPartialTranslationCache(
+        {
+          translatedHtml: "<p>全文</p>",
+          translatedLang: "zh",
+          translatedBlocks: [{ key: "b0", html: "<p>第一段</p>" }],
+        },
+        "zh",
+      ),
+    ).toBe(false);
+    expect(
+      hasPartialTranslationCache(
+        {
+          translatedHtml: null,
+          translatedLang: "en",
+          translatedBlocks: [{ key: "b0", html: "<p>First</p>" }],
+        },
+        "zh",
+      ),
+    ).toBe(false);
+
+    expect(
+      countTranslatableBlocks(
+        "<article><h1>Title</h1><p>One</p><pre><code>skip</code></pre><p>Two</p></article>",
+      ),
+    ).toBe(3);
   });
 });

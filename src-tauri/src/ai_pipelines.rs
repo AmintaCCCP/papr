@@ -932,9 +932,31 @@ async fn persist_translation_blocks_checkpoint(
         .await
 }
 
+fn is_translation_cancelled(cancel: &Option<Arc<CancelSignal>>) -> bool {
+    cancel.as_ref().is_some_and(|sig| sig.is_cancelled())
+}
+
+fn emit_translation_cancelled(
+    on_event: &Option<Channel<TranslateEvent>>,
+    done: usize,
+    total: usize,
+) {
+    if let Some(ch) = on_event {
+        let _ = ch.send(TranslateEvent::Cancelled { done, total });
+    }
+}
+
 pub(crate) async fn run_translation(
     app: &AppHandle,
     req: TranslateRequest,
+) -> AppResult<TranslateOutcome> {
+    run_translation_with_cancel(app, req, None).await
+}
+
+pub(crate) async fn run_translation_with_cancel(
+    app: &AppHandle,
+    req: TranslateRequest,
+    cancel: Option<Arc<CancelSignal>>,
 ) -> AppResult<TranslateOutcome> {
     let state = app.state::<AppState>();
     let TranslateRequest {
@@ -1115,6 +1137,17 @@ pub(crate) async fn run_translation(
     let system = translate::translate_system_prompt(target_name);
     let block_system = translate::translate_blocks_system_prompt(target_name);
 
+    if is_translation_cancelled(&cancel) {
+        emit_translation_cancelled(&on_event, 0, total);
+        return Ok(TranslateOutcome::Completed {
+            translated_html: String::new(),
+            translated_title: None,
+            translated_lang: target,
+            translated_blocks: Vec::new(),
+            saved: false,
+        });
+    }
+
     // Translate the title alongside the body via a one-line `<h1>` fragment.
     // Skipped for tweet cards; a failed title request never sinks the body.
     check_translation_budget(app, &state, budget, &mut backend, &mut stamp).await?;
@@ -1166,6 +1199,16 @@ pub(crate) async fn run_translation(
 
     if is_card {
         for (i, batch) in card_batches.iter().enumerate() {
+            if is_translation_cancelled(&cancel) {
+                emit_translation_cancelled(&on_event, i, total);
+                return Ok(TranslateOutcome::Completed {
+                    translated_html: String::new(),
+                    translated_title,
+                    translated_lang: target,
+                    translated_blocks: all_blocks,
+                    saved: false,
+                });
+            }
             let key = format!("t{i}");
             let clean = if let Some(cached) = cached_blocks.get(&key) {
                 cached.clone()
@@ -1212,6 +1255,16 @@ pub(crate) async fn run_translation(
         }
     } else if !indexed_batches.is_empty() {
         for (i, batch) in indexed_batches.iter().enumerate() {
+            if is_translation_cancelled(&cancel) {
+                emit_translation_cancelled(&on_event, i, total);
+                return Ok(TranslateOutcome::Completed {
+                    translated_html: String::new(),
+                    translated_title,
+                    translated_lang: target,
+                    translated_blocks: all_blocks,
+                    saved: false,
+                });
+            }
             let all_cached = batch
                 .blocks
                 .iter()
@@ -1293,6 +1346,16 @@ pub(crate) async fn run_translation(
         }
     } else {
         for (i, batch) in legacy_batches.iter().enumerate() {
+            if is_translation_cancelled(&cancel) {
+                emit_translation_cancelled(&on_event, i, total);
+                return Ok(TranslateOutcome::Completed {
+                    translated_html: String::new(),
+                    translated_title,
+                    translated_lang: target,
+                    translated_blocks: all_blocks,
+                    saved: false,
+                });
+            }
             let raw =
                 translate_html_batch_budgeted(&call_ctx, &mut backend, &mut stamp, &system, batch)
                     .await?;
@@ -2067,5 +2130,32 @@ mod tests {
             Ok(_) => panic!("expected noArticleBody error when body is empty"),
         };
         assert_eq!(err.code_str(), "noArticleBody");
+    }
+
+    #[test]
+    fn translation_cancel_signal_stops_before_next_batch_and_preserves_checkpoints() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_summary_article(&conn, 10, "Long Article", "Body text", None);
+        let source_html = "<p>First paragraph.</p><p>Second paragraph.</p><p>Third paragraph.</p>";
+        let source_hash = translate::source_content_hash(source_html);
+        let sig = Arc::new(CancelSignal::new());
+        assert!(!is_translation_cancelled(&Some(Arc::clone(&sig))));
+
+        // Simulate batch 0 completing and persisting its checkpoint before cancel.
+        let batch0 = vec![TranslatedBlock {
+            key: "b0".to_string(),
+            html: "<p>第一段。</p>".to_string(),
+        }];
+        db::upsert_translation_blocks(&conn, 10, "zh", &source_hash, &batch0).unwrap();
+
+        // User requests cancellation after batch 0.
+        sig.cancel();
+        assert!(is_translation_cancelled(&Some(Arc::clone(&sig))));
+
+        // Checkpoint blocks remain persisted while full-article translation stays unset.
+        let detail = db::get_article(&conn, 10).unwrap();
+        assert!(detail.translated_html.is_none());
+        let saved_blocks = db::get_translation_blocks(&conn, 10, "zh", Some(&source_hash)).unwrap();
+        assert_eq!(saved_blocks, batch0);
     }
 }

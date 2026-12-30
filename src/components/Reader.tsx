@@ -112,7 +112,11 @@ import {
   useUi,
 } from "../store";
 import { reportError, toast, UNDO_MS, useToasts } from "../toast";
-import { useTranslationJobs } from "../translation";
+import {
+  countTranslatableBlocks,
+  hasPartialTranslationCache,
+  useTranslationJobs,
+} from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
@@ -128,6 +132,10 @@ import {
 } from "./ReaderFootnotePopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
+import {
+  type TranslationControlPhase,
+  TranslationStatusBar,
+} from "./TranslationStatusBar";
 import TriageBadge from "./TriageBadge";
 
 const ArticleInfoCardModal = lazy(() => import("./ArticleInfoCardModal"));
@@ -1702,6 +1710,7 @@ function Reader({ onToast }: Props) {
   // Background translation jobs run independently of this view, so several
   // articles can translate at once and switching away never interrupts one.
   const startTranslate = useTranslationJobs((s) => s.translate);
+  const cancelTranslate = useTranslationJobs((s) => s.cancel);
   const job = useTranslationJobs((s) => (id != null ? s.jobs[id] : undefined));
 
   // Parser articles (X, xiaohongshu, kuaishou — see `parsers.ts`) are
@@ -1792,7 +1801,13 @@ function Reader({ onToast }: Props) {
       "";
   const jobForTarget = job && job.lang === targetLang ? job : undefined;
   const translating = jobForTarget?.status === "translating";
+  const cancelling = jobForTarget?.status === "cancelling";
+  const translationActive = translating || cancelling;
   const cachedValid = !!a?.translatedHtml && a.translatedLang === targetLang;
+  const partialCachedValid = hasPartialTranslationCache(a, targetLang);
+  const pausedByJob = jobForTarget?.status === "cancelled";
+  const isPaused =
+    pausedByJob || (!translationActive && !cachedValid && partialCachedValid);
   const translatedBody =
     jobForTarget?.html || (cachedValid ? (a?.translatedHtml ?? "") : "");
   // The title must come from the same translation run as the body on screen:
@@ -1806,10 +1821,14 @@ function Reader({ onToast }: Props) {
     !!jobForTarget &&
     (!!jobForTarget.html ||
       Object.keys(jobForTarget.blocks).length > 0 ||
-      translating);
+      translationActive);
   const translatedBlocks = useMemo<Record<string, string>>(() => {
     if (bodyFromJob) return jobForTarget.blocks;
-    if (cachedValid && a?.translatedBlocks && a.translatedBlocks.length > 0) {
+    if (
+      (cachedValid || partialCachedValid) &&
+      a?.translatedBlocks &&
+      a.translatedBlocks.length > 0
+    ) {
       const map: Record<string, string> = {};
       for (const b of a.translatedBlocks) {
         map[b.key] = b.html;
@@ -1817,7 +1836,13 @@ function Reader({ onToast }: Props) {
       return map;
     }
     return {};
-  }, [bodyFromJob, jobForTarget?.blocks, cachedValid, a?.translatedBlocks]);
+  }, [
+    bodyFromJob,
+    jobForTarget?.blocks,
+    cachedValid,
+    partialCachedValid,
+    a?.translatedBlocks,
+  ]);
   const hasBlocks = Object.keys(translatedBlocks).length > 0;
   const translatedTitle = !isTranslatedView
     ? ""
@@ -1827,12 +1852,33 @@ function Reader({ onToast }: Props) {
         ? (a?.translatedTitle ?? "")
         : "";
   const hasTranslation = !!translatedBody || hasBlocks;
-  const showToggle = hasTranslation || translating;
+  const showToggle = hasTranslation || translationActive || isPaused;
   const isLegacyCachedOnly =
     translationMode === "bilingual" &&
     cachedValid &&
     !hasBlocks &&
-    !translating;
+    !translationActive;
+  const sourceBlockCount = useMemo(
+    () => (isPaused && !pausedByJob ? countTranslatableBlocks(baseBody) : 0),
+    [isPaused, pausedByJob, baseBody],
+  );
+  const statusPhase: TranslationControlPhase = cancelling
+    ? "cancelling"
+    : translating
+      ? "translating"
+      : isPaused
+        ? "paused"
+        : "done";
+  const statusDone =
+    translationActive || pausedByJob
+      ? (jobForTarget?.done ?? 0)
+      : Object.keys(translatedBlocks).length;
+  const statusTotal =
+    translationActive || pausedByJob
+      ? (jobForTarget?.total ?? 0)
+      : sourceBlockCount;
+  const statusRemaining =
+    statusTotal > 0 ? Math.max(0, statusTotal - statusDone) : 0;
   const normalizedTargetLang = useMemo(
     () => normalizeBcp47Lang(targetLang),
     [targetLang],
@@ -1858,9 +1904,10 @@ function Reader({ onToast }: Props) {
     translationMode === "original"
       ? baseBody
       : translationMode === "bilingual"
-        ? bilingualBody || (translating ? baseBody : translatedBody || baseBody)
+        ? bilingualBody ||
+          (translationActive ? baseBody : translatedBody || baseBody)
         : translatedBody ||
-          (translating
+          (translationActive
             ? `<p><em>${t("reader.translating")}</em></p>`
             : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
@@ -2802,14 +2849,18 @@ function Reader({ onToast }: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (id == null || !job) return;
-    if (job.status === "done") {
+    if (job.status === "done" || job.status === "cancelled") {
       qc.invalidateQueries({ queryKey: ["article", id] });
-    } else if (jobForTarget?.status === "error" && !cachedValid) {
+    } else if (
+      jobForTarget?.status === "error" &&
+      !cachedValid &&
+      !partialCachedValid
+    ) {
       // The translation failed (a toast already surfaced why) — drop back to the
       // original so the view isn't stuck on an empty "translating…" state.
       setTranslationMode("original");
     }
-  }, [id, job?.status, jobForTarget?.status, cachedValid]);
+  }, [id, job?.status, jobForTarget?.status, cachedValid, partialCachedValid]);
 
   // With an "extracted" open mode in effect, a summary-only feed item is
   // upgraded to the full page the moment it's opened, so the reader never
@@ -3076,7 +3127,7 @@ function Reader({ onToast }: Props) {
       if (!a || !canTranslate) return;
       if (isTranslatedView) {
         setTranslationMode("original");
-      } else if (cachedValid) {
+      } else if (cachedValid || partialCachedValid) {
         setTranslationMode(preferredTranslationMode);
       } else {
         startTranslate(a.id, targetLang, engine, false);
@@ -4592,7 +4643,7 @@ function Reader({ onToast }: Props) {
             // preferred mode, or flip back to original.
             isTranslatedView
               ? setTranslationMode("original")
-              : cachedValid
+              : cachedValid || partialCachedValid
                 ? setTranslationMode(preferredTranslationMode)
                 : run(targetLang, engine)
           }
@@ -6123,23 +6174,18 @@ function Reader({ onToast }: Props) {
                       </option>
                     ))}
                   </select>
-                  {isLegacyCachedOnly && (
-                    <button
-                      type="button"
-                      className="tr-retranslate"
-                      onClick={() => run(targetLang, engine, true)}
-                    >
-                      {t("reader.retranslateBilingual")}
-                    </button>
-                  )}
-                  {translating && (
-                    <span className="tr-progress">
-                      {t("reader.translating")}
-                      {jobForTarget &&
-                        jobForTarget.total > 0 &&
-                        ` ${jobForTarget.done}/${jobForTarget.total}`}
-                    </span>
-                  )}
+                  <TranslationStatusBar
+                    phase={statusPhase}
+                    done={statusDone}
+                    total={statusTotal}
+                    remaining={statusRemaining}
+                    isLegacyCachedOnly={isLegacyCachedOnly}
+                    legacyRetranslateLabel={t("reader.retranslateBilingual")}
+                    language={i18n.language}
+                    onCancel={() => cancelTranslate(a.id)}
+                    onResume={() => run(targetLang, engine, false)}
+                    onRetranslate={() => run(targetLang, engine, true)}
+                  />
                 </div>
               )}
 

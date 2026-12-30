@@ -2878,7 +2878,39 @@ pub async fn article_index(
 
 #[tauri::command]
 pub async fn get_article(state: State<'_, AppState>, id: i64) -> AppResult<ArticleDetail> {
-    state.db.read(move |conn| db::get_article(conn, id)).await
+    state
+        .db
+        .read(move |conn| {
+            let mut detail = db::get_article(conn, id)?;
+            // If full-article translation has not completed yet, still surface
+            // any checkpointed partial blocks for the current target language so
+            // reopened articles remain resumable without losing translated text.
+            let full_empty = detail
+                .translated_html
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if full_empty && detail.translated_blocks.is_empty() {
+                let source_html = detail
+                    .extracted_html
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(detail.content_html.as_deref())
+                    .unwrap_or("");
+                if !source_html.trim().is_empty() {
+                    let target = translate_target_lang(conn);
+                    let source_hash = crate::translate::source_content_hash(source_html);
+                    let partial =
+                        db::get_translation_blocks(conn, id, &target, Some(&source_hash))?;
+                    if !partial.is_empty() {
+                        detail.translated_blocks = partial;
+                        detail.translated_lang = Some(target);
+                    }
+                }
+            }
+            Ok(detail)
+        })
+        .await
 }
 
 /// Queue a read/starred change for FreshRSS, but only when a server is linked.
@@ -8403,6 +8435,9 @@ pub enum TranslateEvent {
     /// The article's source text or title changed while translation was in
     /// flight, so the stale result was discarded.
     Discarded,
+    /// Translation was gracefully stopped between batches by the user. All
+    /// previously completed batches remain checkpointed in SQLite.
+    Cancelled { done: usize, total: usize },
 }
 
 #[derive(Debug, Serialize)]
@@ -8586,6 +8621,29 @@ pub async fn translate_article_preview(
 /// The work runs to completion independently of the reader view, so the frontend
 /// can start several translations at once and switch articles without
 /// interrupting any of them.
+/// RAII guard that removes a translation run's cancel signal from `AppState`
+/// when `ai_translate` returns, errors, or is dropped.
+struct TranslationRunGuard {
+    app: AppHandle,
+    article_id: i64,
+    sig: Arc<ai::CancelSignal>,
+}
+
+impl Drop for TranslationRunGuard {
+    fn drop(&mut self) {
+        self.app
+            .state::<AppState>()
+            .finish_translation_run(self.article_id, &self.sig);
+    }
+}
+
+/// Request graceful inter-batch cancellation for an in-flight article
+/// translation. Returns `true` if an active run was signalled.
+#[tauri::command]
+pub fn ai_cancel_translation(state: State<'_, AppState>, article_id: i64) -> bool {
+    state.cancel_translation_run(article_id)
+}
+
 #[tauri::command]
 pub async fn ai_translate(
     app: AppHandle,
@@ -8596,7 +8654,13 @@ pub async fn ai_translate(
     force: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
-    ai_pipelines::run_translation(
+    let cancel = app.state::<AppState>().register_translation_run(article_id);
+    let _guard = TranslationRunGuard {
+        app: app.clone(),
+        article_id,
+        sig: Arc::clone(&cancel),
+    };
+    ai_pipelines::run_translation_with_cancel(
         &app,
         TranslateRequest {
             article_id,
@@ -8610,6 +8674,7 @@ pub async fn ai_translate(
             },
             on_event: Some(on_event),
         },
+        Some(cancel),
     )
     .await?;
     Ok(())
