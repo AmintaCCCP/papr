@@ -421,3 +421,139 @@
   flex-shrink: 0;
   margin-top: 2px;
 }
+
+/* 4. Briefing main split (reading pane + right-side source preview drawer)
+ *    and collapsible citation source index bar. */
+.briefing-main-split {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.briefing-main-split > .briefing-content-scroll {
+  flex: 1;
+  min-width: 0;
+}
+
+.briefing-sources-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+
+.briefing-sources-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.briefing-sources-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.briefing-sources-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.briefing-sources-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.briefing-source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 3px 9px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-pill);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.briefing-source-chip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.briefing-source-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+.briefing-source-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.briefing-source-chip-num {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.briefing-source-chip.active .briefing-source-chip-num {
+  color: var(--accent-ink);
+}
+
+.briefing-source-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.briefing-prose a.is-preview-active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-radius: var(--radius-xs);
+  padding: 0 3px;
+  box-decoration-break: clone;
+}
+
+@media (max-width: 1100px) {
+  .briefing-main-split .briefing-preview-drawer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    width: min(360px, 92%);
+    box-shadow: var(--shadow-pop);
+  }
+}

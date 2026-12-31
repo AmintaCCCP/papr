@@ -19,6 +19,12 @@ import {
   BRIEFING_DAY_OPTIONS,
   resolveBriefingScope,
 } from "../lib/briefingScope";
+import {
+  type BriefingCitationRef,
+  extractBriefingCitations,
+  parseBriefingCitationHref,
+} from "../lib/briefingSourcePreview";
+import { getBriefingSourcePreviewCopy } from "../lib/briefingSourcePreviewI18n";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { errorCode, errorText, persistedErrorText } from "../lib/errors";
@@ -46,6 +52,7 @@ import "../briefingUi.css";
 import BriefingScheduleModal from "./BriefingScheduleModal";
 import { computeNextRunLabel } from "./BriefingSchedulesPanel";
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
+import BriefingSourcePreview from "./BriefingSourcePreview";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
 
@@ -87,20 +94,14 @@ const TTS_SETTINGS_ERROR_CODES = new Set([
   "ttsCloudKeyMissing",
 ]);
 
-function handleBriefingLinkClick(
-  e: React.MouseEvent,
+function openCitationFull(
+  citation: BriefingCitationRef,
   briefing?: { id: number; title: string } | null,
 ) {
-  const link = (e.target as HTMLElement).closest("a");
-  if (!link) return;
-  const href = link.getAttribute("href");
-  if (!href) return;
-  e.preventDefault();
-  const hlMatch = /^papr:\/\/highlight\/(\d+)\/(\d+)$/i.exec(href);
-  if (hlMatch) {
+  if (citation.highlightId != null) {
     useUi.getState().openHighlight(
-      Number(hlMatch[1]),
-      Number(hlMatch[2]),
+      citation.articleId,
+      citation.highlightId,
       briefing
         ? {
             articleId: 0,
@@ -113,9 +114,26 @@ function handleBriefingLinkClick(
     );
     return;
   }
-  const m = /^papr:\/\/article\/(\d+)$/i.exec(href);
-  if (m) {
-    useUi.getState().openArticle(Number(m[1]));
+  useUi.getState().openArticle(citation.articleId);
+}
+
+function handleBriefingLinkClick(
+  e: React.MouseEvent,
+  briefing?: { id: number; title: string } | null,
+  onPreviewCitation?: (citation: BriefingCitationRef) => void,
+) {
+  const link = (e.target as HTMLElement).closest("a");
+  if (!link) return;
+  const href = link.getAttribute("href");
+  if (!href) return;
+  e.preventDefault();
+  const citation = parseBriefingCitationHref(href);
+  if (citation) {
+    if (e.metaKey || e.ctrlKey || !onPreviewCitation) {
+      openCitationFull(citation, briefing);
+    } else {
+      onPreviewCitation(citation);
+    }
     return;
   }
   if (isSafeExternalUrl(link.href)) {
@@ -126,6 +144,7 @@ function handleBriefingLinkClick(
 export default function AIBriefingView() {
   const { t, i18n } = useTranslation();
   const actionsCopy = getBriefingActionsCopy(i18n.language);
+  const previewCopy = getBriefingSourcePreviewCopy(i18n.language);
   const qc = useQueryClient();
   const { refreshAfterBulk } = useArticleActions();
   const askAiAboutBriefing = useUi((s) => s.askAiAboutBriefing);
@@ -133,6 +152,9 @@ export default function AIBriefingView() {
   const [historyFilter, setHistoryFilter] =
     useState<BriefingHistoryFilter>("all");
   const [markingRead, setMarkingRead] = useState(false);
+  const [previewCitation, setPreviewCitation] =
+    useState<BriefingCitationRef | null>(null);
+  const [sourcesExpanded, setSourcesExpanded] = useState(true);
   const selectedBriefingId = useUi((s) => s.selectedBriefingId);
   const playerTrack = usePlayer((s) => s.track);
   const playerPlaying = usePlayer((s) => s.playing);
@@ -248,6 +270,18 @@ export default function AIBriefingView() {
       activeBriefing ? extractBriefingArticleIds(activeBriefing.content) : [],
     [activeBriefing],
   );
+  const briefingCitations = useMemo(
+    () =>
+      activeBriefing ? extractBriefingCitations(activeBriefing.content) : [],
+    [activeBriefing],
+  );
+
+  // Close stale source preview when switching to a different briefing.
+  const activeBriefingId = activeBriefing?.id ?? null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset preview drawer when active briefing changes
+  useEffect(() => {
+    setPreviewCitation(null);
+  }, [activeBriefingId]);
 
   const handleCopyMarkdown = async () => {
     if (!activeBriefing) return;
@@ -547,6 +581,7 @@ export default function AIBriefingView() {
     () => (displayMarkdown ? renderMarkdown(displayMarkdown) : ""),
     [displayMarkdown],
   );
+  const proseHtml = useMemo(() => ({ __html: renderedHtml }), [renderedHtml]);
 
   const briefingBodyVersion = activeBriefing
     ? `briefing:${activeBriefing.id}:${activeBriefing.content.length}`
@@ -680,6 +715,22 @@ export default function AIBriefingView() {
     }
   };
 
+  // Softly highlight the currently previewed citation link(s) in briefing prose.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-apply active link highlight whenever rendered HTML or preview target changes
+  useEffect(() => {
+    const root = proseRef.current;
+    if (!root) return;
+    const links = root.querySelectorAll<HTMLAnchorElement>("a[href]");
+    for (const a of links) {
+      const parsed = parseBriefingCitationHref(a.getAttribute("href"));
+      const isMatch =
+        parsed != null &&
+        previewCitation != null &&
+        parsed.articleId === previewCitation.articleId;
+      a.classList.toggle("is-preview-active", isMatch);
+    }
+  }, [previewCitation, renderedHtml]);
+
   const handleProseClick = (e: React.MouseEvent) => {
     handleBriefingLinkClick(
       e,
@@ -689,6 +740,7 @@ export default function AIBriefingView() {
             title: activeBriefing.title || t("briefing.title"),
           }
         : null,
+      (citation) => setPreviewCitation(citation),
     );
     if (e.defaultPrevented || !isTtsForBriefing || !proseRef.current) return;
     const spans =
@@ -1025,186 +1077,264 @@ export default function AIBriefingView() {
           )}
         </aside>
 
-        <div className="briefing-content-scroll">
-          {!streaming && briefings.isLoading ? (
-            <>
-              <h1 className="sr-only">{t("briefing.title")}</h1>
-              <ListSkeleton variant="article" />
-            </>
-          ) : !streaming && briefings.isError ? (
-            <StateView
-              variant="error"
-              framed
-              icon="alert"
-              title={t("briefing.loadError")}
-              titleAs="h1"
-              description={t("briefing.loadErrorDesc")}
-              action={{
-                label: t("common.retry"),
-                icon: "refresh",
-                primary: true,
-                onClick: () => void briefings.refetch(),
-                disabled: briefings.isFetching,
-              }}
-              secondaryAction={{
-                label: t("briefing.generateNew"),
-                onClick: generate,
-              }}
-            />
-          ) : !displayMarkdown && !streaming ? (
-            <StateView
-              variant="empty"
-              icon="sparkle"
-              title={t("briefing.emptyTitle")}
-              titleAs="h1"
-              description={t("briefing.emptyDesc")}
-              action={{
-                label: t("briefing.generateNow"),
-                icon: "sparkle",
-                primary: true,
-                onClick: generate,
-              }}
-              className="briefing-empty-offset"
-            />
-          ) : (
-            <article className="article reader-content briefing-article">
-              {!streaming && activeBriefing ? (
-                <div className="briefing-article-head">
-                  <div className="briefing-article-title-block">
-                    <h1 className="article-title">{activeBriefing.title}</h1>
-                    <div className="article-meta">
-                      <span>{activeBriefing.createdAt.slice(0, 16)}</span>
-                      <span>·</span>
-                      <span>
-                        {t("briefing.articleCount", {
-                          count: activeBriefing.articleCount,
-                        })}
-                      </span>
+        <div className="briefing-main-split">
+          <div className="briefing-content-scroll">
+            {!streaming && briefings.isLoading ? (
+              <>
+                <h1 className="sr-only">{t("briefing.title")}</h1>
+                <ListSkeleton variant="article" />
+              </>
+            ) : !streaming && briefings.isError ? (
+              <StateView
+                variant="error"
+                framed
+                icon="alert"
+                title={t("briefing.loadError")}
+                titleAs="h1"
+                description={t("briefing.loadErrorDesc")}
+                action={{
+                  label: t("common.retry"),
+                  icon: "refresh",
+                  primary: true,
+                  onClick: () => void briefings.refetch(),
+                  disabled: briefings.isFetching,
+                }}
+                secondaryAction={{
+                  label: t("briefing.generateNew"),
+                  onClick: generate,
+                }}
+              />
+            ) : !displayMarkdown && !streaming ? (
+              <StateView
+                variant="empty"
+                icon="sparkle"
+                title={t("briefing.emptyTitle")}
+                titleAs="h1"
+                description={t("briefing.emptyDesc")}
+                action={{
+                  label: t("briefing.generateNow"),
+                  icon: "sparkle",
+                  primary: true,
+                  onClick: generate,
+                }}
+                className="briefing-empty-offset"
+              />
+            ) : (
+              <article className="article reader-content briefing-article">
+                {!streaming && activeBriefing ? (
+                  <div className="briefing-article-head">
+                    <div className="briefing-article-title-block">
+                      <h1 className="article-title">{activeBriefing.title}</h1>
+                      <div className="article-meta">
+                        <span>{activeBriefing.createdAt.slice(0, 16)}</span>
+                        <span>·</span>
+                        <span>
+                          {t("briefing.articleCount", {
+                            count: activeBriefing.articleCount,
+                          })}
+                        </span>
+                      </div>
+                      {activeRun && activeRun.deliveryLogs.length > 0 && (
+                        <div className="briefing-delivery-logs">
+                          {activeRun.deliveryLogs.map((log) => {
+                            const errorLabel = log.error
+                              ? persistedErrorText(log.error, t)
+                              : t("briefing.delivery.failed");
+                            return (
+                              <span
+                                key={`${log.channel}-${log.targetId}-${log.deliveredAt}`}
+                                className={`briefing-status-pill ${log.status === "ok" ? "ok" : "error"}`}
+                                title={log.error ? errorLabel : log.deliveredAt}
+                              >
+                                {log.channel === "email"
+                                  ? t("briefing.delivery.emailBadge")
+                                  : log.targetLabel}
+                                :{" "}
+                                {log.status === "ok"
+                                  ? t("briefing.delivery.ok")
+                                  : errorLabel}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                    {activeRun && activeRun.deliveryLogs.length > 0 && (
-                      <div className="briefing-delivery-logs">
-                        {activeRun.deliveryLogs.map((log) => {
-                          const errorLabel = log.error
-                            ? persistedErrorText(log.error, t)
-                            : t("briefing.delivery.failed");
-                          return (
-                            <span
-                              key={`${log.channel}-${log.targetId}-${log.deliveredAt}`}
-                              className={`briefing-status-pill ${log.status === "ok" ? "ok" : "error"}`}
-                              title={log.error ? errorLabel : log.deliveredAt}
-                            >
-                              {log.channel === "email"
-                                ? t("briefing.delivery.emailBadge")
-                                : log.targetLabel}
-                              :{" "}
-                              {log.status === "ok"
-                                ? t("briefing.delivery.ok")
-                                : errorLabel}
-                            </span>
-                          );
-                        })}
+                    <div className="briefing-article-actions">
+                      <button
+                        type="button"
+                        className={`s-btn${isTtsForBriefing && playerPlaying ? " primary" : ""}`}
+                        onClick={handleListen}
+                        disabled={!renderedHtml}
+                      >
+                        <Icon
+                          name={
+                            isTtsForBriefing && playerPlaying
+                              ? "pause"
+                              : "volume"
+                          }
+                          size={13}
+                        />
+                        {isTtsForBriefing && playerPlaying
+                          ? t("briefing.pauseListening")
+                          : t("briefing.listen")}
+                      </button>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={handleExportAudio}
+                        disabled={!renderedHtml || isExportingActive}
+                      >
+                        <Icon name="download" size={13} />
+                        {isExportingActive
+                          ? activeExportProgress
+                            ? t("briefing.exportingAudioProgress", {
+                                current: activeExportProgress.current,
+                                total: activeExportProgress.total,
+                              })
+                            : t("briefing.exportingAudio")
+                          : t("briefing.exportAudio")}
+                      </button>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={() => askAiAboutBriefing(activeBriefing)}
+                      >
+                        <Icon name="chat" size={13} />
+                        {t("briefing.askFollowUp")}
+                      </button>
+                    </div>
+                    <div className="briefing-article-utility-actions">
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={() => void handleCopyMarkdown()}
+                      >
+                        <Icon name="copy" size={13} />
+                        {actionsCopy.copyMarkdown}
+                      </button>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={() => void handleExportMarkdown()}
+                      >
+                        <Icon name="download" size={13} />
+                        {actionsCopy.exportMarkdown}
+                      </button>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        disabled={coveredArticleIds.length === 0 || markingRead}
+                        title={
+                          coveredArticleIds.length === 0
+                            ? actionsCopy.markReadDisabledHint
+                            : undefined
+                        }
+                        onClick={() => void handleMarkCoveredRead()}
+                      >
+                        <Icon name="check-all" size={13} />
+                        {markingRead
+                          ? actionsCopy.markingRead
+                          : actionsCopy.markReadLabel(coveredArticleIds.length)}
+                      </button>
+                    </div>
+                    {briefingCitations.length > 0 && (
+                      <div className="briefing-sources-bar">
+                        <button
+                          type="button"
+                          className="briefing-sources-toggle"
+                          aria-expanded={sourcesExpanded}
+                          aria-label={
+                            sourcesExpanded
+                              ? previewCopy.collapseSources
+                              : previewCopy.expandSources
+                          }
+                          onClick={() => setSourcesExpanded((v) => !v)}
+                        >
+                          <Icon
+                            name={
+                              sourcesExpanded ? "chevron-down" : "chevron-right"
+                            }
+                            size={12}
+                          />
+                          <span>
+                            {previewCopy.sourcesBarLabel(
+                              briefingCitations.length,
+                            )}
+                          </span>
+                        </button>
+                        {sourcesExpanded && (
+                          <div className="briefing-sources-chips">
+                            {briefingCitations.map((cite, idx) => {
+                              const isActive =
+                                previewCitation?.articleId === cite.articleId;
+                              const label =
+                                cite.label ||
+                                previewCopy.sourceItemFallback(idx + 1);
+                              return (
+                                <button
+                                  key={cite.articleId}
+                                  type="button"
+                                  className={`briefing-source-chip${isActive ? " active" : ""}`}
+                                  aria-pressed={isActive}
+                                  title={label}
+                                  onClick={() => setPreviewCitation(cite)}
+                                >
+                                  <span className="briefing-source-chip-num">
+                                    {idx + 1}
+                                  </span>
+                                  <span className="briefing-source-chip-label">
+                                    {label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                  <div className="briefing-article-actions">
-                    <button
-                      type="button"
-                      className={`s-btn${isTtsForBriefing && playerPlaying ? " primary" : ""}`}
-                      onClick={handleListen}
-                      disabled={!renderedHtml}
-                    >
-                      <Icon
-                        name={
-                          isTtsForBriefing && playerPlaying ? "pause" : "volume"
-                        }
-                        size={13}
-                      />
-                      {isTtsForBriefing && playerPlaying
-                        ? t("briefing.pauseListening")
-                        : t("briefing.listen")}
-                    </button>
-                    <button
-                      type="button"
-                      className="s-btn"
-                      onClick={handleExportAudio}
-                      disabled={!renderedHtml || isExportingActive}
-                    >
-                      <Icon name="download" size={13} />
-                      {isExportingActive
-                        ? activeExportProgress
-                          ? t("briefing.exportingAudioProgress", {
-                              current: activeExportProgress.current,
-                              total: activeExportProgress.total,
-                            })
-                          : t("briefing.exportingAudio")
-                        : t("briefing.exportAudio")}
-                    </button>
-                    <button
-                      type="button"
-                      className="s-btn"
-                      onClick={() => askAiAboutBriefing(activeBriefing)}
-                    >
-                      <Icon name="chat" size={13} />
-                      {t("briefing.askFollowUp")}
-                    </button>
+                ) : (
+                  <h1 className="sr-only">{t("briefing.title")}</h1>
+                )}
+                {streaming && !streamText && (
+                  <div className="ai-loading ai-loading--padded">
+                    <span className="ai-dot" />
+                    <span className="ai-dot" />
+                    <span className="ai-dot" />
                   </div>
-                  <div className="briefing-article-utility-actions">
-                    <button
-                      type="button"
-                      className="s-btn"
-                      onClick={() => void handleCopyMarkdown()}
-                    >
-                      <Icon name="copy" size={13} />
-                      {actionsCopy.copyMarkdown}
-                    </button>
-                    <button
-                      type="button"
-                      className="s-btn"
-                      onClick={() => void handleExportMarkdown()}
-                    >
-                      <Icon name="download" size={13} />
-                      {actionsCopy.exportMarkdown}
-                    </button>
-                    <button
-                      type="button"
-                      className="s-btn"
-                      disabled={coveredArticleIds.length === 0 || markingRead}
-                      title={
-                        coveredArticleIds.length === 0
-                          ? actionsCopy.markReadDisabledHint
-                          : undefined
+                )}
+                {renderedHtml && (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+                  <div
+                    ref={proseRef}
+                    className="ai-prose briefing-prose"
+                    onClick={handleProseClick}
+                    // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                    dangerouslySetInnerHTML={proseHtml}
+                  />
+                )}
+              </article>
+            )}
+          </div>
+          {!streaming && previewCitation && (
+            <BriefingSourcePreview
+              citation={previewCitation}
+              citations={briefingCitations}
+              onSelectCitation={setPreviewCitation}
+              onClose={() => setPreviewCitation(null)}
+              onOpenFull={(cite) =>
+                openCitationFull(
+                  cite,
+                  activeBriefing
+                    ? {
+                        id: activeBriefing.id,
+                        title: activeBriefing.title || t("briefing.title"),
                       }
-                      onClick={() => void handleMarkCoveredRead()}
-                    >
-                      <Icon name="check-all" size={13} />
-                      {markingRead
-                        ? actionsCopy.markingRead
-                        : actionsCopy.markReadLabel(coveredArticleIds.length)}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <h1 className="sr-only">{t("briefing.title")}</h1>
-              )}
-              {streaming && !streamText && (
-                <div className="ai-loading ai-loading--padded">
-                  <span className="ai-dot" />
-                  <span className="ai-dot" />
-                  <span className="ai-dot" />
-                </div>
-              )}
-              {renderedHtml && (
-                // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-                // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
-                <div
-                  ref={proseRef}
-                  className="ai-prose briefing-prose"
-                  onClick={handleProseClick}
-                  // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-                  dangerouslySetInnerHTML={{ __html: renderedHtml }}
-                />
-              )}
-            </article>
+                    : null,
+                )
+              }
+            />
           )}
         </div>
       </div>

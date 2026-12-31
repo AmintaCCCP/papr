@@ -1,0 +1,179 @@
+/* Highlight review smart keyword cloze pills, header toggle, and hint controls.
+ * Strictly uses existing Papr design tokens from src/styles.css. */
+
+.hl-review-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hl-cloze-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.hl-cloze-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.hl-cloze-toggle.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.hl-cloze-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.hl-cloze-toggle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--muted-2);
+  flex-shrink: 0;
+}
+
+.hl-cloze-toggle.on .hl-cloze-toggle-dot {
+  background: var(--accent);
+}
+
+/* Inline interactive cloze blank pill inside review blockquote */
+.hl-cloze-pill {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  min-width: 2.6em;
+  margin: 0 2px;
+  padding: 0 7px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  color: var(--ink-2);
+  font: inherit;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.hl-cloze-pill:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.hl-cloze-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.hl-cloze-pill.is-hidden {
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.hl-cloze-pill.is-hinted {
+  background: var(--panel-2);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+.hl-cloze-pill.is-peeked {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+/* Prompt action row: progressive Hint button beside Reveal Answer button */
+.hl-cloze-prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  width: 100%;
+}
+
+.hl-cloze-prompt-actions .hl-review-reveal-btn {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+}
+
+.hl-cloze-hint-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.hl-cloze-hint-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.hl-cloze-hint-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hl-cloze-hint-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.hl-cloze-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--hair-strong);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1;
+}
