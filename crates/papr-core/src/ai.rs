@@ -2551,17 +2551,6 @@ pub struct HistoryMatch {
     pub matched_terms: Vec<String>,
 }
 
-fn is_cjk_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0x3040..=0x30FF
-            | 0xAC00..=0xD7AF
-            | 0xF900..=0xFAFF
-    )
-}
-
 fn is_cjk_stopword(c: char) -> bool {
     matches!(
         c,
@@ -2744,7 +2733,7 @@ pub fn tokenize_bm25(text: &str) -> Vec<String> {
         if c.is_ascii_alphanumeric() {
             flush_cjk(&mut cjk_run, &mut tokens);
             ascii_buf.push(c.to_ascii_lowercase());
-        } else if is_cjk_char(c) {
+        } else if crate::search::is_cjk_char(c) {
             flush_ascii(&mut ascii_buf, &mut tokens);
             cjk_run.push(c);
         } else {
