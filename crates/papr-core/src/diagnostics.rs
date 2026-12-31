@@ -436,11 +436,6 @@ pub fn global_buffer() -> &'static DiagnosticBuffer {
     GLOBAL.get_or_init(DiagnosticBuffer::default)
 }
 
-/// Record a structured diagnostic event into the process-wide ring buffer.
-pub fn record_event(event: DiagnosticEvent) {
-    global_buffer().push(event);
-}
-
 /// Record a runtime log message into the process-wide ring buffer with a
 /// single redaction pass, returning the redacted/capped message so callers
 /// (such as stderr mirroring) never emit plaintext secrets.
@@ -580,6 +575,7 @@ const SENSITIVE_KEY_EXACT: &[&str] = &[
 ];
 
 /// Sensitive HTTP header names (case-insensitive).
+#[cfg(test)]
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
@@ -629,7 +625,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
 }
 
 /// Redact an HTTP header value based on its header name.
-pub fn redact_header(name: &str, value: &str) -> String {
+#[cfg(test)]
+fn redact_header(name: &str, value: &str) -> String {
     let lower = name.trim().to_ascii_lowercase();
     if SENSITIVE_HEADERS.contains(&lower.as_str()) || is_sensitive_key(&lower) {
         REDACTED_PLACEHOLDER.to_string()

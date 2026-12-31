@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -706,33 +706,22 @@ pub fn delete_local_asr_assets(models_dir: &Path) -> AppResult<PodcastAsrStatus>
 ///   slow cloud ASR calls keep their full 180s request timeout.
 /// - Honours Papr's `net_proxy` setting (`"system"`, `"none"`, or proxy URL).
 pub fn build_asr_download_client(proxy: &str) -> Client {
-    let mut builder = Client::builder()
-        .use_rustls_tls()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .connect_timeout(ASR_DOWNLOAD_CONNECT_TIMEOUT);
-    match proxy {
-        "system" | "" => {}
-        "none" => builder = builder.no_proxy(),
-        custom => {
-            if let Ok(p) = reqwest::Proxy::all(custom) {
-                builder = builder.proxy(p);
-            }
-        }
-    }
-    builder
-        .build()
-        .expect("failed to build ASR download client")
+    crate::asset_download::build_download_client(
+        proxy,
+        reqwest::redirect::Policy::none(),
+        ASR_DOWNLOAD_CONNECT_TIMEOUT,
+        "ASR download client",
+    )
 }
 
 /// Build the dedicated ASR download client using the persisted `net_proxy` setting.
 pub fn build_asr_download_client_from_settings(conn: &Connection) -> Client {
-    let proxy = db::get_setting(conn, "net_proxy")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "system".to_string());
-    build_asr_download_client(&proxy)
+    crate::asset_download::build_download_client_from_settings(
+        conn,
+        reqwest::redirect::Policy::none(),
+        ASR_DOWNLOAD_CONNECT_TIMEOUT,
+        "ASR download client",
+    )
 }
 
 /// Return the temporary `.part` path alongside `dest` (e.g. `model.gguf.part`).
@@ -1371,96 +1360,6 @@ impl DownloadProgressTracker {
     }
 }
 
-fn is_safe_archive_path(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-}
-
-fn write_extracted_file(mut reader: impl Read, out: &Path, mode: Option<u32>) -> AppResult<()> {
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AppError::other(format!("create extract dir: {e}")))?;
-    }
-    let mut file = std::fs::File::create(out)
-        .map_err(|e| AppError::other(format!("create extracted file: {e}")))?;
-    std::io::copy(&mut reader, &mut file)
-        .map_err(|e| AppError::other(format!("extract file: {e}")))?;
-    file.flush()
-        .map_err(|e| AppError::other(format!("flush extracted file: {e}")))?;
-    #[cfg(not(unix))]
-    let _ = mode;
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode & 0o777))
-            .map_err(|e| AppError::other(format!("set extracted permissions: {e}")))?;
-    }
-    Ok(())
-}
-
-fn extract_zip_safely(file: std::fs::File, dest: &Path) -> AppResult<()> {
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| AppError::other(format!("open crispasr zip: {e}")))?;
-    for i in 0..zip.len() {
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|e| AppError::other(format!("read crispasr zip entry: {e}")))?;
-        let rel = entry
-            .enclosed_name()
-            .map(|p| p.to_path_buf())
-            .filter(|p| is_safe_archive_path(p))
-            .ok_or_else(|| AppError::other("crispasr zip contains an unsafe path"))?;
-        let mode = entry.unix_mode();
-        if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
-            return Err(AppError::other("crispasr zip contains a symbolic link"));
-        }
-        let out = dest.join(rel);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out)
-                .map_err(|e| AppError::other(format!("create zip dir: {e}")))?;
-        } else {
-            write_extracted_file(&mut entry, &out, mode)?;
-        }
-    }
-    Ok(())
-}
-
-fn extract_tar_gz_safely(file: std::fs::File, dest: &Path) -> AppResult<()> {
-    let gz = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(gz);
-    let entries = archive
-        .entries()
-        .map_err(|e| AppError::other(format!("read crispasr tar.gz: {e}")))?;
-    for entry in entries {
-        let mut entry =
-            entry.map_err(|e| AppError::other(format!("read crispasr tar.gz entry: {e}")))?;
-        let entry_type = entry.header().entry_type();
-        if !entry_type.is_file() && !entry_type.is_dir() {
-            return Err(AppError::other(
-                "crispasr tar.gz contains a link or special file",
-            ));
-        }
-        let rel = entry
-            .path()
-            .map_err(|e| AppError::other(format!("read crispasr tar.gz path: {e}")))?
-            .into_owned();
-        if !is_safe_archive_path(&rel) {
-            return Err(AppError::other("crispasr tar.gz contains an unsafe path"));
-        }
-        let out = dest.join(rel);
-        if entry_type.is_dir() {
-            std::fs::create_dir_all(&out)
-                .map_err(|e| AppError::other(format!("create tar dir: {e}")))?;
-        } else {
-            let mode = entry.header().mode().ok();
-            write_extracted_file(&mut entry, &out, mode)?;
-        }
-    }
-    Ok(())
-}
-
 /// Acquire the ASR asset lock while remaining responsive to cancellation.
 async fn acquire_asset_lock(
     cancel: &CancelSignal,
@@ -1512,12 +1411,10 @@ pub async fn ensure_crispasr_binary(
         std::fs::create_dir_all(&temp_dir)
             .map_err(|e| AppError::other(format!("create crispasr temp dir: {e}")))?;
         let _temp_guard = TempPathGuard::dir(temp_dir.clone());
-        let file = std::fs::File::open(&archive_clone)
-            .map_err(|e| AppError::other(format!("open crispasr archive: {e}")))?;
         if archive_clone.extension().is_some_and(|e| e == "zip") {
-            extract_zip_safely(file, &temp_dir)?;
+            crate::asset_download::extract_zip_safely(&archive_clone, &temp_dir, None)?;
         } else {
-            extract_tar_gz_safely(file, &temp_dir)?;
+            crate::asset_download::extract_tar_gz_safely(&archive_clone, &temp_dir, None)?;
         }
         let _staged = find_file_recursive(&temp_dir, &exe_name("crispasr"))
             .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))

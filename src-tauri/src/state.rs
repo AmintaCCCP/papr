@@ -8,8 +8,10 @@ use papr_core::extraction::WebxtractEngineManager;
 use papr_core::ingestion::rsshub::engine::EngineManager;
 use papr_core::media_cache::MediaCache;
 use reqwest::Client;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -17,6 +19,69 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+
+/// Generic registry of active cancellation signals keyed by `K`.
+///
+/// Recovers from mutex poisoning via `into_inner()`, cancels any overwritten
+/// signal on re-registration, supports zero-allocation borrowed lookups, and
+/// guards cleanup with `Arc::ptr_eq` so stale tasks never remove a replacement.
+struct CancelRegistry<K: Eq + Hash> {
+    inner: std::sync::Mutex<HashMap<K, Arc<CancelSignal>>>,
+}
+
+impl<K: Eq + Hash> Default for CancelRegistry<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Eq + Hash> CancelRegistry<K> {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self, key: K) -> Arc<CancelSignal> {
+        let sig = Arc::new(CancelSignal::new());
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(key, Arc::clone(&sig)) {
+            prev.cancel();
+        }
+        sig
+    }
+
+    fn cancel<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some(sig) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            sig.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish<Q>(&self, key: &Q, sig: &Arc<CancelSignal>)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = map.get(key) {
+            if Arc::ptr_eq(current, sig) {
+                map.remove(key);
+            }
+        }
+    }
+}
 
 /// SQLite setting key controlling whether closing the main window hides it to
 /// the system tray instead of quitting the process.
@@ -318,11 +383,11 @@ pub struct AppState {
     /// each other on cleanup.
     ai_cancels: std::sync::Mutex<AiCancelMap>,
     /// Active podcast ASR transcription and model download runs, keyed by run_id.
-    asr_cancels: std::sync::Mutex<HashMap<String, Arc<CancelSignal>>>,
+    asr_cancels: CancelRegistry<String>,
     /// Active offline podcast episode downloads, keyed by article_id.
-    podcast_download_cancels: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>>,
+    podcast_download_cancels: CancelRegistry<i64>,
     /// Active article translation runs, keyed by article_id.
-    translation_cancels: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>>,
+    translation_cancels: CancelRegistry<i64>,
     /// Single-flight lock for AI deduplication runs: `compare_exchange(false,
     /// true)` admits exactly one run at a time; the command releases it through
     /// a RAII guard, so early errors, cancellation and panics can never strand
@@ -398,9 +463,9 @@ impl AppState {
             pending_deep_link: std::sync::Mutex::new(None),
             pending_clip_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
-            asr_cancels: std::sync::Mutex::new(HashMap::new()),
-            podcast_download_cancels: std::sync::Mutex::new(HashMap::new()),
-            translation_cancels: std::sync::Mutex::new(HashMap::new()),
+            asr_cancels: CancelRegistry::new(),
+            podcast_download_cancels: CancelRegistry::new(),
+            translation_cancels: CancelRegistry::new(),
             dedup_running: Arc::new(AtomicBool::new(false)),
             dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
@@ -527,105 +592,39 @@ impl AppState {
     }
 
     pub fn register_asr_run(&self, run_id: &str) -> Arc<CancelSignal> {
-        let sig = Arc::new(CancelSignal::new());
-        let mut map = self.asr_cancels.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = map.insert(run_id.to_string(), Arc::clone(&sig)) {
-            prev.cancel();
-        }
-        sig
+        self.asr_cancels.register(run_id.to_string())
     }
 
     pub fn cancel_asr_run(&self, run_id: &str) {
-        if let Some(sig) = self
-            .asr_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(run_id)
-        {
-            sig.cancel();
-        }
+        self.asr_cancels.cancel(run_id);
     }
 
     pub fn finish_asr_run(&self, run_id: &str, sig: &Arc<CancelSignal>) {
-        let mut map = self.asr_cancels.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = map.get(run_id) {
-            if Arc::ptr_eq(current, sig) {
-                map.remove(run_id);
-            }
-        }
+        self.asr_cancels.finish(run_id, sig);
     }
 
     pub fn register_podcast_download(&self, article_id: i64) -> Arc<CancelSignal> {
-        let sig = Arc::new(CancelSignal::new());
-        let mut map = self
-            .podcast_download_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = map.insert(article_id, Arc::clone(&sig)) {
-            prev.cancel();
-        }
-        sig
+        self.podcast_download_cancels.register(article_id)
     }
 
     pub fn cancel_podcast_download(&self, article_id: i64) {
-        if let Some(sig) = self
-            .podcast_download_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&article_id)
-        {
-            sig.cancel();
-        }
+        self.podcast_download_cancels.cancel(&article_id);
     }
 
     pub fn finish_podcast_download(&self, article_id: i64, sig: &Arc<CancelSignal>) {
-        let mut map = self
-            .podcast_download_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = map.get(&article_id) {
-            if Arc::ptr_eq(current, sig) {
-                map.remove(&article_id);
-            }
-        }
+        self.podcast_download_cancels.finish(&article_id, sig);
     }
 
     pub fn register_translation_run(&self, article_id: i64) -> Arc<CancelSignal> {
-        let sig = Arc::new(CancelSignal::new());
-        let mut map = self
-            .translation_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = map.insert(article_id, Arc::clone(&sig)) {
-            prev.cancel();
-        }
-        sig
+        self.translation_cancels.register(article_id)
     }
 
     pub fn cancel_translation_run(&self, article_id: i64) -> bool {
-        if let Some(sig) = self
-            .translation_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&article_id)
-        {
-            sig.cancel();
-            true
-        } else {
-            false
-        }
+        self.translation_cancels.cancel(&article_id)
     }
 
     pub fn finish_translation_run(&self, article_id: i64, sig: &Arc<CancelSignal>) {
-        let mut map = self
-            .translation_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = map.get(&article_id) {
-            if Arc::ptr_eq(current, sig) {
-                map.remove(&article_id);
-            }
-        }
+        self.translation_cancels.finish(&article_id, sig);
     }
 
     /// Stash a deep-link URL that arrived before the webview could receive it,
@@ -1097,54 +1096,47 @@ mod tests {
 
     #[test]
     fn translation_cancel_table_replaces_cancels_and_guards_cleanup() {
-        let map: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>> =
-            std::sync::Mutex::new(HashMap::new());
+        let registry: CancelRegistry<i64> = CancelRegistry::new();
 
-        let register = |article_id: i64| -> Arc<CancelSignal> {
-            let sig = Arc::new(CancelSignal::new());
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = guard.insert(article_id, Arc::clone(&sig)) {
-                prev.cancel();
-            }
-            sig
-        };
-        let cancel = |article_id: i64| -> bool {
-            if let Some(sig) = map
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&article_id)
-            {
-                sig.cancel();
-                true
-            } else {
-                false
-            }
-        };
-        let finish = |article_id: i64, sig: &Arc<CancelSignal>| {
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(current) = guard.get(&article_id) {
-                if Arc::ptr_eq(current, sig) {
-                    guard.remove(&article_id);
-                }
-            }
-        };
-
-        assert!(!cancel(99));
-        let first = register(42);
+        assert!(!registry.cancel(&99));
+        let first = registry.register(42);
         assert!(!first.is_cancelled());
 
         // Replacing the run for the same article cancels the previous signal.
-        let second = register(42);
+        let second = registry.register(42);
         assert!(first.is_cancelled());
         assert!(!second.is_cancelled());
 
         // Finishing the stale run must not remove the active replacement.
-        finish(42, &first);
-        assert!(cancel(42));
+        registry.finish(&42, &first);
+        assert!(registry.cancel(&42));
         assert!(second.is_cancelled());
 
         // Finishing the active run removes the entry cleanly.
-        finish(42, &second);
-        assert!(!cancel(42));
+        registry.finish(&42, &second);
+        assert!(!registry.cancel(&42));
+    }
+
+    #[test]
+    fn cancel_registry_string_supports_borrowed_lookups_and_guards_cleanup() {
+        let registry: CancelRegistry<String> = CancelRegistry::default();
+
+        assert!(!registry.cancel("missing-run"));
+        let first = registry.register("run-1".to_string());
+        assert!(!first.is_cancelled());
+
+        // Re-registering the same run_id cancels the previous signal.
+        let second = registry.register("run-1".to_string());
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+
+        // Finishing with the stale handle must not evict the active handle.
+        registry.finish("run-1", &first);
+        assert!(registry.cancel("run-1"));
+        assert!(second.is_cancelled());
+
+        // Finishing with the active handle removes the entry cleanly.
+        registry.finish("run-1", &second);
+        assert!(!registry.cancel("run-1"));
     }
 }

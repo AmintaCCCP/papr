@@ -68,17 +68,6 @@ pub async fn wiki_save_draft(
     .map_err(|e| AppError::coded_detail("wikiDraftSaveFailed", e.to_string()))?
 }
 
-/// Delete a persisted draft batch from `<vault>/.drafts/<batch_id>.json`.
-#[tauri::command]
-pub async fn wiki_delete_draft(vault_path: String, batch_id: String) -> AppResult<()> {
-    tokio::task::spawn_blocking(move || {
-        let root = wiki_compile::resolve_vault_root(&vault_path)?;
-        wiki_compile::delete_draft_batch(&root, &batch_id)
-    })
-    .await
-    .map_err(|e| AppError::coded_detail("wikiDraftDeleteFailed", e.to_string()))?
-}
-
 /// Compile selected highlights & notes into structured Wiki drafts, run the
 /// programmatic verbatim citation verification guard, detect existing merge
 /// candidates, and persist to `<vault>/.drafts/`.

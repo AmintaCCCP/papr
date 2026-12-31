@@ -701,18 +701,6 @@ pub fn normalize_tag(raw: &str) -> Option<(String, String)> {
     Some((key, cleaned))
 }
 
-/// True when the text contains any CJK ideograph (used to pick the reason cap).
-fn has_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(c as u32,
-            0x3040..=0x30FF     // kana
-            | 0x3400..=0x4DBF   // CJK ext A
-            | 0x4E00..=0x9FFF   // CJK unified
-            | 0xF900..=0xFAFF   // compatibility ideographs
-        )
-    })
-}
-
 /// One short line: no newlines/control chars, capped at 25 chars for CJK and
 /// 60 for everything else.
 pub fn sanitize_reason(raw: &str) -> String {
@@ -721,7 +709,11 @@ pub fn sanitize_reason(raw: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let flat = flat.trim();
-    let cap = if has_cjk(flat) { 25 } else { 60 };
+    let cap = if crate::search::contains_cjk(flat) {
+        25
+    } else {
+        60
+    };
     flat.chars()
         .take(cap)
         .collect::<String>()
@@ -2997,5 +2989,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(nf3_count, 0);
+    }
+
+    #[test]
+    fn sanitize_reason_applies_cjk_cap_to_hangul_and_compat_ideographs() {
+        // Hangul syllables (0xAC00..=0xD7AF) should use the 25-char CJK cap.
+        let hangul = "한글요약테스트문자열입니다가나다라마바사아자차카타파하한글요약테스트";
+        assert!(hangul.chars().count() > 25);
+        assert_eq!(sanitize_reason(hangul).chars().count(), 25);
+
+        // Boundary Hangul codepoints U+AC00 and U+D7AF.
+        let hangul_boundary = format!("\u{AC00}{}\u{D7AF}", "a".repeat(40));
+        assert_eq!(sanitize_reason(&hangul_boundary).chars().count(), 25);
+
+        // CJK Compatibility Ideographs (0xF900..=0xFAFF).
+        let compat = format!("\u{F900}{}\u{FAFF}", "a".repeat(40));
+        assert_eq!(sanitize_reason(&compat).chars().count(), 25);
+
+        // Pure Latin remains capped at 60 chars.
+        let latin = "a".repeat(80);
+        assert_eq!(sanitize_reason(&latin).chars().count(), 60);
     }
 }

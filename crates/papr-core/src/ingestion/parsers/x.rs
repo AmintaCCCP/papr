@@ -1485,10 +1485,6 @@ fn tweet_from_result(
 /// note tweets render from the inline `note_tweet` body (the full text ships
 /// with the timeline payload); X "Article" tweets render as their linked
 /// title until the enrichment pass swaps in the full article body.
-pub fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> {
-    parse_user_tweets_json_with_profile(body, handle, None)
-}
-
 fn parse_user_tweets_json_with_profile(
     body: &str,
     handle: &str,
@@ -2989,6 +2985,10 @@ mod tests {
     /// (two mp4 variants — the high-bitrate one must win), a tombstone and
     /// a cursor entry. Generated as compact JSON to keep the braces honest.
     const USER_TWEETS_FIXTURE: &str = r#"{"data": {"user": {"result": {"__typename": "User", "core": {"name": "Display Name"}, "timeline_v2": {"timeline": {"instructions": [{"type": "TimelineAddEntries", "entries": [{"entryId": "tweet-111", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {"__typename": "Tweet", "rest_id": "111", "legacy": {"full_text": "hello https://t.co/abc world", "created_at": "Sun Sep 13 06:17:25 +0000 2026", "entities": {"urls": [{"url": "https://t.co/abc", "expanded_url": "https://example.com/page", "indices": [6, 22]}]}}}}}}}, {"entryId": "tweet-222", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {"__typename": "Tweet", "rest_id": "222", "legacy": {"full_text": "pic https://t.co/pic", "created_at": "Sun Sep 13 06:17:26 +0000 2026", "entities": {}, "extended_entities": {"media": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/abc.jpg", "url": "https://t.co/pic", "indices": [4, 20]}]}}}}}}}, {"entryId": "tweet-333", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {"__typename": "Tweet", "rest_id": "333", "legacy": {"full_text": "watch https://t.co/vid", "created_at": "Sun Sep 13 06:17:27 +0000 2026", "entities": {}, "extended_entities": {"media": [{"type": "video", "media_url_https": "https://pbs.twimg.com/media/vid.jpg", "url": "https://t.co/vid", "indices": [6, 22], "video_info": {"variants": [{"content_type": "video/mp4", "bitrate": 632000, "url": "https://video.twimg.com/low.mp4"}, {"content_type": "video/mp4", "bitrate": 2176000, "url": "https://video.twimg.com/high.mp4"}, {"content_type": "application/x-mpegURL", "url": "https://video.twimg.com/playlist.m3u8"}]}}]}}}}}}}, {"entryId": "tweet-444", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {"__typename": "TweetTombstone", "tombstone": {}}}}}}, {"entryId": "cursor-bottom-0", "content": {"entryType": "TimelineTimelineCursor", "value": "the-cursor"}}]}]}}}}}}"#;
+
+    fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> {
+        parse_user_tweets_json_with_profile(body, handle, None)
+    }
 
     #[test]
     fn user_tweets_parse_into_mapped_articles() {
