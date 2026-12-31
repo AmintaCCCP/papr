@@ -23,6 +23,7 @@ import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
+import { formatBytes } from "../lib/formatBytes";
 import { probeHighlightVariant } from "../lib/highlightProbe";
 import { imageDataUrl } from "../lib/imageBytes";
 import {
@@ -154,16 +155,6 @@ interface Props {
  *  cost (the backend gives the call the 2048-token chat budget for it). Rows
  *  beyond the scored slice keep their own relative order (applyIdOrder). */
 const IMPORTANCE_SCORE_LIMIT = 40;
-
-function formatDownloadSize(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "0 KB";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
 
 function formatYtTimestamp(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -6452,7 +6443,9 @@ function Reader({ onToast }: Props) {
         <ConfirmDialog
           title={t("reader.podcastRemoveOfflineConfirmTitle")}
           message={t("reader.podcastRemoveOfflineConfirmMessage", {
-            size: formatDownloadSize(confirmDeleteDownload.sizeBytes),
+            size: formatBytes(confirmDeleteDownload.sizeBytes, {
+              zeroLabel: "0 KB",
+            }),
           })}
           confirmLabel={t("reader.podcastRemoveOfflineConfirmAction")}
           onConfirm={() => {

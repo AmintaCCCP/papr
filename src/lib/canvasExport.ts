@@ -1,6 +1,13 @@
+import * as api from "../api";
 import { base64ToBytes } from "./base64";
 
 const DEFAULT_PNG_ENCODE_ERROR = "Failed to encode PNG image";
+
+export interface CopyCanvasPngOptions {
+  encodeErrorMessage?: string;
+}
+
+export type CopyCanvasPngResult = "copied" | "unsupported";
 
 /** Convert a rendered canvas into a PNG `Blob`, with a `toDataURL` fallback for environments without `canvas.toBlob`. */
 export function canvasToPngBlob(
@@ -36,4 +43,28 @@ export async function canvasToPngBytes(
   }
   const dataUrl = canvas.toDataURL("image/png");
   return base64ToBytes(dataUrl.split(",")[1] ?? "");
+}
+
+/**
+ * Copy a rendered canvas as a PNG image to the clipboard across Tauri and Web runtimes.
+ * On Web, checks clipboard capability before encoding the PNG blob to avoid wasted work.
+ */
+export async function copyCanvasPngToClipboard(
+  canvas: HTMLCanvasElement,
+  options?: CopyCanvasPngOptions,
+): Promise<CopyCanvasPngResult> {
+  if (api.isTauriRuntime()) {
+    await api.copyImage(canvas.toDataURL("image/png"), null);
+    return "copied";
+  }
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.write === "function" &&
+    typeof ClipboardItem !== "undefined"
+  ) {
+    const blob = await canvasToPngBlob(canvas, options?.encodeErrorMessage);
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    return "copied";
+  }
+  return "unsupported";
 }

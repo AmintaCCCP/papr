@@ -140,7 +140,7 @@ const COPY: Record<TinyAsrLocale, TinyAsrCopy> = {
   },
 };
 
-export function resolveTinyAsrLocale(language?: string | null): TinyAsrLocale {
+function resolveTinyAsrLocale(language?: string | null): TinyAsrLocale {
   const norm = (language ?? "").toLowerCase();
   if (norm.startsWith("zh")) return "zh";
   if (norm.startsWith("ja")) return "ja";
