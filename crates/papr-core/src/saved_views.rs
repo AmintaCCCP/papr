@@ -194,17 +194,6 @@ pub struct CompiledQuery {
     pub binds: Vec<Value>,
 }
 
-/// Returns true when the input contains at least one structured DSL operator
-/// token (used by CommandPalette to switch to DSL preview mode).
-pub fn looks_like_dsl(input: &str) -> bool {
-    let Ok(tokens) = tokenize(input) else {
-        // Still treat partially typed operator syntax like `saved:` as DSL so
-        // CommandPalette shows feedback rather than bogus FTS matches.
-        return input.contains(':');
-    };
-    tokens.iter().any(|tok| split_operator(tok).is_some())
-}
-
 /// Validate a DSL query string and return structured diagnostics for the UI.
 pub fn validate_query(input: &str) -> SavedViewValidation {
     let trimmed = input.trim();

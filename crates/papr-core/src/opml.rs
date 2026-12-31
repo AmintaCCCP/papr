@@ -115,7 +115,10 @@ fn outline_label(outline: &Outline) -> Option<&str> {
     label.filter(|t| !t.trim().is_empty())
 }
 
-fn collect(root: &Outline, out: &mut Vec<ImportedFeed>) {
+fn walk_outlines<'a, F>(root: &'a Outline, mut on_feed: F)
+where
+    F: FnMut(&'a Outline, &str, &[String]),
+{
     let max_depth = crate::db::MAX_FOLDER_DEPTH;
     // Explicit stack avoids stack overflow on maliciously deep OPML documents.
     enum Frame<'a> {
@@ -132,13 +135,7 @@ fn collect(root: &Outline, out: &mut Vec<ImportedFeed>) {
             }
             Frame::Enter(outline) => {
                 if let Some(url) = &outline.xml_url {
-                    let title = outline_label(outline).unwrap_or(url).to_string();
-                    out.push(ImportedFeed {
-                        feed_url: url.clone(),
-                        title,
-                        folder: path.last().cloned(),
-                        folder_path: path.clone(),
-                    });
+                    on_feed(outline, url, &path);
                 }
                 if outline.outlines.is_empty() {
                     continue;
@@ -164,6 +161,18 @@ fn collect(root: &Outline, out: &mut Vec<ImportedFeed>) {
             }
         }
     }
+}
+
+fn collect(root: &Outline, out: &mut Vec<ImportedFeed>) {
+    walk_outlines(root, |outline, url, path| {
+        let title = outline_label(outline).unwrap_or(url).to_string();
+        out.push(ImportedFeed {
+            feed_url: url.to_string(),
+            title,
+            folder: path.last().cloned(),
+            folder_path: path.to_vec(),
+        });
+    });
 }
 
 /// Build an OPML document from `(title, feed_url, folder)` tuples.
@@ -586,55 +595,19 @@ pub fn parse_opml_preview(content: &str, existing_urls: &[String]) -> AppResult<
 }
 
 fn collect_preview(root: &Outline, out: &mut Vec<(String, String, Option<String>, Vec<String>)>) {
-    let max_depth = crate::db::MAX_FOLDER_DEPTH;
-    enum Frame<'a> {
-        Enter(&'a Outline),
-        Exit,
-    }
-    let mut path: Vec<String> = Vec::new();
-    let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(root)];
-
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::Exit => {
-                path.pop();
-            }
-            Frame::Enter(outline) => {
-                if let Some(url) = &outline.xml_url {
-                    let trimmed = url.trim();
-                    if !trimmed.is_empty() {
-                        let title = outline_label(outline).unwrap_or(trimmed).to_string();
-                        let html_url = outline
-                            .html_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        out.push((trimmed.to_string(), title, html_url, path.clone()));
-                    }
-                }
-                if outline.outlines.is_empty() {
-                    continue;
-                }
-                let pushed = if outline.xml_url.is_none() && path.len() < max_depth {
-                    if let Some(label) = outline_label(outline) {
-                        path.push(label.trim().to_string());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if pushed {
-                    stack.push(Frame::Exit);
-                }
-                for child in outline.outlines.iter().rev() {
-                    stack.push(Frame::Enter(child));
-                }
-            }
+    walk_outlines(root, |outline, url, path| {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            let title = outline_label(outline).unwrap_or(trimmed).to_string();
+            let html_url = outline
+                .html_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push((trimmed.to_string(), title, html_url, path.to_vec()));
         }
-    }
+    });
 }
 
 /// Build a nested OPML 2.0 document containing only the feeds whose IDs are in

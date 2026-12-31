@@ -271,24 +271,12 @@ pub fn has_language_model_for(models_dir: &Path, language: &str) -> bool {
 /// redirects, disables transparent gzip decoding (so `.gz` archives arrive raw
 /// with exact byte counts), and imposes NO SSRF/LAN restrictions.
 pub fn build_tinyasr_download_client(proxy: &str) -> Client {
-    let mut builder = Client::builder()
-        .use_rustls_tls()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .no_gzip()
-        .no_brotli()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT);
-    match proxy {
-        "system" | "" => {}
-        "none" => builder = builder.no_proxy(),
-        custom => {
-            if let Ok(p) = reqwest::Proxy::all(custom) {
-                builder = builder.proxy(p);
-            }
-        }
-    }
-    builder
-        .build()
-        .expect("failed to build TinyASR download client")
+    crate::asset_download::build_download_client(
+        proxy,
+        reqwest::redirect::Policy::limited(10),
+        DOWNLOAD_CONNECT_TIMEOUT,
+        "TinyASR download client",
+    )
 }
 
 /// Acquire the TinyASR asset lock while remaining responsive to cancellation.
