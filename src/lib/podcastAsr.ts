@@ -81,14 +81,7 @@ export function getCloudAsrPreset(provider: string): CloudAsrPresetMeta {
 }
 
 /** Format a byte count into a human-friendly MB/GB string. */
-export function formatBytesCompact(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) {
-    return `${(mb / 1024).toFixed(2)} GB`;
-  }
-  return `${Math.round(mb)} MB`;
-}
+export { formatBytesCompact } from "./formatBytes";
 
 /** Format elapsed seconds as `m:ss`. */
 export function formatElapsed(secs: number): string {

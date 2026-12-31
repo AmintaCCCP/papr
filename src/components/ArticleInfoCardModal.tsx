@@ -13,7 +13,10 @@ import {
   renderArticleInfoCardToCanvas,
   sanitizeHttpUrl,
 } from "../lib/articleInfoCard";
-import { canvasToPngBlob, canvasToPngBytes } from "../lib/canvasExport";
+import {
+  canvasToPngBytes,
+  copyCanvasPngToClipboard,
+} from "../lib/canvasExport";
 import { errorCode, errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
 import { saveBinaryFile, saveTextFile } from "../lib/save";
@@ -42,10 +45,6 @@ const ASPECT_OPTIONS: {
   { id: "3:4", labelKey: "articleInfoCard.aspect3x4", dimsText: "2400×3200" },
   { id: "5:2", labelKey: "articleInfoCard.aspect5x2", dimsText: "3000×1200" },
 ];
-
-function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
 
 function newRunId(): string {
   if (
@@ -222,24 +221,10 @@ export default function ArticleInfoCardModal({
     setBusyAction("copy");
     try {
       renderPreview(canvas, cardData);
-      if (isTauriRuntime()) {
-        const dataUrl = canvas.toDataURL("image/png");
-        await api.copyImage(dataUrl, null);
-        toast.show(t("articleInfoCard.copied"));
-        return;
-      }
-      if (
-        typeof navigator !== "undefined" &&
-        typeof navigator.clipboard?.write === "function" &&
-        typeof ClipboardItem !== "undefined"
-      ) {
-        const blob = await canvasToPngBlob(
-          canvas,
-          "Failed to encode Article Info Card PNG blob",
-        );
-        await navigator.clipboard.write([
-          new ClipboardItem({ "image/png": blob }),
-        ]);
+      const result = await copyCanvasPngToClipboard(canvas, {
+        encodeErrorMessage: "Failed to encode Article Info Card PNG blob",
+      });
+      if (result === "copied") {
         toast.show(t("articleInfoCard.copied"));
       } else {
         toast.error(t("articleInfoCard.copyUnsupported"));

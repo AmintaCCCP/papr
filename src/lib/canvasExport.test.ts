@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canvasToPngBlob, canvasToPngBytes } from "./canvasExport";
+import * as api from "../api";
+import {
+  canvasToPngBlob,
+  canvasToPngBytes,
+  copyCanvasPngToClipboard,
+} from "./canvasExport";
 
 // Minimal PNG bytes: [0x89, 0x50, 0x4e, 0x47] ("iVBORw==" in base64)
 const SAMPLE_PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
@@ -108,5 +113,121 @@ describe("canvasToPngBytes", () => {
     await expect(
       canvasToPngBytes(canvas, "Custom PNG failure"),
     ).rejects.toThrow("Custom PNG failure");
+  });
+});
+
+describe("copyCanvasPngToClipboard", () => {
+  it("uses api.copyImage in Tauri runtime and skips Web clipboard", async () => {
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(true);
+    const copyImageSpy = vi
+      .spyOn(api, "copyImage")
+      .mockResolvedValue(undefined);
+    const toDataURL = vi.fn(() => SAMPLE_PNG_DATA_URL);
+    const toBlob = vi.fn();
+    const canvas = { toDataURL, toBlob } as unknown as HTMLCanvasElement;
+
+    const result = await copyCanvasPngToClipboard(canvas);
+
+    expect(result).toBe("copied");
+    expect(toDataURL).toHaveBeenCalledWith("image/png");
+    expect(copyImageSpy).toHaveBeenCalledWith(SAMPLE_PNG_DATA_URL, null);
+    expect(toBlob).not.toHaveBeenCalled();
+  });
+
+  it("encodes PNG blob and writes ClipboardItem on Web when clipboard.write is available", async () => {
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(false);
+    const expectedBlob = new Blob([SAMPLE_PNG_BYTES], { type: "image/png" });
+    const toBlob = vi.fn((cb: BlobCallback) => cb(expectedBlob));
+    const write = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { write } });
+    class FakeClipboardItem {
+      items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    const canvas = { toBlob } as unknown as HTMLCanvasElement;
+
+    const result = await copyCanvasPngToClipboard(canvas);
+
+    expect(result).toBe("copied");
+    expect(toBlob).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    const writtenItems = (
+      write.mock.calls as unknown as [[FakeClipboardItem[]]]
+    )[0][0];
+    expect(writtenItems).toHaveLength(1);
+    expect(writtenItems[0].items["image/png"]).toBe(expectedBlob);
+  });
+
+  it("returns unsupported without encoding when navigator.clipboard.write is unavailable", async () => {
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(false);
+    vi.stubGlobal("navigator", {});
+    class FakeClipboardItem {
+      items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    const toBlob = vi.fn();
+    const toDataURL = vi.fn();
+    const canvas = { toBlob, toDataURL } as unknown as HTMLCanvasElement;
+
+    const result = await copyCanvasPngToClipboard(canvas);
+
+    expect(result).toBe("unsupported");
+    expect(toBlob).not.toHaveBeenCalled();
+    expect(toDataURL).not.toHaveBeenCalled();
+  });
+
+  it("returns unsupported without encoding when ClipboardItem is unavailable", async () => {
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(false);
+    const write = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { write } });
+    vi.stubGlobal("ClipboardItem", undefined);
+    const toBlob = vi.fn();
+    const toDataURL = vi.fn();
+    const canvas = { toBlob, toDataURL } as unknown as HTMLCanvasElement;
+
+    const result = await copyCanvasPngToClipboard(canvas);
+
+    expect(result).toBe("unsupported");
+    expect(toBlob).not.toHaveBeenCalled();
+    expect(toDataURL).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("propagates custom encodeErrorMessage and clipboard write errors", async () => {
+    vi.spyOn(api, "isTauriRuntime").mockReturnValue(false);
+    const write = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { write } });
+    class FakeClipboardItem {
+      items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+
+    const failingEncodeCanvas = {
+      toBlob: (cb: BlobCallback) => cb(null),
+    } as unknown as HTMLCanvasElement;
+    await expect(
+      copyCanvasPngToClipboard(failingEncodeCanvas, {
+        encodeErrorMessage: "Failed to encode Article Info Card PNG blob",
+      }),
+    ).rejects.toThrow("Failed to encode Article Info Card PNG blob");
+
+    const writeError = new Error("Clipboard permission denied");
+    write.mockRejectedValueOnce(writeError);
+    const okCanvas = {
+      toBlob: (cb: BlobCallback) =>
+        cb(new Blob([SAMPLE_PNG_BYTES], { type: "image/png" })),
+    } as unknown as HTMLCanvasElement;
+    await expect(copyCanvasPngToClipboard(okCanvas)).rejects.toThrow(
+      "Clipboard permission denied",
+    );
   });
 });

@@ -1220,17 +1220,6 @@ $synth.Dispose()
     Ok(())
 }
 
-/// Synthesize a complete AI briefing into a stitched RIFF WAVE byte buffer with
-/// audible pauses between sections and embedded RIFF INFO + cue/labl metadata.
-pub async fn synthesize_briefing_wav(
-    client: &Client,
-    title: &str,
-    markdown: &str,
-    tts_cfg: Option<&BriefingTtsConfig>,
-) -> AppResult<Vec<u8>> {
-    synthesize_briefing_wav_with_progress(client, title, markdown, tts_cfg, |_, _| {}).await
-}
-
 /// Synthesize all non-empty heading/body parts across `sections` with bounded
 /// concurrency, reassembling PCM segments in strict `(section_idx, part_idx)`
 /// order and invoking `on_progress(completed_sections, total_sections)` on the
@@ -1592,9 +1581,15 @@ mod tests {
             mode: BriefingTtsMode::Local,
             ..Default::default()
         };
-        let err = synthesize_briefing_wav(&client, "Daily", "## News\nHello world.", Some(&cfg))
-            .await
-            .unwrap_err();
+        let err = synthesize_briefing_wav_with_progress(
+            &client,
+            "Daily",
+            "## News\nHello world.",
+            Some(&cfg),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("Local NeuTTS"));
     }
 
@@ -1610,9 +1605,15 @@ mod tests {
             voice: None,
             local: None,
         };
-        let err = synthesize_briefing_wav(&client, "Daily", "## News\nHello world.", Some(&cfg))
-            .await
-            .unwrap_err();
+        let err = synthesize_briefing_wav_with_progress(
+            &client,
+            "Daily",
+            "## News\nHello world.",
+            Some(&cfg),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code_str(), "ttsCloudKeyMissing");
     }
 
@@ -2536,9 +2537,15 @@ cp "{sample_wav}" "$out"
             );
 
             let client = loopback_client();
-            let wav = synthesize_briefing_wav(&client, "Daily Briefing", &markdown, None)
-                .await
-                .unwrap();
+            let wav = synthesize_briefing_wav_with_progress(
+                &client,
+                "Daily Briefing",
+                &markdown,
+                None,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
             assert_eq!(&wav[0..4], b"RIFF");
             assert_eq!(&wav[8..12], b"WAVE");
 

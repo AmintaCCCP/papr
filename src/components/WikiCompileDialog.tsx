@@ -12,6 +12,7 @@ import {
   moveQuoteToDraft,
   moveQuoteToExistingPage,
   removeQuoteFromDraft,
+  slugifyWikiTitle,
   splitQuoteToNewDraft,
   type WikiQuoteMoveResult,
 } from "../lib/wikiQuoteMove";
@@ -133,35 +134,7 @@ const DEFAULT_DOMAINS = [
   "general",
 ];
 
-const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
-
-/** Mirrors `papr_core::wiki_compile::sanitize_segment` for instant slug updates. */
-export function slugifyWikiTitle(raw: string, fallback = "untitled"): string {
-  let out = "";
-  let charCount = 0;
-  let prevDash = false;
-  for (const ch of raw.trim()) {
-    if (/[a-zA-Z0-9]/.test(ch)) {
-      out += ch.toLowerCase();
-      charCount += 1;
-      prevDash = false;
-    } else if (/[\p{L}\p{N}]/u.test(ch)) {
-      const lower = ch.toLowerCase();
-      out += lower;
-      charCount += [...lower].length;
-      prevDash = false;
-    } else if (/[\s\-_/.]/.test(ch) && !prevDash && charCount > 0) {
-      out += "-";
-      charCount += 1;
-      prevDash = true;
-    }
-    if (charCount >= 64) break;
-  }
-  const trimmed = out.replace(/^-+|-+$/g, "");
-  if (!trimmed || trimmed === "." || trimmed === "..") return fallback;
-  if (WINDOWS_RESERVED_NAMES.test(trimmed)) return `${trimmed}-page`;
-  return trimmed;
-}
+export { slugifyWikiTitle };
 
 function withUniqueKeys<T>(
   items: T[],
