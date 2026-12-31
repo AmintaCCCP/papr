@@ -87,6 +87,7 @@ bytes = { workspace = true }
 htmd = "0.5.6"
 base64 = "0.23.1"
 percent-encoding = "2.3.2"
+sha2 = { workspace = true }
 # Native system clipboard image write ("Copy image") and multi-format decoding.
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }

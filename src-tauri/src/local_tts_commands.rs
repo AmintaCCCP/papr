@@ -78,6 +78,94 @@ pub async fn pick_local_tts_model_dir(app: AppHandle) -> AppResult<Option<String
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// Shared progress emitter forwarding updates to both the per-command Tauri
+/// `Channel` and the global `"local-tts-progress"` event bus.
+struct LocalTtsDownloadEmitter {
+    app: AppHandle,
+    run_id: String,
+    on_event: Channel<LocalTtsProgressEvent>,
+    started: std::time::Instant,
+}
+
+impl LocalTtsDownloadEmitter {
+    fn emit(
+        &self,
+        stage: &str,
+        progress: f64,
+        done: Option<u64>,
+        total: Option<u64>,
+        msg: Option<String>,
+    ) {
+        let ev = LocalTtsProgressEvent {
+            run_id: self.run_id.clone(),
+            stage: stage.to_string(),
+            progress: progress.clamp(0.0, 1.0),
+            downloaded_bytes: done,
+            total_bytes: total,
+            elapsed_secs: self.started.elapsed().as_secs_f64(),
+            message: msg,
+        };
+        let _ = self.on_event.send(ev.clone());
+        let _ = self.app.emit("local-tts-progress", ev);
+    }
+
+    fn report_progress(&self, stage: &str, ratio: f64, done: u64, total: u64) {
+        self.emit(stage, ratio, Some(done), Some(total), None);
+    }
+}
+
+/// Shared orchestration for local TTS asset downloads: registers cancellation,
+/// builds the settings-configured download client, forwards dual-path progress
+/// events, cleans up the cancellation registry, and dispatches terminal events.
+async fn run_local_tts_download<F, Fut>(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+    on_event: Channel<LocalTtsProgressEvent>,
+    download: F,
+) -> AppResult<LocalTtsStatus>
+where
+    F: FnOnce(
+        reqwest::Client,
+        std::path::PathBuf,
+        Arc<CancelSignal>,
+        Arc<LocalTtsDownloadEmitter>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    let cancel = register_download_run(&run_id);
+    let http = state
+        .db
+        .read(local_tts::build_local_tts_download_client_from_settings)
+        .await;
+    let models_dir = state.models_dir.clone();
+    let emitter = Arc::new(LocalTtsDownloadEmitter {
+        app,
+        run_id: run_id.clone(),
+        on_event,
+        started: std::time::Instant::now(),
+    });
+
+    let res = download(http, models_dir, Arc::clone(&cancel), Arc::clone(&emitter)).await;
+
+    finish_download_run(&run_id, &cancel);
+
+    match res {
+        Ok(()) => {
+            emitter.emit("completed", 1.0, None, None, None);
+            get_local_tts_status(state).await
+        }
+        Err(err) if local_tts::is_cancelled_error(&err) => {
+            emitter.emit("cancelled", 0.0, None, None, None);
+            Err(err)
+        }
+        Err(err) => {
+            emitter.emit("error", 0.0, None, None, Some(err.to_string()));
+            Err(err)
+        }
+    }
+}
+
 /// Download and install the zero-telemetry NeuTTS sidecar runtime (`neutts` CLI + `libneutts` + voices).
 #[tauri::command]
 pub async fn download_local_tts_runtime(
@@ -86,55 +174,24 @@ pub async fn download_local_tts_runtime(
     run_id: String,
     on_event: Channel<LocalTtsProgressEvent>,
 ) -> AppResult<LocalTtsStatus> {
-    let cancel = register_download_run(&run_id);
-    let http = state
-        .db
-        .read(local_tts::build_local_tts_download_client_from_settings)
-        .await;
-    let models_dir = state.models_dir.clone();
-    let started = std::time::Instant::now();
-
-    let emit =
-        |stage: &str, progress: f64, done: Option<u64>, total: Option<u64>, msg: Option<String>| {
-            let ev = LocalTtsProgressEvent {
-                run_id: run_id.clone(),
-                stage: stage.to_string(),
-                progress: progress.clamp(0.0, 1.0),
-                downloaded_bytes: done,
-                total_bytes: total,
-                elapsed_secs: started.elapsed().as_secs_f64(),
-                message: msg,
-            };
-            let _ = on_event.send(ev.clone());
-            let _ = app.emit("local-tts-progress", ev);
-        };
-
-    let res = local_tts::download_local_tts_runtime(
-        &http,
-        &models_dir,
-        &cancel,
-        |stage, ratio, done, total| {
-            emit(stage, ratio, Some(done), Some(total), None);
+    run_local_tts_download(
+        app,
+        state,
+        run_id,
+        on_event,
+        |http, models_dir, cancel, emitter| async move {
+            local_tts::download_local_tts_runtime(
+                &http,
+                &models_dir,
+                &cancel,
+                |stage, ratio, done, total| {
+                    emitter.report_progress(stage, ratio, done, total);
+                },
+            )
+            .await
         },
     )
-    .await;
-
-    finish_download_run(&run_id, &cancel);
-
-    match res {
-        Ok(()) => {
-            emit("completed", 1.0, None, None, None);
-            get_local_tts_status(state).await
-        }
-        Err(err) if local_tts::is_cancelled_error(&err) => {
-            emit("cancelled", 0.0, None, None, None);
-            Err(err)
-        }
-        Err(err) => {
-            emit("error", 0.0, None, None, Some(err.to_string()));
-            Err(err)
-        }
-    }
+    .await
 }
 
 /// Download NeuTTS Mini 1 CPU GGUF weights (backbone + decoder) with optional HF token and SHA256 verification.
@@ -145,57 +202,26 @@ pub async fn download_local_tts_models(
     run_id: String,
     on_event: Channel<LocalTtsProgressEvent>,
 ) -> AppResult<LocalTtsStatus> {
-    let cancel = register_download_run(&run_id);
     let cfg = state.db.read(local_tts::load_local_tts_config).await;
-    let http = state
-        .db
-        .read(local_tts::build_local_tts_download_client_from_settings)
-        .await;
-    let models_dir = state.models_dir.clone();
-    let started = std::time::Instant::now();
-
-    let emit =
-        |stage: &str, progress: f64, done: Option<u64>, total: Option<u64>, msg: Option<String>| {
-            let ev = LocalTtsProgressEvent {
-                run_id: run_id.clone(),
-                stage: stage.to_string(),
-                progress: progress.clamp(0.0, 1.0),
-                downloaded_bytes: done,
-                total_bytes: total,
-                elapsed_secs: started.elapsed().as_secs_f64(),
-                message: msg,
-            };
-            let _ = on_event.send(ev.clone());
-            let _ = app.emit("local-tts-progress", ev);
-        };
-
-    let res = local_tts::download_local_tts_models(
-        &http,
-        &models_dir,
-        &cfg,
-        &cancel,
-        |stage, ratio, done, total| {
-            emit(stage, ratio, Some(done), Some(total), None);
+    run_local_tts_download(
+        app,
+        state,
+        run_id,
+        on_event,
+        move |http, models_dir, cancel, emitter| async move {
+            local_tts::download_local_tts_models(
+                &http,
+                &models_dir,
+                &cfg,
+                &cancel,
+                |stage, ratio, done, total| {
+                    emitter.report_progress(stage, ratio, done, total);
+                },
+            )
+            .await
         },
     )
-    .await;
-
-    finish_download_run(&run_id, &cancel);
-
-    match res {
-        Ok(()) => {
-            emit("completed", 1.0, None, None, None);
-            get_local_tts_status(state).await
-        }
-        Err(err) if local_tts::is_cancelled_error(&err) => {
-            emit("cancelled", 0.0, None, None, None);
-            Err(err)
-        }
-        Err(err) => {
-            emit("error", 0.0, None, None, Some(err.to_string()));
-            Err(err)
-        }
-    }
+    .await
 }
 
 /// Download the optional Japanese phonemizer dictionary (~107 MB) on demand.
@@ -206,57 +232,26 @@ pub async fn download_local_tts_ja_dict(
     run_id: String,
     on_event: Channel<LocalTtsProgressEvent>,
 ) -> AppResult<LocalTtsStatus> {
-    let cancel = register_download_run(&run_id);
     let cfg = state.db.read(local_tts::load_local_tts_config).await;
-    let http = state
-        .db
-        .read(local_tts::build_local_tts_download_client_from_settings)
-        .await;
-    let models_dir = state.models_dir.clone();
-    let started = std::time::Instant::now();
-
-    let emit =
-        |stage: &str, progress: f64, done: Option<u64>, total: Option<u64>, msg: Option<String>| {
-            let ev = LocalTtsProgressEvent {
-                run_id: run_id.clone(),
-                stage: stage.to_string(),
-                progress: progress.clamp(0.0, 1.0),
-                downloaded_bytes: done,
-                total_bytes: total,
-                elapsed_secs: started.elapsed().as_secs_f64(),
-                message: msg,
-            };
-            let _ = on_event.send(ev.clone());
-            let _ = app.emit("local-tts-progress", ev);
-        };
-
-    let res = local_tts::download_local_tts_ja_dict(
-        &http,
-        &models_dir,
-        &cfg,
-        &cancel,
-        |stage, ratio, done, total| {
-            emit(stage, ratio, Some(done), Some(total), None);
+    run_local_tts_download(
+        app,
+        state,
+        run_id,
+        on_event,
+        move |http, models_dir, cancel, emitter| async move {
+            local_tts::download_local_tts_ja_dict(
+                &http,
+                &models_dir,
+                &cfg,
+                &cancel,
+                |stage, ratio, done, total| {
+                    emitter.report_progress(stage, ratio, done, total);
+                },
+            )
+            .await
         },
     )
-    .await;
-
-    finish_download_run(&run_id, &cancel);
-
-    match res {
-        Ok(()) => {
-            emit("completed", 1.0, None, None, None);
-            get_local_tts_status(state).await
-        }
-        Err(err) if local_tts::is_cancelled_error(&err) => {
-            emit("cancelled", 0.0, None, None, None);
-            Err(err)
-        }
-        Err(err) => {
-            emit("error", 0.0, None, None, Some(err.to_string()));
-            Err(err)
-        }
-    }
+    .await
 }
 
 /// Cancel an in-flight local TTS asset download by `run_id`.
