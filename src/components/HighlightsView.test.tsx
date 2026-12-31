@@ -433,11 +433,12 @@ describe("HighlightsView", () => {
       expect(h.reviewHighlight).toHaveBeenCalledWith(1, "good"),
     );
 
-    // Second card is now shown; suspend it
+    // Second card is now shown (with cloze recall active by default); suspend it
     await waitFor(() =>
-      expect(
-        screen.getByText("SQLite WAL mode keeps reads non-blocking."),
-      ).toBeTruthy(),
+      expect(screen.getByText("Local-First Storage")).toBeTruthy(),
+    );
+    expect(document.querySelector(".hl-review-quote")?.textContent).toContain(
+      "SQLite",
     );
     fireEvent.click(screen.getByRole("button", { name: "Suspend" }));
     await waitFor(() =>

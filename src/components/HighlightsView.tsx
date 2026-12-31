@@ -15,6 +15,12 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDismiss } from "../hooks/useDismiss";
+import {
+  buildClozeSegments,
+  formatClozeHint,
+  stripClozeMarkers,
+} from "../lib/highlightCloze";
+import { getHighlightClozeCopy } from "../lib/highlightClozeI18n";
 import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import {
   defaultHighlightsFilename,
@@ -39,6 +45,19 @@ import Icon from "./Icon";
 import QuotePosterModal from "./QuotePosterModal";
 import { ListSkeleton, StateView } from "./StateView";
 import WikiCompileDialog from "./WikiCompileDialog";
+import "./HighlightCloze.css";
+
+const CLOZE_STORAGE_KEY = "papr-highlight-cloze";
+
+function readStoredClozeEnabled(): boolean {
+  try {
+    const raw = window.localStorage.getItem(CLOZE_STORAGE_KEY);
+    if (raw === "0" || raw === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 type GroupMode = "recent" | "article" | "review";
 
@@ -368,7 +387,8 @@ const HighlightCardRow = memo(function HighlightCardRow({
 });
 
 export default function HighlightsView({ onToast }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const clozeCopy = getHighlightClozeCopy(i18n.language);
   const qc = useQueryClient();
   const openHighlight = useUi((s) => s.openHighlight);
   const bumpHighlights = useUi((s) => s.bumpHighlights);
@@ -403,6 +423,15 @@ export default function HighlightsView({ onToast }: Props) {
   const [wikiCompileOpen, setWikiCompileOpen] = useState(false);
   const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
   const [revealed, setRevealed] = useState(false);
+  const [clozeEnabled, setClozeEnabled] = useState<boolean>(
+    readStoredClozeEnabled,
+  );
+  const [peekedBlanks, setPeekedBlanks] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const [hintedBlanks, setHintedBlanks] = useState<Set<number>>(
+    () => new Set(),
+  );
   const [reviewBusy, setReviewBusy] = useState(false);
   const [sessionReviewed, setSessionReviewed] = useState(0);
   const [reviewClockMs, setReviewClockMs] = useState(() => Date.now());
@@ -1116,7 +1145,62 @@ export default function HighlightsView({ onToast }: Props) {
     [qc, onToast, t],
   );
 
-  // Keyboard shortcuts in Review mode: Space to reveal, 1-4 to rate.
+  const reviewCloze = useMemo(
+    () =>
+      currentReviewCard
+        ? buildClozeSegments(currentReviewCard.quote)
+        : { segments: [], blankCount: 0, hasExplicitMarkers: false },
+    [currentReviewCard],
+  );
+  const hasActiveCloze =
+    clozeEnabled && !revealed && reviewCloze.blankCount > 0;
+
+  // Reset per-card peek and hint state whenever card, reveal state, or cloze mode changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset local cloze state on card/mode transitions
+  useEffect(() => {
+    setPeekedBlanks(new Set());
+    setHintedBlanks(new Set());
+  }, [currentReviewCardId, revealed, clozeEnabled]);
+
+  const toggleClozeEnabled = useCallback(() => {
+    setClozeEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(CLOZE_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // Ignore storage quota / privacy mode failures.
+      }
+      return next;
+    });
+  }, []);
+
+  const nextHintableBlank = useMemo(() => {
+    if (!hasActiveCloze) return null;
+    for (let i = 0; i < reviewCloze.blankCount; i++) {
+      if (!peekedBlanks.has(i) && !hintedBlanks.has(i)) return i;
+    }
+    return null;
+  }, [hasActiveCloze, reviewCloze.blankCount, peekedBlanks, hintedBlanks]);
+
+  const revealNextClozeHint = useCallback(() => {
+    if (nextHintableBlank === null) return;
+    setHintedBlanks((prev) => {
+      const next = new Set(prev);
+      next.add(nextHintableBlank);
+      return next;
+    });
+  }, [nextHintableBlank]);
+
+  const togglePeekBlank = useCallback((blankIdx: number) => {
+    setPeekedBlanks((prev) => {
+      const next = new Set(prev);
+      if (next.has(blankIdx)) next.delete(blankIdx);
+      else next.add(blankIdx);
+      return next;
+    });
+  }, []);
+
+  // Keyboard shortcuts in Review mode: H to hint next cloze blank, Space to reveal, 1-4 to rate.
   // biome-ignore lint/correctness/useExhaustiveDependencies: handlers are stable per render state
   useEffect(() => {
     if (
@@ -1156,6 +1240,16 @@ export default function HighlightsView({ onToast }: Props) {
       ) {
         return;
       }
+      if (
+        !revealed &&
+        hasActiveCloze &&
+        characterShortcutsMode === "single" &&
+        (e.key === "h" || e.key === "H")
+      ) {
+        e.preventDefault();
+        revealNextClozeHint();
+        return;
+      }
       if ((e.key === " " || e.code === "Space") && !revealed) {
         e.preventDefault();
         setRevealed(true);
@@ -1175,6 +1269,8 @@ export default function HighlightsView({ onToast }: Props) {
     groupMode,
     currentReviewCard,
     revealed,
+    hasActiveCloze,
+    revealNextClozeHint,
     reviewBusy,
     editingId,
     exportOpen,
@@ -1525,17 +1621,32 @@ export default function HighlightsView({ onToast }: Props) {
                     ? ` · ${t("highlights.reviewDoneCount", { count: sessionReviewed })}`
                     : ""}
                 </span>
-                <button
-                  type="button"
-                  className="hl-review-suspend-btn"
-                  onClick={() => {
-                    void handleToggleSuspend(currentReviewCard, true);
-                    paneRef.current?.focus();
-                  }}
-                >
-                  <Icon name="pause" size={12} />
-                  <span>{t("highlights.suspendReview")}</span>
-                </button>
+                <div className="hl-review-header-actions">
+                  <button
+                    type="button"
+                    className={`hl-cloze-toggle${clozeEnabled ? " on" : ""}`}
+                    aria-pressed={clozeEnabled}
+                    title={clozeCopy.toggleTitle}
+                    onClick={() => {
+                      toggleClozeEnabled();
+                      paneRef.current?.focus();
+                    }}
+                  >
+                    <span className="hl-cloze-toggle-dot" aria-hidden="true" />
+                    <span>{clozeCopy.toggleLabel}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="hl-review-suspend-btn"
+                    onClick={() => {
+                      void handleToggleSuspend(currentReviewCard, true);
+                      paneRef.current?.focus();
+                    }}
+                  >
+                    <Icon name="pause" size={12} />
+                    <span>{t("highlights.suspendReview")}</span>
+                  </button>
+                </div>
               </div>
 
               <article className="hl-review-card">
@@ -1555,7 +1666,59 @@ export default function HighlightsView({ onToast }: Props) {
                         } as React.CSSProperties
                       }
                     >
-                      {currentReviewCard.quote}
+                      {hasActiveCloze
+                        ? reviewCloze.segments.map((seg) => {
+                            if (seg.kind === "text" || seg.blankIndex == null) {
+                              return <span key={seg.key}>{seg.text}</span>;
+                            }
+                            const blankIdx = seg.blankIndex;
+                            const isPeeked = peekedBlanks.has(blankIdx);
+                            const isHinted =
+                              !isPeeked && hintedBlanks.has(blankIdx);
+                            const hintText = isHinted
+                              ? formatClozeHint(seg.text)
+                              : "";
+                            const displayText = isPeeked
+                              ? seg.text
+                              : isHinted
+                                ? hintText
+                                : "••••";
+                            const ariaLabel = isPeeked
+                              ? clozeCopy.blankAriaPeeked(
+                                  blankIdx + 1,
+                                  reviewCloze.blankCount,
+                                  seg.text,
+                                )
+                              : isHinted
+                                ? clozeCopy.blankAriaHinted(
+                                    blankIdx + 1,
+                                    reviewCloze.blankCount,
+                                    hintText,
+                                  )
+                                : clozeCopy.blankAriaHidden(
+                                    blankIdx + 1,
+                                    reviewCloze.blankCount,
+                                  );
+                            return (
+                              <button
+                                key={`c-${blankIdx}`}
+                                type="button"
+                                className={`hl-cloze-pill${
+                                  isPeeked
+                                    ? " is-peeked"
+                                    : isHinted
+                                      ? " is-hinted"
+                                      : " is-hidden"
+                                }`}
+                                aria-expanded={isPeeked}
+                                aria-label={ariaLabel}
+                                onClick={() => togglePeekBlank(blankIdx)}
+                              >
+                                {displayText}
+                              </button>
+                            );
+                          })
+                        : stripClozeMarkers(currentReviewCard.quote)}
                     </blockquote>
                   );
                 })()}
@@ -1586,21 +1749,45 @@ export default function HighlightsView({ onToast }: Props) {
                 {!revealed ? (
                   <div className="hl-review-prompt">
                     <p className="hl-review-prompt-text">
-                      {currentReviewCard.note.trim()
-                        ? t("highlights.reviewPromptWithNote")
-                        : t("highlights.reviewPromptNoNote")}
+                      {hasActiveCloze
+                        ? clozeCopy.clozePrompt
+                        : currentReviewCard.note.trim()
+                          ? t("highlights.reviewPromptWithNote")
+                          : t("highlights.reviewPromptNoNote")}
                     </p>
-                    <button
-                      type="button"
-                      className="hl-review-reveal-btn"
-                      onClick={() => {
-                        setRevealed(true);
-                        paneRef.current?.focus();
-                      }}
-                    >
-                      <span>{t("highlights.reviewReveal")}</span>
-                      <kbd className="hl-review-kbd">Space</kbd>
-                    </button>
+                    <div className="hl-cloze-prompt-actions">
+                      {hasActiveCloze && (
+                        <button
+                          type="button"
+                          className="hl-cloze-hint-btn"
+                          disabled={nextHintableBlank === null}
+                          onClick={() => {
+                            revealNextClozeHint();
+                            paneRef.current?.focus();
+                          }}
+                        >
+                          <span>
+                            {nextHintableBlank === null
+                              ? clozeCopy.hintAllShown
+                              : clozeCopy.hintBtn}
+                          </span>
+                          {characterShortcutsMode === "single" && (
+                            <kbd className="hl-cloze-kbd">H</kbd>
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="hl-review-reveal-btn"
+                        onClick={() => {
+                          setRevealed(true);
+                          paneRef.current?.focus();
+                        }}
+                      >
+                        <span>{t("highlights.reviewReveal")}</span>
+                        <kbd className="hl-review-kbd">Space</kbd>
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="hl-review-answer">
@@ -1659,7 +1846,7 @@ export default function HighlightsView({ onToast }: Props) {
                         >
                           {currentReviewCard.note.trim() ? (
                             <p className="hl-review-note-text">
-                              {currentReviewCard.note}
+                              {stripClozeMarkers(currentReviewCard.note)}
                             </p>
                           ) : (
                             <p className="hl-review-note-empty">

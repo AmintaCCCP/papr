@@ -317,7 +317,13 @@ describe("AIBriefingView", () => {
     });
 
     const openSpy = vi.spyOn(useUi.getState(), "openArticle");
+    // Plain click opens the right-side source preview drawer without leaving the briefing
     fireEvent.click(link);
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(container.querySelector(".briefing-preview-drawer")).not.toBeNull();
+
+    // Cmd/Ctrl+click preserves direct jump to full article reader
+    fireEvent.click(link, { ctrlKey: true });
     expect(openSpy).toHaveBeenCalledWith(99);
     openSpy.mockRestore();
   });
@@ -683,9 +689,15 @@ describe("AIBriefingView", () => {
     };
     h.aiListBriefings.mockResolvedValue([saved]);
 
-    const { findByRole } = renderBriefingView();
+    const { findByRole, container } = renderBriefingView();
     const link = await findByRole("link", { name: "Editorial Quiet" });
+    // Plain click opens the source preview drawer in place without navigating to 77
     fireEvent.click(link);
+    expect(container.querySelector(".briefing-preview-drawer")).not.toBeNull();
+    expect(useUi.getState().selectedArticleId).not.toBe(77);
+
+    // Cmd/Ctrl+click jumps directly to the target article and highlight
+    fireEvent.click(link, { metaKey: true });
 
     const ui = useUi.getState();
     expect(ui.selectedArticleId).toBe(77);

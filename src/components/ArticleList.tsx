@@ -25,6 +25,12 @@ import { useHoverPopover } from "../hooks/useHoverPopover";
 import { useReleaseRevealOnInteract } from "../hooks/useRevealSelected";
 import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
+import {
+  buildArticleListRows,
+  DATE_GROUP_HEADER_HEIGHT,
+  findStickyGroupHeader,
+} from "../lib/articleListAgeGroup";
+import { getArticleListAgeGroupCopy } from "../lib/articleListAgeGroupI18n";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import {
   applyIdOrder,
@@ -62,6 +68,7 @@ import type {
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Icon from "./Icon";
+import MarkOlderReadMenu from "./MarkOlderReadMenu";
 import { Segmented } from "./SettingsControls";
 import { ListSkeleton, PaginationFooter, StateView } from "./StateView";
 import TriageBadge from "./TriageBadge";
@@ -385,28 +392,22 @@ function ArticleList({ onToast }: Props) {
   }, [qc]);
 
   const importanceOrder = useUi((s) => s.importanceOrder);
+  const isImportanceReordered = Boolean(
+    importanceOrder &&
+      importanceOrder.key ===
+        currentListKey(query, unreadOnly, sortOldest, triageFilter),
+  );
   const items: ArticleSummary[] = useMemo(() => {
     // Offset paging can return a row the cache already holds when a
     // background refresh is parked and a later page is read against the live
     // database (see dedupeById) — the view must show each article once, and
     // J/K follows the same deduped order via readCurrentItems.
     const flat = dedupeById(browse.data?.pages.flat() ?? []);
-    if (
-      importanceOrder &&
-      importanceOrder.key ===
-        currentListKey(query, unreadOnly, sortOldest, triageFilter)
-    ) {
+    if (isImportanceReordered && importanceOrder) {
       return applyIdOrder(flat, importanceOrder.ids);
     }
     return flat;
-  }, [
-    browse.data,
-    importanceOrder,
-    query,
-    unreadOnly,
-    sortOldest,
-    triageFilter,
-  ]);
+  }, [browse.data, importanceOrder, isImportanceReordered]);
   // Global row offset of `items[0]` — the param of the earliest loaded page
   // (which can sit below the anchor once the user pages upward). Global index
   // of `items[k]` is `baseOffset + k`, the bridge between the virtual list's
@@ -588,6 +589,54 @@ function ArticleList({ onToast }: Props) {
   const galleryColumns = isGallery ? galleryColumnsState : 1;
   const galleryColumnsRef = useRef(galleryColumns);
   galleryColumnsRef.current = galleryColumns;
+
+  const useDateGroups =
+    !isGallery && !isImportanceReordered && items.length > 0;
+  const grouped = useMemo(
+    () =>
+      useDateGroups
+        ? buildArticleListRows(items)
+        : { rows: [], articleIdToRowIndex: new Map<number, number>() },
+    [useDateGroups, items],
+  );
+  const { transitionHeaderByArticleIdx, groupHeaderByArticleIdx } =
+    useMemo(() => {
+      const transitionMap = new Map<
+        number,
+        Extract<(typeof grouped.rows)[number], { kind: "header" }>
+      >();
+      const sectionMap = new Map<
+        number,
+        Extract<(typeof grouped.rows)[number], { kind: "header" }>
+      >();
+      let currentHeader: Extract<
+        (typeof grouped.rows)[number],
+        { kind: "header" }
+      > | null = null;
+      let seenFirstHeader = false;
+      for (const row of grouped.rows) {
+        if (row.kind === "header") {
+          currentHeader = row;
+          if (!seenFirstHeader) {
+            seenFirstHeader = true;
+          }
+        } else if (currentHeader) {
+          sectionMap.set(row.articleIndex, currentHeader);
+          if (
+            row.articleIndex > 0 &&
+            currentHeader.firstArticleId === row.article.id
+          ) {
+            transitionMap.set(row.articleIndex, currentHeader);
+          }
+        }
+      }
+      return {
+        transitionHeaderByArticleIdx: transitionMap,
+        groupHeaderByArticleIdx: sectionMap,
+      };
+    }, [grouped.rows]);
+  const ageGroupCopy = getArticleListAgeGroupCopy(i18n.language);
+
   const virtualRowCount = isGallery
     ? Math.ceil(items.length / galleryColumns)
     : items.length;
@@ -617,12 +666,32 @@ function ArticleList({ onToast }: Props) {
   const virt = useVirtualizer({
     count: virtualRowCount,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => rowEstimate,
+    estimateSize: (index) =>
+      useDateGroups && transitionHeaderByArticleIdx.has(index)
+        ? rowEstimate + DATE_GROUP_HEADER_HEIGHT
+        : rowEstimate,
     overscan: 8,
     scrollPaddingEnd: bulkBarVisible ? 116 : 0,
   });
   const vItems = virt.getVirtualItems();
   const lastVirtualIndex = vItems.at(-1)?.index ?? -1;
+  const stickyGroupHeader = useMemo(() => {
+    if (!useDateGroups || grouped.rows.length === 0) return null;
+    const scrollTop = virt.scrollOffset ?? 0;
+    const topItem =
+      vItems.find((vi) => vi.end > scrollTop) ?? vItems[0] ?? null;
+    const topArticleIdx = topItem ? topItem.index : 0;
+    return (
+      groupHeaderByArticleIdx.get(topArticleIdx) ??
+      findStickyGroupHeader(grouped.rows, 0)
+    );
+  }, [
+    useDateGroups,
+    grouped.rows,
+    groupHeaderByArticleIdx,
+    vItems,
+    virt.scrollOffset,
+  ]);
 
   // Load the next page as the end approaches. Keyed on the last visible index
   // (a primitive) rather than `getVirtualItems()` — which returns a fresh
@@ -2047,6 +2116,16 @@ function ArticleList({ onToast }: Props) {
               >
                 <Icon name="check-all" size={12} />
               </button>
+              <MarkOlderReadMenu
+                query={query}
+                triageFilter={triageFilter}
+                disabled={markingAll}
+                onRequestMarkAll={() => {
+                  if (!markingAllRef.current) setConfirmMarkAll(true);
+                }}
+                onAfterMarkRead={actions.refreshAfterBulk}
+                onToast={onToast}
+              />
             </div>
           )}
         </div>
@@ -2224,6 +2303,23 @@ function ArticleList({ onToast }: Props) {
               );
             })()}
 
+          {!browse.isLoading && items.length > 0 && stickyGroupHeader && (
+            <div
+              className="list-date-group-sticky"
+              aria-hidden="true"
+              data-date-group={stickyGroupHeader.group}
+            >
+              <span className="list-date-group-label">
+                {ageGroupCopy.groups[stickyGroupHeader.group]}
+              </span>
+              {stickyGroupHeader.unreadCount > 0 && (
+                <span className="list-date-group-unread">
+                  {ageGroupCopy.unreadInGroup(stickyGroupHeader.unreadCount)}
+                </span>
+              )}
+            </div>
+          )}
+
           {!browse.isLoading && items.length > 0 && (
             <div
               ref={listboxRef}
@@ -2287,6 +2383,9 @@ function ArticleList({ onToast }: Props) {
                 const a = items[vi.index];
                 if (!a) return null;
                 const feed = feedById[a.feedId];
+                const transitionHeader = useDateGroups
+                  ? transitionHeaderByArticleIdx.get(vi.index)
+                  : undefined;
                 return (
                   // Key by the virtual slot, not the article id. The window of
                   // rendered rows is a fixed band that slides as you scroll, so
@@ -2310,6 +2409,24 @@ function ArticleList({ onToast }: Props) {
                       transform: `translateY(${vi.start}px)`,
                     }}
                   >
+                    {transitionHeader && (
+                      <div
+                        role="presentation"
+                        className="list-date-group-row"
+                        data-date-group={transitionHeader.group}
+                      >
+                        <span className="list-date-group-label">
+                          {ageGroupCopy.groups[transitionHeader.group]}
+                        </span>
+                        {transitionHeader.unreadCount > 0 && (
+                          <span className="list-date-group-unread">
+                            {ageGroupCopy.unreadInGroup(
+                              transitionHeader.unreadCount,
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <ArticleListRow
                       article={a}
                       feed={feed}
