@@ -34,6 +34,8 @@
   --hl-blue-bg: oklch(0.9 0.09 240 / 0.55);
   --hl-pink-bg: oklch(0.9 0.1 350 / 0.55);
   --hl-purple-bg: oklch(0.89 0.1 305 / 0.55);
+  --hl-danger: #b42d22;
+  --hl-danger-soft: rgba(180, 45, 34, 0.1);
   --ui:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
     "Hiragino Sans", "Noto Sans CJK SC", "Noto Sans", Roboto, sans-serif;
@@ -90,6 +92,8 @@
     --hl-blue-bg: oklch(0.52 0.1 240 / 0.45);
     --hl-pink-bg: oklch(0.52 0.11 350 / 0.45);
     --hl-purple-bg: oklch(0.5 0.11 305 / 0.45);
+    --hl-danger: #ef7d74;
+    --hl-danger-soft: rgba(239, 125, 116, 0.15);
   }
 }
 
@@ -1957,22 +1961,78 @@ html.is-standalone .app-shell {
 .highlight-card {
   width: 100%;
   min-height: 44px;
-  padding: 14px 16px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text);
   font-family: var(--ui);
   text-align: left;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: background-color 0.12s ease;
+}
+
+.highlight-card-main {
+  width: 100%;
+  padding: 14px 16px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  transition: background-color 0.12s ease;
 }
 
-.highlight-card:active {
+.highlight-card-main:active {
   background: var(--bg-elevated);
+}
+
+.highlight-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 2px 10px 6px;
+  border-top: 1px solid var(--border);
+}
+
+.highlight-card-btn {
+  min-height: 40px;
+  min-width: 52px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.highlight-card-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.highlight-card-btn:active {
+  background: var(--selected);
+}
+
+.highlight-card-btn.is-danger {
+  color: var(--hl-danger);
+}
+
+.highlight-card-btn.is-danger:hover {
+  background: var(--hl-danger-soft);
+  color: var(--hl-danger);
 }
 
 .highlight-quote {
@@ -2039,6 +2099,7 @@ html.is-standalone .app-shell {
   background-color: var(--hl-yellow-bg);
   border-radius: 2px;
   padding: 0.05em 0;
+  cursor: pointer;
 }
 
 .reader-content mark.papr-hl[data-hl-color="yellow"] {
@@ -2181,20 +2242,170 @@ html.is-standalone .app-shell {
   color: var(--text-muted);
 }
 
+/* ── Floating Highlight Selection Bar ── */
+.hl-selection-bar {
+  position: fixed;
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  white-space: nowrap;
+  max-width: calc(100vw - 24px);
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.hl-selection-bar.hidden {
+  display: none;
+}
+
+.hl-selection-colors {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+}
+
+.hl-color-dot {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.hl-color-dot::after {
+  content: "";
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--hl-yellow);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+  transition:
+    transform 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.hl-color-dot[data-color="green"]::after {
+  background: var(--hl-green);
+}
+
+.hl-color-dot[data-color="blue"]::after {
+  background: var(--hl-blue);
+}
+
+.hl-color-dot[data-color="pink"]::after {
+  background: var(--hl-pink);
+}
+
+.hl-color-dot[data-color="purple"]::after {
+  background: var(--hl-purple);
+}
+
+.hl-color-dot.active::after,
+.hl-color-dot[aria-checked="true"]::after {
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--text);
+}
+
+.hl-color-dot:active::after {
+  transform: scale(0.9);
+}
+
+.hl-selection-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.hl-selection-action {
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease;
+}
+
+.hl-selection-action:hover {
+  background: var(--hover);
+}
+
+.hl-selection-action:active {
+  background: var(--selected);
+}
+
+.hl-selection-action.is-primary {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* ── Highlight Note Sheet ── */
 .hl-note-sheet-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  margin-bottom: 14px;
-  max-height: 55vh;
+  margin-bottom: 12px;
+  max-height: 58vh;
   overflow-y: auto;
+}
+
+.hl-note-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.hl-note-tab {
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--ui);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hl-note-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .hl-note-item {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+}
+
+.hl-note-excerpt {
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--border);
@@ -2210,6 +2421,10 @@ html.is-standalone .app-shell {
   line-height: 1.5;
   color: var(--text-muted);
   overflow-wrap: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .hl-note-quote[data-color="green"] {
@@ -2228,14 +2443,100 @@ html.is-standalone .app-shell {
   border-left-color: var(--hl-purple);
 }
 
-.hl-note-text {
-  margin: 0;
-  font-family: var(--ui);
-  font-size: 15px;
-  line-height: 1.55;
+.hl-note-colors {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hl-note-colors .hl-color-dot::after {
+  width: 24px;
+  height: 24px;
+}
+
+.hl-note-textarea {
+  width: 100%;
+  min-height: 88px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
   color: var(--text);
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
+  font-family: var(--ui);
+  font-size: 14.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.hl-note-textarea::placeholder {
+  color: var(--text-faint);
+}
+
+.hl-note-textarea:focus {
+  border-color: var(--accent);
+}
+
+.hl-note-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.hl-note-delete-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--hl-danger);
+  font-family: var(--ui);
+  font-size: 14.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.hl-note-delete-btn:hover {
+  background: var(--hl-danger-soft);
+}
+
+.hl-note-delete-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hl-note-save-btn {
+  min-height: 44px;
+  min-width: 96px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: var(--ui);
+  font-size: 14.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.hl-note-save-btn:active {
+  opacity: 0.88;
+}
+
+.hl-note-save-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+#confirm-backdrop {
+  z-index: 44;
+}
+
+#confirm-sheet {
+  z-index: 45;
 }
 
 /* ── Connection Status Banner ── */

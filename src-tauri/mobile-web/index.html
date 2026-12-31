@@ -213,6 +213,64 @@
           <article id="reader-article" class="reader-article"></article>
         </main>
 
+        <div
+          id="hl-selection-bar"
+          class="hl-selection-bar hidden"
+          role="toolbar"
+          aria-label="Highlight selection toolbar"
+        >
+          <div
+            id="hl-selection-colors"
+            class="hl-selection-colors"
+            role="radiogroup"
+            aria-label="Highlight color"
+          >
+            <button
+              type="button"
+              class="hl-color-dot active"
+              data-color="yellow"
+              role="radio"
+              aria-checked="true"
+              aria-label="Yellow"
+            ></button>
+            <button
+              type="button"
+              class="hl-color-dot"
+              data-color="green"
+              role="radio"
+              aria-checked="false"
+              aria-label="Green"
+            ></button>
+            <button
+              type="button"
+              class="hl-color-dot"
+              data-color="blue"
+              role="radio"
+              aria-checked="false"
+              aria-label="Blue"
+            ></button>
+            <button
+              type="button"
+              class="hl-color-dot"
+              data-color="pink"
+              role="radio"
+              aria-checked="false"
+              aria-label="Pink"
+            ></button>
+            <button
+              type="button"
+              class="hl-color-dot"
+              data-color="purple"
+              role="radio"
+              aria-checked="false"
+              aria-label="Purple"
+            ></button>
+          </div>
+          <span class="hl-selection-divider" aria-hidden="true"></span>
+          <button id="hl-sel-highlight-btn" class="hl-selection-action" type="button">划线</button>
+          <button id="hl-sel-note-btn" class="hl-selection-action is-primary" type="button">记笔记</button>
+        </div>
+
         <button id="reader-back-to-top" class="reader-back-to-top hidden" type="button" aria-label="Back to top">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="12" y1="19" x2="12" y2="5" />
