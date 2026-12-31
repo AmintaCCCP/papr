@@ -122,7 +122,7 @@ const COPY: Record<FeedExportLang, TopicFeedExportCopy> = {
   },
 };
 
-export function resolveFeedExportLang(lang?: string): FeedExportLang {
+function resolveFeedExportLang(lang?: string): FeedExportLang {
   const lower = (lang ?? "en").toLowerCase();
   if (lower.startsWith("zh")) return "zh";
   if (lower.startsWith("ja")) return "ja";

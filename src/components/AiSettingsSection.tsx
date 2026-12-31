@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
+import { formatBytes } from "../lib/formatBytes";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { getLocalTtsStatus } from "../lib/localTtsApi";
 import { getLocalTtsCopy } from "../lib/localTtsI18n";
@@ -134,12 +135,6 @@ function formatUsd(v: number): string {
 
 function formatTokens(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` : String(n);
-}
-
-function formatBytes(n: number): string {
-  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GB`;
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(0)} MB`;
-  return `${n} B`;
 }
 
 /** AI & Models — provider slots, Fast/Strong routing, budget and the usage

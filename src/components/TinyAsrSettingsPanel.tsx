@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useId, useState } from "react";
 import { errorCode, errorText } from "../lib/errors";
+import { formatBytes } from "../lib/formatBytes";
 import {
   cancelTinyAsrRun,
   deleteTinyAsrPack,
@@ -30,16 +31,6 @@ export interface TinyAsrSettingsPanelProps {
   asrConfig?: Partial<TinyAsrExtendedConfig> | null;
   onConfigSaved?: (saved: TinyAsrExtendedConfig) => void;
   children?: ReactNode;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
 }
 
 function makeRunId(prefix: string): string {
@@ -243,7 +234,7 @@ export default function TinyAsrSettingsPanel({
               <span>{pack.localFile}</span>
               <span>
                 {pack.installed
-                  ? formatBytes(pack.sizeBytes)
+                  ? formatBytes(pack.sizeBytes, { decimals: { KB: 1 } })
                   : `~${pack.expectedSizeMb} MB`}
               </span>
               {pack.languages.length > 0 && (
@@ -292,7 +283,7 @@ export default function TinyAsrSettingsPanel({
               <span>{copy.packDownloading}</span>
               <span>
                 {dl.doneBytes != null && dl.totalBytes != null
-                  ? `${formatBytes(dl.doneBytes)} / ${formatBytes(dl.totalBytes)} · ${dl.pct}%`
+                  ? `${formatBytes(dl.doneBytes, { decimals: { KB: 1 } })} / ${formatBytes(dl.totalBytes, { decimals: { KB: 1 } })} · ${dl.pct}%`
                   : `${dl.pct}%`}
               </span>
             </div>
@@ -396,7 +387,11 @@ export default function TinyAsrSettingsPanel({
           <div className="tinyasr-storage-bar">
             <span>
               {copy.totalStorageLabel}:{" "}
-              <strong>{formatBytes(status?.totalSizeBytes ?? 0)}</strong>
+              <strong>
+                {formatBytes(status?.totalSizeBytes ?? 0, {
+                  decimals: { KB: 1 },
+                })}
+              </strong>
             </span>
           </div>
 

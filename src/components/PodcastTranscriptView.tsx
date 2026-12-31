@@ -16,6 +16,7 @@ import {
   formatTranscriptMarkdown,
   safeFileStem,
 } from "../lib/exportDocument";
+import { formatBytesCompact } from "../lib/formatBytes";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { normalizeBcp47Lang } from "../lib/lang";
 import {
@@ -23,11 +24,7 @@ import {
   findActiveCueIndex,
   formatTimestamp,
 } from "../lib/podcast";
-import {
-  asrStageLabelKey,
-  formatBytesCompact,
-  formatElapsed,
-} from "../lib/podcastAsr";
+import { asrStageLabelKey, formatElapsed } from "../lib/podcastAsr";
 import { saveTextFile } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { type AudioTrack, usePlayer } from "../player";

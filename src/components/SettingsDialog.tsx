@@ -23,6 +23,7 @@ import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { LANGUAGES, type Language, setLanguage } from "../i18n";
 import { errorText, persistedErrorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
+import { formatBytes, formatBytesCompact } from "../lib/formatBytes";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import {
@@ -75,7 +76,6 @@ import {
   ASR_LANGUAGE_OPTIONS,
   asrStageLabelKey,
   CLOUD_ASR_PRESETS,
-  formatBytesCompact,
   getCloudAsrPreset,
 } from "../lib/podcastAsr";
 import {
@@ -583,13 +583,6 @@ function SettingFlag({
       <Toggle checked={value} onChange={(v) => void commit(v)} />
     </Row>
   );
-}
-
-/** Bytes → human-readable size. */
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
 /** Open-at-login toggle, backed by the OS via the autostart plugin. */
@@ -2630,7 +2623,7 @@ function PodcastSection() {
           label={t("settings.podcast.cacheUsage")}
           desc={t("settings.podcast.cacheUsageDesc", {
             used: formatBytes(totalCachedBytes),
-            quota: formatBytesCompact(activeQuotaMb * 1024 * 1024),
+            quota: formatBytes(activeQuotaMb * 1024 * 1024),
             count: completedDownloads.length,
           })}
         >
