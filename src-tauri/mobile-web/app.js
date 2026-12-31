@@ -28,9 +28,30 @@
       highlightsEmpty: "还没有保存的高亮笔记",
       highlightsLoadError: "无法加载高亮笔记",
       highlightNoteTitle: "高亮笔记",
+      highlightEditTitle: "编辑高亮笔记",
       highlightNoteOpen: "{{text}}（查看高亮笔记）",
+      highlightEditOpen: "{{text}}（编辑高亮）",
       highlightNotFound: "在当前视图中未能定位到该高亮原文",
       highlightViewOriginal: "查看原文",
+      highlightAction: "划线",
+      highlightNoteAction: "记笔记",
+      highlightNotePlaceholder: "写下你的想法或批注…",
+      highlightSave: "保存",
+      highlightDelete: "删除",
+      highlightEdit: "编辑",
+      highlightSaved: "已保存高亮",
+      highlightUpdated: "已更新高亮",
+      highlightDeleted: "已删除高亮",
+      highlightDeleteTitle: "删除高亮",
+      highlightDeleteConfirm: "确定要删除这条高亮及批注吗？",
+      highlightColorLabel: "高亮颜色",
+      highlightSelectionLabel: "划词高亮工具栏",
+      highlightNoteInputLabel: "批注内容",
+      hlColorYellow: "黄色",
+      hlColorGreen: "绿色",
+      hlColorBlue: "蓝色",
+      hlColorPink: "粉色",
+      hlColorPurple: "紫色",
       backToTop: "回到顶部",
       readingProgress: "阅读进度",
       summarize: "总结",
@@ -208,9 +229,30 @@
       highlightsEmpty: "No highlights saved yet",
       highlightsLoadError: "Couldn't load highlights",
       highlightNoteTitle: "Highlight Note",
+      highlightEditTitle: "Edit Highlight Note",
       highlightNoteOpen: "{{text}} (View highlight note)",
+      highlightEditOpen: "{{text}} (Edit highlight)",
       highlightNotFound: "Couldn't locate this highlight in the current view",
       highlightViewOriginal: "View Original",
+      highlightAction: "Highlight",
+      highlightNoteAction: "Note",
+      highlightNotePlaceholder: "Add a note…",
+      highlightSave: "Save",
+      highlightDelete: "Delete",
+      highlightEdit: "Edit",
+      highlightSaved: "Highlight saved",
+      highlightUpdated: "Highlight updated",
+      highlightDeleted: "Highlight deleted",
+      highlightDeleteTitle: "Delete highlight",
+      highlightDeleteConfirm: "Delete this highlight and its note?",
+      highlightColorLabel: "Highlight color",
+      highlightSelectionLabel: "Highlight selection toolbar",
+      highlightNoteInputLabel: "Highlight note",
+      hlColorYellow: "Yellow",
+      hlColorGreen: "Green",
+      hlColorBlue: "Blue",
+      hlColorPink: "Pink",
+      hlColorPurple: "Purple",
       backToTop: "Back to top",
       readingProgress: "Reading progress",
       summarize: "Summary",
@@ -394,10 +436,31 @@
       highlightsEmpty: "保存されたハイライトはありません",
       highlightsLoadError: "ハイライトを読み込めませんでした",
       highlightNoteTitle: "ハイライトのメモ",
+      highlightEditTitle: "ハイライトを編集",
       highlightNoteOpen: "{{text}}（ハイライトのメモを表示）",
+      highlightEditOpen: "{{text}}（ハイライトを編集）",
       highlightNotFound:
         "現在の表示ではこのハイライトの位置を見つけられませんでした",
       highlightViewOriginal: "原文を表示",
+      highlightAction: "ハイライト",
+      highlightNoteAction: "メモ",
+      highlightNotePlaceholder: "メモを入力…",
+      highlightSave: "保存",
+      highlightDelete: "削除",
+      highlightEdit: "編集",
+      highlightSaved: "ハイライトを保存しました",
+      highlightUpdated: "ハイライトを更新しました",
+      highlightDeleted: "ハイライトを削除しました",
+      highlightDeleteTitle: "ハイライトを削除",
+      highlightDeleteConfirm: "このハイライトとメモを削除しますか？",
+      highlightColorLabel: "ハイライトの色",
+      highlightSelectionLabel: "ハイライトツールバー",
+      highlightNoteInputLabel: "メモの内容",
+      hlColorYellow: "黄色",
+      hlColorGreen: "緑",
+      hlColorBlue: "青",
+      hlColorPink: "ピンク",
+      hlColorPurple: "紫",
       backToTop: "先頭に戻る",
       readingProgress: "読書進捗",
       summarize: "要約",
@@ -698,6 +761,7 @@
     podcastTab: "show-notes",
     articleHighlights: [],
     unmatchedHighlightId: null,
+    lastHighlightColor: "yellow",
     readerNavStack: [],
     translationMode: "original",
     translating: false,
@@ -1726,10 +1790,28 @@
     $("typo-reset-btn").textContent = tr("typoReset");
     $("typo-close-btn").textContent = tr("close");
     if ($("hl-note-sheet-title")) {
-      $("hl-note-sheet-title").textContent = tr("highlightNoteTitle");
+      $("hl-note-sheet-title").textContent = tr("highlightEditTitle");
     }
     if ($("hl-note-sheet-close")) {
       $("hl-note-sheet-close").textContent = tr("close");
+    }
+    const selBar = $("hl-selection-bar");
+    if (selBar) {
+      selBar.setAttribute("aria-label", tr("highlightSelectionLabel"));
+    }
+    const selColors = $("hl-selection-colors");
+    if (selColors) {
+      selColors.setAttribute("aria-label", tr("highlightColorLabel"));
+      selColors.querySelectorAll(".hl-color-dot").forEach((dot) => {
+        const c = dot.getAttribute("data-color");
+        dot.setAttribute("aria-label", highlightColorLabel(c));
+      });
+    }
+    if ($("hl-sel-highlight-btn")) {
+      $("hl-sel-highlight-btn").textContent = tr("highlightAction");
+    }
+    if ($("hl-sel-note-btn")) {
+      $("hl-sel-note-btn").textContent = tr("highlightNoteAction");
     }
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
       const f = btn.dataset.font;
@@ -3961,8 +4043,181 @@
     "purple",
   ]);
 
+  const HIGHLIGHT_COLOR_LIST = ["yellow", "green", "blue", "pink", "purple"];
+
   function normalizeHighlightColor(color) {
     return HIGHLIGHT_COLOR_KEYS.has(color) ? color : "yellow";
+  }
+
+  function highlightColorLabel(color) {
+    switch (color) {
+      case "green":
+        return tr("hlColorGreen");
+      case "blue":
+        return tr("hlColorBlue");
+      case "pink":
+        return tr("hlColorPink");
+      case "purple":
+        return tr("hlColorPurple");
+      default:
+        return tr("hlColorYellow");
+    }
+  }
+
+  const HL_CONTEXT_LEN = 32;
+
+  function collectOriginalTextSpans(root) {
+    const spans = [];
+    let text = "";
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (parent && parent.closest(".papr-bilingual-tr")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let n = walker.nextNode();
+    while (n) {
+      const start = text.length;
+      const len = n.data.length;
+      spans.push({ node: n, start, end: start + len });
+      text += n.data;
+      n = walker.nextNode();
+    }
+    return { spans, text };
+  }
+
+  function resolveRangeEndpointOffset(root, spans, container, offset) {
+    if (container.nodeType === Node.TEXT_NODE) {
+      const span = spans.find((s) => s.node === container);
+      if (!span) return null;
+      return span.start + Math.max(0, Math.min(offset, container.data.length));
+    }
+    // Element container: find the text offset immediately before child[offset].
+    const children = container.childNodes;
+    const targetChild = offset < children.length ? children[offset] : null;
+    for (const span of spans) {
+      if (targetChild) {
+        const pos = targetChild.compareDocumentPosition(span.node);
+        if (
+          span.node === targetChild ||
+          (pos & Node.DOCUMENT_POSITION_CONTAINED_BY) !== 0 ||
+          (pos & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+        ) {
+          return span.start;
+        }
+      } else if (container === root) {
+        return spans.length ? spans[spans.length - 1].end : 0;
+      } else {
+        const pos = container.compareDocumentPosition(span.node);
+        if ((pos & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+          return span.start;
+        }
+      }
+    }
+    return spans.length ? spans[spans.length - 1].end : 0;
+  }
+
+  function extractSelectionAnchor(root, selection) {
+    if (
+      !root ||
+      !selection ||
+      selection.isCollapsed ||
+      selection.rangeCount === 0
+    ) {
+      return null;
+    }
+    const range = selection.getRangeAt(0);
+    if (!range || range.collapsed) return null;
+    if (!root.contains(range.commonAncestorContainer)) return null;
+    const startEl =
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? range.startContainer
+        : range.startContainer.parentElement;
+    const endEl =
+      range.endContainer.nodeType === Node.ELEMENT_NODE
+        ? range.endContainer
+        : range.endContainer.parentElement;
+    if (
+      (startEl && startEl.closest(".papr-bilingual-tr")) ||
+      (endEl && endEl.closest(".papr-bilingual-tr"))
+    ) {
+      return null;
+    }
+
+    const { spans, text } = collectOriginalTextSpans(root);
+    if (spans.length === 0 || !text) return null;
+
+    const rawStart = resolveRangeEndpointOffset(
+      root,
+      spans,
+      range.startContainer,
+      range.startOffset,
+    );
+    const rawEnd = resolveRangeEndpointOffset(
+      root,
+      spans,
+      range.endContainer,
+      range.endOffset,
+    );
+    if (rawStart == null || rawEnd == null || rawEnd <= rawStart) return null;
+
+    let start = rawStart;
+    let end = rawEnd;
+    while (start < end && /\s/.test(text[start])) start += 1;
+    while (end > start && /\s/.test(text[end - 1])) end -= 1;
+    if (end <= start) return null;
+
+    const quote = text.slice(start, end);
+    const prefix = text.slice(Math.max(0, start - HL_CONTEXT_LEN), start);
+    const suffix = text.slice(end, Math.min(text.length, end + HL_CONTEXT_LEN));
+    const rect =
+      typeof range.getBoundingClientRect === "function"
+        ? range.getBoundingClientRect()
+        : { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+
+    return {
+      quote,
+      prefix,
+      suffix,
+      textOffset: start,
+      rect,
+    };
+  }
+
+  function computeSelectionBarPosition(selRect, barSize, viewport) {
+    const vpWidth = Math.max(240, viewport.width || 390);
+    const vpHeight = Math.max(320, viewport.height || 844);
+    const topBound = Math.max(8, (viewport.topBarHeight || 56) + 8);
+    const bottomBound = Math.max(
+      topBound + 48,
+      vpHeight - (viewport.bottomBarHeight || 60) - 8,
+    );
+    const barWidth = Math.max(120, barSize.width || 300);
+    const barHeight = Math.max(40, barSize.height || 48);
+    const edgePad = 12;
+    const verticalGap = 14;
+
+    const centerX = (selRect.left || 0) + (selRect.width || 0) / 2;
+    const maxLeft = Math.max(edgePad, vpWidth - barWidth - edgePad);
+    const left = Math.round(
+      Math.max(edgePad, Math.min(centerX - barWidth / 2, maxLeft)),
+    );
+
+    const aboveTop = (selRect.top || 0) - barHeight - verticalGap;
+    const belowTop = (selRect.bottom || 0) + verticalGap;
+    let placement = "above";
+    let top = aboveTop;
+    if (aboveTop < topBound) {
+      placement = "below";
+      top = belowTop;
+    }
+    const maxTop = Math.max(topBound, bottomBound - barHeight);
+    top = Math.round(Math.max(topBound, Math.min(top, maxTop)));
+
+    return { left, top, placement };
   }
 
   function allOccurrences(haystack, needle) {
@@ -4169,19 +4424,19 @@
       mark.dataset.hlId = String(primary.id);
       if (ids.length > 1) mark.dataset.hlIds = ids.join(",");
       mark.dataset.hlColor = color;
+      mark.setAttribute("role", "button");
+      mark.setAttribute("tabindex", "0");
       if (hasNote) {
         mark.dataset.note = "1";
-        mark.setAttribute("role", "button");
-        mark.setAttribute("tabindex", "0");
       }
       try {
         range.surroundContents(mark);
-        if (hasNote) {
-          mark.setAttribute(
-            "aria-label",
-            tr("highlightNoteOpen", { text: mark.textContent || "" }),
-          );
-        }
+        mark.setAttribute(
+          "aria-label",
+          hasNote
+            ? tr("highlightNoteOpen", { text: mark.textContent || "" })
+            : tr("highlightEditOpen", { text: mark.textContent || "" }),
+        );
         marks.push(mark);
       } catch {
         // Ignore partial non-text boundary errors rather than breaking rendering.
@@ -4346,32 +4601,385 @@
     updateHighlightFallbackAction();
   }
 
-  function openHighlightNoteSheet(highlights) {
+  let pendingSelectionAnchor = null;
+  let selectionDebounceTimer = null;
+  let hlCreateInFlight = false;
+  let hlSheetState = {
+    highlights: [],
+    activeIndex: 0,
+    draftColor: "yellow",
+    draftNote: "",
+    busy: false,
+  };
+
+  function hideSelectionBar() {
+    if (selectionDebounceTimer) {
+      clearTimeout(selectionDebounceTimer);
+      selectionDebounceTimer = null;
+    }
+    pendingSelectionAnchor = null;
+    const bar = $("hl-selection-bar");
+    if (bar) {
+      bar.classList.add("hidden");
+      bar.removeAttribute("data-placement");
+    }
+  }
+
+  function syncSelectionBarActiveColor() {
+    const active = normalizeHighlightColor(state.lastHighlightColor);
+    const bar = $("hl-selection-bar");
+    if (!bar) return;
+    bar.querySelectorAll(".hl-color-dot").forEach((dot) => {
+      const isMatch = dot.getAttribute("data-color") === active;
+      dot.classList.toggle("active", isMatch);
+      dot.setAttribute("aria-checked", isMatch ? "true" : "false");
+    });
+  }
+
+  function showSelectionBarForAnchor(anchor) {
+    const bar = $("hl-selection-bar");
+    if (!bar || !anchor) return;
+    pendingSelectionAnchor = anchor;
+    syncSelectionBarActiveColor();
+    bar.classList.remove("hidden");
+
+    const topBar = document.querySelector("#reader-view .reader-top-bar");
+    const bottomBar = document.querySelector("#reader-view .reader-bottom-bar");
+    const barRect = bar.getBoundingClientRect();
+    const pos = computeSelectionBarPosition(
+      anchor.rect,
+      {
+        width: barRect.width || 312,
+        height: barRect.height || 48,
+      },
+      {
+        width: window.innerWidth || document.documentElement.clientWidth || 390,
+        height:
+          window.innerHeight || document.documentElement.clientHeight || 844,
+        topBarHeight: topBar ? topBar.getBoundingClientRect().bottom : 56,
+        bottomBarHeight: bottomBar
+          ? bottomBar.getBoundingClientRect().height
+          : 60,
+      },
+    );
+    bar.style.left = `${pos.left}px`;
+    bar.style.top = `${pos.top}px`;
+    bar.setAttribute("data-placement", pos.placement);
+  }
+
+  function checkReaderSelection() {
+    selectionDebounceTimer = null;
+    const readerView = $("reader-view");
+    if (
+      !readerView ||
+      !readerView.classList.contains("active") ||
+      !state.currentArticle ||
+      state.translationMode === "translation"
+    ) {
+      hideSelectionBar();
+      return;
+    }
+    const contentEl = $("reader-article").querySelector(".reader-content");
+    if (!contentEl) {
+      hideSelectionBar();
+      return;
+    }
+    const sel =
+      typeof window.getSelection === "function" ? window.getSelection() : null;
+    const anchor = extractSelectionAnchor(contentEl, sel);
+    if (!anchor) {
+      hideSelectionBar();
+      return;
+    }
+    showSelectionBarForAnchor(anchor);
+  }
+
+  function scheduleSelectionCheck(delayMs = 140) {
+    if (selectionDebounceTimer) {
+      clearTimeout(selectionDebounceTimer);
+    }
+    selectionDebounceTimer = setTimeout(checkReaderSelection, delayMs);
+  }
+
+  function reapplyActiveReaderHighlights() {
+    const contentEl = $("reader-article").querySelector(".reader-content");
+    if (contentEl && state.translationMode !== "translation") {
+      applyInlineHighlights(contentEl, state.articleHighlights);
+    }
+  }
+
+  function syncHighlightCreatedInState(created) {
+    if (!created || created.id == null) return;
+    if (state.currentArticle && created.articleId === state.currentArticle.id) {
+      const next = state.articleHighlights.filter((h) => h.id !== created.id);
+      next.push(created);
+      next.sort(
+        (a, b) =>
+          (a.textOffset ?? 0) - (b.textOffset ?? 0) ||
+          (a.id ?? 0) - (b.id ?? 0),
+      );
+      state.articleHighlights = next;
+      reapplyActiveReaderHighlights();
+    }
+    const enriched = {
+      ...created,
+      articleTitle:
+        created.articleTitle ||
+        (state.currentArticle ? state.currentArticle.title : ""),
+      feedTitle:
+        created.feedTitle ||
+        (state.currentArticle ? state.currentArticle.feedTitle : ""),
+    };
+    if (state.highlights.length > 0 || state.highlightsOpen) {
+      state.highlights = [
+        enriched,
+        ...state.highlights.filter((h) => h.id !== created.id),
+      ];
+      renderHighlights();
+    }
+    if (typeof state.counts.highlights === "number") {
+      state.counts.highlights += 1;
+      renderDrawer();
+    }
+  }
+
+  function syncHighlightUpdatedInState(updated) {
+    if (!updated || updated.id == null) return;
+    let changedArticle = false;
+    state.articleHighlights = state.articleHighlights.map((h) => {
+      if (h.id !== updated.id) return h;
+      changedArticle = true;
+      return { ...h, ...updated };
+    });
+    if (changedArticle) {
+      reapplyActiveReaderHighlights();
+    }
+    let changedGlobal = false;
+    state.highlights = state.highlights.map((h) => {
+      if (h.id !== updated.id) return h;
+      changedGlobal = true;
+      return { ...h, ...updated };
+    });
+    if (changedGlobal) {
+      renderHighlights();
+    }
+  }
+
+  function syncHighlightDeletedInState(highlightId) {
+    const prevArticleLen = state.articleHighlights.length;
+    state.articleHighlights = state.articleHighlights.filter(
+      (h) => h.id !== highlightId,
+    );
+    if (state.articleHighlights.length !== prevArticleLen) {
+      reapplyActiveReaderHighlights();
+    }
+    const prevGlobalLen = state.highlights.length;
+    state.highlights = state.highlights.filter((h) => h.id !== highlightId);
+    if (state.highlights.length !== prevGlobalLen) {
+      renderHighlights();
+    }
+    if (
+      typeof state.counts.highlights === "number" &&
+      state.counts.highlights > 0
+    ) {
+      state.counts.highlights -= 1;
+      renderDrawer();
+    }
+  }
+
+  async function createHighlightFromSelection(
+    color,
+    { openNote = false } = {},
+  ) {
+    if (hlCreateInFlight || !state.currentArticle) return;
+    const contentEl = $("reader-article").querySelector(".reader-content");
+    const liveSel =
+      typeof window.getSelection === "function" ? window.getSelection() : null;
+    const anchor =
+      pendingSelectionAnchor ||
+      (contentEl ? extractSelectionAnchor(contentEl, liveSel) : null);
+    if (!anchor) {
+      hideSelectionBar();
+      return;
+    }
+
+    const pickedColor = normalizeHighlightColor(
+      color || state.lastHighlightColor,
+    );
+    state.lastHighlightColor = pickedColor;
+    hlCreateInFlight = true;
+    const articleId = state.currentArticle.id;
+    try {
+      const created = await apiFetch(`/api/articles/${articleId}/highlights`, {
+        method: "POST",
+        body: JSON.stringify({
+          quote: anchor.quote,
+          prefix: anchor.prefix,
+          suffix: anchor.suffix,
+          textOffset: anchor.textOffset,
+          color: pickedColor,
+          note: "",
+        }),
+      });
+      if (liveSel && typeof liveSel.removeAllRanges === "function") {
+        liveSel.removeAllRanges();
+      }
+      hideSelectionBar();
+      if (created && created.id != null) {
+        syncHighlightCreatedInState(created);
+        if (openNote) {
+          openHighlightNoteSheet([created], { focusNote: true });
+        } else {
+          showToast(tr("highlightSaved"));
+        }
+      }
+    } catch (err) {
+      if (!err || !err.authCancelled) {
+        showToast(formatApiError(err));
+      }
+    } finally {
+      hlCreateInFlight = false;
+    }
+  }
+
+  function renderHighlightNoteSheetBody() {
+    const body = $("hl-note-sheet-body");
+    if (!body || !hlSheetState.highlights.length) return;
+    const current =
+      hlSheetState.highlights[hlSheetState.activeIndex] ||
+      hlSheetState.highlights[0];
+    const color = normalizeHighlightColor(hlSheetState.draftColor);
+    const quote = (current.quote || "").trim();
+    const note = hlSheetState.draftNote || "";
+
+    const tabsHtml =
+      hlSheetState.highlights.length > 1
+        ? `<div class="hl-note-tabs" role="tablist">${hlSheetState.highlights
+            .map((hl, idx) => {
+              const active = idx === hlSheetState.activeIndex;
+              const label =
+                (hl.quote || "").trim().slice(0, 14) || `#${idx + 1}`;
+              return `<button type="button" class="hl-note-tab${active ? " active" : ""}" role="tab" aria-selected="${active ? "true" : "false"}" data-hl-tab-index="${idx}">${escapeHtml(label)}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+
+    const dotsHtml = HIGHLIGHT_COLOR_LIST.map((c) => {
+      const checked = c === color;
+      return `<button type="button" class="hl-color-dot${checked ? " active" : ""}" data-color="${c}" data-sheet-color="${c}" role="radio" aria-checked="${checked ? "true" : "false"}" aria-label="${escapeHtml(highlightColorLabel(c))}"></button>`;
+    }).join("");
+
+    body.innerHTML = `${tabsHtml}
+      <div class="hl-note-item" data-hl-id="${escapeHtml(current.id)}">
+        ${quote ? `<div class="hl-note-excerpt"><blockquote class="hl-note-quote" data-color="${escapeHtml(color)}">${escapeHtml(quote)}</blockquote></div>` : ""}
+        <div class="hl-note-colors" role="radiogroup" aria-label="${escapeHtml(tr("highlightColorLabel"))}">${dotsHtml}</div>
+        <textarea id="hl-note-textarea" class="hl-note-textarea" rows="3" aria-label="${escapeHtml(tr("highlightNoteInputLabel"))}" placeholder="${escapeHtml(tr("highlightNotePlaceholder"))}">${escapeHtml(note)}</textarea>
+        <div class="hl-note-actions">
+          <button type="button" id="hl-note-delete-btn" class="hl-note-delete-btn"${hlSheetState.busy ? " disabled" : ""}>${escapeHtml(tr("highlightDelete"))}</button>
+          <button type="button" id="hl-note-save-btn" class="hl-note-save-btn"${hlSheetState.busy ? " disabled" : ""}>${escapeHtml(tr("highlightSave"))}</button>
+        </div>
+      </div>`;
+  }
+
+  async function saveActiveHighlightNote() {
+    if (hlSheetState.busy || !hlSheetState.highlights.length) return;
+    const current =
+      hlSheetState.highlights[hlSheetState.activeIndex] ||
+      hlSheetState.highlights[0];
+    const textarea = $("hl-note-textarea");
+    const nextNote = textarea ? textarea.value : hlSheetState.draftNote;
+    const nextColor = normalizeHighlightColor(hlSheetState.draftColor);
+    hlSheetState.draftNote = nextNote;
+    hlSheetState.busy = true;
+    const saveBtn = $("hl-note-save-btn");
+    const delBtn = $("hl-note-delete-btn");
+    if (saveBtn) saveBtn.disabled = true;
+    if (delBtn) delBtn.disabled = true;
+
+    try {
+      const updated = await apiFetch(`/api/highlights/${current.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          color: nextColor,
+          note: nextNote,
+        }),
+      });
+      if (updated && updated.id != null) {
+        syncHighlightUpdatedInState(updated);
+      }
+      state.lastHighlightColor = nextColor;
+      closeAllSheets();
+      showToast(tr("highlightUpdated"));
+    } catch (err) {
+      if (!err || !err.authCancelled) {
+        showToast(formatApiError(err));
+      }
+    } finally {
+      hlSheetState.busy = false;
+      if (saveBtn) saveBtn.disabled = false;
+      if (delBtn) delBtn.disabled = false;
+    }
+  }
+
+  async function confirmAndDeleteHighlight(
+    hl,
+    { closeSheetOnSuccess = false } = {},
+  ) {
+    if (!hl || hl.id == null) return false;
+    const ok = await openConfirmSheet({
+      title: tr("highlightDeleteTitle"),
+      message: tr("highlightDeleteConfirm"),
+      confirmLabel: tr("highlightDelete"),
+    });
+    if (!ok) return false;
+
+    try {
+      await apiFetch(`/api/highlights/${hl.id}`, {
+        method: "DELETE",
+      });
+      syncHighlightDeletedInState(hl.id);
+      if (closeSheetOnSuccess) {
+        closeAllSheets();
+      }
+      showToast(tr("highlightDeleted"));
+      return true;
+    } catch (err) {
+      if (!err || !err.authCancelled) {
+        showToast(formatApiError(err));
+      }
+      return false;
+    }
+  }
+
+  function openHighlightNoteSheet(highlights, { focusNote = false } = {}) {
     const sheet = $("highlight-note-sheet");
     const body = $("hl-note-sheet-body");
     if (!sheet || !body || !Array.isArray(highlights) || !highlights.length) {
       return;
     }
+    hideSelectionBar();
     hideSheetGroupOverlays(sheet);
     const moreBtn = $("btn-more");
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
     const typoBtn = $("reader-typo-btn");
     if (typoBtn) typoBtn.setAttribute("aria-expanded", "false");
+    const titleEl = $("hl-note-sheet-title");
+    if (titleEl) titleEl.textContent = tr("highlightEditTitle");
 
-    body.innerHTML = highlights
-      .map((hl) => {
-        const color = escapeHtml(normalizeHighlightColor(hl.color));
-        const quote = (hl.quote || "").trim();
-        const note = (hl.note || "").trim();
-        return `<div class="hl-note-item">
-          ${quote ? `<blockquote class="hl-note-quote" data-color="${color}">${escapeHtml(quote)}</blockquote>` : ""}
-          <p class="hl-note-text">${escapeHtml(note)}</p>
-        </div>`;
-      })
-      .join("");
+    const first = highlights[0];
+    hlSheetState = {
+      highlights: highlights.slice(),
+      activeIndex: 0,
+      draftColor: normalizeHighlightColor(first.color),
+      draftNote: typeof first.note === "string" ? first.note : "",
+      busy: false,
+    };
+    renderHighlightNoteSheetBody();
+
     $("sheet-backdrop").classList.remove("hidden");
     sheet.classList.remove("hidden");
-    openOverlay(sheet);
+    const textarea = $("hl-note-textarea");
+    openOverlay(sheet, focusNote && textarea ? { initialFocus: textarea } : {});
   }
 
   let readerBodyCache = {
@@ -5271,6 +5879,7 @@
     state.translating = false;
     state.summarizing = false;
     hideHighlightFallback();
+    hideSelectionBar();
     clearHighlightPulse();
     closeAllSheets();
     updateReaderNav();
@@ -5563,6 +6172,7 @@
     // openArticle call bumps openSeq itself.
     clearHighlightPulse();
     hideHighlightFallback();
+    hideSelectionBar();
     clearReaderNavStack();
     state.articleHighlights = [];
     const { hadEntry, pushed, depth } = deactivateReaderView();
@@ -7025,14 +7635,20 @@
         sourceParts.push(h.articleTitle || tr("untitled"));
         const sourceLabel = sourceParts.join(" · ");
         const timeStr = relTime(h.createdAt);
-        return `<button type="button" class="highlight-card" data-article-id="${escapeHtml(h.articleId)}" data-highlight-id="${escapeHtml(h.id)}">
-          <blockquote class="highlight-quote" data-color="${color}">${escapeHtml(h.quote || "")}</blockquote>
-          ${noteHtml}
-          <div class="highlight-meta">
-            <span class="highlight-source">${escapeHtml(sourceLabel)}</span>
-            ${timeStr ? `<span class="highlight-time">${escapeHtml(timeStr)}</span>` : ""}
+        return `<div class="highlight-card" data-article-id="${escapeHtml(h.articleId)}" data-highlight-id="${escapeHtml(h.id)}">
+          <button type="button" class="highlight-card-main">
+            <blockquote class="highlight-quote" data-color="${color}">${escapeHtml(h.quote || "")}</blockquote>
+            ${noteHtml}
+            <div class="highlight-meta">
+              <span class="highlight-source">${escapeHtml(sourceLabel)}</span>
+              ${timeStr ? `<span class="highlight-time">${escapeHtml(timeStr)}</span>` : ""}
+            </div>
+          </button>
+          <div class="highlight-card-actions">
+            <button type="button" class="highlight-card-btn" data-hl-action="edit" data-highlight-id="${escapeHtml(h.id)}">${escapeHtml(tr("highlightEdit"))}</button>
+            <button type="button" class="highlight-card-btn is-danger" data-hl-action="delete" data-highlight-id="${escapeHtml(h.id)}">${escapeHtml(tr("highlightDelete"))}</button>
           </div>
-        </button>`;
+        </div>`;
       })
       .join("");
     if (state.highlightsHasMore) {
@@ -7418,6 +8034,20 @@
         loadHighlights(false);
         return;
       }
+      const actionBtn = target.closest("[data-hl-action]");
+      if (actionBtn) {
+        e.stopPropagation();
+        const action = actionBtn.getAttribute("data-hl-action");
+        const hlId = Number(actionBtn.getAttribute("data-highlight-id"));
+        const hl = state.highlights.find((item) => item.id === hlId);
+        if (!hl) return;
+        if (action === "edit") {
+          openHighlightNoteSheet([hl]);
+        } else if (action === "delete") {
+          await confirmAndDeleteHighlight(hl);
+        }
+        return;
+      }
       const card = target.closest(".highlight-card");
       if (!card) return;
       const articleId = Number(card.getAttribute("data-article-id"));
@@ -7678,9 +8308,20 @@
       }
 
       if (target instanceof Element) {
-        const noteMark = target.closest("mark.papr-hl[data-note]");
-        if (noteMark && openHighlightNoteForMark(noteMark, e)) {
-          return;
+        const hlMark = target.closest("mark.papr-hl");
+        if (hlMark) {
+          const activeSel =
+            typeof window.getSelection === "function"
+              ? window.getSelection()
+              : null;
+          const hasTextSelection = Boolean(
+            activeSel &&
+              !activeSel.isCollapsed &&
+              String(activeSel).trim().length > 0,
+          );
+          if (!hasTextSelection && openHighlightNoteForMark(hlMark, e)) {
+            return;
+          }
         }
         const unavailableBtn = target.closest("[data-unavailable-source]");
         if (unavailableBtn) {
@@ -7703,16 +8344,14 @@
       a.rel = "noopener noreferrer";
     });
 
-    function openHighlightNoteForMark(noteMark, e) {
-      const ids = noteMark.dataset.hlIds
-        ? noteMark.dataset.hlIds
+    function openHighlightNoteForMark(hlMark, e) {
+      const ids = hlMark.dataset.hlIds
+        ? hlMark.dataset.hlIds
             .split(",")
             .map((s) => Number(s))
             .filter((n) => !Number.isNaN(n))
-        : [Number(noteMark.dataset.hlId)].filter((n) => !Number.isNaN(n));
-      const matched = state.articleHighlights.filter(
-        (h) => ids.includes(h.id) && h.note && h.note.trim(),
-      );
+        : [Number(hlMark.dataset.hlId)].filter((n) => !Number.isNaN(n));
+      const matched = state.articleHighlights.filter((h) => ids.includes(h.id));
       if (matched.length > 0) {
         if (e) {
           e.preventDefault();
@@ -7754,9 +8393,9 @@
       }
 
       if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
-        const noteMark = target.closest("mark.papr-hl[data-note]");
-        if (noteMark) {
-          openHighlightNoteForMark(noteMark, e);
+        const hlMark = target.closest("mark.papr-hl");
+        if (hlMark) {
+          openHighlightNoteForMark(hlMark, e);
         }
       }
     });
@@ -8168,6 +8807,120 @@
     if ($("hl-note-sheet-close")) {
       $("hl-note-sheet-close").addEventListener("click", closeAllSheets);
     }
+    if ($("hl-note-sheet-body")) {
+      $("hl-note-sheet-body").addEventListener("click", async (e) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const tabBtn = target.closest("[data-hl-tab-index]");
+        if (tabBtn) {
+          const idx = Number(tabBtn.getAttribute("data-hl-tab-index"));
+          if (
+            !Number.isNaN(idx) &&
+            idx >= 0 &&
+            idx < hlSheetState.highlights.length &&
+            idx !== hlSheetState.activeIndex
+          ) {
+            hlSheetState.activeIndex = idx;
+            const nextHl = hlSheetState.highlights[idx];
+            hlSheetState.draftColor = normalizeHighlightColor(nextHl.color);
+            hlSheetState.draftNote =
+              typeof nextHl.note === "string" ? nextHl.note : "";
+            renderHighlightNoteSheetBody();
+          }
+          return;
+        }
+        const dot = target.closest("[data-sheet-color]");
+        if (dot) {
+          const nextColor = normalizeHighlightColor(
+            dot.getAttribute("data-sheet-color"),
+          );
+          hlSheetState.draftColor = nextColor;
+          const body = $("hl-note-sheet-body");
+          if (body) {
+            body.querySelectorAll("[data-sheet-color]").forEach((btn) => {
+              const active = btn.getAttribute("data-sheet-color") === nextColor;
+              btn.classList.toggle("active", active);
+              btn.setAttribute("aria-checked", active ? "true" : "false");
+            });
+            const quoteEl = body.querySelector(".hl-note-quote");
+            if (quoteEl) quoteEl.setAttribute("data-color", nextColor);
+          }
+          return;
+        }
+        if (target.closest("#hl-note-save-btn")) {
+          await saveActiveHighlightNote();
+          return;
+        }
+        if (target.closest("#hl-note-delete-btn")) {
+          const current =
+            hlSheetState.highlights[hlSheetState.activeIndex] ||
+            hlSheetState.highlights[0];
+          await confirmAndDeleteHighlight(current, {
+            closeSheetOnSuccess: true,
+          });
+        }
+      });
+      $("hl-note-sheet-body").addEventListener("input", (e) => {
+        if (e.target && e.target.id === "hl-note-textarea") {
+          hlSheetState.draftNote = e.target.value;
+        }
+      });
+    }
+
+    const hlSelBar = $("hl-selection-bar");
+    if (hlSelBar) {
+      hlSelBar.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+      });
+      hlSelBar.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+      });
+      hlSelBar.addEventListener("click", async (e) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const dot = target.closest(".hl-color-dot[data-color]");
+        if (dot) {
+          const picked = normalizeHighlightColor(
+            dot.getAttribute("data-color"),
+          );
+          await createHighlightFromSelection(picked, { openNote: false });
+          return;
+        }
+        if (target.closest("#hl-sel-highlight-btn")) {
+          await createHighlightFromSelection(state.lastHighlightColor, {
+            openNote: false,
+          });
+          return;
+        }
+        if (target.closest("#hl-sel-note-btn")) {
+          await createHighlightFromSelection(state.lastHighlightColor, {
+            openNote: true,
+          });
+        }
+      });
+    }
+
+    document.addEventListener("selectionchange", () => {
+      scheduleSelectionCheck(140);
+    });
+    $("reader-article").addEventListener("pointerup", () => {
+      scheduleSelectionCheck(20);
+    });
+    $("reader-article").addEventListener("touchend", () => {
+      scheduleSelectionCheck(60);
+    });
+    $("reader-scroll").addEventListener(
+      "scroll",
+      () => {
+        if (
+          $("hl-selection-bar") &&
+          !$("hl-selection-bar").classList.contains("hidden")
+        ) {
+          hideSelectionBar();
+        }
+      },
+      { passive: true },
+    );
     if ($("reader-hl-fallback-close")) {
       $("reader-hl-fallback-close").addEventListener(
         "click",
@@ -8214,6 +8967,12 @@
       ) {
         e.preventDefault();
         closeAllSheets();
+      } else if (
+        $("hl-selection-bar") &&
+        !$("hl-selection-bar").classList.contains("hidden")
+      ) {
+        e.preventDefault();
+        hideSelectionBar();
       } else if ($("drawer").classList.contains("open")) {
         e.preventDefault();
         closeDrawer();

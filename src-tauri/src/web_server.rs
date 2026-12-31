@@ -1140,6 +1140,168 @@ async fn serve_article_highlights(db: &db::DbPool, article_id: i64) -> Resp {
     }
 }
 
+const HIGHLIGHT_COLORS: [&str; 5] = ["yellow", "green", "blue", "pink", "purple"];
+
+fn is_valid_highlight_color(color: &str) -> bool {
+    HIGHLIGHT_COLORS.contains(&color)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateHighlightBody {
+    quote: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    suffix: String,
+    #[serde(default)]
+    text_offset: i64,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PatchHighlightBody {
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn serve_create_highlight(
+    db: &db::DbPool,
+    article_id: i64,
+    body: CreateHighlightBody,
+) -> (bool, Resp) {
+    if body.quote.trim().is_empty() {
+        return (
+            false,
+            json_resp(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "quote is required" }),
+            ),
+        );
+    }
+    let color = match body.color.as_deref() {
+        None => "yellow".to_string(),
+        Some(c) if is_valid_highlight_color(c) => c.to_string(),
+        Some(_) => {
+            return (
+                false,
+                json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid highlight color" }),
+                ),
+            );
+        }
+    };
+    let text_offset = body.text_offset.max(0);
+    match db
+        .write(
+            move |conn| -> AppResult<Option<papr_core::models::Highlight>> {
+                if !db::article_exists(conn, article_id)? {
+                    return Ok(None);
+                }
+                let id = db::insert_highlight(
+                    conn,
+                    &db::NewHighlight {
+                        article_id,
+                        quote: &body.quote,
+                        prefix: &body.prefix,
+                        suffix: &body.suffix,
+                        text_offset,
+                        color: &color,
+                        note: &body.note,
+                    },
+                )?;
+                Ok(Some(db::get_highlight(conn, id)?))
+            },
+        )
+        .await
+    {
+        Ok(Some(hl)) => (true, json_resp(StatusCode::CREATED, &hl)),
+        Ok(None) => (
+            false,
+            json_resp(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "article not found" }),
+            ),
+        ),
+        Err(e) => (false, err_resp(e)),
+    }
+}
+
+async fn serve_patch_highlight(
+    db: &db::DbPool,
+    highlight_id: i64,
+    body: PatchHighlightBody,
+) -> (bool, Resp) {
+    if let Some(ref c) = body.color {
+        if !is_valid_highlight_color(c) {
+            return (
+                false,
+                json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid highlight color" }),
+                ),
+            );
+        }
+    }
+    match db
+        .write(
+            move |conn| -> AppResult<Option<papr_core::models::Highlight>> {
+                if db::get_highlight(conn, highlight_id).is_err() {
+                    return Ok(None);
+                }
+                if let Some(ref note) = body.note {
+                    db::update_highlight_note(conn, highlight_id, note)?;
+                }
+                if let Some(ref color) = body.color {
+                    db::set_highlight_color(conn, highlight_id, color)?;
+                }
+                Ok(Some(db::get_highlight(conn, highlight_id)?))
+            },
+        )
+        .await
+    {
+        Ok(Some(hl)) => (true, json_resp(StatusCode::OK, &hl)),
+        Ok(None) => (
+            false,
+            json_resp(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "highlight not found" }),
+            ),
+        ),
+        Err(e) => (false, err_resp(e)),
+    }
+}
+
+async fn serve_delete_highlight(db: &db::DbPool, highlight_id: i64) -> (bool, Resp) {
+    match db
+        .write(move |conn| -> AppResult<bool> {
+            if db::get_highlight(conn, highlight_id).is_err() {
+                return Ok(false);
+            }
+            db::delete_highlight(conn, highlight_id)?;
+            Ok(true)
+        })
+        .await
+    {
+        Ok(true) => (true, json_resp(StatusCode::OK, &json!({ "ok": true }))),
+        Ok(false) => (
+            false,
+            json_resp(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "highlight not found" }),
+            ),
+        ),
+        Err(e) => (false, err_resp(e)),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PutPlaybackPositionBody {
@@ -1875,10 +2037,13 @@ async fn handle_request(
             }
         }
 
-        // ── Highlights (read-only) ──
+        // ── Highlights ──
         (Method::GET, "/api/highlights") => {
             let state = app.state::<AppState>();
             serve_highlights(&state.db, &params).await
+        }
+        _ if path.starts_with("/api/highlights/") => {
+            handle_highlight_route(app, method, &path, req).await
         }
 
         // ── Dynamic /api/articles/:id... routes ──
@@ -1901,6 +2066,51 @@ async fn handle_request(
     };
 
     Ok(resp)
+}
+
+async fn handle_highlight_route(
+    app: AppHandle,
+    method: Method,
+    path: &str,
+    req: Request<Incoming>,
+) -> Resp {
+    let rest = &path["/api/highlights/".len()..];
+    if rest.contains('/') {
+        return text_resp(StatusCode::NOT_FOUND, "text/plain", "Not Found");
+    }
+    let Ok(id) = rest.parse::<i64>() else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "invalid highlight id" }),
+        );
+    };
+
+    match method {
+        Method::PATCH => match read_json_body::<PatchHighlightBody>(req).await {
+            Ok(b) => {
+                let state = app.state::<AppState>();
+                let (ok, resp) = serve_patch_highlight(&state.db, id, b).await;
+                if ok {
+                    let _ = app.emit("mobile-sync", ());
+                }
+                resp
+            }
+            Err(e) => err_resp(e),
+        },
+        Method::DELETE => {
+            let state = app.state::<AppState>();
+            let (ok, resp) = serve_delete_highlight(&state.db, id).await;
+            if ok {
+                let _ = app.emit("mobile-sync", ());
+            }
+            resp
+        }
+        _ => text_resp(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain",
+            "Method Not Allowed",
+        ),
+    }
 }
 
 async fn handle_article_route(
@@ -1946,6 +2156,19 @@ async fn handle_article_route(
         (Method::GET, Some("highlights")) => {
             let state = app.state::<AppState>();
             serve_article_highlights(&state.db, id).await
+        }
+        (Method::POST, Some("highlights")) => {
+            match read_json_body::<CreateHighlightBody>(req).await {
+                Ok(b) => {
+                    let state = app.state::<AppState>();
+                    let (ok, resp) = serve_create_highlight(&state.db, id, b).await;
+                    if ok {
+                        let _ = app.emit("mobile-sync", ());
+                    }
+                    resp
+                }
+                Err(e) => err_resp(e),
+            }
         }
         (m @ (Method::GET | Method::HEAD), Some("audio")) => {
             let range = req
@@ -3213,6 +3436,217 @@ mod tests {
         // A non-existent article is a 404, not an empty success payload.
         let missing = serve_article_highlights(&pool, 99_999_999).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn highlight_write_endpoints_crud_and_validation() {
+        let db_path = std::env::temp_dir().join(format!(
+            "papr-hl-write-test-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::DbPool::open_with_readers(&db_path, 2).expect("open test db");
+        let art_id = pool
+            .write_mut(|conn| {
+                conn.execute(
+                    "INSERT INTO feeds (feed_url, title, site_url) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        "https://example.com/hl-write.xml",
+                        "Write Feed",
+                        "https://example.com"
+                    ],
+                )
+                .unwrap();
+                let fid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, url, author, summary, content_html, published_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        fid,
+                        "hl-write-1",
+                        "Write Article",
+                        "https://example.com/hl-write-1",
+                        "",
+                        "",
+                        "<p>Readable text for highlight CRUD tests.</p>",
+                        "2026-12-20T00:00:00Z"
+                    ],
+                )
+                .unwrap();
+                conn.last_insert_rowid()
+            })
+            .await;
+
+        // 1. POST validation: empty/whitespace quote -> 400
+        let (ok, resp) = serve_create_highlight(
+            &pool,
+            art_id,
+            CreateHighlightBody {
+                quote: "   ".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                text_offset: 0,
+                color: None,
+                note: String::new(),
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. POST validation: invalid color -> 400
+        let (ok, resp) = serve_create_highlight(
+            &pool,
+            art_id,
+            CreateHighlightBody {
+                quote: "Readable text".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                text_offset: 0,
+                color: Some("orange".to_string()),
+                note: String::new(),
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. POST validation: missing article -> 404
+        let (ok, resp) = serve_create_highlight(
+            &pool,
+            99_999_999,
+            CreateHighlightBody {
+                quote: "Readable text".to_string(),
+                prefix: String::new(),
+                suffix: String::new(),
+                text_offset: 0,
+                color: Some("yellow".to_string()),
+                note: String::new(),
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. POST success with default color (yellow)
+        let (ok, resp) = serve_create_highlight(
+            &pool,
+            art_id,
+            CreateHighlightBody {
+                quote: "Readable text".to_string(),
+                prefix: "".to_string(),
+                suffix: " for highlight".to_string(),
+                text_offset: 0,
+                color: None,
+                note: "Initial thought".to_string(),
+            },
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let created: Value = serde_json::from_slice(&bytes).unwrap();
+        let hl_id = created["id"].as_i64().unwrap();
+        assert_eq!(created["articleId"].as_i64(), Some(art_id));
+        assert_eq!(created["quote"].as_str(), Some("Readable text"));
+        assert_eq!(created["color"].as_str(), Some("yellow"));
+        assert_eq!(created["note"].as_str(), Some("Initial thought"));
+
+        // 5. PATCH validation: invalid color -> 400
+        let (ok, resp) = serve_patch_highlight(
+            &pool,
+            hl_id,
+            PatchHighlightBody {
+                color: Some("cyan".to_string()),
+                note: None,
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. PATCH validation: missing highlight -> 404
+        let (ok, resp) = serve_patch_highlight(
+            &pool,
+            99_999_999,
+            PatchHighlightBody {
+                color: Some("blue".to_string()),
+                note: Some("Updated".to_string()),
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 7. PATCH success: update color and note, then clear note
+        let (ok, resp) = serve_patch_highlight(
+            &pool,
+            hl_id,
+            PatchHighlightBody {
+                color: Some("purple".to_string()),
+                note: Some("Refined note".to_string()),
+            },
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let updated: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(updated["color"].as_str(), Some("purple"));
+        assert_eq!(updated["note"].as_str(), Some("Refined note"));
+
+        let (ok, resp) = serve_patch_highlight(
+            &pool,
+            hl_id,
+            PatchHighlightBody {
+                color: None,
+                note: Some(String::new()),
+            },
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let cleared: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cleared["color"].as_str(), Some("purple"));
+        assert_eq!(cleared["note"].as_str(), Some(""));
+
+        // 8. DELETE missing highlight -> 404
+        let (ok, resp) = serve_delete_highlight(&pool, 99_999_999).await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 9. DELETE existing highlight -> 200 { ok: true }, and second DELETE -> 404
+        let (ok, resp) = serve_delete_highlight(&pool, hl_id).await;
+        assert!(ok);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let del_json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(del_json["ok"].as_bool(), Some(true));
+
+        let (ok, resp) = serve_delete_highlight(&pool, hl_id).await;
+        assert!(!ok);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         drop(pool);
         let _ = std::fs::remove_file(&db_path);

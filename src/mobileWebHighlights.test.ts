@@ -41,6 +41,11 @@ interface MockServer {
   articleHighlights: Record<number, MockHighlight[]>;
   globalHighlights: MockHighlight[];
   failHighlightsFor: Set<number>;
+  failCreateHighlight?: boolean;
+  failPatchHighlight?: boolean;
+  failDeleteHighlight?: boolean;
+  nextHighlightId?: number;
+  lastRequestBody?: Record<string, unknown> | null;
   articleDelayFor: Map<number, () => Promise<void>>;
   requests: string[];
 }
@@ -97,6 +102,83 @@ async function bootMobileApp(server: MockServer) {
         );
       }
 
+      const hlItemMatch = url.match(/^\/api\/highlights\/(\d+)$/);
+      if (hlItemMatch && method === "PATCH") {
+        const hlId = Number(hlItemMatch[1]);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        server.lastRequestBody = body;
+        if (server.failPatchHighlight) {
+          return new Response(JSON.stringify({ error: "patch failed" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        let updated: MockHighlight | null = null;
+        for (const list of Object.values(server.articleHighlights)) {
+          const hit = list.find((h) => h.id === hlId);
+          if (hit) {
+            if (typeof body.color === "string") hit.color = body.color;
+            if (typeof body.note === "string") hit.note = body.note;
+            updated = { ...hit };
+          }
+        }
+        const gHit = server.globalHighlights.find((h) => h.id === hlId);
+        if (gHit) {
+          if (typeof body.color === "string") gHit.color = body.color;
+          if (typeof body.note === "string") gHit.note = body.note;
+          if (!updated) updated = { ...gHit };
+        }
+        if (!updated) {
+          return new Response(
+            JSON.stringify({ error: "highlight not found" }),
+            {
+              status: 404,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify(updated), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (hlItemMatch && method === "DELETE") {
+        const hlId = Number(hlItemMatch[1]);
+        if (server.failDeleteHighlight) {
+          return new Response(JSON.stringify({ error: "delete failed" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        let found = false;
+        for (const [aid, list] of Object.entries(server.articleHighlights)) {
+          const filtered = list.filter((h) => h.id !== hlId);
+          if (filtered.length !== list.length) {
+            server.articleHighlights[Number(aid)] = filtered;
+            found = true;
+          }
+        }
+        const gFiltered = server.globalHighlights.filter((h) => h.id !== hlId);
+        if (gFiltered.length !== server.globalHighlights.length) {
+          server.globalHighlights = gFiltered;
+          found = true;
+        }
+        if (!found) {
+          return new Response(
+            JSON.stringify({ error: "highlight not found" }),
+            {
+              status: 404,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
       if (url.startsWith("/api/highlights")) {
         return new Response(JSON.stringify(server.globalHighlights), {
           status: 200,
@@ -105,6 +187,42 @@ async function bootMobileApp(server: MockServer) {
       }
 
       const hlMatch = url.match(/^\/api\/articles\/(\d+)\/highlights$/);
+      if (hlMatch && method === "POST") {
+        const id = Number(hlMatch[1]);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        server.lastRequestBody = body;
+        if (server.failCreateHighlight) {
+          return new Response(JSON.stringify({ error: "create failed" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const nextId = server.nextHighlightId ?? 500;
+        server.nextHighlightId = nextId + 1;
+        const art = server.articles[id];
+        const created: MockHighlight = {
+          id: nextId,
+          articleId: id,
+          quote: String(body.quote ?? ""),
+          prefix: String(body.prefix ?? ""),
+          suffix: String(body.suffix ?? ""),
+          textOffset: Number(body.textOffset ?? 0),
+          color: String(body.color ?? "yellow"),
+          note: String(body.note ?? ""),
+          createdAt: "2026-12-20T12:00:00Z",
+          articleTitle: art?.title,
+          feedTitle: art?.feedTitle,
+        };
+        server.articleHighlights[id] = [
+          ...(server.articleHighlights[id] ?? []),
+          created,
+        ];
+        server.globalHighlights = [created, ...server.globalHighlights];
+        return new Response(JSON.stringify(created), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (hlMatch && method === "GET") {
         const id = Number(hlMatch[1]);
         if (server.failHighlightsFor.has(id)) {
@@ -887,5 +1005,290 @@ describe("mobile-web inline highlights and quote jumps", () => {
     expect(hlList.scrollTop).toBe(415);
     // System back should not trigger an extra programmatic window.history.back().
     expect(backSpy.mock.calls.length).toBe(backsBeforePop);
+  });
+
+  it("extracts selection anchor (quote, prefix, suffix, textOffset), clamps/flips floating bar within viewport, and creates highlights via color dot and Note action", async () => {
+    const server = makeServer();
+    server.articles[1].translatedHtml = null;
+    server.articles[1].translatedBlocks = [];
+    server.articleHighlights[1] = [];
+    server.globalHighlights = [];
+    await bootMobileApp(server);
+
+    // Open article 1.
+    document
+      .querySelector<HTMLElement>('#article-list .article-card[data-id="1"]')
+      ?.click();
+    await flushMicrotasks();
+
+    const contentEl = document.querySelector<HTMLElement>(
+      "#reader-article .reader-content",
+    )!;
+    const firstP = contentEl.querySelector("p")!;
+    const textNode = firstP.firstChild as Text;
+    // "First paragraph mentions backpressure briefly."
+    const range = document.createRange();
+    range.setStart(textNode, 25); // "backpressure"
+    range.setEnd(textNode, 37);
+
+    // Mock near-top, near-left rect to verify flip-below + horizontal left clamp.
+    range.getBoundingClientRect = () =>
+      ({
+        top: 20,
+        bottom: 42,
+        left: 4,
+        right: 84,
+        width: 80,
+        height: 22,
+        x: 4,
+        y: 20,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const fakeSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => range,
+      removeAllRanges: vi.fn(),
+      toString: () => "backpressure",
+    };
+    vi.spyOn(window, "getSelection").mockReturnValue(
+      fakeSel as unknown as Selection,
+    );
+
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 390,
+    });
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: 844,
+    });
+
+    document.dispatchEvent(new Event("selectionchange"));
+    vi.advanceTimersByTime(160);
+
+    const bar = document.getElementById("hl-selection-bar")!;
+    expect(bar.classList.contains("hidden")).toBe(false);
+    // Near top (top=20 < topBound), so bar must flip below selection and clamp left >= 12px.
+    expect(bar.getAttribute("data-placement")).toBe("below");
+    expect(Number.parseInt(bar.style.left, 10)).toBeGreaterThanOrEqual(12);
+    expect(Number.parseInt(bar.style.top, 10)).toBeGreaterThanOrEqual(56);
+
+    // Tap the pink color dot to create a pink highlight immediately.
+    const pinkDot = bar.querySelector<HTMLButtonElement>(
+      '.hl-color-dot[data-color="pink"]',
+    )!;
+    pinkDot.click();
+    await flushMicrotasks();
+
+    expect(server.requests).toContain("POST /api/articles/1/highlights");
+    expect(server.lastRequestBody).toMatchObject({
+      quote: "backpressure",
+      prefix: "First paragraph mentions ",
+      suffix: " briefly.Second paragraph says b",
+      textOffset: 25,
+      color: "pink",
+      note: "",
+    });
+    expect(bar.classList.contains("hidden")).toBe(true);
+
+    const createdMark = document.querySelector<HTMLElement>(
+      '#reader-article mark.papr-hl[data-hl-color="pink"]',
+    );
+    expect(createdMark).not.toBeNull();
+    expect(createdMark?.textContent).toBe("backpressure");
+
+    // Now select text in the middle of viewport -> bar places above and "Note" opens edit sheet focused on textarea.
+    const thirdP = contentEl.querySelectorAll("p")[2];
+    const thirdNode = thirdP.firstChild as Text;
+    // "Third paragraph covers graceful degradation."
+    const range2 = document.createRange();
+    range2.setStart(thirdNode, 23);
+    range2.setEnd(thirdNode, 43);
+    range2.getBoundingClientRect = () =>
+      ({
+        top: 320,
+        bottom: 344,
+        left: 340,
+        right: 388,
+        width: 48,
+        height: 24,
+        x: 340,
+        y: 320,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    fakeSel.getRangeAt = () => range2;
+    fakeSel.toString = () => "graceful degradation";
+
+    document.dispatchEvent(new Event("selectionchange"));
+    vi.advanceTimersByTime(160);
+
+    expect(bar.classList.contains("hidden")).toBe(false);
+    expect(bar.getAttribute("data-placement")).toBe("above");
+    // Right-edge selection must be clamped so bar stays inside 390px viewport.
+    expect(Number.parseInt(bar.style.left, 10)).toBeLessThanOrEqual(390 - 120);
+
+    document.getElementById("hl-sel-note-btn")?.click();
+    await flushMicrotasks();
+
+    const sheet = document.getElementById("highlight-note-sheet")!;
+    const textarea = document.getElementById(
+      "hl-note-textarea",
+    ) as HTMLTextAreaElement;
+    expect(sheet.classList.contains("hidden")).toBe(false);
+    expect(textarea).not.toBeNull();
+    expect(document.activeElement).toBe(textarea);
+  });
+
+  it("opens editable sheet for unannotated marks, updates color and note via PATCH, and deletes via confirm sheet", async () => {
+    const server = makeServer();
+    server.articles[1].translatedHtml = null;
+    server.articles[1].translatedBlocks = [];
+    await bootMobileApp(server);
+
+    document
+      .querySelector<HTMLElement>('#article-list .article-card[data-id="1"]')
+      ?.click();
+    await flushMicrotasks();
+
+    // hl2 (id 102) has no note and color blue — tapping it must open editable sheet.
+    const unannotatedMark = document.querySelector<HTMLElement>(
+      '#reader-article mark.papr-hl[data-hl-id="102"]',
+    )!;
+    expect(unannotatedMark).not.toBeNull();
+    expect(unannotatedMark.getAttribute("role")).toBe("button");
+    expect(unannotatedMark.getAttribute("tabindex")).toBe("0");
+    unannotatedMark.click();
+
+    const sheet = document.getElementById("highlight-note-sheet")!;
+    expect(sheet.classList.contains("hidden")).toBe(false);
+
+    // Switch color to purple and write a note.
+    sheet
+      .querySelector<HTMLButtonElement>('[data-sheet-color="purple"]')
+      ?.click();
+    const textarea = document.getElementById(
+      "hl-note-textarea",
+    ) as HTMLTextAreaElement;
+    textarea.value = "Updated mobile note";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    document.getElementById("hl-note-save-btn")?.click();
+    await flushMicrotasks();
+
+    expect(server.requests).toContain("PATCH /api/highlights/102");
+    expect(server.lastRequestBody).toEqual({
+      color: "purple",
+      note: "Updated mobile note",
+    });
+    expect(sheet.classList.contains("hidden")).toBe(true);
+
+    const updatedMark = document.querySelector<HTMLElement>(
+      '#reader-article mark.papr-hl[data-hl-id="102"]',
+    )!;
+    expect(updatedMark.dataset.hlColor).toBe("purple");
+    expect(updatedMark.dataset.note).toBe("1");
+
+    // Re-open and delete via confirm sheet: cancel first, then confirm.
+    updatedMark.click();
+    expect(sheet.classList.contains("hidden")).toBe(false);
+
+    document.getElementById("hl-note-delete-btn")?.click();
+    const confirmSheet = document.getElementById("confirm-sheet")!;
+    expect(confirmSheet.classList.contains("hidden")).toBe(false);
+
+    document.getElementById("confirm-cancel")?.click();
+    await flushMicrotasks();
+    expect(server.requests).not.toContain("DELETE /api/highlights/102");
+    expect(sheet.classList.contains("hidden")).toBe(false);
+
+    document.getElementById("hl-note-delete-btn")?.click();
+    document.getElementById("confirm-ok")?.click();
+    await flushMicrotasks();
+
+    expect(server.requests).toContain("DELETE /api/highlights/102");
+    expect(sheet.classList.contains("hidden")).toBe(true);
+    expect(
+      document.querySelector('#reader-article mark.papr-hl[data-hl-id="102"]'),
+    ).toBeNull();
+  });
+
+  it("supports editing and deleting highlights directly from the Highlights list and keeps state consistent on API failure", async () => {
+    const server = makeServer();
+    server.articles[1].translatedHtml = null;
+    server.articles[1].translatedBlocks = [];
+    await bootMobileApp(server);
+
+    // Open Highlights list.
+    document
+      .querySelector<HTMLButtonElement>('[data-nav="highlights"]')
+      ?.click();
+    await flushMicrotasks();
+
+    // Tap Edit on highlight 102 without jumping into reader.
+    const editBtn = document.querySelector<HTMLButtonElement>(
+      '.highlight-card-btn[data-hl-action="edit"][data-highlight-id="102"]',
+    )!;
+    expect(editBtn).not.toBeNull();
+    editBtn.click();
+
+    expect(
+      document.getElementById("reader-view")?.classList.contains("active"),
+    ).toBe(false);
+    const sheet = document.getElementById("highlight-note-sheet")!;
+    expect(sheet.classList.contains("hidden")).toBe(false);
+
+    // Simulate PATCH failure -> toast shown, sheet stays open, state unchanged.
+    server.failPatchHighlight = true;
+    const textarea = document.getElementById(
+      "hl-note-textarea",
+    ) as HTMLTextAreaElement;
+    textarea.value = "Draft that fails";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("hl-note-save-btn")?.click();
+    await flushMicrotasks();
+
+    expect(sheet.classList.contains("hidden")).toBe(false);
+    expect(document.getElementById("toast")?.classList.contains("hidden")).toBe(
+      false,
+    );
+
+    // Succeed PATCH -> updates list card note & color.
+    server.failPatchHighlight = false;
+    sheet
+      .querySelector<HTMLButtonElement>('[data-sheet-color="yellow"]')
+      ?.click();
+    textarea.value = "List-edited note";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("hl-note-save-btn")?.click();
+    await flushMicrotasks();
+
+    expect(sheet.classList.contains("hidden")).toBe(true);
+    const card102 = document.querySelector<HTMLElement>(
+      '.highlight-card[data-highlight-id="102"]',
+    )!;
+    expect(card102.querySelector(".highlight-note")?.textContent).toBe(
+      "List-edited note",
+    );
+    expect(
+      card102.querySelector(".highlight-quote")?.getAttribute("data-color"),
+    ).toBe("yellow");
+
+    // Delete highlight 101 directly from the list.
+    const delBtn = document.querySelector<HTMLButtonElement>(
+      '.highlight-card-btn[data-hl-action="delete"][data-highlight-id="101"]',
+    )!;
+    delBtn.click();
+    document.getElementById("confirm-ok")?.click();
+    await flushMicrotasks();
+
+    expect(server.requests).toContain("DELETE /api/highlights/101");
+    expect(
+      document.querySelector('.highlight-card[data-highlight-id="101"]'),
+    ).toBeNull();
+    expect(
+      document.querySelectorAll("#highlights-list .highlight-card").length,
+    ).toBe(2);
   });
 });
