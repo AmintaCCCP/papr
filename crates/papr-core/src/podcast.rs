@@ -144,11 +144,6 @@ pub struct ApplePodcastLookup {
     pub xiaoyuzhou_page_url: Option<String>,
 }
 
-/// Parse the `feedUrl` from an iTunes Lookup API JSON response.
-pub fn parse_itunes_lookup_feed_url(json: &str) -> Option<String> {
-    parse_itunes_lookup_target(json).and_then(|t| t.feed_url)
-}
-
 /// Parse both the RSS `feedUrl` and any Xiaoyuzhou podcast page fallback from
 /// an iTunes Lookup API JSON response (`entity=podcast` or `entity=podcastEpisode`).
 pub fn parse_itunes_lookup_target(json: &str) -> Option<ApplePodcastLookup> {
@@ -259,20 +254,6 @@ pub async fn resolve_apple_podcasts_target(
     }
 
     Err(AppError::code("podcastFeedNotFound"))
-}
-
-/// Resolve an Apple Podcasts show ID to its RSS `feedUrl` via iTunes Lookup API,
-/// trying the requested country first and falling back across major storefronts.
-pub async fn resolve_apple_podcasts_feed(
-    client: &Client,
-    id: &str,
-    country: Option<&str>,
-) -> AppResult<String> {
-    let target = resolve_apple_podcasts_target(client, id, country).await?;
-    target
-        .feed_url
-        .or(target.xiaoyuzhou_page_url)
-        .ok_or_else(|| AppError::code("podcastFeedNotFound"))
 }
 
 // ─────────────────────────── Ximalaya (喜马拉雅) ───────────────────────────
@@ -1696,7 +1677,9 @@ mod tests {
     fn parses_itunes_lookup_and_search_payloads() {
         let lookup = r#"{"resultCount":1,"results":[{"feedUrl":"https://atp.fm/rss"}]}"#;
         assert_eq!(
-            parse_itunes_lookup_feed_url(lookup).as_deref(),
+            parse_itunes_lookup_target(lookup)
+                .and_then(|t| t.feed_url)
+                .as_deref(),
             Some("https://atp.fm/rss")
         );
 

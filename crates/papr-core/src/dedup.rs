@@ -725,16 +725,6 @@ const LATIN_STOPWORDS: &[&str] = &[
     "via", "per", "two", "three", "four", "five", "one", "million", "billion", "percent",
 ];
 
-fn is_cjk_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x3040..=0x30FF // Hiragana & Katakana
-            | 0x3400..=0x4DBF // CJK Ext A
-            | 0x4E00..=0x9FFF // CJK Unified Ideographs
-            | 0xAC00..=0xD7AF // Hangul Syllables
-    )
-}
-
 fn parse_candidate_timestamp(c: &DedupCandidateRow) -> Option<i64> {
     if let Some(raw) = c.published_at.as_deref() {
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
@@ -814,7 +804,7 @@ fn extract_lexical_tokens(text: &str) -> LexicalTokens {
     // 2. Extract CJK character bigrams from text.
     let mut prev_cjk: Option<char> = None;
     for ch in text.chars() {
-        if is_cjk_char(ch) {
+        if crate::search::is_cjk_char(ch) {
             has_cjk = true;
             if let Some(prev) = prev_cjk {
                 let mut bg = String::with_capacity(8);
@@ -4723,5 +4713,11 @@ mod tests {
         assert!(mixed.cjk_bigrams.contains("工智"));
         assert!(mixed.cjk_bigrams.contains("智能"));
         assert_eq!(mixed.cjk_bigrams.len(), 3);
+
+        // CJK Compatibility Ideographs (0xF900..=0xFAFF) are recognized via search::is_cjk_char.
+        let compat = extract_lexical_tokens("\u{F900}\u{FAFF}");
+        assert!(compat.has_cjk);
+        assert!(compat.cjk_bigrams.contains("\u{F900}\u{FAFF}"));
+        assert_eq!(compat.cjk_bigrams.len(), 1);
     }
 }

@@ -12,6 +12,7 @@
 #![recursion_limit = "512"]
 pub mod agent_helpers;
 pub mod ai;
+pub(crate) mod asset_download;
 pub mod briefing_audio;
 pub mod bun_runtime;
 pub mod cloud_sync;

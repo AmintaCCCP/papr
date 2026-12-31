@@ -21,7 +21,6 @@ use crate::briefing_audio::{
 };
 use crate::db;
 use crate::error::{AppError, AppResult};
-use flate2::read::GzDecoder;
 use reqwest::Client;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -29,12 +28,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use tar::Archive;
 use tokio::io::AsyncWriteExt;
 
 /// Hugging Face repository for NeuTTS Mini 1 CPU GGUF weights (gated).
@@ -856,33 +854,22 @@ const LOCAL_TTS_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// - Honors Papr's `net_proxy` setting (`"system"`, `"none"`, or proxy URL) with
 ///   NO SSRF / loopback / LAN host restrictions so custom mirrors work freely.
 pub fn build_local_tts_download_client(proxy: &str) -> Client {
-    let mut builder = Client::builder()
-        .use_rustls_tls()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .no_gzip()
-        .no_brotli()
-        .connect_timeout(LOCAL_TTS_DOWNLOAD_CONNECT_TIMEOUT);
-    match proxy {
-        "system" | "" => {}
-        "none" => builder = builder.no_proxy(),
-        custom => {
-            if let Ok(p) = reqwest::Proxy::all(custom) {
-                builder = builder.proxy(p);
-            }
-        }
-    }
-    builder
-        .build()
-        .expect("failed to build local TTS download client")
+    crate::asset_download::build_download_client(
+        proxy,
+        reqwest::redirect::Policy::limited(10),
+        LOCAL_TTS_DOWNLOAD_CONNECT_TIMEOUT,
+        "local TTS download client",
+    )
 }
 
 /// Build the dedicated local TTS download client using the persisted `net_proxy` setting.
 pub fn build_local_tts_download_client_from_settings(conn: &Connection) -> Client {
-    let proxy = db::get_setting(conn, "net_proxy")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "system".to_string());
-    build_local_tts_download_client(&proxy)
+    crate::asset_download::build_download_client_from_settings(
+        conn,
+        reqwest::redirect::Policy::limited(10),
+        LOCAL_TTS_DOWNLOAD_CONNECT_TIMEOUT,
+        "local TTS download client",
+    )
 }
 
 /// Sentinel error text returned when a local TTS download is cancelled.
@@ -998,115 +985,6 @@ where
     Ok(())
 }
 
-fn sanitize_archive_rel_path(raw: &Path) -> Option<PathBuf> {
-    let mut clean = PathBuf::new();
-    for comp in raw.components() {
-        match comp {
-            Component::Normal(part) => clean.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
-}
-
-fn strip_single_top_dir(rel: &Path) -> PathBuf {
-    let mut comps = rel.components();
-    let first = comps.next();
-    let rest: PathBuf = comps.collect();
-    if let Some(Component::Normal(top)) = first {
-        if top.to_string_lossy().starts_with("neutts-") && !rest.as_os_str().is_empty() {
-            return rest;
-        }
-    }
-    rel.to_path_buf()
-}
-
-fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> AppResult<()> {
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| AppError::other(format!("create extract dir: {e}")))?;
-    let file = std::fs::File::open(archive_path)
-        .map_err(|e| AppError::other(format!("open archive: {e}")))?;
-    let gz = GzDecoder::new(file);
-    let mut archive = Archive::new(gz);
-    for entry_res in archive
-        .entries()
-        .map_err(|e| AppError::other(format!("read tar entries: {e}")))?
-    {
-        let mut entry = entry_res.map_err(|e| AppError::other(format!("read tar entry: {e}")))?;
-        let raw_path = entry
-            .path()
-            .map_err(|e| AppError::other(format!("read tar entry path: {e}")))?;
-        let Some(clean) = sanitize_archive_rel_path(&raw_path) else {
-            continue;
-        };
-        let stripped = strip_single_top_dir(&clean);
-        let out_path = dest_dir.join(stripped);
-        if entry.header().entry_type().is_dir() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| AppError::other(format!("mkdir {}: {e}", out_path.display())))?;
-        } else if entry.header().entry_type().is_file() {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| AppError::other(format!("mkdir {}: {e}", parent.display())))?;
-            }
-            let mut out_file = std::fs::File::create(&out_path)
-                .map_err(|e| AppError::other(format!("create {}: {e}", out_path.display())))?;
-            std::io::copy(&mut entry, &mut out_file)
-                .map_err(|e| AppError::other(format!("extract {}: {e}", out_path.display())))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(mode) = entry.header().mode() {
-                    let _ =
-                        std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn extract_zip(archive_path: &Path, dest_dir: &Path) -> AppResult<()> {
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| AppError::other(format!("create extract dir: {e}")))?;
-    let file = std::fs::File::open(archive_path)
-        .map_err(|e| AppError::other(format!("open zip archive: {e}")))?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| AppError::other(format!("parse zip archive: {e}")))?;
-    for i in 0..zip.len() {
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|e| AppError::other(format!("read zip entry: {e}")))?;
-        let Some(enclosed) = entry.enclosed_name() else {
-            continue;
-        };
-        let Some(clean) = sanitize_archive_rel_path(&enclosed) else {
-            continue;
-        };
-        let stripped = strip_single_top_dir(&clean);
-        let out_path = dest_dir.join(stripped);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| AppError::other(format!("mkdir {}: {e}", out_path.display())))?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| AppError::other(format!("mkdir {}: {e}", parent.display())))?;
-            }
-            let mut out_file = std::fs::File::create(&out_path)
-                .map_err(|e| AppError::other(format!("create {}: {e}", out_path.display())))?;
-            std::io::copy(&mut entry, &mut out_file)
-                .map_err(|e| AppError::other(format!("extract {}: {e}", out_path.display())))?;
-        }
-    }
-    Ok(())
-}
-
 /// Download and install the prebuilt zero-telemetry NeuTTS sidecar runtime
 /// (`neutts` CLI + `libneutts` + `neutts-data` + 22 `.mtv` voices).
 pub async fn download_local_tts_runtime<F>(
@@ -1169,9 +1047,9 @@ Publish the '{NEUTTS_SIDECAR_TAG}' sidecar release via the 'Build NeuTTS Sidecar
 
     on_progress("extracting", 0.95, 0, 0);
     let extract_res = if archive_name.ends_with(".zip") {
-        extract_zip(&archive_path, &runtime_dir)
+        crate::asset_download::extract_zip_safely(&archive_path, &runtime_dir, Some("neutts-"))
     } else {
-        extract_tar_gz(&archive_path, &runtime_dir)
+        crate::asset_download::extract_tar_gz_safely(&archive_path, &runtime_dir, Some("neutts-"))
     };
     let _ = std::fs::remove_file(&archive_path);
     extract_res?;
@@ -1280,7 +1158,7 @@ pub fn extract_ja_dict_sha256_entries(sums_content: &str) -> Vec<(String, PathBu
         .into_iter()
         .filter(|(rel, _)| rel.starts_with("japanese/"))
         .filter_map(|(rel, hash)| {
-            let clean = sanitize_archive_rel_path(Path::new(&rel))?;
+            let clean = crate::asset_download::sanitize_archive_rel_path(Path::new(&rel))?;
             if clean.starts_with("japanese") && clean.components().count() >= 2 {
                 Some((rel, clean, hash))
             } else {
