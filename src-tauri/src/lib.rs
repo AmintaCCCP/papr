@@ -788,7 +788,6 @@ pub fn run() {
             wiki_commands::wiki_scan_vault,
             wiki_commands::wiki_list_drafts,
             wiki_commands::wiki_save_draft,
-            wiki_commands::wiki_delete_draft,
             wiki_commands::wiki_compile_highlights,
             wiki_commands::wiki_preview_merge,
             wiki_commands::wiki_approve_batch,

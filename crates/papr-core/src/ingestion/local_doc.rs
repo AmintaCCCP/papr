@@ -65,17 +65,6 @@ pub struct ParsedLocalDoc {
     pub is_scanned_pdf: bool,
 }
 
-/// Check whether a file path has one of the supported local document extensions.
-pub fn is_supported_local_doc_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            let lower = e.to_ascii_lowercase();
-            SUPPORTED_LOCAL_DOC_EXTENSIONS.contains(&lower.as_str())
-        })
-        .unwrap_or(false)
-}
-
 /// Parse a local document from disk using [`DEFAULT_MAX_LOCAL_DOC_BYTES`].
 pub fn parse_local_document(path: &Path) -> AppResult<ParsedLocalDoc> {
     parse_local_document_with_limit(path, DEFAULT_MAX_LOCAL_DOC_BYTES)

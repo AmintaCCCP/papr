@@ -66,8 +66,6 @@ pub const FEED_THROTTLE_MS: u64 = 4_500;
 /// Pause between note-detail fetches inside one refresh cycle (±50% jitter,
 /// yielding ~1.75s–5.25s between note detail pages).
 pub const DETAIL_THROTTLE_MS: u64 = 3_500;
-/// Default per-refresh cap on note-detail fetches when detail fetching is enabled.
-pub const MAX_DETAILS_PER_REFRESH: usize = super::DEFAULT_XHS_MAX_DETAILS_PER_REFRESH;
 /// Sentinel prefix printed by the Patchright fetch script before its JSON payload.
 const BROWSER_RESULT_PREFIX: &str = "__PAPR_XHS_RESULT__:";
 /// Whole-request budget for a single Patchright page load.

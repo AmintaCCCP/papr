@@ -11,7 +11,7 @@ import type {
 import Icon from "./Icon";
 import "./BriefingChannelsPanel.css";
 
-export const IM_CHANNEL_KINDS: readonly ImChannelKind[] = [
+const IM_CHANNEL_KINDS: readonly ImChannelKind[] = [
   "telegram",
   "feishu",
   "dingtalk",

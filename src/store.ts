@@ -630,8 +630,6 @@ interface UiState {
   returnToPreviousArticle: () => void;
   /** Consume the booked scroll restore (the reader applies it once). */
   consumeRestoreScrollTop: () => void;
-  /** Drop the whole back stack (also resets any pending scroll restore). */
-  clearReaderBackStack: () => void;
   /** Drop back-stack entries (and any booked restore) pointing at articles
    *  that no longer exist — e.g. digests removed by an undo merge — so a
    *  later "back" can never open a deleted article. */
@@ -1209,8 +1207,6 @@ export const useUi = create<UiState>((set, get) => ({
     });
   },
   consumeRestoreScrollTop: () => set({ pendingRestoreScrollTop: null }),
-  clearReaderBackStack: () =>
-    set({ readerBackStack: [], pendingRestoreScrollTop: null }),
   removeBackStackEntries: (articleIds) =>
     set((s) => {
       const gone = (id: number) => articleIds.includes(id);

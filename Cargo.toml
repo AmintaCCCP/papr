@@ -71,6 +71,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
+sha2 = "0.10"
 # In-process lightweight multilingual podcast ASR (vendored in vendor/tinyasr;
 # see vendor/tinyasr/VENDOR.md for upstream provenance and license details).
 tinyasr = { path = "vendor/tinyasr" }

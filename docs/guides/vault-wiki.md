@@ -83,7 +83,7 @@ Vault Wiki 在目标根目录下采用完全可预测、人类可读的纯文件
 
 ---
 
-## 4. 8 个 Tauri IPC 命令速查表与前端审批交互
+## 4. 7 个 Tauri IPC 命令速查表与前端审批交互
 
 ### 4.1 Tauri IPC 命令表（`src-tauri/src/wiki_commands.rs`、`src-tauri/src/lib.rs`）
 
@@ -93,7 +93,6 @@ Vault Wiki 在目标根目录下采用完全可预测、人类可读的纯文件
 | **`wiki_scan_vault`** | `vault_path: String` | `Vec<WikiExistingPage>` | 扫描 `<vault>/wiki/**/*.md` 既有页面清单，为域建议与合并检测提供上下文 |
 | **`wiki_list_drafts`** | `vault_path: String` | `Vec<WikiDraftBatch>` | 读取 `<vault>/.drafts/*.json` 中所有未审批草稿批次，支持中断恢复 |
 | **`wiki_save_draft`** | `vault_path: String`, `batch: WikiDraftBatch` | `WikiDraftBatch` | 将用户在审批弹窗中编辑后的草稿批次保存/更新至 `<vault>/.drafts/<batch_id>.json` |
-| **`wiki_delete_draft`** | `vault_path: String`, `batch_id: String` | `()` | 删除指定的未审批草稿批次文件 |
 | **`wiki_compile_highlights`** | `vault_path: String`, `highlights: Vec<WikiSourceHighlight>`, `bypass_budget_once?: bool` | `WikiDraftBatch` | 经 `AiTaskKind::CompileNote` 编译选中划线为结构化草稿、执行逐字引文校验、检测既有合并候选并持久化至 `.drafts/`，同时记录 AI 用量 |
 | **`wiki_preview_merge`** | `vault_path: String`, `draft: WikiDraftPage` | `WikiMergePreview` | 渲染单个草稿的最终 Markdown 内容，并生成相对于既有页面（如有）的覆盖/合并 Diff 摘要 |
 | **`wiki_approve_batch`** | `vault_path: String`, `batch: WikiDraftBatch` | `WikiWriteResult` | 审批并原子写入批次中所有勾选保留的草稿，在覆盖既有文件前写入 `.drafts/.backups/`，并重建 `index.md` 与 `meta/sources.json` |

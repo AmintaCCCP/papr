@@ -8,7 +8,7 @@ import type {
 const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 /** Mirrors `papr_core::wiki_compile::sanitize_segment` without pulling in React/DOM modules. */
-function slugifySegment(raw: string, fallback = "untitled"): string {
+export function slugifyWikiTitle(raw: string, fallback = "untitled"): string {
   let out = "";
   let charCount = 0;
   let prevDash = false;
@@ -104,7 +104,7 @@ function makeUniqueSlugAndId(
   drafts: WikiDraftPage[],
   baseTitle: string,
 ): { id: string; slug: string } {
-  const baseSlug = slugifySegment(baseTitle, "untitled");
+  const baseSlug = slugifyWikiTitle(baseTitle, "untitled");
   const usedSlugs = new Set(drafts.map((d) => d.slug));
   const usedIds = new Set(drafts.map((d) => d.id));
 
@@ -244,7 +244,7 @@ export function moveQuoteToExistingPage(
 
   const usedIds = new Set(batch.drafts.map((d) => d.id));
   let idIdx = batch.drafts.length + 1;
-  const baseSlug = slugifySegment(page.slug || page.title, "untitled");
+  const baseSlug = slugifyWikiTitle(page.slug || page.title, "untitled");
   let newId = `d${idIdx}-${baseSlug}`;
   while (usedIds.has(newId)) {
     idIdx += 1;

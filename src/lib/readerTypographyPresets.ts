@@ -1,6 +1,6 @@
 import { READER_BOUNDS, type ReaderAlign, type ReaderFont } from "../store";
 
-export const READER_TYPOGRAPHY_PRESETS_STORAGE_KEY =
+const READER_TYPOGRAPHY_PRESETS_STORAGE_KEY =
   "papr:reader-typography-presets:v1";
 
 export const MAX_CUSTOM_TYPOGRAPHY_PRESETS = 5;

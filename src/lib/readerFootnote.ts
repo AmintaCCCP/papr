@@ -40,7 +40,7 @@ function isHeadingElement(el: Element | null): boolean {
 }
 
 /** Resolve an in-page hash target within the article body root. */
-export function findFootnoteTarget(
+function findFootnoteTarget(
   hash: string,
   root: ParentNode,
 ): HTMLElement | null {

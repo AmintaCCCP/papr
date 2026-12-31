@@ -70,7 +70,7 @@ export function setLanguage(lang: Language): void {
   persistToBackend(lang);
 }
 
-export const startupLang = detectLanguage();
+const startupLang = detectLanguage();
 
 export const i18nReady = i18n
   .use(localeBackend)

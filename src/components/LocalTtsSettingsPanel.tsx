@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
+import { formatBytes } from "../lib/formatBytes";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import {
   cancelLocalTtsDownload,
@@ -52,13 +53,6 @@ const DEFAULT_CONFIG: LocalTtsConfig = {
   hfEndpoint: "",
   customModelDir: "",
 };
-
-function formatBytes(n: number): string {
-  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(2)} GB`;
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(0)} KB`;
-  return `${n} B`;
-}
 
 export default function LocalTtsSettingsPanel({
   onToast,
