@@ -234,7 +234,7 @@ export default function TinyAsrSettingsPanel({
               <span>{pack.localFile}</span>
               <span>
                 {pack.installed
-                  ? formatBytes(pack.sizeBytes)
+                  ? formatBytes(pack.sizeBytes, { decimals: { KB: 1 } })
                   : `~${pack.expectedSizeMb} MB`}
               </span>
               {pack.languages.length > 0 && (
@@ -283,7 +283,7 @@ export default function TinyAsrSettingsPanel({
               <span>{copy.packDownloading}</span>
               <span>
                 {dl.doneBytes != null && dl.totalBytes != null
-                  ? `${formatBytes(dl.doneBytes)} / ${formatBytes(dl.totalBytes)} · ${dl.pct}%`
+                  ? `${formatBytes(dl.doneBytes, { decimals: { KB: 1 } })} / ${formatBytes(dl.totalBytes, { decimals: { KB: 1 } })} · ${dl.pct}%`
                   : `${dl.pct}%`}
               </span>
             </div>
@@ -387,7 +387,11 @@ export default function TinyAsrSettingsPanel({
           <div className="tinyasr-storage-bar">
             <span>
               {copy.totalStorageLabel}:{" "}
-              <strong>{formatBytes(status?.totalSizeBytes ?? 0)}</strong>
+              <strong>
+                {formatBytes(status?.totalSizeBytes ?? 0, {
+                  decimals: { KB: 1 },
+                })}
+              </strong>
             </span>
           </div>
 
