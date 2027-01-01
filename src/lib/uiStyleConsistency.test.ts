@@ -412,4 +412,16 @@ describe("UI style consistency & list selection symmetry", () => {
     const aiDocked = getRuleBody(".ai-chat--docked", stylesCss);
     expect(aiDocked).toMatch(/z-index:\s*10/);
   });
+
+  it("keeps the reader .tr-toggle translation bar on a single horizontal line without wrapping", () => {
+    const trToggle = getRuleBody(".tr-toggle", stylesCss);
+    expect(trToggle).toMatch(/display:\s*flex/);
+    expect(trToggle).toMatch(/flex-wrap:\s*nowrap/);
+    const trSeg = getRuleBody(".tr-seg", stylesCss);
+    expect(trSeg).toMatch(/flex-shrink:\s*0/);
+    expect(trSeg).toMatch(/white-space:\s*nowrap/);
+    const trSel = getRuleBody(".tr-toggle .tr-sel", stylesCss);
+    expect(trSel).toMatch(/min-width:\s*0/);
+    expect(trSel).toMatch(/white-space:\s*nowrap/);
+  });
 });

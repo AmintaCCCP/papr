@@ -116,7 +116,7 @@
   --radius-md: 8px;
   --radius-lg: 12px;
   --radius-xl: 14px;
-  --radius-app-icon: 9px;
+  --radius-app-icon: 10px;
   --radius-pill: 999px;
   --seg-bg: var(--panel);
   --seg-active-bg: var(--panel-2);
@@ -2375,13 +2375,19 @@ button.art:focus-visible {
 }
 
 /* Inline original / bilingual / translation toggle, shown above the body once a
-   translation exists or is streaming in. */
+   translation exists or is streaming in. Keep all controls on a single
+   horizontally aligned line (never wrapping onto a second row). */
 .tr-toggle {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
+  flex-wrap: nowrap;
+  gap: 8px;
   margin: 0 0 1.1em;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tr-toggle::-webkit-scrollbar {
+  display: none;
 }
 .tr-seg {
   display: inline-flex;
@@ -2391,6 +2397,8 @@ button.art:focus-visible {
   background: var(--seg-bg);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .tr-seg button {
   border: 0;
@@ -2402,6 +2410,7 @@ button.art:focus-visible {
   padding: 3px 10px;
   border-radius: var(--radius-sm);
   white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition:
     background 0.12s,
@@ -2430,6 +2439,8 @@ button.art:focus-visible {
   font-weight: 500;
   color: var(--muted);
   padding: 4px 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition:
     background 0.12s,
@@ -2486,10 +2497,29 @@ button.art:focus-visible {
   margin: 0.55em 0 0;
 }
 /* Inline engine / language switchers sitting next to the original/translation
-   toggle — slightly more compact than a settings select. */
+   toggle — slightly more compact than a settings select so the entire bar stays
+   on a single horizontal row even in narrow 4-column layouts. */
 .tr-toggle .tr-sel {
   font-size: 12px;
-  padding: 3px 26px 3px 9px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 3px 22px 3px 8px;
+  background-position:
+    calc(100% - 11px) 50%,
+    calc(100% - 7px) 50%;
+  flex-shrink: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 1400px) {
+  .window.with-ai-chat .tr-toggle {
+    gap: 6px;
+  }
+  .window.with-ai-chat .tr-seg button {
+    padding: 3px 7px;
+  }
 }
 .tr-progress {
   font-size: 12px;
@@ -6153,8 +6183,8 @@ button.art:focus-visible {
 }
 .s-service .logo {
   position: relative;
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   padding: 0;
   border-radius: var(--radius-app-icon);
   display: inline-flex;
@@ -6173,21 +6203,24 @@ button.art:focus-visible {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 12%, transparent);
   pointer-events: none;
 }
 .s-service .logo > svg {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   display: block;
   flex-shrink: 0;
 }
 .s-service .logo.logo--brand {
   background: transparent;
 }
+.s-service .logo.logo--brand > img,
 .s-service .logo.logo--brand > svg {
   width: 100%;
   height: 100%;
+  display: block;
+  object-fit: cover;
 }
 .s-service .logo > .integ-icon-img {
   width: 100%;

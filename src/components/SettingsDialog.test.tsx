@@ -1526,29 +1526,31 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     expect(container.querySelectorAll(".s-service--muted")).toHaveLength(0);
   });
 
-  it("renders unified 34px App Store BrandLogo icons across Parsers, Integrations, and Sync", async () => {
+  it("renders unified 40px official BrandLogo images across Parsers, Integrations, and Sync", async () => {
     const parsersRender = renderDialog("parsers");
     await waitFor(() => {
-      const logos = parsersRender.container.querySelectorAll(
-        ".s-service .logo.logo--brand svg[data-brand]",
+      const logos = parsersRender.container.querySelectorAll<HTMLImageElement>(
+        ".s-service .logo.logo--brand img.brand-logo-img[data-brand]",
       );
       expect(logos.length).toBeGreaterThanOrEqual(5);
-      for (const svg of logos) {
-        expect(svg.getAttribute("width")).toBe("34");
-        expect(svg.getAttribute("height")).toBe("34");
+      for (const img of logos) {
+        expect(img.getAttribute("width")).toBe("40");
+        expect(img.getAttribute("height")).toBe("40");
+        expect(img.getAttribute("src")).toBeTruthy();
       }
     });
     parsersRender.unmount();
 
     const integRender = renderDialog("integrations");
     await waitFor(() => {
-      const logos = integRender.container.querySelectorAll(
-        ".s-service .logo.logo--brand svg[data-brand]",
+      const logos = integRender.container.querySelectorAll<HTMLImageElement>(
+        ".s-service .logo.logo--brand img.brand-logo-img[data-brand]",
       );
       expect(logos.length).toBe(11);
-      for (const svg of logos) {
-        expect(svg.getAttribute("width")).toBe("34");
-        expect(svg.getAttribute("height")).toBe("34");
+      for (const img of logos) {
+        expect(img.getAttribute("width")).toBe("40");
+        expect(img.getAttribute("height")).toBe("40");
+        expect(img.getAttribute("src")).toBeTruthy();
       }
     });
     integRender.unmount();
@@ -1560,12 +1562,13 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     } as never);
     const syncRender = renderDialog("sync");
     await waitFor(() => {
-      const brandSvg = syncRender.container.querySelector(
-        '.s-service .logo.logo--brand svg[data-brand="miniflux"]',
+      const brandImg = syncRender.container.querySelector<HTMLImageElement>(
+        '.s-service .logo.logo--brand img.brand-logo-img[data-brand="miniflux"]',
       );
-      expect(brandSvg).toBeTruthy();
-      expect(brandSvg?.getAttribute("width")).toBe("34");
-      expect(brandSvg?.getAttribute("height")).toBe("34");
+      expect(brandImg).toBeTruthy();
+      expect(brandImg?.getAttribute("width")).toBe("40");
+      expect(brandImg?.getAttribute("height")).toBe("40");
+      expect(brandImg?.getAttribute("src")).toBeTruthy();
     });
   });
 

@@ -4896,7 +4896,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                   brand={
                     connectedProvider === "miniflux" ? "miniflux" : "freshrss"
                   }
-                  size={34}
+                  size={40}
                 />
               </div>
               <div className="info">
@@ -5537,7 +5537,7 @@ function BuiltinCard({
           </div>
         ) : (
           <div className="logo logo--brand">
-            <BrandLogo brand={idKey} size={34} />
+            <BrandLogo brand={idKey} size={40} />
           </div>
         )}
         <div className="info">
@@ -6596,7 +6596,7 @@ function ParsersSection({
         <div className="integ-card">
           <div className="s-service">
             <div className="logo logo--brand">
-              <BrandLogo brand="rsshub" size={34} />
+              <BrandLogo brand="rsshub" size={40} />
             </div>
             <div className="info">
               <div className="title">{t("settings.rsshub.entryTitle")}</div>
@@ -6629,7 +6629,7 @@ function ParsersSection({
         <div className="integ-card">
           <div className="s-service">
             <div className="logo logo--brand">
-              <BrandLogo brand="youtube" size={34} />
+              <BrandLogo brand="youtube" size={40} />
             </div>
             <div className="info">
               <div className="title">
@@ -6796,7 +6796,7 @@ function ParserCard({
     <div className="integ-card">
       <div className="s-service">
         <div className="logo logo--brand">
-          <BrandLogo brand={idKey} size={34} />
+          <BrandLogo brand={idKey} size={40} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
