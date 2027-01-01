@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import type {
   RssFeedActivitySummary,
@@ -31,8 +32,12 @@ export interface FeedQuickPreviewPopoverProps {
   maxItems?: number;
   /** Whether the user is already subscribed to this feed. */
   isSubscribed: boolean;
+  /** Current subscribed feed URLs, checked against the resolved feed URL. */
+  subscribedUrls?: ReadonlySet<string>;
   /** Whether a subscribe mutation is currently running for this feed. */
   isSubscribing?: boolean;
+  /** Whether another subscribe mutation is already running. */
+  subscribeDisabled?: boolean;
   /** Called when the user clicks "Subscribe" in the footer. */
   onSubscribe: (feedUrl: string) => void;
   /** Called when the popover is dismissed via close button, backdrop, or Escape. */
@@ -140,12 +145,16 @@ export default function FeedQuickPreviewPopover({
   initialFaviconUrl,
   maxItems = 5,
   isSubscribed,
+  subscribedUrls,
   isSubscribing = false,
+  subscribeDisabled = false,
   onSubscribe,
   onClose,
 }: FeedQuickPreviewPopoverProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language.toLowerCase().startsWith("zh");
+  const popoverRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(popoverRef);
   const backdropProps = useBackdropClose(onClose);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -175,7 +184,10 @@ export default function FeedQuickPreviewPopover({
     [data],
   );
 
-  const subscribeLabel = isSubscribed
+  const effectiveSubscribed =
+    isSubscribed || (subscribedUrls?.has(resolvedFeedUrl) ?? false);
+
+  const subscribeLabel = effectiveSubscribed
     ? t("explore.subscribed")
     : isSubscribing
       ? t("explore.adding")
@@ -193,6 +205,7 @@ export default function FeedQuickPreviewPopover({
     >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: inner dialog stops propagation to backdrop */}
       <div
+        ref={popoverRef}
         className="feed-quick-preview-popover"
         role="dialog"
         aria-modal="true"
@@ -300,11 +313,13 @@ export default function FeedQuickPreviewPopover({
           </button>
           <button
             type="button"
-            className={`s-btn${isSubscribed ? "" : " primary"}`}
-            disabled={isSubscribed || isSubscribing}
-            onClick={() => onSubscribe(resolvedFeedUrl)}
+            className={`s-btn${effectiveSubscribed ? "" : " primary"}`}
+            disabled={effectiveSubscribed || isSubscribing || subscribeDisabled}
+            onClick={() => {
+              if (!effectiveSubscribed) onSubscribe(resolvedFeedUrl);
+            }}
           >
-            <Icon name={isSubscribed ? "check" : "plus"} size={12} />
+            <Icon name={effectiveSubscribed ? "check" : "plus"} size={12} />
             {subscribeLabel}
           </button>
         </div>

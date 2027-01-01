@@ -14,7 +14,6 @@ import type {
   CustomScriptConfig,
   CustomScriptPreviewResponse,
   DiscoveryResult,
-  Feed,
   FoloListPreview,
   HtmlPreviewResponse,
   HtmlSelectorRecipe,
@@ -102,10 +101,10 @@ export default function AddFeedDialog({
     siteUrl?: string | null;
   } | null>(null);
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
-  const cachedFeeds = qc.getQueryData<Feed[]>(["feeds"]);
+  const feedsQuery = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
   const subscribedUrls = useMemo(
-    () => new Set((cachedFeeds ?? []).map((f) => f.feedUrl)),
-    [cachedFeeds],
+    () => new Set((feedsQuery.data ?? []).map((f) => f.feedUrl)),
+    [feedsQuery.data],
   );
   const isZh = i18n.language.toLowerCase().startsWith("zh");
   const previewContentLabel = isZh ? "预览内容" : "Preview";
@@ -2019,7 +2018,11 @@ export default function AddFeedDialog({
             initialTitle={feedPreviewTarget.title}
             initialSiteUrl={feedPreviewTarget.siteUrl}
             isSubscribed={subscribedUrls.has(feedPreviewTarget.feedUrl)}
-            isSubscribing={add.isPending}
+            subscribedUrls={subscribedUrls}
+            isSubscribing={
+              add.isPending && add.variables === feedPreviewTarget.feedUrl
+            }
+            subscribeDisabled={add.isPending}
             onSubscribe={(targetUrl) => add.mutate(targetUrl)}
             onClose={() => setFeedPreviewTarget(null)}
           />

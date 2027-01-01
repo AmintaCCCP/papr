@@ -72,6 +72,19 @@ pub fn normalize_preview_url(raw: &str) -> AppResult<String> {
     }
     let candidate = if trimmed.contains("://") {
         trimmed.to_string()
+    } else if let Some(colon) = trimmed.split('/').next().unwrap_or(trimmed).find(':') {
+        let host = &trimmed[..colon];
+        let after = &trimmed[colon + 1..];
+        let port = after.split('/').next().unwrap_or(after);
+        let is_host_port =
+            !host.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+        if is_host_port {
+            format!("https://{trimmed}")
+        } else {
+            // Explicit non-http scheme such as `mailto:` or `file:` — let the
+            // URL parser reject it below instead of turning it into a host.
+            trimmed.to_string()
+        }
     } else {
         format!("https://{trimmed}")
     };
@@ -181,13 +194,17 @@ fn resolve_favicon_url(
     site_url: Option<&str>,
     feed_url: &str,
 ) -> Option<String> {
+    let base = site_url.or(Some(feed_url)).and_then(|s| Url::parse(s).ok());
     if let Some(icon) = parsed_icon.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(icon.to_string());
+        let resolved = match Url::parse(icon) {
+            Ok(u) => Some(u),
+            Err(_) => base.as_ref().and_then(|b| b.join(icon).ok()),
+        };
+        if let Some(u) = resolved.filter(|u| matches!(u.scheme(), "http" | "https")) {
+            return Some(u.to_string());
+        }
     }
-    site_url
-        .or(Some(feed_url))
-        .and_then(|s| Url::parse(s).ok())
-        .and_then(|u| u.host_str().map(String::from))
+    base.and_then(|u| u.host_str().map(String::from))
         .map(|h| format!("https://www.google.com/s2/favicons?domain={h}&sz=64"))
 }
 
@@ -215,13 +232,32 @@ pub async fn preview_rss_feed(
         (final_url, bytes)
     } else {
         let html = fetch::decode_html(&bytes, ct.as_deref());
-        let candidates = parse::discover_feeds(&html, &final_url);
-        let candidate = candidates
+        let candidates: Vec<String> = parse::discover_feeds(&html, &final_url)
             .into_iter()
-            .next()
-            .ok_or_else(|| AppError::code("noFeedFound"))?;
-        let (fb, _, resolved_url) = fetch::get(&client, &candidate).await?;
-        (resolved_url, fb)
+            .filter(|c| {
+                Url::parse(c)
+                    .map(|u| matches!(u.scheme(), "http" | "https"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Err(AppError::code("noFeedFound"));
+        }
+        let mut discovered: Option<(String, Vec<u8>)> = None;
+        let mut last_error: Option<AppError> = None;
+        for candidate in candidates {
+            match fetch::get(&client, &candidate).await {
+                Ok((fb, _, resolved_url)) if parse::looks_like_feed(&fb) => {
+                    discovered = Some((resolved_url, fb));
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => last_error = Some(err),
+            }
+        }
+        let (feed_url, feed_bytes) = discovered
+            .ok_or_else(|| last_error.unwrap_or_else(|| AppError::code("noFeedFound")))?;
+        (feed_url, feed_bytes)
     };
 
     let parsed = parse::parse_feed(&feed_bytes, &feed_url)?;
@@ -361,5 +397,32 @@ mod tests {
         );
         assert!(normalize_preview_url("   ").is_err());
         assert!(normalize_preview_url("file:///etc/passwd").is_err());
+        assert!(normalize_preview_url("mailto:user@example.com").is_err());
+        assert_eq!(
+            normalize_preview_url("localhost:8080/feed.xml").unwrap(),
+            "https://localhost:8080/feed.xml"
+        );
+    }
+
+    #[test]
+    fn favicon_resolves_relative_urls_and_rejects_non_http_schemes() {
+        assert_eq!(
+            resolve_favicon_url(
+                Some("/favicon.ico"),
+                Some("https://example.com/blog/"),
+                "https://example.com/feed.xml"
+            )
+            .as_deref(),
+            Some("https://example.com/favicon.ico")
+        );
+        assert_eq!(
+            resolve_favicon_url(
+                Some("javascript:alert(1)"),
+                Some("https://example.com/blog/"),
+                "https://example.com/feed.xml"
+            )
+            .as_deref(),
+            Some("https://www.google.com/s2/favicons?domain=example.com&sz=64")
+        );
     }
 }

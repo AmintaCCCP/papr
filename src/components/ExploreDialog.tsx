@@ -317,7 +317,9 @@ export function ExplorePanel({
           initialSiteUrl={previewTarget.siteUrl}
           initialFaviconUrl={previewTarget.faviconUrl}
           isSubscribed={subscribedUrls.has(previewTarget.feedUrl)}
+          subscribedUrls={subscribedUrls}
           isSubscribing={pendingUrl === previewTarget.feedUrl}
+          subscribeDisabled={pendingUrl !== null}
           onSubscribe={(feedUrl) => add.mutate(feedUrl)}
           onClose={() => setPreviewTarget(null)}
         />
