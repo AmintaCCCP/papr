@@ -2408,12 +2408,12 @@ button.art:focus-visible {
   overflow-wrap: break-word;
 }
 .article-meta {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--muted);
   margin-bottom: 28px;
   display: flex;
   align-items: center;
-  gap: 6px 8px;
+  gap: 4px 6px;
   flex-wrap: wrap;
 }
 .article-meta > * {
@@ -2422,8 +2422,11 @@ button.art:focus-visible {
 .article-meta-item {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   white-space: nowrap;
+}
+.article-meta-item[data-wrap-start="true"] > .article-meta-sep {
+  display: none;
 }
 .article-meta .author {
   color: var(--ink-2);
@@ -2454,7 +2457,9 @@ button.art:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   height: 22px;
+  box-sizing: border-box;
   border: 0;
   background: transparent;
   font-family: inherit;

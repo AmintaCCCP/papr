@@ -20,8 +20,9 @@
   justify-content: center;
   gap: 4px;
   height: 22px;
+  box-sizing: border-box;
   padding: 0 9px;
-  border: none;
+  border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted);

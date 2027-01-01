@@ -4,6 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   lazy,
   memo,
+  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
@@ -425,6 +426,44 @@ interface OutlineHeading {
   level: number;
   text: string;
   el: HTMLHeadingElement;
+}
+
+function syncArticleMetaWrapStarts(el: HTMLDivElement): void {
+  const items = Array.from(el.children) as HTMLElement[];
+  for (const item of items) {
+    delete item.dataset.wrapStart;
+  }
+  let prevTop: number | null = null;
+  for (const item of items) {
+    const top = item.offsetTop;
+    if (prevTop !== null && top > prevTop + 2) {
+      item.dataset.wrapStart = "true";
+    }
+    prevTop = top;
+  }
+}
+
+function ArticleMetaRow({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el) syncArticleMetaWrapStarts(el);
+  });
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => syncArticleMetaWrapStarts(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  return (
+    <div ref={ref} className="article-meta">
+      {children}
+    </div>
+  );
 }
 
 function Reader({ onToast }: Props) {
@@ -5552,20 +5591,26 @@ function Reader({ onToast }: Props) {
               would print it twice — it only surfaces here while a full-text
               extraction is in flight. */}
             {(!isXPost || extract.isPending) && (
-              <div className="article-meta">
+              <ArticleMetaRow>
                 {!isXPost && a.author && (
                   <span className="author">{a.author}</span>
                 )}
                 {!isXPost && a.publishedAt && (
                   <span className="article-meta-item">
-                    {a.author && <span aria-hidden="true">·</span>}
+                    {a.author && (
+                      <span className="article-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
+                    )}
                     <span>{fullDate(a.publishedAt)}</span>
                   </span>
                 )}
                 {showReadingTime && !isXPost && (
                   <span className="article-meta-item">
                     {(a.author || a.publishedAt) && (
-                      <span aria-hidden="true">·</span>
+                      <span className="article-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
                     )}
                     <span>
                       {t("reader.readMinutes", { count: readMinutes })}
@@ -5576,7 +5621,9 @@ function Reader({ onToast }: Props) {
                   <span className="article-meta-item">
                     {!isXPost &&
                       (a.author || a.publishedAt || showReadingTime) && (
-                        <span aria-hidden="true">·</span>
+                        <span className="article-meta-sep" aria-hidden="true">
+                          ·
+                        </span>
                       )}
                     <span>{t("reader.extractingFullText")}</span>
                   </span>
@@ -5586,7 +5633,11 @@ function Reader({ onToast }: Props) {
                     {(a.author ||
                       a.publishedAt ||
                       showReadingTime ||
-                      extract.isPending) && <span aria-hidden="true">·</span>}
+                      extract.isPending) && (
+                      <span className="article-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="article-meta-comments-btn"
@@ -5610,7 +5661,11 @@ function Reader({ onToast }: Props) {
                       a.publishedAt ||
                       showReadingTime ||
                       extract.isPending ||
-                      isSafeWebUrl(a.url)) && <span aria-hidden="true">·</span>}
+                      isSafeWebUrl(a.url)) && (
+                      <span className="article-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="article-meta-comments-btn"
@@ -5626,7 +5681,7 @@ function Reader({ onToast }: Props) {
                     </button>
                   </span>
                 )}
-              </div>
+              </ArticleMetaRow>
             )}
 
             {a.sourceType === "local_document" && a.url && (
