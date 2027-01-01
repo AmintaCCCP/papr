@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -393,5 +394,25 @@ describe("TopicTimelineView", () => {
     fireEvent.click(pinBtn as HTMLButtonElement);
     expect(onOpen).not.toHaveBeenCalled();
     expect(container.querySelector(".topic-milestone-editor")).not.toBeNull();
+  });
+
+  it("aligns topic timeline surface tokens with the middle list pane (--panel-2) without --paper leakage", () => {
+    const css = readFileSync(
+      "src/components/TopicTimelineFilterBar.css",
+      "utf8",
+    );
+    expect(css).not.toContain("var(--paper)");
+    expect(css).toMatch(
+      /\.topic-timeline\s*\{[\s\S]*?background:\s*var\(--panel-2\);/,
+    );
+    expect(css).toMatch(
+      /\.ttf-topbar-wrap\s*\{[\s\S]*?background:\s*transparent;/,
+    );
+    expect(css).toMatch(
+      /\.ttf-status-strip\s*\{[\s\S]*?background:\s*transparent;/,
+    );
+    expect(css).toMatch(
+      /\.topic-timeline\s+\.topic-timeline-date\s*\{[\s\S]*?background:\s*transparent;/,
+    );
   });
 });
