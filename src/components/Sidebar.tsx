@@ -13,6 +13,7 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
+import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { fetchErrorText } from "../lib/errors";
@@ -28,6 +29,7 @@ import {
 } from "../lib/folderTree";
 import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
+import { saveTextFile } from "../lib/save";
 import { isSavedViewIcon } from "../lib/savedViewIcons";
 import {
   filterSidebarFoldersAndFeeds,
@@ -65,6 +67,8 @@ interface Props {
   onOpenFeedHealth?: () => void;
   /** Opens the Reading Analytics dialog. */
   onOpenAnalytics?: () => void;
+  /** Opens the Explore / Discover feeds view. */
+  onOpenExplore?: () => void;
   /** Refresh feeds. With no scope refreshes everything (the toolbar button);
    *  pass `{ feedId }` or `{ folderId }` for the per-source context menus. */
   onRefresh: (scope?: { feedId?: number; folderId?: number }) => void;
@@ -142,6 +146,7 @@ function Sidebar({
   onEditFeed,
   onOpenFeedHealth,
   onOpenAnalytics,
+  onOpenExplore,
   onRefresh,
   refreshing,
   onToast,
@@ -224,6 +229,34 @@ function Sidebar({
   const [filterOpen, setFilterOpen] = useState(false);
   const [feedQuery, setFeedQuery] = useState("");
   const filterInputRef = useRef<HTMLInputElement>(null);
+  const [feedsMenuOpen, setFeedsMenuOpen] = useState(false);
+  const feedsMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const feedsMenuPopRef = useRef<HTMLDivElement>(null);
+  const exportingOpmlRef = useRef(false);
+  const feedsMenuPos = useAnchoredPopover({
+    open: feedsMenuOpen,
+    anchorRef: feedsMenuBtnRef,
+    popoverRef: feedsMenuPopRef,
+    onClose: () => setFeedsMenuOpen(false),
+    fallbackWidth: 212,
+    fallbackHeight: 280,
+  });
+  const handleExportOpml = async () => {
+    if (exportingOpmlRef.current) return;
+    exportingOpmlRef.current = true;
+    try {
+      const xml = await api.exportOpml();
+      const saved = await saveTextFile(xml, "subscriptions.opml", "OPML", [
+        "opml",
+        "xml",
+      ]);
+      if (saved) onToast(t("settings.subscriptions.opmlExported"));
+    } catch (e) {
+      reportError(e);
+    } finally {
+      exportingOpmlRef.current = false;
+    }
+  };
   const filterCopy = useMemo(
     () => getSidebarFilterCopy(i18n.language),
     [i18n.language],
@@ -1335,24 +1368,23 @@ function Sidebar({
     <nav className="sidebar" aria-label={t("sidebar.navigation")}>
       {isMac && <div className="titlebar" data-tauri-drag-region />}
 
-      {isMac && (
+      <div
+        className="sb-topbar"
+        {...(isMac && { "data-tauri-drag-region": true })}
+      >
         <div className="sb-brand">
           <img className="sb-brand-mark" src="/papr.svg" alt="" />
           <span className="sb-brand-name">Papr</span>
         </div>
-      )}
-
-      {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
-      <div
-        className="sidebar-search"
-        role="button"
-        tabIndex={0}
-        onClick={onSearchClick}
-        onKeyDown={onActivate(onSearchClick)}
-      >
-        <Icon name="search" size={13} />
-        <span>{t("sidebar.searchArticles")}</span>
-        <kbd>{modCombo("K")}</kbd>
+        <button
+          type="button"
+          className="tb-btn sb-search-btn"
+          onClick={onSearchClick}
+          title={`${t("sidebar.searchArticles")} (${modCombo("K")})`}
+          aria-label={t("sidebar.searchArticles")}
+        >
+          <Icon name="search" size={15} />
+        </button>
       </div>
 
       <div className="sidebar-scroll">
@@ -1410,6 +1442,14 @@ function Sidebar({
               active={briefingOpen}
               onClick={() => setBriefingOpen(true)}
             />
+            {onOpenExplore && (
+              <SbItem
+                icon="globe"
+                label={t("sidebar.explore")}
+                active={false}
+                onClick={onOpenExplore}
+              />
+            )}
             {onOpenAnalytics && (
               <SbItem
                 icon="clock"
@@ -1581,125 +1621,199 @@ function Sidebar({
 
         <div className="sb-section-title">
           <span>{t("sidebar.feeds")}</span>
-          {!(feeds.isSuccess && allFeeds.length === 0) && (
-            <span className="sb-section-actions">
-              {(() => {
-                const unhealthyCount = allFeeds.filter(
-                  (f) =>
-                    f.autoPausedAt != null ||
-                    (f.consecutiveFailures ?? 0) > 0 ||
-                    f.fetchError != null,
-                ).length;
-                if (unhealthyCount === 0 || !onOpenFeedHealth) return null;
-                return (
+          {!(feeds.isSuccess && allFeeds.length === 0) &&
+            (() => {
+              const unhealthyCount = allFeeds.filter(
+                (f) =>
+                  f.autoPausedAt != null ||
+                  (f.consecutiveFailures ?? 0) > 0 ||
+                  f.fetchError != null,
+              ).length;
+              const hasActiveState =
+                filterOpen || isFeedFilterActive || unreadOnly;
+              return (
+                <span className="sb-section-actions">
                   <button
                     type="button"
-                    className="sb-health-badge"
-                    onClick={onOpenFeedHealth}
-                    title={t("feedHealth.sidebarBadgeTitle", {
-                      count: unhealthyCount,
-                    })}
-                    aria-label={t("feedHealth.sidebarBadgeTitle", {
-                      count: unhealthyCount,
-                    })}
+                    className="icon-btn-sm"
+                    onClick={onAddFeed}
+                    title={t("sidebar.addFeed")}
+                    aria-label={t("sidebar.addFeed")}
                   >
-                    <Icon name="alert" size={11} />
-                    <span>{unhealthyCount}</span>
+                    <Icon name="plus" size={13} />
                   </button>
-                );
-              })()}
-              <button
-                type="button"
-                className={
-                  filterOpen || isFeedFilterActive
-                    ? "icon-btn-sm active"
-                    : "icon-btn-sm"
-                }
-                data-testid="sb-quick-filter-toggle"
-                onClick={toggleFilterOpen}
-                title={filterCopy.toggleFilterTooltip}
-                aria-label={filterCopy.toggleFilterTooltip}
-                aria-pressed={filterOpen}
-              >
-                <Icon name="search" size={12} />
-              </button>
-              {allFolders.length > 0 && (
-                <button
-                  type="button"
-                  className="icon-btn-sm"
-                  data-testid="sb-toggle-all-folders"
-                  disabled={isFeedFilterActive}
-                  onClick={toggleAllGroups}
-                  title={
-                    isFeedFilterActive
-                      ? filterCopy.filterAutoExpandHint
-                      : allGroupsCollapsed
-                        ? filterCopy.expandAllTooltip
-                        : filterCopy.collapseAllTooltip
-                  }
-                  aria-label={
-                    isFeedFilterActive
-                      ? filterCopy.filterAutoExpandHint
-                      : allGroupsCollapsed
-                        ? filterCopy.expandAllTooltip
-                        : filterCopy.collapseAllTooltip
-                  }
-                >
-                  <svg
-                    width={12}
-                    height={12}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={1.75}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
+                  <button
+                    ref={feedsMenuBtnRef}
+                    type="button"
+                    className={`icon-btn-sm sb-feeds-menu-trigger${feedsMenuOpen || hasActiveState ? " active" : ""}`}
+                    data-testid="sb-feeds-menu-btn"
+                    onClick={() => setFeedsMenuOpen((v) => !v)}
+                    title={t("sidebar.feedsMenu")}
+                    aria-label={t("sidebar.feedsMenu")}
+                    aria-haspopup="menu"
+                    aria-expanded={feedsMenuOpen}
                   >
-                    {!isFeedFilterActive && allGroupsCollapsed ? (
-                      <>
-                        <path d="m7 6 5 5 5-5" />
-                        <path d="m7 13 5 5 5-5" />
-                      </>
-                    ) : (
-                      <>
-                        <path d="m17 11-5-5-5 5" />
-                        <path d="m17 18-5-5-5 5" />
-                      </>
+                    <Icon name="more" size={13} />
+                    {unhealthyCount > 0 && (
+                      <span className="sb-menu-alert-dot" aria-hidden="true" />
                     )}
-                  </svg>
-                </button>
-              )}
-              <button
-                type="button"
-                className={unreadOnly ? "icon-btn-sm active" : "icon-btn-sm"}
-                onClick={() => setPref({ sidebarUnreadOnly: !unreadOnly })}
-                title={t("sidebar.unreadOnly")}
-                aria-label={t("sidebar.unreadOnly")}
-                aria-pressed={unreadOnly}
-              >
-                <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn-sm"
-                onClick={createFolder}
-                title={t("app.newFolderTitle")}
-                aria-label={t("app.newFolderTitle")}
-              >
-                <Icon name="folder" size={12} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn-sm"
-                onClick={onAddFeed}
-                title={t("sidebar.addFeed")}
-                aria-label={t("sidebar.addFeed")}
-              >
-                <Icon name="plus" size={12} />
-              </button>
-            </span>
-          )}
+                  </button>
+                  {feedsMenuOpen && (
+                    <div
+                      ref={feedsMenuPopRef}
+                      className="toolbar-menu-pop sb-feeds-menu"
+                      data-papr-overlay="menu"
+                      role="menu"
+                      aria-label={t("sidebar.feedsMenu")}
+                      style={{ left: feedsMenuPos.left, top: feedsMenuPos.top }}
+                    >
+                      {onOpenFeedHealth && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="toolbar-menu-item"
+                          onClick={() => {
+                            setFeedsMenuOpen(false);
+                            onOpenFeedHealth();
+                          }}
+                        >
+                          <Icon name="alert" size={13} />
+                          <span className="toolbar-menu-label">
+                            {t("feedHealth.title")}
+                          </span>
+                          {unhealthyCount > 0 && (
+                            <span className="toolbar-menu-badge is-warn">
+                              {unhealthyCount}
+                            </span>
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={filterOpen || isFeedFilterActive}
+                        data-testid="sb-quick-filter-toggle"
+                        className={`toolbar-menu-item${filterOpen || isFeedFilterActive ? " is-active" : ""}`}
+                        onClick={() => {
+                          setFeedsMenuOpen(false);
+                          toggleFilterOpen();
+                        }}
+                      >
+                        <Icon name="search" size={13} />
+                        <span className="toolbar-menu-label">
+                          {filterCopy.toggleFilterTooltip}
+                        </span>
+                        {(filterOpen || isFeedFilterActive) && (
+                          <span
+                            className="toolbar-menu-check"
+                            aria-hidden="true"
+                          >
+                            <Icon name="check" size={12} />
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={unreadOnly}
+                        className={`toolbar-menu-item${unreadOnly ? " is-active" : ""}`}
+                        onClick={() => {
+                          setPref({ sidebarUnreadOnly: !unreadOnly });
+                        }}
+                      >
+                        <Icon name={unreadOnly ? "eye-off" : "eye"} size={13} />
+                        <span className="toolbar-menu-label">
+                          {t("sidebar.unreadOnly")}
+                        </span>
+                        {unreadOnly && (
+                          <span
+                            className="toolbar-menu-check"
+                            aria-hidden="true"
+                          >
+                            <Icon name="check" size={12} />
+                          </span>
+                        )}
+                      </button>
+                      {allFolders.length > 0 && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="sb-toggle-all-folders"
+                          disabled={isFeedFilterActive}
+                          className="toolbar-menu-item"
+                          title={
+                            isFeedFilterActive
+                              ? filterCopy.filterAutoExpandHint
+                              : undefined
+                          }
+                          onClick={() => {
+                            setFeedsMenuOpen(false);
+                            toggleAllGroups();
+                          }}
+                        >
+                          <Icon
+                            name={
+                              !isFeedFilterActive && allGroupsCollapsed
+                                ? "chevron-down"
+                                : "chevron-right"
+                            }
+                            size={13}
+                          />
+                          <span className="toolbar-menu-label">
+                            {!isFeedFilterActive && allGroupsCollapsed
+                              ? filterCopy.expandAllTooltip
+                              : filterCopy.collapseAllTooltip}
+                          </span>
+                        </button>
+                      )}
+                      <hr className="toolbar-menu-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-menu-item"
+                        onClick={() => {
+                          setFeedsMenuOpen(false);
+                          createFolder();
+                        }}
+                      >
+                        <Icon name="folder" size={13} />
+                        <span className="toolbar-menu-label">
+                          {t("app.newFolderTitle")}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-menu-item"
+                        onClick={() => {
+                          setFeedsMenuOpen(false);
+                          onAddFeed();
+                        }}
+                      >
+                        <Icon name="plus" size={13} />
+                        <span className="toolbar-menu-label">
+                          {t("sidebar.addFeed")}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-menu-item"
+                        onClick={() => {
+                          setFeedsMenuOpen(false);
+                          void handleExportOpml();
+                        }}
+                      >
+                        <Icon name="download" size={13} />
+                        <span className="toolbar-menu-label">
+                          {t("sidebar.exportOpml")}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </span>
+              );
+            })()}
         </div>
 
         {filterOpen && !(feeds.isSuccess && allFeeds.length === 0) && (

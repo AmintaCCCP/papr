@@ -32,6 +32,7 @@ import {
 } from "../store";
 import { THEME_PRESETS } from "../themes";
 import CustomFontPicker from "./CustomFontPicker";
+import { DisplayModeControls } from "./EinkControlPopover";
 import "./ReaderTypographyPresets.css";
 
 interface Props {
@@ -582,6 +583,9 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
           ))}
         </div>
       </div>
+
+      <div className="eink-pop-divider" aria-hidden="true" />
+      <DisplayModeControls compact />
     </div>
   );
 }

@@ -328,7 +328,12 @@
     "bulkUnstar": "Unstar",
     "bulkReadLater": "Read later",
     "bulkRemoveReadLater": "Remove later",
-    "bulkUpdatedToast": "Updated {{count}} articles"
+    "bulkUpdatedToast": "Updated {{count}} articles",
+    "moreOptions": "More options",
+    "groupDisplay": "Display & View",
+    "groupBatchAi": "Batch & AI",
+    "groupCleanup": "Mark older as read",
+    "densityLabel": "Density"
   },
   "commandPalette": {
     "actionMarkAllRead": "Mark all in current list as read",
@@ -409,7 +414,11 @@
       "list_subscriptions": "Subscriptions",
       "search_highlights": "Search highlights"
     },
-    "sessionDeletedToast": "Chat session deleted"
+    "sessionDeletedToast": "Chat session deleted",
+    "tabChat": "Chat",
+    "tabPrompts": "Prompts",
+    "fontSizeToggle": "Chat font size",
+    "collapseSidebar": "Collapse AI sidebar"
   },
   "briefing": {
     "title": "AI Briefing",
@@ -725,7 +734,21 @@
     "lightboxPanUp": "Pan up",
     "lightboxPanDown": "Pan down",
     "lightboxPanLeft": "Pan left",
-    "lightboxPanRight": "Pan right"
+    "lightboxPanRight": "Pan right",
+    "tbPrevArticle": "Previous article",
+    "tbNextArticle": "Next article",
+    "tbMoreActions": "More actions",
+    "tbAiAssistant": "AI Assistant",
+    "metaOriginal": "Original",
+    "extractPromptHint": "This article may be a summary.",
+    "extractPromptBtn": "Fetch full text",
+    "articleEndPrev": "Previous",
+    "articleEndNext": "Next",
+    "groupReadingActions": "Reading & Content",
+    "groupShareExport": "Share & Export",
+    "aiSummaryCollapse": "Collapse summary",
+    "aiSummaryExpand": "Expand summary",
+    "displayModeSection": "Display Mode"
   },
   "settings": {
     "title": "Settings",
@@ -1907,10 +1930,12 @@
     "moveTagDown": "Move down",
     "tagsEmptyHint": "Tag articles while reading to group them here.",
     "toastTagCreated": "Tag created",
-    "toastTagDeleted": "Tag deleted"
+    "toastTagDeleted": "Tag deleted",
+    "feedsMenu": "Feed options",
+    "exportOpml": "Export OPML",
+    "explore": "Explore"
   },
   "dedup": {
-    "buttonShort": "AI Dedup",
     "buttonTooltip": "Merge similar unread articles from the last 3 days in this view",
     "runningShort": "Deduping",
     "scanning": "Analyzing {{count}} unread articles for overlap…",
@@ -2622,7 +2647,6 @@
     "title": "Feed Health",
     "subtitle": "Audit failing, lagging, dormant, and high-noise subscriptions in one place.",
     "openButton": "Feed health",
-    "sidebarBadgeTitle": "{{count}} feeds need attention — open Feed Health",
     "tabs": {
       "failing": "Failing",
       "lagging": "Lagging",
@@ -2737,8 +2761,6 @@
     "copyUnsupported": "Clipboard image copy is not supported in this environment"
   },
   "export": {
-    "toolbarAction": "Export",
-    "menuLabel": "Export article",
     "exportPdf": "Export PDF",
     "exportMarkdown": "Export Markdown",
     "pdfSaved": "A4 PDF saved",

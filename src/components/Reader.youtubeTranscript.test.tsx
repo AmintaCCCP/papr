@@ -5,6 +5,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  screen,
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -263,12 +264,16 @@ describe("Reader YouTube jump-to-time transcript", () => {
       value: { postMessage },
     });
 
-    const toggleBtn = await waitFor(() => {
+    const moreBtn = await waitFor(() => {
       const btn = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Toggle transcript / description"]',
+        '[data-testid="reader-more-menu-btn"]',
       );
       expect(btn).not.toBeNull();
       return btn as HTMLButtonElement;
+    });
+    fireEvent.click(moreBtn);
+    const toggleBtn = screen.getByRole("menuitem", {
+      name: "Toggle transcript / description",
     });
     fireEvent.click(toggleBtn);
 
@@ -333,12 +338,16 @@ describe("Reader YouTube jump-to-time transcript", () => {
 
     const { container } = renderWithQc(<Reader onToast={() => {}} />);
 
-    const extractBtn = await waitFor(() => {
+    const moreBtn = await waitFor(() => {
       const btn = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Extract transcript"]',
+        '[data-testid="reader-more-menu-btn"]',
       );
       expect(btn).not.toBeNull();
       return btn as HTMLButtonElement;
+    });
+    fireEvent.click(moreBtn);
+    const extractBtn = screen.getByRole("menuitem", {
+      name: "Extract transcript",
     });
     fireEvent.click(extractBtn);
 
@@ -450,11 +459,12 @@ describe("Reader YouTube jump-to-time transcript", () => {
       expect(bar?.querySelector(".reader-yt-bar-action")?.textContent).toBe(
         "Show transcript",
       );
-      const tbBtn = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Toggle transcript / description"]',
-      );
-      expect(tbBtn?.getAttribute("aria-pressed")).toBe("false");
     });
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    const tbBtn = screen.getByRole("menuitem", {
+      name: "Toggle transcript / description",
+    });
+    expect(tbBtn.classList.contains("on")).toBe(false);
   });
 
   it("shows No captions available and retryable error states while preserving description", async () => {
@@ -837,12 +847,16 @@ describe("Reader YouTube jump-to-time transcript", () => {
     });
 
     // Clicking a transcript timestamp seeks via the native webview command.
-    const toggleBtn = await waitFor(() => {
+    const moreBtn = await waitFor(() => {
       const btn = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Toggle transcript / description"]',
+        '[data-testid="reader-more-menu-btn"]',
       );
       expect(btn).not.toBeNull();
       return btn as HTMLButtonElement;
+    });
+    fireEvent.click(moreBtn);
+    const toggleBtn = screen.getByRole("menuitem", {
+      name: "Toggle transcript / description",
     });
     fireEvent.click(toggleBtn);
 
@@ -976,14 +990,18 @@ describe("Reader YouTube jump-to-time transcript", () => {
 
     const { container } = renderWithQc(<Reader onToast={() => {}} />);
 
-    const webToggleBtn = await waitFor(() => {
+    const moreBtn = await waitFor(() => {
       const btn = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Open original page here"]',
+        '[data-testid="reader-more-menu-btn"]',
       );
       expect(btn).not.toBeNull();
       return btn as HTMLButtonElement;
     });
     expect(container.querySelector(".tb-yt-signin")).not.toBeNull();
+    fireEvent.click(moreBtn);
+    const webToggleBtn = screen.getByRole("menuitemcheckbox", {
+      name: "Open original page here",
+    });
 
     fireEvent.click(webToggleBtn);
 

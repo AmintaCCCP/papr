@@ -1164,6 +1164,7 @@ export default function App() {
               onEditFeed={handleEditFeed}
               onOpenFeedHealth={handleOpenFeedHealth}
               onOpenAnalytics={handleOpenAnalytics}
+              onOpenExplore={handleExplore}
               onRefresh={doRefresh}
               refreshing={refreshing}
               onToast={showToast}

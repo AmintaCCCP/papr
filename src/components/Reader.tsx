@@ -15,7 +15,9 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
+import { useEinkMode } from "../einkMode";
 import { useArticleActions } from "../hooks/articleActions";
+import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { useDismiss } from "../hooks/useDismiss";
 import { LANGUAGES } from "../i18n";
@@ -111,6 +113,7 @@ import {
 } from "../lib/youtube";
 import { type AudioTrack, usePlayer } from "../player";
 import { usePodcastAsr } from "../podcastAsr";
+import { useReflectiveLcd } from "../reflectiveLcd";
 import {
   type PodcastTab,
   type PreferredTranslationMode,
@@ -127,7 +130,6 @@ import type { ArticleDetail, Highlight } from "../types";
 import "./CommentsEntry.css";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
-import EinkControlPopover from "./EinkControlPopover";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
@@ -755,10 +757,13 @@ function Reader({ onToast }: Props) {
   } | null>(null);
   const [typoOpen, setTypoOpen] = useState(false);
   const typoBtnRef = useRef<HTMLButtonElement>(null);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const moreMenuPopRef = useRef<HTMLDivElement>(null);
   const [exportingDoc, setExportingDoc] = useState(false);
   const exportingDocRef = useRef(false);
-  const exportMenuWrapRef = useRef<HTMLDivElement>(null);
+  const einkEnabled = useEinkMode((s) => s.enabled);
+  const lcdEnabled = useReflectiveLcd((s) => s.enabled);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [bodyMountVersion, setBodyMountVersion] = useState(0);
@@ -1353,7 +1358,7 @@ function Reader({ onToast }: Props) {
     setActiveHeadingIdx(0);
     setTagPick(null);
     setMutePopover(null);
-    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
     setInfoCardOpen(false);
     setHoveredImage(null);
     setHeroStatus("loading");
@@ -3382,14 +3387,20 @@ function Reader({ onToast }: Props) {
     }
   };
 
-  useDismiss(exportMenuWrapRef, () => setExportMenuOpen(false), {
-    enabled: exportMenuOpen,
-    defer: false,
+  const closeMoreMenu = useCallback(() => setMoreMenuOpen(false), []);
+  const moreMenuPos = useAnchoredPopover({
+    open: moreMenuOpen,
+    anchorRef: moreMenuBtnRef,
+    popoverRef: moreMenuPopRef,
+    onClose: closeMoreMenu,
+    fallbackWidth: 224,
+    fallbackHeight: 340,
+    offsetY: 6,
   });
 
   const handleExportArticlePdf = () => {
     if (!a || exportingDocRef.current) return;
-    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
     exportingDocRef.current = true;
     setExportingDoc(true);
     const articleSnapshot = a;
@@ -3413,7 +3424,7 @@ function Reader({ onToast }: Props) {
 
   const handleExportArticleMarkdown = () => {
     if (!a || exportingDocRef.current) return;
-    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
     exportingDocRef.current = true;
     setExportingDoc(true);
     void exportArticleMarkdown(a.id, hasExtracted && showExtracted)
@@ -4262,6 +4273,13 @@ function Reader({ onToast }: Props) {
       </div>
     ) : null;
 
+  const openAiAssistant = () => {
+    if (readerView === "web") {
+      setReaderView("reader");
+    }
+    setAiChatOpen(true);
+  };
+
   if (id == null) {
     const kbd = {
       fontFamily: "var(--mono)",
@@ -4272,7 +4290,25 @@ function Reader({ onToast }: Props) {
     };
     return (
       <main className="reader" id="main-content" tabIndex={-1}>
-        {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
+        <div
+          className="reader-toolbar"
+          {...(isMac && { "data-tauri-drag-region": true })}
+        >
+          <div className="tb-spacer" />
+          {!aiChatOpen && (
+            <button
+              type="button"
+              className="reader-ai-entry-btn"
+              data-testid="reader-ai-entry-btn"
+              title={t("reader.tbAiChat")}
+              aria-label={t("reader.tbAiChat")}
+              onClick={openAiAssistant}
+            >
+              <Icon name="sparkle" size={13} />
+              <span>{t("reader.tbAiAssistant")}</span>
+            </button>
+          )}
+        </div>
         <div className="empty u-flex-1">
           <div className="glyph">
             <Icon name="rss" size={22} />
@@ -4337,7 +4373,25 @@ function Reader({ onToast }: Props) {
   if (!a) {
     return (
       <main className="reader" id="main-content" tabIndex={-1}>
-        {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
+        <div
+          className="reader-toolbar"
+          {...(isMac && { "data-tauri-drag-region": true })}
+        >
+          <div className="tb-spacer" />
+          {!aiChatOpen && (
+            <button
+              type="button"
+              className="reader-ai-entry-btn"
+              data-testid="reader-ai-entry-btn"
+              title={t("reader.tbAiChat")}
+              aria-label={t("reader.tbAiChat")}
+              onClick={openAiAssistant}
+            >
+              <Icon name="sparkle" size={13} />
+              <span>{t("reader.tbAiAssistant")}</span>
+            </button>
+          )}
+        </div>
         {backBar}
         {article.isError ? (
           <div className="empty u-flex-1">
@@ -4450,393 +4504,527 @@ function Reader({ onToast }: Props) {
   // an X article is a single rendered tweet card, so the generic title line —
   // which would only repeat the handle — is dropped below as well.)
 
+  const navRows = loadedListRows(qc);
+  const currentNavIdx = navRows.findIndex((row) => row.id === a.id);
+  const prevArticle =
+    currentNavIdx > 0 ? (navRows[currentNavIdx - 1] ?? null) : null;
+  const nextArticle =
+    currentNavIdx >= 0 && currentNavIdx < navRows.length - 1
+      ? (navRows[currentNavIdx + 1] ?? null)
+      : null;
+
+  const selectToolbarTranslationMode = (mode: ReaderTranslationMode) => {
+    if (mode === "original") {
+      setTranslationMode("original");
+      return;
+    }
+    selectTranslationMode(mode);
+    if (!cachedValid && !partialCachedValid && !translating && canTranslate) {
+      startTranslate(a.id, targetLang, engine, false);
+    }
+  };
+
+  const anyDisplayModeActive = einkEnabled || lcdEnabled;
+  const showInlineExtractPrompt =
+    !isXPost &&
+    !ytId &&
+    !primaryAudioTrack &&
+    !hasExtracted &&
+    isSafeWebUrl(a.url) &&
+    a.articleKind !== "ai_merged" &&
+    contentMeta.plainText.trim().length > 0 &&
+    contentMeta.plainText.trim().length < 800;
+
   return (
     <main className="reader" id="main-content" tabIndex={-1}>
       <div
         className={`reader-toolbar ${scrolled ? "scrolled" : ""}`}
         {...(isMac && { "data-tauri-drag-region": true })}
       >
-        <button
-          type="button"
-          className={`tb-btn ${a.isStarred ? "on" : ""}`}
-          onClick={() => actions.setStarred(a.id, !a.isStarred)}
-          title={t("reader.tbStar")}
-          aria-label={t("reader.tbStar")}
-          aria-pressed={a.isStarred}
-        >
-          <Icon name={a.isStarred ? "star-fill" : "star"} size={16} />
-        </button>
-        <button
-          type="button"
-          className={`tb-btn ${a.readLater ? "on" : ""}`}
-          onClick={() => actions.setReadLater(a.id, !a.readLater)}
-          title={t("reader.tbReadLater")}
-          aria-label={t("reader.tbReadLater")}
-          aria-pressed={a.readLater}
-        >
-          <Icon name={a.readLater ? "bookmark-fill" : "bookmark"} size={16} />
-        </button>
-        <button
-          type="button"
-          className={`tb-btn ${a.tags.length > 0 ? "on" : ""}`}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setTagPick((p) => (p ? null : { x: r.left, y: r.bottom + 6 }));
-          }}
-          title={t("reader.tbTags")}
-          aria-label={t("reader.tbTags")}
-          aria-haspopup="menu"
-          aria-expanded={tagPick != null}
-        >
-          <Icon name="tag" size={16} />
-        </button>
-        {!isXPost && (
+        <div className="reader-tb-left">
           <button
             type="button"
-            className={`tb-btn ${hasExtracted && showExtracted ? "on" : ""} ${
-              extract.isPending ? "spinning" : ""
-            }`}
-            onClick={() =>
-              hasExtracted ? setShowExtracted((v) => !v) : extract.mutate(a.id)
-            }
-            // Extraction needs the source URL; without one (and nothing
-            // extracted yet) the button can only error, so disable it.
-            disabled={extract.isPending || (!hasExtracted && !a.url)}
+            className="tb-btn"
+            disabled={!prevArticle}
             title={
-              hasExtracted
-                ? ytId
-                  ? t("reader.tbToggleTranscript")
-                  : t("reader.tbToggleFullText")
-                : ytId
-                  ? t("reader.tbExtractTranscript")
-                  : t("reader.tbExtractFullText")
+              prevArticle
+                ? `${t("reader.tbPrevArticle")}: ${prevArticle.title}`
+                : t("reader.tbPrevArticle")
             }
-            aria-label={
-              hasExtracted
-                ? ytId
-                  ? t("reader.tbToggleTranscript")
-                  : t("reader.tbToggleFullText")
-                : ytId
-                  ? t("reader.tbExtractTranscript")
-                  : t("reader.tbExtractFullText")
-            }
-            aria-pressed={hasExtracted ? showExtracted : undefined}
-            aria-busy={extract.isPending}
+            aria-label={t("reader.tbPrevArticle")}
+            onClick={() => {
+              if (prevArticle) useUi.getState().openArticle(prevArticle.id);
+            }}
           >
-            <Icon name="text" size={16} />
+            <Icon name="chevron-left" size={14} />
           </button>
-        )}
-        <button
-          type="button"
-          className={`tb-btn ${aiOpen ? "on" : ""}`}
-          title={t("reader.tbAiSummary")}
-          aria-label={t("reader.tbAiSummary")}
-          aria-pressed={aiOpen}
-          onClick={() => {
-            // The card renders inside the reader view — leave the original
-            // page view and show the summary when the button is pressed from
-            // there (toggling off would read as a no-op, the card is hidden
-            // in web mode).
-            if (readerView === "web") {
-              setReaderView("reader");
-              setAiOpen(true);
-              return;
-            }
-            setAiOpen(!aiOpen);
-          }}
-        >
-          <Icon name={aiOpen ? "sparkle-fill" : "sparkle"} size={16} />
-        </button>
-        <button
-          type="button"
-          className={`tb-btn ${infoCardOpen ? "on" : ""}`}
-          title={t("reader.tbArticleInfoCard")}
-          aria-label={t("reader.tbArticleInfoCard")}
-          aria-pressed={infoCardOpen}
-          onClick={() => {
-            if (readerView === "web") {
-              setReaderView("reader");
-            }
-            setInfoCardOpen(true);
-          }}
-        >
-          <Icon name="image" size={16} />
-        </button>
-        <button
-          type="button"
-          className={`tb-btn ${aiChatOpen ? "on" : ""}`}
-          title={t("reader.tbAiChat")}
-          aria-label={t("reader.tbAiChat")}
-          aria-pressed={aiChatOpen}
-          onClick={() => {
-            // The chat sidebar slides over the reading view — leave the
-            // original page view when the button is pressed from there, the
-            // native child webview would otherwise float above the pane.
-            if (readerView === "web") {
-              setReaderView("reader");
-              setAiChatOpen(true);
-              return;
-            }
-            setAiChatOpen(!aiChatOpen);
-          }}
-        >
-          <Icon name="chat" size={16} />
-        </button>
-        <button
-          type="button"
-          className="tb-btn"
-          title={t("reader.tbShare")}
-          aria-label={t("reader.tbShare")}
-          onClick={share}
-          disabled={!a.url}
-        >
-          <Icon name="share" size={16} />
-        </button>
-        <div className="hl-export-wrap" ref={exportMenuWrapRef}>
           <button
             type="button"
-            className={`tb-btn${exportMenuOpen ? " on" : ""}`}
-            title={t("export.toolbarAction")}
-            aria-label={t("export.toolbarAction")}
-            aria-expanded={exportMenuOpen}
-            aria-haspopup="menu"
-            disabled={exportingDoc}
-            onClick={() => setExportMenuOpen((v) => !v)}
+            className="tb-btn"
+            disabled={!nextArticle}
+            title={
+              nextArticle
+                ? `${t("reader.tbNextArticle")}: ${nextArticle.title}`
+                : t("reader.tbNextArticle")
+            }
+            aria-label={t("reader.tbNextArticle")}
+            onClick={() => {
+              if (nextArticle) useUi.getState().openArticle(nextArticle.id);
+            }}
           >
-            <Icon name="download" size={16} />
+            <Icon name="chevron-right" size={14} />
           </button>
-          {exportMenuOpen && (
-            <div
-              className="ctx-menu hl-export-menu"
-              data-papr-overlay="menu"
-              role="menu"
-              aria-label={t("export.menuLabel")}
-            >
-              <button
-                type="button"
-                className="ctx-item"
-                role="menuitem"
-                onClick={handleExportArticlePdf}
+
+          {canTranslate &&
+            readerView !== "web" &&
+            !(hasPodcastTranscript && podcastView === "transcript") &&
+            podcastView !== "guide" &&
+            podcastView !== "deepread" && (
+              // biome-ignore lint/a11y/useSemanticElements: compact 3-way translation mode switcher in reader topbar
+              <div
+                className="tr-seg reader-tb-tr-seg"
+                role="group"
+                aria-label={t("reader.tbTranslate")}
               >
-                <Icon name="printer" size={13} />
-                <span>{t("export.exportPdf")}</span>
-              </button>
-              <button
-                type="button"
-                className="ctx-item"
-                role="menuitem"
-                onClick={handleExportArticleMarkdown}
-              >
-                <Icon name="download" size={13} />
-                <span>{t("export.exportMarkdown")}</span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className={translationMode === "original" ? "on" : ""}
+                  aria-pressed={translationMode === "original"}
+                  onClick={() => selectToolbarTranslationMode("original")}
+                >
+                  {t("reader.original")}
+                </button>
+                <button
+                  type="button"
+                  className={translationMode === "bilingual" ? "on" : ""}
+                  aria-pressed={translationMode === "bilingual"}
+                  onClick={() => selectToolbarTranslationMode("bilingual")}
+                >
+                  {t("reader.bilingual")}
+                </button>
+                <button
+                  type="button"
+                  className={translationMode === "translation" ? "on" : ""}
+                  aria-pressed={translationMode === "translation"}
+                  onClick={() => selectToolbarTranslationMode("translation")}
+                >
+                  {t("reader.translation")}
+                </button>
+              </div>
+            )}
+
+          {readerView !== "web" && showReadingTime && readMinutes >= 1 && (
+            <span ref={remainingTimeRef} className="reader-remaining-time">
+              {getReaderFootnoteCopy(i18n.language).remainingMinutes(
+                computeRemainingMinutes(readMinutes, scrollRatioRef.current) ??
+                  readMinutes,
+              )}
+            </span>
           )}
         </div>
-        {/* One button per enabled, fully-configured integration — the same
-            "each integration is a toolbar action" arrangement the article
-            actions bar uses. Built-ins render their localized name; customs
-            render the user's own label. */}
-        {integrations.map((item) => {
-          const label = item.nameKey ? t(item.nameKey) : item.name;
-          return (
-            <button
-              type="button"
-              key={item.id}
-              className={`tb-btn ${runningIntegration === item.id ? "spinning" : ""}`}
-              title={t("reader.tbIntegration", { name: label })}
-              aria-label={t("reader.tbIntegration", { name: label })}
-              disabled={!a.url || runningIntegration != null}
-              onClick={() => void runIntegration(item, a.id)}
-            >
-              <IntegrationIcon
-                icon={item.iconOverride}
-                fallback={item.icon}
-                size={16}
-              />
-            </button>
-          );
-        })}
-        <button
-          type="button"
-          className={`tb-btn ${isTtsForArticle && playerPlaying ? "on" : ""}`}
-          title={
-            isTtsForArticle && playerPlaying
-              ? t("reader.tbReadAloudPause")
-              : t("reader.tbReadAloud")
-          }
-          aria-label={
-            isTtsForArticle && playerPlaying
-              ? t("reader.tbReadAloudPause")
-              : t("reader.tbReadAloud")
-          }
-          aria-pressed={isTtsForArticle && playerPlaying}
-          disabled={!hasReadableText}
-          onClick={startOrToggleReadAloud}
-        >
-          <Icon name="volume" size={16} />
-        </button>
-        <button
-          type="button"
-          className={`tb-btn ${isTranslatedView ? "on" : ""}`}
-          title={t("reader.tbTranslate")}
-          aria-label={t("reader.tbTranslate")}
-          aria-pressed={isTranslatedView}
-          disabled={!canTranslate}
-          onClick={() =>
-            // One click: translate (or show cached translation) in the user's
-            // preferred mode, or flip back to original.
-            isTranslatedView
-              ? setTranslationMode("original")
-              : cachedValid || partialCachedValid
-                ? setTranslationMode(preferredTranslationMode)
-                : run(targetLang, engine)
-          }
-        >
-          <Icon name="globe" size={16} />
-        </button>
-        <HighlightLayer
-          // Keyed by article id so the export menu / popovers reset cleanly
-          // when the reader switches articles.
-          key={a.id}
-          articleId={a.id}
-          articleTitle={a.title}
-          articleUrl={a.url}
-          feedTitle={a.feedTitle}
-          publishedAt={a.publishedAt}
-          onToast={onToast}
-          bodyRef={bodyRef}
-          bodyVersion={displayBody}
-          bodyMountVersion={bodyMountVersion}
-          onMutePhrase={(phrase, pos) =>
-            setMutePopover({ phrase, x: pos.x, y: pos.y })
-          }
-          onProbeHighlightVariant={probeHighlightVariantForArticle}
-        />
-        {readerView !== "web" && outlineHeadings.length >= 2 && (
+
+        <div className="tb-spacer" />
+
+        <div className="reader-tb-right">
           <button
-            ref={outlineBtnRef}
             type="button"
-            className={`tb-btn ${outlineOpen ? "on" : ""}`}
-            title={t("reader.tbOutline")}
-            aria-label={t("reader.tbOutline")}
-            aria-expanded={outlineOpen}
-            aria-controls={outlineOpen ? "reader-outline-popover" : undefined}
+            className={`tb-btn ${a.isStarred ? "on" : ""}`}
+            onClick={() => actions.setStarred(a.id, !a.isStarred)}
+            title={t("reader.tbStar")}
+            aria-label={t("reader.tbStar")}
+            aria-pressed={a.isStarred}
+          >
+            <Icon name={a.isStarred ? "star-fill" : "star"} size={15} />
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${a.readLater ? "on" : ""}`}
+            onClick={() => actions.setReadLater(a.id, !a.readLater)}
+            title={t("reader.tbReadLater")}
+            aria-label={t("reader.tbReadLater")}
+            aria-pressed={a.readLater}
+          >
+            <Icon name={a.readLater ? "bookmark-fill" : "bookmark"} size={15} />
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${a.tags.length > 0 ? "on" : ""}`}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setTagPick((p) => (p ? null : { x: r.left, y: r.bottom + 6 }));
+            }}
+            title={t("reader.tbTags")}
+            aria-label={t("reader.tbTags")}
+            aria-haspopup="menu"
+            aria-expanded={tagPick != null}
+          >
+            <Icon name="tag" size={15} />
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${aiOpen ? "on" : ""}`}
+            title={t("reader.tbAiSummary")}
+            aria-label={t("reader.tbAiSummary")}
+            aria-pressed={aiOpen}
+            onClick={() => {
+              if (readerView === "web") {
+                setReaderView("reader");
+                setAiOpen(true);
+                return;
+              }
+              setAiOpen(!aiOpen);
+            }}
+          >
+            <Icon name={aiOpen ? "sparkle-fill" : "sparkle"} size={15} />
+          </button>
+          <HighlightLayer
+            // Keyed by article id so the export menu / popovers reset cleanly
+            // when the reader switches articles.
+            key={a.id}
+            articleId={a.id}
+            articleTitle={a.title}
+            articleUrl={a.url}
+            feedTitle={a.feedTitle}
+            publishedAt={a.publishedAt}
+            onToast={onToast}
+            bodyRef={bodyRef}
+            bodyVersion={displayBody}
+            bodyMountVersion={bodyMountVersion}
+            onMutePhrase={(phrase, pos) =>
+              setMutePopover({ phrase, x: pos.x, y: pos.y })
+            }
+            onProbeHighlightVariant={probeHighlightVariantForArticle}
+          />
+          {readerView !== "web" && outlineHeadings.length >= 2 && (
+            <button
+              ref={outlineBtnRef}
+              type="button"
+              className={`tb-btn ${outlineOpen ? "on" : ""}`}
+              title={t("reader.tbOutline")}
+              aria-label={t("reader.tbOutline")}
+              aria-expanded={outlineOpen}
+              aria-controls={outlineOpen ? "reader-outline-popover" : undefined}
+              onClick={() => {
+                setActiveFootnote(null);
+                setOutlineOpen((v) => !v);
+              }}
+            >
+              <Icon name="list" size={15} />
+            </button>
+          )}
+          <button
+            ref={typoBtnRef}
+            type="button"
+            className={`tb-btn tb-aa ${typoOpen || anyDisplayModeActive ? "on" : ""}${anyDisplayModeActive ? " has-mode-badge" : ""}`}
+            title={t("reader.tbTypography")}
+            aria-label={t("reader.tbTypography")}
+            aria-haspopup="dialog"
+            aria-expanded={typoOpen}
+            data-eink-active={einkEnabled ? "true" : "false"}
+            data-lcd-active={lcdEnabled ? "true" : "false"}
             onClick={() => {
               setActiveFootnote(null);
-              setOutlineOpen((v) => !v);
+              setTypoOpen((v) => !v);
             }}
           >
-            <Icon name="list" size={16} />
+            Aa
+            {einkEnabled && (
+              <span className="tb-eink-badge" data-testid="toolbar-eink-badge">
+                {t("eink.badgeShort")}
+              </span>
+            )}
+            {!einkEnabled && lcdEnabled && (
+              <span className="tb-eink-badge" data-testid="toolbar-lcd-badge">
+                {t("lcd.badgeShort")}
+              </span>
+            )}
           </button>
-        )}
-        <div className="tb-btn spacer" />
-        {tauriDesktop && isYoutubeArticle && (
-          <>
-            <button
-              type="button"
-              className={`tb-btn tb-yt-signin${ytSignedIn && !ytNeedsReauth ? " is-signed-in" : ""}${ytNeedsReauth ? " is-reauth" : ""}`}
-              title={
-                ytNeedsReauth
-                  ? t("reader.ytReSignInHint")
+          {typoOpen && (
+            <Suspense fallback={null}>
+              <ReaderTypographyPopover
+                anchorRef={typoBtnRef}
+                onClose={() => setTypoOpen(false)}
+              />
+            </Suspense>
+          )}
+
+          <button
+            ref={moreMenuBtnRef}
+            type="button"
+            className={`tb-btn ${moreMenuOpen ? "on" : ""}`}
+            data-testid="reader-more-menu-btn"
+            title={t("reader.tbMoreActions")}
+            aria-label={t("reader.tbMoreActions")}
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            onClick={() => {
+              setActiveFootnote(null);
+              setMoreMenuOpen((v) => !v);
+            }}
+          >
+            <Icon name="more" size={15} />
+          </button>
+
+          {moreMenuOpen && (
+            <div
+              ref={moreMenuPopRef}
+              className="toolbar-menu-pop reader-more-menu"
+              data-papr-overlay="menu"
+              role="menu"
+              aria-label={t("reader.tbMoreActions")}
+              style={{ left: moreMenuPos.left, top: moreMenuPos.top }}
+            >
+              <div className="toolbar-menu-group">
+                <div className="toolbar-menu-group-label">
+                  {t("reader.groupReadingActions")}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`toolbar-menu-item${isTtsForArticle && playerPlaying ? " on" : ""}`}
+                  disabled={!hasReadableText}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    startOrToggleReadAloud();
+                  }}
+                >
+                  <Icon name="volume" size={13} />
+                  <span className="toolbar-menu-label">
+                    {isTtsForArticle && playerPlaying
+                      ? t("reader.tbReadAloudPause")
+                      : t("reader.tbReadAloud")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="toolbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    actions.setRead(a.id, !a.isRead);
+                  }}
+                >
+                  <Icon name={a.isRead ? "eye-off" : "check-all"} size={13} />
+                  <span className="toolbar-menu-label">
+                    {a.isRead
+                      ? t("articleList.menuMarkUnread")
+                      : t("articleList.menuMarkRead")}
+                  </span>
+                </button>
+                {isSafeWebUrl(a.url) && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={readerView === "web"}
+                    className={`toolbar-menu-item${readerView === "web" ? " on" : ""}`}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      const next = readerView === "web" ? "reader" : "web";
+                      if (next === "web") {
+                        setAiChatOpen(false);
+                        setOutlineOpen(false);
+                      }
+                      setReaderView(next);
+                    }}
+                  >
+                    <Icon name="eye" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("reader.tbWebView")}
+                    </span>
+                    <span className="toolbar-menu-meta">
+                      {readerView === "web" ? (
+                        <Icon name="check" size={12} />
+                      ) : null}
+                    </span>
+                  </button>
+                )}
+                {!isXPost && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`toolbar-menu-item${hasExtracted && showExtracted ? " on" : ""}`}
+                    disabled={extract.isPending || (!hasExtracted && !a.url)}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      if (hasExtracted) setShowExtracted((v) => !v);
+                      else extract.mutate(a.id);
+                    }}
+                  >
+                    <Icon name="text" size={13} />
+                    <span className="toolbar-menu-label">
+                      {hasExtracted
+                        ? ytId
+                          ? t("reader.tbToggleTranscript")
+                          : t("reader.tbToggleFullText")
+                        : ytId
+                          ? t("reader.tbExtractTranscript")
+                          : t("reader.tbExtractFullText")}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="toolbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    if (readerView === "web") {
+                      setReaderView("reader");
+                    }
+                    setInfoCardOpen(true);
+                  }}
+                >
+                  <Icon name="image" size={13} />
+                  <span className="toolbar-menu-label">
+                    {t("reader.tbArticleInfoCard")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="toolbar-menu-item"
+                  disabled={!a.url}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    share();
+                  }}
+                >
+                  <Icon name="share" size={13} />
+                  <span className="toolbar-menu-label">
+                    {t("reader.tbShare")}
+                  </span>
+                </button>
+              </div>
+
+              <div className="toolbar-menu-group">
+                <div className="toolbar-menu-group-label">
+                  {t("reader.groupShareExport")}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="toolbar-menu-item"
+                  disabled={exportingDoc}
+                  onClick={handleExportArticlePdf}
+                >
+                  <Icon name="printer" size={13} />
+                  <span className="toolbar-menu-label">
+                    {t("export.exportPdf")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="toolbar-menu-item"
+                  disabled={exportingDoc}
+                  onClick={handleExportArticleMarkdown}
+                >
+                  <Icon name="download" size={13} />
+                  <span className="toolbar-menu-label">
+                    {t("export.exportMarkdown")}
+                  </span>
+                </button>
+                {isSafeWebUrl(a.url) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      if (isSafeWebUrl(a.url)) {
+                        openUrl(a.url).catch(() => {});
+                      }
+                    }}
+                  >
+                    <Icon name="open" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("reader.tbOpenInBrowser")}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tauriDesktop && isYoutubeArticle && (
+            <>
+              <span className="tb-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`tb-btn tb-yt-signin${ytSignedIn && !ytNeedsReauth ? " is-signed-in" : ""}${ytNeedsReauth ? " is-reauth" : ""}`}
+                title={
+                  ytNeedsReauth
+                    ? t("reader.ytReSignInHint")
+                    : ytSignedIn
+                      ? t("reader.ytAccountHint")
+                      : t("reader.ytSignInHint")
+                }
+                onClick={handleYoutubeSignin}
+              >
+                {ytNeedsReauth
+                  ? t("reader.ytReSignIn")
                   : ytSignedIn
-                    ? t("reader.ytAccountHint")
-                    : t("reader.ytSignInHint")
-              }
-              onClick={handleYoutubeSignin}
-            >
-              {ytNeedsReauth
-                ? t("reader.ytReSignIn")
-                : ytSignedIn
-                  ? t("reader.ytSignedIn")
-                  : t("reader.ytSignIn")}
-            </button>
-            <button
-              type="button"
-              className="tb-btn"
-              title={t("reader.ytReloadPlayer")}
-              aria-label={t("reader.ytReloadPlayer")}
-              onClick={handleYoutubeReload}
-            >
-              <Icon name="refresh" size={15} />
-            </button>
-          </>
-        )}
-        <button
-          ref={typoBtnRef}
-          type="button"
-          className={`tb-btn tb-aa ${typoOpen ? "on" : ""}`}
-          title={t("reader.tbTypography")}
-          aria-label={t("reader.tbTypography")}
-          aria-haspopup="dialog"
-          aria-expanded={typoOpen}
-          onClick={() => {
-            setActiveFootnote(null);
-            setTypoOpen((v) => !v);
-          }}
-        >
-          Aa
-        </button>
-        {typoOpen && (
-          <Suspense fallback={null}>
-            <ReaderTypographyPopover
-              anchorRef={typoBtnRef}
-              onClose={() => setTypoOpen(false)}
-            />
-          </Suspense>
-        )}
-        <EinkControlPopover />
-        {isSafeWebUrl(a.url) && (
-          <button
-            type="button"
-            className={`tb-btn ${readerView === "web" ? "on" : ""}`}
-            title={t("reader.tbWebView")}
-            aria-label={t("reader.tbWebView")}
-            aria-pressed={readerView === "web"}
-            onClick={() => {
-              const next = readerView === "web" ? "reader" : "web";
-              // Mirror the chat→web direction below: entering the original
-              // page view closes the chat pane, so the native child webview
-              // never overlaps a still-open conversation.
-              if (next === "web") {
-                setAiChatOpen(false);
-                setOutlineOpen(false);
-              }
-              setReaderView(next);
-            }}
-          >
-            <Icon name="eye" size={16} />
-          </button>
-        )}
-        {isSafeWebUrl(a.url) && (
-          <button
-            type="button"
-            className="tb-btn"
-            title={t("reader.tbOpenInBrowser")}
-            aria-label={t("reader.tbOpenInBrowser")}
-            onClick={() => {
-              if (isSafeWebUrl(a.url)) {
-                openUrl(a.url).catch(() => {});
-              }
-            }}
-          >
-            <Icon name="open" size={16} />
-          </button>
-        )}
-        {commentsUrl && (
-          <button
-            type="button"
-            className="tb-btn"
-            data-testid="reader-comments-tb-btn"
-            title={commentsCopy.toolbarTooltip(commentsHost)}
-            aria-label={commentsCopy.toolbarAriaLabel(commentsHost)}
-            onClick={() => {
-              openUrl(commentsUrl).catch(() => {});
-            }}
-          >
-            <Icon name="chat" size={16} />
-          </button>
-        )}
+                    ? t("reader.ytSignedIn")
+                    : t("reader.ytSignIn")}
+              </button>
+              <button
+                type="button"
+                className="tb-btn"
+                title={t("reader.ytReloadPlayer")}
+                aria-label={t("reader.ytReloadPlayer")}
+                onClick={handleYoutubeReload}
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+            </>
+          )}
+
+          {/* User/enabled integrations: always directly exposed on the toolbar
+              behind a 1px vertical divider, never folded into the overflow menu. */}
+          {integrations.length > 0 && (
+            <>
+              <span className="tb-divider" aria-hidden="true" />
+              {integrations.map((item) => {
+                const label = item.nameKey ? t(item.nameKey) : item.name;
+                return (
+                  <button
+                    type="button"
+                    key={item.id}
+                    className={`tb-btn ${runningIntegration === item.id ? "spinning" : ""}`}
+                    title={t("reader.tbIntegration", { name: label })}
+                    aria-label={t("reader.tbIntegration", { name: label })}
+                    disabled={!a.url || runningIntegration != null}
+                    onClick={() => void runIntegration(item, a.id)}
+                  >
+                    <IntegrationIcon
+                      icon={item.iconOverride}
+                      fallback={item.icon}
+                      size={15}
+                    />
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {!aiChatOpen && (
+            <>
+              <span className="tb-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="reader-ai-entry-btn"
+                data-testid="reader-ai-entry-btn"
+                title={t("reader.tbAiChat")}
+                aria-label={t("reader.tbAiChat")}
+                onClick={openAiAssistant}
+              >
+                <Icon name="sparkle" size={13} />
+                <span>{t("reader.tbAiAssistant")}</span>
+              </button>
+            </>
+          )}
+        </div>
+
         {readerView !== "web" && (
           <div
             ref={progressBarRef}
@@ -4853,14 +5041,6 @@ function Reader({ onToast }: Props) {
               style={{ transform: "scaleX(0)" }}
             />
           </div>
-        )}
-        {readerView !== "web" && showReadingTime && readMinutes >= 1 && (
-          <span ref={remainingTimeRef} className="reader-remaining-time">
-            {getReaderFootnoteCopy(i18n.language).remainingMinutes(
-              computeRemainingMinutes(readMinutes, scrollRatioRef.current) ??
-                readMinutes,
-            )}
-          </span>
         )}
       </div>
 
@@ -5394,12 +5574,36 @@ function Reader({ onToast }: Props) {
                     <span>{t("reader.extractingFullText")}</span>
                   </>
                 )}
-                {commentsUrl && !isXPost && (
+                {isSafeWebUrl(a.url) && !isXPost && (
                   <>
                     {(a.author ||
                       a.publishedAt ||
                       showReadingTime ||
                       extract.isPending) && <span aria-hidden="true">·</span>}
+                    <button
+                      type="button"
+                      className="article-meta-comments-btn"
+                      data-testid="reader-meta-original-link"
+                      title={t("reader.tbOpenInBrowser")}
+                      aria-label={t("reader.tbOpenInBrowser")}
+                      onClick={() => {
+                        if (isSafeWebUrl(a.url)) {
+                          openUrl(a.url).catch(() => {});
+                        }
+                      }}
+                    >
+                      <Icon name="open" size={12} />
+                      <span>{t("reader.metaOriginal")}</span>
+                    </button>
+                  </>
+                )}
+                {commentsUrl && !isXPost && (
+                  <>
+                    {(a.author ||
+                      a.publishedAt ||
+                      showReadingTime ||
+                      extract.isPending ||
+                      isSafeWebUrl(a.url)) && <span aria-hidden="true">·</span>}
                     <button
                       type="button"
                       className="article-meta-comments-btn"
@@ -5610,6 +5814,25 @@ function Reader({ onToast }: Props) {
               Folo uses. Keyed with the article element, so it remounts and
               re-seeds from the new article's cached summary on switch. */}
             <AISummary article={a} />
+
+            {showInlineExtractPrompt && (
+              <div className="reader-extract-prompt">
+                <span className="reader-extract-prompt-text">
+                  <Icon name="text" size={13} />
+                  <span>{t("reader.extractPromptHint")}</span>
+                </span>
+                <button
+                  type="button"
+                  className="reader-extract-prompt-btn"
+                  disabled={extract.isPending}
+                  onClick={() => extract.mutate(a.id)}
+                >
+                  {extract.isPending
+                    ? t("reader.extractingFullText")
+                    : t("reader.extractPromptBtn")}
+                </button>
+              </div>
+            )}
 
             {ytId ? (
               <>
@@ -6194,32 +6417,6 @@ function Reader({ onToast }: Props) {
                   role="group"
                   aria-label={t("reader.tbTranslate")}
                 >
-                  <div className="tr-seg">
-                    <button
-                      type="button"
-                      className={translationMode === "original" ? "on" : ""}
-                      aria-pressed={translationMode === "original"}
-                      onClick={() => setTranslationMode("original")}
-                    >
-                      {t("reader.original")}
-                    </button>
-                    <button
-                      type="button"
-                      className={translationMode === "bilingual" ? "on" : ""}
-                      aria-pressed={translationMode === "bilingual"}
-                      onClick={() => selectTranslationMode("bilingual")}
-                    >
-                      {t("reader.bilingual")}
-                    </button>
-                    <button
-                      type="button"
-                      className={translationMode === "translation" ? "on" : ""}
-                      aria-pressed={translationMode === "translation"}
-                      onClick={() => selectTranslationMode("translation")}
-                    >
-                      {t("reader.translation")}
-                    </button>
-                  </div>
                   {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}
@@ -6481,6 +6678,43 @@ function Reader({ onToast }: Props) {
               }}
             />
           )}
+          {(prevArticle || nextArticle) && (
+            <nav
+              className="reader-article-end"
+              aria-label={`${t("reader.articleEndPrev")} / ${t("reader.articleEndNext")}`}
+            >
+              {prevArticle ? (
+                <button
+                  type="button"
+                  className="reader-end-btn is-prev"
+                  onClick={() => useUi.getState().openArticle(prevArticle.id)}
+                >
+                  <span className="reader-end-dir">
+                    <Icon name="chevron-left" size={13} />
+                    <span>{t("reader.articleEndPrev")}</span>
+                  </span>
+                  <span className="reader-end-title">{prevArticle.title}</span>
+                </button>
+              ) : (
+                <div className="reader-end-spacer" />
+              )}
+              {nextArticle ? (
+                <button
+                  type="button"
+                  className="reader-end-btn is-next"
+                  onClick={() => useUi.getState().openArticle(nextArticle.id)}
+                >
+                  <span className="reader-end-dir">
+                    <span>{t("reader.articleEndNext")}</span>
+                    <Icon name="chevron-right" size={13} />
+                  </span>
+                  <span className="reader-end-title">{nextArticle.title}</span>
+                </button>
+              ) : (
+                <div className="reader-end-spacer" />
+              )}
+            </nav>
+          )}
         </div>
       )}
 
@@ -6514,7 +6748,8 @@ function Reader({ onToast }: Props) {
           aria-label={t("reader.backToTop")}
           onClick={scrollToTop}
         >
-          <Icon name="arrow-up" size={16} />
+          <Icon name="arrow-up" size={14} />
+          <span>{t("reader.backToTop")}</span>
         </button>
       )}
 
@@ -6888,6 +7123,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
+  const [collapsed, setCollapsed] = useState(false);
   // Identifies the latest summarize run. Closing the card mid-stream cancels
   // an effect run but the component stays mounted (hidden), so the underlying
   // request keeps streaming and its promise settles later. Only the run whose
@@ -6990,15 +7226,28 @@ function AISummary({ article }: { article: ArticleDetail }) {
   return (
     // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div
-      className="ai-card"
+      className={`ai-card${collapsed ? " is-collapsed" : ""}`}
       role="region"
       aria-label={t("reader.aiSummaryTitle")}
     >
       <div className="ai-card-head">
-        <span className="accent-ico">
-          <Icon name="sparkle-fill" size={14} />
-        </span>
-        <span className="ai-card-title">{t("reader.aiSummaryTitle")}</span>
+        <button
+          type="button"
+          className="ai-card-toggle"
+          aria-expanded={!collapsed}
+          title={
+            collapsed
+              ? t("reader.aiSummaryExpand")
+              : t("reader.aiSummaryCollapse")
+          }
+          onClick={() => setCollapsed((v) => !v)}
+        >
+          <span className="accent-ico">
+            <Icon name="sparkle-fill" size={14} />
+          </span>
+          <span className="ai-card-title">{t("reader.aiSummaryTitle")}</span>
+          <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={12} />
+        </button>
         <span className="ai-card-actions">
           <button
             type="button"
@@ -7031,43 +7280,45 @@ function AISummary({ article }: { article: ArticleDetail }) {
           </button>
         </span>
       </div>
-      <div className="ai-card-body" aria-live="polite" aria-busy={busy}>
-        {busy && !text && (
-          <div className="ai-loading">
-            <span className="ai-dot" />
-            <span className="ai-dot" />
-            <span className="ai-dot" />
-            <span className="u-ml-2">{t("reader.aiReadingFullText")}</span>
-          </div>
-        )}
-        {failed && !busy && (
-          <div className="ai-error">
-            <Icon name="alert" size={18} />
-            <span>{t("reader.aiError")}</span>
-            <button
-              type="button"
-              className="empty-retry"
-              onClick={onRegenerate}
-            >
-              <Icon name="refresh" size={12} />
-              {t("common.retry")}
-            </button>
-          </div>
-        )}
-        {text && !failed && (
-          <>
-            {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
-            {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
-            <div
-              className="ai-prose"
-              onClick={makeLinkClickHandler(article.url)}
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-              dangerouslySetInnerHTML={{ __html: html }}
-            />
-            <div className="ai-card-foot">{t("reader.aiDisclaimer")}</div>
-          </>
-        )}
-      </div>
+      {!collapsed && (
+        <div className="ai-card-body" aria-live="polite" aria-busy={busy}>
+          {busy && !text && (
+            <div className="ai-loading">
+              <span className="ai-dot" />
+              <span className="ai-dot" />
+              <span className="ai-dot" />
+              <span className="u-ml-2">{t("reader.aiReadingFullText")}</span>
+            </div>
+          )}
+          {failed && !busy && (
+            <div className="ai-error">
+              <Icon name="alert" size={18} />
+              <span>{t("reader.aiError")}</span>
+              <button
+                type="button"
+                className="empty-retry"
+                onClick={onRegenerate}
+              >
+                <Icon name="refresh" size={12} />
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
+          {text && !failed && (
+            <>
+              {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
+              <div
+                className="ai-prose"
+                onClick={makeLinkClickHandler(article.url)}
+                // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                dangerouslySetInnerHTML={{ __html: html }}
+              />
+              <div className="ai-card-foot">{t("reader.aiDisclaimer")}</div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -122,9 +122,16 @@ describe("UI style consistency & list selection symmetry", () => {
     expect(listScrollBody).toMatch(/padding:\s*4px\s+2px/);
 
     const listHeaderBody = getRuleBody(".list-header");
+    expect(listHeaderBody).toMatch(/height:\s*48px/);
     expect(listHeaderBody).toMatch(
-      /padding:\s*14px\s+calc\(var\(--list-px\)\s*\+\s*4px\)\s+8px/,
+      /padding:\s*0\s+calc\(var\(--list-px\)\s*\+\s*4px\)/,
     );
+
+    for (const topbarSel of [".sb-topbar", ".list-header", ".reader-toolbar"]) {
+      expect(getRuleBody(topbarSel), `${topbarSel} height`).toMatch(
+        /height:\s*48px/,
+      );
+    }
 
     const darkIndicator = getRuleBody(
       '[data-palette="paper"][data-mode="dark"] .art.active::before',

@@ -1,6 +1,69 @@
 /* Custom quick prompts manager & leading `/` slash menu for AIChatPanel.
  * Uses only design tokens declared in src/styles.css (zero hardcoded hex). */
 
+.ai-head-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--seg-bg);
+  border: 1px solid var(--hair);
+  flex-shrink: 0;
+}
+
+.ai-head-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ai-head-tab:hover {
+  color: var(--ink);
+}
+
+.ai-head-tab.on {
+  background: var(--seg-active-bg);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--seg-active-shadow);
+}
+
+.ai-head-tab:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.ai-chat[data-font-size="sm"] {
+  --ai-msg-fs: 12.5px;
+}
+
+.ai-chat[data-font-size="md"] {
+  --ai-msg-fs: 13.5px;
+}
+
+.ai-chat[data-font-size="lg"] {
+  --ai-msg-fs: 15px;
+}
+
+.ai-chat .ai-msg-bubble,
+.ai-chat .ai-prose {
+  font-size: var(--ai-msg-fs, 13.5px);
+}
+
 .ai-starter-chip--custom {
   border-color: var(--accent);
   background: var(--accent-soft);

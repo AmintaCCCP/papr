@@ -129,7 +129,7 @@ describe("Reader Read Aloud integration", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders a direct top-level Read Aloud toolbar button, starts TTS without mutating marks, and supports click-to-jump", async () => {
+  it("exposes Read Aloud inside the Reader more menu, starts TTS without mutating marks, and supports click-to-jump", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -140,20 +140,20 @@ describe("Reader Read Aloud integration", () => {
       </QueryClientProvider>,
     );
 
-    const readAloudBtn = await waitFor(() =>
-      screen.getByRole("button", { name: "Read aloud" }),
+    const moreBtn = await waitFor(() =>
+      screen.getByTestId("reader-more-menu-btn"),
     );
     await waitFor(() => {
       expect(container.querySelectorAll("mark[data-hl='7']").length).toBe(1);
     });
-    // All existing top-level toolbar buttons remain direct buttons.
+    // Core reading buttons remain directly on the 48px toolbar.
     expect(screen.getByRole("button", { name: "Star (S)" })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Translate article" }),
-    ).toBeTruthy();
-    expect(readAloudBtn.closest(".reader-toolbar")).toBeTruthy();
+    expect(container.querySelector(".tr-seg")).toBeTruthy();
+    expect(moreBtn.closest(".reader-toolbar")).toBeTruthy();
 
-    // Start Read Aloud.
+    // Start Read Aloud from the More menu.
+    fireEvent.click(moreBtn);
+    const readAloudBtn = screen.getByRole("menuitem", { name: "Read aloud" });
     fireEvent.click(readAloudBtn);
 
     const state = usePlayer.getState();
@@ -213,7 +213,8 @@ describe("Reader Read Aloud integration", () => {
       expect(container.querySelectorAll(".papr-bilingual-tr").length).toBe(2);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
 
     const state = usePlayer.getState();
     expect(state.track?.kind).toBe("tts");
@@ -263,7 +264,8 @@ describe("Reader Read Aloud integration", () => {
       ).not.toBeNull();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
     const state = usePlayer.getState();
     expect(state.track?.kind).toBe("tts");
     if (state.track?.kind === "tts") {
@@ -311,7 +313,8 @@ describe("Reader Read Aloud integration", () => {
     const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
     fireEvent.click(segButtons[1]); // Bilingual while streaming with no blocks yet
 
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
     const state = usePlayer.getState();
     expect(state.track?.kind).toBe("tts");
     if (state.track?.kind === "tts") {
@@ -344,29 +347,33 @@ describe("Reader Read Aloud integration", () => {
     });
 
     // Start TTS in Original view.
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
     expect(usePlayer.getState().track?.kind).toBe("tts");
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
     expect(
       screen
-        .getByRole("button", { name: "Pause read aloud" })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
+        .getByRole("menuitem", { name: "Pause read aloud" })
+        .classList.contains("on"),
+    ).toBe(true);
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
 
-    // Switch Original -> Bilingual -> stops stale TTS and resets toolbar button.
+    // Switch Original -> Bilingual -> stops stale TTS and resets menu item.
     const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
     fireEvent.click(segButtons[1]);
     await waitFor(() => {
       expect(usePlayer.getState().track).toBeNull();
       expect(usePlayer.getState().playing).toBe(false);
     });
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
     expect(
       screen
-        .getByRole("button", { name: "Read aloud" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
+        .getByRole("menuitem", { name: "Read aloud" })
+        .classList.contains("on"),
+    ).toBe(false);
 
     // Start TTS in Bilingual, then switch to Translation -> stops stale TTS.
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
     expect(usePlayer.getState().track?.kind).toBe("tts");
     fireEvent.click(segButtons[2]);
     await waitFor(() => {
@@ -374,7 +381,8 @@ describe("Reader Read Aloud integration", () => {
     });
 
     // Start TTS in Translation, then switch to Original -> stops stale TTS.
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
     expect(usePlayer.getState().track?.kind).toBe("tts");
     fireEvent.click(segButtons[0]);
     await waitFor(() => {
@@ -382,10 +390,12 @@ describe("Reader Read Aloud integration", () => {
     });
 
     // Start TTS in Original, then toggle Extracted Full Text -> stops stale TTS.
-    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
     expect(usePlayer.getState().track?.kind).toBe("tts");
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
     fireEvent.click(
-      screen.getByRole("button", { name: "Toggle full text / summary" }),
+      screen.getByRole("menuitem", { name: "Toggle full text / summary" }),
     );
     await waitFor(() => {
       expect(usePlayer.getState().track).toBeNull();

@@ -135,9 +135,9 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
         'button[title*="Obsidian"], button[aria-label*="Obsidian"]',
       ),
     ).toBeTruthy();
-    // WebView and Open in browser buttons stay right of spacer alongside Aa
+    // Aa button stays right of spacer on the 48px Reader toolbar
     const aaBtn = container.querySelector(".tb-btn.tb-aa");
-    const spacer = container.querySelector(".tb-btn.spacer");
+    const spacer = container.querySelector(".tb-spacer");
     expect(aaBtn).toBeTruthy();
     expect(spacer).toBeTruthy();
     if (!spacer || !aaBtn) throw new Error("Missing toolbar elements");

@@ -66,37 +66,37 @@ const renderToolbar = () => {
   );
 };
 
+const openListMoreMenu = (container: HTMLElement) => {
+  const moreBtn = container.querySelector<HTMLButtonElement>(
+    '[data-testid="list-more-menu-btn"]',
+  )!;
+  if (moreBtn.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(moreBtn);
+  }
+  return container.querySelector<HTMLElement>(".list-more-menu")!;
+};
+
 describe("ArticleList toolbar controls", () => {
-  it("renders separate auto-translate toggle and AI dedup action outside any segmented group", async () => {
+  it("keeps AI dedup in the 48px header and exposes auto-translate, hide summary, and triage criteria inside the more menu", async () => {
     const { container } = renderToolbar();
 
-    const toggle = await waitFor(
-      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
-    );
     const dedupBtn =
       container.querySelector<HTMLButtonElement>(".list-action-btn");
-
-    expect(toggle).toBeTruthy();
     expect(dedupBtn).toBeTruthy();
-    expect(toggle.closest(".s-seg")).toBeNull();
     expect(dedupBtn!.closest(".s-seg")).toBeNull();
-    const toolbar = container.querySelector(".list-toolbar");
-    const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
-    expect(toolbarActions).toBeTruthy();
-    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(8);
-    expect(
-      toolbarActions?.querySelector(
-        `button[aria-label="${i18n.t("articleList.hideSummary")}"]`,
-      ),
-    ).toBeTruthy();
-    expect(
-      toolbarActions?.querySelector(
-        `button[aria-label="${i18n.t("triage.criteria.openBtn")}"]`,
-      ),
-    ).toBeTruthy();
-    expect(toggle.closest(".list-toolbar")).toBe(toolbar);
-    expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    const header = container.querySelector(".list-header");
+    expect(header).toBeTruthy();
+    expect(dedupBtn!.closest(".list-header")).toBe(header);
+
+    const menu = openListMoreMenu(container);
+    const toggle = await waitFor(
+      () => menu.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    expect(toggle).toBeTruthy();
+    expect(toggle.closest(".s-seg")).toBeNull();
+    expect(menu.textContent).toContain(i18n.t("articleList.hideSummary"));
+    expect(menu.textContent).toContain(i18n.t("triage.criteria.openBtn"));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(toggle.getAttribute("title")).toBe(
       i18n.t("articleList.translateToggleOff"),
     );
@@ -108,7 +108,7 @@ describe("ArticleList toolbar controls", () => {
       expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "auto");
     });
     await waitFor(() => {
-      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
       expect(toggle.classList.contains("on")).toBe(true);
       expect(toggle.getAttribute("title")).toBe(
         i18n.t("articleList.translateToggleOn"),
@@ -118,7 +118,7 @@ describe("ArticleList toolbar controls", () => {
     fireEvent.click(toggle);
     await waitFor(() => {
       expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "off");
-      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
     });
   });
 
@@ -126,10 +126,11 @@ describe("ArticleList toolbar controls", () => {
     act(() => useUi.setState({ query: { kind: "starred" } }));
     const { container } = renderToolbar();
 
+    expect(container.querySelector(".list-action-btn")).toBeNull();
+    openListMoreMenu(container);
     await waitFor(() => {
       expect(container.querySelector(".list-toggle-btn")).toBeTruthy();
     });
-    expect(container.querySelector(".list-action-btn")).toBeNull();
   });
 
   it("ignores rapid double-clicks while saving and re-enables on error for retry", async () => {
@@ -142,6 +143,7 @@ describe("ArticleList toolbar controls", () => {
     );
 
     const { container } = renderToolbar();
+    openListMoreMenu(container);
     const toggle = await waitFor(
       () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
@@ -158,12 +160,12 @@ describe("ArticleList toolbar controls", () => {
     });
 
     await waitFor(() => expect(toggle.disabled).toBe(false));
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
 
     fireEvent.click(toggle);
     await waitFor(() => {
       expect(h.setSetting).toHaveBeenCalledTimes(2);
-      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
     });
   });
 
@@ -178,6 +180,7 @@ describe("ArticleList toolbar controls", () => {
     );
 
     const { container } = renderToolbar();
+    openListMoreMenu(container);
     const toggle = await waitFor(
       () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
@@ -192,7 +195,7 @@ describe("ArticleList toolbar controls", () => {
 
     await waitFor(() => {
       expect(toggle.disabled).toBe(false);
-      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
     });
   });
 
@@ -204,6 +207,7 @@ describe("ArticleList toolbar controls", () => {
     );
 
     const { container, getByRole } = renderToolbar();
+    openListMoreMenu(container);
     const group = await waitFor(() =>
       getByRole("group", { name: i18n.t("articleList.translateMode") }),
     );
@@ -225,6 +229,6 @@ describe("ArticleList toolbar controls", () => {
     const toggle = await waitFor(
       () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
 });
