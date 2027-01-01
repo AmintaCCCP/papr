@@ -10,6 +10,12 @@ export interface TopicTimelineFilterCopy {
   statusAll: string;
   statusUnread: string;
   statusMilestone: string;
+  daysShort14: string;
+  daysShort30: string;
+  filterTriggerLabel: string;
+  filterTriggerActiveAria: (count: number) => string;
+  filterPopoverTitle: string;
+  dateSectionLabel: string;
   highRelevanceLabel: string;
   highRelevanceTitle: string;
   sourceDistToggle: string;
@@ -19,6 +25,7 @@ export interface TopicTimelineFilterCopy {
   activeFilterPrefix: string;
   activeCount: (count: number) => string;
   resetFilters: string;
+  removeFilterAria: (label: string) => string;
   markFilteredRead: (count: number) => string;
   markingFilteredRead: string;
   confirmMarkReadPrompt: (count: number) => string;
@@ -39,18 +46,25 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     filterBarAria: "筛选与来源分布",
     statusGroupAria: "文章状态筛选",
     statusAll: "全部",
-    statusUnread: "仅看未读",
-    statusMilestone: "仅看里程碑",
-    highRelevanceLabel: "高相关 ≥80%",
-    highRelevanceTitle: "仅显示匹配度 ≥80% 的高置信度文章",
+    statusUnread: "未读",
+    statusMilestone: "里程碑",
+    daysShort14: "14天",
+    daysShort30: "30天",
+    filterTriggerLabel: "筛选",
+    filterTriggerActiveAria: (count) => `筛选（已启用 ${count} 项）`,
+    filterPopoverTitle: "筛选",
+    dateSectionLabel: "日期",
+    highRelevanceLabel: "仅高相关 (≥ 0.8)",
+    highRelevanceTitle: "仅显示匹配度 ≥ 0.8 的高置信度文章",
     sourceDistToggle: "来源分布",
     sourceDistBarAria: "来源贡献分布条",
     sourceOther: "其他",
     sourceTooltip: (name, count, ratio) => `${name} · ${count} 篇 (${ratio}%)`,
     activeFilterPrefix: "已筛选：",
     activeCount: (count) => `${count} 篇`,
-    resetFilters: "重置",
-    markFilteredRead: (count) => `筛选结果一键已读 (${count})`,
+    resetFilters: "清除",
+    removeFilterAria: (label) => `移除筛选：${label}`,
+    markFilteredRead: (count) => `标为已读 (${count})`,
     markingFilteredRead: "标记中…",
     confirmMarkReadPrompt: (count) => `确认标为已读 (${count})？`,
     confirmMarkReadYes: "确认",
@@ -70,8 +84,14 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     statusAll: "All",
     statusUnread: "Unread",
     statusMilestone: "Milestones",
-    highRelevanceLabel: "High ≥80%",
-    highRelevanceTitle: "Show only high-confidence matches (≥80%)",
+    daysShort14: "14d",
+    daysShort30: "30d",
+    filterTriggerLabel: "Filter",
+    filterTriggerActiveAria: (count) => `Filter (${count} active)`,
+    filterPopoverTitle: "Filter",
+    dateSectionLabel: "Date",
+    highRelevanceLabel: "High relevance (≥ 0.8)",
+    highRelevanceTitle: "Show only high-confidence matches (≥ 0.8)",
     sourceDistToggle: "Sources",
     sourceDistBarAria: "Source contribution distribution",
     sourceOther: "Other",
@@ -79,8 +99,9 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
       `${name} · ${count} articles (${ratio}%)`,
     activeFilterPrefix: "Filtered: ",
     activeCount: (count) => `${count} items`,
-    resetFilters: "Reset",
-    markFilteredRead: (count) => `Mark filtered read (${count})`,
+    resetFilters: "Clear",
+    removeFilterAria: (label) => `Remove filter: ${label}`,
+    markFilteredRead: (count) => `Mark read (${count})`,
     markingFilteredRead: "Marking…",
     confirmMarkReadPrompt: (count) => `Mark ${count} read?`,
     confirmMarkReadYes: "Confirm",
@@ -98,18 +119,25 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     filterBarAria: "フィルターと配信元分布",
     statusGroupAria: "記事ステータスフィルター",
     statusAll: "すべて",
-    statusUnread: "未読のみ",
+    statusUnread: "未読",
     statusMilestone: "マイルストーン",
-    highRelevanceLabel: "高関連 ≥80%",
-    highRelevanceTitle: "一致度 80% 以上の記事のみ表示",
+    daysShort14: "14日",
+    daysShort30: "30日",
+    filterTriggerLabel: "絞り込み",
+    filterTriggerActiveAria: (count) => `絞り込み（${count} 件適用中）`,
+    filterPopoverTitle: "絞り込み",
+    dateSectionLabel: "日付",
+    highRelevanceLabel: "高関連のみ (≥ 0.8)",
+    highRelevanceTitle: "一致度 0.8 以上の記事のみ表示",
     sourceDistToggle: "配信元分布",
     sourceDistBarAria: "配信元の割合バー",
     sourceOther: "その他",
     sourceTooltip: (name, count, ratio) => `${name} · ${count} 件 (${ratio}%)`,
     activeFilterPrefix: "絞り込み：",
     activeCount: (count) => `${count} 件`,
-    resetFilters: "リセット",
-    markFilteredRead: (count) => `絞り込み結果を既読 (${count})`,
+    resetFilters: "クリア",
+    removeFilterAria: (label) => `フィルターを解除：${label}`,
+    markFilteredRead: (count) => `既読にする (${count})`,
     markingFilteredRead: "処理中…",
     confirmMarkReadPrompt: (count) => `${count} 件を既読にしますか？`,
     confirmMarkReadYes: "既読にする",

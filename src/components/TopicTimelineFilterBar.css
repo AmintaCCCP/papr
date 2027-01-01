@@ -1,4 +1,4 @@
-/* ===== Topic Timeline — Editorial Quiet Redesign & Advanced Filter Bar ===== */
+/* ===== Topic Timeline — Minimal Editorial Quiet UI & On-Demand Filter Popover ===== */
 
 /* Segmented palette slots for the 4-color + Other muted paper distribution bar.
    All colors derive strictly from Papr theme tokens so light, dark, and e-ink
@@ -12,137 +12,25 @@
   background: var(--paper);
 }
 
-/* ── Top Toolbar ── */
-.topic-timeline .topic-timeline-bar {
-  margin: 0;
-  padding: 11px 16px;
-  gap: 8px 12px;
-  border-bottom: 1px solid var(--hair);
-  background: var(--panel);
-}
-
-/* ── 14-Day Activity Heatmap Strip ── */
-.topic-timeline .topic-daystrip {
-  margin: 0;
-  padding: 9px 14px 10px;
-  gap: 3px;
-  border-bottom: 1px solid var(--hair);
-  background: color-mix(in srgb, var(--panel) 55%, var(--paper));
-}
-
-.topic-timeline .topic-daystrip-cell {
-  padding: 5px 1px 9px;
-  gap: 2px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.15;
-  transition:
-    background var(--transition-fast),
-    border-color var(--transition-fast),
-    color var(--transition-fast);
-}
-
-.topic-timeline .topic-daystrip-cell:hover {
-  background: var(--hover);
-  border-color: var(--hair);
-  color: var(--ink-2);
-}
-
-.topic-timeline .topic-daystrip-cell:focus-visible {
-  outline: var(--focus-ring-width) solid var(--focus-ring);
-  outline-offset: -1px;
-}
-
-.topic-timeline .topic-daystrip-cell::after {
-  left: 5px;
-  right: 5px;
-  bottom: 3px;
-  height: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--hair-strong);
-  opacity: 0.45;
-}
-
-.topic-timeline .topic-daystrip-cell.l1::after {
-  background: var(--accent);
-  opacity: 0.35;
-}
-
-.topic-timeline .topic-daystrip-cell.l2::after {
-  background: var(--accent);
-  opacity: 0.68;
-}
-
-.topic-timeline .topic-daystrip-cell.l3::after {
-  background: var(--accent);
-  opacity: 1;
-}
-
-.topic-timeline .topic-daystrip-date {
-  font-size: 9.5px;
-  letter-spacing: -0.01em;
-}
-
-.topic-timeline .topic-daystrip-count {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.topic-timeline .topic-daystrip-cell.is-empty .topic-daystrip-count {
-  color: var(--muted);
-  font-weight: 400;
-}
-
-.topic-timeline .topic-daystrip-cell.on {
-  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.topic-timeline .topic-daystrip-cell.on .topic-daystrip-count {
-  color: var(--accent);
-}
-
-.topic-timeline .topic-daystrip-cell.is-today:not(.on) {
-  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-  color: var(--accent);
-}
-
-.topic-timeline .topic-daystrip-cell.is-today:not(.on) .topic-daystrip-count {
-  color: var(--accent);
-}
-
-.topic-timeline .topic-daystrip-milestone {
-  top: 3px;
-  right: 3px;
-  width: 4px;
-  height: 4px;
-  background: var(--accent);
-}
-
-/* ── Focus Filter Bar & Source Distribution ── */
-.ttf-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 9px 16px;
-  border-bottom: 1px solid var(--hair);
-  background: var(--panel);
+/* ── Minimal Single-Row Top Bar ── */
+.ttf-topbar-wrap {
+  container-type: inline-size;
+  container-name: topic-timeline-bar;
   flex-shrink: 0;
+  border-bottom: 1px solid var(--hair);
+  background: var(--panel);
 }
 
-.ttf-row {
+.topic-timeline .topic-timeline-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  min-width: 0;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 12px;
+  min-height: 38px;
+  background: transparent;
 }
 
 .ttf-seg {
@@ -151,16 +39,16 @@
   padding: 2px;
   border-radius: var(--radius-md);
   background: var(--paper);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--hair);
   min-width: 0;
-  max-width: 100%;
+  flex-shrink: 1;
 }
 
 .ttf-seg-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
+  padding: 3px 7px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -168,7 +56,7 @@
   font: inherit;
   font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.3;
   white-space: nowrap;
   cursor: pointer;
   font-variant-numeric: tabular-nums;
@@ -189,33 +77,45 @@
 
 .ttf-seg-btn.is-active {
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--ink);
   font-weight: 600;
   box-shadow: var(--shadow-raise);
 }
 
 .ttf-seg-count {
   font-size: 10.5px;
-  opacity: 0.8;
+  color: var(--muted);
 }
 
-.ttf-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  min-width: 0;
+.ttf-seg-btn.is-active .ttf-seg-count {
+  color: var(--accent);
 }
 
-.ttf-toggle-btn {
+/* Right-side compact controls */
+.topic-timeline .topic-timeline-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 4px;
-  padding: 4px 8px;
+  flex-shrink: 0;
+}
+
+.ttf-days-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--hair-strong);
   background: var(--paper);
-  color: var(--ink-2);
+  border: 1px solid var(--hair);
+  flex-shrink: 0;
+}
+
+.ttf-days-btn {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
   font: inherit;
   font-size: 11px;
   font-weight: 500;
@@ -225,85 +125,447 @@
   font-variant-numeric: tabular-nums;
   transition:
     background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ttf-days-btn:hover {
+  color: var(--ink);
+}
+
+.ttf-days-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.ttf-days-btn.is-active {
+  background: var(--panel-2);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-raise);
+}
+
+.ttf-icon-action {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--transition-fast),
     border-color var(--transition-fast),
     color var(--transition-fast);
 }
 
-.ttf-toggle-btn:hover {
+.ttf-icon-action:hover {
   background: var(--hover);
   color: var(--ink);
 }
 
-.ttf-toggle-btn:focus-visible {
+.ttf-icon-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ttf-icon-action:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: 1px;
 }
 
-.ttf-toggle-btn.is-active {
-  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+.ttf-filter-trigger.is-open,
+.ttf-filter-trigger.has-active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent);
-  font-weight: 600;
 }
 
-.ttf-dist-toggle {
+.ttf-filter-badge {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 4px 7px;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ttf-summarize-btn {
+  color: var(--accent);
+}
+
+.ttf-summarize-btn:hover {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+}
+
+/* Harmonize TopicFeedExportPopover trigger button inside the minimal top bar */
+.topic-timeline .topic-timeline-bar .topic-feed-export-trigger {
+  height: 26px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 11px;
+  color: var(--ink-2);
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.3;
-  white-space: nowrap;
+  gap: 4px;
+  box-shadow: none;
+}
+
+.topic-timeline .topic-timeline-bar .topic-feed-export-trigger:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.topic-timeline .topic-timeline-bar .topic-feed-export-trigger.is-open {
+  background: var(--selected);
+  border-color: var(--hair-strong);
+  color: var(--ink);
+}
+
+/* Responsive container-query tightening so 387px narrow panes stay single-row
+   with zero horizontal overflow while keeping accessible labels in the DOM. */
+@container topic-timeline-bar (max-width: 640px) {
+  .ttf-summarize-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .ttf-summarize-btn {
+    padding: 0 6px;
+  }
+}
+
+@container topic-timeline-bar (max-width: 500px) {
+  .topic-timeline .topic-timeline-bar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .ttf-seg-btn {
+    padding: 3px 5px;
+    font-size: 11px;
+    gap: 3px;
+  }
+
+  .ttf-seg-count {
+    font-size: 10px;
+  }
+
+  .ttf-days-btn {
+    padding: 2px 5px;
+    font-size: 10.5px;
+  }
+
+  .ttf-action-label,
+  .topic-timeline .topic-timeline-bar .topic-feed-export-trigger > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .ttf-icon-action,
+  .topic-timeline .topic-timeline-bar .topic-feed-export-trigger {
+    padding: 0 6px;
+  }
+}
+
+/* ── On-Demand Filter Popover ── */
+.ttf-filter-popover {
+  position: fixed;
+  z-index: 220;
+  width: 316px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  padding: 12px 14px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  box-shadow: var(--shadow-pop), var(--shadow-ring);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ttf-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ttf-pop-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: 0.01em;
+}
+
+.ttf-pop-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ttf-pop-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
   cursor: pointer;
   transition:
     background var(--transition-fast),
     color var(--transition-fast);
 }
 
-.ttf-dist-toggle:hover {
+.ttf-pop-close:hover {
   background: var(--hover);
   color: var(--ink);
 }
 
-.ttf-dist-toggle:focus-visible {
+.ttf-pop-close:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: 1px;
 }
 
-.ttf-dist-toggle.is-open {
-  color: var(--ink);
+.ttf-pop-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--hair);
 }
 
-.ttf-dist-caret {
-  display: inline-block;
-  font-size: 9px;
-  transition: transform var(--transition-fast);
+.ttf-pop-switch-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
-.ttf-dist-toggle.is-open .ttf-dist-caret {
-  transform: rotate(180deg);
+.ttf-pop-count {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
-/* ── Collapsible Source Contribution Panel ── */
-.ttf-dist-panel {
+.ttf-switch {
+  position: relative;
+  width: 32px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hair-strong);
+  background: var(--paper);
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ttf-switch:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ttf-switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ttf-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+  transition:
+    transform var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.ttf-switch[aria-checked="true"] .ttf-switch-thumb {
+  transform: translateX(14px);
+  background: var(--on-accent);
+}
+
+.ttf-pop-section {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hair);
 }
 
+.ttf-pop-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ttf-pop-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+/* Compact 7x2 Mini Heatmap Grid inside Filter Popover */
+.ttf-mini-daygrid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+}
+
+.ttf-filter-popover .topic-daystrip-cell {
+  padding: 4px 2px 8px;
+  gap: 1px;
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.15;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ttf-filter-popover .topic-daystrip-cell:hover {
+  background: var(--hover);
+  border-color: var(--hair-strong);
+  color: var(--ink);
+}
+
+.ttf-filter-popover .topic-daystrip-cell:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.ttf-filter-popover .topic-daystrip-cell::after {
+  left: 6px;
+  right: 6px;
+  bottom: 3px;
+  height: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--hair-strong);
+  opacity: 0.4;
+}
+
+.ttf-filter-popover .topic-daystrip-cell.l1::after {
+  background: var(--accent);
+  opacity: 0.35;
+}
+
+.ttf-filter-popover .topic-daystrip-cell.l2::after {
+  background: var(--accent);
+  opacity: 0.68;
+}
+
+.ttf-filter-popover .topic-daystrip-cell.l3::after {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.ttf-filter-popover .topic-daystrip-date {
+  font-size: 9.5px;
+  letter-spacing: -0.01em;
+}
+
+.ttf-filter-popover .topic-daystrip-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ttf-filter-popover .topic-daystrip-cell.is-empty .topic-daystrip-count {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.ttf-filter-popover .topic-daystrip-cell.on {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ttf-filter-popover .topic-daystrip-cell.on .topic-daystrip-count {
+  color: var(--accent);
+}
+
+.ttf-filter-popover .topic-daystrip-cell.is-today:not(.on) {
+  background: color-mix(in srgb, var(--accent) 9%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent);
+}
+
+.ttf-filter-popover
+  .topic-daystrip-cell.is-today:not(.on)
+  .topic-daystrip-count {
+  color: var(--accent);
+}
+
+.ttf-filter-popover .topic-daystrip-milestone {
+  top: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  background: var(--accent);
+}
+
+/* Source Distribution Bar & Wrapped Pills inside Filter Popover */
 .ttf-dist-track {
   display: flex;
   align-items: stretch;
   gap: 2px;
   width: 100%;
-  height: 7px;
+  height: 6px;
   border-radius: var(--radius-pill);
   overflow: hidden;
   background: var(--paper);
@@ -316,9 +578,7 @@
   border: 0;
   cursor: pointer;
   opacity: 0.88;
-  transition:
-    opacity var(--transition-fast),
-    transform var(--transition-fast);
+  transition: opacity var(--transition-fast);
 }
 
 .ttf-dist-seg:first-child {
@@ -341,7 +601,7 @@
 }
 
 .ttf-dist-seg.is-dimmed {
-  opacity: 0.3;
+  opacity: 0.28;
 }
 
 .ttf-dist-seg.is-selected {
@@ -366,31 +626,25 @@
 
 .ttf-source-pills {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-bottom: 1px;
-}
-
-.ttf-source-pills::-webkit-scrollbar {
-  display: none;
 }
 
 .ttf-source-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  padding: 3px 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--hair-strong);
-  background: var(--paper);
+  background: var(--panel);
   color: var(--ink-2);
   font: inherit;
   font-size: 11px;
   line-height: 1.3;
   white-space: nowrap;
-  flex-shrink: 0;
+  max-width: 100%;
   cursor: pointer;
   font-variant-numeric: tabular-nums;
   transition:
@@ -424,14 +678,14 @@
 }
 
 .ttf-source-name {
-  max-width: 140px;
+  max-width: 130px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .ttf-source-meta {
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 10px;
 }
 
 .ttf-source-pill.is-active .ttf-source-meta {
@@ -439,24 +693,74 @@
   opacity: 0.85;
 }
 
-/* ── Slim Active-Filter Status Strip & Batch Mark-Read ── */
+/* ── Conditional Slim Active-Filter Capsule Strip (<= 32px) ── */
 .ttf-status-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  padding: 7px 16px;
+  gap: 6px 8px;
+  min-height: 30px;
+  padding: 3px 12px;
   border-bottom: 1px solid var(--hair);
-  background: color-mix(in srgb, var(--panel) 65%, var(--paper));
-  font-size: 11.5px;
+  background: color-mix(in srgb, var(--panel) 55%, var(--paper));
+  font-size: 11px;
   color: var(--muted);
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 
+.ttf-active-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ttf-active-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.ttf-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  color: var(--accent);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ttf-active-pill:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+
+.ttf-active-pill:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.ttf-active-pill-text {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ttf-status-summary {
-  flex: 1 1 140px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -466,9 +770,8 @@
 .ttf-status-actions {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
-  flex-wrap: wrap;
 }
 
 .ttf-reset-link {
@@ -477,7 +780,9 @@
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   border-radius: var(--radius-xs);
   transition: color var(--transition-fast);
@@ -488,6 +793,11 @@
   text-decoration: underline;
 }
 
+.ttf-reset-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .ttf-reset-link:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: 1px;
@@ -496,23 +806,23 @@
 .ttf-bulk-read-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--hair-strong);
   background: var(--panel-2);
   color: var(--ink);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
   font-variant-numeric: tabular-nums;
   transition:
     background var(--transition-fast),
-    border-color var(--transition-fast),
-    color var(--transition-fast);
+    border-color var(--transition-fast);
 }
 
 .ttf-bulk-read-btn:hover {
@@ -537,24 +847,26 @@
 .ttf-bulk-confirm {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 6px 2px 8px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 5px 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .ttf-bulk-confirm-yes {
-  padding: 2px 7px;
+  padding: 2px 6px;
   border: 0;
   border-radius: var(--radius-xs);
   background: var(--accent);
   color: var(--on-accent);
   font: inherit;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -573,7 +885,7 @@
   outline-offset: 1px;
 }
 
-/* ── Redesigned Timeline Scroll Area, Day Headers & Article Cards ── */
+/* ── Editorial Quiet Timeline Scroll Area, Day Headers & Article Rows ── */
 .topic-timeline .topic-timeline-scroll {
   padding: 0 0 36px;
 }
@@ -584,19 +896,19 @@
   justify-content: space-between;
   gap: 8px;
   margin: 0;
-  padding: 8px 16px;
-  font-size: 11.5px;
+  padding: 7px 14px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--ink-2);
-  letter-spacing: 0.02em;
-  background: color-mix(in srgb, var(--panel) 72%, var(--paper));
+  color: var(--muted);
+  letter-spacing: 0.03em;
+  background: color-mix(in srgb, var(--panel) 60%, var(--paper));
   border-top: 1px solid var(--hair);
   border-bottom: 1px solid var(--hair);
   font-variant-numeric: tabular-nums;
 }
 
 .ttf-day-unread {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--muted);
 }
@@ -608,7 +920,7 @@
 
 .topic-timeline .topic-timeline-item.is-milestone {
   border-left: 3px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, var(--paper));
+  background: color-mix(in srgb, var(--accent) 7%, var(--paper));
 }
 
 .topic-timeline .topic-timeline-item.active {
@@ -645,7 +957,7 @@
 }
 
 .topic-timeline .topic-timeline-item.is-milestone:hover {
-  background: color-mix(in srgb, var(--accent) 12%, var(--paper));
+  background: color-mix(in srgb, var(--accent) 11%, var(--paper));
 }
 
 .topic-timeline .topic-timeline-item.active:hover {
@@ -763,30 +1075,10 @@
 }
 
 [data-eink="on"] .ttf-seg,
-[data-eink="on"] .ttf-toggle-btn,
+[data-eink="on"] .ttf-days-seg,
 [data-eink="on"] .ttf-source-pill,
-[data-eink="on"] .ttf-bulk-read-btn {
+[data-eink="on"] .ttf-bulk-read-btn,
+[data-eink="on"] .ttf-filter-popover,
+[data-eink="on"] .ttf-switch {
   border-color: var(--control-border);
-}
-
-/* ── Narrow Column (<= 420px) Graceful Tightening ── */
-@media (max-width: 420px) {
-  .topic-timeline .topic-timeline-bar,
-  .ttf-bar,
-  .ttf-status-strip,
-  .topic-timeline .topic-timeline-date {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
-
-  .topic-timeline .topic-daystrip {
-    padding-left: 8px;
-    padding-right: 8px;
-    gap: 2px;
-  }
-
-  .ttf-seg-btn {
-    padding: 3px 6px;
-    font-size: 11px;
-  }
 }
