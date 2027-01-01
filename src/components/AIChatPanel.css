@@ -1,6 +1,95 @@
 /* Custom quick prompts manager & leading `/` slash menu for AIChatPanel.
  * Uses only design tokens declared in src/styles.css (zero hardcoded hex). */
 
+.ai-chat {
+  container-type: inline-size;
+}
+
+/* Narrow panels (<=400px) cannot fit the tab labels plus up to six header
+   action buttons on one 48px line; collapse the segmented tabs to icons.
+   Both tabs keep aria-label/title, so the icon-only state stays accessible. */
+@container (max-width: 400px) {
+  .ai-head-tab {
+    padding: 0 6px;
+  }
+
+  .ai-head-tab span {
+    display: none;
+  }
+}
+
+.ai-head-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--seg-bg);
+  border: 1px solid var(--control-border);
+  flex-shrink: 0;
+}
+
+.ai-head-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.ai-head-tab:hover {
+  color: var(--ink);
+}
+
+.ai-head-tab.on {
+  background: var(--seg-active-bg);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--seg-active-shadow);
+}
+
+.ai-head-tab:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.ai-chat[data-font-size="sm"] {
+  --ai-msg-fs: 12.5px;
+}
+
+.ai-chat[data-font-size="md"] {
+  --ai-msg-fs: 13.5px;
+}
+
+.ai-chat[data-font-size="lg"] {
+  --ai-msg-fs: 15px;
+}
+
+/* Higher specificity than the .ai-chat-msg / .ai-chat-msg.assistant .ai-prose
+   font sizes in styles.css, so the Aa cycle actually changes the transcript. */
+.ai-chat[data-font-size] .ai-chat-msg,
+.ai-chat[data-font-size] .ai-chat-msg.assistant .ai-prose {
+  font-size: var(--ai-msg-fs, 13.5px);
+}
+
 .ai-starter-chip--custom {
   border-color: var(--accent);
   background: var(--accent-soft);

@@ -184,13 +184,25 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
       0,
     );
 
-    const toggleBtn = mustFind(
-      container.querySelector<HTMLButtonElement>(
-        `button[aria-label="${i18n.t("articleList.hideSummary")}"]`,
+    fireEvent.click(
+      mustFind(
+        container.querySelector<HTMLButtonElement>(
+          '[data-testid="list-more-menu-btn"]',
+        ),
+        "list more menu button",
       ),
+    );
+    const toggleBtn = mustFind(
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>(
+          ".list-more-menu [role='menuitemcheckbox']",
+        ),
+      ).find((b) =>
+        b.textContent?.includes(i18n.t("articleList.hideSummary")),
+      ) ?? null,
       "hideSummary button",
     );
-    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(toggleBtn.getAttribute("aria-checked")).toBe("false");
 
     fireEvent.click(toggleBtn);
 
@@ -201,12 +213,16 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
     });
 
     const showBtn = mustFind(
-      container.querySelector<HTMLButtonElement>(
-        `button[aria-label="${i18n.t("articleList.showSummary")}"]`,
-      ),
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>(
+          ".list-more-menu [role='menuitemcheckbox']",
+        ),
+      ).find((b) =>
+        b.textContent?.includes(i18n.t("articleList.showSummary")),
+      ) ?? null,
       "showSummary button",
     );
-    expect(showBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(showBtn.getAttribute("aria-checked")).toBe("true");
 
     fireEvent.click(showBtn);
 

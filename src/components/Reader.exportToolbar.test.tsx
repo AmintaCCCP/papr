@@ -208,28 +208,19 @@ describe("Reader export toolbar, study panels, transcript, AI chat, and Highligh
     );
 
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Export" })).toBeTruthy(),
+      expect(screen.getByTestId("reader-more-menu-btn")).toBeTruthy(),
     );
 
-    // Existing top-level actions remain directly visible (not collapsed)
+    // Core reading actions remain directly visible on the 48px toolbar
     expect(screen.getByRole("button", { name: /Star/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Read later/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Tags/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /AI summary/i })).toBeTruthy();
     expect(
-      screen.getByRole("button", { name: /Article AI Info Card/i }),
-    ).toBeTruthy();
-    expect(
       screen.getByRole("button", { name: /AI chat about this article/i }),
     ).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Share/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Read aloud/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Translate/i })).toBeTruthy();
     expect(
       screen.getByRole("button", { name: /Reading appearance/i }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: /Open in browser/i }),
     ).toBeTruthy();
 
     // Enabled integrations stay visible as top-level toolbar buttons
@@ -238,12 +229,20 @@ describe("Reader export toolbar, study panels, transcript, AI chat, and Highligh
     );
     expect(screen.getByRole("button", { name: /Readwise/i })).toBeTruthy();
 
-    // Open Export menu -> Export PDF & Export Markdown
-    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    // Open More menu -> Secondary reading actions & Export PDF / Markdown
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+    expect(
+      screen.getByRole("menuitem", { name: /Article AI Info Card/i }),
+    ).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /Share/i })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /Read aloud/i })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: /Open in browser/i }),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole("menuitem", { name: "Export PDF" }));
     await waitFor(() => expect(pdfSpy).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Export Markdown" }));
     await waitFor(() => expect(mdSpy).toHaveBeenCalledWith(77, false));
   });
@@ -406,14 +405,13 @@ describe("Reader export toolbar, study panels, transcript, AI chat, and Highligh
     );
 
     await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: /Article AI Info Card/i }),
-      ).toBeTruthy(),
+      expect(screen.getByTestId("reader-more-menu-btn")).toBeTruthy(),
     );
 
-    // Open modal
+    // Open modal from More menu
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
     fireEvent.click(
-      screen.getByRole("button", { name: /Article AI Info Card/i }),
+      screen.getByRole("menuitem", { name: /Article AI Info Card/i }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Article AI Info Card",
@@ -439,8 +437,9 @@ describe("Reader export toolbar, study panels, transcript, AI chat, and Highligh
     );
 
     // Re-open and close via LIFO Escape stack
+    fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
     fireEvent.click(
-      screen.getByRole("button", { name: /Article AI Info Card/i }),
+      screen.getByRole("menuitem", { name: /Article AI Info Card/i }),
     );
     await screen.findByRole("dialog", { name: "Article AI Info Card" });
     fireEvent.keyDown(window, { key: "Escape" });

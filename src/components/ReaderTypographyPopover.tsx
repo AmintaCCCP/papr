@@ -32,6 +32,7 @@ import {
 } from "../store";
 import { THEME_PRESETS } from "../themes";
 import CustomFontPicker from "./CustomFontPicker";
+import { DisplayModeControls } from "./EinkControlPopover";
 import "./ReaderTypographyPresets.css";
 
 interface Props {
@@ -39,7 +40,7 @@ interface Props {
   onClose: () => void;
 }
 
-const POPOVER_WIDTH = 320;
+const POPOVER_WIDTH = 348;
 
 function pickLocaleCopy(
   lang: string,
@@ -472,116 +473,123 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
         )}
       </div>
 
-      <label className="reader-typo-section">
-        <span className="reader-typo-label-row">
-          <span>{t("settings.reading.fontSize")}</span>
-          <span className="reader-typo-val">{readerSize}px</span>
-        </span>
-        <input
-          type="range"
-          className="reader-typo-range"
-          aria-label={t("settings.reading.fontSize")}
-          min={READER_BOUNDS.size.min}
-          max={READER_BOUNDS.size.max}
-          step={1}
-          value={readerSize}
-          onChange={(e) => setReader({ readerSize: Number(e.target.value) })}
-        />
-      </label>
-
-      <label className="reader-typo-section">
-        <span className="reader-typo-label-row">
-          <span>{t("settings.reading.lineHeight")}</span>
-          <span className="reader-typo-val">{readerLeading}%</span>
-        </span>
-        <input
-          type="range"
-          className="reader-typo-range"
-          aria-label={t("settings.reading.lineHeight")}
-          min={READER_BOUNDS.leading.min}
-          max={READER_BOUNDS.leading.max}
-          step={5}
-          value={readerLeading}
-          onChange={(e) => setReader({ readerLeading: Number(e.target.value) })}
-        />
-      </label>
-
-      <label className="reader-typo-section">
-        <span className="reader-typo-label-row">
-          <span>{t("settings.reading.maxWidth")}</span>
-          <span className="reader-typo-val">{readerWidth}px</span>
-        </span>
-        <input
-          type="range"
-          className="reader-typo-range"
-          aria-label={t("settings.reading.maxWidth")}
-          min={READER_BOUNDS.width.min}
-          max={READER_BOUNDS.width.max}
-          step={20}
-          value={readerWidth}
-          onChange={(e) => setReader({ readerWidth: Number(e.target.value) })}
-        />
-      </label>
-
-      <label className="reader-typo-section">
-        <span className="reader-typo-label-row">
-          <span>{t("settings.reading.paragraphGap")}</span>
-          <span className="reader-typo-val">
-            {(readerParagraphGap / 100).toFixed(2)}em
+      <div className="reader-typo-sliders-grid">
+        <label className="reader-typo-section">
+          <span className="reader-typo-label-row">
+            <span>{t("settings.reading.fontSize")}</span>
+            <span className="reader-typo-val">{readerSize}px</span>
           </span>
-        </span>
-        <input
-          type="range"
-          className="reader-typo-range"
-          aria-label={t("settings.reading.paragraphGap")}
-          min={READER_BOUNDS.paragraphGap.min}
-          max={READER_BOUNDS.paragraphGap.max}
-          step={5}
-          value={readerParagraphGap}
-          onChange={(e) =>
-            setReader({ readerParagraphGap: Number(e.target.value) })
-          }
-        />
-      </label>
+          <input
+            type="range"
+            className="reader-typo-range"
+            aria-label={t("settings.reading.fontSize")}
+            min={READER_BOUNDS.size.min}
+            max={READER_BOUNDS.size.max}
+            step={1}
+            value={readerSize}
+            onChange={(e) => setReader({ readerSize: Number(e.target.value) })}
+          />
+        </label>
 
-      <label className="reader-typo-section">
-        <span className="reader-typo-label-row">
-          <span>{t("settings.reading.letterSpacing")}</span>
-          <span className="reader-typo-val">{letterSpacingLabel}</span>
-        </span>
-        <input
-          type="range"
-          className="reader-typo-range"
-          aria-label={t("settings.reading.letterSpacing")}
-          min={READER_BOUNDS.letterSpacing.min}
-          max={READER_BOUNDS.letterSpacing.max}
-          step={1}
-          value={readerLetterSpacing}
-          onChange={(e) =>
-            setReader({ readerLetterSpacing: Number(e.target.value) })
-          }
-        />
-      </label>
+        <label className="reader-typo-section">
+          <span className="reader-typo-label-row">
+            <span>{t("settings.reading.lineHeight")}</span>
+            <span className="reader-typo-val">{readerLeading}%</span>
+          </span>
+          <input
+            type="range"
+            className="reader-typo-range"
+            aria-label={t("settings.reading.lineHeight")}
+            min={READER_BOUNDS.leading.min}
+            max={READER_BOUNDS.leading.max}
+            step={5}
+            value={readerLeading}
+            onChange={(e) =>
+              setReader({ readerLeading: Number(e.target.value) })
+            }
+          />
+        </label>
 
-      <div className="reader-typo-section">
-        <div className="reader-typo-label-row">
-          <span>{t("settings.reading.alignment")}</span>
-        </div>
-        <div className="reader-typo-align">
-          {alignOptions.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              data-align={opt.value}
-              aria-pressed={readerAlign === opt.value}
-              className={`reader-typo-align-btn ${readerAlign === opt.value ? "on" : ""}`}
-              onClick={() => setReaderAlign(opt.value)}
-            >
-              {opt.label}
-            </button>
-          ))}
+        <label className="reader-typo-section">
+          <span className="reader-typo-label-row">
+            <span>{t("settings.reading.maxWidth")}</span>
+            <span className="reader-typo-val">{readerWidth}px</span>
+          </span>
+          <input
+            type="range"
+            className="reader-typo-range"
+            aria-label={t("settings.reading.maxWidth")}
+            min={READER_BOUNDS.width.min}
+            max={READER_BOUNDS.width.max}
+            step={20}
+            value={readerWidth}
+            onChange={(e) => setReader({ readerWidth: Number(e.target.value) })}
+          />
+        </label>
+
+        <label className="reader-typo-section">
+          <span className="reader-typo-label-row">
+            <span>{t("settings.reading.paragraphGap")}</span>
+            <span className="reader-typo-val">
+              {(readerParagraphGap / 100).toFixed(2)}em
+            </span>
+          </span>
+          <input
+            type="range"
+            className="reader-typo-range"
+            aria-label={t("settings.reading.paragraphGap")}
+            min={READER_BOUNDS.paragraphGap.min}
+            max={READER_BOUNDS.paragraphGap.max}
+            step={5}
+            value={readerParagraphGap}
+            onChange={(e) =>
+              setReader({ readerParagraphGap: Number(e.target.value) })
+            }
+          />
+        </label>
+
+        <label className="reader-typo-section">
+          <span className="reader-typo-label-row">
+            <span>{t("settings.reading.letterSpacing")}</span>
+            <span className="reader-typo-val">{letterSpacingLabel}</span>
+          </span>
+          <input
+            type="range"
+            className="reader-typo-range"
+            aria-label={t("settings.reading.letterSpacing")}
+            min={READER_BOUNDS.letterSpacing.min}
+            max={READER_BOUNDS.letterSpacing.max}
+            step={1}
+            value={readerLetterSpacing}
+            onChange={(e) =>
+              setReader({ readerLetterSpacing: Number(e.target.value) })
+            }
+          />
+        </label>
+
+        <div className="reader-typo-section">
+          <div className="reader-typo-label-row">
+            <span>{t("settings.reading.alignment")}</span>
+          </div>
+          <div className="reader-typo-align">
+            {alignOptions.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                data-align={opt.value}
+                aria-pressed={readerAlign === opt.value}
+                className={`reader-typo-align-btn ${readerAlign === opt.value ? "on" : ""}`}
+                onClick={() => setReaderAlign(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
+
+      <div className="eink-pop-divider" aria-hidden="true" />
+      <DisplayModeControls compact />
     </div>
   );
 }

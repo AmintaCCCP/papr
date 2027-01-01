@@ -135,9 +135,9 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
         'button[title*="Obsidian"], button[aria-label*="Obsidian"]',
       ),
     ).toBeTruthy();
-    // WebView and Open in browser buttons stay right of spacer alongside Aa
+    // Aa button stays right of spacer on the 48px Reader toolbar
     const aaBtn = container.querySelector(".tb-btn.tb-aa");
-    const spacer = container.querySelector(".tb-btn.spacer");
+    const spacer = container.querySelector(".tb-spacer");
     expect(aaBtn).toBeTruthy();
     expect(spacer).toBeTruthy();
     if (!spacer || !aaBtn) throw new Error("Missing toolbar elements");
@@ -285,6 +285,10 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
         expect(screen.getByText("Typography and Code")).toBeTruthy();
       });
 
+      expect(screen.getByTestId("toolbar-eink-badge").textContent).toBe(
+        i18n.t("eink.badgeShort"),
+      );
+
       const aaBtn = container.querySelector(
         ".tb-btn.tb-aa",
       ) as HTMLButtonElement;
@@ -298,6 +302,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
       fireEvent.click(disableBtn);
 
       expect(useEinkMode.getState().enabled).toBe(false);
+      expect(screen.queryByTestId("toolbar-eink-badge")).toBeNull();
       expect(
         dialog.querySelector('[data-eink-override-banner="true"]'),
       ).toBeNull();
@@ -316,6 +321,10 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
         expect(screen.getByText("Typography and Code")).toBeTruthy();
       });
 
+      expect(screen.getByTestId("toolbar-lcd-badge").textContent).toBe(
+        i18n.t("lcd.badgeShort"),
+      );
+
       const aaBtn = container.querySelector(
         ".tb-btn.tb-aa",
       ) as HTMLButtonElement;
@@ -329,6 +338,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
       fireEvent.click(disableBtn);
 
       expect(useReflectiveLcd.getState().enabled).toBe(false);
+      expect(screen.queryByTestId("toolbar-lcd-badge")).toBeNull();
       expect(
         dialog.querySelector('[data-lcd-override-banner="true"]'),
       ).toBeNull();

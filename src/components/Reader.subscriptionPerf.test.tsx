@@ -276,7 +276,8 @@ describe("Reader subscription performance", () => {
 
       // 2. Active TTS on the current article advances sentenceIndex imperatively
       // without triggering Reader React re-renders.
-      fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+      fireEvent.click(screen.getByTestId("reader-more-menu-btn"));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Read aloud" }));
 
       await waitFor(() =>
         expect(highlightMap.has("papr-tts-sentence")).toBe(true),

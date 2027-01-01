@@ -299,7 +299,7 @@
     "translateOff": "リストでは原文を表示",
     "translateOffShort": "原文",
     "translateAuto": "開いた記事のみ翻訳",
-    "translateAutoShort": "自動訳",
+    "translateAutoShort": "自動翻訳",
     "translateToggleOff": "原文表示 — クリックで開いた記事の自動翻訳をオン",
     "translateToggleOn": "自動翻訳オン（開いた記事のみ）— クリックで原文表示",
     "translateStatusLoading": "翻訳中…",
@@ -328,7 +328,12 @@
     "bulkUnstar": "スター解除",
     "bulkReadLater": "あとで読む",
     "bulkRemoveReadLater": "あとで解除",
-    "bulkUpdatedToast": "{{count}} 件の記事を更新しました"
+    "bulkUpdatedToast": "{{count}} 件の記事を更新しました",
+    "moreOptions": "その他のオプション",
+    "groupDisplay": "表示設定",
+    "groupBatchAi": "一括操作・AI",
+    "groupCleanup": "古い記事を既読にする",
+    "densityLabel": "表示密度"
   },
   "commandPalette": {
     "actionMarkAllRead": "現在のリストをすべて既読にする",
@@ -409,7 +414,11 @@
       "list_subscriptions": "購読一覧",
       "search_highlights": "ハイライト検索"
     },
-    "sessionDeletedToast": "チャット履歴を削除しました"
+    "sessionDeletedToast": "チャット履歴を削除しました",
+    "tabChat": "チャット",
+    "tabPrompts": "プロンプト",
+    "fontSizeToggle": "文字サイズ",
+    "collapseSidebar": "AI サイドバーを閉じる"
   },
   "briefing": {
     "title": "AIブリーフィング",
@@ -725,7 +734,21 @@
     "lightboxPanUp": "上に移動",
     "lightboxPanDown": "下に移動",
     "lightboxPanLeft": "左に移動",
-    "lightboxPanRight": "右に移動"
+    "lightboxPanRight": "右に移動",
+    "tbPrevArticle": "前の記事",
+    "tbNextArticle": "次の記事",
+    "tbMoreActions": "その他の操作",
+    "tbAiAssistant": "AI アシスタント",
+    "metaOriginal": "原文",
+    "extractPromptHint": "この記事は要約のみの可能性があります。",
+    "extractPromptBtn": "全文を取得",
+    "articleEndPrev": "前の記事",
+    "articleEndNext": "次の記事",
+    "groupReadingActions": "閲覧・本文",
+    "groupShareExport": "共有・エクスポート",
+    "aiSummaryCollapse": "要約を折りたたむ",
+    "aiSummaryExpand": "要約を展開",
+    "displayModeSection": "表示モード"
   },
   "settings": {
     "title": "設定",
@@ -1907,10 +1930,12 @@
     "moveTagDown": "下へ移動",
     "tagsEmptyHint": "記事を読みながらタグを付けると、ここにまとまります。",
     "toastTagCreated": "タグを作成しました",
-    "toastTagDeleted": "タグを削除しました"
+    "toastTagDeleted": "タグを削除しました",
+    "feedsMenu": "フィード管理",
+    "exportOpml": "OPML をエクスポート",
+    "explore": "見つける"
   },
   "dedup": {
-    "buttonShort": "AI 重複整理",
     "buttonTooltip": "この範囲の直近3日間の類似する未読記事を統合します",
     "runningShort": "整理中",
     "scanning": "{{count}} 件の未読記事の類似度を分析中…",
@@ -2622,7 +2647,6 @@
     "title": "フィード健全性",
     "subtitle": "失敗・遅延・休眠・高ノイズのフィードをまとめて確認できます。",
     "openButton": "フィード健全性",
-    "sidebarBadgeTitle": "{{count}} 件のフィードに問題があります — フィード健全性を開く",
     "tabs": {
       "failing": "失敗",
       "lagging": "遅延",
@@ -2737,8 +2761,6 @@
     "copyUnsupported": "この環境では画像のクリップボードコピーに対応していません"
   },
   "export": {
-    "toolbarAction": "エクスポート",
-    "menuLabel": "記事をエクスポート",
     "exportPdf": "PDF をエクスポート",
     "exportMarkdown": "Markdown をエクスポート",
     "pdfSaved": "A4 PDF を保存しました",

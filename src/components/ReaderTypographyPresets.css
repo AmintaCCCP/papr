@@ -1,23 +1,23 @@
 .reader-typo-presets {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-bottom: 10px;
+  gap: 5px;
+  padding-bottom: 7px;
   border-bottom: 1px solid var(--hair);
 }
 
 .reader-typo-presets-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 5px;
 }
 
 .reader-typo-preset-card {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
-  padding: 7px 8px;
+  gap: 1px;
+  padding: 5px 7px;
   border-radius: var(--radius-md);
   border: 1px solid var(--hair-strong);
   background: var(--panel);

@@ -36,10 +36,13 @@
 .ttf-seg {
   display: inline-flex;
   align-items: center;
+  gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
   padding: 2px;
   border-radius: var(--radius-md);
   background: var(--seg-bg);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   min-width: 0;
   flex-shrink: 1;
 }
@@ -47,23 +50,24 @@
 .ttf-seg-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  padding: 2px 6px;
-  border: 1px solid transparent;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 1;
   white-space: nowrap;
   min-width: 0;
   cursor: pointer;
   font-variant-numeric: tabular-nums;
   transition:
     background var(--transition-fast),
-    border-color var(--transition-fast),
     color var(--transition-fast),
     box-shadow var(--transition-fast);
 }

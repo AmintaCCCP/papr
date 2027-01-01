@@ -6,6 +6,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  screen,
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -136,12 +137,16 @@ describe("Reader page-view overlay hiding and Podcast Chapters contract", () => 
     const { container } = renderWithQc(<Reader onToast={() => {}} />);
 
     // Enter Web View via the toolbar button.
-    const webBtn = await waitFor(() => {
+    const moreBtn = await waitFor(() => {
       const btn = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Open original page here"]',
+        '[data-testid="reader-more-menu-btn"]',
       );
       expect(btn).not.toBeNull();
       return btn as HTMLButtonElement;
+    });
+    fireEvent.click(moreBtn);
+    const webBtn = screen.getByRole("menuitemcheckbox", {
+      name: "Open original page here",
     });
     fireEvent.click(webBtn);
 

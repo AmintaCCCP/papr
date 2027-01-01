@@ -32,6 +32,7 @@ export type IconName =
   | "refresh"
   | "settings"
   | "chevron-down"
+  | "chevron-left"
   | "chevron-right"
   | "globe"
   | "focus"
@@ -294,6 +295,12 @@ export default function Icon({
       return (
         <svg aria-hidden="true" {...p}>
           <path d="m6 9 6 6 6-6" />
+        </svg>
+      );
+    case "chevron-left":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="m15 18-6-6 6-6" />
         </svg>
       );
     case "chevron-right":

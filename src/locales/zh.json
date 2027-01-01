@@ -299,7 +299,7 @@
     "translateOff": "列表显示原文",
     "translateOffShort": "原文",
     "translateAuto": "仅翻译当前打开的文章",
-    "translateAutoShort": "自动译",
+    "translateAutoShort": "自动翻译",
     "translateToggleOff": "原文模式 — 点击开启自动翻译当前打开的文章",
     "translateToggleOn": "自动译已开启（仅翻译当前打开的文章）— 点击切回原文",
     "translateStatusLoading": "翻译中…",
@@ -328,7 +328,12 @@
     "bulkUnstar": "取消星标",
     "bulkReadLater": "稍后读",
     "bulkRemoveReadLater": "移出稍后读",
-    "bulkUpdatedToast": "已更新 {{count}} 篇文章"
+    "bulkUpdatedToast": "已更新 {{count}} 篇文章",
+    "moreOptions": "更多选项",
+    "groupDisplay": "显示与阅读",
+    "groupBatchAi": "批量与智能",
+    "groupCleanup": "按时间清理未读",
+    "densityLabel": "列表密度"
   },
   "commandPalette": {
     "actionMarkAllRead": "将当前列表全部标为已读",
@@ -409,7 +414,11 @@
       "list_subscriptions": "查看订阅列表",
       "search_highlights": "检索高亮笔记"
     },
-    "sessionDeletedToast": "已删除对话记录"
+    "sessionDeletedToast": "已删除对话记录",
+    "tabChat": "对话",
+    "tabPrompts": "指令",
+    "fontSizeToggle": "调整字号",
+    "collapseSidebar": "收起 AI 边栏"
   },
   "briefing": {
     "title": "AI 简报",
@@ -725,7 +734,21 @@
     "lightboxPanUp": "向上平移",
     "lightboxPanDown": "向下平移",
     "lightboxPanLeft": "向左平移",
-    "lightboxPanRight": "向右平移"
+    "lightboxPanRight": "向右平移",
+    "tbPrevArticle": "上一篇",
+    "tbNextArticle": "下一篇",
+    "tbMoreActions": "更多操作",
+    "tbAiAssistant": "AI 助手",
+    "metaOriginal": "原文",
+    "extractPromptHint": "当前内容可能为摘要，可一键抓取原文全文。",
+    "extractPromptBtn": "抓取原文全文",
+    "articleEndPrev": "上一篇",
+    "articleEndNext": "下一篇",
+    "groupReadingActions": "阅读与内容",
+    "groupShareExport": "分享与导出",
+    "aiSummaryCollapse": "折叠摘要",
+    "aiSummaryExpand": "展开摘要",
+    "displayModeSection": "显示模式"
   },
   "settings": {
     "title": "设置",
@@ -1907,10 +1930,12 @@
     "moveTagDown": "下移",
     "tagsEmptyHint": "在阅读时给文章打标签，即可在此分组。",
     "toastTagCreated": "已创建标签",
-    "toastTagDeleted": "已删除标签"
+    "toastTagDeleted": "已删除标签",
+    "feedsMenu": "订阅源管理",
+    "exportOpml": "导出 OPML",
+    "explore": "探索发现"
   },
   "dedup": {
-    "buttonShort": "AI 去重",
     "buttonTooltip": "合并当前范围近 3 天内的相似未读文章",
     "runningShort": "去重中",
     "scanning": "正在分析 {{count}} 篇未读文章的相似度…",
@@ -2622,7 +2647,6 @@
     "title": "订阅源健康",
     "subtitle": "集中排查失败、延迟、沉寂和高噪音的订阅源。",
     "openButton": "订阅源健康",
-    "sidebarBadgeTitle": "{{count}} 个订阅源需要关注 — 打开订阅源健康",
     "tabs": {
       "failing": "失败",
       "lagging": "延迟",
@@ -2737,8 +2761,6 @@
     "copyUnsupported": "当前环境不支持复制图片到剪贴板"
   },
   "export": {
-    "toolbarAction": "导出",
-    "menuLabel": "导出文章",
     "exportPdf": "导出 PDF",
     "exportMarkdown": "导出 Markdown",
     "pdfSaved": "已保存 A4 PDF",

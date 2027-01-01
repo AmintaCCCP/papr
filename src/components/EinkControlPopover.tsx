@@ -1,16 +1,14 @@
-import { useId, useRef, useState } from "react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { EINK_BOUNDS, type EinkAmbientPreset, useEinkMode } from "../einkMode";
-import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { type ReflectiveLcdPanel, useReflectiveLcd } from "../reflectiveLcd";
 
-const POPOVER_WIDTH = 316;
-
-export default function EinkControlPopover() {
+export function DisplayModeControls({
+  compact = false,
+}: {
+  compact?: boolean;
+}) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const anchorRef = useRef<HTMLButtonElement>(null);
-  const popRef = useRef<HTMLDivElement>(null);
   const brightnessId = useId();
   const warmthId = useId();
 
@@ -46,24 +44,6 @@ export default function EinkControlPopover() {
     reset();
     resetLcd();
   };
-
-  const anyActive = enabled || lcdEnabled;
-  const modeTitle = lcdEnabled ? t("lcd.sectionTitle") : t("eink.popoverTitle");
-  const modeSubtitle = lcdEnabled
-    ? t("lcd.sectionSubtitle")
-    : t("eink.popoverSubtitle");
-  const triggerLabel = lcdEnabled
-    ? t("lcd.sectionTitle")
-    : t("eink.toolbarButton");
-
-  const pos = useAnchoredPopover({
-    open,
-    anchorRef,
-    popoverRef: popRef,
-    onClose: () => setOpen(false),
-    fallbackWidth: POPOVER_WIDTH,
-    fallbackHeight: 480,
-  });
 
   const ambientOptions: Array<{
     value: EinkAmbientPreset;
@@ -118,88 +98,61 @@ export default function EinkControlPopover() {
     setAmbient(preset);
   };
 
-  return (
-    <>
-      <button
-        ref={anchorRef}
-        type="button"
-        className={`tb-btn tb-eink ${open || anyActive ? "on" : ""} ${anyActive ? "has-mode-badge" : ""}`}
-        title={triggerLabel}
-        aria-label={triggerLabel}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        data-eink-active={enabled ? "true" : "false"}
-        data-lcd-active={lcdEnabled ? "true" : "false"}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <svg
-          width={16}
-          height={16}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.75}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <rect x="4" y="3" width="16" height="18" rx="2.5" />
-          <line x1="8" y1="8" x2="16" y2="8" />
-          <line x1="8" y1="12" x2="16" y2="12" />
-          <line x1="8" y1="16" x2="13" y2="16" />
-        </svg>
-        {enabled && (
-          <span className="tb-eink-badge" data-testid="toolbar-eink-badge">
-            {t("eink.badgeShort")}
-          </span>
-        )}
-        {!enabled && lcdEnabled && (
-          <span className="tb-eink-badge" data-testid="toolbar-lcd-badge">
-            {t("lcd.badgeShort")}
-          </span>
-        )}
-      </button>
+  const modeTitle = lcdEnabled ? t("lcd.sectionTitle") : t("eink.popoverTitle");
+  const modeSubtitle = lcdEnabled
+    ? t("lcd.sectionSubtitle")
+    : t("eink.popoverSubtitle");
 
-      {open && (
-        <div
-          ref={popRef}
-          className="eink-pop"
-          data-papr-overlay="popover"
-          role="dialog"
-          aria-label={modeTitle}
-          style={{ left: pos.left, top: pos.top }}
-        >
-          <div className="eink-pop-head">
-            <div className="eink-pop-title-wrap">
-              <span className="eink-pop-title">{modeTitle}</span>
-              <span className="eink-pop-subtitle">{modeSubtitle}</span>
-            </div>
+  return (
+    <div className={compact ? "reader-typo-display-section" : undefined}>
+      {compact ? (
+        <div className="reader-typo-label-row">
+          <span>{t("reader.displayModeSection")}</span>
+          {(enabled || lcdEnabled) && (
             <button
               type="button"
-              className="eink-pop-reset"
+              className="reader-typo-reset"
               onClick={handleReset}
             >
               {t("eink.reset")}
             </button>
+          )}
+        </div>
+      ) : (
+        <div className="eink-pop-head">
+          <div className="eink-pop-title-wrap">
+            <span className="eink-pop-title">{modeTitle}</span>
+            <span className="eink-pop-subtitle">{modeSubtitle}</span>
           </div>
+          <button
+            type="button"
+            className="eink-pop-reset"
+            onClick={handleReset}
+          >
+            {t("eink.reset")}
+          </button>
+        </div>
+      )}
 
-          <div className="eink-switch-row">
-            <div className="eink-switch-copy">
-              <span className="eink-switch-label">{t("eink.enableLabel")}</span>
-              <span className="eink-switch-hint">{t("eink.enableHint")}</span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={enabled}
-              aria-label={t("eink.enableLabel")}
-              className="eink-switch"
-              onClick={toggleEnabled}
-            >
-              <span className="eink-switch-thumb" aria-hidden="true" />
-            </button>
-          </div>
+      <div className="eink-switch-row">
+        <div className="eink-switch-copy">
+          <span className="eink-switch-label">{t("eink.enableLabel")}</span>
+          <span className="eink-switch-hint">{t("eink.enableHint")}</span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-label={t("eink.enableLabel")}
+          className="eink-switch"
+          onClick={toggleEnabled}
+        >
+          <span className="eink-switch-thumb" aria-hidden="true" />
+        </button>
+      </div>
 
+      {(!compact || enabled) && (
+        <>
           <div className={`eink-section ${enabled ? "" : "is-muted"}`}>
             <div className="eink-label-row">
               <span>{t("eink.ambientLabel")}</span>
@@ -298,59 +251,61 @@ export default function EinkControlPopover() {
               <span className="eink-switch-thumb" aria-hidden="true" />
             </button>
           </div>
+        </>
+      )}
 
-          <div className="eink-pop-divider" aria-hidden="true" />
+      <div className="eink-pop-divider" aria-hidden="true" />
 
-          <div className="eink-switch-row">
-            <div className="eink-switch-copy">
-              <span className="eink-switch-label">{t("lcd.enableLabel")}</span>
-              <span className="eink-switch-hint">{t("lcd.enableHint")}</span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={lcdEnabled}
-              aria-label={t("lcd.enableLabel")}
-              className="eink-switch"
-              onClick={toggleLcdEnabled}
-            >
-              <span className="eink-switch-thumb" aria-hidden="true" />
-            </button>
+      <div className="eink-switch-row">
+        <div className="eink-switch-copy">
+          <span className="eink-switch-label">{t("lcd.enableLabel")}</span>
+          <span className="eink-switch-hint">{t("lcd.enableHint")}</span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={lcdEnabled}
+          aria-label={t("lcd.enableLabel")}
+          className="eink-switch"
+          onClick={toggleLcdEnabled}
+        >
+          <span className="eink-switch-thumb" aria-hidden="true" />
+        </button>
+      </div>
+
+      {(!compact || lcdEnabled) && (
+        <div className={`eink-section ${lcdEnabled ? "" : "is-muted"}`}>
+          <div className="eink-label-row">
+            <span>{t("lcd.panelLabel")}</span>
           </div>
-
-          <div className={`eink-section ${lcdEnabled ? "" : "is-muted"}`}>
-            <div className="eink-label-row">
-              <span>{t("lcd.panelLabel")}</span>
-            </div>
-            <div className="lcd-panel-grid">
-              {lcdPanelOptions.map((opt) => {
-                const active = lcdEnabled && lcdPanel === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    data-lcd-panel-btn={opt.value}
-                    aria-pressed={active}
-                    title={opt.hint}
-                    className={`lcd-panel-btn ${active ? "on" : ""}`}
-                    onClick={() => activateLcdPanel(opt.value)}
+          <div className="lcd-panel-grid">
+            {lcdPanelOptions.map((opt) => {
+              const active = lcdEnabled && lcdPanel === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  data-lcd-panel-btn={opt.value}
+                  aria-pressed={active}
+                  title={opt.hint}
+                  className={`lcd-panel-btn ${active ? "on" : ""}`}
+                  onClick={() => activateLcdPanel(opt.value)}
+                >
+                  <span
+                    className="lcd-panel-swatch"
+                    data-lcd-swatch={opt.value}
+                    aria-hidden="true"
                   >
-                    <span
-                      className="lcd-panel-swatch"
-                      data-lcd-swatch={opt.value}
-                      aria-hidden="true"
-                    >
-                      <span className="lcd-panel-swatch-dot" />
-                    </span>
-                    <span>{opt.label}</span>
-                    <span className="lcd-panel-code">{opt.code}</span>
-                  </button>
-                );
-              })}
-            </div>
+                    <span className="lcd-panel-swatch-dot" />
+                  </span>
+                  <span>{opt.label}</span>
+                  <span className="lcd-panel-code">{opt.code}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }

@@ -122,9 +122,16 @@ describe("UI style consistency & list selection symmetry", () => {
     expect(listScrollBody).toMatch(/padding:\s*4px\s+2px/);
 
     const listHeaderBody = getRuleBody(".list-header");
+    expect(listHeaderBody).toMatch(/height:\s*48px/);
     expect(listHeaderBody).toMatch(
-      /padding:\s*14px\s+calc\(var\(--list-px\)\s*\+\s*4px\)\s+8px/,
+      /padding:\s*0\s+calc\(var\(--list-px\)\s*\+\s*4px\)/,
     );
+
+    for (const topbarSel of [".sb-topbar", ".list-header", ".reader-toolbar"]) {
+      expect(getRuleBody(topbarSel), `${topbarSel} height`).toMatch(
+        /height:\s*48px/,
+      );
+    }
 
     const darkIndicator = getRuleBody(
       '[data-palette="paper"][data-mode="dark"] .art.active::before',
@@ -351,6 +358,37 @@ describe("UI style consistency & list selection symmetry", () => {
     expect(tbFocus).toMatch(
       /outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring\)/,
     );
+
+    const aiTabsTrack = getRuleBody(".ai-head-tabs", aiChatPanelCss);
+    expect(aiTabsTrack).toContain("var(--seg-bg)");
+    expect(aiTabsTrack).toContain("var(--control-border)");
+    expect(aiTabsTrack).toContain("var(--radius-md)");
+    expect(aiTabsTrack).toMatch(/height:\s*28px/);
+
+    const aiTabItem = getRuleBody(".ai-head-tab", aiChatPanelCss);
+    expect(aiTabItem).toMatch(/height:\s*22px/);
+    expect(aiTabItem).toContain("var(--radius-sm)");
+
+    const aiTabActive = getRuleBody(".ai-head-tab.on", aiChatPanelCss);
+    expect(aiTabActive).toContain("var(--seg-active-bg)");
+    expect(aiTabActive).toContain("var(--seg-active-shadow)");
+    expect(aiTabActive).toMatch(/font-weight:\s*600/);
+
+    const trSegTrack = getRuleBody(".tr-seg", stylesCss);
+    expect(trSegTrack).toMatch(/height:\s*28px/);
+    const trSegBtn = getRuleBody(".tr-seg button", stylesCss);
+    expect(trSegBtn).toMatch(/height:\s*22px/);
+
+    for (const sel of [".list-date-group-sticky", ".list-date-group-row"]) {
+      const dg = getRuleBody(sel, stylesCss);
+      expect(dg, `${sel} solid background`).toContain("var(--panel-2)");
+      expect(dg, `${sel} height`).toMatch(/height:\s*30px/);
+      expect(dg, `${sel} flex layout`).toMatch(/display:\s*flex/);
+      expect(dg, `${sel} space-between`).toMatch(
+        /justify-content:\s*space-between/,
+      );
+      expect(dg, `${sel} hairline divider`).toContain("1px solid var(--hair)");
+    }
   });
 
   it("keeps non-theme CSS rules free of hardcoded rgba/rgb/oklch literals in styles.css and Lightbox.css", () => {
@@ -373,5 +411,29 @@ describe("UI style consistency & list selection symmetry", () => {
         `${name} should use tokens instead of raw colors`,
       ).toEqual([]);
     }
+  });
+
+  it("couples the AI chat Aa size to the transcript and keeps narrow AI headers / reader toolbars untruncated", () => {
+    // The Aa cycle must target the classes actually rendered by AIChatPanel
+    // (.ai-chat-msg / .ai-chat-msg.assistant .ai-prose), not a dead selector.
+    expect(aiChatPanelCss).toContain(".ai-chat[data-font-size] .ai-chat-msg");
+    expect(aiChatPanelCss).toContain("var(--ai-msg-fs");
+    expect(aiChatPanelCss).not.toContain(".ai-msg-bubble");
+
+    // Narrow AI panels collapse the segmented tab labels to icons.
+    expect(aiChatPanelCss).toContain("container-type: inline-size");
+    expect(aiChatPanelCss).toContain("@container (max-width: 400px)");
+    expect(aiChatPanelCss).toMatch(
+      /\.ai-head-tab span\s*\{\s*display:\s*none;/,
+    );
+
+    // With the AI chat open the reader toolbar compacts and hides the
+    // secondary prev/next arrows so the translation switch never clips.
+    expect(stylesCss).toMatch(
+      /@media \(max-width: 1660px\)[\s\S]*?\.window\.with-ai-chat \.reader-toolbar/,
+    );
+    expect(stylesCss).toMatch(
+      /@media \(max-width: 1600px\)[\s\S]*?\.window\.with-ai-chat \.reader-tb-left > \.tb-btn/,
+    );
   });
 });

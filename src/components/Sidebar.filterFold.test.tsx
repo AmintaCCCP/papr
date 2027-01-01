@@ -176,10 +176,20 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     // Default state: no filter input rendered
     expect(container.querySelector(".sb-quick-filter-input")).toBeNull();
 
+    const openFeedsMenu = () => {
+      const menuBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="sb-feeds-menu-btn"]',
+      )!;
+      if (menuBtn.getAttribute("aria-expanded") !== "true") {
+        fireEvent.click(menuBtn);
+      }
+    };
+
+    openFeedsMenu();
     const toggleBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="sb-quick-filter-toggle"]',
     )!;
-    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(toggleBtn.getAttribute("aria-checked")).toBe("false");
 
     fireEvent.click(toggleBtn);
     const input = container.querySelector<HTMLInputElement>(
@@ -187,7 +197,12 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     )!;
     expect(input).toBeTruthy();
     expect(document.activeElement).toBe(input);
-    expect(toggleBtn.getAttribute("aria-pressed")).toBe("true");
+    openFeedsMenu();
+    expect(
+      container
+        .querySelector('[data-testid="sb-quick-filter-toggle"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("true");
   });
 
   it("filters feeds case-insensitively by title, URL, and folder name, temporarily expands collapsed folders, and restores on Escape", async () => {
@@ -201,6 +216,9 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     expect(queryByText("This Week in Rust")).toBeNull();
 
     // Open quick filter and type a feed title keyword
+    fireEvent.click(
+      container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
+    );
     fireEvent.click(
       container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
     );
@@ -256,6 +274,9 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     await findByText("This Week in Rust");
 
     fireEvent.click(
+      container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
+    );
+    fireEvent.click(
       container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
     );
     const input = container.querySelector<HTMLInputElement>(
@@ -272,11 +293,21 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     const { container, findByText, queryByText } = renderSidebar();
     await findByText("This Week in Rust");
 
-    const foldAllBtn = container.querySelector<HTMLButtonElement>(
+    const openFeedsMenu = () => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="sb-feeds-menu-btn"]',
+      )!;
+      if (btn.getAttribute("aria-expanded") !== "true") {
+        fireEvent.click(btn);
+      }
+    };
+
+    openFeedsMenu();
+    let foldAllBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="sb-toggle-all-folders"]',
     )!;
     expect(foldAllBtn).toBeTruthy();
-    expect(foldAllBtn.getAttribute("aria-label")).toBe("Collapse all folders");
+    expect(foldAllBtn.textContent).toContain("Collapse all folders");
 
     // Click to collapse all folders
     fireEvent.click(foldAllBtn);
@@ -284,7 +315,11 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       expect(queryByText("This Week in Rust")).toBeNull();
       expect(queryByText("Figma Editorial")).toBeNull();
     });
-    expect(foldAllBtn.getAttribute("aria-label")).toBe("Expand all folders");
+    openFeedsMenu();
+    foldAllBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="sb-toggle-all-folders"]',
+    )!;
+    expect(foldAllBtn.textContent).toContain("Expand all folders");
     expect(
       JSON.parse(localStorage.getItem("collapsedFolders") || "{}"),
     ).toEqual({ 1: true, 2: true });
@@ -295,7 +330,11 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       expect(queryByText("This Week in Rust")).toBeTruthy();
       expect(queryByText("Figma Editorial")).toBeTruthy();
     });
-    expect(foldAllBtn.getAttribute("aria-label")).toBe("Collapse all folders");
+    openFeedsMenu();
+    foldAllBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="sb-toggle-all-folders"]',
+    )!;
+    expect(foldAllBtn.textContent).toContain("Collapse all folders");
     expect(
       JSON.parse(localStorage.getItem("collapsedFolders") || "{}"),
     ).toEqual({});
@@ -306,6 +345,9 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     mocks.listFeeds.mockResolvedValue([FEEDS[3]]);
     const second = renderSidebar();
     await second.findByText("Independent Dispatch");
+    fireEvent.click(
+      second.container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
+    );
     expect(
       second.container.querySelector('[data-testid="sb-toggle-all-folders"]'),
     ).toBeNull();
@@ -320,6 +362,9 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
 
     // Activate quick filter
     fireEvent.click(
+      container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
+    );
+    fireEvent.click(
       container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
     );
     const input = container.querySelector<HTMLInputElement>(
@@ -329,6 +374,9 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
 
     expect(queryByText("This Week in Rust")).toBeTruthy();
 
+    fireEvent.click(
+      container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
+    );
     const foldAllBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="sb-toggle-all-folders"]',
     )!;
@@ -353,7 +401,11 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
 
     // Clearing filter restores Engineering to collapsed state
     fireEvent.change(input, { target: { value: "" } });
-    expect(foldAllBtn.disabled).toBe(false);
+    expect(
+      container.querySelector<HTMLButtonElement>(
+        '[data-testid="sb-toggle-all-folders"]',
+      )!.disabled,
+    ).toBe(false);
     expect(queryByText("This Week in Rust")).toBeNull();
   });
 

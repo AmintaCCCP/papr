@@ -174,8 +174,11 @@ describe("ArticleList multi-select, directional mark-read, and Undo", () => {
     const row1 = await findByText("Article 1");
     const row3 = await findByText("Article 3");
 
-    // Enter select mode via toolbar toggle.
-    const selectBtn = getByRole("button", {
+    // Enter select mode via the consolidated More menu.
+    fireEvent.click(
+      document.querySelector('[data-testid="list-more-menu-btn"]')!,
+    );
+    const selectBtn = getByRole("menuitemcheckbox", {
       name: i18n.t("articleList.selectMode"),
     });
     fireEvent.click(selectBtn);
@@ -311,7 +314,10 @@ describe("ArticleList multi-select, directional mark-read, and Undo", () => {
     await findByText("Article 1");
 
     // Enter multi-select mode with zero rows selected.
-    const selectBtn = getByRole("button", {
+    fireEvent.click(
+      container.querySelector('[data-testid="list-more-menu-btn"]')!,
+    );
+    const selectBtn = getByRole("menuitemcheckbox", {
       name: i18n.t("articleList.selectMode"),
     });
     fireEvent.click(selectBtn);

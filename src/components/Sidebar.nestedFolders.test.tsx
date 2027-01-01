@@ -543,4 +543,130 @@ describe("Nested folders UI & interactions", () => {
       expect(document.activeElement).toBe(c.el);
     }
   });
+
+  it("handles full-row folder clicks, child feed round-trips, non-list view returns, collapse/expand clicks, and rapid re-clicks reliably", async () => {
+    mocks.listTopics.mockResolvedValue([
+      {
+        id: 77,
+        name: "AI Research",
+        description: "",
+        color: "indigo",
+        seedTags: [],
+        mutedTags: [],
+        threshold: 0.5,
+        pinned: true,
+        position: 0,
+        articleCount: 4,
+        unreadCount: 2,
+        milestoneCount: 0,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    ]);
+
+    const { container, getByText } = renderSidebar();
+    await waitFor(() => expect(getByText("Engineering")).toBeTruthy());
+
+    const engRow = container.querySelector<HTMLDivElement>(
+      '[data-folder-id="1"] > .sb-folder',
+    );
+    const engToggle = engRow?.querySelector<HTMLButtonElement>(
+      ":scope > button.sb-folder-toggle",
+    );
+    const engName = engRow?.querySelector<HTMLButtonElement>(
+      ":scope > button.sb-folder-name",
+    );
+    const designRow = container.querySelector<HTMLDivElement>(
+      '[data-folder-id="4"] > .sb-folder',
+    );
+    const designName = designRow?.querySelector<HTMLButtonElement>(
+      ":scope > button.sb-folder-name",
+    );
+    if (!engRow || !engToggle || !engName || !designRow || !designName) {
+      throw new Error("Expected Engineering and Design folder controls");
+    }
+
+    // 1. Clicking the folder row container itself (outside the toggle) selects the folder
+    fireEvent.click(engRow);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+    expect(engRow.classList.contains("active")).toBe(true);
+
+    // 2. Folder A -> child feed -> Folder A
+    const childFeed = getByText("This Week in Rust").closest(".sb-item");
+    if (!childFeed) throw new Error("Expected child feed row");
+    fireEvent.click(childFeed);
+    expect(useUi.getState().query).toEqual({ kind: "feed", value: 101 });
+    expect(engRow.classList.contains("active")).toBe(false);
+
+    fireEvent.click(engName);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+    expect(engRow.classList.contains("active")).toBe(true);
+
+    // 3. Switch to AI Briefing -> directly click back to previously selected Folder A
+    fireEvent.click(getByText(i18n.t("briefing.title")));
+    expect(useUi.getState().briefingOpen).toBe(true);
+    expect(engRow.classList.contains("active")).toBe(false);
+
+    fireEvent.click(engName);
+    expect(useUi.getState().briefingOpen).toBe(false);
+    expect(useUi.getState().highlightsOpen).toBe(false);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+    expect(engRow.classList.contains("active")).toBe(true);
+
+    // 4. Switch to Highlights -> directly click back to previously selected Folder A
+    fireEvent.click(getByText(i18n.t("smart.highlights")));
+    expect(useUi.getState().highlightsOpen).toBe(true);
+    expect(engRow.classList.contains("active")).toBe(false);
+
+    fireEvent.click(engRow);
+    expect(useUi.getState().highlightsOpen).toBe(false);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+    expect(engRow.classList.contains("active")).toBe(true);
+
+    // 5. Switch to Topic -> directly click back to Folder A
+    await waitFor(() => expect(getByText("AI Research")).toBeTruthy());
+    fireEvent.click(getByText("AI Research"));
+    expect(useUi.getState().query).toEqual({ kind: "topic", value: 77 });
+    expect(engRow.classList.contains("active")).toBe(false);
+
+    fireEvent.click(engName);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+    expect(engRow.classList.contains("active")).toBe(true);
+
+    // 6. Collapse folder -> clicking unread count badge or folder name selects it without re-expanding
+    fireEvent.click(designName);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 4 });
+
+    fireEvent.click(engToggle);
+    await waitFor(() =>
+      expect(engToggle.getAttribute("aria-expanded")).toBe("false"),
+    );
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 4 });
+
+    const countBadge = engRow.querySelector<HTMLElement>(".sb-count");
+    if (countBadge) {
+      fireEvent.click(countBadge);
+    } else {
+      fireEvent.click(engName);
+    }
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+    expect(engToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // Expand again and immediately click folder name
+    fireEvent.click(engToggle);
+    await waitFor(() =>
+      expect(engToggle.getAttribute("aria-expanded")).toBe("true"),
+    );
+    fireEvent.click(engName);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 1 });
+
+    // 7. Rapid switching between folders and repeated clicks on the same folder
+    fireEvent.click(designName);
+    fireEvent.click(engName);
+    fireEvent.click(designName);
+    fireEvent.click(designName);
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 4 });
+    expect(designRow.classList.contains("active")).toBe(true);
+    expect(engRow.classList.contains("active")).toBe(false);
+  });
 });
