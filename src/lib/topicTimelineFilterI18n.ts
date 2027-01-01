@@ -12,6 +12,7 @@ export interface TopicTimelineFilterCopy {
   statusMilestone: string;
   daysShort14: string;
   daysShort30: string;
+  periodGroupAria: string;
   filterTriggerLabel: string;
   filterTriggerActiveAria: (count: number) => string;
   filterPopoverTitle: string;
@@ -25,6 +26,7 @@ export interface TopicTimelineFilterCopy {
   activeFilterPrefix: string;
   activeCount: (count: number) => string;
   resetFilters: string;
+  resetPopoverFilters: string;
   removeFilterAria: (label: string) => string;
   markFilteredRead: (count: number) => string;
   markingFilteredRead: string;
@@ -50,6 +52,7 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     statusMilestone: "里程碑",
     daysShort14: "14天",
     daysShort30: "30天",
+    periodGroupAria: "时间范围",
     filterTriggerLabel: "筛选",
     filterTriggerActiveAria: (count) => `筛选（已启用 ${count} 项）`,
     filterPopoverTitle: "筛选",
@@ -63,6 +66,7 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     activeFilterPrefix: "已筛选：",
     activeCount: (count) => `${count} 篇`,
     resetFilters: "清除",
+    resetPopoverFilters: "清除筛选",
     removeFilterAria: (label) => `移除筛选：${label}`,
     markFilteredRead: (count) => `标为已读 (${count})`,
     markingFilteredRead: "标记中…",
@@ -86,6 +90,7 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     statusMilestone: "Milestones",
     daysShort14: "14d",
     daysShort30: "30d",
+    periodGroupAria: "Time range",
     filterTriggerLabel: "Filter",
     filterTriggerActiveAria: (count) => `Filter (${count} active)`,
     filterPopoverTitle: "Filter",
@@ -100,6 +105,7 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     activeFilterPrefix: "Filtered: ",
     activeCount: (count) => `${count} items`,
     resetFilters: "Clear",
+    resetPopoverFilters: "Clear filters",
     removeFilterAria: (label) => `Remove filter: ${label}`,
     markFilteredRead: (count) => `Mark read (${count})`,
     markingFilteredRead: "Marking…",
@@ -123,6 +129,7 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     statusMilestone: "マイルストーン",
     daysShort14: "14日",
     daysShort30: "30日",
+    periodGroupAria: "表示期間",
     filterTriggerLabel: "絞り込み",
     filterTriggerActiveAria: (count) => `絞り込み（${count} 件適用中）`,
     filterPopoverTitle: "絞り込み",
@@ -136,6 +143,7 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     activeFilterPrefix: "絞り込み：",
     activeCount: (count) => `${count} 件`,
     resetFilters: "クリア",
+    resetPopoverFilters: "フィルターを解除",
     removeFilterAria: (label) => `フィルターを解除：${label}`,
     markFilteredRead: (count) => `既読にする (${count})`,
     markingFilteredRead: "処理中…",

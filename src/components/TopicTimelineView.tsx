@@ -224,7 +224,10 @@ export default function TopicTimelineView({
 
   const filterAnchorRef = useRef<HTMLButtonElement>(null);
   const filterPopRef = useRef<HTMLDivElement>(null);
-  const closeFilterPopover = useCallback(() => setFilterOpen(false), []);
+  const closeFilterPopover = useCallback(() => {
+    setFilterOpen(false);
+    filterAnchorRef.current?.focus({ preventScroll: true });
+  }, []);
   const filterPopPos = useAnchoredPopover({
     open: filterOpen,
     anchorRef: filterAnchorRef,
@@ -233,6 +236,12 @@ export default function TopicTimelineView({
     fallbackWidth: FILTER_POPOVER_WIDTH,
     fallbackHeight: FILTER_POPOVER_HEIGHT,
   });
+
+  useEffect(() => {
+    if (filterOpen) {
+      filterPopRef.current?.focus({ preventScroll: true });
+    }
+  }, [filterOpen]);
 
   // Reset per-topic filter selections when switching topics.
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset on topic change
@@ -668,14 +677,14 @@ export default function TopicTimelineView({
             <div
               className="ttf-days-seg"
               role="group"
-              aria-label={t("topics.dayStripLabel")}
+              aria-label={copy.periodGroupAria}
             >
               <button
                 type="button"
                 className={`ttf-days-btn ${days === 14 ? "is-active" : ""}`}
                 aria-pressed={days === 14}
                 title={t("topics.days14")}
-                aria-label={t("topics.days14")}
+                aria-label={`${copy.daysShort14} — ${t("topics.days14")}`}
                 onClick={() => onDaysChange(14)}
               >
                 {copy.daysShort14}
@@ -685,7 +694,7 @@ export default function TopicTimelineView({
                 className={`ttf-days-btn ${days === 30 ? "is-active" : ""}`}
                 aria-pressed={days === 30}
                 title={t("topics.days30")}
-                aria-label={t("topics.days30")}
+                aria-label={`${copy.daysShort30} — ${t("topics.days30")}`}
                 onClick={() => onDaysChange(30)}
               >
                 {copy.daysShort30}
@@ -767,6 +776,7 @@ export default function TopicTimelineView({
           data-papr-overlay-id="topic-timeline-filter"
           role="dialog"
           aria-label={copy.filterBarAria}
+          tabIndex={-1}
           style={{ left: filterPopPos.left, top: filterPopPos.top }}
         >
           <div className="ttf-pop-head">
@@ -778,7 +788,7 @@ export default function TopicTimelineView({
                   className="ttf-reset-link"
                   onClick={clearPopoverFilters}
                 >
-                  {copy.resetFilters}
+                  {copy.resetPopoverFilters}
                 </button>
               )}
               <button
@@ -806,7 +816,7 @@ export default function TopicTimelineView({
               type="button"
               role="switch"
               aria-checked={relevanceFilter === "high"}
-              aria-label={copy.highRelevanceTitle}
+              aria-label={`${copy.highRelevanceLabel} — ${copy.highRelevanceTitle}`}
               title={copy.highRelevanceTitle}
               className="ttf-switch"
               onClick={() =>
@@ -958,7 +968,7 @@ export default function TopicTimelineView({
         <div
           className={`ttf-status-strip ${focusDate ? "topic-day-focus" : ""}`}
         >
-          <div className="ttf-active-pills" role="status">
+          <div className="ttf-active-pills">
             {focusDate && (
               <button
                 type="button"
@@ -995,7 +1005,11 @@ export default function TopicTimelineView({
               </button>
             )}
             {popoverFilterCount === 0 && (
-              <span className="ttf-status-summary" title={activeFilterSummary}>
+              <span
+                className="ttf-status-summary"
+                title={activeFilterSummary}
+                role="status"
+              >
                 {activeFilterSummary}
               </span>
             )}
