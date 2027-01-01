@@ -5097,6 +5097,17 @@ const BUILTIN_FIELDS: Record<
 
 /** The icons offered in the picker grid. */
 const PICKER_ICONS: IconName[] = [
+  "cubox",
+  "readwise",
+  "instapaper",
+  "outline",
+  "readeck",
+  "zotero",
+  "obsidian",
+  "notion",
+  "siyuan",
+  "eagle",
+  "ankiconnect",
   "box",
   "book",
   "book-open",
@@ -5110,9 +5121,6 @@ const PICKER_ICONS: IconName[] = [
   "globe",
   "flask",
   "gem",
-  "notion",
-  "siyuan",
-  "eagle",
   "terminal",
   "layers",
   "sparkle",
@@ -5564,7 +5572,7 @@ function BuiltinCard({
           className="logo"
           style={{ background: hasImage ? "var(--hover)" : meta.color }}
         >
-          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={17} />
+          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={20} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>

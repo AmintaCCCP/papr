@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   activeIntegrations,
+  BUILTIN_KEYS,
+  BUILTIN_META,
   builtinReady,
   customReady,
   defaultIntegrations,
@@ -223,6 +225,15 @@ describe("resolveIntegrationIcon", () => {
     );
     expect(bad.builtins.cubox.icon).toBeUndefined();
     expect(bad.customs[0].icon).toBeUndefined();
+  });
+  it("assigns every built-in integration its own dedicated brand icon", () => {
+    for (const key of BUILTIN_KEYS) {
+      expect(BUILTIN_META[key].icon).toBe(key);
+      expect(resolveIntegrationIcon(key, "send")).toEqual({
+        kind: "builtin",
+        name: key,
+      });
+    }
   });
 });
 
