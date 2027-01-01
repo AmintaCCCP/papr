@@ -414,11 +414,7 @@
       "list_subscriptions": "查看订阅列表",
       "search_highlights": "检索高亮笔记"
     },
-    "sessionDeletedToast": "已删除对话记录",
-    "tabChat": "对话",
-    "tabPrompts": "指令",
-    "fontSizeToggle": "调整字号",
-    "collapseSidebar": "收起 AI 边栏"
+    "sessionDeletedToast": "已删除对话记录"
   },
   "briefing": {
     "title": "AI 简报",

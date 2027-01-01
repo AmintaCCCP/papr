@@ -148,7 +148,9 @@ describe("Reader Read Aloud integration", () => {
     });
     // Core reading buttons remain directly on the 48px toolbar.
     expect(screen.getByRole("button", { name: "Star (S)" })).toBeTruthy();
-    expect(container.querySelector(".tr-seg")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Translate article" }),
+    ).toBeTruthy();
     expect(moreBtn.closest(".reader-toolbar")).toBeTruthy();
 
     // Start Read Aloud from the More menu.

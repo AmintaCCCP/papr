@@ -1609,7 +1609,7 @@ function Sidebar({
                   title={t("topics.createNew")}
                   aria-label={t("topics.createNew")}
                 >
-                  <Icon name="tag" size={12} />
+                  <Icon name="plus" size={12} />
                 </button>
               </span>
             </div>
@@ -2150,22 +2150,6 @@ function Sidebar({
         <div style={{ height: 30 }} />
       </div>
 
-      <div className="sb-ai-bar">
-        <button
-          type="button"
-          className={`sb-ai-toggle ${aiChatOpen ? "active" : ""}`}
-          aria-pressed={aiChatOpen}
-          onClick={() => setAiChatOpen(!aiChatOpen)}
-          title={`${t("ai.title")} (${modCombo("J")})`}
-        >
-          <span className="sb-ai-icon">
-            <Icon name="chat" size={14} />
-          </span>
-          <span className="sb-ai-label">{t("ai.title")}</span>
-          <kbd className="sb-ai-kbd">{modCombo("J")}</kbd>
-        </button>
-      </div>
-
       <div className="sb-footer">
         <button
           type="button"
@@ -2178,6 +2162,16 @@ function Sidebar({
           <Icon name="refresh" size={14} />
         </button>
         <div className="spacer" />
+        <button
+          type="button"
+          className={`sb-ai-toggle ${aiChatOpen ? "active" : ""}`}
+          aria-pressed={aiChatOpen}
+          onClick={() => setAiChatOpen(!aiChatOpen)}
+          title={`${t("ai.title")} (${modCombo("J")})`}
+          aria-label={t("ai.title")}
+        >
+          <Icon name="sparkle" size={14} />
+        </button>
         <button
           type="button"
           title={t("sidebar.settings")}

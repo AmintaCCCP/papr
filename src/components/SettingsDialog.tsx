@@ -173,6 +173,7 @@ import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import McpClientsGroup from "./McpClientsGroup";
 import OpmlTransferModal from "./OpmlTransferModal";
+import PlatformLogo from "./PlatformLogo";
 import SemanticSettingsSection from "./SemanticSettingsSection";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TinyAsrSettingsPanel from "./TinyAsrSettingsPanel";
@@ -3114,8 +3115,14 @@ function SubscriptionsSection({
                 seed={f.id}
                 className="feed-avatar--sm"
               />
-              <span className="name">{f.title}</span>
-              <span className="url">{feedHost(f)}</span>
+              <div className="s-feed-info">
+                <span className="name" title={f.title}>
+                  {f.title}
+                </span>
+                <span className="url" title={feedHost(f)}>
+                  {feedHost(f)}
+                </span>
+              </div>
               <div className="actions">
                 {/* biome-ignore lint/a11y/noLabelWithoutControl: pre-existing accessibility pattern preserved during Biome adoption */}
                 <label
@@ -6614,18 +6621,11 @@ function ParsersSection({
         ))}
         <div className="integ-card">
           <div className="s-service">
-            <div className="logo" style={{ background: "#F1471D" }}>
-              <span
-                style={{
-                  color: "var(--on-accent)",
-                  fontWeight: 700,
-                  fontSize: 15,
-                  lineHeight: 1,
-                }}
-                aria-hidden="true"
-              >
-                R
-              </span>
+            <div
+              className="logo"
+              style={{ background: "#F1471D", color: "var(--on-accent)" }}
+            >
+              <PlatformLogo platform="rsshub" size={17} />
             </div>
             <div className="info">
               <div className="title">{t("settings.rsshub.entryTitle")}</div>
@@ -6657,18 +6657,11 @@ function ParsersSection({
         <p className="settings-group-desc">{t("settings.platformAuth.desc")}</p>
         <div className="integ-card">
           <div className="s-service">
-            <div className="logo" style={{ background: "var(--danger)" }}>
-              <span
-                style={{
-                  color: "var(--on-accent)",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  lineHeight: 1,
-                }}
-                aria-hidden="true"
-              >
-                YT
-              </span>
+            <div
+              className="logo"
+              style={{ background: "var(--danger)", color: "var(--on-accent)" }}
+            >
+              <PlatformLogo platform="youtube" size={18} />
             </div>
             <div className="info">
               <div className="title">
@@ -6834,18 +6827,11 @@ function ParserCard({
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div className="logo" style={{ background: meta.color }}>
-          <span
-            style={{
-              color: "var(--on-accent)",
-              fontWeight: 700,
-              fontSize: 15,
-              lineHeight: 1,
-            }}
-            aria-hidden="true"
-          >
-            {meta.glyph}
-          </span>
+        <div
+          className="logo"
+          style={{ background: meta.color, color: "var(--on-accent)" }}
+        >
+          <PlatformLogo platform={idKey} size={17} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>

@@ -414,11 +414,7 @@
       "list_subscriptions": "Subscriptions",
       "search_highlights": "Search highlights"
     },
-    "sessionDeletedToast": "Chat session deleted",
-    "tabChat": "Chat",
-    "tabPrompts": "Prompts",
-    "fontSizeToggle": "Chat font size",
-    "collapseSidebar": "Collapse AI sidebar"
+    "sessionDeletedToast": "Chat session deleted"
   },
   "briefing": {
     "title": "AI Briefing",

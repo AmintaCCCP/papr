@@ -4554,17 +4554,6 @@ function Reader({ onToast }: Props) {
       ? (navRows[currentNavIdx + 1] ?? null)
       : null;
 
-  const selectToolbarTranslationMode = (mode: ReaderTranslationMode) => {
-    if (mode === "original") {
-      setTranslationMode("original");
-      return;
-    }
-    selectTranslationMode(mode);
-    if (!cachedValid && !partialCachedValid && !translating && canTranslate) {
-      startTranslate(a.id, targetLang, engine, false);
-    }
-  };
-
   const anyDisplayModeActive = einkEnabled || lcdEnabled;
   const showInlineExtractPrompt =
     !isXPost &&
@@ -4615,44 +4604,6 @@ function Reader({ onToast }: Props) {
           >
             <Icon name="chevron-right" size={14} />
           </button>
-
-          {canTranslate &&
-            readerView !== "web" &&
-            !(hasPodcastTranscript && podcastView === "transcript") &&
-            podcastView !== "guide" &&
-            podcastView !== "deepread" && (
-              // biome-ignore lint/a11y/useSemanticElements: compact 3-way translation mode switcher in reader topbar
-              <div
-                className="tr-seg reader-tb-tr-seg"
-                role="group"
-                aria-label={t("reader.tbTranslate")}
-              >
-                <button
-                  type="button"
-                  className={translationMode === "original" ? "on" : ""}
-                  aria-pressed={translationMode === "original"}
-                  onClick={() => selectToolbarTranslationMode("original")}
-                >
-                  {t("reader.original")}
-                </button>
-                <button
-                  type="button"
-                  className={translationMode === "bilingual" ? "on" : ""}
-                  aria-pressed={translationMode === "bilingual"}
-                  onClick={() => selectToolbarTranslationMode("bilingual")}
-                >
-                  {t("reader.bilingual")}
-                </button>
-                <button
-                  type="button"
-                  className={translationMode === "translation" ? "on" : ""}
-                  aria-pressed={translationMode === "translation"}
-                  onClick={() => selectToolbarTranslationMode("translation")}
-                >
-                  {t("reader.translation")}
-                </button>
-              </div>
-            )}
 
           {readerView !== "web" && showReadingTime && readMinutes >= 1 && (
             <span ref={remainingTimeRef} className="reader-remaining-time">
@@ -4717,6 +4668,23 @@ function Reader({ onToast }: Props) {
             }}
           >
             <Icon name={aiOpen ? "sparkle-fill" : "sparkle"} size={15} />
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${isTranslatedView ? "on" : ""}`}
+            title={t("reader.tbTranslate")}
+            aria-label={t("reader.tbTranslate")}
+            aria-pressed={isTranslatedView}
+            disabled={!canTranslate}
+            onClick={() =>
+              isTranslatedView
+                ? setTranslationMode("original")
+                : cachedValid || partialCachedValid
+                  ? setTranslationMode(preferredTranslationMode)
+                  : run(targetLang, engine)
+            }
+          >
+            <Icon name="globe" size={15} />
           </button>
           <HighlightLayer
             // Keyed by article id so the export menu / popovers reset cleanly
@@ -6482,6 +6450,32 @@ function Reader({ onToast }: Props) {
                   role="group"
                   aria-label={t("reader.tbTranslate")}
                 >
+                  <div className="tr-seg">
+                    <button
+                      type="button"
+                      className={translationMode === "original" ? "on" : ""}
+                      aria-pressed={translationMode === "original"}
+                      onClick={() => setTranslationMode("original")}
+                    >
+                      {t("reader.original")}
+                    </button>
+                    <button
+                      type="button"
+                      className={translationMode === "bilingual" ? "on" : ""}
+                      aria-pressed={translationMode === "bilingual"}
+                      onClick={() => selectTranslationMode("bilingual")}
+                    >
+                      {t("reader.bilingual")}
+                    </button>
+                    <button
+                      type="button"
+                      className={translationMode === "translation" ? "on" : ""}
+                      aria-pressed={translationMode === "translation"}
+                      onClick={() => selectTranslationMode("translation")}
+                    >
+                      {t("reader.translation")}
+                    </button>
+                  </div>
                   {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}

@@ -430,7 +430,6 @@
 :root[data-lcd="on"] .s-seg button.on,
 :root[data-lcd="on"] .seg-btn.active,
 :root[data-lcd="on"] .tr-seg button.on,
-:root[data-lcd="on"] .ai-head-tab.on,
 :root[data-lcd="on"] .podcast-view-seg button.on,
 :root[data-lcd="on"] .briefing-pill.active,
 :root[data-lcd="on"] .cp-mode-tab.on,

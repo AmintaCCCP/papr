@@ -644,13 +644,6 @@ button {
   .window.with-ai-chat .reader-toolbar .tb-divider {
     margin: 0 2px;
   }
-  .window.with-ai-chat .reader-tb-tr-seg {
-    margin-left: 0;
-  }
-  .window.with-ai-chat .reader-tb-tr-seg button {
-    padding: 0 4px;
-    font-size: 11px;
-  }
   .window.with-ai-chat .reader-toolbar .tb-spacer {
     min-width: 0;
   }
@@ -757,13 +750,14 @@ button {
   position: relative;
   min-height: 0;
 }
-/* On macOS the sidebar reserves a 38px strip at the top so the brand row
-   clears the overlay traffic lights (configured in tauri.conf.json). On
-   Windows/Linux the native title bar already sits above the webview, so a
-   thin breathing strip is enough — without it the search bar would sit
-   flush against the window chrome. */
+/* On macOS the overlay traffic lights sit at x=13, y=19 inside the 48px
+   topbar row, so the sidebar topbar reserves left padding for them instead
+   of adding a separate vertical strip above all four panes. */
 :root[data-platform="mac"] .sidebar {
-  padding-top: 38px;
+  padding-top: 0;
+}
+:root[data-platform="mac"] .sb-topbar {
+  padding-left: 78px;
 }
 :root[data-platform="other"] .sidebar {
   padding-top: 0;
@@ -1045,91 +1039,6 @@ button {
   display: block;
 }
 
-.sb-ai-bar {
-  padding: 8px 10px;
-  border-top: 1px solid var(--hair);
-  background: var(--panel);
-  flex-shrink: 0;
-}
-.sb-ai-toggle {
-  width: 100%;
-  height: 32px;
-  padding: 0 9px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--control-border);
-  background: var(--panel-2);
-  color: var(--ink-2);
-  font-size: 12.5px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  user-select: none;
-  min-width: 0;
-  transition:
-    background 0.12s,
-    border-color 0.12s,
-    color 0.12s,
-    box-shadow 0.12s;
-}
-.sb-ai-toggle:hover {
-  background: var(--hover);
-  border-color: var(--ink-2);
-  color: var(--ink);
-}
-.sb-ai-toggle:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-.sb-ai-toggle .sb-ai-icon {
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--accent);
-  flex-shrink: 0;
-}
-.sb-ai-toggle .sb-ai-label {
-  flex: 1;
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.sb-ai-toggle .sb-ai-kbd {
-  margin-left: auto;
-  flex-shrink: 0;
-  font-family: var(--mono);
-  font-size: 10px;
-  line-height: 1.3;
-  padding: 1px 5px;
-  border-radius: var(--radius-xs);
-  background: var(--hover);
-  border: 1px solid var(--hair);
-  color: var(--muted);
-}
-.sb-ai-toggle.active,
-.sb-ai-toggle[aria-pressed="true"],
-.sb-ai-toggle.active:hover,
-.sb-ai-toggle[aria-pressed="true"]:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 600;
-}
-.sb-ai-toggle.active .sb-ai-icon,
-.sb-ai-toggle[aria-pressed="true"] .sb-ai-icon {
-  color: var(--accent);
-}
-.sb-ai-toggle.active .sb-ai-kbd,
-.sb-ai-toggle[aria-pressed="true"] .sb-ai-kbd {
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
-  color: var(--accent-ink);
-}
-
 .sb-footer {
   padding: 8px 12px;
   border-top: 1px solid var(--hair);
@@ -1137,6 +1046,7 @@ button {
   align-items: center;
   gap: 4px;
   background: var(--panel);
+  flex-shrink: 0;
 }
 .sb-footer button {
   width: 28px;
@@ -1160,6 +1070,20 @@ button {
 .sb-footer button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+.sb-footer .sb-ai-toggle {
+  color: var(--accent);
+}
+.sb-footer .sb-ai-toggle:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.sb-footer .sb-ai-toggle.active,
+.sb-footer .sb-ai-toggle[aria-pressed="true"],
+.sb-footer .sb-ai-toggle.active:hover,
+.sb-footer .sb-ai-toggle[aria-pressed="true"]:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 .sb-footer .spacer {
   flex: 1;
@@ -1212,13 +1136,6 @@ button {
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
-}
-/* macOS reserves the top strip for the overlay title bar / traffic lights,
-   so the header title sits below it. Other platforms have the native title
-   bar above the webview and don't need the extra inset. */
-:root[data-platform="mac"] .list-header {
-  height: 86px;
-  padding-top: 38px;
 }
 .list-title {
   font-size: 15px;
@@ -1663,7 +1580,9 @@ button.art:focus-visible {
   background: var(--reader);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   position: relative;
 }
 
@@ -1674,15 +1593,15 @@ button.art:focus-visible {
   gap: 4px;
   padding: 0 12px;
   height: 48px;
+  min-width: 0;
   box-sizing: border-box;
   flex-shrink: 0;
   border-bottom: 1px solid var(--hair);
   background: var(--reader);
   z-index: 8;
 }
-:root[data-platform="mac"] .reader-toolbar {
-  height: 86px;
-  padding-top: 38px;
+:root[data-platform="mac"] .window.focus .reader-toolbar {
+  padding-left: 80px;
 }
 .reader-toolbar.scrolled {
   border-bottom-color: var(--hair-strong);
@@ -1709,10 +1628,6 @@ button.art:focus-visible {
   height: 16px;
   background: var(--hair-strong);
   margin: 0 4px;
-  flex-shrink: 0;
-}
-.reader-tb-tr-seg {
-  margin-left: 4px;
   flex-shrink: 0;
 }
 .reader-remaining-time {
@@ -2004,8 +1919,9 @@ button.art:focus-visible {
   margin: 28px auto 0;
   padding: 20px 28px 68px;
   border-top: 1px solid var(--hair);
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
   gap: 12px;
   font-family: var(--ui);
 }
@@ -2013,19 +1929,23 @@ button.art:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 12px;
+  padding: 10px 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--hair);
   background: var(--panel);
   color: var(--ink);
   text-align: left;
   cursor: pointer;
+  width: fit-content;
+  flex: 0 1 auto;
+  max-width: calc(50% - 6px);
   min-width: 0;
   transition:
     background var(--transition-fast),
     border-color var(--transition-fast);
 }
 .reader-end-btn.is-next {
+  margin-left: auto;
   text-align: right;
   align-items: flex-end;
 }
@@ -2055,7 +1975,7 @@ button.art:focus-visible {
   white-space: nowrap;
 }
 .reader-end-spacer {
-  min-width: 0;
+  display: none;
 }
 
 /* Shared anchored toolbar overflow menu (Sidebar feeds ···, ArticleList ⋯, Reader ⋯) */
@@ -2464,28 +2384,19 @@ button.art:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 28px;
-  box-sizing: border-box;
   padding: 2px;
   background: var(--seg-bg);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
 }
 .tr-seg button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 22px;
-  box-sizing: border-box;
   border: 0;
   background: transparent;
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
-  line-height: 1;
   color: var(--muted);
-  padding: 0 9px;
+  padding: 3px 10px;
   border-radius: var(--radius-sm);
   white-space: nowrap;
   cursor: pointer;
@@ -3822,7 +3733,7 @@ button.art:focus-visible {
 .ai-chat--docked {
   width: 100%;
   min-width: 0;
-  z-index: 4;
+  z-index: 10;
 }
 .ai-head-actions {
   margin-left: auto;
@@ -4776,10 +4687,6 @@ button.art:focus-visible {
   gap: 8px;
   border-bottom: 1px solid var(--hair);
   flex-shrink: 0;
-}
-:root[data-platform="mac"] .ai-head {
-  height: 86px;
-  padding-top: 38px;
 }
 .ai-head h3 {
   margin: 0;
@@ -6166,16 +6073,23 @@ button.art:focus-visible {
   padding: 9px 4px;
   border-bottom: 1px solid var(--hair);
   font-size: 13px;
+  min-width: 0;
 }
 .s-feed-row:last-child {
   border-bottom: 0;
 }
+.s-feed-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .s-feed-row .name {
   color: var(--ink);
   font-weight: 500;
-  flex-shrink: 0;
+  min-width: 0;
   white-space: nowrap;
-  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -6183,7 +6097,6 @@ button.art:focus-visible {
   color: var(--muted);
   font-size: 12px;
   font-family: var(--mono);
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6196,6 +6109,8 @@ button.art:focus-visible {
   flex-shrink: 0;
 }
 .s-feed-row .actions .s-select {
+  height: 28px;
+  box-sizing: border-box;
   padding-top: 3px;
   padding-bottom: 3px;
 }
@@ -6550,13 +6465,18 @@ button.art:focus-visible {
 
 /* refresh / AI spinner */
 @keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
   to {
     transform: rotate(360deg);
   }
 }
 .spinning svg,
-svg.spinning {
+svg.spinning,
+.list-action-btn.is-running svg {
   animation: spin 0.8s linear infinite;
+  transform-origin: center;
 }
 
 /* source-type badge (youtube / podcast / mastodon …) */
@@ -10682,7 +10602,7 @@ mark[data-hl]:focus-visible {
   border-color: var(--accent);
   color: var(--accent-ink);
 }
-.list-action-btn:disabled {
+.list-action-btn:disabled:not(.spinning) {
   opacity: 0.7;
   cursor: default;
 }
@@ -10745,7 +10665,7 @@ mark[data-hl]:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 8px;
+  margin: 8px calc(var(--list-px) + 4px) 6px;
   padding: 6px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--hair);
@@ -16588,7 +16508,7 @@ mark.hl-mark-pulse {
   flex-shrink: 0;
 }
 .platform-auth-hint {
-  margin: -4px 0 10px;
+  margin: 8px 0 2px;
   padding: 0 2px;
 }
 

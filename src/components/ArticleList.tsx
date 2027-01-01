@@ -1913,7 +1913,7 @@ function ArticleList({ onToast }: Props) {
           {canDedup && (
             <button
               type="button"
-              className={`tb-btn list-action-btn${dedupRunning ? " on is-running" : ""}`}
+              className={`tb-btn list-action-btn${dedupRunning ? " on is-running spinning" : ""}`}
               disabled={dedupRunning}
               title={
                 dedupRunning

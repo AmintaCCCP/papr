@@ -414,11 +414,7 @@
       "list_subscriptions": "購読一覧",
       "search_highlights": "ハイライト検索"
     },
-    "sessionDeletedToast": "チャット履歴を削除しました",
-    "tabChat": "チャット",
-    "tabPrompts": "プロンプト",
-    "fontSizeToggle": "文字サイズ",
-    "collapseSidebar": "AI サイドバーを閉じる"
+    "sessionDeletedToast": "チャット履歴を削除しました"
   },
   "briefing": {
     "title": "AIブリーフィング",
