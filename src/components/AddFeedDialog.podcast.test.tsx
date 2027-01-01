@@ -17,6 +17,7 @@ const mockListFolders = vi.fn();
 
 vi.mock("../api", () => ({
   listFolders: (...args: unknown[]) => mockListFolders(...args),
+  listFeeds: vi.fn().mockResolvedValue([]),
   searchFeedDirectory: vi.fn().mockResolvedValue([]),
   searchPodcasts: (...args: unknown[]) => mockSearchPodcasts(...args),
   addFeed: (...args: unknown[]) => mockAddFeed(...args),

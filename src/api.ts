@@ -1,6 +1,7 @@
 // Thin typed wrappers over the Tauri command surface (src-tauri/src/commands.rs).
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { RssFeedPreviewResponse } from "./lib/feedPreviewTypes";
 import { type ImageBytesResponse, imageBytes } from "./lib/imageBytes";
 import type {
   AiBriefing,
@@ -287,6 +288,11 @@ export const syncPlatformCookies = (platform: PlatformId) => {
 export const listFeeds = () => invoke<Feed[]>("list_feeds");
 export const addFeed = (url: string, folderId: number | null) =>
   invoke<Feed>("add_feed", { url, folderId });
+export const previewRssFeed = (url: string, maxItems?: number) =>
+  invoke<RssFeedPreviewResponse>("preview_rss_feed", {
+    url,
+    maxItems: maxItems ?? null,
+  });
 export const previewHtmlSelectorFeed = (
   url: string,
   recipe: HtmlSelectorRecipe | null = null,

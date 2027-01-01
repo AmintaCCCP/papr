@@ -6,6 +6,7 @@ import { useArticleActions } from "../hooks/articleActions";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { reportError } from "../toast";
 import FeedAvatar from "./FeedAvatar";
+import FeedQuickPreviewPopover from "./FeedQuickPreviewPopover";
 import Icon from "./Icon";
 import { StarterPacksGrid, useStarterPacksQuery } from "./StarterPacksGrid";
 import { ListSkeleton, StateView } from "./StateView";
@@ -44,6 +45,14 @@ export function ExplorePanel({
 
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState<string | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<{
+    feedUrl: string;
+    title: string;
+    siteUrl: string | null;
+    faviconUrl: string | null;
+  } | null>(null);
+  const isZh = i18n.language.toLowerCase().startsWith("zh");
+  const previewLabel = isZh ? "预览" : "Preview";
 
   const directory = useQuery({
     // Keyed by language: switching the UI locale fetches that locale's slice.
@@ -228,17 +237,22 @@ export function ExplorePanel({
         {filtered.map((r) => {
           const subscribed = subscribedUrls.has(r.feedUrl);
           const pending = pendingUrl === r.feedUrl;
+          const isPreviewing = previewTarget?.feedUrl === r.feedUrl;
           const actionLabel = subscribed
             ? t("explore.subscribed")
             : pending
               ? t("explore.adding")
               : t("explore.add");
+          const faviconUrl = faviconFor(r.siteUrl);
           return (
-            <div className="explore-card" key={r.feedUrl}>
+            <div
+              className={`explore-card${isPreviewing ? " is-previewing" : ""}`}
+              key={r.feedUrl}
+            >
               <div className="explore-card-head">
                 <FeedAvatar
                   title={r.title}
-                  faviconUrl={faviconFor(r.siteUrl)}
+                  faviconUrl={faviconUrl}
                   seed={r.feedUrl}
                   className="feed-avatar--explore"
                 />
@@ -252,31 +266,64 @@ export function ExplorePanel({
               {r.description && (
                 <p className="explore-card-desc">{r.description}</p>
               )}
-              <button
-                type="button"
-                className={`s-btn explore-card-add${
-                  subscribed ? "" : " primary"
-                }`}
-                disabled={subscribed || pendingUrl !== null}
-                onClick={() => add.mutate(r.feedUrl)}
-                aria-label={`${actionLabel} — ${r.title}`}
-              >
-                {subscribed ? (
-                  <>
-                    <Icon name="check" size={12} />
-                    {t("explore.subscribed")}
-                  </>
-                ) : (
-                  <>
-                    <Icon name="plus" size={12} />
-                    {pending ? t("explore.adding") : t("explore.add")}
-                  </>
-                )}
-              </button>
+              <div className="explore-card-actions">
+                <button
+                  type="button"
+                  className={`s-btn explore-card-preview${isPreviewing ? " active" : ""}`}
+                  onClick={() =>
+                    setPreviewTarget({
+                      feedUrl: r.feedUrl,
+                      title: r.title,
+                      siteUrl: r.siteUrl,
+                      faviconUrl,
+                    })
+                  }
+                  aria-label={`${previewLabel} — ${r.title}`}
+                >
+                  <Icon name="eye" size={12} />
+                  {previewLabel}
+                </button>
+                <button
+                  type="button"
+                  className={`s-btn explore-card-add${
+                    subscribed ? "" : " primary"
+                  }`}
+                  disabled={subscribed || pendingUrl !== null}
+                  onClick={() => add.mutate(r.feedUrl)}
+                  aria-label={`${actionLabel} — ${r.title}`}
+                >
+                  {subscribed ? (
+                    <>
+                      <Icon name="check" size={12} />
+                      {t("explore.subscribed")}
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="plus" size={12} />
+                      {pending ? t("explore.adding") : t("explore.add")}
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           );
         })}
       </div>
+
+      {previewTarget && (
+        <FeedQuickPreviewPopover
+          url={previewTarget.feedUrl}
+          initialTitle={previewTarget.title}
+          initialSiteUrl={previewTarget.siteUrl}
+          initialFaviconUrl={previewTarget.faviconUrl}
+          isSubscribed={subscribedUrls.has(previewTarget.feedUrl)}
+          subscribedUrls={subscribedUrls}
+          isSubscribing={pendingUrl === previewTarget.feedUrl}
+          subscribeDisabled={pendingUrl !== null}
+          onSubscribe={(feedUrl) => add.mutate(feedUrl)}
+          onClose={() => setPreviewTarget(null)}
+        />
+      )}
     </>
   );
 }

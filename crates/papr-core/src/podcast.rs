@@ -564,6 +564,7 @@ pub fn parse_xiaoyuzhou_html(html: &str, page_url: &str) -> AppResult<ParsedFeed
             transcript_type: None,
             chapters_url: None,
             chapters_json: None,
+            comments_url: None,
         });
     }
 

@@ -787,6 +787,9 @@ pub struct ArticleSummary {
     /// Optional podcast episode duration in seconds (`<itunes:duration>`).
     #[serde(default)]
     pub duration_secs: Option<i64>,
+    /// Native RSS `<comments>` or Atom `<link rel="replies">` discussion URL.
+    #[serde(default)]
+    pub comments_url: Option<String>,
 }
 
 /// One original article folded into an AI-merged digest, in list order.
@@ -879,6 +882,9 @@ pub struct ArticleDetail {
     /// Cached canonical JSON array of `PodcastChapter` (from `<psc:chapters>` or fetched `<podcast:chapters>`).
     #[serde(default)]
     pub chapters_json: Option<String>,
+    /// Native RSS `<comments>` or Atom `<link rel="replies">` discussion URL.
+    #[serde(default)]
+    pub comments_url: Option<String>,
 }
 
 /// Persisted cross-device podcast playback position for an episode.

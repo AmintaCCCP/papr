@@ -24,6 +24,7 @@ import type {
 import CustomScriptGuide from "./CustomScriptGuide";
 import { ExplorePanel } from "./ExploreDialog";
 import FeedPreviewList from "./FeedPreviewList";
+import FeedQuickPreviewPopover from "./FeedQuickPreviewPopover";
 import HtmlSelectorFields, {
   type HtmlSelectorField,
 } from "./HtmlSelectorFields";
@@ -94,7 +95,20 @@ export default function AddFeedDialog({
   // scraping via `searchFeedDirectory` until user interaction.
   const [urlFromDeepLink, setUrlFromDeepLink] = useState(Boolean(initialUrl));
   const [folderId, setFolderId] = useState<number | null>(null);
+  const [feedPreviewTarget, setFeedPreviewTarget] = useState<{
+    feedUrl: string;
+    title?: string | null;
+    siteUrl?: string | null;
+  } | null>(null);
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
+  const feedsQuery = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
+  const subscribedUrls = useMemo(
+    () => new Set((feedsQuery.data ?? []).map((f) => f.feedUrl)),
+    [feedsQuery.data],
+  );
+  const isZh = i18n.language.toLowerCase().startsWith("zh");
+  const previewContentLabel = isZh ? "预览内容" : "Preview";
+  const previewShortLabel = isZh ? "预览" : "Preview";
 
   // A `papr://subscribe` deep link can arrive while the dialog is already
   // open (the user opened it manually first). `useState(initialUrl)` only
@@ -505,6 +519,7 @@ export default function AddFeedDialog({
 
   const selectTab = (nextTab: AddSourceTab) => {
     setTab(nextTab);
+    setFeedPreviewTarget(null);
     add.reset();
     podcastAdd.reset();
   };
@@ -679,6 +694,9 @@ export default function AddFeedDialog({
     if (!add.isPending) add.mutate(r.feedUrl);
   };
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   // Escape closes the dialog from anywhere inside it, not just the input.
   // `registerOverlayEscape` skips IME composition cancels in capture phase.
   // An inner modal (e.g. RSSHub env editor or uninstall confirm) renders its
@@ -688,9 +706,9 @@ export default function AddFeedDialog({
     () =>
       registerOverlayEscape(() => {
         if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-        onClose();
+        onCloseRef.current();
       }),
-    [onClose],
+    [],
   );
 
   const newsletterReady =
@@ -857,24 +875,40 @@ export default function AddFeedDialog({
           <div className="add-source-form-body">
             <div className="add-source-form-inner">
               <p className="modal-hint">{t("addFeed.hint")}</p>
-              <input
-                className="modal-input"
-                type="text"
-                // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-                autoFocus
-                placeholder={t("addFeed.discoverPlaceholder")}
-                aria-label={t("addFeed.urlLabel")}
-                {...NO_AUTOCORRECT}
-                value={url}
-                onChange={(e) => {
-                  setUrlFromDeepLink(false);
-                  setUrl(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  // Ignore the Enter that only confirms an IME candidate.
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
-                }}
-              />
+              <div className="feed-url-input-row">
+                <input
+                  className="modal-input"
+                  type="text"
+                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                  autoFocus
+                  placeholder={t("addFeed.discoverPlaceholder")}
+                  aria-label={t("addFeed.urlLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={url}
+                  onChange={(e) => {
+                    setUrlFromDeepLink(false);
+                    setUrl(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    // Ignore the Enter that only confirms an IME candidate.
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing)
+                      submit();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="s-btn feed-url-preview-btn"
+                  disabled={!url.trim()}
+                  onClick={() =>
+                    setFeedPreviewTarget({
+                      feedUrl: url.trim(),
+                    })
+                  }
+                >
+                  <Icon name="eye" size={12} />
+                  {previewContentLabel}
+                </button>
+              </div>
 
               {/* Discovery results — curated directory + live page scrape. */}
               {showDiscovery && (
@@ -907,7 +941,15 @@ export default function AddFeedDialog({
                           key={r.feedUrl}
                           result={r}
                           disabled={add.isPending}
+                          onPreview={() =>
+                            setFeedPreviewTarget({
+                              feedUrl: r.feedUrl,
+                              title: r.title,
+                              siteUrl: r.siteUrl,
+                            })
+                          }
                           onSubscribe={() => subscribeResult(r)}
+                          previewLabel={previewShortLabel}
                           addLabel={t("addFeed.discoverAdd")}
                         />
                       ))}
@@ -921,7 +963,15 @@ export default function AddFeedDialog({
                           key={r.feedUrl}
                           result={r}
                           disabled={add.isPending}
+                          onPreview={() =>
+                            setFeedPreviewTarget({
+                              feedUrl: r.feedUrl,
+                              title: r.title,
+                              siteUrl: r.siteUrl,
+                            })
+                          }
                           onSubscribe={() => subscribeResult(r)}
+                          previewLabel={previewShortLabel}
                           addLabel={t("addFeed.discoverAdd")}
                         />
                       ))}
@@ -1961,21 +2011,41 @@ export default function AddFeedDialog({
             )}
           </div>
         </div>
+
+        {feedPreviewTarget && (
+          <FeedQuickPreviewPopover
+            url={feedPreviewTarget.feedUrl}
+            initialTitle={feedPreviewTarget.title}
+            initialSiteUrl={feedPreviewTarget.siteUrl}
+            isSubscribed={subscribedUrls.has(feedPreviewTarget.feedUrl)}
+            subscribedUrls={subscribedUrls}
+            isSubscribing={
+              add.isPending && add.variables === feedPreviewTarget.feedUrl
+            }
+            subscribeDisabled={add.isPending}
+            onSubscribe={(targetUrl) => add.mutate(targetUrl)}
+            onClose={() => setFeedPreviewTarget(null)}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-/** One discovery result row with a quick-subscribe button. */
+/** One discovery result row with preview and quick-subscribe buttons. */
 function DiscoverRow({
   result,
   disabled,
+  onPreview,
   onSubscribe,
+  previewLabel,
   addLabel,
 }: {
   result: DiscoveryResult;
   disabled: boolean;
+  onPreview: () => void;
   onSubscribe: () => void;
+  previewLabel: string;
   addLabel: string;
 }) {
   return (
@@ -1990,16 +2060,27 @@ function DiscoverRow({
           <span className="discover-desc discover-url">{result.feedUrl}</span>
         )}
       </div>
-      <button
-        type="button"
-        className="s-btn discover-add"
-        onClick={onSubscribe}
-        disabled={disabled}
-        aria-label={`${addLabel} — ${result.title}`}
-      >
-        <Icon name="plus" size={11} />
-        {addLabel}
-      </button>
+      <div className="discover-row-actions">
+        <button
+          type="button"
+          className="s-btn discover-preview"
+          onClick={onPreview}
+          aria-label={`${previewLabel} — ${result.title}`}
+        >
+          <Icon name="eye" size={11} />
+          {previewLabel}
+        </button>
+        <button
+          type="button"
+          className="s-btn discover-add"
+          onClick={onSubscribe}
+          disabled={disabled}
+          aria-label={`${addLabel} — ${result.title}`}
+        >
+          <Icon name="plus" size={11} />
+          {addLabel}
+        </button>
+      </div>
     </div>
   );
 }
