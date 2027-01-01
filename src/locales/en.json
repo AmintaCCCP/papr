@@ -299,7 +299,7 @@
     "translateOff": "Show originals in the list",
     "translateOffShort": "Original",
     "translateAuto": "Translate the opened article",
-    "translateAutoShort": "Auto",
+    "translateAutoShort": "Auto-translate",
     "translateToggleOff": "Original — click to auto-translate the opened article",
     "translateToggleOn": "Auto-translate on (opened article) — click to show original",
     "translateStatusLoading": "Translating…",

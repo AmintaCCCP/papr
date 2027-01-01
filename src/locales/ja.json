@@ -299,7 +299,7 @@
     "translateOff": "リストでは原文を表示",
     "translateOffShort": "原文",
     "translateAuto": "開いた記事のみ翻訳",
-    "translateAutoShort": "自動訳",
+    "translateAutoShort": "自動翻訳",
     "translateToggleOff": "原文表示 — クリックで開いた記事の自動翻訳をオン",
     "translateToggleOn": "自動翻訳オン（開いた記事のみ）— クリックで原文表示",
     "translateStatusLoading": "翻訳中…",

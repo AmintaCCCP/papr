@@ -299,7 +299,7 @@
     "translateOff": "列表显示原文",
     "translateOffShort": "原文",
     "translateAuto": "仅翻译当前打开的文章",
-    "translateAutoShort": "自动译",
+    "translateAutoShort": "自动翻译",
     "translateToggleOff": "原文模式 — 点击开启自动翻译当前打开的文章",
     "translateToggleOn": "自动译已开启（仅翻译当前打开的文章）— 点击切回原文",
     "translateStatusLoading": "翻译中…",

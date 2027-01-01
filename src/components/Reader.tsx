@@ -5556,26 +5556,33 @@ function Reader({ onToast }: Props) {
                 {!isXPost && a.author && (
                   <span className="author">{a.author}</span>
                 )}
-                {!isXPost && a.author && a.publishedAt && <span>·</span>}
                 {!isXPost && a.publishedAt && (
-                  <span>{fullDate(a.publishedAt)}</span>
+                  <span className="article-meta-item">
+                    {a.author && <span aria-hidden="true">·</span>}
+                    <span>{fullDate(a.publishedAt)}</span>
+                  </span>
                 )}
                 {showReadingTime && !isXPost && (
-                  <>
-                    <span>·</span>
+                  <span className="article-meta-item">
+                    {(a.author || a.publishedAt) && (
+                      <span aria-hidden="true">·</span>
+                    )}
                     <span>
                       {t("reader.readMinutes", { count: readMinutes })}
                     </span>
-                  </>
+                  </span>
                 )}
                 {extract.isPending && (
-                  <>
-                    {!isXPost && <span>·</span>}
+                  <span className="article-meta-item">
+                    {!isXPost &&
+                      (a.author || a.publishedAt || showReadingTime) && (
+                        <span aria-hidden="true">·</span>
+                      )}
                     <span>{t("reader.extractingFullText")}</span>
-                  </>
+                  </span>
                 )}
                 {isSafeWebUrl(a.url) && !isXPost && (
-                  <>
+                  <span className="article-meta-item">
                     {(a.author ||
                       a.publishedAt ||
                       showReadingTime ||
@@ -5595,10 +5602,10 @@ function Reader({ onToast }: Props) {
                       <Icon name="open" size={12} />
                       <span>{t("reader.metaOriginal")}</span>
                     </button>
-                  </>
+                  </span>
                 )}
                 {commentsUrl && !isXPost && (
-                  <>
+                  <span className="article-meta-item">
                     {(a.author ||
                       a.publishedAt ||
                       showReadingTime ||
@@ -5617,7 +5624,7 @@ function Reader({ onToast }: Props) {
                       <Icon name="chat" size={13} />
                       <span>{commentsCopy.metaLabel(commentsHost)}</span>
                     </button>
-                  </>
+                  </span>
                 )}
               </div>
             )}

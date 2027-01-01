@@ -2045,7 +2045,7 @@ function AIChatPanel({
               ? `${slashListId}-option-${activeSlashIdx}`
               : undefined
           }
-          rows={1}
+          rows={2}
           onChange={(e) => {
             setDraft(e.target.value);
             setSlashDismissed(false);
