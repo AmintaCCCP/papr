@@ -49,6 +49,21 @@ import {
 } from "../lib/integrations";
 import { renderQrSvgDataUrl } from "../lib/offlineQrCode";
 import {
+  parseRulesBackup,
+  RULE_BACKUP_FILENAME,
+  serializeRulesBackup,
+} from "../lib/ruleBackup";
+import {
+  buildClonedRuleDraft,
+  type ClonedRuleDraft,
+  filterRules,
+  hasActiveRuleFilters,
+  type RuleActionFilter,
+  type RuleStatusFilter,
+} from "../lib/ruleListFilter";
+import { getRuleListCopy } from "../lib/ruleListI18n";
+import "./RulesListToolbar.css";
+import {
   exportSelectedOpmlXml,
   importOpmlFile,
   importSelectedOpmlFeeds,
@@ -8403,7 +8418,8 @@ function FiltersSection({
   onToast: (m: string) => void;
   onOpenIntegrations: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const copy = useMemo(() => getRuleListCopy(i18n.language), [i18n.language]);
   const qc = useQueryClient();
   const rules = useQuery({ queryKey: ["rules"], queryFn: api.listRules });
   const integrationsRaw = useQuery({
@@ -8417,9 +8433,18 @@ function FiltersSection({
       ),
     [integrationsRaw.data],
   );
-  // `null` = not editing, "new" = the add form, a Rule = editing that rule.
-  const [editing, setEditing] = useState<Rule | "new" | null>(null);
+  // `null` = not editing, "new" = blank add form, `{ mode: "clone", draft }` =
+  // pre-filled add form cloned from an existing rule, a `Rule` = editing it.
+  const [editing, setEditing] = useState<
+    Rule | "new" | { mode: "clone"; draft: ClonedRuleDraft; key: number } | null
+  >(null);
   const [confirmDeleteRule, setConfirmDeleteRule] = useState<Rule | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>("all");
+  const [actionFilter, setActionFilter] = useState<RuleActionFilter>("all");
+  const [importing, setImporting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const cloneSeqRef = useRef(0);
 
   // Any rule change — save, enable/disable toggle, delete — invalidates the
   // reader's cached open-time action sets too: open-time actions (`translate`
@@ -8529,26 +8554,200 @@ function FiltersSection({
     ].join(" ");
 
   const list = rules.data ?? [];
+  const feedTitlesById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const f of feeds) map.set(f.id, f.title);
+    return map;
+  }, [feeds]);
+  const webhookNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const w of webhooks) map.set(w.id, w.name);
+    return map;
+  }, [webhooks]);
+
+  const filterCriteria = useMemo(
+    () => ({ query: searchQuery, status: statusFilter, action: actionFilter }),
+    [searchQuery, statusFilter, actionFilter],
+  );
+  const filtersActive = hasActiveRuleFilters(filterCriteria);
+  const filteredList = useMemo(
+    () =>
+      filterRules(list, filterCriteria, {
+        feedTitlesById,
+        webhookNamesById,
+      }),
+    [list, filterCriteria, feedTitlesById, webhookNamesById],
+  );
+
+  const isCreating =
+    editing === "new" ||
+    (editing !== null && typeof editing === "object" && "mode" in editing);
+
+  const resetFilters = () => {
+    setSearchQuery("");
+    setStatusFilter("all");
+    setActionFilter("all");
+  };
+
+  const handleClone = (r: Rule) => {
+    cloneSeqRef.current += 1;
+    setEditing({
+      mode: "clone",
+      key: cloneSeqRef.current,
+      draft: buildClonedRuleDraft(
+        r,
+        copy.cloneSuffix,
+        t("settings.filters.untitled"),
+      ),
+    });
+  };
+
+  const handleExport = () => {
+    if (list.length === 0) return;
+    const json = serializeRulesBackup(list, feeds);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = RULE_BACKUP_FILENAME;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    onToast(copy.exportSuccess(list.length));
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || importing) return;
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const parsed = parseRulesBackup(text, feeds);
+      if (!parsed.ok) {
+        if (parsed.errorKind === "invalid_json") {
+          onToast(copy.importErrorInvalidJson);
+        } else if (parsed.errorKind === "invalid_format") {
+          onToast(copy.importErrorInvalidFormat);
+        } else {
+          onToast(copy.importErrorEmpty);
+        }
+        return;
+      }
+      if (parsed.valid.length === 0) {
+        onToast(copy.importAllSkipped(parsed.skipped));
+        return;
+      }
+      // Import creates each rule without triggering destructive historical
+      // backfill (especially important for `skip` rules).
+      let imported = 0;
+      let skipped = parsed.skipped;
+      for (const item of parsed.valid) {
+        try {
+          await api.createRule(
+            item.name,
+            item.feedId,
+            item.conditions,
+            item.action,
+            item.rewrites,
+            null,
+            item.actionConfig,
+          );
+          imported += 1;
+        } catch {
+          skipped += 1;
+        }
+      }
+      refresh();
+      if (imported > 0) {
+        onToast(copy.importSuccess(imported, skipped));
+      } else {
+        onToast(copy.importAllSkipped(skipped));
+      }
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const statusPills: { value: RuleStatusFilter; label: string }[] = [
+    { value: "all", label: copy.statusAll },
+    { value: "enabled", label: copy.statusEnabled },
+    { value: "disabled", label: copy.statusDisabled },
+    { value: "expired", label: copy.statusExpired },
+  ];
+
+  const actionPills: { value: RuleActionFilter; label: string }[] = [
+    { value: "all", label: copy.actionAll },
+    { value: "skip", label: copy.actionSkip },
+    { value: "read", label: copy.actionRead },
+    { value: "star", label: copy.actionStar },
+    { value: "tag", label: copy.actionTag },
+    { value: "rewrite", label: copy.actionRewrite },
+    { value: "auto", label: copy.actionAuto },
+  ];
 
   return (
     <>
       <div className="settings-group u-mb-4">
         <h3 className="settings-group-title">{t("settings.filters.title")}</h3>
         <p className="settings-group-desc">{t("settings.filters.intro")}</p>
-        {editing !== "new" && (
+        <div className="rules-header-actions">
+          {!isCreating && (
+            <button
+              type="button"
+              className="s-btn primary"
+              onClick={() => setEditing("new")}
+            >
+              <Icon name="plus" size={12} /> {t("settings.filters.newRule")}
+            </button>
+          )}
+          {list.length > 0 && (
+            <button type="button" className="s-btn" onClick={handleExport}>
+              <Icon name="download" size={12} /> {copy.exportRules}
+            </button>
+          )}
           <button
             type="button"
-            className="s-btn primary u-mt-2"
-            onClick={() => setEditing("new")}
+            className="s-btn"
+            disabled={importing}
+            onClick={() => fileInputRef.current?.click()}
           >
-            <Icon name="plus" size={12} /> {t("settings.filters.newRule")}
+            <Icon name="share" size={12} />{" "}
+            {importing ? copy.importingRules : copy.importRules}
           </button>
-        )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="rules-file-input"
+            aria-label={copy.importFileInputAria}
+            onChange={(ev) => void handleImportFile(ev)}
+          />
+        </div>
       </div>
 
-      {editing === "new" && (
+      {isCreating && (
         <RuleEditor
+          key={
+            editing !== "new" &&
+            editing !== null &&
+            typeof editing === "object" &&
+            "mode" in editing
+              ? `clone-${editing.key}`
+              : "new"
+          }
           rule={null}
+          initialDraft={
+            editing !== "new" &&
+            editing !== null &&
+            typeof editing === "object" &&
+            "mode" in editing
+              ? editing.draft
+              : null
+          }
           feeds={feeds}
           onCancel={() => setEditing(null)}
           onSaved={afterSaved}
@@ -8557,15 +8756,112 @@ function FiltersSection({
         />
       )}
 
+      {list.length >= 1 && (
+        <div className="rules-toolbar">
+          <div className="rules-toolbar-top">
+            <div className="rules-search-wrap">
+              <span className="rules-search-icon" aria-hidden="true">
+                <Icon name="search" size={13} />
+              </span>
+              <input
+                type="search"
+                className="rules-search-input"
+                aria-label={copy.searchAria}
+                placeholder={copy.searchPlaceholder}
+                {...NO_AUTOCORRECT}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery !== "" && (
+                <button
+                  type="button"
+                  className="rules-search-clear"
+                  aria-label={copy.clearSearchAria}
+                  title={copy.clearSearchAria}
+                  onClick={() => setSearchQuery("")}
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              )}
+            </div>
+            <div className="rules-toolbar-meta">
+              <span>{copy.matchCount(filteredList.length, list.length)}</span>
+              {filtersActive && (
+                <button
+                  type="button"
+                  className="rules-reset-btn"
+                  onClick={resetFilters}
+                >
+                  {copy.resetFilters}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="rules-pills-rows">
+            {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
+            <div
+              className="rules-pill-group"
+              role="group"
+              aria-label={copy.statusGroupAria}
+            >
+              {statusPills.map((pill) => (
+                <button
+                  key={pill.value}
+                  type="button"
+                  className={`rules-pill ${statusFilter === pill.value ? "is-active" : ""}`}
+                  aria-pressed={statusFilter === pill.value}
+                  onClick={() => setStatusFilter(pill.value)}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
+            {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
+            <div
+              className="rules-pill-group"
+              role="group"
+              aria-label={copy.actionGroupAria}
+            >
+              {actionPills.map((pill) => (
+                <button
+                  key={pill.value}
+                  type="button"
+                  className={`rules-pill ${actionFilter === pill.value ? "is-active" : ""}`}
+                  aria-pressed={actionFilter === pill.value}
+                  onClick={() => setActionFilter(pill.value)}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="settings-group">
-        {list.length === 0 && editing !== "new" && (
+        {list.length === 0 && !isCreating && (
           <div className="u-empty-note">{t("settings.filters.empty")}</div>
         )}
-        {list.map((r) => {
+        {list.length > 0 && filteredList.length === 0 && (
+          <div className="u-empty-note">
+            <span>{copy.filteredEmpty}</span>{" "}
+            <button
+              type="button"
+              className="rules-reset-btn"
+              onClick={resetFilters}
+            >
+              {copy.resetFilters}
+            </button>
+          </div>
+        )}
+        {filteredList.map((r) => {
           if (
+            editing !== null &&
             editing !== "new" &&
             typeof editing === "object" &&
-            editing?.id === r.id
+            !("mode" in editing) &&
+            editing.id === r.id
           ) {
             return (
               <RuleEditor
@@ -8608,7 +8904,17 @@ function FiltersSection({
                 <button
                   type="button"
                   className="icon-btn"
+                  title={copy.cloneRule}
+                  aria-label={copy.cloneRule}
+                  onClick={() => handleClone(r)}
+                >
+                  <Icon name="copy" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
                   title={t("common.edit")}
+                  aria-label={t("common.edit")}
                   onClick={() => setEditing(r)}
                 >
                   <Icon name="settings" size={13} />
@@ -8617,6 +8923,7 @@ function FiltersSection({
                   type="button"
                   className="icon-btn"
                   title={t("common.delete")}
+                  aria-label={t("common.delete")}
                   onClick={() => setConfirmDeleteRule(r)}
                 >
                   <Icon name="trash" size={13} />
@@ -8641,6 +8948,7 @@ function FiltersSection({
 
 function RuleEditor({
   rule,
+  initialDraft,
   feeds,
   onCancel,
   onSaved,
@@ -8648,6 +8956,7 @@ function RuleEditor({
   onOpenIntegrations,
 }: {
   rule: Rule | null;
+  initialDraft?: ClonedRuleDraft | null;
   feeds: Feed[];
   onCancel: () => void;
   onSaved: () => void;
@@ -8655,29 +8964,30 @@ function RuleEditor({
   onOpenIntegrations?: () => void;
 }) {
   const { t } = useTranslation();
-  const [name, setName] = useState(rule?.name ?? "");
-  // The When-document. A new rule starts with one empty condition; editing
-  // keeps the stored groups (cloned so cancelling can't mutate the query cache).
+  const seed = rule ?? initialDraft ?? null;
+  const [name, setName] = useState(seed?.name ?? "");
+  // The When-document. A new rule starts with one empty condition; editing or
+  // cloning keeps the stored groups (cloned so cancelling can't mutate cache).
   const [groups, setGroups] = useState<RuleCondition[][]>(
-    rule?.conditions.length
-      ? rule.conditions.map((g) => g.map((c) => ({ ...c })))
+    seed?.conditions.length
+      ? seed.conditions.map((g) => g.map((c) => ({ ...c })))
       : [[{ field: "title", operator: "contains", value: "" }]],
   );
-  const [action, setAction] = useState<RuleAction>(rule?.action ?? "skip");
+  const [action, setAction] = useState<RuleAction>(seed?.action ?? "skip");
   const [rewrites, setRewrites] = useState<RuleRewrite[]>(
-    rule?.action === "rewrite" && rule.rewrites.length
-      ? rule.rewrites.map((r) => ({ ...r }))
+    seed?.action === "rewrite" && seed.rewrites.length
+      ? seed.rewrites.map((r) => ({ ...r }))
       : [{ from: "", to: "" }],
   );
   const [scope, setScope] = useState(
-    rule?.feedId == null ? "" : String(rule.feedId),
+    seed?.feedId == null ? "" : String(seed.feedId),
   );
   const [duration, setDuration] = useState<RuleDurationPreset | "keep">(
     rule?.expiresAt ? "keep" : "forever",
   );
-  const [tagName, setTagName] = useState(rule?.actionConfig?.tagName ?? "");
+  const [tagName, setTagName] = useState(seed?.actionConfig?.tagName ?? "");
   const [webhookId, setWebhookId] = useState(
-    rule?.actionConfig?.webhookId ?? "",
+    seed?.actionConfig?.webhookId ?? "",
   );
   const tagsQuery = useQuery({
     queryKey: ["tags"],

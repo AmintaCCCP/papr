@@ -12,13 +12,23 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useRevealSelected } from "../hooks/useRevealSelected";
+import {
+  BULK_READ_CONFIRM_THRESHOLD,
+  filterTopicTimeline,
+  hasActiveTimelineFilters,
+  type TimelineRelevanceFilter,
+  type TimelineSourceFilter,
+  type TimelineStatusFilter,
+} from "../lib/topicTimelineFilter";
+import { getTopicTimelineFilterCopy } from "../lib/topicTimelineFilterI18n";
 import { useUi } from "../store";
-import { reportError } from "../toast";
+import { reportError, toast } from "../toast";
 import type { TopicTimelineItem } from "../types";
 import EmergingTrendsSection from "./EmergingTrendsSection";
 import Icon from "./Icon";
 import { Segmented } from "./SettingsControls";
 import TopicFeedExportPopover from "./TopicFeedExportPopover";
+import "./TopicTimelineFilterBar.css";
 
 interface Props {
   topicId: number;
@@ -31,20 +41,38 @@ interface Props {
 }
 
 const HINT_KEY = "topicTimelineHintDismissed";
+const SOURCE_DIST_EXPANDED_KEY = "papr.topicTimeline.sourceDistExpanded";
+
+function readStoredBool(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredBool(key: string, value: boolean): void {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
 
 /** A lane can match thousands of articles over the window, so the view is one
  *  flat virtualized list: day headers and rows in a single indexed array. */
 type Row =
-  | { kind: "day"; key: string; date: string }
+  | { kind: "day"; key: string; date: string; unreadCount: number }
   | { kind: "item"; key: string; item: TopicTimelineItem };
 
-const DAY_ROW_HEIGHT = 34;
-const ITEM_ROW_HEIGHT = 52;
+const DAY_ROW_HEIGHT = 36;
+const ITEM_ROW_HEIGHT = 64;
 
 interface RowProps {
   item: TopicTimelineItem;
   active: boolean;
   editing: boolean;
+  milestoneBadgeLabel: string;
   /** Empty for every row but the one whose pin editor is open, so the draft
    *  text cannot invalidate the memo on the other rows. */
   noteDraft: string;
@@ -64,6 +92,7 @@ const TimelineRow = memo(function TimelineRow({
   item,
   active,
   editing,
+  milestoneBadgeLabel,
   noteDraft,
   onOpen,
   onStartPin,
@@ -77,6 +106,7 @@ const TimelineRow = memo(function TimelineRow({
   const { t } = useTranslation();
   const article = item.article;
   const pinned = item.milestone != null;
+  const scorePct = Math.round(item.matchScore * 100);
   return (
     <div
       className={`topic-timeline-item ${pinned ? "is-milestone" : ""} ${
@@ -92,12 +122,31 @@ const TimelineRow = memo(function TimelineRow({
           onFocus={() => onFocusArticle(article.id)}
           onBlur={onBlurOpen}
         >
-          <span className="topic-timeline-title">{article.title}</span>
+          {pinned && (
+            <span className="ttf-milestone-banner">
+              <span className="ttf-milestone-label">
+                {!article.isRead && (
+                  <span className="ttf-unread-dot" aria-hidden="true" />
+                )}
+                <Icon name="pin" size={11} />
+                <span>{milestoneBadgeLabel}</span>
+              </span>
+              <span className="ttf-milestone-score">{scorePct}%</span>
+            </span>
+          )}
+          <span className="ttf-title-line">
+            {!pinned && !article.isRead && (
+              <span className="ttf-unread-dot" aria-hidden="true" />
+            )}
+            <span className="topic-timeline-title">{article.title}</span>
+          </span>
           <span className="topic-timeline-meta">
-            <span>{article.feedTitle}</span>
+            <span className="ttf-meta-feed">{article.feedTitle}</span>
+            <span className="ttf-meta-sep" aria-hidden="true">
+              ·
+            </span>
             <span className={`topic-match-source source-${item.matchSource}`}>
-              {Math.round(item.matchScore * 100)}%
-              {item.matchedTag ? ` · #${item.matchedTag}` : ""}
+              {scorePct}%{item.matchedTag ? ` · #${item.matchedTag}` : ""}
             </span>
           </span>
         </button>
@@ -152,7 +201,8 @@ const TimelineRow = memo(function TimelineRow({
 });
 
 /** Day-grouped timeline of a topic's matched articles, with user-pinned
- *  milestone cards and a one-click "summarize the last 14 days" handoff. */
+ *  milestone cards, multi-dimensional focus filters, source distribution bar,
+ *  filtered batch mark-as-read, and a one-click 14-day AI summary handoff. */
 export default function TopicTimelineView({
   topicId,
   topicName,
@@ -161,7 +211,11 @@ export default function TopicTimelineView({
   onOpenArticle,
   selectedArticleId,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const copy = useMemo(
+    () => getTopicTimelineFilterCopy(i18n.language),
+    [i18n.language],
+  );
   const qc = useQueryClient();
   const setAiPendingPrompt = useUi((s) => s.setAiPendingPrompt);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
@@ -173,11 +227,31 @@ export default function TopicTimelineView({
   const editSessionRef = useRef(0);
   // Bumped on every keystroke: a save only clears the draft it still matches.
   const draftVersionRef = useRef(0);
-  const [hintDismissed, setHintDismissed] = useState(
-    () => localStorage.getItem(HINT_KEY) === "1",
+  const [hintDismissed, setHintDismissed] = useState(() =>
+    readStoredBool(HINT_KEY),
   );
   const [summarizing, setSummarizing] = useState(false);
   const [focusDate, setFocusDate] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<TimelineStatusFilter>("all");
+  const [relevanceFilter, setRelevanceFilter] =
+    useState<TimelineRelevanceFilter>("all");
+  const [selectedSource, setSelectedSource] =
+    useState<TimelineSourceFilter>(null);
+  const [distExpanded, setDistExpanded] = useState(() =>
+    readStoredBool(SOURCE_DIST_EXPANDED_KEY),
+  );
+  const [markingRead, setMarkingRead] = useState(false);
+  const [confirmBulkRead, setConfirmBulkRead] = useState(false);
+
+  // Reset per-topic filter selections when switching topics.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset on topic change
+  useEffect(() => {
+    setFocusDate(null);
+    setStatusFilter("all");
+    setRelevanceFilter("all");
+    setSelectedSource(null);
+    setConfirmBulkRead(false);
+  }, [topicId]);
 
   const timeline = useQuery({
     queryKey: ["topic-timeline", topicId, days],
@@ -207,30 +281,140 @@ export default function TopicTimelineView({
       };
     });
   }, [timeline.data]);
-  const focusCount = strip.find((c) => c.date === focusDate)?.count ?? 0;
   const todayDate = new Date().toISOString().slice(0, 10);
+
+  const filterState = useMemo(
+    () => ({ focusDate, statusFilter, relevanceFilter, selectedSource }),
+    [focusDate, statusFilter, relevanceFilter, selectedSource],
+  );
+  const filtersActive = hasActiveTimelineFilters(filterState);
+
+  const filtered = useMemo(
+    () => filterTopicTimeline(timeline.data ?? [], filterState),
+    [timeline.data, filterState],
+  );
+
+  // Cancel any pending bulk-read confirmation when the visible target set changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset confirmation when filter criteria or target count change
+  useEffect(() => {
+    setConfirmBulkRead(false);
+  }, [
+    focusDate,
+    statusFilter,
+    relevanceFilter,
+    selectedSource,
+    filtered.visibleUnreadIds.length,
+  ]);
 
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
-    for (const day of timeline.data ?? []) {
-      if (focusDate && day.date !== focusDate) continue;
-      out.push({ kind: "day", key: `day-${day.date}`, date: day.date });
+    for (const day of filtered.days) {
+      out.push({
+        kind: "day",
+        key: `day-${day.date}`,
+        date: day.date,
+        unreadCount: day.unreadCount,
+      });
       for (const item of day.items) {
         out.push({ kind: "item", key: `item-${item.article.id}`, item });
       }
     }
     return out;
-  }, [timeline.data, focusDate]);
+  }, [filtered.days]);
 
-  const total = useMemo(
-    () => (timeline.data ?? []).reduce((n, day) => n + day.items.length, 0),
-    [timeline.data],
-  );
-  const hasMilestones = useMemo(
-    () =>
-      (timeline.data ?? []).some((day) => day.items.some((i) => i.milestone)),
-    [timeline.data],
-  );
+  const total = filtered.counts.total;
+  const hasMilestones = filtered.counts.milestone > 0;
+
+  const toggleDistExpanded = () => {
+    setDistExpanded((prev) => {
+      const next = !prev;
+      writeStoredBool(SOURCE_DIST_EXPANDED_KEY, next);
+      return next;
+    });
+  };
+
+  const toggleSourceFilter = (target: number | "other") => {
+    setSelectedSource((prev) => (prev === target ? null : target));
+  };
+
+  const clearAllFilters = () => {
+    setFocusDate(null);
+    setStatusFilter("all");
+    setRelevanceFilter("all");
+    setSelectedSource(null);
+    setConfirmBulkRead(false);
+  };
+
+  const runBulkMarkRead = async () => {
+    const ids = filtered.visibleUnreadIds;
+    if (markingRead || ids.length === 0) return;
+    setMarkingRead(true);
+    try {
+      await api.markArticlesRead(ids, true);
+      setConfirmBulkRead(false);
+      toast.show(copy.markedReadToast(ids.length));
+      void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+      void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
+      void qc.invalidateQueries({ queryKey: ["topics"] });
+      void qc.invalidateQueries({ queryKey: ["smart-counts"] });
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setMarkingRead(false);
+    }
+  };
+
+  const handleBulkReadClick = () => {
+    const count = filtered.visibleUnreadIds.length;
+    if (markingRead || count === 0) return;
+    if (count >= BULK_READ_CONFIRM_THRESHOLD && !confirmBulkRead) {
+      setConfirmBulkRead(true);
+      return;
+    }
+    void runBulkMarkRead();
+  };
+
+  const onlyDayFilterActive =
+    focusDate !== null &&
+    statusFilter === "all" &&
+    relevanceFilter === "all" &&
+    selectedSource === null;
+
+  const activeFilterSummary = useMemo(() => {
+    if (onlyDayFilterActive && focusDate) {
+      return t("topics.daySelectedBanner", {
+        date: focusDate,
+        count: filtered.visibleCount,
+      });
+    }
+    const parts: string[] = [];
+    if (focusDate) parts.push(focusDate);
+    if (statusFilter === "unread") parts.push(copy.statusUnread);
+    if (statusFilter === "milestone") parts.push(copy.statusMilestone);
+    if (relevanceFilter === "high") parts.push(copy.highRelevanceLabel);
+    if (selectedSource !== null) {
+      if (selectedSource === "other") {
+        parts.push(copy.sourceOther);
+      } else {
+        const seg = filtered.sourceSegments.find(
+          (s) => s.feedId === selectedSource,
+        );
+        if (seg) parts.push(seg.feedTitle);
+      }
+    }
+    parts.push(copy.activeCount(filtered.visibleCount));
+    return `${copy.activeFilterPrefix}${parts.join(" · ")}`;
+  }, [
+    onlyDayFilterActive,
+    focusDate,
+    statusFilter,
+    relevanceFilter,
+    selectedSource,
+    filtered.sourceSegments,
+    filtered.visibleCount,
+    copy,
+    t,
+  ]);
 
   // Callbacks handed to memoized rows must not change identity when this
   // component re-renders (a keystroke in the note editor, a pin, a hint
@@ -366,7 +550,7 @@ export default function TopicTimelineView({
   };
 
   const dismissHint = () => {
-    localStorage.setItem(HINT_KEY, "1");
+    writeStoredBool(HINT_KEY, true);
     setHintDismissed(true);
   };
 
@@ -386,11 +570,11 @@ export default function TopicTimelineView({
     getItemKey: (i) => rows[i]?.key ?? i,
   });
 
-  // Switching window or lane starts a fresh list; keep the old offset out of it.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // Switching window, lane, or filters starts a fresh list; reset scroll offset.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional scroll reset on view/filter change
   useEffect(() => {
     scrollRef.current?.scrollTo?.({ top: 0 });
-  }, [topicId, days, focusDate]);
+  }, [topicId, days, focusDate, statusFilter, relevanceFilter, selectedSource]);
 
   const selectedIndex = useMemo(
     () =>
@@ -517,17 +701,200 @@ export default function TopicTimelineView({
         </div>
       )}
 
-      {focusDate && (
-        <div className="topic-day-focus" role="status">
-          <span>
-            {t("topics.daySelectedBanner", {
-              date: focusDate,
-              count: focusCount,
-            })}
+      {!timeline.isLoading && !timeline.isError && total > 0 && (
+        <section className="ttf-bar" aria-label={copy.filterBarAria}>
+          <div className="ttf-row">
+            {/* biome-ignore lint/a11y/useSemanticElements: compact segmented button group */}
+            <div
+              className="ttf-seg"
+              role="group"
+              aria-label={copy.statusGroupAria}
+            >
+              {(
+                [
+                  {
+                    value: "all" as const,
+                    label: copy.statusAll,
+                    count: filtered.counts.total,
+                  },
+                  {
+                    value: "unread" as const,
+                    label: copy.statusUnread,
+                    count: filtered.counts.unread,
+                  },
+                  {
+                    value: "milestone" as const,
+                    label: copy.statusMilestone,
+                    count: filtered.counts.milestone,
+                  },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`ttf-seg-btn ${statusFilter === opt.value ? "is-active" : ""}`}
+                  aria-pressed={statusFilter === opt.value}
+                  onClick={() => setStatusFilter(opt.value)}
+                >
+                  <span>{opt.label}</span>
+                  <span className="ttf-seg-count">{opt.count}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="ttf-controls">
+              <button
+                type="button"
+                className={`ttf-toggle-btn ${relevanceFilter === "high" ? "is-active" : ""}`}
+                aria-pressed={relevanceFilter === "high"}
+                title={copy.highRelevanceTitle}
+                onClick={() =>
+                  setRelevanceFilter((prev) =>
+                    prev === "high" ? "all" : "high",
+                  )
+                }
+              >
+                {copy.highRelevanceLabel}
+              </button>
+              {filtered.sourceSegments.length > 0 && (
+                <button
+                  type="button"
+                  className={`ttf-dist-toggle ${distExpanded ? "is-open" : ""}`}
+                  aria-expanded={distExpanded}
+                  onClick={toggleDistExpanded}
+                >
+                  <span>{copy.sourceDistToggle}</span>
+                  <span className="ttf-dist-caret" aria-hidden="true">
+                    ▾
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {distExpanded && filtered.sourceSegments.length > 0 && (
+            <div className="ttf-dist-panel">
+              {/* biome-ignore lint/a11y/useSemanticElements: segmented source distribution bar */}
+              <div
+                className="ttf-dist-track"
+                role="group"
+                aria-label={copy.sourceDistBarAria}
+              >
+                {filtered.sourceSegments.map((seg) => {
+                  const name = seg.isOther ? copy.sourceOther : seg.feedTitle;
+                  const isSelected = selectedSource === seg.filterValue;
+                  const isDimmed = selectedSource !== null && !isSelected;
+                  const tip = copy.sourceTooltip(name, seg.count, seg.ratio);
+                  return (
+                    <button
+                      key={seg.key}
+                      type="button"
+                      className={`ttf-dist-seg ttf-seg-slot-${seg.colorSlot} ${
+                        isSelected ? "is-selected" : ""
+                      } ${isDimmed ? "is-dimmed" : ""}`}
+                      style={{ flexGrow: Math.max(seg.ratio, 1), flexBasis: 0 }}
+                      title={tip}
+                      aria-label={tip}
+                      aria-pressed={isSelected}
+                      onClick={() => toggleSourceFilter(seg.filterValue)}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="ttf-source-pills">
+                {filtered.sourceSegments.map((seg) => {
+                  const name = seg.isOther ? copy.sourceOther : seg.feedTitle;
+                  const isSelected = selectedSource === seg.filterValue;
+                  return (
+                    <button
+                      key={seg.key}
+                      type="button"
+                      className={`ttf-source-pill ${isSelected ? "is-active" : ""}`}
+                      aria-pressed={isSelected}
+                      title={copy.sourceTooltip(name, seg.count, seg.ratio)}
+                      onClick={() => toggleSourceFilter(seg.filterValue)}
+                    >
+                      <span
+                        className={`ttf-source-dot ttf-seg-slot-${seg.colorSlot}`}
+                        aria-hidden="true"
+                      />
+                      <span className="ttf-source-name">{name}</span>
+                      <span className="ttf-source-meta">
+                        {seg.ratio}% ({seg.count})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {filtersActive && (
+        <div
+          className={`ttf-status-strip ${focusDate ? "topic-day-focus" : ""}`}
+          role="status"
+        >
+          <span className="ttf-status-summary" title={activeFilterSummary}>
+            {activeFilterSummary}
           </span>
-          <button type="button" onClick={() => setFocusDate(null)}>
-            {t("topics.clearDayFilter")}
-          </button>
+          <div className="ttf-status-actions">
+            <button
+              type="button"
+              className="ttf-reset-link"
+              onClick={clearAllFilters}
+            >
+              {copy.resetFilters}
+            </button>
+            {filtered.visibleUnreadIds.length > 0 &&
+              (confirmBulkRead ? (
+                <span className="ttf-bulk-confirm">
+                  <span>
+                    {copy.confirmMarkReadPrompt(
+                      filtered.visibleUnreadIds.length,
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className="ttf-bulk-confirm-yes"
+                    disabled={markingRead}
+                    onClick={() => void runBulkMarkRead()}
+                  >
+                    {markingRead
+                      ? copy.markingFilteredRead
+                      : copy.confirmMarkReadYes}
+                  </button>
+                  <button
+                    type="button"
+                    className="ttf-reset-link"
+                    disabled={markingRead}
+                    onClick={() => setConfirmBulkRead(false)}
+                  >
+                    {copy.confirmMarkReadCancel}
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="ttf-bulk-read-btn"
+                  disabled={markingRead}
+                  onClick={handleBulkReadClick}
+                >
+                  <Icon
+                    name="check-all"
+                    size={13}
+                    className="ttf-bulk-read-icon"
+                  />
+                  <span>
+                    {markingRead
+                      ? copy.markingFilteredRead
+                      : copy.markFilteredRead(filtered.visibleUnreadIds.length)}
+                  </span>
+                </button>
+              ))}
+          </div>
         </div>
       )}
 
@@ -571,7 +938,23 @@ export default function TopicTimelineView({
         total > 0 &&
         rows.length === 0 && (
           <div className="empty-state topic-timeline-empty">
-            <p>{t("topics.dayFocusEmpty")}</p>
+            <p>
+              {focusDate &&
+              statusFilter === "all" &&
+              relevanceFilter === "all" &&
+              selectedSource === null
+                ? t("topics.dayFocusEmpty")
+                : copy.filteredEmptyTitle}
+            </p>
+            {filtersActive && (
+              <button
+                type="button"
+                className="s-btn ttf-empty-clear-btn"
+                onClick={clearAllFilters}
+              >
+                {copy.clearFiltersBtn}
+              </button>
+            )}
           </div>
         )}
 
@@ -600,12 +983,20 @@ export default function TopicTimelineView({
                   }}
                 >
                   {row.kind === "day" ? (
-                    <h3 className="topic-timeline-date">{row.date}</h3>
+                    <h3 className="topic-timeline-date">
+                      <span>{row.date}</span>
+                      <span className="ttf-day-unread">
+                        {row.unreadCount > 0
+                          ? copy.dayUnreadCount(row.unreadCount)
+                          : copy.dayAllRead}
+                      </span>
+                    </h3>
                   ) : (
                     <TimelineRow
                       item={row.item}
                       active={selectedArticleId === row.item.article.id}
                       editing={pinningArticleId === row.item.article.id}
+                      milestoneBadgeLabel={copy.milestoneBadge}
                       noteDraft={
                         pinningArticleId === row.item.article.id
                           ? noteDraft
