@@ -287,6 +287,7 @@ mod tests {
             merged_source_count: 0,
             triage: None,
             duration_secs: None,
+            comments_url: None,
         }
     }
 
@@ -389,6 +390,7 @@ mod tests {
             merged_source_count: 0,
             triage: None,
             duration_secs: None,
+            comments_url: None,
         };
 
         let xml = render_rss2(&meta, &[empty_article]);

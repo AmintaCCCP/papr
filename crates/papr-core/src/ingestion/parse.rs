@@ -29,6 +29,7 @@ pub struct ParsedFeed {
 struct EntryMeta {
     guid: String,
     url: Option<String>,
+    comments_url: Option<String>,
     title: Option<String>,
     published_at: Option<String>,
 }
@@ -52,6 +53,20 @@ impl RawParsedFeed {
         let mut guids = Vec::with_capacity(self.entry_metas.len());
         for meta in self.entry_metas.iter().flatten() {
             if seen.insert(meta.guid.as_str()) {
+                guids.push(meta.guid.clone());
+            }
+        }
+        guids
+    }
+
+    /// Deduplicated entry GUIDs that carry a native comments/discussion URL,
+    /// allowing feed refreshes to lazily backfill `articles.comments_url` on
+    /// already-stored rows where the column is still `NULL`.
+    pub fn guids_with_comments(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut guids = Vec::new();
+        for meta in self.entry_metas.iter().flatten() {
+            if meta.comments_url.is_some() && seen.insert(meta.guid.as_str()) {
                 guids.push(meta.guid.clone());
             }
         }
@@ -121,12 +136,30 @@ pub fn parse_feed_raw(bytes: &[u8], base_url: &str) -> AppResult<RawParsedFeed> 
         .and_then(|u| resolve_url(&u, base_url))
         .or_else(|| Some(base_url.to_string()));
     let effective_base = site_url.as_deref().unwrap_or(base_url);
-    let mut entry_metas = Vec::with_capacity(raw.entries.len());
+    let rss_comments = extract_rss_item_comments_xml(bytes);
+    let entry_count = raw.entries.len();
+    let mut entry_metas = Vec::with_capacity(entry_count);
     let mut has_audio_enclosure = false;
-    for e in &raw.entries {
-        let meta = extract_entry_meta(e, effective_base);
-        if meta.is_some() && !has_audio_enclosure && entry_has_audio_enclosure(e) {
-            has_audio_enclosure = true;
+    for (idx, e) in raw.entries.iter().enumerate() {
+        let mut meta = extract_entry_meta(e, effective_base);
+        if let Some(m) = meta.as_mut() {
+            if m.comments_url.is_none() {
+                if let Some(raw_comments) = match_rss_item_comments(
+                    e,
+                    &m.guid,
+                    m.url.as_deref(),
+                    idx,
+                    entry_count,
+                    effective_base,
+                    &rss_comments,
+                ) {
+                    m.comments_url =
+                        normalize_comments_url(raw_comments, effective_base, m.url.as_deref());
+                }
+            }
+            if !has_audio_enclosure && entry_has_audio_enclosure(e) {
+                has_audio_enclosure = true;
+            }
         }
         entry_metas.push(meta);
     }
@@ -154,6 +187,217 @@ fn pick_site_url(links: &[feed_rs::model::Link]) -> Option<String> {
         .find(|l| l.rel.as_deref() == Some("alternate"))
         .or_else(|| links.iter().find(|l| l.rel.is_none()))
         .map(|l| l.href.clone())
+}
+
+/// Rank Atom `<link rel="replies">` media types so HTML discussion pages win
+/// over undeclared types, while pure XML/Atom/RSS comment feeds are skipped.
+fn replies_link_rank(media_type: Option<&str>) -> u8 {
+    let Some(raw) = media_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "text/html" || mime == "application/xhtml+xml" {
+        2
+    } else {
+        0
+    }
+}
+
+/// Pick the best web discussion URL from Atom `<link rel="replies">` entries.
+fn pick_atom_comments_url(
+    links: &[feed_rs::model::Link],
+    base: &str,
+    article_url: Option<&str>,
+) -> Option<String> {
+    let mut best_rank = 0u8;
+    let mut best_url: Option<String> = None;
+    for link in links {
+        if !link
+            .rel
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("replies"))
+        {
+            continue;
+        }
+        let rank = replies_link_rank(link.media_type.as_deref());
+        if rank == 0 || rank <= best_rank {
+            continue;
+        }
+        if let Some(resolved) = normalize_comments_url(&link.href, base, article_url) {
+            best_rank = rank;
+            best_url = Some(resolved);
+        }
+    }
+    best_url
+}
+
+fn normalize_url_path(p: &str) -> &str {
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn urls_equivalent(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return a.trim() == b.trim();
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str() == ub.host_str()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+        && normalize_url_path(ua.path()) == normalize_url_path(ub.path())
+        && ua.query() == ub.query()
+        && ua.fragment() == ub.fragment()
+}
+
+/// Resolve a candidate comments URL against `base`, keep only `http`/`https`,
+/// and drop it when it points to the same page as `article_url`.
+fn normalize_comments_url(raw_href: &str, base: &str, article_url: Option<&str>) -> Option<String> {
+    let resolved = resolve_url(raw_href, base)?;
+    if let Some(main_url) = article_url {
+        if urls_equivalent(&resolved, main_url) {
+            return None;
+        }
+    }
+    Some(resolved)
+}
+
+#[derive(Debug, Default)]
+struct RssItemCommentsMeta {
+    guid: Option<String>,
+    link: Option<String>,
+    comments: Option<String>,
+}
+
+/// Lightweight scanner for RSS 2.0 `<comments>` inside `<item>` blocks, since
+/// `feed-rs` does not expose `<comments>` directly.
+fn extract_rss_item_comments_xml(bytes: &[u8]) -> Vec<RssItemCommentsMeta> {
+    match std::str::from_utf8(bytes) {
+        Ok(xml) => extract_rss_item_comments_str(xml),
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(bytes);
+            extract_rss_item_comments_str(&lossy)
+        }
+    }
+}
+
+fn extract_rss_item_comments_str(xml: &str) -> Vec<RssItemCommentsMeta> {
+    let lower = xml.to_ascii_lowercase();
+    let mut items = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(item_start) = find_xml_tag_start(&lower, "item", cursor) {
+        let Some(open_end_rel) = lower[item_start..].find('>') else {
+            break;
+        };
+        let body_start = item_start + open_end_rel + 1;
+        if xml[item_start..body_start].trim_end().ends_with("/>") {
+            cursor = body_start;
+            continue;
+        }
+        let Some(close_rel) = lower[body_start..].find("</item>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let item_xml = &xml[body_start..body_end];
+        let item_lower = &lower[body_start..body_end];
+
+        let guid = extract_xml_tag_text(item_xml, item_lower, "guid")
+            .map(|s| crate::youtube::decode_entities(&s));
+        let link = extract_xml_tag_text(item_xml, item_lower, "link")
+            .map(|s| crate::youtube::decode_entities(&s));
+        let comments = extract_xml_tag_text(item_xml, item_lower, "comments")
+            .map(|s| crate::youtube::decode_entities(&s));
+
+        items.push(RssItemCommentsMeta {
+            guid,
+            link,
+            comments,
+        });
+
+        cursor = body_end + "</item>".len();
+    }
+
+    items
+}
+
+fn find_xml_tag_start(lower: &str, tag_name: &str, from: usize) -> Option<usize> {
+    let needle = format!("<{tag_name}");
+    let mut pos = from;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let abs = pos + rel;
+        let next_byte = lower.as_bytes().get(abs + needle.len()).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            return Some(abs);
+        }
+        pos = abs + needle.len();
+    }
+    None
+}
+
+fn extract_xml_tag_text(xml: &str, lower: &str, tag_name: &str) -> Option<String> {
+    let mut cursor = 0;
+    let close_needle = format!("</{tag_name}>");
+    while let Some(start) = find_xml_tag_start(lower, tag_name, cursor) {
+        let open_end = start + lower[start..].find('>')? + 1;
+        if xml[start..open_end].trim_end().ends_with("/>") {
+            cursor = open_end;
+            continue;
+        }
+        let close_pos = open_end + lower[open_end..].find(&close_needle)?;
+        let raw = xml[open_end..close_pos].trim();
+        let stripped = raw
+            .strip_prefix("<![CDATA[")
+            .and_then(|r| r.strip_suffix("]]>"))
+            .unwrap_or(raw)
+            .trim();
+        if !stripped.is_empty() {
+            return Some(stripped.to_string());
+        }
+        cursor = close_pos + close_needle.len();
+    }
+    None
+}
+
+fn match_rss_item_comments<'a>(
+    e: &Entry,
+    guid: &str,
+    article_url: Option<&str>,
+    idx: usize,
+    entry_count: usize,
+    base: &str,
+    items: &'a [RssItemCommentsMeta],
+) -> Option<&'a str> {
+    if items.is_empty() {
+        return None;
+    }
+    if let Some(m) = items.iter().find(|m| {
+        m.guid.as_deref() == Some(guid)
+            || (!e.id.is_empty() && m.guid.as_deref() == Some(e.id.as_str()))
+    }) {
+        return m.comments.as_deref();
+    }
+    if let Some(url) = article_url {
+        if let Some(m) = items.iter().find(|m| {
+            m.link
+                .as_deref()
+                .and_then(|l| resolve_url(l, base))
+                .is_some_and(|resolved| urls_equivalent(&resolved, url))
+        }) {
+            return m.comments.as_deref();
+        }
+    }
+    if items.len() == entry_count {
+        return items.get(idx).and_then(|m| m.comments.as_deref());
+    }
+    None
 }
 
 fn is_http_url(url: &Url) -> bool {
@@ -243,6 +487,7 @@ fn extract_entry_meta(e: &Entry, base: &str) -> Option<EntryMeta> {
     // `resolve_url`. Done before `guid` falls back to the URL so the dedup
     // key is the absolute form too.
     let url = pick_site_url(&e.links).and_then(|u| resolve_url(&u, base));
+    let comments_url = pick_atom_comments_url(&e.links, base, url.as_deref());
 
     // Title / publish date are needed early so a feed without a stable id can
     // fall back to them for the dedup key (see `guid` below).
@@ -275,6 +520,7 @@ fn extract_entry_meta(e: &Entry, base: &str) -> Option<EntryMeta> {
     Some(EntryMeta {
         guid,
         url,
+        comments_url,
         title,
         published_at,
     })
@@ -403,6 +649,7 @@ fn map_entry_with_meta(
     let EntryMeta {
         guid,
         url,
+        comments_url,
         title,
         published_at,
     } = meta;
@@ -528,6 +775,7 @@ fn map_entry_with_meta(
         transcript_type: pod_meta.and_then(|m| m.transcript_type.clone()),
         chapters_url: pod_meta.and_then(|m| m.chapters_url.clone()),
         chapters_json: pod_meta.and_then(|m| m.chapters_json.clone()),
+        comments_url,
     }
 }
 
@@ -1218,6 +1466,118 @@ mod tests {
             !html.contains("huggingface.co/papers"),
             "legacy ids have no HF Papers page: {html}"
         );
+    }
+
+    #[test]
+    fn parse_feed_raw_extracts_rss2_comments_and_filters_invalid_or_duplicate() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:slash="http://purl.org/rss/1.0/modules/slash/">
+          <channel>
+            <title>Hacker News</title>
+            <link>https://news.ycombinator.com/</link>
+            <item>
+              <guid>hn-1</guid>
+              <title>SQLite Local-First</title>
+              <link>https://blog.example.com/sqlite</link>
+              <comments>https://news.ycombinator.com/item?id=12345&amp;utm=1</comments>
+              <slash:comments>98</slash:comments>
+              <description>Great post</description>
+            </item>
+            <item>
+              <guid>hn-2</guid>
+              <title>Relative Comments</title>
+              <link>https://blog.example.com/rel</link>
+              <comments>/item?id=67890</comments>
+              <description>Relative</description>
+            </item>
+            <item>
+              <guid>hn-3</guid>
+              <title>Same As Main URL</title>
+              <link>https://blog.example.com/same/</link>
+              <comments>https://BLOG.EXAMPLE.COM/same</comments>
+              <description>Duplicate</description>
+            </item>
+            <item>
+              <guid>hn-4</guid>
+              <title>Unsafe Scheme</title>
+              <link>https://blog.example.com/unsafe</link>
+              <comments>javascript:alert(1)</comments>
+              <description>Unsafe</description>
+            </item>
+            <item>
+              <guid>hn-5</guid>
+              <title>No Comments</title>
+              <link>https://blog.example.com/none</link>
+              <comments/>
+              <description>None</description>
+            </item>
+          </channel>
+        </rss>"#;
+
+        let raw = super::parse_feed_raw(xml, "https://news.ycombinator.com/rss").unwrap();
+        assert_eq!(raw.guids_with_comments(), vec!["hn-1", "hn-2"]);
+        let parsed = raw.materialize(&std::collections::HashSet::new());
+        assert_eq!(parsed.articles.len(), 5);
+        assert_eq!(
+            parsed.articles[0].comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=12345&utm=1")
+        );
+        assert_eq!(
+            parsed.articles[1].comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=67890")
+        );
+        assert_eq!(parsed.articles[2].comments_url, None);
+        assert_eq!(parsed.articles[3].comments_url, None);
+        assert_eq!(parsed.articles[4].comments_url, None);
+    }
+
+    #[test]
+    fn parse_feed_raw_extracts_atom_replies_prefers_html_and_skips_xml_feeds() {
+        let xml = br#"<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Lobsters</title>
+          <link href="https://lobste.rs/" rel="alternate"/>
+          <id>https://lobste.rs/</id>
+          <entry>
+            <id>tag:lobste.rs,2026:1</id>
+            <title>Prefers HTML Over Atom Feed</title>
+            <link rel="alternate" type="text/html" href="https://blog.example.com/a"/>
+            <link rel="replies" type="application/atom+xml" href="https://lobste.rs/s/abc/comments.atom"/>
+            <link rel="replies" href="/s/abc/fallback"/>
+            <link rel="replies" type="text/html" href="/s/abc/discussion"/>
+          </entry>
+          <entry>
+            <id>tag:lobste.rs,2026:2</id>
+            <title>Undeclared Type Allowed</title>
+            <link rel="alternate" href="https://blog.example.com/b"/>
+            <link rel="replies" href="/s/def/discussion"/>
+          </entry>
+          <entry>
+            <id>tag:lobste.rs,2026:3</id>
+            <title>XML Feed Only Rejected</title>
+            <link rel="alternate" href="https://blog.example.com/c"/>
+            <link rel="replies" type="application/atom+xml" href="https://lobste.rs/s/ghi/comments.atom"/>
+          </entry>
+          <entry>
+            <id>tag:lobste.rs,2026:4</id>
+            <title>Duplicate Of Alternate Rejected</title>
+            <link rel="alternate" href="https://lobste.rs/s/jkl"/>
+            <link rel="replies" type="text/html" href="https://lobste.rs/s/jkl/"/>
+          </entry>
+        </feed>"#;
+
+        let parsed = super::parse_feed(xml, "https://lobste.rs/rss").unwrap();
+        assert_eq!(parsed.articles.len(), 4);
+        assert_eq!(
+            parsed.articles[0].comments_url.as_deref(),
+            Some("https://lobste.rs/s/abc/discussion")
+        );
+        assert_eq!(
+            parsed.articles[1].comments_url.as_deref(),
+            Some("https://lobste.rs/s/def/discussion")
+        );
+        assert_eq!(parsed.articles[2].comments_url, None);
+        assert_eq!(parsed.articles[3].comments_url, None);
     }
 
     #[test]
