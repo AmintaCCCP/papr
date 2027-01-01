@@ -11,6 +11,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useRevealSelected } from "../hooks/useRevealSelected";
 import {
   BULK_READ_CONFIRM_THRESHOLD,
@@ -26,7 +27,6 @@ import { reportError, toast } from "../toast";
 import type { TopicTimelineItem } from "../types";
 import EmergingTrendsSection from "./EmergingTrendsSection";
 import Icon from "./Icon";
-import { Segmented } from "./SettingsControls";
 import TopicFeedExportPopover from "./TopicFeedExportPopover";
 import "./TopicTimelineFilterBar.css";
 
@@ -40,24 +40,8 @@ interface Props {
   selectedArticleId?: number | null;
 }
 
-const HINT_KEY = "topicTimelineHintDismissed";
-const SOURCE_DIST_EXPANDED_KEY = "papr.topicTimeline.sourceDistExpanded";
-
-function readStoredBool(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeStoredBool(key: string, value: boolean): void {
-  try {
-    localStorage.setItem(key, value ? "1" : "0");
-  } catch {
-    // Ignore storage errors in restricted environments.
-  }
-}
+const FILTER_POPOVER_WIDTH = 316;
+const FILTER_POPOVER_HEIGHT = 340;
 
 /** A lane can match thousands of articles over the window, so the view is one
  *  flat virtualized list: day headers and rows in a single indexed array. */
@@ -227,9 +211,6 @@ export default function TopicTimelineView({
   const editSessionRef = useRef(0);
   // Bumped on every keystroke: a save only clears the draft it still matches.
   const draftVersionRef = useRef(0);
-  const [hintDismissed, setHintDismissed] = useState(() =>
-    readStoredBool(HINT_KEY),
-  );
   const [summarizing, setSummarizing] = useState(false);
   const [focusDate, setFocusDate] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<TimelineStatusFilter>("all");
@@ -237,11 +218,30 @@ export default function TopicTimelineView({
     useState<TimelineRelevanceFilter>("all");
   const [selectedSource, setSelectedSource] =
     useState<TimelineSourceFilter>(null);
-  const [distExpanded, setDistExpanded] = useState(() =>
-    readStoredBool(SOURCE_DIST_EXPANDED_KEY),
-  );
+  const [filterOpen, setFilterOpen] = useState(false);
   const [markingRead, setMarkingRead] = useState(false);
   const [confirmBulkRead, setConfirmBulkRead] = useState(false);
+
+  const filterAnchorRef = useRef<HTMLButtonElement>(null);
+  const filterPopRef = useRef<HTMLDivElement>(null);
+  const closeFilterPopover = useCallback(() => {
+    setFilterOpen(false);
+    filterAnchorRef.current?.focus({ preventScroll: true });
+  }, []);
+  const filterPopPos = useAnchoredPopover({
+    open: filterOpen,
+    anchorRef: filterAnchorRef,
+    popoverRef: filterPopRef,
+    onClose: closeFilterPopover,
+    fallbackWidth: FILTER_POPOVER_WIDTH,
+    fallbackHeight: FILTER_POPOVER_HEIGHT,
+  });
+
+  useEffect(() => {
+    if (filterOpen) {
+      filterPopRef.current?.focus({ preventScroll: true });
+    }
+  }, [filterOpen]);
 
   // Reset per-topic filter selections when switching topics.
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset on topic change
@@ -250,6 +250,7 @@ export default function TopicTimelineView({
     setStatusFilter("all");
     setRelevanceFilter("all");
     setSelectedSource(null);
+    setFilterOpen(false);
     setConfirmBulkRead(false);
   }, [topicId]);
 
@@ -325,16 +326,25 @@ export default function TopicTimelineView({
   const total = filtered.counts.total;
   const hasMilestones = filtered.counts.milestone > 0;
 
-  const toggleDistExpanded = () => {
-    setDistExpanded((prev) => {
-      const next = !prev;
-      writeStoredBool(SOURCE_DIST_EXPANDED_KEY, next);
-      return next;
-    });
-  };
+  const popoverFilterCount =
+    (focusDate !== null ? 1 : 0) +
+    (relevanceFilter === "high" ? 1 : 0) +
+    (selectedSource !== null ? 1 : 0);
+
+  // Show the slim active-filter strip only when secondary popover filters are
+  // active, or when a status filter is active with visible unread items to clear.
+  const showActiveStrip =
+    popoverFilterCount > 0 ||
+    (statusFilter !== "all" && filtered.visibleUnreadIds.length > 0);
 
   const toggleSourceFilter = (target: number | "other") => {
     setSelectedSource((prev) => (prev === target ? null : target));
+  };
+
+  const clearPopoverFilters = () => {
+    setFocusDate(null);
+    setRelevanceFilter("all");
+    setSelectedSource(null);
   };
 
   const clearAllFilters = () => {
@@ -380,6 +390,15 @@ export default function TopicTimelineView({
     relevanceFilter === "all" &&
     selectedSource === null;
 
+  const selectedSourceName = useMemo(() => {
+    if (selectedSource === null) return null;
+    if (selectedSource === "other") return copy.sourceOther;
+    return (
+      filtered.sourceSegments.find((s) => s.feedId === selectedSource)
+        ?.feedTitle ?? null
+    );
+  }, [selectedSource, filtered.sourceSegments, copy.sourceOther]);
+
   const activeFilterSummary = useMemo(() => {
     if (onlyDayFilterActive && focusDate) {
       return t("topics.daySelectedBanner", {
@@ -392,16 +411,7 @@ export default function TopicTimelineView({
     if (statusFilter === "unread") parts.push(copy.statusUnread);
     if (statusFilter === "milestone") parts.push(copy.statusMilestone);
     if (relevanceFilter === "high") parts.push(copy.highRelevanceLabel);
-    if (selectedSource !== null) {
-      if (selectedSource === "other") {
-        parts.push(copy.sourceOther);
-      } else {
-        const seg = filtered.sourceSegments.find(
-          (s) => s.feedId === selectedSource,
-        );
-        if (seg) parts.push(seg.feedTitle);
-      }
-    }
+    if (selectedSourceName) parts.push(selectedSourceName);
     parts.push(copy.activeCount(filtered.visibleCount));
     return `${copy.activeFilterPrefix}${parts.join(" · ")}`;
   }, [
@@ -409,8 +419,7 @@ export default function TopicTimelineView({
     focusDate,
     statusFilter,
     relevanceFilter,
-    selectedSource,
-    filtered.sourceSegments,
+    selectedSourceName,
     filtered.visibleCount,
     copy,
     t,
@@ -549,11 +558,6 @@ export default function TopicTimelineView({
     }
   };
 
-  const dismissHint = () => {
-    writeStoredBool(HINT_KEY, true);
-    setHintDismissed(true);
-  };
-
   // The row whose button currently holds focus, so unmounting it (scroll,
   // focus mode) can hand focus to its nearest mounted neighbour instead of
   // dropping it to <body>.
@@ -628,152 +632,277 @@ export default function TopicTimelineView({
       role="region"
       aria-label={t("topics.viewTimeline")}
     >
-      <div className="topic-timeline-bar">
-        <Segmented<14 | 30>
-          value={days}
-          aria-label={t("topics.dayStripLabel")}
-          options={[
-            { value: 14, label: t("topics.days14") },
-            { value: 30, label: t("topics.days30") },
-          ]}
-          onChange={onDaysChange}
-        />
-        <div className="topic-timeline-actions">
-          <TopicFeedExportPopover topicId={topicId} topicName={topicName} />
-          <button
-            type="button"
-            className="s-btn primary topic-summarize-btn"
-            disabled={summarizing || total === 0}
-            onClick={summarize}
+      <div className="ttf-topbar-wrap">
+        <div className="topic-timeline-bar">
+          {/* biome-ignore lint/a11y/useSemanticElements: compact segmented button group */}
+          <div
+            className="ttf-seg"
+            role="group"
+            aria-label={copy.statusGroupAria}
           >
-            ✦ {t("topics.summarize14d")}
-          </button>
+            {(
+              [
+                {
+                  value: "all" as const,
+                  label: copy.statusAll,
+                  count: filtered.counts.total,
+                },
+                {
+                  value: "unread" as const,
+                  label: copy.statusUnread,
+                  count: filtered.counts.unread,
+                },
+                {
+                  value: "milestone" as const,
+                  label: copy.statusMilestone,
+                  count: filtered.counts.milestone,
+                },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`ttf-seg-btn ${statusFilter === opt.value ? "is-active" : ""}`}
+                aria-pressed={statusFilter === opt.value}
+                onClick={() => setStatusFilter(opt.value)}
+              >
+                <span>{opt.label}</span>
+                <span className="ttf-seg-count">{opt.count}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="topic-timeline-actions">
+            {/* biome-ignore lint/a11y/useSemanticElements: compact period toggle */}
+            <div
+              className="ttf-days-seg"
+              role="group"
+              aria-label={copy.periodGroupAria}
+            >
+              <button
+                type="button"
+                className={`ttf-days-btn ${days === 14 ? "is-active" : ""}`}
+                aria-pressed={days === 14}
+                title={t("topics.days14")}
+                aria-label={`${copy.daysShort14} — ${t("topics.days14")}`}
+                onClick={() => onDaysChange(14)}
+              >
+                {copy.daysShort14}
+              </button>
+              <button
+                type="button"
+                className={`ttf-days-btn ${days === 30 ? "is-active" : ""}`}
+                aria-pressed={days === 30}
+                title={t("topics.days30")}
+                aria-label={`${copy.daysShort30} — ${t("topics.days30")}`}
+                onClick={() => onDaysChange(30)}
+              >
+                {copy.daysShort30}
+              </button>
+            </div>
+
+            <button
+              ref={filterAnchorRef}
+              type="button"
+              className={`ttf-icon-action ttf-filter-trigger ${filterOpen ? "is-open" : ""} ${
+                popoverFilterCount > 0 ? "has-active" : ""
+              }`}
+              aria-haspopup="dialog"
+              aria-expanded={filterOpen}
+              aria-label={
+                popoverFilterCount > 0
+                  ? copy.filterTriggerActiveAria(popoverFilterCount)
+                  : copy.filterTriggerLabel
+              }
+              title={
+                popoverFilterCount > 0
+                  ? copy.filterTriggerActiveAria(popoverFilterCount)
+                  : copy.filterTriggerLabel
+              }
+              disabled={
+                !filterOpen &&
+                popoverFilterCount === 0 &&
+                (timeline.isLoading || timeline.isError || total === 0)
+              }
+              onClick={() => setFilterOpen((v) => !v)}
+            >
+              <svg
+                aria-hidden="true"
+                width={13}
+                height={13}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.75}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M3 6h18M6 12h12M10 18h4" />
+              </svg>
+              <span className="ttf-action-label">
+                {copy.filterTriggerLabel}
+              </span>
+              {popoverFilterCount > 0 && (
+                <span className="ttf-filter-badge" aria-hidden="true">
+                  {popoverFilterCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className="ttf-icon-action ttf-summarize-btn"
+              disabled={summarizing || total === 0}
+              title={t("topics.summarize14d")}
+              aria-label={t("topics.summarize14d")}
+              onClick={summarize}
+            >
+              <Icon name="sparkle" size={13} />
+              <span className="ttf-action-label ttf-summarize-label">
+                {t("topics.summarize14d")}
+              </span>
+            </button>
+
+            <TopicFeedExportPopover topicId={topicId} topicName={topicName} />
+          </div>
         </div>
       </div>
 
-      <EmergingTrendsSection onOpenArticle={openArticle} />
-
-      {!timeline.isLoading && !timeline.isError && (
-        // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+      {filterOpen && (
         <div
-          className="topic-daystrip"
-          role="group"
-          aria-label={t("topics.dayStripLabel")}
+          ref={filterPopRef}
+          className="ttf-filter-popover"
+          data-papr-overlay="popover"
+          data-papr-overlay-id="topic-timeline-filter"
+          role="dialog"
+          aria-label={copy.filterBarAria}
+          tabIndex={-1}
+          style={{ left: filterPopPos.left, top: filterPopPos.top }}
         >
-          {strip.map((cell, i) => {
-            const level =
-              cell.count === 0
-                ? ""
-                : cell.count <= 2
-                  ? "l1"
-                  : cell.count <= 5
-                    ? "l2"
-                    : "l3";
-            // Fourteen `MM-DD` labels cannot fit a 388px column, so the month
-            // is spelled out only on the first cell and when it changes.
-            const newMonth =
-              i === 0 ||
-              cell.date.slice(5, 7) !== strip[i - 1].date.slice(5, 7);
-            const isToday = cell.date === todayDate;
-            return (
-              <button
-                key={cell.date}
-                type="button"
-                className={`topic-daystrip-cell ${level === "" ? "is-empty" : level} ${
-                  focusDate === cell.date ? "on" : ""
-                } ${isToday ? "is-today" : ""}`}
-                aria-pressed={focusDate === cell.date}
-                title={`${cell.date} · ${cell.count}`}
-                onClick={() =>
-                  setFocusDate((d) => (d === cell.date ? null : cell.date))
-                }
-              >
-                <span className="topic-daystrip-date">
-                  {newMonth ? cell.date.slice(5) : cell.date.slice(8)}
-                </span>
-                <span className="topic-daystrip-count">{cell.count}</span>
-                {cell.milestone && (
-                  <span className="topic-daystrip-milestone" />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {!timeline.isLoading && !timeline.isError && total > 0 && (
-        <section className="ttf-bar" aria-label={copy.filterBarAria}>
-          <div className="ttf-row">
-            {/* biome-ignore lint/a11y/useSemanticElements: compact segmented button group */}
-            <div
-              className="ttf-seg"
-              role="group"
-              aria-label={copy.statusGroupAria}
-            >
-              {(
-                [
-                  {
-                    value: "all" as const,
-                    label: copy.statusAll,
-                    count: filtered.counts.total,
-                  },
-                  {
-                    value: "unread" as const,
-                    label: copy.statusUnread,
-                    count: filtered.counts.unread,
-                  },
-                  {
-                    value: "milestone" as const,
-                    label: copy.statusMilestone,
-                    count: filtered.counts.milestone,
-                  },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  className={`ttf-seg-btn ${statusFilter === opt.value ? "is-active" : ""}`}
-                  aria-pressed={statusFilter === opt.value}
-                  onClick={() => setStatusFilter(opt.value)}
-                >
-                  <span>{opt.label}</span>
-                  <span className="ttf-seg-count">{opt.count}</span>
-                </button>
-              ))}
-            </div>
-
-            <div className="ttf-controls">
-              <button
-                type="button"
-                className={`ttf-toggle-btn ${relevanceFilter === "high" ? "is-active" : ""}`}
-                aria-pressed={relevanceFilter === "high"}
-                title={copy.highRelevanceTitle}
-                onClick={() =>
-                  setRelevanceFilter((prev) =>
-                    prev === "high" ? "all" : "high",
-                  )
-                }
-              >
-                {copy.highRelevanceLabel}
-              </button>
-              {filtered.sourceSegments.length > 0 && (
+          <div className="ttf-pop-head">
+            <span className="ttf-pop-title">{copy.filterPopoverTitle}</span>
+            <div className="ttf-pop-head-actions">
+              {popoverFilterCount > 0 && (
                 <button
                   type="button"
-                  className={`ttf-dist-toggle ${distExpanded ? "is-open" : ""}`}
-                  aria-expanded={distExpanded}
-                  onClick={toggleDistExpanded}
+                  className="ttf-reset-link"
+                  onClick={clearPopoverFilters}
                 >
-                  <span>{copy.sourceDistToggle}</span>
-                  <span className="ttf-dist-caret" aria-hidden="true">
-                    ▾
-                  </span>
+                  {copy.resetPopoverFilters}
                 </button>
               )}
+              <button
+                type="button"
+                className="ttf-pop-close"
+                aria-label={t("common.close")}
+                title={t("common.close")}
+                onClick={closeFilterPopover}
+              >
+                <Icon name="x" size={13} />
+              </button>
             </div>
           </div>
 
-          {distExpanded && filtered.sourceSegments.length > 0 && (
-            <div className="ttf-dist-panel">
+          <div className="ttf-pop-switch-row">
+            <div className="ttf-pop-switch-copy">
+              <span className="ttf-pop-section-label">
+                {copy.highRelevanceLabel}
+              </span>
+              <span className="ttf-pop-count">
+                {filtered.counts.highRelevance}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={relevanceFilter === "high"}
+              aria-label={`${copy.highRelevanceLabel} — ${copy.highRelevanceTitle}`}
+              title={copy.highRelevanceTitle}
+              className="ttf-switch"
+              onClick={() =>
+                setRelevanceFilter((prev) => (prev === "high" ? "all" : "high"))
+              }
+            >
+              <span className="ttf-switch-thumb" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="ttf-pop-section">
+            <div className="ttf-pop-section-head">
+              <span className="ttf-pop-section-label">
+                {copy.dateSectionLabel}
+              </span>
+              {focusDate && (
+                <button
+                  type="button"
+                  className="ttf-reset-link"
+                  onClick={() => setFocusDate(null)}
+                >
+                  {focusDate} ×
+                </button>
+              )}
+            </div>
+            {/* biome-ignore lint/a11y/useSemanticElements: compact 14-day quick-select grid */}
+            <div
+              className="ttf-mini-daygrid"
+              role="group"
+              aria-label={t("topics.dayStripLabel")}
+            >
+              {strip.map((cell, i) => {
+                const level =
+                  cell.count === 0
+                    ? ""
+                    : cell.count <= 2
+                      ? "l1"
+                      : cell.count <= 5
+                        ? "l2"
+                        : "l3";
+                const newMonth =
+                  i === 0 ||
+                  cell.date.slice(5, 7) !== strip[i - 1].date.slice(5, 7);
+                const isToday = cell.date === todayDate;
+                return (
+                  <button
+                    key={cell.date}
+                    type="button"
+                    className={`topic-daystrip-cell ${level === "" ? "is-empty" : level} ${
+                      focusDate === cell.date ? "on" : ""
+                    } ${isToday ? "is-today" : ""}`}
+                    aria-pressed={focusDate === cell.date}
+                    title={`${cell.date} · ${cell.count}`}
+                    onClick={() =>
+                      setFocusDate((d) => (d === cell.date ? null : cell.date))
+                    }
+                  >
+                    <span className="topic-daystrip-date">
+                      {newMonth ? cell.date.slice(5) : cell.date.slice(8)}
+                    </span>
+                    <span className="topic-daystrip-count">{cell.count}</span>
+                    {cell.milestone && (
+                      <span className="topic-daystrip-milestone" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {filtered.sourceSegments.length > 0 && (
+            <div className="ttf-pop-section">
+              <div className="ttf-pop-section-head">
+                <span className="ttf-pop-section-label">
+                  {copy.sourceDistToggle}
+                </span>
+                {selectedSource !== null && (
+                  <button
+                    type="button"
+                    className="ttf-reset-link"
+                    onClick={() => setSelectedSource(null)}
+                  >
+                    {copy.resetFilters}
+                  </button>
+                )}
+              </div>
               {/* biome-ignore lint/a11y/useSemanticElements: segmented source distribution bar */}
               <div
                 className="ttf-dist-track"
@@ -792,7 +921,10 @@ export default function TopicTimelineView({
                       className={`ttf-dist-seg ttf-seg-slot-${seg.colorSlot} ${
                         isSelected ? "is-selected" : ""
                       } ${isDimmed ? "is-dimmed" : ""}`}
-                      style={{ flexGrow: Math.max(seg.ratio, 1), flexBasis: 0 }}
+                      style={{
+                        flexGrow: Math.max(seg.ratio, 1),
+                        flexBasis: 0,
+                      }}
                       title={tip}
                       aria-label={tip}
                       aria-pressed={isSelected}
@@ -829,30 +961,72 @@ export default function TopicTimelineView({
               </div>
             </div>
           )}
-        </section>
+        </div>
       )}
 
-      {filtersActive && (
+      {showActiveStrip && (
         <div
           className={`ttf-status-strip ${focusDate ? "topic-day-focus" : ""}`}
         >
-          <span
-            className="ttf-status-summary"
-            title={activeFilterSummary}
-            role="status"
-          >
-            {activeFilterSummary}
-          </span>
-          <div className="ttf-status-actions">
-            <button
-              type="button"
-              className="ttf-reset-link"
-              onClick={clearAllFilters}
-            >
-              {copy.resetFilters}
-            </button>
-            {filtered.visibleUnreadIds.length > 0 &&
-              (confirmBulkRead ? (
+          <div className="ttf-active-pills">
+            {focusDate && (
+              <button
+                type="button"
+                className="ttf-active-pill"
+                aria-label={copy.removeFilterAria(focusDate)}
+                onClick={() => setFocusDate(null)}
+              >
+                <span>{focusDate}</span>
+                <span aria-hidden="true">×</span>
+              </button>
+            )}
+            {relevanceFilter === "high" && (
+              <button
+                type="button"
+                className="ttf-active-pill"
+                aria-label={copy.removeFilterAria(copy.highRelevanceLabel)}
+                onClick={() => setRelevanceFilter("all")}
+              >
+                <span>{copy.highRelevanceLabel}</span>
+                <span aria-hidden="true">×</span>
+              </button>
+            )}
+            {selectedSourceName && (
+              <button
+                type="button"
+                className="ttf-active-pill"
+                aria-label={copy.removeFilterAria(selectedSourceName)}
+                onClick={() => setSelectedSource(null)}
+              >
+                <span className="ttf-active-pill-text">
+                  {selectedSourceName}
+                </span>
+                <span aria-hidden="true">×</span>
+              </button>
+            )}
+            {popoverFilterCount === 0 && (
+              <span
+                className="ttf-status-summary"
+                title={activeFilterSummary}
+                role="status"
+              >
+                {activeFilterSummary}
+              </span>
+            )}
+            {filtersActive && (
+              <button
+                type="button"
+                className="ttf-reset-link"
+                onClick={clearAllFilters}
+              >
+                {copy.resetFilters}
+              </button>
+            )}
+          </div>
+
+          {filtered.visibleUnreadIds.length > 0 && (
+            <div className="ttf-status-actions">
+              {confirmBulkRead ? (
                 <span className="ttf-bulk-confirm">
                   <span>
                     {copy.confirmMarkReadPrompt(
@@ -887,7 +1061,7 @@ export default function TopicTimelineView({
                 >
                   <Icon
                     name="check-all"
-                    size={13}
+                    size={12}
                     className="ttf-bulk-read-icon"
                   />
                   <span>
@@ -896,24 +1070,13 @@ export default function TopicTimelineView({
                       : copy.markFilteredRead(filtered.visibleUnreadIds.length)}
                   </span>
                 </button>
-              ))}
-          </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {!hintDismissed && !hasMilestones && total > 0 && (
-        <div className="topic-timeline-hint" role="status">
-          <span>{t("topics.milestoneHintBanner")}</span>
-          <button
-            type="button"
-            onClick={dismissHint}
-            aria-label={t("common.close")}
-            title={t("common.close")}
-          >
-            ×
-          </button>
-        </div>
-      )}
+      <EmergingTrendsSection onOpenArticle={openArticle} />
 
       {timeline.isLoading && (
         <div className="topic-preview-muted">{t("common.loading")}</div>
@@ -942,12 +1105,14 @@ export default function TopicTimelineView({
         rows.length === 0 && (
           <div className="empty-state topic-timeline-empty">
             <p>
-              {focusDate &&
-              statusFilter === "all" &&
-              relevanceFilter === "all" &&
-              selectedSource === null
-                ? t("topics.dayFocusEmpty")
-                : copy.filteredEmptyTitle}
+              {statusFilter === "milestone" && !hasMilestones
+                ? t("topics.milestoneHintBanner")
+                : focusDate &&
+                    statusFilter === "all" &&
+                    relevanceFilter === "all" &&
+                    selectedSource === null
+                  ? t("topics.dayFocusEmpty")
+                  : copy.filteredEmptyTitle}
             </p>
             {filtersActive && (
               <button
