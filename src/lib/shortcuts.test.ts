@@ -43,7 +43,7 @@ function makeKeyEvent(
 }
 
 describe("shortcut registry", () => {
-  it("lists all 24 active shortcuts across the 6 categories", () => {
+  it("lists all 25 active shortcuts across the 6 categories", () => {
     expect(SHORTCUT_GROUPS.map((g) => g.id)).toEqual([
       "navigation",
       "actions",
@@ -52,8 +52,8 @@ describe("shortcut registry", () => {
       "topics",
       "global",
     ]);
-    expect(SHORTCUTS).toHaveLength(24);
-    expect(new Set(SHORTCUTS.map((s) => s.id)).size).toBe(24);
+    expect(SHORTCUTS).toHaveLength(25);
+    expect(new Set(SHORTCUTS.map((s) => s.id)).size).toBe(25);
   });
 
   it("includes all previously omitted shortcuts including ?", () => {
@@ -74,9 +74,10 @@ describe("shortcut registry", () => {
     expect(helpShortcut?.keys).toEqual(["?"]);
   });
 
-  it("marks exactly 16 character shortcuts and keeps triage-filter & exit-focus read-only", () => {
+  it("marks exactly 17 character shortcuts and keeps triage-filter & exit-focus read-only", () => {
     const charShortcuts = SHORTCUTS.filter((s) => s.isCharacterShortcut);
-    expect(charShortcuts).toHaveLength(16);
+    expect(charShortcuts).toHaveLength(17);
+    expect(SHORTCUT_BY_ID["open-comments"].keys).toEqual(["Shift", "C"]);
     expect(SHORTCUT_BY_ID["triage-filter"].customizable).toBe(false);
     expect(SHORTCUT_BY_ID["exit-focus"].customizable).toBe(false);
     expect(SHORTCUT_BY_ID["next-article"].customizable).toBe(true);

@@ -61,7 +61,7 @@ describe("ShortcutsOverlay", () => {
 
     expect(useUi.getState().prefs.characterShortcutsMode).toBe("off");
     expect(getByText("Press Esc to close")).toBeTruthy();
-    expect(container.querySelectorAll(".s-shortcut-off").length).toBe(16);
+    expect(container.querySelectorAll(".s-shortcut-off").length).toBe(17);
 
     // Bare ? no longer closes when character shortcuts are off
     fireEvent.keyDown(window, { key: "?" });

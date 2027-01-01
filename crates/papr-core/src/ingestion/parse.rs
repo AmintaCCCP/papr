@@ -288,12 +288,58 @@ fn extract_rss_item_comments_xml(bytes: &[u8]) -> Vec<RssItemCommentsMeta> {
     }
 }
 
+/// Mark byte ranges that live inside XML comments or CDATA sections. Tag scans
+/// must ignore these regions: a literal `</item>` or `<comments>` inside a
+/// CDATA description is content, not markup.
+fn xml_literal_mask(xml: &str) -> Vec<bool> {
+    let mut mask = vec![false; xml.len()];
+    let mut cursor = 0;
+    while cursor < xml.len() {
+        let rest = &xml[cursor..];
+        let terminator = if rest.starts_with("<!--") {
+            Some("-->")
+        } else if rest.starts_with("<![CDATA[") {
+            Some("]]>")
+        } else {
+            None
+        };
+        if let Some(term) = terminator {
+            let end = rest
+                .find(term)
+                .map(|rel| cursor + rel + term.len())
+                .unwrap_or(xml.len());
+            for slot in &mut mask[cursor..end] {
+                *slot = true;
+            }
+            cursor = end;
+            continue;
+        }
+        cursor += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    mask
+}
+
+/// Find `needle` in `lower` at or after `from`, skipping masked literal regions.
+fn find_unmasked(lower: &str, needle: &str, from: usize, mask: &[bool]) -> Option<usize> {
+    let mut pos = from;
+    while pos <= lower.len() {
+        let rel = lower[pos..].find(needle)?;
+        let abs = pos + rel;
+        if !mask.get(abs).copied().unwrap_or(false) {
+            return Some(abs);
+        }
+        pos = abs + 1;
+    }
+    None
+}
+
 fn extract_rss_item_comments_str(xml: &str) -> Vec<RssItemCommentsMeta> {
     let lower = xml.to_ascii_lowercase();
+    let mask = xml_literal_mask(xml);
     let mut items = Vec::new();
     let mut cursor = 0;
 
-    while let Some(item_start) = find_xml_tag_start(&lower, "item", cursor) {
+    while let Some(item_start) = find_xml_tag_start(&lower, "item", cursor, &mask) {
         let Some(open_end_rel) = lower[item_start..].find('>') else {
             break;
         };
@@ -302,19 +348,16 @@ fn extract_rss_item_comments_str(xml: &str) -> Vec<RssItemCommentsMeta> {
             cursor = body_start;
             continue;
         }
-        let Some(close_rel) = lower[body_start..].find("</item>") else {
+        let Some(body_end) = find_unmasked(&lower, "</item>", body_start, &mask) else {
             break;
         };
-        let body_end = body_start + close_rel;
         let item_xml = &xml[body_start..body_end];
         let item_lower = &lower[body_start..body_end];
+        let item_mask = &mask[body_start..body_end];
 
-        let guid = extract_xml_tag_text(item_xml, item_lower, "guid")
-            .map(|s| crate::youtube::decode_entities(&s));
-        let link = extract_xml_tag_text(item_xml, item_lower, "link")
-            .map(|s| crate::youtube::decode_entities(&s));
-        let comments = extract_xml_tag_text(item_xml, item_lower, "comments")
-            .map(|s| crate::youtube::decode_entities(&s));
+        let guid = extract_xml_tag_text(item_xml, item_lower, item_mask, "guid");
+        let link = extract_xml_tag_text(item_xml, item_lower, item_mask, "link");
+        let comments = extract_xml_tag_text(item_xml, item_lower, item_mask, "comments");
 
         items.push(RssItemCommentsMeta {
             guid,
@@ -328,11 +371,15 @@ fn extract_rss_item_comments_str(xml: &str) -> Vec<RssItemCommentsMeta> {
     items
 }
 
-fn find_xml_tag_start(lower: &str, tag_name: &str, from: usize) -> Option<usize> {
+fn find_xml_tag_start(
+    lower: &str,
+    tag_name: &str,
+    from: usize,
+    mask: &[bool],
+) -> Option<usize> {
     let needle = format!("<{tag_name}");
     let mut pos = from;
-    while let Some(rel) = lower[pos..].find(&needle) {
-        let abs = pos + rel;
+    while let Some(abs) = find_unmasked(lower, &needle, pos, mask) {
         let next_byte = lower.as_bytes().get(abs + needle.len()).copied();
         if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
             return Some(abs);
@@ -342,24 +389,37 @@ fn find_xml_tag_start(lower: &str, tag_name: &str, from: usize) -> Option<usize>
     None
 }
 
-fn extract_xml_tag_text(xml: &str, lower: &str, tag_name: &str) -> Option<String> {
+/// Extract a tag's text. CDATA content is returned verbatim (no entity
+/// decoding); plain text is entity-decoded.
+fn extract_xml_tag_text(
+    xml: &str,
+    lower: &str,
+    mask: &[bool],
+    tag_name: &str,
+) -> Option<String> {
     let mut cursor = 0;
     let close_needle = format!("</{tag_name}>");
-    while let Some(start) = find_xml_tag_start(lower, tag_name, cursor) {
+    while let Some(start) = find_xml_tag_start(lower, tag_name, cursor, mask) {
         let open_end = start + lower[start..].find('>')? + 1;
         if xml[start..open_end].trim_end().ends_with("/>") {
             cursor = open_end;
             continue;
         }
-        let close_pos = open_end + lower[open_end..].find(&close_needle)?;
+        let close_pos = find_unmasked(lower, &close_needle, open_end, mask)?;
         let raw = xml[open_end..close_pos].trim();
-        let stripped = raw
+        let (stripped, is_cdata) = match raw
             .strip_prefix("<![CDATA[")
             .and_then(|r| r.strip_suffix("]]>"))
-            .unwrap_or(raw)
-            .trim();
+        {
+            Some(inner) => (inner.trim(), true),
+            None => (raw, false),
+        };
         if !stripped.is_empty() {
-            return Some(stripped.to_string());
+            return Some(if is_cdata {
+                stripped.to_string()
+            } else {
+                crate::youtube::decode_entities(stripped)
+            });
         }
         cursor = close_pos + close_needle.len();
     }
@@ -1529,6 +1589,40 @@ mod tests {
         assert_eq!(parsed.articles[2].comments_url, None);
         assert_eq!(parsed.articles[3].comments_url, None);
         assert_eq!(parsed.articles[4].comments_url, None);
+    }
+
+    #[test]
+    fn parse_feed_raw_preserves_cdata_comments_and_ignores_literal_markup() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <title>CDATA Edge Cases</title>
+          <link>https://example.com/</link>
+          <item>
+            <guid>cdata-1</guid>
+            <title>CDATA Comments URL</title>
+            <link>https://example.com/a</link>
+            <comments><![CDATA[https://example.com/discussion?a=1&amp;b=2]]></comments>
+            <description><![CDATA[<p>literal </item> and <comments>https://evil.example/x</comments></p>]]></description>
+          </item>
+          <item>
+            <guid>cdata-2</guid>
+            <title>Comment Hidden Markup</title>
+            <link>https://example.com/b</link>
+            <!-- <comments>https://evil.example/y</comments> -->
+            <comments>https://example.com/discussion/2?x=1&amp;y=2</comments>
+          </item>
+        </channel></rss>"#;
+
+        let parsed = super::parse_feed(xml, "https://example.com/rss").unwrap();
+        assert_eq!(parsed.articles.len(), 2);
+        assert_eq!(
+            parsed.articles[0].comments_url.as_deref(),
+            Some("https://example.com/discussion?a=1&amp;b=2")
+        );
+        assert_eq!(
+            parsed.articles[1].comments_url.as_deref(),
+            Some("https://example.com/discussion/2?x=1&y=2")
+        );
     }
 
     #[test]

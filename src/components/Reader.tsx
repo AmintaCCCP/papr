@@ -1174,13 +1174,19 @@ function Reader({ onToast }: Props) {
     if (!commentsUrl) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isComposingKey(e)) return;
-      if (e.ctrlKey || e.metaKey || e.altKey || !e.shiftKey) return;
-      if (e.key.toLowerCase() !== "c") return;
       const st = useUi.getState();
       if (st.recordingShortcut) return;
       if (isEditableTarget(e.target)) return;
       if (hasActiveOverlay()) return;
       if (st.topicModalCount > 0) return;
+      if (
+        !matchesShortcut(e, "open-comments", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
+        return;
+      }
       e.preventDefault();
       openUrl(commentsUrl).catch(() => {});
     };
