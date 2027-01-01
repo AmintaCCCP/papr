@@ -165,6 +165,7 @@ import {
   RULE_OPEN_ACTIONS,
   RULE_OPERATORS,
 } from "../types";
+import BrandLogo from "./BrandLogo";
 import ConfirmDialog from "./ConfirmDialog";
 import CustomFontPicker from "./CustomFontPicker";
 import DiagnosticExportSection from "./DiagnosticExportSection";
@@ -173,7 +174,6 @@ import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import McpClientsGroup from "./McpClientsGroup";
 import OpmlTransferModal from "./OpmlTransferModal";
-import PlatformLogo from "./PlatformLogo";
 import SemanticSettingsSection from "./SemanticSettingsSection";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TinyAsrSettingsPanel from "./TinyAsrSettingsPanel";
@@ -4891,18 +4891,12 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
         {connected ? (
           <>
             <div className="s-service">
-              <div
-                className="logo"
-                style={{
-                  background:
-                    connectedProvider === "miniflux" ? "#1F7AEC" : "#0062BE",
-                }}
-              >
-                <Icon
-                  name={
+              <div className="logo logo--brand">
+                <BrandLogo
+                  brand={
                     connectedProvider === "miniflux" ? "miniflux" : "freshrss"
                   }
-                  size={22}
+                  size={34}
                 />
               </div>
               <div className="info">
@@ -5534,12 +5528,18 @@ function BuiltinCard({
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div
-          className="logo"
-          style={{ background: hasImage ? "var(--hover)" : meta.color }}
-        >
-          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={22} />
-        </div>
+        {cfg.icon ? (
+          <div
+            className="logo"
+            style={{ background: hasImage ? "var(--hover)" : meta.color }}
+          >
+            <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={18} />
+          </div>
+        ) : (
+          <div className="logo logo--brand">
+            <BrandLogo brand={idKey} size={34} />
+          </div>
+        )}
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
           <div className="desc">{t(meta.descKey)}</div>
@@ -6595,8 +6595,8 @@ function ParsersSection({
         ))}
         <div className="integ-card">
           <div className="s-service">
-            <div className="logo" style={{ background: "#F1471D" }}>
-              <PlatformLogo platform="rsshub" size={22} />
+            <div className="logo logo--brand">
+              <BrandLogo brand="rsshub" size={34} />
             </div>
             <div className="info">
               <div className="title">{t("settings.rsshub.entryTitle")}</div>
@@ -6628,8 +6628,8 @@ function ParsersSection({
         <p className="settings-group-desc">{t("settings.platformAuth.desc")}</p>
         <div className="integ-card">
           <div className="s-service">
-            <div className="logo" style={{ background: "#FF0000" }}>
-              <PlatformLogo platform="youtube" size={22} />
+            <div className="logo logo--brand">
+              <BrandLogo brand="youtube" size={34} />
             </div>
             <div className="info">
               <div className="title">
@@ -6795,8 +6795,8 @@ function ParserCard({
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div className="logo" style={{ background: meta.color }}>
-          <PlatformLogo platform={idKey} size={22} />
+        <div className="logo logo--brand">
+          <BrandLogo brand={idKey} size={34} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>

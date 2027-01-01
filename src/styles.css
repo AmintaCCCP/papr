@@ -116,7 +116,7 @@
   --radius-md: 8px;
   --radius-lg: 12px;
   --radius-xl: 14px;
-  --radius-app-icon: 10px;
+  --radius-app-icon: 9px;
   --radius-pill: 999px;
   --seg-bg: var(--panel);
   --seg-active-bg: var(--panel-2);
@@ -734,7 +734,7 @@ button {
   top: 0;
   left: 0;
   right: 0;
-  height: 38px;
+  height: 28px;
   display: flex;
   align-items: center;
   padding: 0 14px;
@@ -751,14 +751,17 @@ button {
   position: relative;
   min-height: 0;
 }
-/* On macOS the overlay traffic lights sit at x=13, y=19 inside the 48px
-   topbar row, so the sidebar topbar reserves left padding for them instead
-   of adding a separate vertical strip above all four panes. */
+/* On macOS the overlay traffic lights sit at x=13, y=14 inside a compact
+   28px drag strip at the top of the sidebar, so the Papr brand logo below
+   it stays flush left (12px) without colliding with the traffic lights or
+   inflating the other three pane headers. */
 :root[data-platform="mac"] .sidebar {
-  padding-top: 0;
+  padding-top: 28px;
 }
 :root[data-platform="mac"] .sb-topbar {
-  padding-left: 78px;
+  height: 36px;
+  padding: 0 10px 0 12px;
+  border-bottom: none;
 }
 :root[data-platform="other"] .sidebar {
   padding-top: 0;
@@ -6147,28 +6150,42 @@ button.art:focus-visible {
   background: var(--panel);
 }
 .s-service .logo {
-  width: 40px;
-  height: 40px;
+  position: relative;
+  width: 34px;
+  height: 34px;
   padding: 0;
   border-radius: var(--radius-app-icon);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   line-height: 1;
   color: var(--on-solid);
-  box-shadow:
-    inset 0 0 0 1px var(--hair),
-    0 1px 2px color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 10%, transparent);
   flex-shrink: 0;
 }
+.s-service .logo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 14%, transparent);
+  pointer-events: none;
+}
 .s-service .logo > svg {
-  width: 22px;
-  height: 22px;
+  width: 18px;
+  height: 18px;
   display: block;
   flex-shrink: 0;
+}
+.s-service .logo.logo--brand {
+  background: transparent;
+}
+.s-service .logo.logo--brand > svg {
+  width: 100%;
+  height: 100%;
 }
 .s-service .logo > .integ-icon-img {
   width: 100%;

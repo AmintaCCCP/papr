@@ -1526,19 +1526,32 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     expect(container.querySelectorAll(".s-service--muted")).toHaveLength(0);
   });
 
-  it("renders unified 22px SVG brand logos across Parsers and Sync (Miniflux)", async () => {
+  it("renders unified 34px App Store BrandLogo icons across Parsers, Integrations, and Sync", async () => {
     const parsersRender = renderDialog("parsers");
     await waitFor(() => {
       const logos = parsersRender.container.querySelectorAll(
-        ".s-service .logo svg",
+        ".s-service .logo.logo--brand svg[data-brand]",
       );
       expect(logos.length).toBeGreaterThanOrEqual(5);
       for (const svg of logos) {
-        expect(svg.getAttribute("width")).toBe("22");
-        expect(svg.getAttribute("height")).toBe("22");
+        expect(svg.getAttribute("width")).toBe("34");
+        expect(svg.getAttribute("height")).toBe("34");
       }
     });
     parsersRender.unmount();
+
+    const integRender = renderDialog("integrations");
+    await waitFor(() => {
+      const logos = integRender.container.querySelectorAll(
+        ".s-service .logo.logo--brand svg[data-brand]",
+      );
+      expect(logos.length).toBe(11);
+      for (const svg of logos) {
+        expect(svg.getAttribute("width")).toBe("34");
+        expect(svg.getAttribute("height")).toBe("34");
+      }
+    });
+    integRender.unmount();
 
     h.freshrssStatus.mockResolvedValueOnce({
       connected: true,
@@ -1547,15 +1560,12 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     } as never);
     const syncRender = renderDialog("sync");
     await waitFor(() => {
-      const svgs = syncRender.container.querySelectorAll(
-        ".s-service .logo svg",
+      const brandSvg = syncRender.container.querySelector(
+        '.s-service .logo.logo--brand svg[data-brand="miniflux"]',
       );
-      expect(svgs.length).toBeGreaterThanOrEqual(1);
-      const lastLogo = Array.from(
-        syncRender.container.querySelectorAll(".s-service .logo"),
-      ).at(-1);
-      expect(lastLogo?.querySelector("svg")?.getAttribute("width")).toBe("22");
-      expect(lastLogo?.textContent?.trim()).toBe("");
+      expect(brandSvg).toBeTruthy();
+      expect(brandSvg?.getAttribute("width")).toBe("34");
+      expect(brandSvg?.getAttribute("height")).toBe("34");
     });
   });
 

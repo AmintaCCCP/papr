@@ -56,6 +56,7 @@ const RUNTIME_VARS = new Set([
 const RAW_HEX_ALLOWLIST = new Set([
   "src/App.tsx",
   "src/themes.ts",
+  "src/components/BrandLogo.tsx",
   "src/lib/offlineQrCode.ts",
   "src/lib/articleInfoCard.ts",
   "src/lib/feedMeta.ts",
@@ -67,6 +68,7 @@ const RAW_HEX_ALLOWLIST = new Set([
 const WHITE_HEX_ALLOWLIST = new Set([
   "src/App.tsx",
   "src/themes.ts",
+  "src/components/BrandLogo.tsx",
   "src/lib/offlineQrCode.ts",
   "src/lib/articleInfoCard.ts",
 ]);
