@@ -39,8 +39,6 @@ export interface TopicTimelineFilterCopy {
   milestoneBadge: string;
   filteredEmptyTitle: string;
   clearFiltersBtn: string;
-  topicMetaArticles: (count: number) => string;
-  topicMetaUnread: (count: number) => string;
 }
 
 const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
@@ -79,8 +77,6 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     milestoneBadge: "里程碑",
     filteredEmptyTitle: "当前筛选条件下暂无匹配文章",
     clearFiltersBtn: "清除筛选条件",
-    topicMetaArticles: (count) => `${count} 篇`,
-    topicMetaUnread: (count) => `${count} 未读`,
   },
   en: {
     filterBarAria: "Filters and source distribution",
@@ -118,8 +114,6 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     milestoneBadge: "Milestone",
     filteredEmptyTitle: "No articles match the current filters",
     clearFiltersBtn: "Clear filters",
-    topicMetaArticles: (count) => `${count} articles`,
-    topicMetaUnread: (count) => `${count} unread`,
   },
   ja: {
     filterBarAria: "フィルターと配信元分布",
@@ -156,8 +150,6 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     milestoneBadge: "マイルストーン",
     filteredEmptyTitle: "現在の条件に一致する記事はありません",
     clearFiltersBtn: "フィルターを解除",
-    topicMetaArticles: (count) => `${count} 件`,
-    topicMetaUnread: (count) => `未読 ${count}`,
   },
 };
 

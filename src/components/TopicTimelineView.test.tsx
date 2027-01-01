@@ -127,7 +127,7 @@ describe("TopicTimelineView", () => {
     const row = title.closest("button");
     expect(row).not.toBeNull();
     expect(row?.querySelector(".topic-timeline-meta")).not.toBeNull();
-    fireEvent.click(row!);
+    fireEvent.click(row as HTMLButtonElement);
     expect(onOpen).toHaveBeenCalledWith(1);
     // The selected row carries the active style.
     expect(title.closest(".topic-timeline-item")?.className).toContain(
@@ -414,5 +414,255 @@ describe("TopicTimelineView", () => {
     expect(css).toMatch(
       /\.topic-timeline\s+\.topic-timeline-date\s*\{[\s\S]*?background:\s*transparent;/,
     );
+    // Day header must not add a duplicate border-top under topbar / previous row.
+    expect(css).not.toMatch(
+      /\.topic-timeline\s+\.topic-timeline-date\s*\{[^}]*border-top:/,
+    );
+    // Switch track must contrast against its --panel row background.
+    expect(css).toMatch(
+      /\.ttf-switch\s*\{[\s\S]*?background:\s*var\(--panel-2\);/,
+    );
+    // Milestone unread dot must reset margin-top inside centered flex banner.
+    expect(css).toMatch(
+      /\.ttf-milestone-label\s+\.ttf-unread-dot\s*\{[\s\S]*?margin-top:\s*0;/,
+    );
+  });
+
+  it("links filter trigger and dialog via aria-controls/aria-labelledby, restores focus on close/Escape, and preserves live status region", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    h.timeline.mockResolvedValue([
+      {
+        date: today,
+        items: [
+          {
+            article: article(10, "Milestone item"),
+            matchScore: 0.92,
+            matchSource: "both" as const,
+            matchedTag: "ai",
+            milestone: {
+              id: 1,
+              topicId: 4,
+              articleId: 10,
+              note: "Important shift",
+              pinnedAt: `${today}T01:00:00Z`,
+            },
+          },
+        ],
+      },
+    ]);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { findByText, container } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Milestone item");
+    const trigger = container.querySelector<HTMLButtonElement>(
+      "button.ttf-filter-trigger",
+    );
+    expect(trigger).not.toBeNull();
+    expect(trigger?.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger?.getAttribute("aria-controls")).toBeNull();
+
+    // Open popover -> dialog id & aria-labelledby link properly
+    fireEvent.click(trigger as HTMLButtonElement);
+    const dialog = container.querySelector<HTMLElement>(
+      '.ttf-filter-popover[role="dialog"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(trigger?.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger?.getAttribute("aria-controls")).toBe(dialog?.id);
+    const labelledBy = dialog?.getAttribute("aria-labelledby");
+    expect(labelledBy).toBeTruthy();
+    expect(
+      dialog?.querySelector(`#${CSS.escape(labelledBy ?? "")}`)?.textContent,
+    ).toBeTruthy();
+
+    // Day cell has full accessible label and decorative milestone dot is aria-hidden
+    const todayCell = container.querySelector<HTMLButtonElement>(
+      `button.topic-daystrip-cell[title="${today} · 1"]`,
+    );
+    expect(todayCell?.getAttribute("aria-label")).toContain(today);
+    expect(
+      todayCell
+        ?.querySelector(".topic-daystrip-milestone")
+        ?.getAttribute("aria-hidden"),
+    ).toBe("true");
+
+    // Activating a popover filter keeps a role="status" live region in the DOM
+    fireEvent.click(todayCell as HTMLButtonElement);
+    const statusRegion = container.querySelector('[role="status"]');
+    expect(statusRegion).not.toBeNull();
+    expect(statusRegion?.textContent).toContain(today);
+
+    // Close button restores focus to trigger
+    const closeBtn = dialog?.querySelector<HTMLButtonElement>(
+      "button.ttf-pop-close",
+    );
+    expect(closeBtn).not.toBeNull();
+    fireEvent.click(closeBtn as HTMLButtonElement);
+    expect(container.querySelector(".ttf-filter-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Re-open and close via outside mousedown: should NOT steal focus back to trigger
+    fireEvent.click(trigger as HTMLButtonElement);
+    expect(container.querySelector(".ttf-filter-popover")).not.toBeNull();
+    const rowBtn = container.querySelector<HTMLButtonElement>(
+      "button.topic-timeline-row",
+    );
+    rowBtn?.focus();
+    fireEvent.mouseDown(rowBtn as HTMLButtonElement);
+    expect(container.querySelector(".ttf-filter-popover")).toBeNull();
+    expect(document.activeElement).toBe(rowBtn);
+  });
+
+  it("clears stale selectedSource when switching time windows removes that feed", async () => {
+    const day30: TopicTimelineDay[] = [
+      {
+        date: "2026-01-10",
+        items: [
+          {
+            article: {
+              ...article(1, "Recent"),
+              feedId: 1,
+              feedTitle: "Feed A",
+            },
+            matchScore: 0.85,
+            matchSource: "both",
+            matchedTag: null,
+            milestone: null,
+          },
+        ],
+      },
+      {
+        date: "2025-12-20",
+        items: [
+          {
+            article: { ...article(2, "Older"), feedId: 2, feedTitle: "Feed B" },
+            matchScore: 0.85,
+            matchSource: "both",
+            matchedTag: null,
+            milestone: null,
+          },
+        ],
+      },
+    ];
+    const day14: TopicTimelineDay[] = [day30[0]];
+
+    h.timeline.mockImplementation(async (_topicId: number, d: number) =>
+      d === 30 ? day30 : day14,
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { findByText, rerender, container } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={30}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Older");
+    // Open filter popover and select Feed B (only present in 30d)
+    fireEvent.click(
+      container.querySelector("button.ttf-filter-trigger") as HTMLButtonElement,
+    );
+    const feedBPill = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button.ttf-source-pill"),
+    ).find((b) => b.textContent?.includes("Feed B"));
+    expect(feedBPill).not.toBeNull();
+    fireEvent.click(feedBPill as HTMLButtonElement);
+    expect(container.querySelector(".ttf-filter-badge")?.textContent).toBe("1");
+
+    // Switch to 14d where Feed B no longer exists -> stale source filter auto-clears
+    rerender(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Recent");
+    await waitFor(() => {
+      expect(container.querySelector(".ttf-filter-badge")).toBeNull();
+    });
+  });
+
+  it("renders empty states for empty timeline, milestone empty, and filtered empty with clear action", async () => {
+    h.timeline.mockResolvedValueOnce([]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { findByText, unmount, container } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={9}
+          topicName="Empty"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText(/No articles|暂无/);
+    expect(
+      container.querySelector<HTMLButtonElement>("button.ttf-filter-trigger")
+        ?.disabled,
+    ).toBe(true);
+    unmount();
+
+    // Non-empty timeline without milestones -> milestone tab shows milestone empty state + clear button
+    h.timeline.mockResolvedValue(days);
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view2 = render(
+      <QueryClientProvider client={qc2}>
+        <TopicTimelineView
+          topicId={10}
+          topicName="NoMilestones"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    await view2.findByText("Agent frameworks");
+    const segBtns =
+      view2.container.querySelectorAll<HTMLButtonElement>("button.ttf-seg-btn");
+    expect(segBtns).toHaveLength(3);
+    fireEvent.click(segBtns[2]);
+    expect(
+      view2.container.querySelector(".topic-timeline-empty"),
+    ).not.toBeNull();
+    const clearBtn = view2.container.querySelector<HTMLButtonElement>(
+      "button.ttf-empty-clear-btn",
+    );
+    expect(clearBtn).not.toBeNull();
+    fireEvent.click(clearBtn as HTMLButtonElement);
+    await view2.findByText("Agent frameworks");
   });
 });

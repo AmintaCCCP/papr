@@ -5,6 +5,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -222,9 +223,14 @@ export default function TopicTimelineView({
   const [markingRead, setMarkingRead] = useState(false);
   const [confirmBulkRead, setConfirmBulkRead] = useState(false);
 
+  const filterPopoverId = useId();
+  const filterPopoverTitleId = useId();
   const filterAnchorRef = useRef<HTMLButtonElement>(null);
   const filterPopRef = useRef<HTMLDivElement>(null);
   const closeFilterPopover = useCallback(() => {
+    setFilterOpen(false);
+  }, []);
+  const closeFilterPopoverAndRestoreFocus = useCallback(() => {
     setFilterOpen(false);
     filterAnchorRef.current?.focus({ preventScroll: true });
   }, []);
@@ -294,6 +300,18 @@ export default function TopicTimelineView({
     () => filterTopicTimeline(timeline.data ?? [], filterState),
     [timeline.data, filterState],
   );
+
+  // Clear a stale source filter (e.g. after switching 30d -> 14d or refresh)
+  // when that source no longer exists in the current window's segments.
+  useEffect(() => {
+    if (!timeline.data || selectedSource === null) return;
+    const exists = filtered.sourceSegments.some(
+      (s) => s.filterValue === selectedSource,
+    );
+    if (!exists) {
+      setSelectedSource(null);
+    }
+  }, [timeline.data, selectedSource, filtered.sourceSegments]);
 
   // Cancel any pending bulk-read confirmation when the visible target set changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset confirmation when filter criteria or target count change
@@ -666,7 +684,7 @@ export default function TopicTimelineView({
                 aria-pressed={statusFilter === opt.value}
                 onClick={() => setStatusFilter(opt.value)}
               >
-                <span>{opt.label}</span>
+                <span className="ttf-seg-label">{opt.label}</span>
                 <span className="ttf-seg-count">{opt.count}</span>
               </button>
             ))}
@@ -709,6 +727,7 @@ export default function TopicTimelineView({
               }`}
               aria-haspopup="dialog"
               aria-expanded={filterOpen}
+              aria-controls={filterOpen ? filterPopoverId : undefined}
               aria-label={
                 popoverFilterCount > 0
                   ? copy.filterTriggerActiveAria(popoverFilterCount)
@@ -770,17 +789,20 @@ export default function TopicTimelineView({
 
       {filterOpen && (
         <div
+          id={filterPopoverId}
           ref={filterPopRef}
           className="ttf-filter-popover"
           data-papr-overlay="popover"
           data-papr-overlay-id="topic-timeline-filter"
           role="dialog"
-          aria-label={copy.filterBarAria}
+          aria-labelledby={filterPopoverTitleId}
           tabIndex={-1}
           style={{ left: filterPopPos.left, top: filterPopPos.top }}
         >
           <div className="ttf-pop-head">
-            <span className="ttf-pop-title">{copy.filterPopoverTitle}</span>
+            <span id={filterPopoverTitleId} className="ttf-pop-title">
+              {copy.filterPopoverTitle}
+            </span>
             <div className="ttf-pop-head-actions">
               {popoverFilterCount > 0 && (
                 <button
@@ -796,7 +818,7 @@ export default function TopicTimelineView({
                 className="ttf-pop-close"
                 aria-label={t("common.close")}
                 title={t("common.close")}
-                onClick={closeFilterPopover}
+                onClick={closeFilterPopoverAndRestoreFocus}
               >
                 <Icon name="x" size={13} />
               </button>
@@ -869,6 +891,7 @@ export default function TopicTimelineView({
                       focusDate === cell.date ? "on" : ""
                     } ${isToday ? "is-today" : ""}`}
                     aria-pressed={focusDate === cell.date}
+                    aria-label={`${cell.date} · ${copy.activeCount(cell.count)}`}
                     title={`${cell.date} · ${cell.count}`}
                     onClick={() =>
                       setFocusDate((d) => (d === cell.date ? null : cell.date))
@@ -879,7 +902,10 @@ export default function TopicTimelineView({
                     </span>
                     <span className="topic-daystrip-count">{cell.count}</span>
                     {cell.milestone && (
-                      <span className="topic-daystrip-milestone" />
+                      <span
+                        className="topic-daystrip-milestone"
+                        aria-hidden="true"
+                      />
                     )}
                   </button>
                 );
@@ -1004,15 +1030,15 @@ export default function TopicTimelineView({
                 <span aria-hidden="true">×</span>
               </button>
             )}
-            {popoverFilterCount === 0 && (
-              <span
-                className="ttf-status-summary"
-                title={activeFilterSummary}
-                role="status"
-              >
-                {activeFilterSummary}
-              </span>
-            )}
+            <span
+              className={
+                popoverFilterCount === 0 ? "ttf-status-summary" : "sr-only"
+              }
+              title={popoverFilterCount === 0 ? activeFilterSummary : undefined}
+              role="status"
+            >
+              {activeFilterSummary}
+            </span>
             {filtersActive && (
               <button
                 type="button"
@@ -1027,7 +1053,7 @@ export default function TopicTimelineView({
           {filtered.visibleUnreadIds.length > 0 && (
             <div className="ttf-status-actions">
               {confirmBulkRead ? (
-                <span className="ttf-bulk-confirm">
+                <span className="ttf-bulk-confirm" role="alert">
                   <span>
                     {copy.confirmMarkReadPrompt(
                       filtered.visibleUnreadIds.length,

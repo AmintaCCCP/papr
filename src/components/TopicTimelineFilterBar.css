@@ -48,8 +48,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 7px;
-  border: 0;
+  padding: 2px 6px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted);
@@ -58,12 +58,20 @@
   font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
+  min-width: 0;
   cursor: pointer;
   font-variant-numeric: tabular-nums;
   transition:
     background var(--transition-fast),
+    border-color var(--transition-fast),
     color var(--transition-fast),
     box-shadow var(--transition-fast);
+}
+
+.ttf-seg-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ttf-seg-btn:hover {
@@ -111,8 +119,8 @@
 }
 
 .ttf-days-btn {
-  padding: 2px 6px;
-  border: 0;
+  padding: 1px 5px;
+  border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--muted);
@@ -125,6 +133,7 @@
   font-variant-numeric: tabular-nums;
   transition:
     background var(--transition-fast),
+    border-color var(--transition-fast),
     color var(--transition-fast);
 }
 
@@ -301,6 +310,41 @@
   }
 }
 
+@container topic-timeline-bar (max-width: 430px) {
+  .topic-timeline .topic-timeline-bar {
+    padding: 6px 8px;
+    gap: 4px;
+  }
+
+  .ttf-seg-btn {
+    padding: 2px 4px;
+    font-size: 10.5px;
+    gap: 2px;
+  }
+
+  .ttf-seg-label {
+    max-width: 68px;
+  }
+
+  .ttf-seg-count {
+    font-size: 9.5px;
+  }
+
+  .ttf-days-btn {
+    padding: 1px 4px;
+    font-size: 10px;
+  }
+
+  .topic-timeline .topic-timeline-actions {
+    gap: 2px;
+  }
+
+  .ttf-icon-action,
+  .topic-timeline .topic-timeline-bar .topic-feed-export-trigger {
+    padding: 0 5px;
+  }
+}
+
 /* ── On-Demand Filter Popover ── */
 .ttf-filter-popover {
   position: fixed;
@@ -396,8 +440,8 @@
   width: 32px;
   height: 18px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--hair-strong);
-  background: var(--panel);
+  border: 1px solid var(--control-border);
+  background: var(--panel-2);
   padding: 0;
   cursor: pointer;
   flex-shrink: 0;
@@ -542,13 +586,13 @@
 .ttf-filter-popover .topic-daystrip-cell.is-today:not(.on) {
   background: color-mix(in srgb, var(--accent) 9%, transparent);
   border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .ttf-filter-popover
   .topic-daystrip-cell.is-today:not(.on)
   .topic-daystrip-count {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .ttf-filter-popover .topic-daystrip-milestone {
@@ -689,18 +733,19 @@
 }
 
 .ttf-source-pill.is-active .ttf-source-meta {
-  color: var(--accent);
+  color: var(--accent-ink);
   opacity: 0.85;
 }
 
 /* ── Conditional Slim Active-Filter Capsule Strip (<= 32px) ── */
 .ttf-status-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 8px;
+  gap: 5px 8px;
   min-height: 30px;
-  padding: 3px 12px;
+  padding: 4px 12px;
   border-bottom: 1px solid var(--hair);
   background: transparent;
   font-size: 11px;
@@ -902,7 +947,6 @@
   color: var(--muted);
   letter-spacing: 0.03em;
   background: transparent;
-  border-top: 1px solid var(--hair);
   border-bottom: 1px solid var(--hair);
   font-variant-numeric: tabular-nums;
 }
@@ -914,6 +958,7 @@
 }
 
 .topic-timeline .topic-timeline-item {
+  position: relative;
   background: transparent;
   border-bottom: 1px solid var(--hair);
   transition: background var(--transition-fast);
@@ -949,12 +994,17 @@
 }
 
 .topic-timeline .topic-timeline-row:hover,
+.topic-timeline .topic-timeline-row:active,
 .topic-timeline .topic-timeline-item.active .topic-timeline-row:hover {
   background: transparent;
 }
 
 .topic-timeline .topic-timeline-item:hover {
   background: var(--hover);
+}
+
+.topic-timeline .topic-timeline-item:active {
+  background: var(--selected);
 }
 
 .topic-timeline .topic-timeline-item.is-milestone:hover {
@@ -965,7 +1015,23 @@
   background: var(--accent-soft);
 }
 
-/* Match Paper dark's neutral active/milestone lift (accent as a mark, not a fill) */
+/* Match Paper dark & E-Ink neutral active/milestone lift (accent as a mark,
+   not a fill). Ordered in ascending specificity so E-Ink cleanly layers over
+   any palette and Biome's noDescendingSpecificity stays clean. */
+[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone {
+  background: var(--hover);
+}
+
+[data-eink="on"] .topic-timeline .topic-timeline-item.active {
+  background: var(--selected);
+}
+
+[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone:hover,
+[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone.active,
+[data-eink="on"] .topic-timeline .topic-timeline-item.active:hover {
+  background: var(--selected);
+}
+
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
   .topic-timeline-item.is-milestone {
@@ -974,13 +1040,26 @@
 
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
-  .topic-timeline-item.is-milestone:hover {
+  .topic-timeline-item.active {
   background: var(--selected);
 }
 
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
-  .topic-timeline-item.active,
+  .topic-timeline-item.active:not(.is-milestone)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+[data-palette="paper"][data-mode="dark"]
+  .topic-timeline
+  .topic-timeline-item.is-milestone:hover,
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
   .topic-timeline-item.is-milestone.active,
@@ -1028,6 +1107,10 @@
   border-radius: var(--radius-pill);
   background: var(--accent);
   flex-shrink: 0;
+}
+
+.ttf-milestone-label .ttf-unread-dot {
+  margin-top: 0;
 }
 
 .topic-timeline .topic-timeline-title {
@@ -1102,20 +1185,11 @@
 
 [data-eink="on"] .ttf-seg,
 [data-eink="on"] .ttf-days-seg,
+[data-eink="on"] .ttf-seg-btn.is-active,
+[data-eink="on"] .ttf-days-btn.is-active,
 [data-eink="on"] .ttf-source-pill,
 [data-eink="on"] .ttf-bulk-read-btn,
 [data-eink="on"] .ttf-filter-popover,
 [data-eink="on"] .ttf-switch {
   border-color: var(--control-border);
-}
-
-[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone {
-  background: var(--hover);
-}
-
-[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone:hover,
-[data-eink="on"] .topic-timeline .topic-timeline-item.active,
-[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone.active,
-[data-eink="on"] .topic-timeline .topic-timeline-item.active:hover {
-  background: var(--selected);
 }
