@@ -34,6 +34,7 @@ export interface RuleListCopy {
   importAllSkipped: (skipped: number) => string;
   importErrorInvalidJson: string;
   importErrorInvalidFormat: string;
+  importErrorUnsupportedVersion: string;
   importErrorEmpty: string;
   importFileInputAria: string;
 }
@@ -73,6 +74,7 @@ const COPY: Record<RuleListLang, RuleListCopy> = {
       `未导入任何规则：${skipped} 条记录格式无效或缺少必填字段`,
     importErrorInvalidJson: "导入失败：文件不是有效的 JSON 格式",
     importErrorInvalidFormat: "导入失败：缺少 rules 数组，请确认备份文件格式",
+    importErrorUnsupportedVersion: "导入失败：不支持的备份文件版本",
     importErrorEmpty: "导入失败：备份文件中不包含任何规则",
     importFileInputAria: "选择规则备份 JSON 文件",
   },
@@ -111,6 +113,7 @@ const COPY: Record<RuleListLang, RuleListCopy> = {
     importErrorInvalidJson: "Import failed: file is not valid JSON",
     importErrorInvalidFormat:
       "Import failed: missing rules array in backup file",
+    importErrorUnsupportedVersion: "Import failed: unsupported backup version",
     importErrorEmpty: "Import failed: backup file contains no rules",
     importFileInputAria: "Choose rules backup JSON file",
   },
@@ -150,6 +153,8 @@ const COPY: Record<RuleListLang, RuleListCopy> = {
       "インポート失敗：有効な JSON ファイルではありません",
     importErrorInvalidFormat:
       "インポート失敗：バックアップ形式に rules 配列が見つかりません",
+    importErrorUnsupportedVersion:
+      "インポート失敗：未対応のバックアップバージョン",
     importErrorEmpty: "インポート失敗：ルールが含まれていません",
     importFileInputAria: "ルールバックアップ JSON ファイルを選択",
   },

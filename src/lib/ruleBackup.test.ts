@@ -74,12 +74,17 @@ describe("ruleBackup", () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
 
-    expect(parsed.skipped).toBe(0);
-    expect(parsed.valid).toHaveLength(3);
+    // "少数派" is absent from the target library, so that feed-scoped rule is
+    // skipped instead of being widened to all feeds.
+    expect(parsed.skipped).toBe(1);
+    expect(parsed.valid).toHaveLength(2);
     expect(parsed.valid[0].feedId).toBe(99); // matched by title (case-insensitive)
-    expect(parsed.valid[1].feedId).toBeNull(); // unmatched -> fallback null
-    expect(parsed.valid[1].actionConfig).toEqual({ tagName: "AI" });
-    expect(parsed.valid[2].rewrites).toEqual([
+    expect(parsed.valid[0].enabled).toBe(true);
+    expect(parsed.valid[0].expiresAt).toBe("2027-01-15T00:00:00Z");
+    expect(parsed.valid[1].feedId).toBeNull(); // global rule stays global
+    expect(parsed.valid[1].enabled).toBe(false);
+    expect(parsed.valid[1].expiresAt).toBeNull();
+    expect(parsed.valid[1].rewrites).toEqual([
       { from: "utm_source=rss", to: "" },
     ]);
   });
@@ -99,6 +104,23 @@ describe("ruleBackup", () => {
       ok: false,
       errorKind: "empty_rules",
     });
+    expect(
+      parseRulesBackup(
+        JSON.stringify({
+          version: 2,
+          rules: [
+            {
+              name: "Future",
+              conditions: [
+                [{ field: "title", operator: "contains", value: "x" }],
+              ],
+              action: "read",
+            },
+          ],
+        }),
+        FEEDS,
+      ),
+    ).toEqual({ ok: false, errorKind: "unsupported_version" });
   });
 
   it("skips invalid rule entries while preserving valid ones", () => {

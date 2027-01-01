@@ -21,10 +21,12 @@ const ACTION_SET = new Set<string>(RULE_ACTIONS);
 
 export interface ExportedRuleEntry {
   name: string;
+  enabled: boolean;
   feedTitle: string | null;
   conditions: RuleCondition[][];
   action: RuleAction;
   rewrites: RuleRewrite[];
+  expiresAt: string | null;
   actionConfig: RuleActionConfig | null;
 }
 
@@ -36,10 +38,12 @@ export interface RulesBackupPayload {
 
 export interface ImportedRuleInput {
   name: string;
+  enabled: boolean;
   feedId: number | null;
   conditions: RuleCondition[][];
   action: RuleAction;
   rewrites: RuleRewrite[];
+  expiresAt: string | null;
   actionConfig: RuleActionConfig | null;
 }
 
@@ -51,7 +55,11 @@ export type ParseRulesBackupResult =
     }
   | {
       ok: false;
-      errorKind: "invalid_json" | "invalid_format" | "empty_rules";
+      errorKind:
+        | "invalid_json"
+        | "invalid_format"
+        | "unsupported_version"
+        | "empty_rules";
     };
 
 /** Serialize rules into a versioned JSON backup string, storing `feedTitle`
@@ -71,11 +79,13 @@ export function serializeRulesBackup(
     exportedAt: now.toISOString(),
     rules: rules.map((rule) => ({
       name: rule.name,
+      enabled: rule.enabled,
       feedTitle:
         rule.feedId != null ? (titleById.get(rule.feedId) ?? null) : null,
       conditions: rule.conditions.map((group) => group.map((c) => ({ ...c }))),
       action: rule.action,
       rewrites: rule.rewrites.map((rw) => ({ ...rw })),
+      expiresAt: rule.expiresAt,
       actionConfig: rule.actionConfig ? { ...rule.actionConfig } : null,
     })),
   };
@@ -150,8 +160,8 @@ function parseActionConfig(
 }
 
 /** Parse and validate a JSON rules backup file, matching `feedTitle` to current
- *  feeds (falling back to `null` / all feeds when unmatched) and skipping invalid
- *  entries without throwing. */
+ *  feeds and skipping invalid or unmatched feed-scoped entries (never widening
+ *  them to all feeds) without throwing. */
 export function parseRulesBackup(
   jsonText: string,
   feeds: readonly Pick<Feed, "id" | "title">[],
@@ -165,6 +175,9 @@ export function parseRulesBackup(
 
   if (!isRecord(parsed) || !Array.isArray(parsed.rules)) {
     return { ok: false, errorKind: "invalid_format" };
+  }
+  if (parsed.version !== RULE_BACKUP_VERSION) {
+    return { ok: false, errorKind: "unsupported_version" };
   }
   if (parsed.rules.length === 0) {
     return { ok: false, errorKind: "empty_rules" };
@@ -207,19 +220,50 @@ export function parseRulesBackup(
       continue;
     }
 
+    // Legacy v1 exports may omit `enabled` (default true) and `expiresAt`
+    // (default null), but when present they must keep their type.
+    let enabled = true;
+    if (entry.enabled !== undefined) {
+      if (typeof entry.enabled !== "boolean") {
+        skipped += 1;
+        continue;
+      }
+      enabled = entry.enabled;
+    }
+    let expiresAt: string | null = null;
+    if (entry.expiresAt !== undefined && entry.expiresAt !== null) {
+      if (
+        typeof entry.expiresAt !== "string" ||
+        Number.isNaN(Date.parse(entry.expiresAt))
+      ) {
+        skipped += 1;
+        continue;
+      }
+      expiresAt = entry.expiresAt;
+    }
+
     const name = typeof entry.name === "string" ? entry.name : "";
     let feedId: number | null = null;
     if (typeof entry.feedTitle === "string" && entry.feedTitle.trim() !== "") {
-      feedId =
-        feedIdByNormTitle.get(entry.feedTitle.trim().toLowerCase()) ?? null;
+      const matched = feedIdByNormTitle.get(
+        entry.feedTitle.trim().toLowerCase(),
+      );
+      // A feed-scoped rule whose feed is absent must not widen to all feeds.
+      if (matched === undefined) {
+        skipped += 1;
+        continue;
+      }
+      feedId = matched;
     }
 
     valid.push({
       name,
+      enabled,
       feedId,
       conditions,
       action,
       rewrites,
+      expiresAt,
       actionConfig,
     });
   }

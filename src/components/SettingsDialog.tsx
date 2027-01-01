@@ -8630,6 +8630,8 @@ function FiltersSection({
           onToast(copy.importErrorInvalidJson);
         } else if (parsed.errorKind === "invalid_format") {
           onToast(copy.importErrorInvalidFormat);
+        } else if (parsed.errorKind === "unsupported_version") {
+          onToast(copy.importErrorUnsupportedVersion);
         } else {
           onToast(copy.importErrorEmpty);
         }
@@ -8645,15 +8647,28 @@ function FiltersSection({
       let skipped = parsed.skipped;
       for (const item of parsed.valid) {
         try {
-          await api.createRule(
+          const ruleId = await api.createRule(
             item.name,
             item.feedId,
             item.conditions,
             item.action,
             item.rewrites,
-            null,
+            item.expiresAt,
             item.actionConfig,
           );
+          if (!item.enabled) {
+            await api.updateRule(
+              ruleId,
+              item.name,
+              false,
+              item.feedId,
+              item.conditions,
+              item.action,
+              item.rewrites,
+              item.expiresAt,
+              item.actionConfig,
+            );
+          }
           imported += 1;
         } catch {
           skipped += 1;

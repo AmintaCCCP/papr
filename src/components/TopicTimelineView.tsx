@@ -835,9 +835,12 @@ export default function TopicTimelineView({
       {filtersActive && (
         <div
           className={`ttf-status-strip ${focusDate ? "topic-day-focus" : ""}`}
-          role="status"
         >
-          <span className="ttf-status-summary" title={activeFilterSummary}>
+          <span
+            className="ttf-status-summary"
+            title={activeFilterSummary}
+            role="status"
+          >
             {activeFilterSummary}
           </span>
           <div className="ttf-status-actions">
