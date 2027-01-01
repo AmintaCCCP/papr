@@ -23,6 +23,7 @@ export type IconName =
   | "check-all"
   | "check-square"
   | "sort"
+  | "filter"
   | "sparkle"
   | "sparkle-fill"
   | "open"
@@ -90,7 +91,9 @@ export type IconName =
   | "highlighter"
   | "download"
   | "image"
-  | "printer";
+  | "printer"
+  // sync providers
+  | "freshrss";
 
 interface Props {
   name: IconName;
@@ -740,6 +743,49 @@ export default function Icon({
           <path d="M6 9V4h12v5" />
           <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
           <rect x="6" y="14" width="12" height="7" rx="1" />
+        </svg>
+      );
+    case "filter":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M3.5 5h17l-6.6 7.8v5.4l-3.8 1.8v-7.2L3.5 5Z" />
+        </svg>
+      );
+    // ── sync providers ──
+    // FreshRSS: official concentric rings with bright top-right RSS quarter arcs
+    // and solid center dot.
+    case "freshrss":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none" />
+          <circle
+            cx="12"
+            cy="12"
+            r="5.8"
+            stroke="currentColor"
+            strokeWidth="2.3"
+            opacity="0.34"
+          />
+          <circle
+            cx="12"
+            cy="12"
+            r="9.6"
+            stroke="currentColor"
+            strokeWidth="2.3"
+            opacity="0.34"
+          />
+          <path
+            d="M12 6.2A5.8 5.8 0 0 1 17.8 12"
+            stroke="currentColor"
+            strokeWidth="2.3"
+            strokeLinecap="butt"
+          />
+          <path
+            d="M12 2.4A9.6 9.6 0 0 1 21.6 12"
+            stroke="currentColor"
+            strokeWidth="2.3"
+            strokeLinecap="butt"
+          />
         </svg>
       );
     default:

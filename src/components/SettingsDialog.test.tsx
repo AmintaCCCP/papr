@@ -1497,4 +1497,90 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
       ).toBe(true);
     });
   });
+
+  it("omits the trailing slash hint in the settings sidebar search box", () => {
+    const { container } = renderDialog("general");
+    expect(container.querySelector(".settings-filter-input")).toBeTruthy();
+    expect(container.querySelector(".settings-filter-hint")).toBeNull();
+    expect(
+      container.querySelector(".settings-filter")?.textContent,
+    ).not.toContain("/");
+  });
+
+  it("renders the FreshRSS SVG brand icon and omits unsupported placeholder sync services", async () => {
+    h.freshrssStatus.mockResolvedValueOnce({
+      connected: true,
+      url: "https://rss.example.com",
+      provider: "freshrss",
+    } as never);
+
+    const { container } = renderDialog("sync");
+
+    await waitFor(() => {
+      const logo = container.querySelector(".s-service .logo");
+      expect(logo).toBeTruthy();
+      expect(logo?.querySelector("svg")).toBeTruthy();
+      expect(logo?.textContent).not.toContain("⚡");
+    });
+
+    expect(container.querySelectorAll(".s-service--muted")).toHaveLength(0);
+  });
+
+  it("collapses automation rule filter pills by default and expands them on toggle click", async () => {
+    h.listRules.mockResolvedValueOnce([
+      {
+        id: 1,
+        name: "Rule A",
+        enabled: true,
+        feedId: null,
+        conditions: [[{ field: "title", operator: "contains", value: "AI" }]],
+        action: "star",
+        rewrites: [],
+        expiresAt: null,
+        actionConfig: null,
+      },
+      {
+        id: 2,
+        name: "Rule B",
+        enabled: false,
+        feedId: null,
+        conditions: [[{ field: "title", operator: "contains", value: "Rust" }]],
+        action: "read",
+        rewrites: [],
+        expiresAt: null,
+        actionConfig: null,
+      },
+    ] as never);
+
+    const { container } = renderDialog("filters");
+
+    const toggleBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".rules-filter-toggle",
+      );
+      if (!btn) throw new Error("rules-filter-toggle not found");
+      return btn;
+    });
+
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".rules-pills-rows")).toBeNull();
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".rules-pills-rows")).toBeTruthy();
+
+    const pills = container.querySelectorAll<HTMLButtonElement>(".rules-pill");
+    expect(pills.length).toBeGreaterThan(2);
+    // Activate the "Enabled" status pill (second pill).
+    fireEvent.click(pills[1]);
+    expect(container.querySelectorAll(".rule-row")).toHaveLength(1);
+
+    // Collapsing preserves the active filter and shows the active count badge.
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".rules-pills-rows")).toBeNull();
+    expect(
+      container.querySelector(".rules-filter-badge")?.textContent?.trim(),
+    ).toBe("1");
+  });
 });

@@ -8,6 +8,7 @@ export interface RuleListCopy {
   searchPlaceholder: string;
   searchAria: string;
   clearSearchAria: string;
+  toggleFilters: string;
   statusGroupAria: string;
   statusAll: string;
   statusEnabled: string;
@@ -44,6 +45,7 @@ const COPY: Record<RuleListLang, RuleListCopy> = {
     searchPlaceholder: "搜索规则名称、条件关键词、标签、订阅源…",
     searchAria: "搜索自动化规则",
     clearSearchAria: "清空搜索关键词",
+    toggleFilters: "筛选",
     statusGroupAria: "按状态筛选规则",
     statusAll: "全部",
     statusEnabled: "启用中",
@@ -82,6 +84,7 @@ const COPY: Record<RuleListLang, RuleListCopy> = {
     searchPlaceholder: "Search rule name, keyword, tag, feed…",
     searchAria: "Search automation rules",
     clearSearchAria: "Clear search query",
+    toggleFilters: "Filters",
     statusGroupAria: "Filter rules by status",
     statusAll: "All",
     statusEnabled: "Enabled",
@@ -121,6 +124,7 @@ const COPY: Record<RuleListLang, RuleListCopy> = {
     searchPlaceholder: "ルール名・条件キーワード・タグ・フィードで検索…",
     searchAria: "自動化ルールを検索",
     clearSearchAria: "検索語をクリア",
+    toggleFilters: "フィルター",
     statusGroupAria: "ステータスでルールを絞り込み",
     statusAll: "すべて",
     statusEnabled: "有効",

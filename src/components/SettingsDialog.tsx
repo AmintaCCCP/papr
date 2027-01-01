@@ -436,7 +436,7 @@ export default function SettingsDialog({
                 }
               }}
             />
-            {filter ? (
+            {filter && (
               <button
                 type="button"
                 className="settings-filter-clear"
@@ -448,10 +448,6 @@ export default function SettingsDialog({
               >
                 <Icon name="x" size={12} />
               </button>
-            ) : (
-              <span className="settings-filter-hint" aria-hidden="true">
-                /
-              </span>
             )}
           </div>
           <div
@@ -4885,21 +4881,6 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
-  const unavailable = [
-    {
-      name: "Feedly",
-      initial: "F",
-      color: "#2BB24C",
-      reason: t("settings.sync.reasonOauth"),
-    },
-    {
-      name: "Inoreader",
-      initial: "I",
-      color: "#1976D2",
-      reason: t("settings.sync.reasonOauth"),
-    },
-  ];
-
   return (
     <>
       <CloudSyncGroup onToast={onToast} />
@@ -4914,10 +4895,14 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 className="logo"
                 style={{
                   background:
-                    connectedProvider === "miniflux" ? "#1F7AEC" : "#4A4A4A",
+                    connectedProvider === "miniflux" ? "#1F7AEC" : "#0062BE",
                 }}
               >
-                {connectedProvider === "miniflux" ? "M" : "⚡"}
+                {connectedProvider === "miniflux" ? (
+                  "M"
+                ) : (
+                  <Icon name="freshrss" size={22} />
+                )}
               </div>
               <div className="info">
                 <div className="title">{providerLabel(connectedProvider)}</div>
@@ -5029,26 +5014,6 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
             </div>
           </>
         )}
-      </div>
-
-      <div className="settings-group">
-        <h3 className="settings-group-title">
-          {t("settings.sync.otherServices")}
-        </h3>
-        {unavailable.map((s) => (
-          <div key={s.name} className="s-service s-service--muted">
-            <div className="logo" style={{ background: s.color }}>
-              {s.initial}
-            </div>
-            <div className="info">
-              <div className="title">{s.name}</div>
-              <div className="desc">{s.reason}</div>
-            </div>
-            <span className="status">
-              {t("settings.sync.statusUnavailable")}
-            </span>
-          </div>
-        ))}
       </div>
     </>
   );
@@ -8436,7 +8401,9 @@ function FiltersSection({
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>("all");
   const [actionFilter, setActionFilter] = useState<RuleActionFilter>("all");
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [importing, setImporting] = useState(false);
+  const filterPillsId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cloneSeqRef = useRef(0);
 
@@ -8564,6 +8531,8 @@ function FiltersSection({
     [searchQuery, statusFilter, actionFilter],
   );
   const filtersActive = hasActiveRuleFilters(filterCriteria);
+  const activePillFilterCount =
+    (statusFilter !== "all" ? 1 : 0) + (actionFilter !== "all" ? 1 : 0);
   const filteredList = useMemo(
     () =>
       filterRules(list, filterCriteria, {
@@ -8793,6 +8762,26 @@ function FiltersSection({
                 </button>
               )}
             </div>
+            <button
+              type="button"
+              className={`rules-filter-toggle${filtersExpanded || activePillFilterCount > 0 ? " is-active" : ""}`}
+              aria-expanded={filtersExpanded}
+              aria-controls={filterPillsId}
+              onClick={() => setFiltersExpanded((prev) => !prev)}
+            >
+              <Icon name="filter" size={12} />
+              <span>{copy.toggleFilters}</span>
+              {activePillFilterCount > 0 && (
+                <span className="rules-filter-badge">
+                  {activePillFilterCount}
+                </span>
+              )}
+              <Icon
+                name="chevron-down"
+                size={11}
+                className={`rules-filter-chevron${filtersExpanded ? " is-open" : ""}`}
+              />
+            </button>
             <div className="rules-toolbar-meta">
               <span>{copy.matchCount(filteredList.length, list.length)}</span>
               {filtersActive && (
@@ -8807,44 +8796,46 @@ function FiltersSection({
             </div>
           </div>
 
-          <div className="rules-pills-rows">
-            {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
-            <div
-              className="rules-pill-group"
-              role="group"
-              aria-label={copy.statusGroupAria}
-            >
-              {statusPills.map((pill) => (
-                <button
-                  key={pill.value}
-                  type="button"
-                  className={`rules-pill ${statusFilter === pill.value ? "is-active" : ""}`}
-                  aria-pressed={statusFilter === pill.value}
-                  onClick={() => setStatusFilter(pill.value)}
-                >
-                  {pill.label}
-                </button>
-              ))}
+          {filtersExpanded && (
+            <div id={filterPillsId} className="rules-pills-rows">
+              {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
+              <div
+                className="rules-pill-group"
+                role="group"
+                aria-label={copy.statusGroupAria}
+              >
+                {statusPills.map((pill) => (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    className={`rules-pill ${statusFilter === pill.value ? "is-active" : ""}`}
+                    aria-pressed={statusFilter === pill.value}
+                    onClick={() => setStatusFilter(pill.value)}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+              {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
+              <div
+                className="rules-pill-group"
+                role="group"
+                aria-label={copy.actionGroupAria}
+              >
+                {actionPills.map((pill) => (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    className={`rules-pill ${actionFilter === pill.value ? "is-active" : ""}`}
+                    aria-pressed={actionFilter === pill.value}
+                    onClick={() => setActionFilter(pill.value)}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
             </div>
-            {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
-            <div
-              className="rules-pill-group"
-              role="group"
-              aria-label={copy.actionGroupAria}
-            >
-              {actionPills.map((pill) => (
-                <button
-                  key={pill.value}
-                  type="button"
-                  className={`rules-pill ${actionFilter === pill.value ? "is-active" : ""}`}
-                  aria-pressed={actionFilter === pill.value}
-                  onClick={() => setActionFilter(pill.value)}
-                >
-                  {pill.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
         </div>
       )}
 

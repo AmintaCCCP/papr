@@ -71,14 +71,12 @@ const WHITE_HEX_ALLOWLIST = new Set([
   "src/lib/articleInfoCard.ts",
 ]);
 
-// Third-party brand logo badge hex colors in SettingsDialog.tsx (Feedly,
-// Inoreader, FreshRSS, Miniflux, RSSHub) — never `#fff` or semantic status colors.
+// Third-party brand logo badge hex colors in SettingsDialog.tsx (FreshRSS,
+// Miniflux, RSSHub) — never `#fff` or semantic status colors.
 const SETTINGS_BRAND_HEX = new Set([
-  "#2bb24c",
-  "#1976d2",
+  "#0062be",
   "#0089e0",
   "#1f7aec",
-  "#4a4a4a",
   "#f1471d",
 ]);
 
