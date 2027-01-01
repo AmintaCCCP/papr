@@ -622,6 +622,8 @@ export interface ArticleSummary {
   triage?: ArticleTriageMeta | null;
   /** Podcast episode duration in seconds, if known from `<itunes:duration>`. */
   durationSecs?: number | null;
+  /** Native RSS `<comments>` or Atom `<link rel="replies">` discussion URL. */
+  commentsUrl?: string | null;
 }
 
 /** One original article merged into an AI-deduplicated digest (mirrors
@@ -690,6 +692,8 @@ export interface ArticleDetail {
   chaptersJson?: string | null;
   podcastGuide?: string | null;
   podcastDeepRead?: string | null;
+  /** Native RSS `<comments>` or Atom `<link rel="replies">` discussion URL. */
+  commentsUrl?: string | null;
 }
 
 export interface SmartCounts {

@@ -16,6 +16,7 @@ export type ShortcutId =
   | "next-article"
   | "prev-article"
   | "open-in-browser"
+  | "open-comments"
   | "toggle-read"
   | "citation-back"
   | "exit-focus"
@@ -83,7 +84,7 @@ export interface ShortcutEntry {
   keys: readonly ShortcutKeyToken[];
   /** Whether the user may remap or individually disable this shortcut. */
   customizable: boolean;
-  /** True for the 16 default single-character / Shift+character shortcuts governed by WCAG 2.1.4. */
+  /** True for the 17 default single-character / Shift+character shortcuts governed by WCAG 2.1.4. */
   isCharacterShortcut: boolean;
   /** Physical KeyboardEvent.code for the default main key (used for Alt/Option layouts). */
   code?: string;
@@ -126,6 +127,15 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
         customizable: true,
         isCharacterShortcut: true,
         code: "KeyO",
+      },
+      {
+        id: "open-comments",
+        category: "navigation",
+        labelKey: "settings.shortcuts.openComments",
+        keys: ["Shift", "C"],
+        customizable: true,
+        isCharacterShortcut: true,
+        code: "KeyC",
       },
       {
         id: "toggle-read",
