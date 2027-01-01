@@ -426,6 +426,15 @@ describe("TopicTimelineView", () => {
     expect(css).toMatch(
       /\.ttf-milestone-label\s+\.ttf-unread-dot\s*\{[\s\S]*?margin-top:\s*0;/,
     );
+    // E-Ink is an overlay on any palette, including Paper dark.
+    const paperDarkActive = css.search(
+      /\[data-palette="paper"\]\[data-mode="dark"\]\s+\.topic-timeline\s+\.topic-timeline-item\.active\s*\{/,
+    );
+    const einkActive = css.search(
+      /:root\[data-eink="on"\]\s+\.topic-timeline\s+\.topic-timeline-item\.active\s*\{/,
+    );
+    expect(paperDarkActive).toBeGreaterThanOrEqual(0);
+    expect(einkActive).toBeGreaterThan(paperDarkActive);
   });
 
   it("links filter trigger and dialog via aria-controls/aria-labelledby, restores focus on close/Escape, and preserves live status region", async () => {
@@ -524,6 +533,12 @@ describe("TopicTimelineView", () => {
     fireEvent.mouseDown(rowBtn as HTMLButtonElement);
     expect(container.querySelector(".ttf-filter-popover")).toBeNull();
     expect(document.activeElement).toBe(rowBtn);
+
+    // Re-open and close via Escape: focus returns to the trigger.
+    fireEvent.click(trigger as HTMLButtonElement);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(container.querySelector(".ttf-filter-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("clears stale selectedSource when switching time windows removes that feed", async () => {

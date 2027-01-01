@@ -5,7 +5,6 @@
 export type TimelineFilterLang = "zh" | "en" | "ja";
 
 export interface TopicTimelineFilterCopy {
-  filterBarAria: string;
   statusGroupAria: string;
   statusAll: string;
   statusUnread: string;
@@ -43,7 +42,6 @@ export interface TopicTimelineFilterCopy {
 
 const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
   zh: {
-    filterBarAria: "筛选与来源分布",
     statusGroupAria: "文章状态筛选",
     statusAll: "全部",
     statusUnread: "未读",
@@ -79,7 +77,6 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     clearFiltersBtn: "清除筛选条件",
   },
   en: {
-    filterBarAria: "Filters and source distribution",
     statusGroupAria: "Article status filter",
     statusAll: "All",
     statusUnread: "Unread",
@@ -116,7 +113,6 @@ const COPY: Record<TimelineFilterLang, TopicTimelineFilterCopy> = {
     clearFiltersBtn: "Clear filters",
   },
   ja: {
-    filterBarAria: "フィルターと配信元分布",
     statusGroupAria: "記事ステータスフィルター",
     statusAll: "すべて",
     statusUnread: "未読",

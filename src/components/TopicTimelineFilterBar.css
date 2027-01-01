@@ -1016,22 +1016,8 @@
 }
 
 /* Match Paper dark & E-Ink neutral active/milestone lift (accent as a mark,
-   not a fill). Ordered in ascending specificity so E-Ink cleanly layers over
-   any palette and Biome's noDescendingSpecificity stays clean. */
-[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone {
-  background: var(--hover);
-}
-
-[data-eink="on"] .topic-timeline .topic-timeline-item.active {
-  background: var(--selected);
-}
-
-[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone:hover,
-[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone.active,
-[data-eink="on"] .topic-timeline .topic-timeline-item.active:hover {
-  background: var(--selected);
-}
-
+   not a fill). E-Ink follows its Paper dark counterpart at equal specificity
+   so the overlay still wins when both attributes are active. */
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
   .topic-timeline-item.is-milestone {
@@ -1041,6 +1027,14 @@
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
   .topic-timeline-item.active {
+  background: var(--selected);
+}
+
+:root[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone {
+  background: var(--hover);
+}
+
+:root[data-eink="on"] .topic-timeline .topic-timeline-item.active {
   background: var(--selected);
 }
 
@@ -1066,6 +1060,12 @@
 [data-palette="paper"][data-mode="dark"]
   .topic-timeline
   .topic-timeline-item.active:hover {
+  background: var(--selected);
+}
+
+:root[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone:hover,
+:root[data-eink="on"] .topic-timeline .topic-timeline-item.is-milestone.active,
+:root[data-eink="on"] .topic-timeline .topic-timeline-item.active:hover {
   background: var(--selected);
 }
 
