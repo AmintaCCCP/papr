@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDismiss } from "../hooks/useDismiss";
@@ -84,10 +85,10 @@ export default function TagPicker({
     y,
     width: 248,
     height: 320,
-    margin: 0,
+    margin: 10,
   });
 
-  return (
+  return createPortal(
     <div
       className="tag-picker"
       data-papr-overlay="popover"
@@ -151,6 +152,7 @@ export default function TagPicker({
           <Icon name="plus" size={13} />
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

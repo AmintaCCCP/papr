@@ -13,6 +13,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
@@ -49,11 +50,7 @@ import {
 } from "../lib/integrations";
 import { normalizeBcp47Lang } from "../lib/lang";
 import { renderMarkdown } from "../lib/markdown";
-import {
-  hasActiveOverlay,
-  registerOverlayEscape,
-  useAnyOverlayOpen,
-} from "../lib/overlay";
+import { hasActiveOverlay, useAnyOverlayOpen } from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -3167,30 +3164,16 @@ function Reader({ onToast }: Props) {
     }
   }, [outlineOpen, syncScrollState]);
 
-  // Dismiss the outline popover on Escape or outside click.
-  useEffect(() => {
-    if (!outlineOpen) return;
-    const unregisterEscape = registerOverlayEscape(() => {
-      setOutlineOpen(false);
-      outlineBtnRef.current?.focus();
-    });
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (
-        outlinePopoverRef.current?.contains(target) ||
-        outlineBtnRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOutlineOpen(false);
-    };
-    window.addEventListener("mousedown", onMouseDown);
-    return () => {
-      unregisterEscape();
-      window.removeEventListener("mousedown", onMouseDown);
-    };
-  }, [outlineOpen]);
+  const closeOutline = useCallback(() => setOutlineOpen(false), []);
+  const outlinePos = useAnchoredPopover({
+    open: outlineOpen,
+    anchorRef: outlineBtnRef,
+    popoverRef: outlinePopoverRef,
+    onClose: closeOutline,
+    fallbackWidth: 264,
+    fallbackHeight: 320,
+    offsetY: 12,
+  });
 
   // Listen for article-scoped Command Palette actions dispatched from App.tsx.
   const readerCmdRef = useRef({
@@ -3435,7 +3418,7 @@ function Reader({ onToast }: Props) {
     onClose: closeMoreMenu,
     fallbackWidth: 224,
     fallbackHeight: 340,
-    offsetY: 6,
+    offsetY: 12,
   });
   const onMoreMenuKeyDown = useMenuKeyboard(moreMenuPopRef, moreMenuOpen);
 
@@ -4643,7 +4626,7 @@ function Reader({ onToast }: Props) {
             className={`tb-btn ${a.tags.length > 0 ? "on" : ""}`}
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              setTagPick((p) => (p ? null : { x: r.left, y: r.bottom + 6 }));
+              setTagPick((p) => (p ? null : { x: r.left, y: r.bottom + 12 }));
             }}
             title={t("reader.tbTags")}
             aria-label={t("reader.tbTags")}
@@ -4774,187 +4757,189 @@ function Reader({ onToast }: Props) {
             <Icon name="more" size={15} />
           </button>
 
-          {moreMenuOpen && (
-            <div
-              ref={moreMenuPopRef}
-              className="toolbar-menu-pop reader-more-menu"
-              data-papr-overlay="menu"
-              role="menu"
-              aria-label={t("reader.tbMoreActions")}
-              style={{ left: moreMenuPos.left, top: moreMenuPos.top }}
-              onKeyDown={onMoreMenuKeyDown}
-            >
-              <div className="toolbar-menu-group">
-                <div className="toolbar-menu-group-label">
-                  {t("reader.groupReadingActions")}
-                </div>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`toolbar-menu-item${isTtsForArticle && playerPlaying ? " on" : ""}`}
-                  disabled={!hasReadableText}
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    startOrToggleReadAloud();
-                  }}
-                >
-                  <Icon name="volume" size={13} />
-                  <span className="toolbar-menu-label">
-                    {isTtsForArticle && playerPlaying
-                      ? t("reader.tbReadAloudPause")
-                      : t("reader.tbReadAloud")}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    actions.setRead(a.id, !a.isRead);
-                  }}
-                >
-                  <Icon name={a.isRead ? "eye-off" : "check-all"} size={13} />
-                  <span className="toolbar-menu-label">
-                    {a.isRead
-                      ? t("articleList.menuMarkUnread")
-                      : t("articleList.menuMarkRead")}
-                  </span>
-                </button>
-                {isSafeWebUrl(a.url) && (
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={readerView === "web"}
-                    className={`toolbar-menu-item${readerView === "web" ? " on" : ""}`}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      const next = readerView === "web" ? "reader" : "web";
-                      if (next === "web") {
-                        setAiChatOpen(false);
-                        setOutlineOpen(false);
-                      }
-                      setReaderView(next);
-                    }}
-                  >
-                    <Icon name="eye" size={13} />
-                    <span className="toolbar-menu-label">
-                      {t("reader.tbWebView")}
-                    </span>
-                    <span className="toolbar-menu-meta">
-                      {readerView === "web" ? (
-                        <Icon name="check" size={12} />
-                      ) : null}
-                    </span>
-                  </button>
-                )}
-                {!isXPost && (
+          {moreMenuOpen &&
+            createPortal(
+              <div
+                ref={moreMenuPopRef}
+                className="toolbar-menu-pop reader-more-menu"
+                data-papr-overlay="menu"
+                role="menu"
+                aria-label={t("reader.tbMoreActions")}
+                style={{ left: moreMenuPos.left, top: moreMenuPos.top }}
+                onKeyDown={onMoreMenuKeyDown}
+              >
+                <div className="toolbar-menu-group">
+                  <div className="toolbar-menu-group-label">
+                    {t("reader.groupReadingActions")}
+                  </div>
                   <button
                     type="button"
                     role="menuitem"
-                    className={`toolbar-menu-item${hasExtracted && showExtracted ? " on" : ""}`}
-                    disabled={extract.isPending || (!hasExtracted && !a.url)}
+                    className={`toolbar-menu-item${isTtsForArticle && playerPlaying ? " on" : ""}`}
+                    disabled={!hasReadableText}
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      if (hasExtracted) setShowExtracted((v) => !v);
-                      else extract.mutate(a.id);
+                      startOrToggleReadAloud();
                     }}
                   >
-                    <Icon name="text" size={13} />
+                    <Icon name="volume" size={13} />
                     <span className="toolbar-menu-label">
-                      {hasExtracted
-                        ? ytId
-                          ? t("reader.tbToggleTranscript")
-                          : t("reader.tbToggleFullText")
-                        : ytId
-                          ? t("reader.tbExtractTranscript")
-                          : t("reader.tbExtractFullText")}
+                      {isTtsForArticle && playerPlaying
+                        ? t("reader.tbReadAloudPause")
+                        : t("reader.tbReadAloud")}
                     </span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    if (readerView === "web") {
-                      setReaderView("reader");
-                    }
-                    setInfoCardOpen(true);
-                  }}
-                >
-                  <Icon name="image" size={13} />
-                  <span className="toolbar-menu-label">
-                    {t("reader.tbArticleInfoCard")}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  disabled={!a.url}
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    share();
-                  }}
-                >
-                  <Icon name="share" size={13} />
-                  <span className="toolbar-menu-label">
-                    {t("reader.tbShare")}
-                  </span>
-                </button>
-              </div>
-
-              <div className="toolbar-menu-group">
-                <div className="toolbar-menu-group-label">
-                  {t("reader.groupShareExport")}
-                </div>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  disabled={exportingDoc}
-                  onClick={handleExportArticlePdf}
-                >
-                  <Icon name="printer" size={13} />
-                  <span className="toolbar-menu-label">
-                    {t("export.exportPdf")}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  disabled={exportingDoc}
-                  onClick={handleExportArticleMarkdown}
-                >
-                  <Icon name="download" size={13} />
-                  <span className="toolbar-menu-label">
-                    {t("export.exportMarkdown")}
-                  </span>
-                </button>
-                {isSafeWebUrl(a.url) && (
                   <button
                     type="button"
                     role="menuitem"
                     className="toolbar-menu-item"
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      if (isSafeWebUrl(a.url)) {
-                        openUrl(a.url).catch(() => {});
-                      }
+                      actions.setRead(a.id, !a.isRead);
                     }}
                   >
-                    <Icon name="open" size={13} />
+                    <Icon name={a.isRead ? "eye-off" : "check-all"} size={13} />
                     <span className="toolbar-menu-label">
-                      {t("reader.tbOpenInBrowser")}
+                      {a.isRead
+                        ? t("articleList.menuMarkUnread")
+                        : t("articleList.menuMarkRead")}
                     </span>
                   </button>
-                )}
-              </div>
-            </div>
-          )}
+                  {isSafeWebUrl(a.url) && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={readerView === "web"}
+                      className={`toolbar-menu-item${readerView === "web" ? " on" : ""}`}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        const next = readerView === "web" ? "reader" : "web";
+                        if (next === "web") {
+                          setAiChatOpen(false);
+                          setOutlineOpen(false);
+                        }
+                        setReaderView(next);
+                      }}
+                    >
+                      <Icon name="eye" size={13} />
+                      <span className="toolbar-menu-label">
+                        {t("reader.tbWebView")}
+                      </span>
+                      <span className="toolbar-menu-meta">
+                        {readerView === "web" ? (
+                          <Icon name="check" size={12} />
+                        ) : null}
+                      </span>
+                    </button>
+                  )}
+                  {!isXPost && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={`toolbar-menu-item${hasExtracted && showExtracted ? " on" : ""}`}
+                      disabled={extract.isPending || (!hasExtracted && !a.url)}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        if (hasExtracted) setShowExtracted((v) => !v);
+                        else extract.mutate(a.id);
+                      }}
+                    >
+                      <Icon name="text" size={13} />
+                      <span className="toolbar-menu-label">
+                        {hasExtracted
+                          ? ytId
+                            ? t("reader.tbToggleTranscript")
+                            : t("reader.tbToggleFullText")
+                          : ytId
+                            ? t("reader.tbExtractTranscript")
+                            : t("reader.tbExtractFullText")}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      if (readerView === "web") {
+                        setReaderView("reader");
+                      }
+                      setInfoCardOpen(true);
+                    }}
+                  >
+                    <Icon name="image" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("reader.tbArticleInfoCard")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    disabled={!a.url}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      share();
+                    }}
+                  >
+                    <Icon name="share" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("reader.tbShare")}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="toolbar-menu-group">
+                  <div className="toolbar-menu-group-label">
+                    {t("reader.groupShareExport")}
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    disabled={exportingDoc}
+                    onClick={handleExportArticlePdf}
+                  >
+                    <Icon name="printer" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("export.exportPdf")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    disabled={exportingDoc}
+                    onClick={handleExportArticleMarkdown}
+                  >
+                    <Icon name="download" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("export.exportMarkdown")}
+                    </span>
+                  </button>
+                  {isSafeWebUrl(a.url) && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="toolbar-menu-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        if (isSafeWebUrl(a.url)) {
+                          openUrl(a.url).catch(() => {});
+                        }
+                      }}
+                    >
+                      <Icon name="open" size={13} />
+                      <span className="toolbar-menu-label">
+                        {t("reader.tbOpenInBrowser")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>,
+              document.body,
+            )}
 
           {tauriDesktop && isYoutubeArticle && (
             <>
@@ -5054,45 +5039,52 @@ function Reader({ onToast }: Props) {
         )}
       </div>
 
-      {outlineOpen && readerView !== "web" && outlineHeadings.length >= 2 && (
-        <nav
-          id="reader-outline-popover"
-          ref={outlinePopoverRef}
-          className="reader-outline"
-          data-papr-overlay="popover"
-          aria-label={t("reader.outlineLabel")}
-        >
-          <div className="reader-outline-header">
-            {t("reader.outlineLabel")}
-          </div>
-          <ul className="reader-outline-list">
-            {(() => {
-              const minLevel = Math.min(...outlineHeadings.map((h) => h.level));
-              return outlineHeadings.map((heading) => {
-                const depth = Math.min(
-                  4,
-                  Math.max(0, heading.level - minLevel),
+      {outlineOpen &&
+        readerView !== "web" &&
+        outlineHeadings.length >= 2 &&
+        createPortal(
+          <nav
+            id="reader-outline-popover"
+            ref={outlinePopoverRef}
+            className="reader-outline"
+            data-papr-overlay="popover"
+            aria-label={t("reader.outlineLabel")}
+            style={{ left: outlinePos.left, top: outlinePos.top }}
+          >
+            <div className="reader-outline-header">
+              {t("reader.outlineLabel")}
+            </div>
+            <ul className="reader-outline-list">
+              {(() => {
+                const minLevel = Math.min(
+                  ...outlineHeadings.map((h) => h.level),
                 );
-                const isActive = heading.index === activeHeadingIdx;
-                return (
-                  <li key={`${heading.index}-${heading.text}`}>
-                    <button
-                      type="button"
-                      className={`reader-outline-item ${isActive ? "active" : ""}`}
-                      data-depth={depth}
-                      aria-current={isActive ? "location" : undefined}
-                      title={heading.text}
-                      onClick={() => jumpToHeading(heading)}
-                    >
-                      {heading.text}
-                    </button>
-                  </li>
-                );
-              });
-            })()}
-          </ul>
-        </nav>
-      )}
+                return outlineHeadings.map((heading) => {
+                  const depth = Math.min(
+                    4,
+                    Math.max(0, heading.level - minLevel),
+                  );
+                  const isActive = heading.index === activeHeadingIdx;
+                  return (
+                    <li key={`${heading.index}-${heading.text}`}>
+                      <button
+                        type="button"
+                        className={`reader-outline-item ${isActive ? "active" : ""}`}
+                        data-depth={depth}
+                        aria-current={isActive ? "location" : undefined}
+                        title={heading.text}
+                        onClick={() => jumpToHeading(heading)}
+                      >
+                        {heading.text}
+                      </button>
+                    </li>
+                  );
+                });
+              })()}
+            </ul>
+          </nav>,
+          document.body,
+        )}
 
       {backBar}
 

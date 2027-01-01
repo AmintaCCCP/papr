@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
@@ -201,6 +202,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
     onClose,
     fallbackWidth: POPOVER_WIDTH,
     fallbackHeight: 420,
+    offsetY: 12,
   });
   useFocusTrap(popRef, true);
 
@@ -221,7 +223,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
 
   const letterSpacingLabel = `${readerLetterSpacing >= 0 ? "+" : ""}${(readerLetterSpacing / 1000).toFixed(3)}em`;
 
-  return (
+  return createPortal(
     <div
       ref={popRef}
       className="reader-typo-pop"
@@ -590,6 +592,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
 
       <div className="eink-pop-divider" aria-hidden="true" />
       <DisplayModeControls compact />
-    </div>
+    </div>,
+    document.body,
   );
 }

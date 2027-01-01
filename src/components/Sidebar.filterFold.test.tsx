@@ -186,7 +186,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     };
 
     openFeedsMenu();
-    const toggleBtn = container.querySelector<HTMLButtonElement>(
+    const toggleBtn = document.querySelector<HTMLButtonElement>(
       '[data-testid="sb-quick-filter-toggle"]',
     )!;
     expect(toggleBtn.getAttribute("aria-checked")).toBe("false");
@@ -199,7 +199,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     expect(document.activeElement).toBe(input);
     openFeedsMenu();
     expect(
-      container
+      document
         .querySelector('[data-testid="sb-quick-filter-toggle"]')
         ?.getAttribute("aria-checked"),
     ).toBe("true");
@@ -220,7 +220,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
     );
     fireEvent.click(
-      container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
+      document.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
     );
     const input = container.querySelector<HTMLInputElement>(
       ".sb-quick-filter-input",
@@ -277,7 +277,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
     );
     fireEvent.click(
-      container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
+      document.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
     );
     const input = container.querySelector<HTMLInputElement>(
       ".sb-quick-filter-input",
@@ -303,7 +303,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     };
 
     openFeedsMenu();
-    let foldAllBtn = container.querySelector<HTMLButtonElement>(
+    let foldAllBtn = document.querySelector<HTMLButtonElement>(
       '[data-testid="sb-toggle-all-folders"]',
     )!;
     expect(foldAllBtn).toBeTruthy();
@@ -316,7 +316,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       expect(queryByText("Figma Editorial")).toBeNull();
     });
     openFeedsMenu();
-    foldAllBtn = container.querySelector<HTMLButtonElement>(
+    foldAllBtn = document.querySelector<HTMLButtonElement>(
       '[data-testid="sb-toggle-all-folders"]',
     )!;
     expect(foldAllBtn.textContent).toContain("Expand all folders");
@@ -331,7 +331,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       expect(queryByText("Figma Editorial")).toBeTruthy();
     });
     openFeedsMenu();
-    foldAllBtn = container.querySelector<HTMLButtonElement>(
+    foldAllBtn = document.querySelector<HTMLButtonElement>(
       '[data-testid="sb-toggle-all-folders"]',
     )!;
     expect(foldAllBtn.textContent).toContain("Collapse all folders");
@@ -349,7 +349,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       second.container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
     );
     expect(
-      second.container.querySelector('[data-testid="sb-toggle-all-folders"]'),
+      document.querySelector('[data-testid="sb-toggle-all-folders"]'),
     ).toBeNull();
   });
 
@@ -365,7 +365,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
       container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
     );
     fireEvent.click(
-      container.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
+      document.querySelector('[data-testid="sb-quick-filter-toggle"]')!,
     );
     const input = container.querySelector<HTMLInputElement>(
       ".sb-quick-filter-input",
@@ -377,7 +377,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     fireEvent.click(
       container.querySelector('[data-testid="sb-feeds-menu-btn"]')!,
     );
-    const foldAllBtn = container.querySelector<HTMLButtonElement>(
+    const foldAllBtn = document.querySelector<HTMLButtonElement>(
       '[data-testid="sb-toggle-all-folders"]',
     )!;
     const folderToggleBtn =
@@ -402,7 +402,7 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     // Clearing filter restores Engineering to collapsed state
     fireEvent.change(input, { target: { value: "" } });
     expect(
-      container.querySelector<HTMLButtonElement>(
+      document.querySelector<HTMLButtonElement>(
         '[data-testid="sb-toggle-all-folders"]',
       )!.disabled,
     ).toBe(false);

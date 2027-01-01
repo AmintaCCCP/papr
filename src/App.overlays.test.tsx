@@ -379,13 +379,13 @@ describe("App overlay guards and Escape isolation", () => {
       const { container } = renderApp();
 
       await waitFor(() => {
-        expect(container.querySelector(selector)).toBeTruthy();
+        expect(document.querySelector(selector)).toBeTruthy();
       });
 
       fireEvent.keyDown(window, { key: "Escape" });
 
       await waitFor(() => {
-        expect(container.querySelector(selector)).toBeNull();
+        expect(document.querySelector(selector)).toBeNull();
       });
       expect(useUi.getState().focusMode).toBe(true);
       expect(useUi.getState().aiOpen).toBe(true);
@@ -435,7 +435,7 @@ describe("App overlay guards and Escape isolation", () => {
       const { container } = renderApp();
 
       await waitFor(() => {
-        expect(container.querySelector(selector)).toBeTruthy();
+        expect(document.querySelector(selector)).toBeTruthy();
       });
 
       const initialFocus = useUi.getState().focusMode;

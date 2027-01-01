@@ -194,7 +194,7 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
     );
     const toggleBtn = mustFind(
       Array.from(
-        container.querySelectorAll<HTMLButtonElement>(
+        document.querySelectorAll<HTMLButtonElement>(
           ".list-more-menu [role='menuitemcheckbox']",
         ),
       ).find((b) =>
@@ -214,7 +214,7 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
 
     const showBtn = mustFind(
       Array.from(
-        container.querySelectorAll<HTMLButtonElement>(
+        document.querySelectorAll<HTMLButtonElement>(
           ".list-more-menu [role='menuitemcheckbox']",
         ),
       ).find((b) =>

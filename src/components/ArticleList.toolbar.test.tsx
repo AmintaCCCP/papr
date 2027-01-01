@@ -73,7 +73,7 @@ const openListMoreMenu = (container: HTMLElement) => {
   if (moreBtn.getAttribute("aria-expanded") !== "true") {
     fireEvent.click(moreBtn);
   }
-  return container.querySelector<HTMLElement>(".list-more-menu")!;
+  return document.querySelector<HTMLElement>(".list-more-menu")!;
 };
 
 describe("ArticleList toolbar controls", () => {
@@ -129,7 +129,7 @@ describe("ArticleList toolbar controls", () => {
     expect(container.querySelector(".list-action-btn")).toBeNull();
     openListMoreMenu(container);
     await waitFor(() => {
-      expect(container.querySelector(".list-toggle-btn")).toBeTruthy();
+      expect(document.querySelector(".list-toggle-btn")).toBeTruthy();
     });
   });
 
@@ -145,7 +145,7 @@ describe("ArticleList toolbar controls", () => {
     const { container } = renderToolbar();
     openListMoreMenu(container);
     const toggle = await waitFor(
-      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+      () => document.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
     await waitFor(() => expect(toggle.disabled).toBe(false));
 
@@ -182,7 +182,7 @@ describe("ArticleList toolbar controls", () => {
     const { container } = renderToolbar();
     openListMoreMenu(container);
     const toggle = await waitFor(
-      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+      () => document.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
     expect(toggle.disabled).toBe(true);
     fireEvent.click(toggle);
@@ -211,7 +211,7 @@ describe("ArticleList toolbar controls", () => {
     const group = await waitFor(() =>
       getByRole("group", { name: i18n.t("articleList.translateMode") }),
     );
-    expect(container.querySelector(".list-toggle-btn")).toBeNull();
+    expect(document.querySelector(".list-toggle-btn")).toBeNull();
 
     const originalBtn = group.querySelectorAll("button")[0];
     const autoBtn = group.querySelectorAll("button")[1];
@@ -227,7 +227,7 @@ describe("ArticleList toolbar controls", () => {
     expect(h.setSetting).toHaveBeenCalledTimes(1);
 
     const toggle = await waitFor(
-      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+      () => document.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
     expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
