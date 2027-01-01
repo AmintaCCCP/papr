@@ -4898,11 +4898,12 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                     connectedProvider === "miniflux" ? "#1F7AEC" : "#0062BE",
                 }}
               >
-                {connectedProvider === "miniflux" ? (
-                  "M"
-                ) : (
-                  <Icon name="freshrss" size={22} />
-                )}
+                <Icon
+                  name={
+                    connectedProvider === "miniflux" ? "miniflux" : "freshrss"
+                  }
+                  size={22}
+                />
               </div>
               <div className="info">
                 <div className="title">{providerLabel(connectedProvider)}</div>
@@ -5537,7 +5538,7 @@ function BuiltinCard({
           className="logo"
           style={{ background: hasImage ? "var(--hover)" : meta.color }}
         >
-          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={20} />
+          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={22} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
@@ -6594,11 +6595,8 @@ function ParsersSection({
         ))}
         <div className="integ-card">
           <div className="s-service">
-            <div
-              className="logo"
-              style={{ background: "#F1471D", color: "var(--on-accent)" }}
-            >
-              <PlatformLogo platform="rsshub" size={17} />
+            <div className="logo" style={{ background: "#F1471D" }}>
+              <PlatformLogo platform="rsshub" size={22} />
             </div>
             <div className="info">
               <div className="title">{t("settings.rsshub.entryTitle")}</div>
@@ -6630,11 +6628,8 @@ function ParsersSection({
         <p className="settings-group-desc">{t("settings.platformAuth.desc")}</p>
         <div className="integ-card">
           <div className="s-service">
-            <div
-              className="logo"
-              style={{ background: "var(--danger)", color: "var(--on-accent)" }}
-            >
-              <PlatformLogo platform="youtube" size={18} />
+            <div className="logo" style={{ background: "#FF0000" }}>
+              <PlatformLogo platform="youtube" size={22} />
             </div>
             <div className="info">
               <div className="title">
@@ -6800,11 +6795,8 @@ function ParserCard({
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div
-          className="logo"
-          style={{ background: meta.color, color: "var(--on-accent)" }}
-        >
-          <PlatformLogo platform={idKey} size={17} />
+        <div className="logo" style={{ background: meta.color }}>
+          <PlatformLogo platform={idKey} size={22} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>

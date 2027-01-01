@@ -175,7 +175,7 @@ export const BUILTIN_META: Record<
     nameKey: "settings.integrations.obsidian.name",
     descKey: "settings.integrations.obsidian.desc",
     icon: "obsidian",
-    color: "#8B5CF6",
+    color: "#7C3AED",
   },
   notion: {
     nameKey: "settings.integrations.notion.name",

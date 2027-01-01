@@ -93,7 +93,8 @@ export type IconName =
   | "image"
   | "printer"
   // sync providers
-  | "freshrss";
+  | "freshrss"
+  | "miniflux";
 
 interface Props {
   name: IconName;
@@ -638,12 +639,12 @@ export default function Icon({
       return (
         <svg aria-hidden="true" {...filled}>
           {/* Obsidian asymmetric faceted crystal mark */}
-          <path d="M13.6 2 6.5 6.4l5.4 3.9 1.7-8.3Z" fillOpacity="0.72" />
-          <path d="M14.7 2.4 13 10.6l6.4-1.3L14.7 2.4Z" fillOpacity="0.92" />
-          <path d="M5.8 7.3 4.4 14.5l5.4 7.1 1.8-10.3L5.8 7.3Z" />
+          <path d="M13.8 1.8 6 6.5l5.7 4 2.1-8.7Z" fillOpacity="0.82" />
+          <path d="M14.9 2.3 13 10.9l6.9-1.4L14.9 2.3Z" fillOpacity="0.95" />
+          <path d="M5.3 7.4 3.8 14.9l5.7 7.3 1.9-10.7L5.3 7.4Z" />
           <path
-            d="M12.7 11.7 11 21.8l7.5-4.1 1-7.2-6.8 1.2Z"
-            fillOpacity="0.82"
+            d="M12.7 11.9 10.9 22.2l8-4.3 1.1-7.5-7.3 1.5Z"
+            fillOpacity="0.88"
           />
         </svg>
       );
@@ -669,10 +670,10 @@ export default function Icon({
       return (
         <svg aria-hidden="true" {...filled}>
           {/* SiYuan (思源笔记) geometric origami folded ribbon mark */}
-          <path d="M2.5 10.6 8.3 4.8v8.6l-5.8 5.8v-8.6Z" />
-          <path d="M8.3 4.8 12 8.5v8.6l-3.7-3.7V4.8Z" fillOpacity="0.68" />
-          <path d="M12 8.5 15.7 4.8v8.6L12 17.1V8.5Z" />
-          <path d="M15.7 4.8 21.5 10.6v8.6l-5.8-5.8V4.8Z" fillOpacity="0.68" />
+          <path d="M2.2 10.5 8.2 4.4v9.2l-6 6v-9.1Z" />
+          <path d="M8.2 4.4 12 8.2v9.2l-3.8-3.8V4.4Z" fillOpacity="0.76" />
+          <path d="M12 8.2 15.8 4.4v9.2L12 17.4V8.2Z" />
+          <path d="M15.8 4.4 21.8 10.5v9.1l-6-6V4.4Z" fillOpacity="0.76" />
         </svg>
       );
     case "ankiconnect":
@@ -753,39 +754,46 @@ export default function Icon({
       );
     // ── sync providers ──
     // FreshRSS: official concentric rings with bright top-right RSS quarter arcs
-    // and solid center dot.
+    // and solid center dot, optically inset for App Store squircle padding.
     case "freshrss":
       return (
         <svg aria-hidden="true" {...p}>
-          <circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" />
           <circle
             cx="12"
             cy="12"
-            r="5.8"
+            r="5.4"
             stroke="currentColor"
-            strokeWidth="2.3"
+            strokeWidth="2.1"
             opacity="0.34"
           />
           <circle
             cx="12"
             cy="12"
-            r="9.6"
+            r="8.8"
             stroke="currentColor"
-            strokeWidth="2.3"
+            strokeWidth="2.1"
             opacity="0.34"
           />
           <path
-            d="M12 6.2A5.8 5.8 0 0 1 17.8 12"
+            d="M12 6.6A5.4 5.4 0 0 1 17.4 12"
             stroke="currentColor"
-            strokeWidth="2.3"
+            strokeWidth="2.1"
             strokeLinecap="butt"
           />
           <path
-            d="M12 2.4A9.6 9.6 0 0 1 21.6 12"
+            d="M12 3.2A8.8 8.8 0 0 1 20.8 12"
             stroke="currentColor"
-            strokeWidth="2.3"
+            strokeWidth="2.1"
             strokeLinecap="butt"
           />
+        </svg>
+      );
+    // Miniflux: crisp geometric monogram M for Sync card consistency.
+    case "miniflux":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          <path d="M3.5 19.5v-15h3.2l5.3 8.1 5.3-8.1h3.2v15h-3.1V10l-4.5 6.8h-1.8L6.6 10v9.5H3.5Z" />
         </svg>
       );
     default:

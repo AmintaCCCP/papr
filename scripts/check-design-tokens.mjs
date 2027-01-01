@@ -72,12 +72,13 @@ const WHITE_HEX_ALLOWLIST = new Set([
 ]);
 
 // Third-party brand logo badge hex colors in SettingsDialog.tsx (FreshRSS,
-// Miniflux, RSSHub) — never `#fff` or semantic status colors.
+// Miniflux, RSSHub, YouTube) — never `#fff` or semantic status colors.
 const SETTINGS_BRAND_HEX = new Set([
   "#0062be",
   "#0089e0",
   "#1f7aec",
   "#f1471d",
+  "#ff0000",
 ]);
 
 // ErrorBoundary keeps boot-safety fallbacks inside `var(--token, #...)`.

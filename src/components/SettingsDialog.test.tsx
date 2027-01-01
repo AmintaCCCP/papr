@@ -1526,6 +1526,39 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     expect(container.querySelectorAll(".s-service--muted")).toHaveLength(0);
   });
 
+  it("renders unified 22px SVG brand logos across Parsers and Sync (Miniflux)", async () => {
+    const parsersRender = renderDialog("parsers");
+    await waitFor(() => {
+      const logos = parsersRender.container.querySelectorAll(
+        ".s-service .logo svg",
+      );
+      expect(logos.length).toBeGreaterThanOrEqual(5);
+      for (const svg of logos) {
+        expect(svg.getAttribute("width")).toBe("22");
+        expect(svg.getAttribute("height")).toBe("22");
+      }
+    });
+    parsersRender.unmount();
+
+    h.freshrssStatus.mockResolvedValueOnce({
+      connected: true,
+      url: "https://miniflux.example.com",
+      provider: "miniflux",
+    } as never);
+    const syncRender = renderDialog("sync");
+    await waitFor(() => {
+      const svgs = syncRender.container.querySelectorAll(
+        ".s-service .logo svg",
+      );
+      expect(svgs.length).toBeGreaterThanOrEqual(1);
+      const lastLogo = Array.from(
+        syncRender.container.querySelectorAll(".s-service .logo"),
+      ).at(-1);
+      expect(lastLogo?.querySelector("svg")?.getAttribute("width")).toBe("22");
+      expect(lastLogo?.textContent?.trim()).toBe("");
+    });
+  });
+
   it("collapses automation rule filter pills by default and expands them on toggle click", async () => {
     h.listRules.mockResolvedValueOnce([
       {

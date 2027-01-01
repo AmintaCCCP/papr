@@ -1,10 +1,12 @@
 export type PlatformLogoId =
   "x" | "xiaohongshu" | "kuaishou" | "rsshub" | "youtube";
 
-/** Vector SVG brand marks for the Parsers & Platform Auth cards in Settings. */
+/** Vector SVG brand marks for the Parsers & Platform Auth cards in Settings.
+ *  All marks are optically normalized on a 24×24 grid to share uniform visual
+ *  weight and padding inside the 40×40 App Store-style squircle tile. */
 export default function PlatformLogo({
   platform,
-  size = 18,
+  size = 22,
 }: {
   platform: PlatformLogoId;
   size?: number;
@@ -19,7 +21,7 @@ export default function PlatformLogo({
           fill="currentColor"
           aria-hidden="true"
         >
-          <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+          <path d="M17.85 3h3.02l-6.6 7.54L22 21h-6.08l-4.76-6.23L5.72 21H2.7l7.06-8.07L2.35 3h6.23l4.3 5.69L17.85 3Zm-1.06 16.17h1.67L7.66 4.71H5.87l10.92 14.46Z" />
         </svg>
       );
     case "xiaohongshu":
@@ -28,26 +30,14 @@ export default function PlatformLogo({
           width={size}
           height={size}
           viewBox="0 0 24 24"
-          fill="none"
+          fill="currentColor"
           aria-hidden="true"
         >
+          {/* Bold solid Xiaohongshu note-book emblem with clean negative-space spine & lines */}
           <path
-            d="M4.5 5.5A2.5 2.5 0 0 1 7 3h10.5a2 2 0 0 1 2 2v13.5a2.5 2.5 0 0 1-2.5 2.5H7a2.5 2.5 0 0 1-2.5-2.5V5.5Z"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M8.5 3v18"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-          />
-          <path
-            d="M12.2 8.2h4.2M12.2 12h4.2M12.2 15.8h2.6"
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinecap="round"
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M6.2 2.8h11.6a2.4 2.4 0 0 1 2.4 2.4v13.6a2.4 2.4 0 0 1-2.4 2.4H6.2a2.4 2.4 0 0 1-2.4-2.4V5.2a2.4 2.4 0 0 1 2.4-2.4Zm1.9 2.1a.9.9 0 0 0-.9.9v12.4a.9.9 0 1 0 1.8 0V5.8a.9.9 0 0 0-.9-.9Zm3.6 2.8a.95.95 0 0 0 0 1.9h4.8a.95.95 0 1 0 0-1.9h-4.8Zm0 3.6a.95.95 0 0 0 0 1.9h4.8a.95.95 0 1 0 0-1.9h-4.8Zm0 3.6a.95.95 0 0 0 0 1.9h3.1a.95.95 0 1 0 0-1.9h-3.1Z"
           />
         </svg>
       );
@@ -60,10 +50,11 @@ export default function PlatformLogo({
           fill="currentColor"
           aria-hidden="true"
         >
-          <circle cx="8" cy="7.2" r="3.4" />
-          <circle cx="14.6" cy="7.8" r="2.7" />
-          <rect x="4" y="11.2" width="12.2" height="8.6" rx="2.4" />
-          <path d="M17.2 13.6 21 11.4a.8.8 0 0 1 1.2.7v6.8a.8.8 0 0 1-1.2.7l-3.8-2.2v-3.8Z" />
+          {/* Kuaishou signature dual-reel movie camera mark */}
+          <circle cx="7.4" cy="6.8" r="3.6" />
+          <circle cx="14.4" cy="7.4" r="2.9" />
+          <rect x="2.6" y="10.9" width="13.4" height="9.3" rx="2.6" />
+          <path d="M16.9 13.5 21.1 11a.95.95 0 0 1 1.4.82v7.46a.95.95 0 0 1-1.4.82l-4.2-2.5v-4.1Z" />
         </svg>
       );
     case "rsshub":
@@ -75,17 +66,17 @@ export default function PlatformLogo({
           fill="none"
           aria-hidden="true"
         >
-          <circle cx="6.2" cy="17.8" r="2.3" fill="currentColor" />
+          <circle cx="6.2" cy="17.8" r="2.5" fill="currentColor" />
           <path
             d="M4.2 10.6a9.2 9.2 0 0 1 9.2 9.2"
             stroke="currentColor"
-            strokeWidth="2.4"
+            strokeWidth="2.6"
             strokeLinecap="round"
           />
           <path
-            d="M4.2 4.6a15.2 15.2 0 0 1 15.2 15.2"
+            d="M4.2 4.4a15.4 15.4 0 0 1 15.4 15.4"
             stroke="currentColor"
-            strokeWidth="2.4"
+            strokeWidth="2.6"
             strokeLinecap="round"
           />
         </svg>
@@ -99,7 +90,8 @@ export default function PlatformLogo({
           fill="currentColor"
           aria-hidden="true"
         >
-          <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
+          {/* Crisp YouTube play mark inside the red App Store squircle tile */}
+          <path d="M8.6 6.45c0-1.08 1.18-1.75 2.1-1.18l8.85 5.55a1.39 1.39 0 0 1 0 2.36l-8.85 5.55c-.92.57-2.1-.1-2.1-1.18V6.45Z" />
         </svg>
       );
   }

@@ -109,7 +109,7 @@ export const PARSER_META: Record<
   x: {
     nameKey: "settings.parsers.x.name",
     descKey: "settings.parsers.x.desc",
-    color: "#1F2328",
+    color: "#14171A",
     glyph: "X",
     itemKey: "settings.parsers.item.x",
     testPlaceholderKey: "settings.parsers.testHandlePlaceholder.x",
@@ -127,7 +127,7 @@ export const PARSER_META: Record<
   kuaishou: {
     nameKey: "settings.parsers.kuaishou.name",
     descKey: "settings.parsers.kuaishou.desc",
-    color: "#FE3666",
+    color: "#FF4906",
     glyph: "快",
     itemKey: "settings.parsers.item.kuaishou",
     testPlaceholderKey: "settings.parsers.testHandlePlaceholder.generic",
