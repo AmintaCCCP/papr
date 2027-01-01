@@ -734,7 +734,7 @@ button {
   top: 0;
   left: 0;
   right: 0;
-  height: 28px;
+  height: 38px;
   display: flex;
   align-items: center;
   padding: 0 14px;
@@ -751,17 +751,13 @@ button {
   position: relative;
   min-height: 0;
 }
-/* On macOS the overlay traffic lights sit at x=13, y=14 inside a compact
-   28px drag strip at the top of the sidebar, so the Papr brand logo below
-   it stays flush left (12px) without colliding with the traffic lights or
-   inflating the other three pane headers. */
+/* On macOS the sidebar reserves a 38px strip at the top so the brand row
+   clears the overlay traffic lights (configured in tauri.conf.json) while
+   the other three pane headers (.list-header, .reader-toolbar, .ai-head)
+   stay compact at 48px. On Windows/Linux the native title bar already sits
+   above the webview. */
 :root[data-platform="mac"] .sidebar {
-  padding-top: 28px;
-}
-:root[data-platform="mac"] .sb-topbar {
-  height: 36px;
-  padding: 0 10px 0 12px;
-  border-bottom: none;
+  padding-top: 38px;
 }
 :root[data-platform="other"] .sidebar {
   padding-top: 0;
