@@ -93,6 +93,13 @@ describe("cross-platform native window chrome (Windows & macOS)", () => {
     );
     expect(macSidebar?.body).toMatch(/padding-top:\s*38px\b/);
 
+    // On macOS only .sidebar reserves the 38px traffic-light safe area;
+    // .list-header must stay aligned with .reader-toolbar and .ai-head at 48px.
+    const macListHeader = rules.filter(
+      (r) => r.selector === ':root[data-platform="mac"] .list-header',
+    );
+    expect(macListHeader).toHaveLength(0);
+
     // Focus mode 80px left inset must be scoped strictly to macOS so Windows
     // reader toolbar does not leave an empty 80px gap on the left.
     const unscopedFocusToolbar = rules.filter(

@@ -751,11 +751,11 @@ button {
   position: relative;
   min-height: 0;
 }
-/* On macOS the sidebar and list header reserve a 38px strip at the top so
-   their top rows clear the overlay titlebar / traffic lights (matching the
-   pre-PR #325 baseline), while .reader-toolbar and .ai-head stay compact at
-   48px. On Windows/Linux the native title bar already sits above the webview,
-   so all four pane headers align flush at 48px. */
+/* On macOS only the leftmost sidebar reserves a 38px strip at the top so the
+   Papr logo clears the overlay titlebar / traffic lights, while .list-header,
+   .reader-toolbar, and .ai-head stay aligned at a uniform 48px height. On
+   Windows/Linux the native title bar already sits above the webview, so all
+   four pane headers align flush at 48px. */
 :root[data-platform="mac"] .sidebar {
   padding-top: 38px;
 }
@@ -1136,14 +1136,6 @@ button {
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
-}
-/* macOS reserves the top 38px strip for the overlay title bar / traffic lights
-   (matching the pre-PR #325 baseline and aligning .list-header's 86px baseline
-   with .sidebar's 38px inset + 48px .sb-topbar). Other platforms have the
-   native title bar above the webview and don't need the extra inset. */
-:root[data-platform="mac"] .list-header {
-  height: 86px;
-  padding-top: 38px;
 }
 .list-title {
   font-size: 15px;
