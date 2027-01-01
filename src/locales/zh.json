@@ -414,11 +414,7 @@
       "list_subscriptions": "查看订阅列表",
       "search_highlights": "检索高亮笔记"
     },
-    "sessionDeletedToast": "已删除对话记录",
-    "tabChat": "对话",
-    "tabPrompts": "指令",
-    "fontSizeToggle": "调整字号",
-    "collapseSidebar": "收起 AI 边栏"
+    "sessionDeletedToast": "已删除对话记录"
   },
   "briefing": {
     "title": "AI 简报",
@@ -1179,9 +1175,7 @@
       "minifluxPassHint": "Miniflux 必须使用应用密码 —— 请在 Miniflux 账号的「设置 → API Keys」中生成一个。",
       "connecting": "连接中…",
       "connect": "连接",
-      "otherServices": "其它服务",
       "statusUnavailable": "暂不支持",
-      "reasonOauth": "需要 OAuth 开发者凭证，暂不支持",
       "connected": "已连接",
       "disconnected": "已断开",
       "syncDone": "同步完成 · 已对齐 {{count}} 篇文章状态",

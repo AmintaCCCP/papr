@@ -71,17 +71,6 @@ const WHITE_HEX_ALLOWLIST = new Set([
   "src/lib/articleInfoCard.ts",
 ]);
 
-// Third-party brand logo badge hex colors in SettingsDialog.tsx (Feedly,
-// Inoreader, FreshRSS, Miniflux, RSSHub) — never `#fff` or semantic status colors.
-const SETTINGS_BRAND_HEX = new Set([
-  "#2bb24c",
-  "#1976d2",
-  "#0089e0",
-  "#1f7aec",
-  "#4a4a4a",
-  "#f1471d",
-]);
-
 // ErrorBoundary keeps boot-safety fallbacks inside `var(--token, #...)`.
 const ERROR_BOUNDARY_PATH = "src/components/ErrorBoundary.tsx";
 const ERROR_BOUNDARY_FALLBACK_RE = new RegExp(
@@ -618,14 +607,6 @@ export function analyzeDesignTokens({
       if (
         rel === ERROR_BOUNDARY_PATH &&
         isIndexInRanges(fallbackRanges, match.index)
-      ) {
-        continue;
-      }
-
-      // SettingsDialog keeps fixed third-party brand logo backgrounds.
-      if (
-        rel === "src/components/SettingsDialog.tsx" &&
-        SETTINGS_BRAND_HEX.has(lower)
       ) {
         continue;
       }

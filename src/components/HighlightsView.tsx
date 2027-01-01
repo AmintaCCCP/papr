@@ -1382,7 +1382,7 @@ export default function HighlightsView({ onToast }: Props) {
                   }
                   onClick={() => void handleExportObsidian()}
                 >
-                  <Icon name="gem" size={13} />
+                  <Icon name="obsidian" size={13} />
                   <span>{t("highlights.exportObsidian")}</span>
                 </button>
                 <button
@@ -1427,7 +1427,7 @@ export default function HighlightsView({ onToast }: Props) {
                   }
                   onClick={() => void handleExportAnki()}
                 >
-                  <Icon name="layers" size={13} />
+                  <Icon name="ankiconnect" size={13} />
                   <span>{t("highlights.exportAnki")}</span>
                 </button>
               </div>

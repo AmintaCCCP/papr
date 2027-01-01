@@ -38,7 +38,7 @@ describe("Sidebar pinned AI Assistant toggle", () => {
 
   afterEach(cleanup);
 
-  it("pins AI Assistant toggle in .sb-ai-bar above .sb-footer and not inside Library", async () => {
+  it("places AI Assistant toggle in .sb-footer immediately left of Settings and not inside Library", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -57,29 +57,26 @@ describe("Sidebar pinned AI Assistant toggle", () => {
     );
 
     const scroll = container.querySelector(".sidebar-scroll")!;
-    const aiBar = container.querySelector(".sb-ai-bar")!;
     const footer = container.querySelector(".sb-footer")!;
     expect(scroll).toBeTruthy();
-    expect(aiBar).toBeTruthy();
     expect(footer).toBeTruthy();
-
-    // Positioned directly between .sidebar-scroll and .sb-footer
-    expect(aiBar.previousElementSibling).toBe(scroll);
-    expect(aiBar.nextElementSibling).toBe(footer);
+    expect(container.querySelector(".sb-ai-bar")).toBeNull();
 
     // Not inside .sidebar-scroll (Library section)
     expect(scroll.textContent).not.toContain(i18n.t("ai.title"));
 
-    const toggleBtn = aiBar.querySelector(
+    const toggleBtn = footer.querySelector(
       "button.sb-ai-toggle",
     ) as HTMLButtonElement;
+    const settingsBtn = footer.querySelector(
+      `button[aria-label="${i18n.t("sidebar.settings")}"]`,
+    ) as HTMLButtonElement;
     expect(toggleBtn).toBeTruthy();
+    expect(settingsBtn).toBeTruthy();
+    expect(toggleBtn.nextElementSibling).toBe(settingsBtn);
     expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
     expect(toggleBtn.classList.contains("active")).toBe(false);
-    expect(toggleBtn.textContent).toContain(i18n.t("ai.title"));
-    expect(toggleBtn.querySelector(".sb-ai-kbd")?.textContent).toBe(
-      modCombo("J"),
-    );
+    expect(toggleBtn.getAttribute("title")).toContain(modCombo("J"));
 
     // Clicking toggles aiChatOpen and updates aria-pressed + active state
     fireEvent.click(toggleBtn);

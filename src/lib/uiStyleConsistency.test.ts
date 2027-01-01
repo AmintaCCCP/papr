@@ -359,25 +359,11 @@ describe("UI style consistency & list selection symmetry", () => {
       /outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring\)/,
     );
 
-    const aiTabsTrack = getRuleBody(".ai-head-tabs", aiChatPanelCss);
-    expect(aiTabsTrack).toContain("var(--seg-bg)");
-    expect(aiTabsTrack).toContain("var(--control-border)");
-    expect(aiTabsTrack).toContain("var(--radius-md)");
-    expect(aiTabsTrack).toMatch(/height:\s*28px/);
-
-    const aiTabItem = getRuleBody(".ai-head-tab", aiChatPanelCss);
-    expect(aiTabItem).toMatch(/height:\s*22px/);
-    expect(aiTabItem).toContain("var(--radius-sm)");
-
-    const aiTabActive = getRuleBody(".ai-head-tab.on", aiChatPanelCss);
-    expect(aiTabActive).toContain("var(--seg-active-bg)");
-    expect(aiTabActive).toContain("var(--seg-active-shadow)");
-    expect(aiTabActive).toMatch(/font-weight:\s*600/);
-
     const trSegTrack = getRuleBody(".tr-seg", stylesCss);
-    expect(trSegTrack).toMatch(/height:\s*28px/);
+    expect(trSegTrack).toContain("var(--seg-bg)");
+    expect(trSegTrack).toContain("var(--control-border)");
     const trSegBtn = getRuleBody(".tr-seg button", stylesCss);
-    expect(trSegBtn).toMatch(/height:\s*22px/);
+    expect(trSegBtn).toMatch(/padding:\s*3px 10px/);
 
     for (const sel of [".list-date-group-sticky", ".list-date-group-row"]) {
       const dg = getRuleBody(sel, stylesCss);
@@ -413,27 +399,29 @@ describe("UI style consistency & list selection symmetry", () => {
     }
   });
 
-  it("couples the AI chat Aa size to the transcript and keeps narrow AI headers / reader toolbars untruncated", () => {
-    // The Aa cycle must target the classes actually rendered by AIChatPanel
-    // (.ai-chat-msg / .ai-chat-msg.assistant .ai-prose), not a dead selector.
-    expect(aiChatPanelCss).toContain(".ai-chat[data-font-size] .ai-chat-msg");
-    expect(aiChatPanelCss).toContain("var(--ai-msg-fs");
-    expect(aiChatPanelCss).not.toContain(".ai-msg-bubble");
+  it("keeps the AI chat disclaimer padded and prevents reader toolbar overlap", () => {
+    const aiFoot = getRuleBody(".ai-chat > .ai-card-foot", aiChatPanelCss);
+    expect(aiFoot).toMatch(/padding:\s*6px 14px 10px/);
+    expect(aiChatPanelCss).not.toContain(".ai-head-tabs");
+    expect(aiChatPanelCss).not.toContain("data-font-size");
 
-    // Narrow AI panels collapse the segmented tab labels to icons.
-    expect(aiChatPanelCss).toContain("container-type: inline-size");
-    expect(aiChatPanelCss).toContain("@container (max-width: 400px)");
-    expect(aiChatPanelCss).toMatch(
-      /\.ai-head-tab span\s*\{\s*display:\s*none;/,
-    );
+    // Reader pane clips horizontal overflow and docked AI chat sits above the toolbar.
+    const readerPane = getRuleBody(".reader", stylesCss);
+    expect(readerPane).toContain("min-width: 0");
+    expect(readerPane).toContain("overflow: hidden");
+    const aiDocked = getRuleBody(".ai-chat--docked", stylesCss);
+    expect(aiDocked).toMatch(/z-index:\s*10/);
+  });
 
-    // With the AI chat open the reader toolbar compacts and hides the
-    // secondary prev/next arrows so the translation switch never clips.
-    expect(stylesCss).toMatch(
-      /@media \(max-width: 1660px\)[\s\S]*?\.window\.with-ai-chat \.reader-toolbar/,
-    );
-    expect(stylesCss).toMatch(
-      /@media \(max-width: 1600px\)[\s\S]*?\.window\.with-ai-chat \.reader-tb-left > \.tb-btn/,
-    );
+  it("keeps the reader .tr-toggle translation bar on a single horizontal line without wrapping", () => {
+    const trToggle = getRuleBody(".tr-toggle", stylesCss);
+    expect(trToggle).toMatch(/display:\s*flex/);
+    expect(trToggle).toMatch(/flex-wrap:\s*nowrap/);
+    const trSeg = getRuleBody(".tr-seg", stylesCss);
+    expect(trSeg).toMatch(/flex-shrink:\s*0/);
+    expect(trSeg).toMatch(/white-space:\s*nowrap/);
+    const trSel = getRuleBody(".tr-toggle .tr-sel", stylesCss);
+    expect(trSel).toMatch(/min-width:\s*0/);
+    expect(trSel).toMatch(/white-space:\s*nowrap/);
   });
 });

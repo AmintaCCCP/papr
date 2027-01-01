@@ -574,6 +574,7 @@ describe("Sidebar footer cleanup", () => {
     const footerButtons = Array.from(footer?.querySelectorAll("button") ?? []);
     expect(footerButtons.map((b) => b.getAttribute("aria-label"))).toEqual([
       i18n.t("sidebar.refreshAll"),
+      i18n.t("ai.title"),
       i18n.t("sidebar.settings"),
     ]);
 

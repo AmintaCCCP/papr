@@ -124,10 +124,15 @@ describe("BriefingChannelsPanel", () => {
     useToasts.getState().clear();
   });
 
-  it("dynamically switches platform-specific form fields across all 6 IM platforms", async () => {
+  it("keeps the channel form collapsed by default and switches platform fields after clicking Add Channel", async () => {
     renderPanel();
 
-    // Default: Feishu
+    // Collapsed by default: neither platform tabs nor form fields are rendered.
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByLabelText("Webhook URL")).toBeNull();
+
+    // Expanding via Add Channel reveals platform tabs and default Feishu form.
+    fireEvent.click(screen.getByRole("button", { name: "Add Channel" }));
     expect(screen.getByLabelText("Webhook URL")).toBeTruthy();
     expect(screen.getByLabelText("Signing Secret (optional)")).toBeTruthy();
     expect(screen.getByLabelText("Use interactive card layout")).toBeTruthy();
@@ -157,10 +162,15 @@ describe("BriefingChannelsPanel", () => {
     expect(screen.getByLabelText("Device Key")).toBeTruthy();
     expect(screen.getByLabelText("Bark Server URL")).toBeTruthy();
     expect(screen.getByLabelText("Group (optional)")).toBeTruthy();
+
+    // Cancel collapses the form again.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("tablist")).toBeNull();
   });
 
   it("tests an unsaved draft channel and displays success and failure diagnostic banners", async () => {
     renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Add Channel" }));
 
     fireEvent.change(screen.getByLabelText("Channel Name"), {
       target: { value: "Feishu Morning" },
@@ -211,6 +221,7 @@ describe("BriefingChannelsPanel", () => {
     expect(await screen.findByText(/Telegram · Personal Bot/)).toBeTruthy();
 
     // Save a new Feishu channel
+    fireEvent.click(screen.getByRole("button", { name: "Add Channel" }));
     fireEvent.change(screen.getByLabelText("Channel Name"), {
       target: { value: "Team Group" },
     });
@@ -261,6 +272,7 @@ describe("BriefingChannelsPanel", () => {
   it("preserves unsaved draft credentials and editing state when saving fails", async () => {
     h.briefingSaveImChannels.mockRejectedValueOnce(new Error("Network down"));
     renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Add Channel" }));
 
     fireEvent.change(screen.getByLabelText("Channel Name"), {
       target: { value: "Ops Alert" },
@@ -294,6 +306,7 @@ describe("BriefingChannelsPanel", () => {
 
   it("validates required fields and URL protocol across platforms while allowing self-hosted LAN URLs", async () => {
     renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Add Channel" }));
 
     // Feishu: empty webhook URL blocked before saving
     fireEvent.click(screen.getByRole("button", { name: "Save Channel" }));
@@ -330,6 +343,7 @@ describe("BriefingChannelsPanel", () => {
 
     // Bark: missing deviceKey blocked, self-hosted localhost server allowed
     h.briefingSaveImChannels.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Add Channel" }));
     fireEvent.click(screen.getByRole("tab", { name: "Bark" }));
     fireEvent.click(screen.getByRole("button", { name: "Save Channel" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
@@ -397,6 +411,7 @@ describe("BriefingChannelsPanel", () => {
     await i18n.changeLanguage("ja");
     const { unmount } = renderPanel();
     expect(screen.getByText("ネイティブ通知チャネル")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "チャネルを追加" }));
     fireEvent.change(screen.getByLabelText("Webhook URL"), {
       target: { value: "https://open.feishu.cn/open-apis/bot/v2/hook/ja" },
     });
@@ -410,6 +425,7 @@ describe("BriefingChannelsPanel", () => {
     await i18n.changeLanguage("zh-CN");
     renderPanel();
     expect(screen.getByText("原生推送渠道")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "添加渠道" }));
     fireEvent.change(screen.getByLabelText("Webhook URL"), {
       target: { value: "https://open.feishu.cn/open-apis/bot/v2/hook/zh" },
     });

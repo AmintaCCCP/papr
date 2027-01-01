@@ -161,7 +161,7 @@ describe("Reader page-view overlay hiding and Podcast Chapters contract", () => 
     fireEvent.click(typoBtn as HTMLButtonElement);
 
     await waitFor(() => {
-      expect(container.querySelector(".reader-typo-pop")).not.toBeNull();
+      expect(document.querySelector(".reader-typo-pop")).not.toBeNull();
       expect(h.setPageViewVisible).toHaveBeenLastCalledWith(false);
     });
     expect(h.openPageView).toHaveBeenCalledTimes(1);
@@ -180,7 +180,7 @@ describe("Reader page-view overlay hiding and Podcast Chapters contract", () => 
     // Closing typography while ConfirmDialog is still mounted must NOT restore page-view yet.
     fireEvent.click(typoBtn as HTMLButtonElement);
     await waitFor(() => {
-      expect(container.querySelector(".reader-typo-pop")).toBeNull();
+      expect(document.querySelector(".reader-typo-pop")).toBeNull();
     });
     expect(h.setPageViewVisible).toHaveBeenLastCalledWith(false);
 

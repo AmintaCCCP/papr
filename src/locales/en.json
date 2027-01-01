@@ -414,11 +414,7 @@
       "list_subscriptions": "Subscriptions",
       "search_highlights": "Search highlights"
     },
-    "sessionDeletedToast": "Chat session deleted",
-    "tabChat": "Chat",
-    "tabPrompts": "Prompts",
-    "fontSizeToggle": "Chat font size",
-    "collapseSidebar": "Collapse AI sidebar"
+    "sessionDeletedToast": "Chat session deleted"
   },
   "briefing": {
     "title": "AI Briefing",
@@ -1179,9 +1175,7 @@
       "minifluxPassHint": "Miniflux requires an application password — create one under Settings → API Keys in your Miniflux account.",
       "connecting": "Connecting…",
       "connect": "Connect",
-      "otherServices": "Other services",
       "statusUnavailable": "Unavailable",
-      "reasonOauth": "Requires OAuth developer credentials, not yet supported",
       "connected": "Connected",
       "disconnected": "Disconnected",
       "syncDone": "Sync complete · aligned the state of {{count}} articles",

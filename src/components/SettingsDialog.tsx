@@ -165,6 +165,7 @@ import {
   RULE_OPEN_ACTIONS,
   RULE_OPERATORS,
 } from "../types";
+import BrandLogo from "./BrandLogo";
 import ConfirmDialog from "./ConfirmDialog";
 import CustomFontPicker from "./CustomFontPicker";
 import DiagnosticExportSection from "./DiagnosticExportSection";
@@ -435,7 +436,7 @@ export default function SettingsDialog({
                 }
               }}
             />
-            {filter ? (
+            {filter && (
               <button
                 type="button"
                 className="settings-filter-clear"
@@ -447,10 +448,6 @@ export default function SettingsDialog({
               >
                 <Icon name="x" size={12} />
               </button>
-            ) : (
-              <span className="settings-filter-hint" aria-hidden="true">
-                /
-              </span>
             )}
           </div>
           <div
@@ -3114,8 +3111,14 @@ function SubscriptionsSection({
                 seed={f.id}
                 className="feed-avatar--sm"
               />
-              <span className="name">{f.title}</span>
-              <span className="url">{feedHost(f)}</span>
+              <div className="s-feed-info">
+                <span className="name" title={f.title}>
+                  {f.title}
+                </span>
+                <span className="url" title={feedHost(f)}>
+                  {feedHost(f)}
+                </span>
+              </div>
               <div className="actions">
                 {/* biome-ignore lint/a11y/noLabelWithoutControl: pre-existing accessibility pattern preserved during Biome adoption */}
                 <label
@@ -4878,21 +4881,6 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
-  const unavailable = [
-    {
-      name: "Feedly",
-      initial: "F",
-      color: "#2BB24C",
-      reason: t("settings.sync.reasonOauth"),
-    },
-    {
-      name: "Inoreader",
-      initial: "I",
-      color: "#1976D2",
-      reason: t("settings.sync.reasonOauth"),
-    },
-  ];
-
   return (
     <>
       <CloudSyncGroup onToast={onToast} />
@@ -4903,14 +4891,13 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
         {connected ? (
           <>
             <div className="s-service">
-              <div
-                className="logo"
-                style={{
-                  background:
-                    connectedProvider === "miniflux" ? "#1F7AEC" : "#4A4A4A",
-                }}
-              >
-                {connectedProvider === "miniflux" ? "M" : "⚡"}
+              <div className="logo logo--brand">
+                <BrandLogo
+                  brand={
+                    connectedProvider === "miniflux" ? "miniflux" : "freshrss"
+                  }
+                  size={40}
+                />
               </div>
               <div className="info">
                 <div className="title">{providerLabel(connectedProvider)}</div>
@@ -5023,26 +5010,6 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
           </>
         )}
       </div>
-
-      <div className="settings-group">
-        <h3 className="settings-group-title">
-          {t("settings.sync.otherServices")}
-        </h3>
-        {unavailable.map((s) => (
-          <div key={s.name} className="s-service s-service--muted">
-            <div className="logo" style={{ background: s.color }}>
-              {s.initial}
-            </div>
-            <div className="info">
-              <div className="title">{s.name}</div>
-              <div className="desc">{s.reason}</div>
-            </div>
-            <span className="status">
-              {t("settings.sync.statusUnavailable")}
-            </span>
-          </div>
-        ))}
-      </div>
     </>
   );
 }
@@ -5090,6 +5057,17 @@ const BUILTIN_FIELDS: Record<
 
 /** The icons offered in the picker grid. */
 const PICKER_ICONS: IconName[] = [
+  "cubox",
+  "readwise",
+  "instapaper",
+  "outline",
+  "readeck",
+  "zotero",
+  "obsidian",
+  "notion",
+  "siyuan",
+  "eagle",
+  "ankiconnect",
   "box",
   "book",
   "book-open",
@@ -5103,9 +5081,6 @@ const PICKER_ICONS: IconName[] = [
   "globe",
   "flask",
   "gem",
-  "notion",
-  "siyuan",
-  "eagle",
   "terminal",
   "layers",
   "sparkle",
@@ -5553,12 +5528,18 @@ function BuiltinCard({
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div
-          className="logo"
-          style={{ background: hasImage ? "var(--hover)" : meta.color }}
-        >
-          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={17} />
-        </div>
+        {cfg.icon ? (
+          <div
+            className="logo"
+            style={{ background: hasImage ? "var(--hover)" : meta.color }}
+          >
+            <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={18} />
+          </div>
+        ) : (
+          <div className="logo logo--brand">
+            <BrandLogo brand={idKey} size={40} />
+          </div>
+        )}
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
           <div className="desc">{t(meta.descKey)}</div>
@@ -6614,18 +6595,8 @@ function ParsersSection({
         ))}
         <div className="integ-card">
           <div className="s-service">
-            <div className="logo" style={{ background: "#F1471D" }}>
-              <span
-                style={{
-                  color: "var(--on-accent)",
-                  fontWeight: 700,
-                  fontSize: 15,
-                  lineHeight: 1,
-                }}
-                aria-hidden="true"
-              >
-                R
-              </span>
+            <div className="logo logo--brand">
+              <BrandLogo brand="rsshub" size={40} />
             </div>
             <div className="info">
               <div className="title">{t("settings.rsshub.entryTitle")}</div>
@@ -6657,18 +6628,8 @@ function ParsersSection({
         <p className="settings-group-desc">{t("settings.platformAuth.desc")}</p>
         <div className="integ-card">
           <div className="s-service">
-            <div className="logo" style={{ background: "var(--danger)" }}>
-              <span
-                style={{
-                  color: "var(--on-accent)",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  lineHeight: 1,
-                }}
-                aria-hidden="true"
-              >
-                YT
-              </span>
+            <div className="logo logo--brand">
+              <BrandLogo brand="youtube" size={40} />
             </div>
             <div className="info">
               <div className="title">
@@ -6834,18 +6795,8 @@ function ParserCard({
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div className="logo" style={{ background: meta.color }}>
-          <span
-            style={{
-              color: "var(--on-accent)",
-              fontWeight: 700,
-              fontSize: 15,
-              lineHeight: 1,
-            }}
-            aria-hidden="true"
-          >
-            {meta.glyph}
-          </span>
+        <div className="logo logo--brand">
+          <BrandLogo brand={idKey} size={40} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
@@ -8442,7 +8393,9 @@ function FiltersSection({
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>("all");
   const [actionFilter, setActionFilter] = useState<RuleActionFilter>("all");
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [importing, setImporting] = useState(false);
+  const filterPillsId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cloneSeqRef = useRef(0);
 
@@ -8570,6 +8523,8 @@ function FiltersSection({
     [searchQuery, statusFilter, actionFilter],
   );
   const filtersActive = hasActiveRuleFilters(filterCriteria);
+  const activePillFilterCount =
+    (statusFilter !== "all" ? 1 : 0) + (actionFilter !== "all" ? 1 : 0);
   const filteredList = useMemo(
     () =>
       filterRules(list, filterCriteria, {
@@ -8799,6 +8754,26 @@ function FiltersSection({
                 </button>
               )}
             </div>
+            <button
+              type="button"
+              className={`rules-filter-toggle${filtersExpanded || activePillFilterCount > 0 ? " is-active" : ""}`}
+              aria-expanded={filtersExpanded}
+              aria-controls={filterPillsId}
+              onClick={() => setFiltersExpanded((prev) => !prev)}
+            >
+              <Icon name="filter" size={12} />
+              <span>{copy.toggleFilters}</span>
+              {activePillFilterCount > 0 && (
+                <span className="rules-filter-badge">
+                  {activePillFilterCount}
+                </span>
+              )}
+              <Icon
+                name="chevron-down"
+                size={11}
+                className={`rules-filter-chevron${filtersExpanded ? " is-open" : ""}`}
+              />
+            </button>
             <div className="rules-toolbar-meta">
               <span>{copy.matchCount(filteredList.length, list.length)}</span>
               {filtersActive && (
@@ -8813,44 +8788,46 @@ function FiltersSection({
             </div>
           </div>
 
-          <div className="rules-pills-rows">
-            {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
-            <div
-              className="rules-pill-group"
-              role="group"
-              aria-label={copy.statusGroupAria}
-            >
-              {statusPills.map((pill) => (
-                <button
-                  key={pill.value}
-                  type="button"
-                  className={`rules-pill ${statusFilter === pill.value ? "is-active" : ""}`}
-                  aria-pressed={statusFilter === pill.value}
-                  onClick={() => setStatusFilter(pill.value)}
-                >
-                  {pill.label}
-                </button>
-              ))}
+          {filtersExpanded && (
+            <div id={filterPillsId} className="rules-pills-rows">
+              {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
+              <div
+                className="rules-pill-group"
+                role="group"
+                aria-label={copy.statusGroupAria}
+              >
+                {statusPills.map((pill) => (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    className={`rules-pill ${statusFilter === pill.value ? "is-active" : ""}`}
+                    aria-pressed={statusFilter === pill.value}
+                    onClick={() => setStatusFilter(pill.value)}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+              {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
+              <div
+                className="rules-pill-group"
+                role="group"
+                aria-label={copy.actionGroupAria}
+              >
+                {actionPills.map((pill) => (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    className={`rules-pill ${actionFilter === pill.value ? "is-active" : ""}`}
+                    aria-pressed={actionFilter === pill.value}
+                    onClick={() => setActionFilter(pill.value)}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
             </div>
-            {/* biome-ignore lint/a11y/useSemanticElements: compact pill filter group */}
-            <div
-              className="rules-pill-group"
-              role="group"
-              aria-label={copy.actionGroupAria}
-            >
-              {actionPills.map((pill) => (
-                <button
-                  key={pill.value}
-                  type="button"
-                  className={`rules-pill ${actionFilter === pill.value ? "is-active" : ""}`}
-                  aria-pressed={actionFilter === pill.value}
-                  onClick={() => setActionFilter(pill.value)}
-                >
-                  {pill.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
         </div>
       )}
 

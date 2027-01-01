@@ -96,14 +96,14 @@ function getCopy(locale: BriefingLocale) {
       testing: "测试中…",
       saveChannel: "保存渠道",
       saving: "保存中…",
+      cancel: "取消",
       edit: "编辑",
       deleteLabel: "删除渠道",
       enableLabel: "启用渠道",
       disableLabel: "停用渠道",
       savedToast: "推送渠道已保存",
       deletedToast: "推送渠道已删除",
-      emptyList:
-        "尚未保存原生推送渠道，填写上方表单并点击「保存渠道」即可添加。",
+      emptyList: "尚未保存原生推送渠道，点击右上角「添加渠道」即可配置。",
       testOkPrefix: "测试成功：",
       testOkSuffix: "已收到测试简报",
       testFailPrefix: "测试失败：",
@@ -141,6 +141,7 @@ function getCopy(locale: BriefingLocale) {
       testing: "テスト中…",
       saveChannel: "チャネルを保存",
       saving: "保存中…",
+      cancel: "キャンセル",
       edit: "編集",
       deleteLabel: "チャネルを削除",
       enableLabel: "チャネルを有効化",
@@ -148,7 +149,7 @@ function getCopy(locale: BriefingLocale) {
       savedToast: "通知チャネルを保存しました",
       deletedToast: "通知チャネルを削除しました",
       emptyList:
-        "保存済みのネイティブ通知チャネルはまだありません。上のフォームを入力して「チャネルを保存」をクリックしてください。",
+        "保存済みのネイティブ通知チャネルはまだありません。「チャネルを追加」をクリックして設定してください。",
       testOkPrefix: "テスト成功: ",
       testOkSuffix: "がテストブリーフィングを受信しました",
       testFailPrefix: "テスト失敗: ",
@@ -186,6 +187,7 @@ function getCopy(locale: BriefingLocale) {
     testing: "Testing…",
     saveChannel: "Save Channel",
     saving: "Saving…",
+    cancel: "Cancel",
     edit: "Edit",
     deleteLabel: "Delete channel",
     enableLabel: "Enable channel",
@@ -193,7 +195,7 @@ function getCopy(locale: BriefingLocale) {
     savedToast: "Push channel saved",
     deletedToast: "Push channel deleted",
     emptyList:
-      "No native push channels saved yet. Configure the form above and click Save Channel.",
+      "No native push channels saved yet. Click Add Channel to configure one.",
     testOkPrefix: "Test succeeded: ",
     testOkSuffix: "received test briefing",
     testFailPrefix: "Test failed: ",
@@ -328,6 +330,7 @@ export default function BriefingChannelsPanel() {
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | "draft" | null>(null);
   const [diagnostic, setDiagnostic] = useState<DiagnosticState | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -366,6 +369,13 @@ export default function BriefingChannelsPanel() {
     setDiagnostic(null);
     setFieldErrors({});
     setDraft(createDraftChannel(draft.kind, locale));
+    setFormOpen(true);
+  };
+
+  const closeForm = () => {
+    setFormOpen(false);
+    setEditingExistingId(null);
+    setFieldErrors({});
   };
 
   const editChannel = (ch: BriefingImChannel) => {
@@ -373,6 +383,7 @@ export default function BriefingChannelsPanel() {
     setDiagnostic(null);
     setFieldErrors({});
     setDraft({ ...ch });
+    setFormOpen(true);
   };
 
   const persistChannels = async (
@@ -414,6 +425,7 @@ export default function BriefingChannelsPanel() {
     const ok = await persistChannels(nextList, copy.savedToast);
     if (ok) {
       setEditingExistingId(null);
+      setFormOpen(false);
       setDraft(createDraftChannel(normalized.kind, locale));
     }
   };
@@ -527,361 +539,395 @@ export default function BriefingChannelsPanel() {
           <h3 className="briefing-im-title">{copy.title}</h3>
           <div className="briefing-im-sub">{copy.subtitle}</div>
         </div>
-        <button type="button" className="s-btn" onClick={startNewChannel}>
+        <button
+          type="button"
+          className="s-btn"
+          aria-expanded={formOpen}
+          onClick={startNewChannel}
+        >
           <Icon name="plus" size={13} />
           {copy.addChannel}
         </button>
       </div>
 
-      {/* 6-platform segmented selector */}
-      <div
-        className="briefing-im-tabs"
-        role="tablist"
-        aria-label={copy.platformsAriaLabel}
-      >
-        {IM_CHANNEL_KINDS.map((kind) => {
-          const active = draft.kind === kind;
-          return (
-            <button
-              key={kind}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              className={`briefing-im-tab ${active ? "active" : ""}`}
-              onClick={() => selectPlatform(kind)}
-            >
-              {imPlatformLabel(kind, locale)}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Platform-specific draft form */}
-      <div className="briefing-im-form">
-        <div className="briefing-im-grid">
-          <label className="briefing-im-field" htmlFor={fieldId("name")}>
-            <span>{copy.channelName}</span>
-            <input
-              id={fieldId("name")}
-              className="s-text-input"
-              type="text"
-              value={draft.name}
-              onChange={(e) =>
-                setDraft((p) => ({ ...p, name: e.target.value }))
-              }
-              placeholder={copy.channelNamePlaceholder}
-            />
-          </label>
-
-          {draft.kind === "telegram" && (
-            <>
-              <label className="briefing-im-field" htmlFor={fieldId("chatId")}>
-                <span>{copy.chatId}</span>
-                <input
-                  id={fieldId("chatId")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="text"
-                  value={draft.chatId}
-                  aria-invalid={Boolean(fieldErrors.chatId)}
-                  aria-describedby={
-                    fieldErrors.chatId ? fieldId("chatId-error") : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("chatId");
-                    setDraft((p) => ({ ...p, chatId: e.target.value }));
-                  }}
-                  placeholder="-1001234567890"
-                />
-                {renderFieldError("chatId")}
-              </label>
-              <label
-                className="briefing-im-field full"
-                htmlFor={fieldId("botToken")}
-              >
-                <span>{copy.botToken}</span>
-                <input
-                  id={fieldId("botToken")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="password"
-                  value={draft.botToken}
-                  aria-invalid={Boolean(fieldErrors.botToken)}
-                  aria-describedby={
-                    fieldErrors.botToken ? fieldId("botToken-error") : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("botToken");
-                    setDraft((p) => ({ ...p, botToken: e.target.value }));
-                  }}
-                  placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
-                />
-                {renderFieldError("botToken")}
-              </label>
-              <label
-                className="briefing-im-field"
-                htmlFor={fieldId("apiBaseUrl")}
-              >
-                <span>{copy.apiBaseOptional}</span>
-                <input
-                  id={fieldId("apiBaseUrl")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="url"
-                  value={draft.apiBaseUrl}
-                  aria-invalid={Boolean(fieldErrors.apiBaseUrl)}
-                  aria-describedby={
-                    fieldErrors.apiBaseUrl
-                      ? fieldId("apiBaseUrl-error")
-                      : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("apiBaseUrl");
-                    setDraft((p) => ({ ...p, apiBaseUrl: e.target.value }));
-                  }}
-                  placeholder="https://api.telegram.org"
-                />
-                {renderFieldError("apiBaseUrl")}
-              </label>
-              <label
-                className="briefing-im-field"
-                htmlFor={fieldId("parseMode")}
-              >
-                <span>{copy.parseMode}</span>
-                <select
-                  id={fieldId("parseMode")}
-                  className="s-select"
-                  value={draft.parseMode}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, parseMode: e.target.value }))
-                  }
+      {formOpen && (
+        <>
+          {/* 6-platform segmented selector */}
+          <div
+            className="briefing-im-tabs"
+            role="tablist"
+            aria-label={copy.platformsAriaLabel}
+          >
+            {IM_CHANNEL_KINDS.map((kind) => {
+              const active = draft.kind === kind;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`briefing-im-tab ${active ? "active" : ""}`}
+                  onClick={() => selectPlatform(kind)}
                 >
-                  <option value="">{copy.parseModePlain}</option>
-                  <option value="Markdown">Markdown</option>
-                  <option value="MarkdownV2">MarkdownV2</option>
-                  <option value="HTML">HTML</option>
-                </select>
-              </label>
-            </>
-          )}
+                  {imPlatformLabel(kind, locale)}
+                </button>
+              );
+            })}
+          </div>
 
-          {(draft.kind === "feishu" || draft.kind === "dingtalk") && (
-            <>
-              <label className="briefing-im-field" htmlFor={fieldId("secret")}>
-                <span>{copy.secretOptional}</span>
+          {/* Platform-specific draft form */}
+          <div className="briefing-im-form">
+            <div className="briefing-im-grid">
+              <label className="briefing-im-field" htmlFor={fieldId("name")}>
+                <span>{copy.channelName}</span>
                 <input
-                  id={fieldId("secret")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="password"
-                  value={draft.secret}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, secret: e.target.value }))
-                  }
-                  placeholder={copy.secretOptional}
-                />
-              </label>
-              <label
-                className="briefing-im-field full"
-                htmlFor={fieldId("webhookUrl")}
-              >
-                <span>{copy.webhookUrl}</span>
-                <input
-                  id={fieldId("webhookUrl")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="url"
-                  value={draft.webhookUrl}
-                  aria-invalid={Boolean(fieldErrors.webhookUrl)}
-                  aria-describedby={
-                    fieldErrors.webhookUrl
-                      ? fieldId("webhookUrl-error")
-                      : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("webhookUrl");
-                    setDraft((p) => ({ ...p, webhookUrl: e.target.value }));
-                  }}
-                  placeholder={
-                    draft.kind === "feishu"
-                      ? "https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                      : "https://oapi.dingtalk.com/robot/send?access_token=..."
-                  }
-                />
-                {renderFieldError("webhookUrl")}
-              </label>
-            </>
-          )}
-
-          {(draft.kind === "discord" || draft.kind === "slack") && (
-            <label
-              className="briefing-im-field full"
-              htmlFor={fieldId("webhookUrl")}
-            >
-              <span>
-                {draft.kind === "slack"
-                  ? copy.slackWebhookUrl
-                  : copy.webhookUrl}
-              </span>
-              <input
-                id={fieldId("webhookUrl")}
-                className="s-text-input briefing-im-input-mono"
-                type="url"
-                value={draft.webhookUrl}
-                aria-invalid={Boolean(fieldErrors.webhookUrl)}
-                aria-describedby={
-                  fieldErrors.webhookUrl
-                    ? fieldId("webhookUrl-error")
-                    : undefined
-                }
-                onChange={(e) => {
-                  clearFieldError("webhookUrl");
-                  setDraft((p) => ({ ...p, webhookUrl: e.target.value }));
-                }}
-                placeholder={
-                  draft.kind === "discord"
-                    ? "https://discord.com/api/webhooks/..."
-                    : "https://hooks.slack.com/services/..."
-                }
-              />
-              {renderFieldError("webhookUrl")}
-            </label>
-          )}
-
-          {draft.kind === "bark" && (
-            <>
-              <label
-                className="briefing-im-field"
-                htmlFor={fieldId("barkDeviceKey")}
-              >
-                <span>{copy.barkDeviceKey}</span>
-                <input
-                  id={fieldId("barkDeviceKey")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="password"
-                  value={draft.barkDeviceKey}
-                  aria-invalid={Boolean(fieldErrors.barkDeviceKey)}
-                  aria-describedby={
-                    fieldErrors.barkDeviceKey
-                      ? fieldId("barkDeviceKey-error")
-                      : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("barkDeviceKey");
-                    setDraft((p) => ({ ...p, barkDeviceKey: e.target.value }));
-                  }}
-                  placeholder="your-bark-device-key"
-                />
-                {renderFieldError("barkDeviceKey")}
-              </label>
-              <label
-                className="briefing-im-field full"
-                htmlFor={fieldId("barkServerUrl")}
-              >
-                <span>{copy.barkServerUrl}</span>
-                <input
-                  id={fieldId("barkServerUrl")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="url"
-                  value={draft.barkServerUrl}
-                  aria-invalid={Boolean(fieldErrors.barkServerUrl)}
-                  aria-describedby={
-                    fieldErrors.barkServerUrl
-                      ? fieldId("barkServerUrl-error")
-                      : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("barkServerUrl");
-                    setDraft((p) => ({ ...p, barkServerUrl: e.target.value }));
-                  }}
-                  placeholder="https://api.day.app"
-                />
-                {renderFieldError("barkServerUrl")}
-              </label>
-              <label
-                className="briefing-im-field"
-                htmlFor={fieldId("barkGroup")}
-              >
-                <span>{copy.barkGroupOptional}</span>
-                <input
-                  id={fieldId("barkGroup")}
+                  id={fieldId("name")}
                   className="s-text-input"
                   type="text"
-                  value={draft.barkGroup}
+                  value={draft.name}
                   onChange={(e) =>
-                    setDraft((p) => ({ ...p, barkGroup: e.target.value }))
+                    setDraft((p) => ({ ...p, name: e.target.value }))
                   }
-                  placeholder="Papr"
+                  placeholder={copy.channelNamePlaceholder}
                 />
               </label>
-              <label
-                className="briefing-im-field"
-                htmlFor={fieldId("barkIcon")}
-              >
-                <span>{copy.barkIconOptional}</span>
-                <input
-                  id={fieldId("barkIcon")}
-                  className="s-text-input briefing-im-input-mono"
-                  type="url"
-                  value={draft.barkIcon}
-                  aria-invalid={Boolean(fieldErrors.barkIcon)}
-                  aria-describedby={
-                    fieldErrors.barkIcon ? fieldId("barkIcon-error") : undefined
-                  }
-                  onChange={(e) => {
-                    clearFieldError("barkIcon");
-                    setDraft((p) => ({ ...p, barkIcon: e.target.value }));
-                  }}
-                  placeholder="https://example.com/icon.png"
-                />
-                {renderFieldError("barkIcon")}
-              </label>
-            </>
-          )}
-        </div>
 
-        <div className="briefing-im-form-footer">
-          {draft.kind === "feishu" && (
-            <label className="briefing-im-check" htmlFor={fieldId("useCard")}>
-              <input
-                id={fieldId("useCard")}
-                type="checkbox"
-                checked={draft.useCard}
-                onChange={(e) =>
-                  setDraft((p) => ({ ...p, useCard: e.target.checked }))
-                }
-              />
-              <span>{copy.useCard}</span>
-            </label>
-          )}
-          {draft.kind === "discord" && (
-            <label className="briefing-im-check" htmlFor={fieldId("useEmbed")}>
-              <input
-                id={fieldId("useEmbed")}
-                type="checkbox"
-                checked={draft.useEmbed}
-                onChange={(e) =>
-                  setDraft((p) => ({ ...p, useEmbed: e.target.checked }))
-                }
-              />
-              <span>{copy.useEmbed}</span>
-            </label>
-          )}
-          <div className="briefing-im-actions">
-            <button
-              type="button"
-              className="s-btn"
-              disabled={testingId !== null}
-              onClick={() => void runTest(draft, "draft")}
-            >
-              {testingId === "draft" ? copy.testing : copy.testSend}
-            </button>
-            <button
-              type="button"
-              className="s-btn primary"
-              disabled={saving}
-              onClick={() => void handleSaveDraft()}
-            >
-              {saving ? copy.saving : copy.saveChannel}
-            </button>
+              {draft.kind === "telegram" && (
+                <>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("chatId")}
+                  >
+                    <span>{copy.chatId}</span>
+                    <input
+                      id={fieldId("chatId")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="text"
+                      value={draft.chatId}
+                      aria-invalid={Boolean(fieldErrors.chatId)}
+                      aria-describedby={
+                        fieldErrors.chatId ? fieldId("chatId-error") : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("chatId");
+                        setDraft((p) => ({ ...p, chatId: e.target.value }));
+                      }}
+                      placeholder="-1001234567890"
+                    />
+                    {renderFieldError("chatId")}
+                  </label>
+                  <label
+                    className="briefing-im-field full"
+                    htmlFor={fieldId("botToken")}
+                  >
+                    <span>{copy.botToken}</span>
+                    <input
+                      id={fieldId("botToken")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="password"
+                      value={draft.botToken}
+                      aria-invalid={Boolean(fieldErrors.botToken)}
+                      aria-describedby={
+                        fieldErrors.botToken
+                          ? fieldId("botToken-error")
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("botToken");
+                        setDraft((p) => ({ ...p, botToken: e.target.value }));
+                      }}
+                      placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+                    />
+                    {renderFieldError("botToken")}
+                  </label>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("apiBaseUrl")}
+                  >
+                    <span>{copy.apiBaseOptional}</span>
+                    <input
+                      id={fieldId("apiBaseUrl")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="url"
+                      value={draft.apiBaseUrl}
+                      aria-invalid={Boolean(fieldErrors.apiBaseUrl)}
+                      aria-describedby={
+                        fieldErrors.apiBaseUrl
+                          ? fieldId("apiBaseUrl-error")
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("apiBaseUrl");
+                        setDraft((p) => ({ ...p, apiBaseUrl: e.target.value }));
+                      }}
+                      placeholder="https://api.telegram.org"
+                    />
+                    {renderFieldError("apiBaseUrl")}
+                  </label>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("parseMode")}
+                  >
+                    <span>{copy.parseMode}</span>
+                    <select
+                      id={fieldId("parseMode")}
+                      className="s-select"
+                      value={draft.parseMode}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, parseMode: e.target.value }))
+                      }
+                    >
+                      <option value="">{copy.parseModePlain}</option>
+                      <option value="Markdown">Markdown</option>
+                      <option value="MarkdownV2">MarkdownV2</option>
+                      <option value="HTML">HTML</option>
+                    </select>
+                  </label>
+                </>
+              )}
+
+              {(draft.kind === "feishu" || draft.kind === "dingtalk") && (
+                <>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("secret")}
+                  >
+                    <span>{copy.secretOptional}</span>
+                    <input
+                      id={fieldId("secret")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="password"
+                      value={draft.secret}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, secret: e.target.value }))
+                      }
+                      placeholder={copy.secretOptional}
+                    />
+                  </label>
+                  <label
+                    className="briefing-im-field full"
+                    htmlFor={fieldId("webhookUrl")}
+                  >
+                    <span>{copy.webhookUrl}</span>
+                    <input
+                      id={fieldId("webhookUrl")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="url"
+                      value={draft.webhookUrl}
+                      aria-invalid={Boolean(fieldErrors.webhookUrl)}
+                      aria-describedby={
+                        fieldErrors.webhookUrl
+                          ? fieldId("webhookUrl-error")
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("webhookUrl");
+                        setDraft((p) => ({ ...p, webhookUrl: e.target.value }));
+                      }}
+                      placeholder={
+                        draft.kind === "feishu"
+                          ? "https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                          : "https://oapi.dingtalk.com/robot/send?access_token=..."
+                      }
+                    />
+                    {renderFieldError("webhookUrl")}
+                  </label>
+                </>
+              )}
+
+              {(draft.kind === "discord" || draft.kind === "slack") && (
+                <label
+                  className="briefing-im-field full"
+                  htmlFor={fieldId("webhookUrl")}
+                >
+                  <span>
+                    {draft.kind === "slack"
+                      ? copy.slackWebhookUrl
+                      : copy.webhookUrl}
+                  </span>
+                  <input
+                    id={fieldId("webhookUrl")}
+                    className="s-text-input briefing-im-input-mono"
+                    type="url"
+                    value={draft.webhookUrl}
+                    aria-invalid={Boolean(fieldErrors.webhookUrl)}
+                    aria-describedby={
+                      fieldErrors.webhookUrl
+                        ? fieldId("webhookUrl-error")
+                        : undefined
+                    }
+                    onChange={(e) => {
+                      clearFieldError("webhookUrl");
+                      setDraft((p) => ({ ...p, webhookUrl: e.target.value }));
+                    }}
+                    placeholder={
+                      draft.kind === "discord"
+                        ? "https://discord.com/api/webhooks/..."
+                        : "https://hooks.slack.com/services/..."
+                    }
+                  />
+                  {renderFieldError("webhookUrl")}
+                </label>
+              )}
+
+              {draft.kind === "bark" && (
+                <>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("barkDeviceKey")}
+                  >
+                    <span>{copy.barkDeviceKey}</span>
+                    <input
+                      id={fieldId("barkDeviceKey")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="password"
+                      value={draft.barkDeviceKey}
+                      aria-invalid={Boolean(fieldErrors.barkDeviceKey)}
+                      aria-describedby={
+                        fieldErrors.barkDeviceKey
+                          ? fieldId("barkDeviceKey-error")
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("barkDeviceKey");
+                        setDraft((p) => ({
+                          ...p,
+                          barkDeviceKey: e.target.value,
+                        }));
+                      }}
+                      placeholder="your-bark-device-key"
+                    />
+                    {renderFieldError("barkDeviceKey")}
+                  </label>
+                  <label
+                    className="briefing-im-field full"
+                    htmlFor={fieldId("barkServerUrl")}
+                  >
+                    <span>{copy.barkServerUrl}</span>
+                    <input
+                      id={fieldId("barkServerUrl")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="url"
+                      value={draft.barkServerUrl}
+                      aria-invalid={Boolean(fieldErrors.barkServerUrl)}
+                      aria-describedby={
+                        fieldErrors.barkServerUrl
+                          ? fieldId("barkServerUrl-error")
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("barkServerUrl");
+                        setDraft((p) => ({
+                          ...p,
+                          barkServerUrl: e.target.value,
+                        }));
+                      }}
+                      placeholder="https://api.day.app"
+                    />
+                    {renderFieldError("barkServerUrl")}
+                  </label>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("barkGroup")}
+                  >
+                    <span>{copy.barkGroupOptional}</span>
+                    <input
+                      id={fieldId("barkGroup")}
+                      className="s-text-input"
+                      type="text"
+                      value={draft.barkGroup}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, barkGroup: e.target.value }))
+                      }
+                      placeholder="Papr"
+                    />
+                  </label>
+                  <label
+                    className="briefing-im-field"
+                    htmlFor={fieldId("barkIcon")}
+                  >
+                    <span>{copy.barkIconOptional}</span>
+                    <input
+                      id={fieldId("barkIcon")}
+                      className="s-text-input briefing-im-input-mono"
+                      type="url"
+                      value={draft.barkIcon}
+                      aria-invalid={Boolean(fieldErrors.barkIcon)}
+                      aria-describedby={
+                        fieldErrors.barkIcon
+                          ? fieldId("barkIcon-error")
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        clearFieldError("barkIcon");
+                        setDraft((p) => ({ ...p, barkIcon: e.target.value }));
+                      }}
+                      placeholder="https://example.com/icon.png"
+                    />
+                    {renderFieldError("barkIcon")}
+                  </label>
+                </>
+              )}
+            </div>
+
+            <div className="briefing-im-form-footer">
+              {draft.kind === "feishu" && (
+                <label
+                  className="briefing-im-check"
+                  htmlFor={fieldId("useCard")}
+                >
+                  <input
+                    id={fieldId("useCard")}
+                    type="checkbox"
+                    checked={draft.useCard}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, useCard: e.target.checked }))
+                    }
+                  />
+                  <span>{copy.useCard}</span>
+                </label>
+              )}
+              {draft.kind === "discord" && (
+                <label
+                  className="briefing-im-check"
+                  htmlFor={fieldId("useEmbed")}
+                >
+                  <input
+                    id={fieldId("useEmbed")}
+                    type="checkbox"
+                    checked={draft.useEmbed}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, useEmbed: e.target.checked }))
+                    }
+                  />
+                  <span>{copy.useEmbed}</span>
+                </label>
+              )}
+              <div className="briefing-im-actions">
+                <button type="button" className="s-btn" onClick={closeForm}>
+                  {copy.cancel}
+                </button>
+                <button
+                  type="button"
+                  className="s-btn"
+                  disabled={testingId !== null}
+                  onClick={() => void runTest(draft, "draft")}
+                >
+                  {testingId === "draft" ? copy.testing : copy.testSend}
+                </button>
+                <button
+                  type="button"
+                  className="s-btn primary"
+                  disabled={saving}
+                  onClick={() => void handleSaveDraft()}
+                >
+                  {saving ? copy.saving : copy.saveChannel}
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
+        </>
+      )}
 
       {/* Inline diagnostic banner */}
       {diagnostic && (

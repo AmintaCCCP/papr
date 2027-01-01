@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
@@ -1609,7 +1610,7 @@ function Sidebar({
                   title={t("topics.createNew")}
                   aria-label={t("topics.createNew")}
                 >
-                  <Icon name="tag" size={12} />
+                  <Icon name="plus" size={12} />
                 </button>
               </span>
             </div>
@@ -2150,22 +2151,6 @@ function Sidebar({
         <div style={{ height: 30 }} />
       </div>
 
-      <div className="sb-ai-bar">
-        <button
-          type="button"
-          className={`sb-ai-toggle ${aiChatOpen ? "active" : ""}`}
-          aria-pressed={aiChatOpen}
-          onClick={() => setAiChatOpen(!aiChatOpen)}
-          title={`${t("ai.title")} (${modCombo("J")})`}
-        >
-          <span className="sb-ai-icon">
-            <Icon name="chat" size={14} />
-          </span>
-          <span className="sb-ai-label">{t("ai.title")}</span>
-          <kbd className="sb-ai-kbd">{modCombo("J")}</kbd>
-        </button>
-      </div>
-
       <div className="sb-footer">
         <button
           type="button"
@@ -2180,6 +2165,16 @@ function Sidebar({
         <div className="spacer" />
         <button
           type="button"
+          className={`sb-ai-toggle ${aiChatOpen ? "active" : ""}`}
+          aria-pressed={aiChatOpen}
+          onClick={() => setAiChatOpen(!aiChatOpen)}
+          title={`${t("ai.title")} (${modCombo("J")})`}
+          aria-label={t("ai.title")}
+        >
+          <Icon name="sparkle" size={14} />
+        </button>
+        <button
+          type="button"
           title={t("sidebar.settings")}
           aria-label={t("sidebar.settings")}
           onClick={() => onOpenSettings()}
@@ -2188,153 +2183,157 @@ function Sidebar({
         </button>
       </div>
 
-      {feedsMenuOpen && (
-        <div
-          ref={feedsMenuPopRef}
-          className="toolbar-menu-pop sb-feeds-menu"
-          data-papr-overlay="menu"
-          role="menu"
-          aria-label={t("sidebar.feedsMenu")}
-          style={{
-            left: feedsMenuPos.left,
-            top: feedsMenuPos.top,
-          }}
-          onKeyDown={onFeedsMenuKeyDown}
-        >
-          {onOpenFeedHealth && (
+      {feedsMenuOpen &&
+        createPortal(
+          <div
+            ref={feedsMenuPopRef}
+            className="toolbar-menu-pop sb-feeds-menu"
+            data-papr-overlay="menu"
+            role="menu"
+            aria-label={t("sidebar.feedsMenu")}
+            style={{
+              left: feedsMenuPos.left,
+              top: feedsMenuPos.top,
+            }}
+            onKeyDown={onFeedsMenuKeyDown}
+          >
+            {onOpenFeedHealth && (
+              <button
+                type="button"
+                role="menuitem"
+                className="toolbar-menu-item"
+                onClick={() => {
+                  setFeedsMenuOpen(false);
+                  onOpenFeedHealth();
+                }}
+              >
+                <Icon name="alert" size={13} />
+                <span className="toolbar-menu-label">
+                  {t("feedHealth.title")}
+                </span>
+                {unhealthyCount > 0 && (
+                  <span className="toolbar-menu-badge is-warn">
+                    {unhealthyCount}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
-              role="menuitem"
-              className="toolbar-menu-item"
+              role="menuitemcheckbox"
+              aria-checked={filterOpen || isFeedFilterActive}
+              data-testid="sb-quick-filter-toggle"
+              className={`toolbar-menu-item${filterOpen || isFeedFilterActive ? " is-active" : ""}`}
               onClick={() => {
                 setFeedsMenuOpen(false);
-                onOpenFeedHealth();
+                toggleFilterOpen();
               }}
             >
-              <Icon name="alert" size={13} />
+              <Icon name="search" size={13} />
               <span className="toolbar-menu-label">
-                {t("feedHealth.title")}
+                {filterCopy.toggleFilterTooltip}
               </span>
-              {unhealthyCount > 0 && (
-                <span className="toolbar-menu-badge is-warn">
-                  {unhealthyCount}
+              {(filterOpen || isFeedFilterActive) && (
+                <span className="toolbar-menu-check" aria-hidden="true">
+                  <Icon name="check" size={12} />
                 </span>
               )}
             </button>
-          )}
-          <button
-            type="button"
-            role="menuitemcheckbox"
-            aria-checked={filterOpen || isFeedFilterActive}
-            data-testid="sb-quick-filter-toggle"
-            className={`toolbar-menu-item${filterOpen || isFeedFilterActive ? " is-active" : ""}`}
-            onClick={() => {
-              setFeedsMenuOpen(false);
-              toggleFilterOpen();
-            }}
-          >
-            <Icon name="search" size={13} />
-            <span className="toolbar-menu-label">
-              {filterCopy.toggleFilterTooltip}
-            </span>
-            {(filterOpen || isFeedFilterActive) && (
-              <span className="toolbar-menu-check" aria-hidden="true">
-                <Icon name="check" size={12} />
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={unreadOnly}
+              className={`toolbar-menu-item${unreadOnly ? " is-active" : ""}`}
+              onClick={() => {
+                setPref({ sidebarUnreadOnly: !unreadOnly });
+              }}
+            >
+              <Icon name={unreadOnly ? "eye-off" : "eye"} size={13} />
+              <span className="toolbar-menu-label">
+                {t("sidebar.unreadOnly")}
               </span>
+              {unreadOnly && (
+                <span className="toolbar-menu-check" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+              )}
+            </button>
+            {allFolders.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="sb-toggle-all-folders"
+                disabled={isFeedFilterActive}
+                className="toolbar-menu-item"
+                title={
+                  isFeedFilterActive
+                    ? filterCopy.filterAutoExpandHint
+                    : undefined
+                }
+                onClick={() => {
+                  setFeedsMenuOpen(false);
+                  toggleAllGroups();
+                }}
+              >
+                <Icon
+                  name={
+                    !isFeedFilterActive && allGroupsCollapsed
+                      ? "chevron-down"
+                      : "chevron-right"
+                  }
+                  size={13}
+                />
+                <span className="toolbar-menu-label">
+                  {!isFeedFilterActive && allGroupsCollapsed
+                    ? filterCopy.expandAllTooltip
+                    : filterCopy.collapseAllTooltip}
+                </span>
+              </button>
             )}
-          </button>
-          <button
-            type="button"
-            role="menuitemcheckbox"
-            aria-checked={unreadOnly}
-            className={`toolbar-menu-item${unreadOnly ? " is-active" : ""}`}
-            onClick={() => {
-              setPref({ sidebarUnreadOnly: !unreadOnly });
-            }}
-          >
-            <Icon name={unreadOnly ? "eye-off" : "eye"} size={13} />
-            <span className="toolbar-menu-label">
-              {t("sidebar.unreadOnly")}
-            </span>
-            {unreadOnly && (
-              <span className="toolbar-menu-check" aria-hidden="true">
-                <Icon name="check" size={12} />
-              </span>
-            )}
-          </button>
-          {allFolders.length > 0 && (
+            <hr className="toolbar-menu-sep" />
             <button
               type="button"
               role="menuitem"
-              data-testid="sb-toggle-all-folders"
-              disabled={isFeedFilterActive}
               className="toolbar-menu-item"
-              title={
-                isFeedFilterActive ? filterCopy.filterAutoExpandHint : undefined
-              }
               onClick={() => {
                 setFeedsMenuOpen(false);
-                toggleAllGroups();
+                createFolder();
               }}
             >
-              <Icon
-                name={
-                  !isFeedFilterActive && allGroupsCollapsed
-                    ? "chevron-down"
-                    : "chevron-right"
-                }
-                size={13}
-              />
+              <Icon name="folder" size={13} />
               <span className="toolbar-menu-label">
-                {!isFeedFilterActive && allGroupsCollapsed
-                  ? filterCopy.expandAllTooltip
-                  : filterCopy.collapseAllTooltip}
+                {t("app.newFolderTitle")}
               </span>
             </button>
-          )}
-          <hr className="toolbar-menu-sep" />
-          <button
-            type="button"
-            role="menuitem"
-            className="toolbar-menu-item"
-            onClick={() => {
-              setFeedsMenuOpen(false);
-              createFolder();
-            }}
-          >
-            <Icon name="folder" size={13} />
-            <span className="toolbar-menu-label">
-              {t("app.newFolderTitle")}
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="toolbar-menu-item"
-            onClick={() => {
-              setFeedsMenuOpen(false);
-              onAddFeed();
-            }}
-          >
-            <Icon name="plus" size={13} />
-            <span className="toolbar-menu-label">{t("sidebar.addFeed")}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="toolbar-menu-item"
-            onClick={() => {
-              setFeedsMenuOpen(false);
-              void handleExportOpml();
-            }}
-          >
-            <Icon name="download" size={13} />
-            <span className="toolbar-menu-label">
-              {t("sidebar.exportOpml")}
-            </span>
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              role="menuitem"
+              className="toolbar-menu-item"
+              onClick={() => {
+                setFeedsMenuOpen(false);
+                onAddFeed();
+              }}
+            >
+              <Icon name="plus" size={13} />
+              <span className="toolbar-menu-label">{t("sidebar.addFeed")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="toolbar-menu-item"
+              onClick={() => {
+                setFeedsMenuOpen(false);
+                void handleExportOpml();
+              }}
+            >
+              <Icon name="download" size={13} />
+              <span className="toolbar-menu-label">
+                {t("sidebar.exportOpml")}
+              </span>
+            </button>
+          </div>,
+          document.body,
+        )}
 
       {menu && (
         <ContextMenu

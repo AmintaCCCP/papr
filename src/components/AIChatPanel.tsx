@@ -225,26 +225,6 @@ function AIChatPanel({
   const [loadingSession, setLoadingSession] = useState(false);
   const [failed, setFailed] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [chatFontSize, setChatFontSize] = useState<"sm" | "md" | "lg">(() => {
-    try {
-      const saved = window.localStorage.getItem("papr.aiChatFontSize");
-      if (saved === "sm" || saved === "md" || saved === "lg") return saved;
-    } catch {
-      // Ignore storage failures in restricted contexts.
-    }
-    return "md";
-  });
-  const cycleChatFontSize = () => {
-    setChatFontSize((cur) => {
-      const next = cur === "sm" ? "md" : cur === "md" ? "lg" : "sm";
-      try {
-        window.localStorage.setItem("papr.aiChatFontSize", next);
-      } catch {
-        // Ignore storage failures.
-      }
-      return next;
-    });
-  };
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFilter, setPickerFilter] = useState("");
   const [customPrompts, setCustomPrompts] = useState<AiQuickPrompt[]>(() =>
@@ -1263,7 +1243,6 @@ function AIChatPanel({
   return (
     <aside
       className="ai-chat ai-chat--docked open"
-      data-font-size={chatFontSize}
       // biome-ignore lint/a11y/noRedundantRoles: pre-existing accessibility pattern preserved during Biome adoption
       role="complementary"
       aria-label={t("ai.title")}
@@ -1281,36 +1260,10 @@ function AIChatPanel({
       </div>
 
       <div className="ai-head">
-        <div className="ai-head-tabs" role="tablist" aria-label={t("ai.title")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!promptsOpen}
-            title={t("ai.tabChat")}
-            aria-label={t("ai.tabChat")}
-            className={`ai-head-tab${!promptsOpen ? " on" : ""}`}
-            onClick={() => setPromptsOpen(false)}
-          >
-            <Icon name="sparkle" size={13} />
-            <span>{t("ai.tabChat")}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={promptsOpen}
-            title={t("ai.tabPrompts")}
-            aria-label={t("ai.tabPrompts")}
-            className={`ai-head-tab${promptsOpen ? " on" : ""}`}
-            onClick={() => {
-              setPromptsOpen(true);
-              setHistoryOpen(false);
-              setPickerOpen(false);
-            }}
-          >
-            <Icon name="book" size={13} />
-            <span>{t("ai.tabPrompts")}</span>
-          </button>
-        </div>
+        <span className="accent-ico">
+          <Icon name="sparkle" size={15} />
+        </span>
+        <h3>{t("ai.title")}</h3>
         <div className="ai-head-actions">
           {!empty && (
             <>
@@ -1339,10 +1292,7 @@ function AIChatPanel({
           <button
             type="button"
             className={`tb-btn ${historyOpen ? "on" : ""}`}
-            onClick={() => {
-              setHistoryOpen((v) => !v);
-              setPromptsOpen(false);
-            }}
+            onClick={() => setHistoryOpen((v) => !v)}
             title={t("ai.history")}
             aria-label={t("ai.history")}
           >
@@ -1359,20 +1309,10 @@ function AIChatPanel({
           </button>
           <button
             type="button"
-            className={`tb-btn tb-aa${chatFontSize !== "md" ? " on" : ""}`}
-            data-testid="ai-font-size-btn"
-            onClick={cycleChatFontSize}
-            title={t("ai.fontSizeToggle")}
-            aria-label={t("ai.fontSizeToggle")}
-          >
-            Aa
-          </button>
-          <button
-            type="button"
             className="tb-btn close"
             onClick={onClose}
-            title={t("ai.collapseSidebar")}
-            aria-label={t("ai.collapseSidebar")}
+            title={t("common.close")}
+            aria-label={t("common.close")}
           >
             <Icon name="x" size={14} />
           </button>
@@ -2050,7 +1990,7 @@ function AIChatPanel({
               ? `${slashListId}-option-${activeSlashIdx}`
               : undefined
           }
-          rows={2}
+          rows={1}
           onChange={(e) => {
             setDraft(e.target.value);
             setSlashDismissed(false);

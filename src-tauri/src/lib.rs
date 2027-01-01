@@ -281,6 +281,17 @@ pub fn run() {
             // instead of terminating the app so background refreshes stay alive.
             #[cfg(desktop)]
             if let Some(main_win) = app.get_webview_window("main") {
+                // On Windows/Linux, keep native OS window decorations and
+                // minimize/maximize/close buttons enabled so persisted window
+                // state can never leave the main window frameless.
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = main_win.set_decorations(true);
+                    let _ = main_win.set_minimizable(true);
+                    let _ = main_win.set_maximizable(true);
+                    let _ = main_win.set_closable(true);
+                }
+
                 let close_handle = app.handle().clone();
                 let win_ref = main_win.clone();
                 main_win.on_window_event(move |event| {

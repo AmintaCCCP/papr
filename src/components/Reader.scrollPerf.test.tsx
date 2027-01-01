@@ -295,9 +295,14 @@ describe("Reader scroll performance", () => {
     fireEvent.scroll(scroller);
     await flushRaf();
 
-    // Open outline mid-article; "Deep Dive" should immediately be active.
+    // Open outline mid-article; "Deep Dive" should immediately be active and
+    // the popover must be portaled to document.body so toolbar/pane overflow
+    // never clips it.
     fireEvent.click(screen.getByRole("button", { name: "Outline" }));
     await waitFor(() => {
+      const outlinePopover = document.getElementById("reader-outline-popover");
+      expect(outlinePopover).toBeTruthy();
+      expect(outlinePopover?.parentElement).toBe(document.body);
       expect(
         screen
           .getByRole("button", { name: "Deep Dive" })

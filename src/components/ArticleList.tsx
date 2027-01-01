@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
@@ -1772,7 +1773,7 @@ function ArticleList({ onToast }: Props) {
     onClose: closeListMenu,
     fallbackWidth: 256,
     fallbackHeight: 360,
-    offsetY: 6,
+    offsetY: 12,
   });
   const onListMenuKeyDown = useMenuKeyboard(listMenuPopRef, listMenuOpen);
 
@@ -1913,7 +1914,7 @@ function ArticleList({ onToast }: Props) {
           {canDedup && (
             <button
               type="button"
-              className={`tb-btn list-action-btn${dedupRunning ? " on is-running" : ""}`}
+              className={`tb-btn list-action-btn${dedupRunning ? " on is-running spinning" : ""}`}
               disabled={dedupRunning}
               title={
                 dedupRunning
@@ -2000,372 +2001,379 @@ function ArticleList({ onToast }: Props) {
           </button>
         </div>
 
-        {listMenuOpen && (
-          <div
-            ref={listMenuPopRef}
-            className="toolbar-menu-pop list-more-menu"
-            role="menu"
-            aria-label={t("articleList.moreOptions")}
-            data-papr-overlay="menu"
-            style={{ left: listMenuPos.left, top: listMenuPos.top }}
-            onKeyDown={onListMenuKeyDown}
-          >
-            {topicId != null && (
-              <div className="toolbar-menu-group">
-                <div className="toolbar-menu-group-label">
-                  {t("topics.viewList")}
-                </div>
-                <div className="toolbar-menu-control-row">
-                  <Segmented
-                    value={topicViewMode}
-                    aria-label={t("topics.viewList")}
-                    options={[
-                      { value: "list", label: t("topics.viewList") },
-                      { value: "timeline", label: t("topics.viewTimeline") },
-                    ]}
-                    onChange={(v) => {
-                      setTopicViewMode(v);
-                      setListMenuOpen(false);
-                    }}
-                  />
-                </div>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  onClick={() => {
-                    setListMenuOpen(false);
-                    setTopicHealthId(topicId);
-                  }}
-                >
-                  <Icon name="flask" size={13} />
-                  <span className="toolbar-menu-label">
-                    {t("topics.healthBtn")}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  disabled={!currentTopic}
-                  onClick={() => {
-                    setListMenuOpen(false);
-                    setTopicEditId(topicId);
-                  }}
-                >
-                  <Icon name="settings" size={13} />
-                  <span className="toolbar-menu-label">
-                    {t("topics.editBtn")}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            {!timelineMode && !topicDetailMode && (
-              <div className="toolbar-menu-group">
-                <div className="toolbar-menu-group-label">
-                  {t("articleList.groupDisplay")}
-                </div>
-                {listTranslateModeSetting.isError &&
-                listTranslateModeSetting.data === undefined ? (
-                  // biome-ignore lint/a11y/useSemanticElements: grouped fallback buttons for translate setting recovery
-                  <div
-                    className="toolbar-menu-control-row list-translate-error-actions"
-                    role="group"
-                    aria-label={t("articleList.translateMode")}
-                  >
-                    <button
-                      type="button"
-                      className="list-action-btn"
-                      disabled={savingTranslateMode}
-                      title={t("articleList.translateOff")}
-                      onClick={() => setListTranslateMode("off")}
-                    >
-                      {t("articleList.translateOffShort")}
-                    </button>
-                    <button
-                      type="button"
-                      className="list-action-btn"
-                      disabled={savingTranslateMode}
-                      title={t("articleList.translateAuto")}
-                      onClick={() => setListTranslateMode("auto")}
-                    >
-                      {t("articleList.translateAutoShort")}
-                    </button>
+        {listMenuOpen &&
+          createPortal(
+            <div
+              ref={listMenuPopRef}
+              className="toolbar-menu-pop list-more-menu"
+              role="menu"
+              aria-label={t("articleList.moreOptions")}
+              data-papr-overlay="menu"
+              style={{ left: listMenuPos.left, top: listMenuPos.top }}
+              onKeyDown={onListMenuKeyDown}
+            >
+              {topicId != null && (
+                <div className="toolbar-menu-group">
+                  <div className="toolbar-menu-group-label">
+                    {t("topics.viewList")}
                   </div>
-                ) : (
+                  <div className="toolbar-menu-control-row">
+                    <Segmented
+                      value={topicViewMode}
+                      aria-label={t("topics.viewList")}
+                      options={[
+                        { value: "list", label: t("topics.viewList") },
+                        { value: "timeline", label: t("topics.viewTimeline") },
+                      ]}
+                      onChange={(v) => {
+                        setTopicViewMode(v);
+                        setListMenuOpen(false);
+                      }}
+                    />
+                  </div>
                   <button
                     type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={listTranslateMode === "auto"}
-                    className={`toolbar-menu-item list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
-                    disabled={
-                      savingTranslateMode || !listTranslateModeSetting.isFetched
-                    }
-                    title={t(
-                      listTranslateMode === "auto"
-                        ? "articleList.translateToggleOn"
-                        : "articleList.translateToggleOff",
-                    )}
-                    onClick={() =>
-                      setListTranslateMode(
-                        listTranslateMode === "auto" ? "off" : "auto",
-                      )
-                    }
-                  >
-                    <Icon name="globe" size={13} />
-                    <span className="toolbar-menu-label">
-                      {t("articleList.translateAutoShort")}
-                    </span>
-                    <span className="toolbar-menu-meta">
-                      {listTranslateMode === "auto" ? (
-                        <Icon name="check" size={12} />
-                      ) : null}
-                    </span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="toolbar-menu-item"
-                  onClick={() => {
-                    toggleSort();
-                  }}
-                >
-                  <Icon
-                    name={sortOldest ? "arrow-up" : "arrow-down"}
-                    size={13}
-                  />
-                  <span className="toolbar-menu-label">
-                    {t("articleList.sort")}
-                  </span>
-                  <span className="toolbar-menu-meta">
-                    {sortOldest
-                      ? t("articleList.oldestFirst")
-                      : t("articleList.newestFirst")}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={hideListSummary}
-                  className={`toolbar-menu-item${hideListSummary ? " on" : ""}`}
-                  onClick={() => setPref({ hideListSummary: !hideListSummary })}
-                >
-                  <Icon name="list" size={13} />
-                  <span className="toolbar-menu-label">
-                    {hideListSummary
-                      ? t("articleList.showSummary")
-                      : t("articleList.hideSummary")}
-                  </span>
-                  <span className="toolbar-menu-meta">
-                    {hideListSummary ? <Icon name="check" size={12} /> : null}
-                  </span>
-                </button>
-
-                <div className="toolbar-menu-control-row">
-                  <span className="toolbar-menu-control-label">
-                    {t("settings.appearance.listStyle")}
-                  </span>
-                  <Segmented
-                    value={effectiveViewMode}
-                    aria-label={t("settings.appearance.listStyle")}
-                    options={[
-                      {
-                        value: "list",
-                        label: t("settings.appearance.listStyleList"),
-                      },
-                      {
-                        value: "card",
-                        label: t("settings.appearance.listStyleCard"),
-                      },
-                      {
-                        value: "gallery",
-                        label: t("settings.appearance.listStyleGallery"),
-                      },
-                    ]}
-                    onChange={handleViewModeChange}
-                  />
-                </div>
-
-                <div className="toolbar-menu-control-row">
-                  <span className="toolbar-menu-control-label">
-                    {t("articleList.densityLabel")}
-                  </span>
-                  <Segmented
-                    value={density}
-                    aria-label={t("articleList.densityLabel")}
-                    options={[
-                      {
-                        value: "compact",
-                        label: t("settings.appearance.densityCompact"),
-                      },
-                      {
-                        value: "cozy",
-                        label: t("settings.appearance.densityCozy"),
-                      },
-                      {
-                        value: "spacious",
-                        label: t("settings.appearance.densitySpacious"),
-                      },
-                    ]}
-                    onChange={setDensity}
-                  />
-                </div>
-              </div>
-            )}
-
-            {!timelineMode && (
-              <div className="toolbar-menu-group">
-                <div className="toolbar-menu-group-label">
-                  {t("articleList.groupBatchAi")}
-                </div>
-                {!topicDetailMode && (
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={multiSelectMode}
-                    className={`toolbar-menu-item${multiSelectMode ? " on" : ""}`}
+                    role="menuitem"
+                    className="toolbar-menu-item"
                     onClick={() => {
-                      toggleMultiSelectMode();
                       setListMenuOpen(false);
+                      setTopicHealthId(topicId);
                     }}
                   >
-                    <Icon name="check-square" size={13} />
+                    <Icon name="flask" size={13} />
                     <span className="toolbar-menu-label">
-                      {multiSelectMode
-                        ? t("articleList.selectModeExit")
-                        : t("articleList.selectMode")}
-                    </span>
-                    <span className="toolbar-menu-meta">
-                      {multiSelectMode ? <Icon name="check" size={12} /> : null}
+                      {t("topics.healthBtn")}
                     </span>
                   </button>
-                )}
-                {!triageProtected && (
-                  <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="toolbar-menu-item"
-                      onClick={() => {
-                        setListMenuOpen(false);
-                        startTriage();
-                      }}
-                    >
-                      <Icon
-                        name="sparkle"
-                        size={13}
-                        className={triageRun.running ? "spinning" : undefined}
-                      />
-                      <span className="toolbar-menu-label">
-                        {triageRun.running
-                          ? t("triage.running", {
-                              done: triageRun.done,
-                              total: triageRun.total,
-                            })
-                          : t("triage.runBtn")}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="toolbar-menu-item"
-                      onClick={() => {
-                        setListMenuOpen(false);
-                        window.dispatchEvent(
-                          new CustomEvent("papr:open-triage-criteria"),
-                        );
-                      }}
-                    >
-                      <Icon name="settings" size={13} />
-                      <span className="toolbar-menu-label">
-                        {t("triage.criteria.openBtn")}
-                      </span>
-                    </button>
-                  </>
-                )}
-                {showTriageFilter && triageCounts.data && (
-                  <div className="toolbar-menu-control-row">
-                    <span className="toolbar-menu-control-label">
-                      {t("triage.runBtn")}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    disabled={!currentTopic}
+                    onClick={() => {
+                      setListMenuOpen(false);
+                      setTopicEditId(topicId);
+                    }}
+                  >
+                    <Icon name="settings" size={13} />
+                    <span className="toolbar-menu-label">
+                      {t("topics.editBtn")}
                     </span>
-                    <select
-                      className="s-select triage-filter-select"
-                      aria-label={t("triage.runBtn")}
-                      value={triageFilter}
-                      onChange={(e) =>
-                        setTriageFilter(e.target.value as TriageFilter)
+                  </button>
+                </div>
+              )}
+
+              {!timelineMode && !topicDetailMode && (
+                <div className="toolbar-menu-group">
+                  <div className="toolbar-menu-group-label">
+                    {t("articleList.groupDisplay")}
+                  </div>
+                  {listTranslateModeSetting.isError &&
+                  listTranslateModeSetting.data === undefined ? (
+                    // biome-ignore lint/a11y/useSemanticElements: grouped fallback buttons for translate setting recovery
+                    <div
+                      className="toolbar-menu-control-row list-translate-error-actions"
+                      role="group"
+                      aria-label={t("articleList.translateMode")}
+                    >
+                      <button
+                        type="button"
+                        className="list-action-btn"
+                        disabled={savingTranslateMode}
+                        title={t("articleList.translateOff")}
+                        onClick={() => setListTranslateMode("off")}
+                      >
+                        {t("articleList.translateOffShort")}
+                      </button>
+                      <button
+                        type="button"
+                        className="list-action-btn"
+                        disabled={savingTranslateMode}
+                        title={t("articleList.translateAuto")}
+                        onClick={() => setListTranslateMode("auto")}
+                      >
+                        {t("articleList.translateAutoShort")}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={listTranslateMode === "auto"}
+                      className={`toolbar-menu-item list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
+                      disabled={
+                        savingTranslateMode ||
+                        !listTranslateModeSetting.isFetched
+                      }
+                      title={t(
+                        listTranslateMode === "auto"
+                          ? "articleList.translateToggleOn"
+                          : "articleList.translateToggleOff",
+                      )}
+                      onClick={() =>
+                        setListTranslateMode(
+                          listTranslateMode === "auto" ? "off" : "auto",
+                        )
                       }
                     >
-                      {(
-                        [
-                          [
-                            "all",
-                            t("triage.filterAll"),
-                            triageCounts.data.allVisible,
-                          ],
-                          [
-                            "pick",
-                            t("triage.filterPick"),
-                            triageCounts.data.pick,
-                          ],
-                          [
-                            "untriaged",
-                            t("triage.filterUntriaged"),
-                            triageCounts.data.untriaged,
-                          ],
-                          [
-                            "low",
-                            t("triage.filterLow"),
-                            triageCounts.data.lowReview,
-                          ],
-                        ] as [TriageFilter, string, number][]
-                      ).map(([key, label, count]) => (
-                        <option key={key} value={key}>
-                          {key === "pick" ? "✦ " : ""}
-                          {label} {count}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {!timelineMode && (
-              <div className="toolbar-menu-group">
-                <div className="toolbar-menu-group-label">
-                  {t("articleList.groupCleanup")}
-                </div>
-                {OLDER_THRESHOLD_DAYS.map((days) => {
-                  const count = olderCounts?.[days];
-                  const isZero =
-                    !loadingOlderCounts && olderCounts != null && count === 0;
-                  return (
-                    <button
-                      key={days}
-                      type="button"
-                      role="menuitem"
-                      className="toolbar-menu-item"
-                      disabled={markingOlderBusy || markingAll || isZero}
-                      onClick={() => void handleMarkOlder(days)}
-                    >
+                      <Icon name="globe" size={13} />
                       <span className="toolbar-menu-label">
-                        {olderCopy.olderOption(days)}
+                        {t("articleList.translateAutoShort")}
                       </span>
                       <span className="toolbar-menu-meta">
-                        {formatOlderCount(count)}
+                        {listTranslateMode === "auto" ? (
+                          <Icon name="check" size={12} />
+                        ) : null}
                       </span>
                     </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
+                    onClick={() => {
+                      toggleSort();
+                    }}
+                  >
+                    <Icon
+                      name={sortOldest ? "arrow-up" : "arrow-down"}
+                      size={13}
+                    />
+                    <span className="toolbar-menu-label">
+                      {t("articleList.sort")}
+                    </span>
+                    <span className="toolbar-menu-meta">
+                      {sortOldest
+                        ? t("articleList.oldestFirst")
+                        : t("articleList.newestFirst")}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={hideListSummary}
+                    className={`toolbar-menu-item${hideListSummary ? " on" : ""}`}
+                    onClick={() =>
+                      setPref({ hideListSummary: !hideListSummary })
+                    }
+                  >
+                    <Icon name="list" size={13} />
+                    <span className="toolbar-menu-label">
+                      {hideListSummary
+                        ? t("articleList.showSummary")
+                        : t("articleList.hideSummary")}
+                    </span>
+                    <span className="toolbar-menu-meta">
+                      {hideListSummary ? <Icon name="check" size={12} /> : null}
+                    </span>
+                  </button>
+
+                  <div className="toolbar-menu-control-row">
+                    <span className="toolbar-menu-control-label">
+                      {t("settings.appearance.listStyle")}
+                    </span>
+                    <Segmented
+                      value={effectiveViewMode}
+                      aria-label={t("settings.appearance.listStyle")}
+                      options={[
+                        {
+                          value: "list",
+                          label: t("settings.appearance.listStyleList"),
+                        },
+                        {
+                          value: "card",
+                          label: t("settings.appearance.listStyleCard"),
+                        },
+                        {
+                          value: "gallery",
+                          label: t("settings.appearance.listStyleGallery"),
+                        },
+                      ]}
+                      onChange={handleViewModeChange}
+                    />
+                  </div>
+
+                  <div className="toolbar-menu-control-row">
+                    <span className="toolbar-menu-control-label">
+                      {t("articleList.densityLabel")}
+                    </span>
+                    <Segmented
+                      value={density}
+                      aria-label={t("articleList.densityLabel")}
+                      options={[
+                        {
+                          value: "compact",
+                          label: t("settings.appearance.densityCompact"),
+                        },
+                        {
+                          value: "cozy",
+                          label: t("settings.appearance.densityCozy"),
+                        },
+                        {
+                          value: "spacious",
+                          label: t("settings.appearance.densitySpacious"),
+                        },
+                      ]}
+                      onChange={setDensity}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {!timelineMode && (
+                <div className="toolbar-menu-group">
+                  <div className="toolbar-menu-group-label">
+                    {t("articleList.groupBatchAi")}
+                  </div>
+                  {!topicDetailMode && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={multiSelectMode}
+                      className={`toolbar-menu-item${multiSelectMode ? " on" : ""}`}
+                      onClick={() => {
+                        toggleMultiSelectMode();
+                        setListMenuOpen(false);
+                      }}
+                    >
+                      <Icon name="check-square" size={13} />
+                      <span className="toolbar-menu-label">
+                        {multiSelectMode
+                          ? t("articleList.selectModeExit")
+                          : t("articleList.selectMode")}
+                      </span>
+                      <span className="toolbar-menu-meta">
+                        {multiSelectMode ? (
+                          <Icon name="check" size={12} />
+                        ) : null}
+                      </span>
+                    </button>
+                  )}
+                  {!triageProtected && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-menu-item"
+                        onClick={() => {
+                          setListMenuOpen(false);
+                          startTriage();
+                        }}
+                      >
+                        <Icon
+                          name="sparkle"
+                          size={13}
+                          className={triageRun.running ? "spinning" : undefined}
+                        />
+                        <span className="toolbar-menu-label">
+                          {triageRun.running
+                            ? t("triage.running", {
+                                done: triageRun.done,
+                                total: triageRun.total,
+                              })
+                            : t("triage.runBtn")}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-menu-item"
+                        onClick={() => {
+                          setListMenuOpen(false);
+                          window.dispatchEvent(
+                            new CustomEvent("papr:open-triage-criteria"),
+                          );
+                        }}
+                      >
+                        <Icon name="settings" size={13} />
+                        <span className="toolbar-menu-label">
+                          {t("triage.criteria.openBtn")}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                  {showTriageFilter && triageCounts.data && (
+                    <div className="toolbar-menu-control-row">
+                      <span className="toolbar-menu-control-label">
+                        {t("triage.runBtn")}
+                      </span>
+                      <select
+                        className="s-select triage-filter-select"
+                        aria-label={t("triage.runBtn")}
+                        value={triageFilter}
+                        onChange={(e) =>
+                          setTriageFilter(e.target.value as TriageFilter)
+                        }
+                      >
+                        {(
+                          [
+                            [
+                              "all",
+                              t("triage.filterAll"),
+                              triageCounts.data.allVisible,
+                            ],
+                            [
+                              "pick",
+                              t("triage.filterPick"),
+                              triageCounts.data.pick,
+                            ],
+                            [
+                              "untriaged",
+                              t("triage.filterUntriaged"),
+                              triageCounts.data.untriaged,
+                            ],
+                            [
+                              "low",
+                              t("triage.filterLow"),
+                              triageCounts.data.lowReview,
+                            ],
+                          ] as [TriageFilter, string, number][]
+                        ).map(([key, label, count]) => (
+                          <option key={key} value={key}>
+                            {key === "pick" ? "✦ " : ""}
+                            {label} {count}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!timelineMode && (
+                <div className="toolbar-menu-group">
+                  <div className="toolbar-menu-group-label">
+                    {t("articleList.groupCleanup")}
+                  </div>
+                  {OLDER_THRESHOLD_DAYS.map((days) => {
+                    const count = olderCounts?.[days];
+                    const isZero =
+                      !loadingOlderCounts && olderCounts != null && count === 0;
+                    return (
+                      <button
+                        key={days}
+                        type="button"
+                        role="menuitem"
+                        className="toolbar-menu-item"
+                        disabled={markingOlderBusy || markingAll || isZero}
+                        onClick={() => void handleMarkOlder(days)}
+                      >
+                        <span className="toolbar-menu-label">
+                          {olderCopy.olderOption(days)}
+                        </span>
+                        <span className="toolbar-menu-meta">
+                          {formatOlderCount(count)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>,
+            document.body,
+          )}
       </div>
 
       {/* Unified sleek status strip below the 48px topbar so transient banners

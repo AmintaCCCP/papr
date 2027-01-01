@@ -1497,4 +1497,137 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
       ).toBe(true);
     });
   });
+
+  it("omits the trailing slash hint in the settings sidebar search box", () => {
+    const { container } = renderDialog("general");
+    expect(container.querySelector(".settings-filter-input")).toBeTruthy();
+    expect(container.querySelector(".settings-filter-hint")).toBeNull();
+    expect(
+      container.querySelector(".settings-filter")?.textContent,
+    ).not.toContain("/");
+  });
+
+  it("renders the FreshRSS brand logo image and omits unsupported placeholder sync services", async () => {
+    h.freshrssStatus.mockResolvedValueOnce({
+      connected: true,
+      url: "https://rss.example.com",
+      provider: "freshrss",
+    } as never);
+
+    const { container } = renderDialog("sync");
+
+    await waitFor(() => {
+      const freshrssLogo = container.querySelector<HTMLImageElement>(
+        '.s-service .logo.logo--brand img.brand-logo-img[data-brand="freshrss"]',
+      );
+      expect(freshrssLogo).toBeTruthy();
+      expect(freshrssLogo?.getAttribute("src")).toBeTruthy();
+    });
+
+    expect(container.querySelectorAll(".s-service--muted")).toHaveLength(0);
+  });
+
+  it("renders unified 40px official BrandLogo images across Parsers, Integrations, and Sync", async () => {
+    const parsersRender = renderDialog("parsers");
+    await waitFor(() => {
+      const logos = parsersRender.container.querySelectorAll<HTMLImageElement>(
+        ".s-service .logo.logo--brand img.brand-logo-img[data-brand]",
+      );
+      expect(logos.length).toBeGreaterThanOrEqual(5);
+      for (const img of logos) {
+        expect(img.getAttribute("width")).toBe("40");
+        expect(img.getAttribute("height")).toBe("40");
+        expect(img.getAttribute("src")).toBeTruthy();
+      }
+    });
+    parsersRender.unmount();
+
+    const integRender = renderDialog("integrations");
+    await waitFor(() => {
+      const logos = integRender.container.querySelectorAll<HTMLImageElement>(
+        ".s-service .logo.logo--brand img.brand-logo-img[data-brand]",
+      );
+      expect(logos.length).toBe(11);
+      for (const img of logos) {
+        expect(img.getAttribute("width")).toBe("40");
+        expect(img.getAttribute("height")).toBe("40");
+        expect(img.getAttribute("src")).toBeTruthy();
+      }
+    });
+    integRender.unmount();
+
+    h.freshrssStatus.mockResolvedValueOnce({
+      connected: true,
+      url: "https://miniflux.example.com",
+      provider: "miniflux",
+    } as never);
+    const syncRender = renderDialog("sync");
+    await waitFor(() => {
+      const brandImg = syncRender.container.querySelector<HTMLImageElement>(
+        '.s-service .logo.logo--brand img.brand-logo-img[data-brand="miniflux"]',
+      );
+      expect(brandImg).toBeTruthy();
+      expect(brandImg?.getAttribute("width")).toBe("40");
+      expect(brandImg?.getAttribute("height")).toBe("40");
+      expect(brandImg?.getAttribute("src")).toBeTruthy();
+    });
+  });
+
+  it("collapses automation rule filter pills by default and expands them on toggle click", async () => {
+    h.listRules.mockResolvedValueOnce([
+      {
+        id: 1,
+        name: "Rule A",
+        enabled: true,
+        feedId: null,
+        conditions: [[{ field: "title", operator: "contains", value: "AI" }]],
+        action: "star",
+        rewrites: [],
+        expiresAt: null,
+        actionConfig: null,
+      },
+      {
+        id: 2,
+        name: "Rule B",
+        enabled: false,
+        feedId: null,
+        conditions: [[{ field: "title", operator: "contains", value: "Rust" }]],
+        action: "read",
+        rewrites: [],
+        expiresAt: null,
+        actionConfig: null,
+      },
+    ] as never);
+
+    const { container } = renderDialog("filters");
+
+    const toggleBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".rules-filter-toggle",
+      );
+      if (!btn) throw new Error("rules-filter-toggle not found");
+      return btn;
+    });
+
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".rules-pills-rows")).toBeNull();
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".rules-pills-rows")).toBeTruthy();
+
+    const pills = container.querySelectorAll<HTMLButtonElement>(".rules-pill");
+    expect(pills.length).toBeGreaterThan(2);
+    // Activate the "Enabled" status pill (second pill).
+    fireEvent.click(pills[1]);
+    expect(container.querySelectorAll(".rule-row")).toHaveLength(1);
+
+    // Collapsing preserves the active filter and shows the active count badge.
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".rules-pills-rows")).toBeNull();
+    expect(
+      container.querySelector(".rules-filter-badge")?.textContent?.trim(),
+    ).toBe("1");
+  });
 });

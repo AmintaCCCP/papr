@@ -23,6 +23,7 @@ export type IconName =
   | "check-all"
   | "check-square"
   | "sort"
+  | "filter"
   | "sparkle"
   | "sparkle-fill"
   | "open"
@@ -70,9 +71,17 @@ export type IconName =
   | "info"
   | "flask"
   | "gem"
+  | "cubox"
+  | "readwise"
+  | "instapaper"
+  | "outline"
+  | "readeck"
+  | "zotero"
+  | "obsidian"
   | "eagle"
   | "notion"
   | "siyuan"
+  | "ankiconnect"
   | "link"
   | "terminal"
   // AI chat
@@ -82,7 +91,14 @@ export type IconName =
   | "highlighter"
   | "download"
   | "image"
-  | "printer";
+  | "printer"
+  // sync providers
+  | "freshrss"
+  | "miniflux"
+  // appearance modes
+  | "sun"
+  | "moon"
+  | "monitor";
 
 interface Props {
   name: IconName;
@@ -559,25 +575,119 @@ export default function Icon({
           <path d="M3.5 9h17M9.4 9 12 20.5 14.6 9M7 3.5 9.4 9M17 3.5 14.6 9" />
         </svg>
       );
+    case "cubox":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Cubox isometric faceted cube with signature front-right C cutout */}
+          <path d="M12 2.2 20.6 7.1 12 12 3.4 7.1 12 2.2Z" />
+          <path d="M3.4 8.7 11.2 13.2v8.6L3.4 17.3V8.7Z" fillOpacity="0.82" />
+          <path
+            d="M20.6 8.7v3l-4.5 2.6v2.3l4.5-2.6v3.3l-7.8 4.5v-8.6l7.8-4.5Z"
+            fillOpacity="0.65"
+          />
+        </svg>
+      );
+    case "readwise":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Readwise symmetrical open-book crest */}
+          <path d="M12 6.8C9.8 4.7 6.8 3.9 3 4.2a1 1 0 0 0-.9 1v11.6a1 1 0 0 0 1.1 1c3.4-.3 6.2.5 8.1 2.2V6.8h.7ZM12 6.8c2.2-2.1 5.2-2.9 9-2.6a1 1 0 0 1 .9 1v11.6a1 1 0 0 1-1.1 1c-3.4-.3-6.2.5-8.1 2.2V6.8H12Z" />
+          <path d="M12 2.6 13.7 5.2H10.3L12 2.6Z" fillOpacity="0.88" />
+          <path
+            d="M4.6 8.1c2.1-.1 4.1.4 5.7 1.5v1.6C8.7 10.1 6.7 9.6 4.6 9.7V8.1Zm0 3.4c2.1-.1 4.1.4 5.7 1.5v1.6c-1.6-1.1-3.6-1.6-5.7-1.5v-1.6Zm14.8-3.4c-2.1-.1-4.1.4-5.7 1.5v1.6c1.6-1.1 3.6-1.6 5.7-1.5V8.1Zm0 3.4c-2.1-.1-4.1.4-5.7 1.5v1.6c1.6-1.1 3.6-1.6 5.7-1.5v-1.6Z"
+            fillOpacity="0.32"
+          />
+        </svg>
+      );
+    case "instapaper":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Instapaper classic serif capital I */}
+          <path d="M6.2 3.2h11.6v2.1h-1.6c-1.2 0-1.8.6-1.8 1.8v9.8c0 1.2.6 1.8 1.8 1.8h1.6v2.1H6.2v-2.1h1.6c1.2 0 1.8-.6 1.8-1.8V7.1c0-1.2-.6-1.8-1.8-1.8H6.2V3.2Z" />
+        </svg>
+      );
+    case "outline":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Outline geometric split-bar & D-semicircle mark */}
+          <rect x="3.5" y="3.5" width="7.1" height="17" rx="1.8" />
+          <path
+            d="M12.6 3.5h.4a8.5 8.5 0 0 1 0 17h-.4V3.5Z"
+            fillOpacity="0.82"
+          />
+        </svg>
+      );
+    case "readeck":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Readeck layered bookmark-deck mark */}
+          <path
+            d="M8.5 2.5h9.2a2 2 0 0 1 2 2v13.8l-2.3-1.4V5.2a.8.8 0 0 0-.8-.8H8.5V2.5Z"
+            fillOpacity="0.6"
+          />
+          <path
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M6.3 5.5h9.4a1.8 1.8 0 0 1 1.8 1.8v14.2L11 17.7l-6.5 3.8V7.3a1.8 1.8 0 0 1 1.8-1.8Zm1.7 3.8a.9.9 0 0 0 0 1.8h6a.9.9 0 0 0 0-1.8H8Zm0 3.3a.9.9 0 0 0 0 1.8h3.8a.9.9 0 0 0 0-1.8H8Z"
+          />
+        </svg>
+      );
+    case "zotero":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Zotero classic bold serif capital Z */}
+          <path d="M4.5 3.5h15.2v2.5L9.5 17.8h6.9c1.2 0 1.7-.4 2-1.6l.3-1.1h1.7l-.4 5.4H4.2V18l10.2-11.8H7.7c-1.2 0-1.7.4-2 1.6l-.3 1.1H3.7l.8-5.4Z" />
+        </svg>
+      );
+    case "obsidian":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Obsidian asymmetric faceted crystal mark */}
+          <path d="M13.8 1.8 6 6.5l5.7 4 2.1-8.7Z" fillOpacity="0.82" />
+          <path d="M14.9 2.3 13 10.9l6.9-1.4L14.9 2.3Z" fillOpacity="0.95" />
+          <path d="M5.3 7.4 3.8 14.9l5.7 7.3 1.9-10.7L5.3 7.4Z" />
+          <path
+            d="M12.7 11.9 10.9 22.2l8-4.3 1.1-7.5-7.3 1.5Z"
+            fillOpacity="0.88"
+          />
+        </svg>
+      );
     case "eagle":
       return (
-        <svg aria-hidden="true" {...p}>
-          <path d="M3 10.5c3.5-4.5 9.5-6 15.5-5-1.5 2.5-2.5 5.5-2.5 8.5 0 2-1.2 4-3.5 5.5-1.5-2.5-3.5-4-6.5-4.5 1.8-1.5 3.2-3 4.5-4.5-2.5 0-5 .5-7.5 2.5z" />
-          <path d="M18.5 5.5 21 7l-2.8 1.2" />
+        <svg aria-hidden="true" {...filled}>
+          {/* Eagle sleek geometric soaring eagle head & wing silhouette */}
+          <path
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M21.4 9.7c-.8-.9-2.2-1.3-3.6-1.1-.8-2.6-3.4-4.7-6.8-5-3.2-.3-6.3.9-8.5 3.2 2.4-.5 4.9-.3 6.9.7-2.8.5-5.3 2.1-6.9 4.5 2.4-.7 4.9-.6 7.1.3-2.5.9-4.5 2.8-5.6 5.2 2.3-.9 4.8-1 7.1-.2-.9 1.1-2 2.1-3.3 2.9 4.4-.2 8.2-2.6 10-6.2.8-1.5 1.1-2.5 1.7-3.1.5-.5 1.2-.8 1.9-.9.6-.1 1-.6.6-1.2l-.6.9ZM14.5 9.1a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2Z"
+          />
         </svg>
       );
     case "notion":
       return (
-        <svg aria-hidden="true" {...p}>
-          <rect x="4" y="3.5" width="16" height="17" rx="2.5" />
-          <path d="M9 16V8l6 8V8" />
+        <svg aria-hidden="true" {...filled}>
+          {/* Official Notion 3D tilted cube-page with serif N */}
+          <path d="M4.459 4.208c.746.606 1.026.56 2.428.466l13.215-.793c.28 0 .047-.28-.046-.326L17.86 1.968c-.42-.326-.981-.7-2.055-.607L3.01 2.295c-.466.046-.56.28-.374.466zm.793 3.08v13.904c0 .747.373 1.027 1.214.98l14.523-.84c.841-.046.935-.56.935-1.167V6.354c0-.606-.233-.933-.748-.887l-15.177.887c-.56.047-.747.327-.747.933zm14.337.745c.093.42 0 .84-.42.888l-.7.14v10.264c-.608.327-1.168.514-1.635.514-.748 0-.935-.234-1.495-.933l-4.577-7.186v6.952L12.21 19s0 .84-1.168.84l-3.222.186c-.093-.186 0-.653.327-.746l.84-.233V9.854L7.822 9.76c-.094-.42.14-1.026.793-1.073l3.456-.233 4.764 7.279v-6.44l-1.215-.139c-.093-.514.28-.887.747-.933zM1.936 1.035l13.31-.98c1.634-.14 2.055-.047 3.082.7l4.249 2.986c.7.513.934.653.934 1.213v16.378c0 1.026-.373 1.634-1.68 1.726l-15.458.934c-.98.047-1.448-.093-1.962-.747l-3.129-4.06c-.56-.747-.793-1.306-.793-1.96V2.667c0-.839.374-1.54 1.447-1.632z" />
         </svg>
       );
     case "siyuan":
       return (
-        <svg aria-hidden="true" {...p}>
-          <path d="M4 17.5V7l4.5 4.5L12 7l3.5 4.5L20 7v10.5" />
-          <path d="M4 17.5 8.5 13 12 16.5 15.5 13 20 17.5" />
+        <svg aria-hidden="true" {...filled}>
+          {/* SiYuan (思源笔记) geometric origami folded ribbon mark */}
+          <path d="M2.2 10.5 8.2 4.4v9.2l-6 6v-9.1Z" />
+          <path d="M8.2 4.4 12 8.2v9.2l-3.8-3.8V4.4Z" fillOpacity="0.76" />
+          <path d="M12 8.2 15.8 4.4v9.2L12 17.4V8.2Z" />
+          <path d="M15.8 4.4 21.8 10.5v9.1l-6-6V4.4Z" fillOpacity="0.76" />
+        </svg>
+      );
+    case "ankiconnect":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          {/* Anki signature slightly tilted rounded 5-pointed star */}
+          <path
+            d="M11.1 2.7a1.1 1.1 0 0 1 2 0l2.2 4.9a1.1 1.1 0 0 0 .9.6l5.3.6a1.1 1.1 0 0 1 .6 1.9l-4 3.6a1.1 1.1 0 0 0-.3 1l1 5.2a1.1 1.1 0 0 1-1.6 1.2l-4.7-2.6a1.1 1.1 0 0 0-1 0l-4.7 2.6a1.1 1.1 0 0 1-1.6-1.2l1-5.2a1.1 1.1 0 0 0-.3-1l-4-3.6a1.1 1.1 0 0 1 .6-1.9l5.3-.6a1.1 1.1 0 0 0 .9-.6l2.4-4.9Z"
+            transform="rotate(-10 12 12)"
+          />
         </svg>
       );
     case "link":
@@ -638,6 +748,77 @@ export default function Icon({
           <path d="M6 9V4h12v5" />
           <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
           <rect x="6" y="14" width="12" height="7" rx="1" />
+        </svg>
+      );
+    case "filter":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M3.5 5h17l-6.6 7.8v5.4l-3.8 1.8v-7.2L3.5 5Z" />
+        </svg>
+      );
+    // ── sync providers ──
+    // FreshRSS: official concentric rings with bright top-right RSS quarter arcs
+    // and solid center dot, optically inset for App Store squircle padding.
+    case "freshrss":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" />
+          <circle
+            cx="12"
+            cy="12"
+            r="5.4"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            opacity="0.34"
+          />
+          <circle
+            cx="12"
+            cy="12"
+            r="8.8"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            opacity="0.34"
+          />
+          <path
+            d="M12 6.6A5.4 5.4 0 0 1 17.4 12"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            strokeLinecap="butt"
+          />
+          <path
+            d="M12 3.2A8.8 8.8 0 0 1 20.8 12"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            strokeLinecap="butt"
+          />
+        </svg>
+      );
+    // Miniflux: crisp geometric monogram M for Sync card consistency.
+    case "miniflux":
+      return (
+        <svg aria-hidden="true" {...filled}>
+          <path d="M3.5 19.5v-15h3.2l5.3 8.1 5.3-8.1h3.2v15h-3.1V10l-4.5 6.8h-1.8L6.6 10v9.5H3.5Z" />
+        </svg>
+      );
+    // ── appearance modes ──
+    case "sun":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56" />
+        </svg>
+      );
+    case "moon":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M20.2 14.6A8.5 8.5 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z" />
+        </svg>
+      );
+    case "monitor":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M8.5 20h7M12 16v4" />
         </svg>
       );
     default:

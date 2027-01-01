@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useEinkMode } from "../einkMode";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
@@ -24,6 +25,7 @@ import {
 } from "../lib/readerTypographyPresets";
 import { useReflectiveLcd } from "../reflectiveLcd";
 import {
+  type Mode,
   READER_BOUNDS,
   type ReaderAlign,
   type ReaderFont,
@@ -33,6 +35,7 @@ import {
 import { THEME_PRESETS } from "../themes";
 import CustomFontPicker from "./CustomFontPicker";
 import { DisplayModeControls } from "./EinkControlPopover";
+import Icon, { type IconName } from "./Icon";
 import "./ReaderTypographyPresets.css";
 
 interface Props {
@@ -73,6 +76,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   const readerAlign = useUi((s) => s.readerAlign);
 
   const setPalette = useUi((s) => s.setPalette);
+  const setMode = useUi((s) => s.setMode);
   const setReaderFont = useUi((s) => s.setReaderFont);
   const setReaderCustomFont = useUi((s) => s.setReaderCustomFont);
   const setReaderAlign = useUi((s) => s.setReaderAlign);
@@ -201,8 +205,19 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
     onClose,
     fallbackWidth: POPOVER_WIDTH,
     fallbackHeight: 420,
+    offsetY: 12,
   });
   useFocusTrap(popRef, true);
+
+  const modeOptions: Array<{ value: Mode; label: string; icon: IconName }> = [
+    { value: "light", label: t("settings.appearance.light"), icon: "sun" },
+    { value: "dark", label: t("settings.appearance.dark"), icon: "moon" },
+    {
+      value: "system",
+      label: t("settings.appearance.system"),
+      icon: "monitor",
+    },
+  ];
 
   const fontOptions: Array<{ value: ReaderFont; label: string }> = [
     { value: "serif", label: t("settings.reading.serif") },
@@ -221,7 +236,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
 
   const letterSpacingLabel = `${readerLetterSpacing >= 0 ? "+" : ""}${(readerLetterSpacing / 1000).toFixed(3)}em`;
 
-  return (
+  return createPortal(
     <div
       ref={popRef}
       className="reader-typo-pop"
@@ -409,6 +424,29 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
             </button>
           </div>
         )}
+        {/* biome-ignore lint/a11y/useSemanticElements: compact mode segmented group matches popover button groups */}
+        <div
+          className="reader-typo-modes"
+          role="group"
+          aria-label={t("settings.appearance.appearance")}
+        >
+          {modeOptions.map((opt) => {
+            const active = mode === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                data-theme-mode={opt.value}
+                aria-pressed={active}
+                className={`reader-typo-mode-btn ${active ? "on" : ""}`}
+                onClick={() => setMode(opt.value)}
+              >
+                <Icon name={opt.icon} size={13} />
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
         <div className="reader-typo-themes">
           {THEME_PRESETS.map((preset) => {
             const swatch =
@@ -590,6 +628,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
 
       <div className="eink-pop-divider" aria-hidden="true" />
       <DisplayModeControls compact />
-    </div>
+    </div>,
+    document.body,
   );
 }
