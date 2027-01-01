@@ -358,6 +358,37 @@ describe("UI style consistency & list selection symmetry", () => {
     expect(tbFocus).toMatch(
       /outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring\)/,
     );
+
+    const aiTabsTrack = getRuleBody(".ai-head-tabs", aiChatPanelCss);
+    expect(aiTabsTrack).toContain("var(--seg-bg)");
+    expect(aiTabsTrack).toContain("var(--control-border)");
+    expect(aiTabsTrack).toContain("var(--radius-md)");
+    expect(aiTabsTrack).toMatch(/height:\s*28px/);
+
+    const aiTabItem = getRuleBody(".ai-head-tab", aiChatPanelCss);
+    expect(aiTabItem).toMatch(/height:\s*22px/);
+    expect(aiTabItem).toContain("var(--radius-sm)");
+
+    const aiTabActive = getRuleBody(".ai-head-tab.on", aiChatPanelCss);
+    expect(aiTabActive).toContain("var(--seg-active-bg)");
+    expect(aiTabActive).toContain("var(--seg-active-shadow)");
+    expect(aiTabActive).toMatch(/font-weight:\s*600/);
+
+    const trSegTrack = getRuleBody(".tr-seg", stylesCss);
+    expect(trSegTrack).toMatch(/height:\s*28px/);
+    const trSegBtn = getRuleBody(".tr-seg button", stylesCss);
+    expect(trSegBtn).toMatch(/height:\s*22px/);
+
+    for (const sel of [".list-date-group-sticky", ".list-date-group-row"]) {
+      const dg = getRuleBody(sel, stylesCss);
+      expect(dg, `${sel} solid background`).toContain("var(--panel-2)");
+      expect(dg, `${sel} height`).toMatch(/height:\s*30px/);
+      expect(dg, `${sel} flex layout`).toMatch(/display:\s*flex/);
+      expect(dg, `${sel} space-between`).toMatch(
+        /justify-content:\s*space-between/,
+      );
+      expect(dg, `${sel} hairline divider`).toContain("1px solid var(--hair)");
+    }
   });
 
   it("keeps non-theme CSS rules free of hardcoded rgba/rgb/oklch literals in styles.css and Lightbox.css", () => {

@@ -638,8 +638,8 @@ button {
     margin-left: 2px;
   }
   .window.with-ai-chat .reader-tb-tr-seg button {
-    padding: 2px 5px;
-    font-size: 10.5px;
+    padding: 0 6px;
+    font-size: 11px;
   }
 }
 .window.briefing-mode {
@@ -1236,14 +1236,18 @@ button {
 /* Sticky & inline date-group headers inside the virtualized article list */
 .list-date-group-sticky {
   position: sticky;
-  top: 0;
+  top: -4px;
   z-index: 6;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   height: 30px;
+  margin-top: -4px;
+  margin-bottom: 3px;
+  box-sizing: border-box;
   padding: 0 var(--list-px);
-  background: var(--panel);
+  background: var(--panel-2);
   border-bottom: 1px solid var(--hair);
   font-family: var(--ui);
   user-select: none;
@@ -1253,24 +1257,31 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   height: 30px;
+  box-sizing: border-box;
   padding: 0 var(--list-px);
-  background: var(--panel);
+  background: var(--panel-2);
   border-bottom: 1px solid var(--hair);
   font-family: var(--ui);
   user-select: none;
 }
 .list-date-group-label {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--ink-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .list-date-group-unread {
-  font-family: var(--mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .list-title .count {
   font-size: 12px;
@@ -1685,11 +1696,6 @@ button.art:focus-visible {
 .reader-tb-tr-seg {
   margin-left: 4px;
   flex-shrink: 0;
-}
-.reader-tb-tr-seg button {
-  padding: 2px 7px;
-  font-size: 11px;
-  line-height: 18px;
 }
 .reader-remaining-time {
   margin-left: 6px;
@@ -2437,20 +2443,28 @@ button.art:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
   padding: 2px;
   background: var(--seg-bg);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
 }
 .tr-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
   border: 0;
   background: transparent;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
   color: var(--muted);
-  padding: 3px 10px;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background 0.12s,
@@ -5945,21 +5959,30 @@ button.art:focus-visible {
 /* Segmented (light variant) */
 .s-seg {
   display: inline-flex;
+  align-items: center;
   gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
   background: var(--seg-bg);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
   padding: 2px;
 }
 .s-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
   border: 0;
   background: transparent;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
   color: var(--muted);
-  padding: 4px 11px;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background 0.12s,
@@ -9084,13 +9107,18 @@ mark[data-hl]:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
   padding: 2px;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
   background: var(--seg-bg);
 }
 .podcast-view-seg button {
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
   padding: 0 9px;
   border: none;
   border-radius: var(--radius-sm);
@@ -9099,6 +9127,8 @@ mark[data-hl]:focus-visible {
   font-family: var(--ui);
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background 0.12s,
@@ -11168,7 +11198,10 @@ mark[data-hl]:focus-visible {
 /* ── hybrid search: mode pills, hit badges, index footer ── */
 .cp-mode-tabs {
   display: inline-flex;
+  align-items: center;
   gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
   padding: 2px;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
@@ -11176,13 +11209,19 @@ mark[data-hl]:focus-visible {
   flex-shrink: 0;
 }
 .cp-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  padding: 3px 9px;
+  line-height: 1;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background 0.12s,
@@ -13329,7 +13368,10 @@ mark[data-hl]:focus-visible {
 }
 .hl-lib-group-toggle {
   display: inline-flex;
+  align-items: center;
   flex-shrink: 0;
+  height: 28px;
+  box-sizing: border-box;
   margin: 0;
   border-radius: var(--radius-md);
   background: var(--seg-bg);
@@ -13338,14 +13380,20 @@ mark[data-hl]:focus-visible {
   gap: 2px;
 }
 .hl-lib-group-toggle button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
   border: 0;
   background: transparent;
   color: var(--muted);
   font-family: var(--ui);
   font-size: 11.5px;
   font-weight: 500;
-  padding: 3px 8px;
+  line-height: 1;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background 0.12s,

@@ -686,7 +686,15 @@ function ArticleList({ onToast }: Props) {
     const scrollTop = virt.scrollOffset ?? 0;
     const topItem =
       vItems.find((vi) => vi.end > scrollTop) ?? vItems[0] ?? null;
-    const topArticleIdx = topItem ? topItem.index : 0;
+    let topArticleIdx = topItem ? topItem.index : 0;
+    if (
+      topItem &&
+      topArticleIdx > 0 &&
+      transitionHeaderByArticleIdx.has(topArticleIdx) &&
+      scrollTop < topItem.start + DATE_GROUP_HEADER_HEIGHT
+    ) {
+      topArticleIdx -= 1;
+    }
     return (
       groupHeaderByArticleIdx.get(topArticleIdx) ??
       findStickyGroupHeader(grouped.rows, 0)
@@ -695,6 +703,7 @@ function ArticleList({ onToast }: Props) {
     useDateGroups,
     grouped.rows,
     groupHeaderByArticleIdx,
+    transitionHeaderByArticleIdx,
     vItems,
     virt.scrollOffset,
   ]);
