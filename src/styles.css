@@ -903,15 +903,17 @@ button {
 .sb-folder {
   --sb-depth: 0;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px 4px calc(10px + var(--sb-depth) * 14px);
+  align-items: stretch;
+  gap: 0;
+  min-height: 28px;
+  padding: 0 10px 0 calc(6px + var(--sb-depth) * 14px);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--muted);
   cursor: pointer;
   white-space: nowrap;
+  user-select: none;
   border-radius: var(--radius-sm);
   transition:
     background 0.12s,
@@ -938,13 +940,15 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0;
+  width: 22px;
+  padding: 6px 4px;
   margin: 0;
   border: none;
   background: none;
   color: inherit;
   cursor: pointer;
   flex-shrink: 0;
+  border-radius: var(--radius-xs);
 }
 .sb-folder svg {
   transition: transform 0.2s;
@@ -954,9 +958,27 @@ button {
 }
 .sb-folder .sb-folder-name {
   flex: 1;
+  min-width: 0;
+  display: block;
+  appearance: none;
+  background: none;
+  border: none;
+  padding: 6px 6px 6px 2px;
+  margin: 0;
+  font: inherit;
+  line-height: 16px;
+  letter-spacing: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.sb-folder .sb-count {
+  display: inline-flex;
+  align-items: center;
+  padding-left: 4px;
 }
 
 .sb-feed-avatar {

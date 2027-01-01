@@ -159,8 +159,9 @@ function Sidebar({
   const briefingOpen = useUi((s) => s.briefingOpen);
   const highlightsOpen = useUi((s) => s.highlightsOpen);
   const select = (nextQuery: ArticleQuery, label: string) => {
+    const st = useUi.getState();
     const sameView =
-      !briefingOpen && !highlightsOpen && sameQuery(nextQuery, query);
+      !st.briefingOpen && !st.highlightsOpen && sameQuery(nextQuery, st.query);
     selectStore(nextQuery, label);
     if (sameView) {
       useUi.getState().consumePendingListRefresh();
@@ -408,7 +409,7 @@ function Sidebar({
       }
     }
     lastScrolledRef.current = key;
-    activeFeedRef.current?.scrollIntoView({ block: "nearest" });
+    activeFeedRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [query, allFeeds, collapsed, folderTree.folderById]);
 
   // "Unread only" hides feeds with nothing unread, decluttering large
@@ -2058,13 +2059,24 @@ function Sidebar({
                     : undefined
                 }
               >
-                {/* biome-ignore lint/a11y/noStaticElementInteractions: non-interactive folder row container supports drag-and-drop and context menu while child controls are native buttons */}
+                {/* biome-ignore lint/a11y/noStaticElementInteractions: non-interactive folder row container supports drag-and-drop, context menu, and full-row mouse hit-area fallback while child controls are native buttons */}
+                {/* biome-ignore lint/a11y/useKeyWithClickEvents: keyboard activation is provided by the sibling native <button> children (.sb-folder-toggle and .sb-folder-name) */}
                 <div
                   className={`sb-folder ${isCollapsed ? "collapsed" : ""} ${
                     folderActive ? "active" : ""
                   } ${dragFolderId === folder.id ? "dragging" : ""}`}
                   style={{ "--sb-depth": visualDepth } as CSSProperties}
                   draggable
+                  onClick={(e) => {
+                    if (
+                      (e.target as HTMLElement | null)?.closest(
+                        ".sb-folder-toggle",
+                      )
+                    ) {
+                      return;
+                    }
+                    select({ kind: "folder", value: folder.id }, folder.name);
+                  }}
                   onDragStart={(e) => {
                     e.stopPropagation();
                     e.dataTransfer?.setData(
@@ -2092,6 +2104,7 @@ function Sidebar({
                   <button
                     type="button"
                     className="sb-folder-toggle"
+                    draggable={false}
                     disabled={isFeedFilterActive}
                     title={
                       isFeedFilterActive
@@ -2109,12 +2122,16 @@ function Sidebar({
                     }
                     aria-expanded={!isCollapsed}
                     aria-controls={`sb-folder-children-${folder.id}`}
+                    onDragStart={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (isFeedFilterActive) return;
                       setCollapsed((s) => ({
                         ...s,
-                        [folder.id]: !isCollapsed,
+                        [folder.id]: !s[folder.id],
                       }));
                     }}
                   >
@@ -2124,22 +2141,10 @@ function Sidebar({
                     type="button"
                     className="sb-folder-name"
                     aria-current={folderActive ? "page" : undefined}
-                    style={{
-                      appearance: "none",
-                      background: "none",
-                      border: "none",
-                      padding: 0,
-                      margin: 0,
-                      font: "inherit",
-                      letterSpacing: "inherit",
-                      color: "inherit",
-                      textAlign: "left",
-                      cursor: "pointer",
-                      minWidth: 0,
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      select({ kind: "folder", value: folder.id }, folder.name);
                     }}
-                    onClick={() =>
-                      select({ kind: "folder", value: folder.id }, folder.name)
-                    }
                     onKeyDown={(e) => {
                       openMenuFromKeyboard(e, (x, y) => ({
                         x,
