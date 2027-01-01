@@ -20,6 +20,11 @@ import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { useDismiss } from "../hooks/useDismiss";
 import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
+import {
+  extractCommentsHost,
+  getCommentsEntryCopy,
+  resolveCommentsUrl,
+} from "../lib/commentsLink";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorCode, errorText, persistedErrorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
@@ -119,6 +124,7 @@ import {
   useTranslationJobs,
 } from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
+import "./CommentsEntry.css";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import EinkControlPopover from "./EinkControlPopover";
@@ -1046,6 +1052,18 @@ function Reader({ onToast }: Props) {
     enabled: id != null,
   });
   const a: ArticleDetail | undefined = article.data;
+  const commentsUrl = useMemo(
+    () => resolveCommentsUrl(a?.commentsUrl, a?.url),
+    [a?.commentsUrl, a?.url],
+  );
+  const commentsHost = useMemo(
+    () => extractCommentsHost(commentsUrl),
+    [commentsUrl],
+  );
+  const commentsCopy = useMemo(
+    () => getCommentsEntryCopy(i18n.language),
+    [i18n.language],
+  );
 
   const pinTopicMilestone = (topicId: number) => {
     if (id == null) return;
@@ -1149,6 +1167,32 @@ function Reader({ onToast }: Props) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [articleTopics.data, query]);
+
+  // `Shift+C` opens the article's native community discussion URL in the
+  // system browser when present and no input or dialog owns the keyboard.
+  useEffect(() => {
+    if (!commentsUrl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingKey(e)) return;
+      const st = useUi.getState();
+      if (st.recordingShortcut) return;
+      if (isEditableTarget(e.target)) return;
+      if (hasActiveOverlay()) return;
+      if (st.topicModalCount > 0) return;
+      if (
+        !matchesShortcut(e, "open-comments", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      openUrl(commentsUrl).catch(() => {});
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [commentsUrl]);
 
   // Enabled integrations — the toolbar renders one button each. The raw
   // settings blob is shared with the settings dialog's query key, so an edit
@@ -4779,6 +4823,20 @@ function Reader({ onToast }: Props) {
             <Icon name="open" size={16} />
           </button>
         )}
+        {commentsUrl && (
+          <button
+            type="button"
+            className="tb-btn"
+            data-testid="reader-comments-tb-btn"
+            title={commentsCopy.toolbarTooltip(commentsHost)}
+            aria-label={commentsCopy.toolbarAriaLabel(commentsHost)}
+            onClick={() => {
+              openUrl(commentsUrl).catch(() => {});
+            }}
+          >
+            <Icon name="chat" size={16} />
+          </button>
+        )}
         {readerView !== "web" && (
           <div
             ref={progressBarRef}
@@ -5334,6 +5392,27 @@ function Reader({ onToast }: Props) {
                   <>
                     {!isXPost && <span>·</span>}
                     <span>{t("reader.extractingFullText")}</span>
+                  </>
+                )}
+                {commentsUrl && !isXPost && (
+                  <>
+                    {(a.author ||
+                      a.publishedAt ||
+                      showReadingTime ||
+                      extract.isPending) && <span aria-hidden="true">·</span>}
+                    <button
+                      type="button"
+                      className="article-meta-comments-btn"
+                      data-testid="reader-comments-meta-btn"
+                      title={commentsCopy.toolbarTooltip(commentsHost)}
+                      aria-label={commentsCopy.toolbarAriaLabel(commentsHost)}
+                      onClick={() => {
+                        openUrl(commentsUrl).catch(() => {});
+                      }}
+                    >
+                      <Icon name="chat" size={13} />
+                      <span>{commentsCopy.metaLabel(commentsHost)}</span>
+                    </button>
                   </>
                 )}
               </div>

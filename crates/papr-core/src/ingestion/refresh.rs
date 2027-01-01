@@ -352,11 +352,23 @@ async fn try_materialize_unseen_feed(
     raw_feed: parse::RawParsedFeed,
 ) -> Result<parse::ParsedFeed, String> {
     let candidates = raw_feed.candidate_guids();
+    let comment_guids = raw_feed.guids_with_comments();
     let known = if candidates.is_empty() {
         std::collections::HashSet::new()
     } else {
         db.read(move |conn| {
-            db::filter_known_or_tombstoned_guids(conn, feed_id, &candidates).unwrap_or_default()
+            let mut known = db::filter_known_or_tombstoned_guids(conn, feed_id, &candidates)
+                .unwrap_or_default();
+            if !comment_guids.is_empty() && !known.is_empty() {
+                if let Ok(missing) =
+                    db::filter_guids_missing_comments_url(conn, feed_id, &comment_guids)
+                {
+                    for g in missing {
+                        known.remove(&g);
+                    }
+                }
+            }
+            known
         })
         .await
     };

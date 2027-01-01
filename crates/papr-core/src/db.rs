@@ -1526,6 +1526,8 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         // v55: per-feed advanced HTTP fetch options (JSON: custom User-Agent,
         // Cookie, extra headers, per-feed proxy override, ignore HTTP cache).
         M::up("ALTER TABLE feeds ADD COLUMN http_fetch_options TEXT;"),
+        // v56: native RSS `<comments>` / Atom `<link rel="replies">` discussion URL.
+        M::up("ALTER TABLE articles ADD COLUMN comments_url TEXT;"),
     ])
 });
 
@@ -4194,6 +4196,41 @@ pub fn filter_known_or_tombstoned_guids(
     Ok(known)
 }
 
+/// Return the subset of candidate `guids` for `feed_id` that already exist in
+/// `articles` with `comments_url IS NULL`, so feed refreshes can lazily
+/// backfill newly-parsed comments URLs without re-ingesting tombstoned rows.
+pub fn filter_guids_missing_comments_url(
+    conn: &Connection,
+    feed_id: i64,
+    guids: &[String],
+) -> AppResult<std::collections::HashSet<String>> {
+    let mut missing = std::collections::HashSet::new();
+    if guids.is_empty() {
+        return Ok(missing);
+    }
+    for chunk in guids.chunks(GUID_LOOKUP_CHUNK_SIZE) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT guid FROM articles
+             WHERE feed_id = ?1 AND comments_url IS NULL AND guid IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        bind_params.push(&feed_id);
+        for g in chunk {
+            bind_params.push(g);
+        }
+        let rows = stmt.query_map(bind_params.as_slice(), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            missing.insert(row?);
+        }
+    }
+    Ok(missing)
+}
+
 /// Which optional podcast metadata columns are currently `NULL` on an already
 /// stored `articles` row, so refresh pre-filtering can skip unchanged episodes
 /// while still allowing missing metadata to be backfilled.
@@ -4852,6 +4889,7 @@ pub struct NewArticle {
     pub transcript_type: Option<String>,
     pub chapters_url: Option<String>,
     pub chapters_json: Option<String>,
+    pub comments_url: Option<String>,
 }
 
 /// True if `rule` (scoped to `feed_id`) matches the incoming article `a`.
@@ -5419,8 +5457,9 @@ fn insert_article_row_with_raw_body(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
              image_url, published_at, is_read, is_starred, raw_body_text,
-             duration_secs, transcript_url, transcript_type, chapters_url, chapters_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             duration_secs, transcript_url, transcript_type, chapters_url, chapters_json,
+             comments_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(feed_id, guid) DO NOTHING",
         params![
             feed_id,
@@ -5440,20 +5479,22 @@ fn insert_article_row_with_raw_body(
             a.transcript_url,
             a.transcript_type,
             a.chapters_url,
-            a.chapters_json
+            a.chapters_json,
+            a.comments_url
         ],
     )?;
     if n == 0 {
-        // Duplicate (feed_id, guid): backfill podcast metadata that this
-        // already-stored row may predate (or that the feed only just added).
-        // Keeps read/star state and everything else untouched, and skips the
-        // UPDATE completely when no incoming value can fill a NULL column so
-        // SQLite does not rewrite full inline-HTML rows and WAL frames.
+        // Duplicate (feed_id, guid): backfill podcast metadata and comments_url
+        // that this already-stored row may predate (or that the feed only just
+        // added). Keeps read/star state and everything else untouched, and
+        // skips the UPDATE completely when no incoming value can fill a NULL
+        // column so SQLite does not rewrite full inline-HTML rows and WAL frames.
         if a.duration_secs.is_none()
             && a.transcript_url.is_none()
             && a.transcript_type.is_none()
             && a.chapters_url.is_none()
             && a.chapters_json.is_none()
+            && a.comments_url.is_none()
         {
             return Ok(None);
         }
@@ -5463,7 +5504,8 @@ fn insert_article_row_with_raw_body(
                     transcript_url = COALESCE(transcript_url, ?4),
                     transcript_type = COALESCE(transcript_type, ?5),
                     chapters_url = COALESCE(chapters_url, ?6),
-                    chapters_json = COALESCE(chapters_json, ?7)
+                    chapters_json = COALESCE(chapters_json, ?7),
+                    comments_url = COALESCE(comments_url, ?8)
               WHERE feed_id = ?1 AND guid = ?2
                 AND (
                     (duration_secs IS NULL AND ?3 IS NOT NULL)
@@ -5471,6 +5513,7 @@ fn insert_article_row_with_raw_body(
                     OR (transcript_type IS NULL AND ?5 IS NOT NULL)
                     OR (chapters_url IS NULL AND ?6 IS NOT NULL)
                     OR (chapters_json IS NULL AND ?7 IS NOT NULL)
+                    OR (comments_url IS NULL AND ?8 IS NOT NULL)
                 )",
             params![
                 feed_id,
@@ -5479,7 +5522,8 @@ fn insert_article_row_with_raw_body(
                 a.transcript_url,
                 a.transcript_type,
                 a.chapters_url,
-                a.chapters_json
+                a.chapters_json,
+                a.comments_url
             ],
         )?;
         return Ok(None);
@@ -5864,7 +5908,7 @@ fn list_articles_impl(
                  JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                  WHERE dm.merged_article_id = a.id),
                 t.status, t.base_score, t.interest_delta, t.final_score,
-                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs
+                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs, a.comments_url
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id ",
@@ -5919,6 +5963,7 @@ fn list_articles_impl(
                 merged_source_count: r.get(14)?,
                 triage: triage_meta_from_row(r, 15)?,
                 duration_secs: r.get(22)?,
+                comments_url: r.get(23)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -6699,7 +6744,7 @@ pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec
                     (SELECT COUNT(*) FROM dedup_merges dm
                      JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                      WHERE dm.merged_article_id = a.id),
-                    a.duration_secs
+                    a.duration_secs, a.comments_url
              FROM articles a JOIN feeds f ON f.id = a.feed_id
              WHERE a.id IN ({placeholders})",
             snippet_len = PREVIEW_SNIPPET_CHARS,
@@ -6726,6 +6771,7 @@ pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec
                     merged_source_count: r.get(14)?,
                     triage: None,
                     duration_secs: r.get(15)?,
+                    comments_url: r.get(16)?,
                 })
             },
         )?;
@@ -6886,7 +6932,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 a.is_read, a.is_starred, a.read_later, a.ai_summary,
                 a.translated_html, a.translated_lang, a.translated_title,
                 a.article_kind, a.duration_secs, a.transcript_url, a.transcript_type,
-                a.podcast_guide, a.podcast_deep_read, a.chapters_url, a.chapters_json
+                a.podcast_guide, a.podcast_deep_read, a.chapters_url, a.chapters_json,
+                a.comments_url
          FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?1",
         params![id],
         |r| {
@@ -6922,6 +6969,7 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 podcast_deep_read: r.get(23)?,
                 chapters_url: r.get(24)?,
                 chapters_json: r.get(25)?,
+                comments_url: r.get(26)?,
             })
         },
     )?;
@@ -13793,7 +13841,8 @@ const TOPIC_TIMELINE_ROWS_SQL: &str = "WITH topic_candidates(article_id) AS (
                      THEN date('now')
                      ELSE COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
                 END,
-                a.duration_secs
+                a.duration_secs,
+                a.comments_url
          FROM topic_candidates c
          JOIN articles a ON a.id = c.article_id
          JOIN feeds f ON f.id = a.feed_id
@@ -13833,6 +13882,7 @@ pub fn topic_timeline_rows(
                 merged_source_count: r.get(14)?,
                 triage: triage_meta_from_row(r, 15)?,
                 duration_secs: r.get(26)?,
+                comments_url: r.get(27)?,
             };
             Ok((
                 article,
@@ -14346,7 +14396,7 @@ pub fn search_articles_dsl(
                  JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                  WHERE dm.merged_article_id = a.id),
                 t.status, t.base_score, t.interest_delta, t.final_score,
-                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs
+                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs, a.comments_url
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
@@ -14378,6 +14428,7 @@ pub fn search_articles_dsl(
             merged_source_count: r.get(14)?,
             triage: triage_meta_from_row(r, 15)?,
             duration_secs: r.get(22)?,
+            comments_url: r.get(23)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -15839,7 +15890,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -15851,7 +15902,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(55)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(56)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -15863,27 +15914,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 56 {
+            if version == 57 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 56).unwrap();
+                conn.pragma_update(None, "user_version", 57).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 56 {
+            if version == 57 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    56
+                    57
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    55
+                    56
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -19618,6 +19669,7 @@ mod tests {
             transcript_type: None,
             chapters_url: None,
             chapters_json: None,
+            comments_url: None,
         };
         let rss_id = insert_article_with_effects(&conn, rss_feed, &rss_article, &effects)
             .unwrap()
@@ -19653,6 +19705,7 @@ mod tests {
             transcript_type: None,
             chapters_url: None,
             chapters_json: None,
+            comments_url: None,
         };
         let parser_id = insert_article_with_effects(&conn, x_feed, &parser_article, &effects)
             .unwrap()
@@ -19727,6 +19780,7 @@ mod tests {
                 transcript_type: None,
                 chapters_url: None,
                 chapters_json: None,
+                comments_url: None,
             },
             false,
             false,
@@ -19756,6 +19810,7 @@ mod tests {
                 transcript_type: None,
                 chapters_url: None,
                 chapters_json: None,
+                comments_url: None,
             },
             false,
             false,
@@ -19785,6 +19840,7 @@ mod tests {
                 transcript_type: None,
                 chapters_url: None,
                 chapters_json: None,
+                comments_url: None,
             },
             false,
             false,
@@ -27352,5 +27408,113 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(load_feed_http_fetch_options_map(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn comments_url_persists_backfills_lazily_and_preserves_read_star_state() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://news.ycombinator.com/rss",
+            Some("https://news.ycombinator.com/"),
+            "Hacker News",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        // 1. New article with comments_url persists and surfaces in get_article and list_articles.
+        let with_comments = NewArticle {
+            guid: "hn-with-comments".into(),
+            url: Some("https://blog.example.com/post-1".into()),
+            title: "Post With Comments".into(),
+            content_html: Some("<p>Body 1</p>".into()),
+            body_text: "Body 1".into(),
+            comments_url: Some("https://news.ycombinator.com/item?id=1001".into()),
+            ..Default::default()
+        };
+        let id1 = insert_article_row(&conn, feed_id, &with_comments, false, false)
+            .unwrap()
+            .expect("inserted");
+        let detail1 = get_article(&conn, id1).unwrap();
+        assert_eq!(
+            detail1.comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=1001")
+        );
+
+        // 2. Existing article without comments_url gets read+starred, then backfilled on refresh.
+        let legacy = NewArticle {
+            guid: "hn-legacy".into(),
+            url: Some("https://blog.example.com/post-2".into()),
+            title: "Legacy Post".into(),
+            content_html: Some("<p>Original Body</p>".into()),
+            body_text: "Original Body".into(),
+            comments_url: None,
+            ..Default::default()
+        };
+        let id2 = insert_article_row(&conn, feed_id, &legacy, false, false)
+            .unwrap()
+            .expect("inserted");
+        set_read(&conn, id2, true).unwrap();
+        set_starred(&conn, id2, true).unwrap();
+
+        let missing = filter_guids_missing_comments_url(
+            &conn,
+            feed_id,
+            &["hn-with-comments".into(), "hn-legacy".into()],
+        )
+        .unwrap();
+        assert_eq!(missing.len(), 1);
+        assert!(missing.contains("hn-legacy"));
+
+        let refreshed = NewArticle {
+            guid: "hn-legacy".into(),
+            url: Some("https://blog.example.com/post-2".into()),
+            title: "Legacy Post".into(),
+            content_html: Some("<p>Replaced Body</p>".into()),
+            body_text: "Replaced Body".into(),
+            comments_url: Some("https://news.ycombinator.com/item?id=1002".into()),
+            ..Default::default()
+        };
+        let duplicate_res = insert_article_row(&conn, feed_id, &refreshed, false, false).unwrap();
+        assert!(duplicate_res.is_none());
+
+        let detail2 = get_article(&conn, id2).unwrap();
+        assert_eq!(
+            detail2.comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=1002")
+        );
+        assert!(detail2.is_read, "read state must be preserved");
+        assert!(detail2.is_starred, "star state must be preserved");
+        assert_eq!(
+            detail2.content_html.as_deref(),
+            Some("<p>Original Body</p>"),
+            "body must not be overwritten"
+        );
+
+        // 3. Subsequent refresh with a different comments_url does NOT overwrite existing non-NULL value.
+        let overwrite_attempt = NewArticle {
+            comments_url: Some("https://news.ycombinator.com/item?id=9999".into()),
+            ..refreshed
+        };
+        insert_article_row(&conn, feed_id, &overwrite_attempt, false, false).unwrap();
+        let detail2_after = get_article(&conn, id2).unwrap();
+        assert_eq!(
+            detail2_after.comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=1002")
+        );
+
+        // 4. list_articles and article_summaries_by_ids also expose comments_url.
+        let summaries = article_summaries_by_ids(&conn, &[id1, id2]).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(
+            summaries[0].comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=1001")
+        );
+        assert_eq!(
+            summaries[1].comments_url.as_deref(),
+            Some("https://news.ycombinator.com/item?id=1002")
+        );
     }
 }
