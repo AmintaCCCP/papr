@@ -94,7 +94,11 @@ export type IconName =
   | "printer"
   // sync providers
   | "freshrss"
-  | "miniflux";
+  | "miniflux"
+  // appearance modes
+  | "sun"
+  | "moon"
+  | "monitor";
 
 interface Props {
   name: IconName;
@@ -794,6 +798,27 @@ export default function Icon({
       return (
         <svg aria-hidden="true" {...filled}>
           <path d="M3.5 19.5v-15h3.2l5.3 8.1 5.3-8.1h3.2v15h-3.1V10l-4.5 6.8h-1.8L6.6 10v9.5H3.5Z" />
+        </svg>
+      );
+    // ── appearance modes ──
+    case "sun":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56" />
+        </svg>
+      );
+    case "moon":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M20.2 14.6A8.5 8.5 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z" />
+        </svg>
+      );
+    case "monitor":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M8.5 20h7M12 16v4" />
         </svg>
       );
     default:

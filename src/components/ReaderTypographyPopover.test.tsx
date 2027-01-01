@@ -574,4 +574,75 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
       await i18n.changeLanguage("en");
     }
   });
+
+  it("switches between Light, Dark, and System appearance modes directly from the Aa popover and stays in sync with global store", async () => {
+    useUi.getState().setPalette("paper");
+    useUi.getState().setMode("light");
+
+    const { container } = renderReader();
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
+    fireEvent.click(aaBtn);
+    const dialog = await screen.findByRole("dialog");
+
+    const lightBtn = dialog.querySelector(
+      'button[data-theme-mode="light"]',
+    ) as HTMLButtonElement;
+    const darkBtn = dialog.querySelector(
+      'button[data-theme-mode="dark"]',
+    ) as HTMLButtonElement;
+    const systemBtn = dialog.querySelector(
+      'button[data-theme-mode="system"]',
+    ) as HTMLButtonElement;
+
+    expect(lightBtn).toBeTruthy();
+    expect(darkBtn).toBeTruthy();
+    expect(systemBtn).toBeTruthy();
+
+    expect(lightBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(darkBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(systemBtn.getAttribute("aria-pressed")).toBe("false");
+
+    const paperSwatch = dialog.querySelector(
+      'button[data-theme-preset="paper"] .reader-typo-theme-swatch',
+    ) as HTMLElement;
+    expect(paperSwatch).toBeTruthy();
+    const lightSwatchBg = paperSwatch.style.background;
+
+    // Switch to dark mode
+    fireEvent.click(darkBtn);
+    expect(useUi.getState().mode).toBe("dark");
+    expect(darkBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(darkBtn.classList.contains("on")).toBe(true);
+    expect(lightBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(paperSwatch.style.background).not.toBe(lightSwatchBg);
+
+    // Switch to system mode
+    fireEvent.click(systemBtn);
+    expect(useUi.getState().mode).toBe("system");
+    expect(systemBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(darkBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Switch back to light mode
+    fireEvent.click(lightBtn);
+    expect(useUi.getState().mode).toBe("light");
+    expect(lightBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(paperSwatch.style.background).toBe(lightSwatchBg);
+
+    // Selecting a dark-first palette updates the mode switcher in sync
+    const obsidianBtn = dialog.querySelector(
+      'button[data-theme-preset="obsidian-nocturne"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(obsidianBtn);
+    expect(useUi.getState().mode).toBe("dark");
+    expect(darkBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(lightBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Restore clean defaults
+    useUi.getState().setPalette("paper");
+    useUi.getState().setMode("light");
+  });
 });

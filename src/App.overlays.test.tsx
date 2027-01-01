@@ -376,7 +376,7 @@ describe("App overlay guards and Escape isolation", () => {
     "pressing Escape inside %s closes only that overlay and preserves Focus Mode and AI Summary",
     async (kind, selector) => {
       h.activeOverlay = kind;
-      const { container } = renderApp();
+      renderApp();
 
       await waitFor(() => {
         expect(document.querySelector(selector)).toBeTruthy();
