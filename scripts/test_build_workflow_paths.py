@@ -108,37 +108,79 @@ def parse_push_paths_ignore(workflow_text: str) -> list[str]:
     return patterns
 
 
+def _glob_char_class(pattern: str, start: int) -> tuple[str, int] | None:
+    """Parse a GitHub filter-pattern `[...]` character class at `start`."""
+    end = pattern.find("]", start + 1)
+    if end == -1:
+        return None
+    inner = pattern[start + 1 : end]
+    if not inner:
+        return None
+    if inner[0] == "!":
+        inner = "^" + inner[1:]
+    # Escape backslashes and regex metacharacters that keep their literal
+    # meaning inside a character class while preserving ranges and `^`.
+    escaped = []
+    for idx, ch in enumerate(inner):
+        if ch in "\\]":
+            escaped.append("\\" + ch)
+        elif ch == "-" and (idx == 0 or idx == len(inner) - 1):
+            escaped.append("\\-")
+        else:
+            escaped.append(ch)
+    return "[" + "".join(escaped) + "]", end + 1
+
+
 def github_glob_to_regex(pattern: str) -> re.Pattern[str]:
-    """Convert a GitHub Actions path filter glob into a compiled regex."""
-    regex_parts: list[str] = ["^"]
+    """Convert a GitHub Actions path filter glob into a compiled regex.
+
+    Follows GitHub's documented filter pattern syntax, including `*`, `**`,
+    `?` (zero or one of the preceding character), `+` (one or more of the
+    preceding character), bracketed ranges, and backslash escapes.
+    """
+    atoms: list[str] = []
     idx = 0
     length = len(pattern)
 
     while idx < length:
         if pattern.startswith("/**/", idx):
-            regex_parts.append("(?:/|/.+/)")
+            atoms.append("(?:/|/.+/)")
             idx += 4
         elif idx == 0 and pattern.startswith("**/", idx):
-            regex_parts.append("(?:.*/)?")
+            atoms.append("(?:.*/)?")
             idx += 3
         elif pattern.startswith("/**", idx) and idx + 3 == length:
-            regex_parts.append("/.*")
+            atoms.append("/.*")
             idx += 3
         elif pattern.startswith("**", idx):
-            regex_parts.append(".*")
+            atoms.append(".*")
             idx += 2
         elif pattern[idx] == "*":
-            regex_parts.append("[^/]*")
+            atoms.append("[^/]*")
             idx += 1
-        elif pattern[idx] == "?":
-            regex_parts.append("[^/]")
+        elif pattern[idx] in "?+":
+            quantifier = pattern[idx]
             idx += 1
+            if atoms:
+                atoms[-1] = f"(?:{atoms[-1]}){quantifier}"
+            else:
+                atoms.append(re.escape(quantifier))
+        elif pattern[idx] == "[":
+            parsed = _glob_char_class(pattern, idx)
+            if parsed is None:
+                atoms.append(re.escape(pattern[idx]))
+                idx += 1
+            else:
+                atom, idx = parsed
+                atoms.append(atom)
+        elif pattern[idx] == "\\" and idx + 1 < length:
+            atoms.append(re.escape(pattern[idx + 1]))
+            idx += 2
         else:
-            regex_parts.append(re.escape(pattern[idx]))
+            atoms.append(re.escape(pattern[idx]))
             idx += 1
 
-    regex_parts.append("$")
-    return re.compile("".join(regex_parts))
+    return re.compile("^" + "".join(atoms) + "$")
 
 
 def is_ignored_path(rel_path: str, patterns: list[str]) -> bool:
@@ -202,6 +244,7 @@ class TestBuildWorkflowPathsIgnore(unittest.TestCase):
 
     def test_known_non_desktop_files_and_self_are_ignored(self) -> None:
         expected_ignored = [
+            ".github/dependabot.yml",
             ".github/workflows/build-neutts-sidecar.yml",
             "scripts/upload-release-assets.py",
             "scripts/test_upload_release_assets.py",
@@ -275,6 +318,14 @@ on:
                 ["scripts/*.py", "!scripts/select-macos-runner.py"],
             )
         )
+        # GitHub's `?`/`+` apply to the preceding character, unlike fnmatch.
+        self.assertTrue(is_ignored_path("v", ["v1?"]))
+        self.assertTrue(is_ignored_path("v1", ["v1?"]))
+        self.assertFalse(is_ignored_path("v12", ["v1?"]))
+        self.assertFalse(is_ignored_path("v", ["v1+"]))
+        self.assertTrue(is_ignored_path("v11", ["v1+"]))
+        self.assertTrue(is_ignored_path("scripts/a.py", ["scripts/[ab].py"]))
+        self.assertTrue(is_ignored_path("scripts/v1.py", ["scripts/v1\\.py"]))
 
 
 if __name__ == "__main__":
