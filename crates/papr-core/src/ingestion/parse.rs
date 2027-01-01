@@ -371,12 +371,7 @@ fn extract_rss_item_comments_str(xml: &str) -> Vec<RssItemCommentsMeta> {
     items
 }
 
-fn find_xml_tag_start(
-    lower: &str,
-    tag_name: &str,
-    from: usize,
-    mask: &[bool],
-) -> Option<usize> {
+fn find_xml_tag_start(lower: &str, tag_name: &str, from: usize, mask: &[bool]) -> Option<usize> {
     let needle = format!("<{tag_name}");
     let mut pos = from;
     while let Some(abs) = find_unmasked(lower, &needle, pos, mask) {
@@ -391,12 +386,7 @@ fn find_xml_tag_start(
 
 /// Extract a tag's text. CDATA content is returned verbatim (no entity
 /// decoding); plain text is entity-decoded.
-fn extract_xml_tag_text(
-    xml: &str,
-    lower: &str,
-    mask: &[bool],
-    tag_name: &str,
-) -> Option<String> {
+fn extract_xml_tag_text(xml: &str, lower: &str, mask: &[bool], tag_name: &str) -> Option<String> {
     let mut cursor = 0;
     let close_needle = format!("</{tag_name}>");
     while let Some(start) = find_xml_tag_start(lower, tag_name, cursor, mask) {
