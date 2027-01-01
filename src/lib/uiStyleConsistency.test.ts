@@ -412,4 +412,28 @@ describe("UI style consistency & list selection symmetry", () => {
       ).toEqual([]);
     }
   });
+
+  it("couples the AI chat Aa size to the transcript and keeps narrow AI headers / reader toolbars untruncated", () => {
+    // The Aa cycle must target the classes actually rendered by AIChatPanel
+    // (.ai-chat-msg / .ai-chat-msg.assistant .ai-prose), not a dead selector.
+    expect(aiChatPanelCss).toContain(".ai-chat[data-font-size] .ai-chat-msg");
+    expect(aiChatPanelCss).toContain("var(--ai-msg-fs");
+    expect(aiChatPanelCss).not.toContain(".ai-msg-bubble");
+
+    // Narrow AI panels collapse the segmented tab labels to icons.
+    expect(aiChatPanelCss).toContain("container-type: inline-size");
+    expect(aiChatPanelCss).toContain("@container (max-width: 400px)");
+    expect(aiChatPanelCss).toMatch(
+      /\.ai-head-tab span\s*\{\s*display:\s*none;/,
+    );
+
+    // With the AI chat open the reader toolbar compacts and hides the
+    // secondary prev/next arrows so the translation switch never clips.
+    expect(stylesCss).toMatch(
+      /@media \(max-width: 1660px\)[\s\S]*?\.window\.with-ai-chat \.reader-toolbar/,
+    );
+    expect(stylesCss).toMatch(
+      /@media \(max-width: 1600px\)[\s\S]*?\.window\.with-ai-chat \.reader-tb-left > \.tb-btn/,
+    );
+  });
 });

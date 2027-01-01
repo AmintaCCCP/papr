@@ -285,6 +285,10 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
         expect(screen.getByText("Typography and Code")).toBeTruthy();
       });
 
+      expect(screen.getByTestId("toolbar-eink-badge").textContent).toBe(
+        i18n.t("eink.badgeShort"),
+      );
+
       const aaBtn = container.querySelector(
         ".tb-btn.tb-aa",
       ) as HTMLButtonElement;
@@ -298,6 +302,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
       fireEvent.click(disableBtn);
 
       expect(useEinkMode.getState().enabled).toBe(false);
+      expect(screen.queryByTestId("toolbar-eink-badge")).toBeNull();
       expect(
         dialog.querySelector('[data-eink-override-banner="true"]'),
       ).toBeNull();
@@ -316,6 +321,10 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
         expect(screen.getByText("Typography and Code")).toBeTruthy();
       });
 
+      expect(screen.getByTestId("toolbar-lcd-badge").textContent).toBe(
+        i18n.t("lcd.badgeShort"),
+      );
+
       const aaBtn = container.querySelector(
         ".tb-btn.tb-aa",
       ) as HTMLButtonElement;
@@ -329,6 +338,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
       fireEvent.click(disableBtn);
 
       expect(useReflectiveLcd.getState().enabled).toBe(false);
+      expect(screen.queryByTestId("toolbar-lcd-badge")).toBeNull();
       expect(
         dialog.querySelector('[data-lcd-override-banner="true"]'),
       ).toBeNull();

@@ -1286,6 +1286,8 @@ function AIChatPanel({
             type="button"
             role="tab"
             aria-selected={!promptsOpen}
+            title={t("ai.tabChat")}
+            aria-label={t("ai.tabChat")}
             className={`ai-head-tab${!promptsOpen ? " on" : ""}`}
             onClick={() => setPromptsOpen(false)}
           >
@@ -1296,6 +1298,8 @@ function AIChatPanel({
             type="button"
             role="tab"
             aria-selected={promptsOpen}
+            title={t("ai.tabPrompts")}
+            aria-label={t("ai.tabPrompts")}
             className={`ai-head-tab${promptsOpen ? " on" : ""}`}
             onClick={() => {
               setPromptsOpen(true);
@@ -1303,6 +1307,7 @@ function AIChatPanel({
               setPickerOpen(false);
             }}
           >
+            <Icon name="book" size={13} />
             <span>{t("ai.tabPrompts")}</span>
           </button>
         </div>

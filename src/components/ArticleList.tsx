@@ -23,6 +23,7 @@ import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useHoverPopover } from "../hooks/useHoverPopover";
+import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { useReleaseRevealOnInteract } from "../hooks/useRevealSelected";
 import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
@@ -1773,6 +1774,7 @@ function ArticleList({ onToast }: Props) {
     fallbackHeight: 360,
     offsetY: 6,
   });
+  const onListMenuKeyDown = useMenuKeyboard(listMenuPopRef, listMenuOpen);
 
   const olderCopy = getArticleListAgeGroupCopy(i18n.language);
   const [olderCounts, setOlderCounts] = useState<OlderUnreadCounts | null>(
@@ -2006,6 +2008,7 @@ function ArticleList({ onToast }: Props) {
             aria-label={t("articleList.moreOptions")}
             data-papr-overlay="menu"
             style={{ left: listMenuPos.left, top: listMenuPos.top }}
+            onKeyDown={onListMenuKeyDown}
           >
             {topicId != null && (
               <div className="toolbar-menu-group">

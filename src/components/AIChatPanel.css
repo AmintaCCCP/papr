@@ -1,6 +1,23 @@
 /* Custom quick prompts manager & leading `/` slash menu for AIChatPanel.
  * Uses only design tokens declared in src/styles.css (zero hardcoded hex). */
 
+.ai-chat {
+  container-type: inline-size;
+}
+
+/* Narrow panels (<=400px) cannot fit the tab labels plus up to six header
+   action buttons on one 48px line; collapse the segmented tabs to icons.
+   Both tabs keep aria-label/title, so the icon-only state stays accessible. */
+@container (max-width: 400px) {
+  .ai-head-tab {
+    padding: 0 6px;
+  }
+
+  .ai-head-tab span {
+    display: none;
+  }
+}
+
 .ai-head-tabs {
   display: inline-flex;
   align-items: center;
@@ -66,8 +83,10 @@
   --ai-msg-fs: 15px;
 }
 
-.ai-chat .ai-msg-bubble,
-.ai-chat .ai-prose {
+/* Higher specificity than the .ai-chat-msg / .ai-chat-msg.assistant .ai-prose
+   font sizes in styles.css, so the Aa cycle actually changes the transcript. */
+.ai-chat[data-font-size] .ai-chat-msg,
+.ai-chat[data-font-size] .ai-chat-msg.assistant .ai-prose {
   font-size: var(--ai-msg-fs, 13.5px);
 }
 

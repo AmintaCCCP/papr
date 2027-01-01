@@ -11,7 +11,7 @@ import {
   REFLECTIVE_LCD_STORAGE_KEY,
   useReflectiveLcd,
 } from "../reflectiveLcd";
-import EinkControlPopover from "./EinkControlPopover";
+import { DisplayModeControls } from "./EinkControlPopover";
 import EinkOverlay from "./EinkOverlay";
 import ReflectiveLcdOverlay from "./ReflectiveLcdOverlay";
 
@@ -28,7 +28,7 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 
-describe("EinkControlPopover & EinkOverlay", () => {
+describe("DisplayModeControls & EinkOverlay", () => {
   beforeEach(() => {
     window.localStorage.clear();
     applyEinkToDom({ ...DEFAULT_EINK_STATE, enabled: false });
@@ -44,27 +44,16 @@ describe("EinkControlPopover & EinkOverlay", () => {
     cleanup();
   });
 
-  it("opens popover, toggles E-Ink mode, mounts overlay, switches ambient presets, and adjusts sliders", () => {
+  it("toggles E-Ink mode, mounts overlay, switches ambient presets, and adjusts sliders", () => {
     render(
       <>
-        <EinkControlPopover />
+        <DisplayModeControls />
         <EinkOverlay />
       </>,
     );
 
     // Overlay is not mounted while E-Ink is off.
     expect(screen.queryByTestId("eink-overlay")).toBeNull();
-
-    const trigger = screen.getByRole("button", {
-      name: en.eink.toolbarButton,
-    });
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
-
-    fireEvent.click(trigger);
-    expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    expect(
-      screen.getByRole("dialog", { name: en.eink.popoverTitle }),
-    ).toBeTruthy();
 
     // Master switch enables E-Ink mode and renders the non-interactive overlay.
     const masterSwitch = screen.getByRole("switch", {
@@ -125,19 +114,10 @@ describe("EinkControlPopover & EinkOverlay", () => {
     expect(useEinkMode.getState().monoImages).toBe(
       DEFAULT_EINK_STATE.monoImages,
     );
-
-    // Pressing Escape closes the popover cleanly.
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(
-      screen.queryByRole("dialog", { name: en.eink.popoverTitle }),
-    ).toBeNull();
   });
 
   it("auto-enables E-Ink mode when selecting an ambient preset while currently off", () => {
-    render(<EinkControlPopover />);
-    fireEvent.click(
-      screen.getByRole("button", { name: en.eink.toolbarButton }),
-    );
+    render(<DisplayModeControls />);
     fireEvent.click(
       screen.getByRole("button", { name: en.eink.ambientSunlight }),
     );
@@ -148,10 +128,7 @@ describe("EinkControlPopover & EinkOverlay", () => {
   });
 
   it("marks mono-images row muted while E-Ink is off and auto-enables E-Ink on click", () => {
-    render(<EinkControlPopover />);
-    fireEvent.click(
-      screen.getByRole("button", { name: en.eink.toolbarButton }),
-    );
+    render(<DisplayModeControls />);
 
     const monoSwitch = screen.getByRole("switch", {
       name: en.eink.monoImagesLabel,
@@ -169,30 +146,22 @@ describe("EinkControlPopover & EinkOverlay", () => {
     expect(monoRow?.classList.contains("is-muted")).toBe(false);
   });
 
-  it("shows toolbar status badges and switches cleanly between E-Ink and Reflective LCD panels", () => {
+  it("switches cleanly between E-Ink and Reflective LCD panels", () => {
     render(
       <>
-        <EinkControlPopover />
+        <DisplayModeControls />
         <EinkOverlay />
         <ReflectiveLcdOverlay />
       </>,
     );
 
-    expect(screen.queryByTestId("toolbar-eink-badge")).toBeNull();
-    expect(screen.queryByTestId("toolbar-lcd-badge")).toBeNull();
     expect(screen.queryByTestId("lcd-overlay")).toBeNull();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: en.eink.toolbarButton }),
-    );
-
-    // Enable E-Ink -> shows E-Ink toolbar badge.
+    // Enable E-Ink -> its overlay mounts.
     fireEvent.click(screen.getByRole("switch", { name: en.eink.enableLabel }));
-    expect(screen.getByTestId("toolbar-eink-badge").textContent).toBe(
-      en.eink.badgeShort,
-    );
+    expect(screen.getByTestId("eink-overlay")).toBeTruthy();
 
-    // Click Cool Silver FSTN panel -> enables Reflective LCD, disables E-Ink, swaps badge & overlay.
+    // Click Cool Silver FSTN panel -> enables Reflective LCD, disables E-Ink, swaps overlay.
     const silverBtn = document.querySelector(
       '[data-lcd-panel-btn="silver-fstn"]',
     ) as HTMLButtonElement;
@@ -202,21 +171,11 @@ describe("EinkControlPopover & EinkOverlay", () => {
     expect(useReflectiveLcd.getState().enabled).toBe(true);
     expect(useReflectiveLcd.getState().panel).toBe("silver-fstn");
     expect(useEinkMode.getState().enabled).toBe(false);
-    expect(screen.queryByTestId("toolbar-eink-badge")).toBeNull();
-    expect(screen.getByTestId("toolbar-lcd-badge").textContent).toBe(
-      en.lcd.badgeShort,
-    );
     expect(screen.queryByTestId("eink-overlay")).toBeNull();
     expect(
       screen.getByTestId("lcd-overlay").getAttribute("data-lcd-panel"),
     ).toBe("silver-fstn");
-    expect(
-      screen.getByRole("dialog", { name: en.lcd.sectionTitle }),
-    ).toBeTruthy();
-    const lcdTrigger = screen.getByRole("button", {
-      name: en.lcd.sectionTitle,
-    });
-    expect(lcdTrigger.getAttribute("title")).toBe(en.lcd.sectionTitle);
+    expect(screen.getByText(en.lcd.sectionTitle)).toBeTruthy();
     expect(screen.getByText(en.lcd.sectionSubtitle)).toBeTruthy();
   });
 
@@ -227,10 +186,7 @@ describe("EinkControlPopover & EinkOverlay", () => {
       enabled: false,
       ambient: "lamp",
     });
-    render(<EinkControlPopover />);
-    fireEvent.click(
-      screen.getByRole("button", { name: en.eink.toolbarButton }),
-    );
+    render(<DisplayModeControls />);
 
     const silverBtn = document.querySelector(
       '[data-lcd-panel-btn="silver-fstn"]',
@@ -269,10 +225,7 @@ describe("EinkControlPopover & EinkOverlay", () => {
       panel: "silver-fstn",
     });
 
-    render(<EinkControlPopover />);
-    fireEvent.click(
-      screen.getByRole("button", { name: en.eink.toolbarButton }),
-    );
+    render(<DisplayModeControls />);
     fireEvent.click(screen.getByRole("button", { name: en.eink.reset }));
 
     expect(useEinkMode.getState().enabled).toBe(false);

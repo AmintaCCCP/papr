@@ -25,6 +25,10 @@ export interface UseMenuKeyboardOptions {
 // `window` fallback listener never processes the same keypress twice.
 const handledEvents = new WeakSet<Event>();
 
+// ARIA menu items can be plain commands, checkboxes or radios.
+const MENU_ITEM_SELECTOR =
+  '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
+
 // Only the most recently opened menu handles the window-level keys. Every
 // menu is mounted by its own trigger, so several can coexist (a reader
 // context menu while the send-to menu is still open); without this the
@@ -46,22 +50,23 @@ export function useMenuKeyboard(
   const preserveRef = useRef(preserveSelection);
   preserveRef.current = preserveSelection;
 
-  // Restore focus to the trigger element when the menu unmounts, unless we
-  // are preserving an active DOM text selection (refocusing can clear it).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // Restore focus to the trigger element when the menu closes, unless we are
+  // preserving an active DOM text selection (refocusing can clear it). Keyed
+  // on `ready` so components that stay mounted while their menu toggles
+  // (Reader/ArticleList/Sidebar) still capture the element focused on open.
   useEffect(() => {
-    if (preserveSelection) return;
+    if (preserveSelection || !ready) return;
     const trigger = document.activeElement as HTMLElement | null;
     return () => {
       if (!preserveRef.current) trigger?.focus?.();
     };
-  }, []);
+  }, [ready, preserveSelection]);
 
   // Focus the first enabled menu item once the items are on screen.
   useEffect(() => {
     if (!ready || preserveSelection) return;
     const items =
-      ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
+      ref.current?.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR);
     const first = Array.from(items ?? []).find(
       (el) => !(el as HTMLButtonElement).disabled,
     );
@@ -78,8 +83,19 @@ export function useMenuKeyboard(
       preventDefault: () => void;
     }) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      // Menus such as the article-list overflow also host a <select> and
+      // range/number inputs; arrow keys there must keep their native behavior.
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        ref.current?.contains(active) &&
+        (active.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName))
+      ) {
+        return;
+      }
       const all = Array.from(
-        ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+        ref.current?.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR) ?? [],
       );
       const items = all.filter((el) => !(el as HTMLButtonElement).disabled);
       if (items.length === 0) return;

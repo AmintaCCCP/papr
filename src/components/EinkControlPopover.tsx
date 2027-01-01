@@ -1,10 +1,7 @@
-import { useId, useRef, useState } from "react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { EINK_BOUNDS, type EinkAmbientPreset, useEinkMode } from "../einkMode";
-import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { type ReflectiveLcdPanel, useReflectiveLcd } from "../reflectiveLcd";
-
-const POPOVER_WIDTH = 316;
 
 export function DisplayModeControls({
   compact = false,
@@ -310,87 +307,5 @@ export function DisplayModeControls({
         </div>
       )}
     </div>
-  );
-}
-
-export default function EinkControlPopover() {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const anchorRef = useRef<HTMLButtonElement>(null);
-  const popRef = useRef<HTMLDivElement>(null);
-
-  const enabled = useEinkMode((s) => s.enabled);
-  const lcdEnabled = useReflectiveLcd((s) => s.enabled);
-
-  const anyActive = enabled || lcdEnabled;
-  const modeTitle = lcdEnabled ? t("lcd.sectionTitle") : t("eink.popoverTitle");
-  const triggerLabel = lcdEnabled
-    ? t("lcd.sectionTitle")
-    : t("eink.toolbarButton");
-
-  const pos = useAnchoredPopover({
-    open,
-    anchorRef,
-    popoverRef: popRef,
-    onClose: () => setOpen(false),
-    fallbackWidth: POPOVER_WIDTH,
-    fallbackHeight: 480,
-  });
-
-  return (
-    <>
-      <button
-        ref={anchorRef}
-        type="button"
-        className={`tb-btn tb-eink ${open || anyActive ? "on" : ""} ${anyActive ? "has-mode-badge" : ""}`}
-        title={triggerLabel}
-        aria-label={triggerLabel}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        data-eink-active={enabled ? "true" : "false"}
-        data-lcd-active={lcdEnabled ? "true" : "false"}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <svg
-          width={16}
-          height={16}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.75}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <rect x="4" y="3" width="16" height="18" rx="2.5" />
-          <line x1="8" y1="8" x2="16" y2="8" />
-          <line x1="8" y1="12" x2="16" y2="12" />
-          <line x1="8" y1="16" x2="13" y2="16" />
-        </svg>
-        {enabled && (
-          <span className="tb-eink-badge" data-testid="toolbar-eink-badge">
-            {t("eink.badgeShort")}
-          </span>
-        )}
-        {!enabled && lcdEnabled && (
-          <span className="tb-eink-badge" data-testid="toolbar-lcd-badge">
-            {t("lcd.badgeShort")}
-          </span>
-        )}
-      </button>
-
-      {open && (
-        <div
-          ref={popRef}
-          className="eink-pop"
-          data-papr-overlay="popover"
-          role="dialog"
-          aria-label={modeTitle}
-          style={{ left: pos.left, top: pos.top }}
-        >
-          <DisplayModeControls />
-        </div>
-      )}
-    </>
   );
 }

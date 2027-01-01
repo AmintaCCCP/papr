@@ -609,7 +609,7 @@ button {
     display: none;
   }
 }
-@media (max-width: 1340px) {
+@media (max-width: 1400px) {
   .window.with-ai-chat {
     grid-template-columns:
       min(var(--col-sidebar), 210px)
@@ -627,19 +627,37 @@ button {
   .window.with-ai-chat .list-toolbar-actions {
     gap: 1px;
   }
+}
+/* With the AI chat open the reader column can be barely 500px wide at 1280px,
+   so the toolbar tightens its spacing and drops the secondary prev/next
+   arrows (also available via keyboard shortcuts) to keep the translation
+   switch untruncated when integrations are enabled. */
+@media (max-width: 1660px) {
   .window.with-ai-chat .reader-toolbar {
-    padding-inline: 10px;
-    gap: 2px;
+    padding-inline: 8px;
+    gap: 0;
+  }
+  .window.with-ai-chat .reader-tb-left,
+  .window.with-ai-chat .reader-tb-right {
+    gap: 0;
   }
   .window.with-ai-chat .reader-toolbar .tb-divider {
     margin: 0 2px;
   }
   .window.with-ai-chat .reader-tb-tr-seg {
-    margin-left: 2px;
+    margin-left: 0;
   }
   .window.with-ai-chat .reader-tb-tr-seg button {
-    padding: 0 6px;
+    padding: 0 4px;
     font-size: 11px;
+  }
+  .window.with-ai-chat .reader-toolbar .tb-spacer {
+    min-width: 0;
+  }
+}
+@media (max-width: 1600px) {
+  .window.with-ai-chat .reader-tb-left > .tb-btn {
+    display: none;
   }
 }
 .window.briefing-mode {

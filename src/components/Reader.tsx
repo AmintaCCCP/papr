@@ -21,6 +21,7 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { useDismiss } from "../hooks/useDismiss";
+import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import {
@@ -3436,6 +3437,7 @@ function Reader({ onToast }: Props) {
     fallbackHeight: 340,
     offsetY: 6,
   });
+  const onMoreMenuKeyDown = useMenuKeyboard(moreMenuPopRef, moreMenuOpen);
 
   const handleExportArticlePdf = () => {
     if (!a || exportingDocRef.current) return;
@@ -4812,6 +4814,7 @@ function Reader({ onToast }: Props) {
               role="menu"
               aria-label={t("reader.tbMoreActions")}
               style={{ left: moreMenuPos.left, top: moreMenuPos.top }}
+              onKeyDown={onMoreMenuKeyDown}
             >
               <div className="toolbar-menu-group">
                 <div className="toolbar-menu-group-label">

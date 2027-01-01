@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
+import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { fetchErrorText } from "../lib/errors";
@@ -242,6 +243,7 @@ function Sidebar({
     fallbackWidth: 212,
     fallbackHeight: 280,
   });
+  const onFeedsMenuKeyDown = useMenuKeyboard(feedsMenuPopRef, feedsMenuOpen);
   const handleExportOpml = async () => {
     if (exportingOpmlRef.current) return;
     exportingOpmlRef.current = true;
@@ -2197,6 +2199,7 @@ function Sidebar({
             left: feedsMenuPos.left,
             top: feedsMenuPos.top,
           }}
+          onKeyDown={onFeedsMenuKeyDown}
         >
           {onOpenFeedHealth && (
             <button
