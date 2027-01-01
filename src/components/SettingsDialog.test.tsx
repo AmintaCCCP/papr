@@ -1507,7 +1507,7 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     ).not.toContain("/");
   });
 
-  it("renders the FreshRSS SVG brand icon and omits unsupported placeholder sync services", async () => {
+  it("renders the FreshRSS brand logo image and omits unsupported placeholder sync services", async () => {
     h.freshrssStatus.mockResolvedValueOnce({
       connected: true,
       url: "https://rss.example.com",
@@ -1517,10 +1517,11 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     const { container } = renderDialog("sync");
 
     await waitFor(() => {
-      const logo = container.querySelector(".s-service .logo");
-      expect(logo).toBeTruthy();
-      expect(logo?.querySelector("svg")).toBeTruthy();
-      expect(logo?.textContent).not.toContain("⚡");
+      const freshrssLogo = container.querySelector<HTMLImageElement>(
+        '.s-service .logo.logo--brand img.brand-logo-img[data-brand="freshrss"]',
+      );
+      expect(freshrssLogo).toBeTruthy();
+      expect(freshrssLogo?.getAttribute("src")).toBeTruthy();
     });
 
     expect(container.querySelectorAll(".s-service--muted")).toHaveLength(0);

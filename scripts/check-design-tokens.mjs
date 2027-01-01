@@ -71,16 +71,6 @@ const WHITE_HEX_ALLOWLIST = new Set([
   "src/lib/articleInfoCard.ts",
 ]);
 
-// Third-party brand logo badge hex colors in SettingsDialog.tsx (FreshRSS,
-// Miniflux, RSSHub, YouTube) — never `#fff` or semantic status colors.
-const SETTINGS_BRAND_HEX = new Set([
-  "#0062be",
-  "#0089e0",
-  "#1f7aec",
-  "#f1471d",
-  "#ff0000",
-]);
-
 // ErrorBoundary keeps boot-safety fallbacks inside `var(--token, #...)`.
 const ERROR_BOUNDARY_PATH = "src/components/ErrorBoundary.tsx";
 const ERROR_BOUNDARY_FALLBACK_RE = new RegExp(
@@ -617,14 +607,6 @@ export function analyzeDesignTokens({
       if (
         rel === ERROR_BOUNDARY_PATH &&
         isIndexInRanges(fallbackRanges, match.index)
-      ) {
-        continue;
-      }
-
-      // SettingsDialog keeps fixed third-party brand logo backgrounds.
-      if (
-        rel === "src/components/SettingsDialog.tsx" &&
-        SETTINGS_BRAND_HEX.has(lower)
       ) {
         continue;
       }

@@ -17,9 +17,16 @@ import xiaohongshuLogo from "../assets/logos/xiaohongshu.png";
 import youtubeLogo from "../assets/logos/youtube.png";
 import zoteroLogo from "../assets/logos/zotero.png";
 import type { BuiltinKey } from "../lib/integrations";
-import type { PlatformLogoId } from "./PlatformLogo";
 
-export type BrandLogoId = PlatformLogoId | BuiltinKey | "freshrss" | "miniflux";
+export type BrandLogoId =
+  | "x"
+  | "xiaohongshu"
+  | "kuaishou"
+  | "rsshub"
+  | "youtube"
+  | BuiltinKey
+  | "freshrss"
+  | "miniflux";
 
 const BRAND_LOGO_SRC: Record<BrandLogoId, string> = {
   x: xLogo,
