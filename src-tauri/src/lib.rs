@@ -76,6 +76,7 @@ mod briefing_scheduler;
 mod commands;
 mod dedup_runner;
 mod diagnostics;
+mod feed_preview_commands;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
 // Zotero / Obsidian plus custom webhook + URL-scheme senders.
 mod integrations;
@@ -482,6 +483,7 @@ pub fn run() {
             commands::delete_folder,
             commands::list_feeds,
             commands::add_feed,
+            feed_preview_commands::preview_rss_feed,
             commands::preview_html_selector_feed,
             commands::add_html_selector_feed,
             commands::get_html_selector_recipe,
