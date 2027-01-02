@@ -123,6 +123,11 @@
 }
 
 .ttf-days-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   padding: 1px 5px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
@@ -291,6 +296,8 @@
   }
 
   .ttf-days-btn {
+    min-width: 24px;
+    min-height: 24px;
     padding: 2px 5px;
     font-size: 10.5px;
   }
@@ -335,6 +342,8 @@
   }
 
   .ttf-days-btn {
+    min-width: 24px;
+    min-height: 24px;
     padding: 1px 4px;
     font-size: 10px;
   }
@@ -624,7 +633,6 @@
   min-width: 8px;
   padding: 0;
   border: 0;
-  cursor: pointer;
   opacity: 0.88;
   transition: opacity var(--transition-fast);
 }
@@ -682,6 +690,8 @@
 .ttf-source-pill {
   display: inline-flex;
   align-items: center;
+  min-width: 24px;
+  min-height: 24px;
   gap: 5px;
   padding: 3px 7px;
   border-radius: var(--radius-sm);

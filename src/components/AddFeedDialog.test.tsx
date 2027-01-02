@@ -1067,4 +1067,50 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
     fireEvent.click(readBtn);
     expect(onOpenArticle).toHaveBeenCalledWith(777);
   });
+
+  it("supports WAI-ARIA tablist label, roving tabindex, Arrow/Home/End navigation, and tabpanel association", () => {
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    const { getByRole, getAllByRole } = render(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog onClose={() => {}} onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const tablist = getByRole("tablist");
+    expect(tablist.getAttribute("aria-label")).toBeTruthy();
+
+    const tabs = getAllByRole("tab");
+    expect(tabs).toHaveLength(10);
+    expect(tabs[0].getAttribute("tabindex")).toBe("0");
+    expect(
+      tabs.slice(1).every((t) => t.getAttribute("tabindex") === "-1"),
+    ).toBe(true);
+
+    const panel = getByRole("tabpanel");
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+    expect(tabs[0].getAttribute("aria-controls")).toBe(panel.id);
+
+    tabs[0].focus();
+    fireEvent.keyDown(tabs[0], { key: "ArrowRight" });
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(tabs[1]);
+
+    fireEvent.keyDown(tabs[1], { key: "End" });
+    expect(tabs[9].getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(tabs[9]);
+    expect(getByRole("tabpanel").getAttribute("aria-labelledby")).toBe(
+      tabs[9].id,
+    );
+
+    fireEvent.keyDown(tabs[9], { key: "Home" });
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(tabs[0]);
+  });
 });

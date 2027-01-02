@@ -868,8 +868,10 @@
   font-size: 12px;
 }
 
-.wiki-compile-quote-menu-search-input:focus {
-  outline: none;
+.wiki-compile-quote-menu-search-input:focus,
+.wiki-compile-quote-menu-search-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 

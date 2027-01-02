@@ -1198,13 +1198,14 @@ describe("popup.js", () => {
           .size,
       ).toBe(2);
 
-      // Clicking subBtn retains focus and blocks duplicate protocol handoffs during cooldown.
+      // Clicking subBtn retains focus, syncs aria-label with visible state, and blocks duplicate protocol handoffs during cooldown.
       subBtns[0].focus();
       expect(document.activeElement).toBe(subBtns[0]);
       subBtns[0].click();
       expect(document.activeElement).toBe(subBtns[0]);
       expect(subBtns[0].disabled).toBe(false);
       expect(subBtns[0].getAttribute("aria-disabled")).toBe("true");
+      expect(subBtns[0].getAttribute("aria-label")).toBe("Sent: Blog A");
       expect(document.querySelectorAll("iframe")).toHaveLength(1);
 
       // Second click during cooldown is ignored (no second iframe launched).
@@ -1212,18 +1213,65 @@ describe("popup.js", () => {
       expect(document.querySelectorAll("iframe")).toHaveLength(1);
       expect(document.activeElement).toBe(subBtns[0]);
 
-      // After cooldown, aria-disabled is removed and clicking works again.
+      // After cooldown, aria-disabled is removed, aria-label restores, and clicking works again.
       vi.advanceTimersByTime(2500);
       expect(subBtns[0].hasAttribute("aria-disabled")).toBe(false);
+      expect(subBtns[0].getAttribute("aria-label")).toBe(
+        "Subscribe in Papr: Blog A",
+      );
       subBtns[0].click();
+      expect(subBtns[0].getAttribute("aria-label")).toBe("Sent: Blog A");
       expect(document.querySelectorAll("iframe")).toHaveLength(1);
 
-      // Copy status announces success on the persistent live region without moving focus.
+      // Copy status announces success on the persistent live region without moving focus,
+      // and keeps aria-label in sync with visible text before and after cooldown.
       copyBtns[0].focus();
       copyBtns[0].click();
       await vi.advanceTimersByTimeAsync(0);
       expect(document.activeElement).toBe(copyBtns[0]);
       expect(copyStatus?.textContent).toBe("Copied: Blog A");
+      expect(copyBtns[0].getAttribute("aria-label")).toBe("Copied: Blog A");
+      vi.advanceTimersByTime(1500);
+      expect(copyBtns[0].getAttribute("aria-label")).toBe("Copy URL: Blog A");
+
+      // Copy failure updates aria-label to match visible error label and restores after cooldown.
+      const prevClipboard = navigator.clipboard;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: () => Promise.reject(new Error("denied")),
+        },
+      });
+      const prevExecCommand = document.execCommand;
+      document.execCommand = () => false;
+      try {
+        copyBtns[0].click();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(copyStatus?.textContent).toBe("Copy failed: Blog A");
+        expect(copyBtns[0].getAttribute("aria-label")).toBe(
+          "Copy failed: Blog A",
+        );
+        vi.advanceTimersByTime(1500);
+        expect(copyBtns[0].getAttribute("aria-label")).toBe("Copy URL: Blog A");
+      } finally {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: prevClipboard,
+        });
+        document.execCommand = prevExecCommand;
+      }
+
+      // Light & dark --accent-border tokens meet WCAG 2.2 SC 1.4.11 (>= 3:1).
+      const popupHtml = fs.readFileSync(
+        path.join(EXT_DIR, "popup.html"),
+        "utf8",
+      );
+      expect(popupHtml).toContain(
+        "--accent-border: oklch(0.53 0.13 38 / 0.80);",
+      );
+      expect(popupHtml).toContain(
+        "--accent-border: oklch(0.74 0.13 45 / 0.70);",
+      );
     } finally {
       g.chrome = prevChrome;
       g.PaprDetect = prevDetect;

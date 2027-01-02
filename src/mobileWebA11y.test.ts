@@ -927,4 +927,145 @@ describe("Mobile PWA accessibility primitives", () => {
     );
     expect(STYLES_CSS).toMatch(/\.reader-feed-name\s*\{[^}]*margin:\s*0;/);
   });
+
+  it("supports ArrowRight read toggle and single-pointer inline triage action sheet on article cards", async () => {
+    window.history.replaceState(null, "", "/");
+    localStorage.clear();
+    await bootMobileApp();
+
+    const card = document.querySelector(
+      '.article-card[data-id="101"]',
+    ) as HTMLElement;
+    expect(card).toBeTruthy();
+    expect(card.classList.contains("is-read")).toBe(false);
+
+    // ArrowRight toggles read state and keeps focus on the card.
+    card.focus();
+    card.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flushMicrotasks(20);
+    expect(card.classList.contains("is-read")).toBe(true);
+    expect(document.activeElement).toBe(card);
+
+    // Inline single-pointer action button opens #triage-sheet without opening the article.
+    const actionsBtn = card.querySelector(
+      ".article-card-actions-btn",
+    ) as HTMLButtonElement;
+    expect(actionsBtn).toBeTruthy();
+    expect(actionsBtn.getAttribute("aria-haspopup")).toBe("menu");
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
+
+    actionsBtn.focus();
+    actionsBtn.click();
+
+    const triageSheet = document.getElementById("triage-sheet") as HTMLElement;
+    expect(triageSheet.classList.contains("hidden")).toBe(false);
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      document.getElementById("reader-view")?.classList.contains("active"),
+    ).toBe(false);
+    expect(triageSheet.querySelectorAll("[data-triage-action]")).toHaveLength(
+      3,
+    );
+
+    // Clicking Read/Unread action closes sheet and restores focus to trigger.
+    (
+      triageSheet.querySelector(
+        '[data-triage-action="read"]',
+      ) as HTMLButtonElement
+    ).click();
+    await flushMicrotasks(20);
+    expect(triageSheet.classList.contains("hidden")).toBe(true);
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(card.classList.contains("is-read")).toBe(false);
+  });
+
+  it("syncs drawer aria-expanded/aria-controls, nav aria-current, and roving tabindex on highlight selection colors", async () => {
+    await bootMobileApp();
+
+    const menuBtn = document.getElementById("menu-btn") as HTMLButtonElement;
+    const titleCatBtn = document.getElementById(
+      "title-cat-btn",
+    ) as HTMLButtonElement;
+    expect(menuBtn.getAttribute("aria-controls")).toBe("drawer");
+    expect(menuBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(titleCatBtn.getAttribute("aria-controls")).toBe("drawer");
+    expect(titleCatBtn.getAttribute("aria-expanded")).toBe("false");
+
+    menuBtn.click();
+    expect(menuBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(titleCatBtn.getAttribute("aria-expanded")).toBe("true");
+
+    const activeNav = document.querySelector(
+      '#drawer-content .nav-item[aria-current="page"]',
+    );
+    expect(activeNav).toBeTruthy();
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(menuBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(titleCatBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // Highlight selection bar radio group has roving tabindex and arrow key switching.
+    const colorDots = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        "#hl-selection-colors .hl-color-dot",
+      ),
+    );
+    expect(
+      colorDots.filter((d) => d.getAttribute("tabindex") === "0"),
+    ).toHaveLength(1);
+    colorDots[0].focus();
+    colorDots[0].dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(colorDots[1].getAttribute("aria-checked")).toBe("true");
+    expect(colorDots[1].getAttribute("tabindex")).toBe("0");
+    expect(colorDots[0].getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("enforces WCAG 2.2 AA contrast tokens and --control-border on interactive controls in mobile styles.css", () => {
+    expect(STYLES_CSS).toContain("--accent: #963d20;");
+    expect(STYLES_CSS).toContain("--accent: #e69878;");
+    expect(STYLES_CSS).toContain("--star: #8a5600;");
+    expect(STYLES_CSS).toContain("--hl-yellow: #94680a;");
+    expect(STYLES_CSS).not.toMatch(
+      /\.article-card\.is-read\s+\.article-card-body[\s\S]{0,60}opacity:\s*0\.65/,
+    );
+    expect(STYLES_CSS).not.toMatch(
+      /\.nav-tag-pill-count\s*\{[^}]*opacity:\s*0\.75/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.reader-hl-fallback-btn\s*\{[^}]*border:\s*1px solid var\(--control-border\)/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.hl-note-tab\s*\{[^}]*border:\s*1px solid var\(--control-border\)/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.hl-note-textarea\s*\{[^}]*border:\s*1px solid var\(--control-border\)/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.podcast-speed-btn\s*\{[^}]*border:\s*1px solid var\(--control-border\)/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.podcast-scrubber::-moz-range-track\s*\{[^}]*background:\s*var\(--control-border\)/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.article-card-actions-btn\s*\{[^}]*min-width:\s*36px;[^}]*min-height:\s*36px;/,
+    );
+  });
 });

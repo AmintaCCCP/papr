@@ -111,6 +111,11 @@
   border-color: var(--accent);
 }
 
+.edit-http-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 .edit-http-input:disabled {
   opacity: 0.6;
 }

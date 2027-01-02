@@ -932,7 +932,7 @@ export default function AiSettingsSection({
         </h3>
         <div className="ai-budget-card">
           <div className="ai-budget-head">
-            <span>
+            <span id="ai-budget-bar-label">
               {t("settings.ai.budgetUsedLabel", {
                 used: formatUsd(used),
                 limit:
@@ -953,6 +953,7 @@ export default function AiSettingsSection({
             className="ai-budget-bar"
             id="ai-budget-bar"
             role="progressbar"
+            aria-labelledby="ai-budget-bar-label"
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(pct)}

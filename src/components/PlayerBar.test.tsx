@@ -478,12 +478,14 @@ describe("PlayerBar Web Speech TTS", () => {
       expect(sleepBtn).toBeTruthy();
 
       fireEvent.click(sleepBtn);
-      expect(screen.getByRole("menuitem", { name: /15 min/i })).toBeTruthy();
       expect(
-        screen.queryByRole("menuitem", { name: /End of episode/i }),
+        screen.getByRole("menuitemradio", { name: /15 min/i }),
+      ).toBeTruthy();
+      expect(
+        screen.queryByRole("menuitemradio", { name: /End of episode/i }),
       ).toBeNull();
 
-      fireEvent.click(screen.getByRole("menuitem", { name: /15 min/i }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /15 min/i }));
       expect(usePlayer.getState().sleepTimer?.mode).toBe("countdown");
       expect(usePlayer.getState().playing).toBe(true);
 

@@ -298,4 +298,49 @@ describe("TinyAsrSettingsPanel", () => {
     expect(screen.getByText("内蔵エンジン・外部ツール不要")).toBeTruthy();
     expect(screen.getByText("オンデマンド言語モデルパック")).toBeTruthy();
   });
+
+  it("supports roving tabIndex, Arrow/Home/End keyboard navigation, and tabpanel linkage", async () => {
+    vi.mocked(tinyasrApi.getTinyAsrConfig).mockResolvedValue(
+      makeConfig({ localEngine: "qwen3" }),
+    );
+    vi.mocked(tinyasrApi.saveTinyAsrConfig).mockImplementation(async (cfg) => ({
+      ...makeConfig(),
+      ...cfg,
+    }));
+
+    render(
+      <TinyAsrSettingsPanel language="en">
+        <div data-testid="qwen3-panel-content">Qwen3 Content</div>
+      </TinyAsrSettingsPanel>,
+    );
+
+    const tablist = await screen.findByRole("tablist");
+    const qwenTab = screen.getByRole("tab", { name: /Qwen3/i });
+    const tinyTab = screen.getByRole("tab", { name: /TinyASR/i });
+
+    expect(qwenTab.getAttribute("tabindex")).toBe("0");
+    expect(tinyTab.getAttribute("tabindex")).toBe("-1");
+    const initialPanel = screen.getByRole("tabpanel");
+    expect(initialPanel.id).toBe(qwenTab.getAttribute("aria-controls"));
+    expect(initialPanel.getAttribute("aria-labelledby")).toBe(qwenTab.id);
+
+    qwenTab.focus();
+    fireEvent.keyDown(tablist, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(tinyTab.getAttribute("aria-selected")).toBe("true");
+      expect(tinyTab.getAttribute("tabindex")).toBe("0");
+      expect(qwenTab.getAttribute("tabindex")).toBe("-1");
+      expect(document.activeElement).toBe(tinyTab);
+    });
+
+    const tinyPanel = screen.getByRole("tabpanel");
+    expect(tinyPanel.id).toBe(tinyTab.getAttribute("aria-controls"));
+    expect(tinyPanel.getAttribute("aria-labelledby")).toBe(tinyTab.id);
+
+    fireEvent.keyDown(tablist, { key: "Home" });
+    await waitFor(() => {
+      expect(qwenTab.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(qwenTab);
+    });
+  });
 });

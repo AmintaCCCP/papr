@@ -191,8 +191,8 @@
       podcast: "播客",
       podcastPlay: "播放",
       podcastPause: "暂停",
-      podcastSeekBack: "快退 15 秒",
-      podcastSeekForward: "快进 30 秒",
+      podcastSeekBack: "-15s 快退 15 秒",
+      podcastSeekForward: "+30s 快进 30 秒",
       podcastSpeed: "播放倍速",
       podcastScrub: "播放进度",
       podcastSynced: "已同步",
@@ -212,6 +212,9 @@
       swipeSavedReadLater: "已加稍后阅读",
       swipeStarred: "已收藏",
       swipeUnstarred: "已取消收藏",
+      articleActions: "文章操作",
+      starAction: "收藏",
+      unstarAction: "取消收藏",
       undo: "撤销",
       pullToRefresh: "下拉刷新",
       releaseToRefresh: "松手刷新订阅流",
@@ -410,8 +413,8 @@
       podcast: "Podcast",
       podcastPlay: "Play",
       podcastPause: "Pause",
-      podcastSeekBack: "Rewind 15 seconds",
-      podcastSeekForward: "Forward 30 seconds",
+      podcastSeekBack: "-15s Rewind 15 seconds",
+      podcastSeekForward: "+30s Forward 30 seconds",
       podcastSpeed: "Playback speed",
       podcastScrub: "Playback progress",
       podcastSynced: "Synced",
@@ -431,6 +434,9 @@
       swipeSavedReadLater: "In Read Later",
       swipeStarred: "Starred",
       swipeUnstarred: "Removed star",
+      articleActions: "Article actions",
+      starAction: "Star",
+      unstarAction: "Remove star",
       undo: "Undo",
       pullToRefresh: "Pull to refresh",
       releaseToRefresh: "Release to refresh",
@@ -1035,6 +1041,95 @@
     return true;
   }
 
+  function setToggleActiveState(el, active, attr = "aria-pressed") {
+    if (!el) return;
+    const isActive = Boolean(active);
+    el.classList.toggle("active", isActive);
+    if (attr === "aria-current") {
+      if (isActive) {
+        el.setAttribute("aria-current", "page");
+      } else {
+        el.removeAttribute("aria-current");
+      }
+    } else {
+      el.setAttribute(attr, isActive ? "true" : "false");
+    }
+  }
+
+  function bindRovingRadioGroup(container, itemSelector, onSelect) {
+    if (!container) return;
+    const getItems = () => Array.from(container.querySelectorAll(itemSelector));
+    const sync = () => {
+      const items = getItems();
+      const active =
+        items.find((el) => el.getAttribute("aria-checked") === "true") ||
+        items[0];
+      syncRovingTabindex(items, active);
+    };
+    sync();
+    container.addEventListener("keydown", (e) => {
+      const items = getItems();
+      handleRovingKeydown(
+        e,
+        items,
+        (nextItem) => {
+          if (typeof onSelect === "function") onSelect(nextItem);
+        },
+        { vertical: true, homeEnd: true },
+      );
+    });
+  }
+
+  function bindRovingTablist(container, itemSelector, onSelect) {
+    if (!container) return;
+    const getItems = () => Array.from(container.querySelectorAll(itemSelector));
+    const sync = () => {
+      const items = getItems();
+      const active =
+        items.find((el) => el.getAttribute("aria-selected") === "true") ||
+        items[0];
+      syncRovingTabindex(items, active);
+    };
+    sync();
+    container.addEventListener("keydown", (e) => {
+      const items = getItems();
+      handleRovingKeydown(
+        e,
+        items,
+        (nextItem) => {
+          if (typeof onSelect === "function") onSelect(nextItem);
+        },
+        { vertical: false, homeEnd: true },
+      );
+    });
+  }
+
+  function formatPodcastSpeedAriaLabel(rate) {
+    return `${formatRateLabel(rate)} ${tr("podcastSpeed")}`;
+  }
+
+  function syncPodcastButtonLabels(card, rate) {
+    if (!card) return;
+    const speedBtn = card.querySelector(".podcast-speed-btn");
+    if (speedBtn) {
+      const label = formatRateLabel(rate);
+      speedBtn.textContent = label;
+      speedBtn.setAttribute("aria-label", formatPodcastSpeedAriaLabel(rate));
+    }
+    const seekBack = card.querySelector(
+      '.podcast-seek-btn[data-seek-delta="-15"]',
+    );
+    if (seekBack) {
+      seekBack.setAttribute("aria-label", tr("podcastSeekBack"));
+    }
+    const seekFwd = card.querySelector(
+      '.podcast-seek-btn[data-seek-delta="30"]',
+    );
+    if (seekFwd) {
+      seekFwd.setAttribute("aria-label", tr("podcastSeekForward"));
+    }
+  }
+
   let toastTimer = null;
   function showToast(msg, actionHrefOrOpts, actionLabel) {
     const el = $("toast");
@@ -1257,13 +1352,22 @@
 
   function setPairError(msg) {
     const errEl = $("pair-error");
+    const inputEl = $("pair-token-input");
     if (!errEl) return;
     if (msg) {
       errEl.textContent = msg;
       errEl.classList.remove("hidden");
+      if (inputEl) {
+        inputEl.setAttribute("aria-invalid", "true");
+        inputEl.setAttribute("aria-describedby", "pair-error");
+      }
     } else {
       errEl.textContent = "";
       errEl.classList.add("hidden");
+      if (inputEl) {
+        inputEl.removeAttribute("aria-invalid");
+        inputEl.removeAttribute("aria-describedby");
+      }
     }
   }
 
@@ -2008,7 +2112,7 @@
   }
 
   function patchNavButton(btn, label, count, isActive) {
-    btn.classList.toggle("active", Boolean(isActive));
+    setToggleActiveState(btn, isActive, "aria-current");
     const labelEl = btn.querySelector(".nav-item-label");
     if (labelEl) setTextIfChanged(labelEl, label);
     const countEl = btn.querySelector(".nav-count");
@@ -2346,7 +2450,7 @@
           countSpan.className = "nav-tag-pill-count";
           pill.appendChild(countSpan);
         }
-        pill.classList.toggle("active", isAct("tag", tag.id));
+        setToggleActiveState(pill, isAct("tag", tag.id), "aria-pressed");
         const nameSpan = pill.querySelector(".nav-tag-pill-label");
         if (nameSpan) setTextIfChanged(nameSpan, `#${tag.name}`);
         const countSpan = pill.querySelector(".nav-tag-pill-count");
@@ -3376,10 +3480,7 @@
       playBtn.setAttribute("aria-pressed", isPlaying ? "true" : "false");
     }
 
-    const speedBtn = card.querySelector(".podcast-speed-btn");
-    if (speedBtn) {
-      speedBtn.textContent = formatRateLabel(podcastState.rate);
-    }
+    syncPodcastButtonLabels(card, podcastState.rate);
 
     const errBar = card.querySelector(".podcast-error-bar");
     if (errBar) {
@@ -3942,6 +4043,17 @@
     body.appendChild(titleEl);
 
     card.appendChild(body);
+
+    const actionsBtn = document.createElement("button");
+    actionsBtn.type = "button";
+    actionsBtn.className = "article-card-actions-btn";
+    actionsBtn.setAttribute("aria-haspopup", "menu");
+    actionsBtn.setAttribute("aria-expanded", "false");
+    actionsBtn.setAttribute("aria-label", tr("articleActions"));
+    actionsBtn.innerHTML =
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="19" r="1.8" /></svg>';
+    card.appendChild(actionsBtn);
+
     wrap.appendChild(card);
     patchArticleCardEl(wrap, a);
     return wrap;
@@ -3956,6 +4068,13 @@
       : itemOrCard.querySelector(":scope > .article-card");
     if (!card) return;
     card.classList.toggle("is-read", Boolean(a.isRead));
+    const actionsBtn = card.querySelector(":scope > .article-card-actions-btn");
+    if (actionsBtn) {
+      const actionLabel = a.title
+        ? `${tr("articleActions")}: ${a.title}`
+        : tr("articleActions");
+      actionsBtn.setAttribute("aria-label", actionLabel);
+    }
 
     if (wrap) {
       const isRead = Boolean(a.isRead);
@@ -4887,11 +5006,15 @@
     const active = normalizeHighlightColor(state.lastHighlightColor);
     const bar = $("hl-selection-bar");
     if (!bar) return;
-    bar.querySelectorAll(".hl-color-dot").forEach((dot) => {
+    const dots = Array.from(bar.querySelectorAll(".hl-color-dot"));
+    let activeDot = null;
+    dots.forEach((dot) => {
       const isMatch = dot.getAttribute("data-color") === active;
       dot.classList.toggle("active", isMatch);
       dot.setAttribute("aria-checked", isMatch ? "true" : "false");
+      if (isMatch) activeDot = dot;
     });
+    syncRovingTabindex(dots, activeDot);
   }
 
   function showSelectionBarForAnchor(anchor) {
@@ -5110,25 +5233,28 @@
     const quote = (current.quote || "").trim();
     const note = hlSheetState.draftNote || "";
 
-    const tabsHtml =
-      hlSheetState.highlights.length > 1
-        ? `<div class="hl-note-tabs" role="tablist">${hlSheetState.highlights
-            .map((hl, idx) => {
-              const active = idx === hlSheetState.activeIndex;
-              const label =
-                (hl.quote || "").trim().slice(0, 14) || `#${idx + 1}`;
-              return `<button type="button" class="hl-note-tab${active ? " active" : ""}" role="tab" aria-selected="${active ? "true" : "false"}" data-hl-tab-index="${idx}">${escapeHtml(label)}</button>`;
-            })
-            .join("")}</div>`
-        : "";
+    const hasMultiple = hlSheetState.highlights.length > 1;
+    const tabsHtml = hasMultiple
+      ? `<div class="hl-note-tabs" role="tablist" aria-label="${escapeHtml(tr("highlightSheetTitle"))}">${hlSheetState.highlights
+          .map((hl, idx) => {
+            const active = idx === hlSheetState.activeIndex;
+            const label = (hl.quote || "").trim().slice(0, 14) || `#${idx + 1}`;
+            return `<button type="button" id="hl-note-tab-${idx}" class="hl-note-tab${active ? " active" : ""}" role="tab" aria-selected="${active ? "true" : "false"}" aria-controls="hl-note-tabpanel" tabindex="${active ? "0" : "-1"}" data-hl-tab-index="${idx}">${escapeHtml(label)}</button>`;
+          })
+          .join("")}</div>`
+      : "";
 
     const dotsHtml = HIGHLIGHT_COLOR_LIST.map((c) => {
       const checked = c === color;
-      return `<button type="button" class="hl-color-dot${checked ? " active" : ""}" data-color="${c}" data-sheet-color="${c}" role="radio" aria-checked="${checked ? "true" : "false"}" aria-label="${escapeHtml(highlightColorLabel(c))}"></button>`;
+      return `<button type="button" class="hl-color-dot${checked ? " active" : ""}" data-color="${c}" data-sheet-color="${c}" role="radio" aria-checked="${checked ? "true" : "false"}" tabindex="${checked ? "0" : "-1"}" aria-label="${escapeHtml(highlightColorLabel(c))}"></button>`;
     }).join("");
 
+    const panelAttrs = hasMultiple
+      ? ` id="hl-note-tabpanel" role="tabpanel" aria-labelledby="hl-note-tab-${hlSheetState.activeIndex}"`
+      : "";
+
     body.innerHTML = `${tabsHtml}
-      <div class="hl-note-item" data-hl-id="${escapeHtml(current.id)}">
+      <div class="hl-note-item"${panelAttrs} data-hl-id="${escapeHtml(current.id)}">
         ${quote ? `<div class="hl-note-excerpt"><blockquote class="hl-note-quote" data-color="${escapeHtml(color)}">${escapeHtml(quote)}</blockquote></div>` : ""}
         <div class="hl-note-colors" role="radiogroup" aria-label="${escapeHtml(tr("highlightColorLabel"))}">${dotsHtml}</div>
         <textarea id="hl-note-textarea" class="hl-note-textarea" rows="3" aria-label="${escapeHtml(tr("highlightNoteInputLabel"))}" placeholder="${escapeHtml(tr("highlightNotePlaceholder"))}">${escapeHtml(note)}</textarea>
@@ -5137,6 +5263,48 @@
           <button type="button" id="hl-note-save-btn" class="hl-note-save-btn"${hlSheetState.busy ? " disabled" : ""}>${escapeHtml(tr("highlightSave"))}</button>
         </div>
       </div>`;
+
+    const tabsEl = body.querySelector(".hl-note-tabs");
+    if (tabsEl) {
+      bindRovingTablist(tabsEl, ".hl-note-tab", (nextTab) => {
+        const idx = Number(nextTab.getAttribute("data-hl-tab-index"));
+        if (
+          !Number.isNaN(idx) &&
+          idx >= 0 &&
+          idx < hlSheetState.highlights.length &&
+          idx !== hlSheetState.activeIndex
+        ) {
+          hlSheetState.activeIndex = idx;
+          const nextHl = hlSheetState.highlights[idx];
+          hlSheetState.draftColor = normalizeHighlightColor(nextHl.color);
+          hlSheetState.draftNote =
+            typeof nextHl.note === "string" ? nextHl.note : "";
+          renderHighlightNoteSheetBody();
+          const activeTab = body.querySelector(`[data-hl-tab-index="${idx}"]`);
+          if (activeTab instanceof HTMLElement) activeTab.focus();
+        }
+      });
+    }
+    const colorsEl = body.querySelector(".hl-note-colors");
+    if (colorsEl) {
+      bindRovingRadioGroup(colorsEl, "[data-sheet-color]", (nextDot) => {
+        const nextColor = normalizeHighlightColor(
+          nextDot.getAttribute("data-sheet-color"),
+        );
+        hlSheetState.draftColor = nextColor;
+        const dots = Array.from(
+          colorsEl.querySelectorAll("[data-sheet-color]"),
+        );
+        dots.forEach((btn) => {
+          const isMatch = btn.getAttribute("data-sheet-color") === nextColor;
+          btn.classList.toggle("active", isMatch);
+          btn.setAttribute("aria-checked", isMatch ? "true" : "false");
+        });
+        syncRovingTabindex(dots, nextDot);
+        const quoteEl = body.querySelector(".hl-note-quote");
+        if (quoteEl) quoteEl.setAttribute("data-color", nextColor);
+      });
+    }
   }
 
   async function saveActiveHighlightNote() {
@@ -5493,7 +5661,7 @@
           </div>
         </div>
         <div class="podcast-controls-row">
-          <button type="button" class="podcast-speed-btn" aria-label="${escapeHtml(tr("podcastSpeed"))}">${escapeHtml(formatRateLabel(podcastState.rate))}</button>
+          <button type="button" class="podcast-speed-btn" aria-label="${escapeHtml(formatPodcastSpeedAriaLabel(podcastState.rate))}">${escapeHtml(formatRateLabel(podcastState.rate))}</button>
           <div class="podcast-transport">
             <button type="button" class="podcast-seek-btn" data-seek-delta="-15" aria-label="${escapeHtml(tr("podcastSeekBack"))}">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -6735,6 +6903,10 @@
     $("drawer-backdrop").classList.remove("hidden");
     drawer.classList.add("open");
     drawer.setAttribute("aria-hidden", "false");
+    const menuBtn = $("menu-btn");
+    if (menuBtn) menuBtn.setAttribute("aria-expanded", "true");
+    const titleCatBtn = $("title-cat-btn");
+    if (titleCatBtn) titleCatBtn.setAttribute("aria-expanded", "true");
     setElementInert(drawer, false);
     openOverlay(drawer);
   }
@@ -6744,6 +6916,10 @@
     $("drawer-backdrop").classList.add("hidden");
     drawer.classList.remove("open");
     drawer.setAttribute("aria-hidden", "true");
+    const menuBtn = $("menu-btn");
+    if (menuBtn) menuBtn.setAttribute("aria-expanded", "false");
+    const titleCatBtn = $("title-cat-btn");
+    if (titleCatBtn) titleCatBtn.setAttribute("aria-expanded", "false");
     setElementInert(drawer, true);
     closeOverlay(drawer);
   }
@@ -7081,6 +7257,7 @@
     "integration-sheet",
     "typography-sheet",
     "highlight-note-sheet",
+    "triage-sheet",
   ];
 
   function hideSheetGroupOverlays(exceptEl = null) {
@@ -7117,9 +7294,68 @@
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
     const typoBtn = $("reader-typo-btn");
     if (typoBtn) typoBtn.setAttribute("aria-expanded", "false");
+    document
+      .querySelectorAll('.article-card-actions-btn[aria-expanded="true"]')
+      .forEach((btn) => {
+        btn.setAttribute("aria-expanded", "false");
+      });
     for (let i = openSheets.length - 1; i >= 0; i -= 1) {
       closeOverlay(openSheets[i], { restoreFocus: i === 0 });
     }
+  }
+
+  function openArticleTriageSheet(articleId, triggerBtn = null) {
+    const a = state.articles.find((item) => item.id === articleId);
+    const sheet = $("triage-sheet");
+    const list = $("triage-sheet-list");
+    if (!a || !sheet || !list) return;
+    hideSheetGroupOverlays(sheet);
+    const titleEl = $("triage-sheet-title");
+    if (titleEl) {
+      titleEl.textContent = a.title || tr("articleActions");
+    }
+    const cancelBtn = $("triage-sheet-cancel");
+    if (cancelBtn) cancelBtn.textContent = tr("cancel");
+
+    const isRead = Boolean(a.isRead);
+    const isStarred = Boolean(a.isStarred);
+    const isReadLater = Boolean(a.readLater);
+    list.innerHTML = `
+      <button type="button" class="sheet-item" data-triage-action="read">
+        <span class="sheet-item-main">
+          <span>${escapeHtml(tr(isRead ? "swipeMarkUnread" : "swipeMarkRead"))}</span>
+        </span>
+      </button>
+      <button type="button" class="sheet-item${isStarred ? " is-active" : ""}" data-triage-action="star" aria-pressed="${isStarred ? "true" : "false"}">
+        <span class="sheet-item-main">
+          <span>${escapeHtml(tr(isStarred ? "unstarAction" : "starAction"))}</span>
+        </span>
+        <span class="sheet-item-trailing">${isStarred ? "★" : ""}</span>
+      </button>
+      <button type="button" class="sheet-item${isReadLater ? " is-active" : ""}" data-triage-action="read-later" aria-pressed="${isReadLater ? "true" : "false"}">
+        <span class="sheet-item-main">
+          <span>${escapeHtml(tr(isReadLater ? "removeReadLater" : "readLater"))}</span>
+        </span>
+        <span class="sheet-item-trailing">${isReadLater ? "✓" : ""}</span>
+      </button>
+    `;
+    list.querySelectorAll("[data-triage-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.getAttribute("data-triage-action");
+        closeAllSheets();
+        if (action === "read") {
+          toggleListArticleRead(articleId);
+        } else if (action === "star") {
+          toggleListArticleStar(articleId);
+        } else if (action === "read-later") {
+          toggleListArticleReadLater(articleId);
+        }
+      });
+    });
+    if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "true");
+    $("sheet-backdrop").classList.remove("hidden");
+    sheet.classList.remove("hidden");
+    openOverlay(sheet, { triggerEl: triggerBtn || undefined });
   }
 
   async function toggleReadLater() {
@@ -7909,8 +8145,9 @@
     const history = $("briefing-history");
     history.innerHTML = state.briefings
       .map((b) => {
-        const active = b.id === state.briefingId ? "active" : "";
-        return `<button type="button" class="briefing-chip ${active}" data-id="${b.id}" title="${escapeHtml(b.title)}">
+        const isActive = b.id === state.briefingId;
+        const active = isActive ? "active" : "";
+        return `<button type="button" class="briefing-chip ${active}" data-id="${b.id}" aria-pressed="${isActive ? "true" : "false"}" title="${escapeHtml(b.title)}">
           <span class="briefing-chip-title">${escapeHtml(b.title)}</span>
           <span class="briefing-chip-meta">${escapeHtml(relTime(b.createdAt))}</span>
         </button>`;
@@ -8270,6 +8507,16 @@
         loadArticles(false);
         return;
       }
+      const cardActionBtn = target.closest(".article-card-actions-btn");
+      if (cardActionBtn) {
+        e.stopPropagation();
+        const cardEl = cardActionBtn.closest(".article-card");
+        const id = cardEl ? Number(cardEl.getAttribute("data-id")) : Number.NaN;
+        if (!Number.isNaN(id)) {
+          openArticleTriageSheet(id, cardActionBtn);
+        }
+        return;
+      }
       const card = target.closest(".article-card");
       if (card) {
         if (openSwipeArticleId !== null) {
@@ -8490,7 +8737,19 @@
         if (starBtn instanceof HTMLElement) starBtn.focus();
         return;
       }
+      if (e.key === "ArrowRight") {
+        const card = target.closest(".article-card");
+        if (!card) return;
+        e.preventDefault();
+        const id = Number(card.getAttribute("data-id"));
+        if (!Number.isNaN(id)) {
+          toggleListArticleRead(id);
+          if (card instanceof HTMLElement) card.focus();
+        }
+        return;
+      }
       if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      if (target.closest(".article-card-actions-btn")) return;
       const card = target.closest(".article-card");
       if (!card) return;
       e.preventDefault();
@@ -9319,6 +9578,9 @@
     $("sheet-backdrop").addEventListener("click", closeAllSheets);
     $("more-sheet-cancel").addEventListener("click", closeAllSheets);
     $("sheet-cancel").addEventListener("click", closeAllSheets);
+    if ($("triage-sheet-cancel")) {
+      $("triage-sheet-cancel").addEventListener("click", closeAllSheets);
+    }
     if ($("hl-note-sheet-close")) {
       $("hl-note-sheet-close").addEventListener("click", closeAllSheets);
     }
@@ -9341,6 +9603,10 @@
             hlSheetState.draftNote =
               typeof nextHl.note === "string" ? nextHl.note : "";
             renderHighlightNoteSheetBody();
+            const activeTab = $("hl-note-sheet-body")?.querySelector(
+              `[data-hl-tab-index="${idx}"]`,
+            );
+            if (activeTab instanceof HTMLElement) activeTab.focus();
           }
           return;
         }
@@ -9352,11 +9618,15 @@
           hlSheetState.draftColor = nextColor;
           const body = $("hl-note-sheet-body");
           if (body) {
-            body.querySelectorAll("[data-sheet-color]").forEach((btn) => {
+            const dots = Array.from(
+              body.querySelectorAll("[data-sheet-color]"),
+            );
+            dots.forEach((btn) => {
               const active = btn.getAttribute("data-sheet-color") === nextColor;
               btn.classList.toggle("active", active);
               btn.setAttribute("aria-checked", active ? "true" : "false");
             });
+            syncRovingTabindex(dots, dot);
             const quoteEl = body.querySelector(".hl-note-quote");
             if (quoteEl) quoteEl.setAttribute("data-color", nextColor);
           }
@@ -9384,6 +9654,20 @@
 
     const hlSelBar = $("hl-selection-bar");
     if (hlSelBar) {
+      const selColorsEl = $("hl-selection-colors");
+      if (selColorsEl) {
+        bindRovingRadioGroup(
+          selColorsEl,
+          ".hl-color-dot[data-color]",
+          (nextDot) => {
+            const picked = normalizeHighlightColor(
+              nextDot.getAttribute("data-color"),
+            );
+            state.lastHighlightColor = picked;
+            syncSelectionBarActiveColor();
+          },
+        );
+      }
       hlSelBar.addEventListener("mousedown", (e) => {
         e.preventDefault();
       });

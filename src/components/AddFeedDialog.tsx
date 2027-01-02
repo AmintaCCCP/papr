@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
@@ -739,6 +739,56 @@ export default function AddFeedDialog({
   const showFolderSelect =
     tab !== "newsletter" && tab !== "clip" && (folders.data?.length ?? 0) > 0;
 
+  const tabBaseId = useId();
+  const tabRefs = useRef<
+    Partial<Record<AddSourceTab, HTMLButtonElement | null>>
+  >({});
+  const pendingTabFocusRef = useRef<AddSourceTab | null>(null);
+  const addSourceTabs: AddSourceTab[] = [
+    "feed",
+    "explore",
+    "rsshub",
+    "newsletter",
+    "import",
+    "webpage",
+    "script",
+    "podcasts",
+    "local",
+    "clip",
+  ];
+  const tabId = (id: AddSourceTab) => `${tabBaseId}-tab-${id}`;
+  const panelId = (id: AddSourceTab) => `${tabBaseId}-panel-${id}`;
+  useEffect(() => {
+    const target = pendingTabFocusRef.current;
+    if (!target || target !== tab) return;
+    pendingTabFocusRef.current = null;
+    tabRefs.current[target]?.focus();
+  }, [tab]);
+  const handleTabKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    current: AddSourceTab,
+  ) => {
+    const idx = addSourceTabs.indexOf(current);
+    if (idx < 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % addSourceTabs.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + addSourceTabs.length) % addSourceTabs.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = addSourceTabs.length - 1;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextTab = addSourceTabs[nextIdx];
+      pendingTabFocusRef.current = nextTab;
+      selectTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
+
   return (
     <div
       className="modal-backdrop"
@@ -776,473 +826,442 @@ export default function AddFeedDialog({
           <div
             className="seg add-source-seg u-scroll-x"
             role="tablist"
+            aria-label={t("addFeed.title")}
             style={{ overflowX: "auto" }}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "feed"}
-              className={`seg-btn${tab === "feed" ? " active" : ""}`}
-              onClick={() => selectTab("feed")}
-            >
-              {t("addFeed.tabFeed")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "explore"}
-              className={`seg-btn${tab === "explore" ? " active" : ""}`}
-              onClick={() => selectTab("explore")}
-            >
-              {t("addFeed.tabExplore")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "rsshub"}
-              className={`seg-btn${tab === "rsshub" ? " active" : ""}`}
-              onClick={() => selectTab("rsshub")}
-            >
-              {t("addFeed.tabRsshub")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "newsletter"}
-              className={`seg-btn${tab === "newsletter" ? " active" : ""}`}
-              onClick={() => selectTab("newsletter")}
-            >
-              {t("addFeed.tabNewsletter")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "import"}
-              className={`seg-btn${tab === "import" ? " active" : ""}`}
-              onClick={() => selectTab("import")}
-            >
-              {t("addFeed.tabImport")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "webpage"}
-              className={`seg-btn${tab === "webpage" ? " active" : ""}`}
-              onClick={() => selectTab("webpage")}
-            >
-              {t("addFeed.tabWebPage")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "script"}
-              className={`seg-btn${tab === "script" ? " active" : ""}`}
-              onClick={() => selectTab("script")}
-            >
-              {t("addFeed.tabScript")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "podcasts"}
-              className={`seg-btn${tab === "podcasts" ? " active" : ""}`}
-              onClick={() => selectTab("podcasts")}
-            >
-              {t("addFeed.tabPodcasts")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "local"}
-              className={`seg-btn${tab === "local" ? " active" : ""}`}
-              onClick={() => selectTab("local")}
-            >
-              {t("localDocs.tabTitle")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "clip"}
-              className={`seg-btn${tab === "clip" ? " active" : ""}`}
-              onClick={() => selectTab("clip")}
-            >
-              {t("clip.tabTitle")}
-            </button>
+            {(
+              [
+                ["feed", t("addFeed.tabFeed")],
+                ["explore", t("addFeed.tabExplore")],
+                ["rsshub", t("addFeed.tabRsshub")],
+                ["newsletter", t("addFeed.tabNewsletter")],
+                ["import", t("addFeed.tabImport")],
+                ["webpage", t("addFeed.tabWebPage")],
+                ["script", t("addFeed.tabScript")],
+                ["podcasts", t("addFeed.tabPodcasts")],
+                ["local", t("localDocs.tabTitle")],
+                ["clip", t("clip.tabTitle")],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                ref={(el) => {
+                  tabRefs.current[id] = el;
+                }}
+                id={tabId(id)}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                aria-controls={panelId(id)}
+                tabIndex={tab === id ? 0 : -1}
+                className={`seg-btn${tab === id ? " active" : ""}`}
+                onClick={() => selectTab(id)}
+                onKeyDown={(e) => handleTabKeyDown(e, id)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
 
-        {tab === "feed" ? (
-          <div className="add-source-form-body">
-            <div className="add-source-form-inner">
-              <p className="modal-hint">{t("addFeed.hint")}</p>
-              <div className="feed-url-input-row">
-                <input
-                  className="modal-input"
-                  type="text"
-                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-                  autoFocus
-                  placeholder={t("addFeed.discoverPlaceholder")}
-                  aria-label={t("addFeed.urlLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={url}
-                  onChange={(e) => {
-                    setUrlFromDeepLink(false);
-                    setUrl(e.target.value);
-                  }}
-                  onKeyDown={(e) => {
-                    // Ignore the Enter that only confirms an IME candidate.
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing)
-                      submit();
-                  }}
-                />
-                <button
-                  type="button"
-                  className="s-btn feed-url-preview-btn"
-                  disabled={!url.trim()}
-                  onClick={() =>
-                    setFeedPreviewTarget({
-                      feedUrl: url.trim(),
-                    })
-                  }
-                >
-                  <Icon name="eye" size={12} />
-                  {previewContentLabel}
-                </button>
-              </div>
+        <div
+          role="tabpanel"
+          id={panelId(tab)}
+          aria-labelledby={tabId(tab)}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: "flex",
+            flexDirection: "column",
+          }}
+        >
+          {tab === "feed" ? (
+            <div className="add-source-form-body">
+              <div className="add-source-form-inner">
+                <p className="modal-hint">{t("addFeed.hint")}</p>
+                <div className="feed-url-input-row">
+                  <input
+                    className="modal-input"
+                    type="text"
+                    // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                    autoFocus
+                    placeholder={t("addFeed.discoverPlaceholder")}
+                    aria-label={t("addFeed.urlLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={url}
+                    onChange={(e) => {
+                      setUrlFromDeepLink(false);
+                      setUrl(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      // Ignore the Enter that only confirms an IME candidate.
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing)
+                        submit();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="s-btn feed-url-preview-btn"
+                    disabled={!url.trim()}
+                    onClick={() =>
+                      setFeedPreviewTarget({
+                        feedUrl: url.trim(),
+                      })
+                    }
+                  >
+                    <Icon name="eye" size={12} />
+                    {previewContentLabel}
+                  </button>
+                </div>
 
-              {/* Discovery results — curated directory + live page scrape. */}
-              {showDiscovery && (
-                <div className="discover-results" role="listbox">
-                  {discovery.isLoading && (
-                    <div className="discover-empty">
-                      {t("addFeed.discoverSearching")}
-                    </div>
-                  )}
-                  {/* A failed search must not masquerade as "no feeds found". */}
-                  {!discovery.isLoading && discovery.isError && (
-                    <div className="discover-empty">
-                      {t("addFeed.discoverError")}
-                    </div>
-                  )}
-                  {!discovery.isLoading &&
-                    !discovery.isError &&
-                    !hasResults && (
+                {/* Discovery results — curated directory + live page scrape. */}
+                {showDiscovery && (
+                  <div className="discover-results" role="listbox">
+                    {discovery.isLoading && (
                       <div className="discover-empty">
-                        {t("addFeed.discoverNoResults")}
+                        {t("addFeed.discoverSearching")}
                       </div>
                     )}
-                  {grouped.scraped.length > 0 && (
-                    <div className="discover-group">
-                      <div className="discover-group-label">
-                        {t("addFeed.discoverFromPage")}
-                      </div>
-                      {grouped.scraped.map((r) => (
-                        <DiscoverRow
-                          key={r.feedUrl}
-                          result={r}
-                          disabled={add.isPending}
-                          onPreview={() =>
-                            setFeedPreviewTarget({
-                              feedUrl: r.feedUrl,
-                              title: r.title,
-                              siteUrl: r.siteUrl,
-                            })
-                          }
-                          onSubscribe={() => subscribeResult(r)}
-                          previewLabel={previewShortLabel}
-                          addLabel={t("addFeed.discoverAdd")}
-                        />
-                      ))}
-                    </div>
-                  )}
-                  {[...grouped.byCategory.entries()].map(([cat, rows]) => (
-                    <div className="discover-group" key={cat}>
-                      <div className="discover-group-label">{cat}</div>
-                      {rows.map((r) => (
-                        <DiscoverRow
-                          key={r.feedUrl}
-                          result={r}
-                          disabled={add.isPending}
-                          onPreview={() =>
-                            setFeedPreviewTarget({
-                              feedUrl: r.feedUrl,
-                              title: r.title,
-                              siteUrl: r.siteUrl,
-                            })
-                          }
-                          onSubscribe={() => subscribeResult(r)}
-                          previewLabel={previewShortLabel}
-                          addLabel={t("addFeed.discoverAdd")}
-                        />
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {add.isError && (
-                <div className="modal-error modal-error-row">
-                  <span>{errorText(add.error)}</span>
-                  {errorCode(add.error) === "noFeedFound" && url.trim() && (
-                    <button
-                      type="button"
-                      className="s-btn modal-error-action"
-                      onClick={() => openHtmlBuilder(url.trim())}
-                    >
-                      {t("addFeed.buildHtmlFeed")}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : tab === "podcasts" ? (
-          <div className="add-source-form-body">
-            <div className="add-source-form-inner">
-              <p className="modal-hint">{t("addFeed.podcastHint")}</p>
-              <input
-                className="modal-input"
-                type="text"
-                // biome-ignore lint/a11y/noAutofocus: intentional focus management for podcast search input
-                autoFocus
-                placeholder={t("addFeed.podcastPlaceholder")}
-                aria-label={t("addFeed.podcastSearchLabel")}
-                {...NO_AUTOCORRECT}
-                value={podcastQuery}
-                onChange={(e) => setPodcastQuery(e.target.value)}
-              />
-
-              {debouncedPodcast.length >= 2 && (
-                <div
-                  className="discover-results podcast-search-results"
-                  role="listbox"
-                >
-                  {podcastSearch.isLoading && (
-                    <div className="discover-empty">
-                      {t("addFeed.podcastSearching")}
-                    </div>
-                  )}
-                  {!podcastSearch.isLoading && podcastSearch.isError && (
-                    <div className="discover-empty">
-                      {t("addFeed.podcastError")}
-                    </div>
-                  )}
-                  {!podcastSearch.isLoading &&
-                    !podcastSearch.isError &&
-                    (podcastSearch.data?.length ?? 0) === 0 && (
+                    {/* A failed search must not masquerade as "no feeds found". */}
+                    {!discovery.isLoading && discovery.isError && (
                       <div className="discover-empty">
-                        {t("addFeed.podcastNoResults")}
+                        {t("addFeed.discoverError")}
                       </div>
                     )}
-                  {(podcastSearch.data ?? []).map((p) => {
-                    const isAdding =
-                      podcastAdd.isPending &&
-                      podcastAdd.variables === p.feedUrl;
-                    const isSubscribed = subscribedPodcastUrls.has(p.feedUrl);
-                    return (
-                      <PodcastResultRow
-                        key={p.feedUrl}
-                        result={p}
-                        disabled={podcastAdd.isPending || isSubscribed}
-                        isAdding={isAdding}
-                        isSubscribed={isSubscribed}
-                        onSubscribe={() => {
-                          if (!podcastAdd.isPending && !isSubscribed) {
-                            podcastAdd.mutate(p.feedUrl);
-                          }
-                        }}
-                        addLabel={t("addFeed.discoverAdd")}
-                        addingLabel={t("addFeed.adding")}
-                        subscribedLabel={t("settings.rsshub.subscribed")}
-                        episodesLabel={
-                          p.trackCount != null
-                            ? t("addFeed.podcastEpisodes", {
-                                count: p.trackCount,
+                    {!discovery.isLoading &&
+                      !discovery.isError &&
+                      !hasResults && (
+                        <div className="discover-empty">
+                          {t("addFeed.discoverNoResults")}
+                        </div>
+                      )}
+                    {grouped.scraped.length > 0 && (
+                      <div className="discover-group">
+                        <div className="discover-group-label">
+                          {t("addFeed.discoverFromPage")}
+                        </div>
+                        {grouped.scraped.map((r) => (
+                          <DiscoverRow
+                            key={r.feedUrl}
+                            result={r}
+                            disabled={add.isPending}
+                            onPreview={() =>
+                              setFeedPreviewTarget({
+                                feedUrl: r.feedUrl,
+                                title: r.title,
+                                siteUrl: r.siteUrl,
                               })
-                            : null
-                        }
-                      />
-                    );
-                  })}
-                </div>
-              )}
+                            }
+                            onSubscribe={() => subscribeResult(r)}
+                            previewLabel={previewShortLabel}
+                            addLabel={t("addFeed.discoverAdd")}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    {[...grouped.byCategory.entries()].map(([cat, rows]) => (
+                      <div className="discover-group" key={cat}>
+                        <div className="discover-group-label">{cat}</div>
+                        {rows.map((r) => (
+                          <DiscoverRow
+                            key={r.feedUrl}
+                            result={r}
+                            disabled={add.isPending}
+                            onPreview={() =>
+                              setFeedPreviewTarget({
+                                feedUrl: r.feedUrl,
+                                title: r.title,
+                                siteUrl: r.siteUrl,
+                              })
+                            }
+                            onSubscribe={() => subscribeResult(r)}
+                            previewLabel={previewShortLabel}
+                            addLabel={t("addFeed.discoverAdd")}
+                          />
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-              {podcastAdd.isError && (
-                <div className="modal-error u-mt-2">
-                  {errorText(podcastAdd.error)}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : tab === "explore" ? (
-          <ExplorePanel folderId={folderId} onToast={onToast} />
-        ) : tab === "rsshub" ? (
-          <RsshubMarketplacePanel
-            folderId={folderId}
-            onToast={onToast}
-            onOpenEngineSettings={onOpenEngineSettings ?? (() => {})}
-            inlineTabs
-          />
-        ) : tab === "import" ? (
-          <div className="add-source-form-body">
-            <div className="add-source-form-inner">
-              <div className="import-section">
-                <h3 className="import-section-title">
-                  {t("addFeed.importOpmlTitle")}
-                </h3>
-                <p className="modal-hint">{t("addFeed.importOpmlHint")}</p>
-                <input
-                  ref={opmlFileRef}
-                  type="file"
-                  accept=".opml,.xml"
-                  aria-label={t("settings.subscriptions.importOpml")}
-                  className="u-hidden-input"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f && !importOpml.isPending) importOpml.mutate(f);
-                    e.target.value = "";
-                  }}
-                />
-                <button
-                  type="button"
-                  className="s-btn"
-                  disabled={importOpml.isPending}
-                  onClick={() => opmlFileRef.current?.click()}
-                >
-                  <Icon name="arrow-down" size={12} />
-                  {importOpml.isPending
-                    ? t("addFeed.importOpmlImporting")
-                    : t("addFeed.importOpmlChoose")}
-                </button>
-                {importOpml.isError && (
-                  <div className="modal-error u-mt-2">
-                    {errorText(importOpml.error)}
+                {add.isError && (
+                  <div className="modal-error modal-error-row">
+                    <span>{errorText(add.error)}</span>
+                    {errorCode(add.error) === "noFeedFound" && url.trim() && (
+                      <button
+                        type="button"
+                        className="s-btn modal-error-action"
+                        onClick={() => openHtmlBuilder(url.trim())}
+                      >
+                        {t("addFeed.buildHtmlFeed")}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
-
-              <div className="import-section import-section-divider">
-                <h3 className="import-section-title">
-                  {t("addFeed.importFoloTitle")}
-                </h3>
-                <p className="modal-hint">{t("addFeed.foloHint")}</p>
+            </div>
+          ) : tab === "podcasts" ? (
+            <div className="add-source-form-body">
+              <div className="add-source-form-inner">
+                <p className="modal-hint">{t("addFeed.podcastHint")}</p>
                 <input
                   className="modal-input"
                   type="text"
-                  placeholder={t("addFeed.foloUrlPlaceholder")}
-                  aria-label={t("addFeed.foloUrlLabel")}
+                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for podcast search input
+                  autoFocus
+                  placeholder={t("addFeed.podcastPlaceholder")}
+                  aria-label={t("addFeed.podcastSearchLabel")}
                   {...NO_AUTOCORRECT}
-                  value={foloUrl}
-                  onChange={(e) => editFoloUrl(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing)
-                      submit();
-                  }}
+                  value={podcastQuery}
+                  onChange={(e) => setPodcastQuery(e.target.value)}
                 />
-                {fetchPreview.isError && (
-                  <div className="modal-error">
-                    {errorText(fetchPreview.error)}
+
+                {debouncedPodcast.length >= 2 && (
+                  <div
+                    className="discover-results podcast-search-results"
+                    role="listbox"
+                  >
+                    {podcastSearch.isLoading && (
+                      <div className="discover-empty">
+                        {t("addFeed.podcastSearching")}
+                      </div>
+                    )}
+                    {!podcastSearch.isLoading && podcastSearch.isError && (
+                      <div className="discover-empty">
+                        {t("addFeed.podcastError")}
+                      </div>
+                    )}
+                    {!podcastSearch.isLoading &&
+                      !podcastSearch.isError &&
+                      (podcastSearch.data?.length ?? 0) === 0 && (
+                        <div className="discover-empty">
+                          {t("addFeed.podcastNoResults")}
+                        </div>
+                      )}
+                    {(podcastSearch.data ?? []).map((p) => {
+                      const isAdding =
+                        podcastAdd.isPending &&
+                        podcastAdd.variables === p.feedUrl;
+                      const isSubscribed = subscribedPodcastUrls.has(p.feedUrl);
+                      return (
+                        <PodcastResultRow
+                          key={p.feedUrl}
+                          result={p}
+                          disabled={podcastAdd.isPending || isSubscribed}
+                          isAdding={isAdding}
+                          isSubscribed={isSubscribed}
+                          onSubscribe={() => {
+                            if (!podcastAdd.isPending && !isSubscribed) {
+                              podcastAdd.mutate(p.feedUrl);
+                            }
+                          }}
+                          addLabel={t("addFeed.discoverAdd")}
+                          addingLabel={t("addFeed.adding")}
+                          subscribedLabel={t("settings.rsshub.subscribed")}
+                          episodesLabel={
+                            p.trackCount != null
+                              ? t("addFeed.podcastEpisodes", {
+                                  count: p.trackCount,
+                                })
+                              : null
+                          }
+                        />
+                      );
+                    })}
                   </div>
                 )}
-                {foloPreview && (
-                  <div className="folo-preview">
-                    <div className="folo-head">
-                      <span className="folo-title">{foloPreview.title}</span>
-                      {foloPreview.ownerName && (
+
+                {podcastAdd.isError && (
+                  <div className="modal-error u-mt-2">
+                    {errorText(podcastAdd.error)}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : tab === "explore" ? (
+            <ExplorePanel folderId={folderId} onToast={onToast} />
+          ) : tab === "rsshub" ? (
+            <RsshubMarketplacePanel
+              folderId={folderId}
+              onToast={onToast}
+              onOpenEngineSettings={onOpenEngineSettings ?? (() => {})}
+              inlineTabs
+            />
+          ) : tab === "import" ? (
+            <div className="add-source-form-body">
+              <div className="add-source-form-inner">
+                <div className="import-section">
+                  <h3 className="import-section-title">
+                    {t("addFeed.importOpmlTitle")}
+                  </h3>
+                  <p className="modal-hint">{t("addFeed.importOpmlHint")}</p>
+                  <input
+                    ref={opmlFileRef}
+                    type="file"
+                    accept=".opml,.xml"
+                    aria-label={t("settings.subscriptions.importOpml")}
+                    className="u-hidden-input"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f && !importOpml.isPending) importOpml.mutate(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="s-btn"
+                    disabled={importOpml.isPending}
+                    onClick={() => opmlFileRef.current?.click()}
+                  >
+                    <Icon name="arrow-down" size={12} />
+                    {importOpml.isPending
+                      ? t("addFeed.importOpmlImporting")
+                      : t("addFeed.importOpmlChoose")}
+                  </button>
+                  {importOpml.isError && (
+                    <div className="modal-error u-mt-2">
+                      {errorText(importOpml.error)}
+                    </div>
+                  )}
+                </div>
+
+                <div className="import-section import-section-divider">
+                  <h3 className="import-section-title">
+                    {t("addFeed.importFoloTitle")}
+                  </h3>
+                  <p className="modal-hint">{t("addFeed.foloHint")}</p>
+                  <input
+                    className="modal-input"
+                    type="text"
+                    placeholder={t("addFeed.foloUrlPlaceholder")}
+                    aria-label={t("addFeed.foloUrlLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={foloUrl}
+                    onChange={(e) => editFoloUrl(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing)
+                        submit();
+                    }}
+                  />
+                  {fetchPreview.isError && (
+                    <div className="modal-error">
+                      {errorText(fetchPreview.error)}
+                    </div>
+                  )}
+                  {foloPreview && (
+                    <div className="folo-preview">
+                      <div className="folo-head">
+                        <span className="folo-title">{foloPreview.title}</span>
+                        {foloPreview.ownerName && (
+                          <span className="folo-sub">
+                            {t("addFeed.foloBy", {
+                              owner: foloPreview.ownerName,
+                            })}
+                          </span>
+                        )}
                         <span className="folo-sub">
-                          {t("addFeed.foloBy", {
-                            owner: foloPreview.ownerName,
+                          {t("addFeed.foloStats", {
+                            feeds: foloPreview.feedCount,
+                            subscribers: foloPreview.subscriptionCount,
                           })}
                         </span>
-                      )}
-                      <span className="folo-sub">
-                        {t("addFeed.foloStats", {
-                          feeds: foloPreview.feedCount,
-                          subscribers: foloPreview.subscriptionCount,
-                        })}
-                      </span>
-                    </div>
-                    {foloPreview.truncated && (
-                      <div className="folo-warning">
-                        {t("addFeed.foloTruncated", {
-                          visible: foloPreview.feeds.length,
-                          total: foloPreview.feedCount,
-                        })}
                       </div>
-                    )}
-                    <div className="folo-feed-list">
-                      {foloPreview.feeds.map((f, i) => (
-                        <div
-                          // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                          key={`${i}-${f.url}`}
-                          className={`discover-row${f.unsupported ? " folo-unsupported" : ""}`}
-                        >
-                          <div className="discover-text">
-                            <span className="discover-title">{f.title}</span>
-                            <span className="discover-desc discover-url">
-                              {f.url}
-                            </span>
-                          </div>
-                          {f.mapped && (
-                            <span className="folo-badge">
-                              {t("addFeed.foloMappedBadge")}
-                            </span>
-                          )}
-                          {f.unsupported && (
-                            <span className="folo-badge">
-                              {t("addFeed.foloUnsupportedBadge")}
-                            </span>
-                          )}
+                      {foloPreview.truncated && (
+                        <div className="folo-warning">
+                          {t("addFeed.foloTruncated", {
+                            visible: foloPreview.feeds.length,
+                            total: foloPreview.feedCount,
+                          })}
                         </div>
-                      ))}
-                    </div>
-                    {foloPreview.unsupported > 0 && (
-                      <div className="folo-warning">
-                        {t("addFeed.foloUnsupported", {
-                          count: foloPreview.unsupported,
-                        })}
+                      )}
+                      <div className="folo-feed-list">
+                        {foloPreview.feeds.map((f, i) => (
+                          <div
+                            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                            key={`${i}-${f.url}`}
+                            className={`discover-row${f.unsupported ? " folo-unsupported" : ""}`}
+                          >
+                            <div className="discover-text">
+                              <span className="discover-title">{f.title}</span>
+                              <span className="discover-desc discover-url">
+                                {f.url}
+                              </span>
+                            </div>
+                            {f.mapped && (
+                              <span className="folo-badge">
+                                {t("addFeed.foloMappedBadge")}
+                              </span>
+                            )}
+                            {f.unsupported && (
+                              <span className="folo-badge">
+                                {t("addFeed.foloUnsupportedBadge")}
+                              </span>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                    )}
-                  </div>
-                )}
-                <label className="folo-map-row">
-                  <input
-                    type="checkbox"
-                    checked={foloMapTwitter}
-                    onChange={(e) => setFoloMapTwitter(e.target.checked)}
-                  />
-                  {t("addFeed.foloMapTwitter")}
-                </label>
-                {importFolo.isError && (
-                  <div className="modal-error">
-                    {errorText(importFolo.error)}
-                  </div>
-                )}
+                      {foloPreview.unsupported > 0 && (
+                        <div className="folo-warning">
+                          {t("addFeed.foloUnsupported", {
+                            count: foloPreview.unsupported,
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <label className="folo-map-row">
+                    <input
+                      type="checkbox"
+                      checked={foloMapTwitter}
+                      onChange={(e) => setFoloMapTwitter(e.target.checked)}
+                    />
+                    {t("addFeed.foloMapTwitter")}
+                  </label>
+                  {importFolo.isError && (
+                    <div className="modal-error">
+                      {errorText(importFolo.error)}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        ) : tab === "webpage" ? (
-          <div className="add-source-form-body">
-            <div className="html-builder">
-              <p className="modal-hint">{t("addFeed.htmlHint")}</p>
-              <div className="html-builder-url-row">
-                <input
-                  className="modal-input"
-                  type="url"
-                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-                  autoFocus
-                  placeholder={t("addFeed.htmlUrlPlaceholder")}
-                  aria-label={t("addFeed.htmlUrlLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={htmlUrl}
-                  onChange={(e) => {
-                    setHtmlUrl(e.target.value);
-                    setHtmlRecipeDirty(true);
-                    addHtmlFeed.reset();
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && htmlUrl.trim()) {
-                      e.preventDefault();
+          ) : tab === "webpage" ? (
+            <div className="add-source-form-body">
+              <div className="html-builder">
+                <p className="modal-hint">{t("addFeed.htmlHint")}</p>
+                <div className="html-builder-url-row">
+                  <input
+                    className="modal-input"
+                    type="url"
+                    // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                    autoFocus
+                    placeholder={t("addFeed.htmlUrlPlaceholder")}
+                    aria-label={t("addFeed.htmlUrlLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={htmlUrl}
+                    onChange={(e) => {
+                      setHtmlUrl(e.target.value);
+                      setHtmlRecipeDirty(true);
+                      addHtmlFeed.reset();
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && htmlUrl.trim()) {
+                        e.preventDefault();
+                        const hasRecipe =
+                          htmlItemSel.trim().length > 0 &&
+                          htmlTitleSel.trim().length > 0;
+                        runHtmlPreview(
+                          htmlUrl,
+                          hasRecipe ? buildHtmlRecipe() : null,
+                        );
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="s-btn"
+                    disabled={!htmlUrl.trim() || previewHtml.isPending}
+                    onClick={() => {
                       const hasRecipe =
                         htmlItemSel.trim().length > 0 &&
                         htmlTitleSel.trim().length > 0;
@@ -1250,254 +1269,143 @@ export default function AddFeedDialog({
                         htmlUrl,
                         hasRecipe ? buildHtmlRecipe() : null,
                       );
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="s-btn"
-                  disabled={!htmlUrl.trim() || previewHtml.isPending}
-                  onClick={() => {
-                    const hasRecipe =
-                      htmlItemSel.trim().length > 0 &&
-                      htmlTitleSel.trim().length > 0;
-                    runHtmlPreview(
-                      htmlUrl,
-                      hasRecipe ? buildHtmlRecipe() : null,
-                    );
-                  }}
-                >
-                  {previewHtml.isPending
-                    ? t("addFeed.htmlLoading")
-                    : htmlItemSel.trim() && htmlTitleSel.trim()
-                      ? t("addFeed.htmlRefreshPreview")
-                      : t("addFeed.htmlLoadPage")}
-                </button>
-              </div>
-
-              <div className="html-builder-columns">
-                <div className="html-builder-controls">
-                  <label className="html-field">
-                    <span className="html-field-label">
-                      {t("addFeed.htmlTitleLabel")}
-                    </span>
-                    <input
-                      className="modal-input"
-                      type="text"
-                      placeholder={t("addFeed.htmlTitlePlaceholder")}
-                      {...NO_AUTOCORRECT}
-                      value={htmlTitle}
-                      onChange={(e) => setHtmlTitle(e.target.value)}
-                    />
-                  </label>
-
-                  {htmlPreview && htmlPreview.suggestions.length > 0 && (
-                    <div className="html-suggestions">
-                      <span className="html-field-label">
-                        {t("addFeed.htmlSuggestionsLabel")}
-                      </span>
-                      <div className="html-suggestion-list">
-                        {htmlPreview.suggestions.map((s) => {
-                          const active =
-                            htmlItemSel.trim() === s.itemSelector &&
-                            htmlTitleSel.trim() === s.titleSelector;
-                          return (
-                            <button
-                              key={`${s.itemSelector}::${s.titleSelector}`}
-                              type="button"
-                              className={`html-suggestion-btn${active ? " active" : ""}`}
-                              onClick={() => applySuggestion(s)}
-                            >
-                              {s.itemSelector} ({s.matchCount})
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <HtmlSelectorFields
-                    values={{
-                      itemSelector: htmlItemSel,
-                      titleSelector: htmlTitleSel,
-                      linkSelector: htmlLinkSel,
-                      linkAttr: htmlLinkAttr,
-                      summarySelector: htmlSummarySel,
-                      dateSelector: htmlDateSel,
-                      imageSelector: htmlImageSel,
                     }}
-                    onChange={handleHtmlSelectorChange}
-                  />
-
-                  {previewHtml.isError && (
-                    <div className="modal-error">
-                      {errorText(previewHtml.error)}
-                    </div>
-                  )}
-                  {addHtmlFeed.isError && (
-                    <div className="modal-error">
-                      {errorText(addHtmlFeed.error)}
-                    </div>
-                  )}
+                  >
+                    {previewHtml.isPending
+                      ? t("addFeed.htmlLoading")
+                      : htmlItemSel.trim() && htmlTitleSel.trim()
+                        ? t("addFeed.htmlRefreshPreview")
+                        : t("addFeed.htmlLoadPage")}
+                  </button>
                 </div>
 
-                <div className="html-preview-pane">
-                  <div className="html-preview-head">
-                    <span className="html-preview-heading">
-                      {t("addFeed.htmlPreviewHeading")}
-                    </span>
-                    {htmlPreview && htmlPreview.totalItems > 0 && (
-                      <span className="html-preview-count">
-                        {t("addFeed.htmlPreviewCount", {
-                          shown: Math.min(htmlPreview.samples.length, 5),
-                          total: htmlPreview.totalItems,
-                        })}
+                <div className="html-builder-columns">
+                  <div className="html-builder-controls">
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlTitleLabel")}
                       </span>
+                      <input
+                        className="modal-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlTitlePlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlTitle}
+                        onChange={(e) => setHtmlTitle(e.target.value)}
+                      />
+                    </label>
+
+                    {htmlPreview && htmlPreview.suggestions.length > 0 && (
+                      <div className="html-suggestions">
+                        <span className="html-field-label">
+                          {t("addFeed.htmlSuggestionsLabel")}
+                        </span>
+                        <div className="html-suggestion-list">
+                          {htmlPreview.suggestions.map((s) => {
+                            const active =
+                              htmlItemSel.trim() === s.itemSelector &&
+                              htmlTitleSel.trim() === s.titleSelector;
+                            return (
+                              <button
+                                key={`${s.itemSelector}::${s.titleSelector}`}
+                                type="button"
+                                className={`html-suggestion-btn${active ? " active" : ""}`}
+                                onClick={() => applySuggestion(s)}
+                              >
+                                {s.itemSelector} ({s.matchCount})
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <HtmlSelectorFields
+                      values={{
+                        itemSelector: htmlItemSel,
+                        titleSelector: htmlTitleSel,
+                        linkSelector: htmlLinkSel,
+                        linkAttr: htmlLinkAttr,
+                        summarySelector: htmlSummarySel,
+                        dateSelector: htmlDateSel,
+                        imageSelector: htmlImageSel,
+                      }}
+                      onChange={handleHtmlSelectorChange}
+                    />
+
+                    {previewHtml.isError && (
+                      <div className="modal-error">
+                        {errorText(previewHtml.error)}
+                      </div>
+                    )}
+                    {addHtmlFeed.isError && (
+                      <div className="modal-error">
+                        {errorText(addHtmlFeed.error)}
+                      </div>
                     )}
                   </div>
 
-                  {htmlRecipeDirty && htmlPreview && (
-                    <div className="html-preview-stale">
-                      {t("addFeed.htmlPreviewStale")}
+                  <div className="html-preview-pane">
+                    <div className="html-preview-head">
+                      <span className="html-preview-heading">
+                        {t("addFeed.htmlPreviewHeading")}
+                      </span>
+                      {htmlPreview && htmlPreview.totalItems > 0 && (
+                        <span className="html-preview-count">
+                          {t("addFeed.htmlPreviewCount", {
+                            shown: Math.min(htmlPreview.samples.length, 5),
+                            total: htmlPreview.totalItems,
+                          })}
+                        </span>
+                      )}
                     </div>
-                  )}
 
-                  {!htmlPreview ? (
-                    <div className="html-preview-stale">
-                      {previewHtml.isPending
-                        ? t("addFeed.htmlLoading")
-                        : t("addFeed.htmlHint")}
-                    </div>
-                  ) : htmlPreview.samples.length === 0 ? (
-                    <div className="modal-error">
-                      {htmlPreview.suggestions.length === 0 &&
-                      !htmlItemSel.trim()
-                        ? t("addFeed.htmlPreviewNoSuggestions")
-                        : t("addFeed.htmlPreviewZero")}
-                    </div>
-                  ) : (
-                    <FeedPreviewList items={htmlPreview.samples} />
-                  )}
+                    {htmlRecipeDirty && htmlPreview && (
+                      <div className="html-preview-stale">
+                        {t("addFeed.htmlPreviewStale")}
+                      </div>
+                    )}
+
+                    {!htmlPreview ? (
+                      <div className="html-preview-stale">
+                        {previewHtml.isPending
+                          ? t("addFeed.htmlLoading")
+                          : t("addFeed.htmlHint")}
+                      </div>
+                    ) : htmlPreview.samples.length === 0 ? (
+                      <div className="modal-error">
+                        {htmlPreview.suggestions.length === 0 &&
+                        !htmlItemSel.trim()
+                          ? t("addFeed.htmlPreviewNoSuggestions")
+                          : t("addFeed.htmlPreviewZero")}
+                      </div>
+                    ) : (
+                      <FeedPreviewList items={htmlPreview.samples} />
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        ) : tab === "script" ? (
-          <div className="add-source-form-body">
-            <div className="html-builder script-panel">
-              <p className="modal-hint script-intro">
-                {t("addFeed.scriptHint")}
-              </p>
+          ) : tab === "script" ? (
+            <div className="add-source-form-body">
+              <div className="html-builder script-panel">
+                <p className="modal-hint script-intro">
+                  {t("addFeed.scriptHint")}
+                </p>
 
-              {customScripts.data && !customScripts.data.enabled ? (
-                <div className="script-gate" role="alert">
-                  <div className="script-gate-head">
-                    <span className="script-gate-icon" aria-hidden="true">
-                      <Icon name="terminal" size={14} />
-                    </span>
-                    <span className="script-gate-title">
-                      {t("addFeed.scriptDisabledTitle")}
-                    </span>
-                  </div>
-                  <p className="script-gate-desc">
-                    {t("addFeed.scriptDisabledDesc")}
-                  </p>
-                  <div className="script-dir-bar">
-                    <span className="script-dir-label">
-                      {t("addFeed.scriptDirLabel")}
-                    </span>
-                    <code className="script-dir-path">
-                      {customScripts.data.scriptsDir}
-                    </code>
-                    <button
-                      type="button"
-                      className="s-btn script-copy-btn"
-                      onClick={() =>
-                        copyScriptsDir(customScripts.data.scriptsDir)
-                      }
-                    >
-                      <Icon
-                        name={scriptDirCopied ? "check" : "copy"}
-                        size={12}
-                      />
-                      {scriptDirCopied
-                        ? t("addFeed.scriptCopied")
-                        : t("addFeed.scriptCopyPath")}
-                    </button>
-                  </div>
-                  <div className="script-gate-actions">
-                    <button
-                      type="button"
-                      className="s-btn primary"
-                      disabled={enableCustomScripts.isPending}
-                      onClick={() => enableCustomScripts.mutate()}
-                    >
-                      <Icon name="terminal" size={12} />
-                      {enableCustomScripts.isPending
-                        ? t("addFeed.scriptEnabling")
-                        : t("addFeed.scriptEnableBtn")}
-                    </button>
-                  </div>
-                  {enableCustomScripts.isError && (
-                    <div className="modal-error script-gate-error">
-                      {errorText(enableCustomScripts.error)}
+                {customScripts.data && !customScripts.data.enabled ? (
+                  <div className="script-gate" role="alert">
+                    <div className="script-gate-head">
+                      <span className="script-gate-icon" aria-hidden="true">
+                        <Icon name="terminal" size={14} />
+                      </span>
+                      <span className="script-gate-title">
+                        {t("addFeed.scriptDisabledTitle")}
+                      </span>
                     </div>
-                  )}
-                </div>
-              ) : (
-                <>
-                  <div className="html-builder-url-row script-select-row">
-                    <select
-                      className="modal-input"
-                      aria-label={t("addFeed.scriptSelectLabel")}
-                      value={scriptName}
-                      onChange={(e) => {
-                        setScriptName(e.target.value);
-                        setScriptConfigDirty(true);
-                        addScriptFeed.reset();
-                      }}
-                    >
-                      <option value="">
-                        {t("addFeed.scriptSelectPlaceholder")}
-                      </option>
-                      {(customScripts.data?.scripts ?? []).map((s) => (
-                        <option key={s.name} value={s.name}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="s-btn"
-                      disabled={customScripts.isFetching}
-                      onClick={() => customScripts.refetch()}
-                    >
-                      <Icon name="refresh" size={12} />
-                      {t("addFeed.scriptRefreshList")}
-                    </button>
-                    <button
-                      type="button"
-                      className="s-btn"
-                      disabled={
-                        !customScripts.data?.enabled ||
-                        !scriptName.trim() ||
-                        !scriptTimeoutValid ||
-                        previewScript.isPending
-                      }
-                      onClick={() => {
-                        if (!scriptTimeoutValid) return;
-                        addScriptFeed.reset();
-                        previewScript.mutate(buildScriptConfig());
-                      }}
-                    >
-                      <Icon name="play" size={12} />
-                      {previewScript.isPending
-                        ? t("addFeed.scriptRunning")
-                        : t("addFeed.scriptTestPreview")}
-                    </button>
-                  </div>
-
-                  {customScripts.data?.scriptsDir && (
+                    <p className="script-gate-desc">
+                      {t("addFeed.scriptDisabledDesc")}
+                    </p>
                     <div className="script-dir-bar">
                       <span className="script-dir-label">
                         {t("addFeed.scriptDirLabel")}
@@ -1521,370 +1429,472 @@ export default function AddFeedDialog({
                           : t("addFeed.scriptCopyPath")}
                       </button>
                     </div>
-                  )}
+                    <div className="script-gate-actions">
+                      <button
+                        type="button"
+                        className="s-btn primary"
+                        disabled={enableCustomScripts.isPending}
+                        onClick={() => enableCustomScripts.mutate()}
+                      >
+                        <Icon name="terminal" size={12} />
+                        {enableCustomScripts.isPending
+                          ? t("addFeed.scriptEnabling")
+                          : t("addFeed.scriptEnableBtn")}
+                      </button>
+                    </div>
+                    {enableCustomScripts.isError && (
+                      <div className="modal-error script-gate-error">
+                        {errorText(enableCustomScripts.error)}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <div className="html-builder-url-row script-select-row">
+                      <select
+                        className="modal-input"
+                        aria-label={t("addFeed.scriptSelectLabel")}
+                        value={scriptName}
+                        onChange={(e) => {
+                          setScriptName(e.target.value);
+                          setScriptConfigDirty(true);
+                          addScriptFeed.reset();
+                        }}
+                      >
+                        <option value="">
+                          {t("addFeed.scriptSelectPlaceholder")}
+                        </option>
+                        {(customScripts.data?.scripts ?? []).map((s) => (
+                          <option key={s.name} value={s.name}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        disabled={customScripts.isFetching}
+                        onClick={() => customScripts.refetch()}
+                      >
+                        <Icon name="refresh" size={12} />
+                        {t("addFeed.scriptRefreshList")}
+                      </button>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        disabled={
+                          !customScripts.data?.enabled ||
+                          !scriptName.trim() ||
+                          !scriptTimeoutValid ||
+                          previewScript.isPending
+                        }
+                        onClick={() => {
+                          if (!scriptTimeoutValid) return;
+                          addScriptFeed.reset();
+                          previewScript.mutate(buildScriptConfig());
+                        }}
+                      >
+                        <Icon name="play" size={12} />
+                        {previewScript.isPending
+                          ? t("addFeed.scriptRunning")
+                          : t("addFeed.scriptTestPreview")}
+                      </button>
+                    </div>
 
-                  {customScripts.data &&
-                    customScripts.data.scripts.length === 0 && (
-                      <div className="script-empty-banner">
-                        {t("addFeed.scriptEmptyDir")}
+                    {customScripts.data?.scriptsDir && (
+                      <div className="script-dir-bar">
+                        <span className="script-dir-label">
+                          {t("addFeed.scriptDirLabel")}
+                        </span>
+                        <code className="script-dir-path">
+                          {customScripts.data.scriptsDir}
+                        </code>
+                        <button
+                          type="button"
+                          className="s-btn script-copy-btn"
+                          onClick={() =>
+                            copyScriptsDir(customScripts.data.scriptsDir)
+                          }
+                        >
+                          <Icon
+                            name={scriptDirCopied ? "check" : "copy"}
+                            size={12}
+                          />
+                          {scriptDirCopied
+                            ? t("addFeed.scriptCopied")
+                            : t("addFeed.scriptCopyPath")}
+                        </button>
                       </div>
                     )}
 
-                  <div className="html-builder-columns">
-                    <div className="html-builder-controls">
-                      <label className="html-field">
-                        <span className="html-field-label">
-                          {t("addFeed.scriptTitleLabel")}
-                        </span>
-                        <input
-                          className="modal-input"
-                          type="text"
-                          placeholder={t("addFeed.scriptTitlePlaceholder")}
-                          {...NO_AUTOCORRECT}
-                          value={scriptTitle}
-                          onChange={(e) => setScriptTitle(e.target.value)}
-                        />
-                      </label>
-                      <label className="html-field">
-                        <span className="html-field-label">
-                          {t("addFeed.scriptArgsLabel")}
-                        </span>
-                        <input
-                          className="modal-input html-mono-input"
-                          type="text"
-                          placeholder={t("addFeed.scriptArgsPlaceholder")}
-                          {...NO_AUTOCORRECT}
-                          value={scriptArgs}
-                          onChange={(e) => {
-                            setScriptArgs(e.target.value);
-                            setScriptConfigDirty(true);
-                            addScriptFeed.reset();
-                          }}
-                        />
-                        <span className="script-field-hint">
-                          {t("addFeed.scriptArgsHint")}
-                        </span>
-                      </label>
-                      <label className="html-field">
-                        <span className="html-field-label">
-                          {t("addFeed.scriptTimeoutLabel")}
-                        </span>
-                        <input
-                          className="modal-input"
-                          type="number"
-                          min={1}
-                          max={60}
-                          aria-invalid={!scriptTimeoutValid}
-                          value={scriptTimeout}
-                          onChange={(e) => {
-                            setScriptTimeout(e.target.value);
-                            setScriptConfigDirty(true);
-                            addScriptFeed.reset();
-                          }}
-                        />
-                        {scriptTimeoutValid ? (
+                    {customScripts.data &&
+                      customScripts.data.scripts.length === 0 && (
+                        <div className="script-empty-banner">
+                          {t("addFeed.scriptEmptyDir")}
+                        </div>
+                      )}
+
+                    <div className="html-builder-columns">
+                      <div className="html-builder-controls">
+                        <label className="html-field">
+                          <span className="html-field-label">
+                            {t("addFeed.scriptTitleLabel")}
+                          </span>
+                          <input
+                            className="modal-input"
+                            type="text"
+                            placeholder={t("addFeed.scriptTitlePlaceholder")}
+                            {...NO_AUTOCORRECT}
+                            value={scriptTitle}
+                            onChange={(e) => setScriptTitle(e.target.value)}
+                          />
+                        </label>
+                        <label className="html-field">
+                          <span className="html-field-label">
+                            {t("addFeed.scriptArgsLabel")}
+                          </span>
+                          <input
+                            className="modal-input html-mono-input"
+                            type="text"
+                            placeholder={t("addFeed.scriptArgsPlaceholder")}
+                            {...NO_AUTOCORRECT}
+                            value={scriptArgs}
+                            onChange={(e) => {
+                              setScriptArgs(e.target.value);
+                              setScriptConfigDirty(true);
+                              addScriptFeed.reset();
+                            }}
+                          />
                           <span className="script-field-hint">
-                            {t("addFeed.scriptTimeoutHint")}
+                            {t("addFeed.scriptArgsHint")}
                           </span>
-                        ) : (
-                          <div className="modal-error" role="alert">
-                            {t("addFeed.scriptTimeoutHint")}
-                          </div>
-                        )}
-                      </label>
-
-                      {previewScript.isError && (
-                        <div className="modal-error">
-                          {errorText(previewScript.error)}
-                        </div>
-                      )}
-                      {addScriptFeed.isError && (
-                        <div className="modal-error">
-                          {errorText(addScriptFeed.error)}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="html-preview-pane">
-                      <div className="html-preview-head">
-                        <span className="html-preview-heading">
-                          {t("addFeed.htmlPreviewHeading")}
-                        </span>
-                        {scriptPreview && scriptPreview.totalItems > 0 && (
-                          <span className="html-preview-count">
-                            {t("addFeed.scriptPreviewCount", {
-                              shown: Math.min(scriptPreview.samples.length, 5),
-                              total: scriptPreview.totalItems,
-                            })}
+                        </label>
+                        <label className="html-field">
+                          <span className="html-field-label">
+                            {t("addFeed.scriptTimeoutLabel")}
                           </span>
-                        )}
-                      </div>
-
-                      {scriptConfigDirty && scriptPreview && (
-                        <div className="html-preview-stale">
-                          {t("addFeed.scriptPreviewStale")}
-                        </div>
-                      )}
-
-                      {!scriptPreview ? (
-                        <div className="html-preview-stale">
-                          {previewScript.isPending
-                            ? t("addFeed.scriptRunning")
-                            : t("addFeed.scriptPreviewIdle")}
-                        </div>
-                      ) : scriptPreview.samples.length === 0 ? (
-                        <div className="html-preview-stale">
-                          {t("addFeed.scriptPreviewEmpty")}
-                        </div>
-                      ) : (
-                        <FeedPreviewList items={scriptPreview.samples} />
-                      )}
-                    </div>
-                  </div>
-                </>
-              )}
-
-              <CustomScriptGuide />
-            </div>
-          </div>
-        ) : tab === "newsletter" ? (
-          <div className="add-source-form-body">
-            <div className="add-source-form-inner">
-              <p className="modal-hint">{t("addFeed.newsletterHint")}</p>
-              <label className="html-field">
-                <span className="html-field-label">
-                  {t("addFeed.nlTitleLabel")}
-                </span>
-                <input
-                  className="modal-input"
-                  type="text"
-                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-                  autoFocus
-                  placeholder={t("addFeed.nlTitlePlaceholder")}
-                  aria-label={t("addFeed.nlTitleLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={nlTitle}
-                  onChange={(e) => setNlTitle(e.target.value)}
-                  onKeyDown={nlKeyDown}
-                />
-              </label>
-              <div className="u-row">
-                <label className="html-field u-flex-2">
-                  <span className="html-field-label">
-                    {t("addFeed.nlHostLabel")}
-                  </span>
-                  <input
-                    className="modal-input"
-                    type="text"
-                    placeholder={t("addFeed.nlHostPlaceholder")}
-                    aria-label={t("addFeed.nlHostLabel")}
-                    {...NO_AUTOCORRECT}
-                    value={nlHost}
-                    onChange={(e) => setNlHost(e.target.value)}
-                    onKeyDown={nlKeyDown}
-                  />
-                </label>
-                <label className="html-field u-flex-1">
-                  <span className="html-field-label">
-                    {t("addFeed.nlPortLabel")}
-                  </span>
-                  <input
-                    className="modal-input"
-                    type="text"
-                    placeholder="993"
-                    aria-label={t("addFeed.nlPortLabel")}
-                    aria-invalid={!nlPortValid}
-                    {...NO_AUTOCORRECT}
-                    value={nlPort}
-                    onChange={(e) => setNlPort(e.target.value)}
-                    onKeyDown={nlKeyDown}
-                  />
-                </label>
-              </div>
-              {!nlPortValid && (
-                <div className="modal-error" role="alert">
-                  {t("addFeed.nlPortLabel")}: 1–65535
-                </div>
-              )}
-              <label className="html-field">
-                <span className="html-field-label">
-                  {t("addFeed.nlUserLabel")}
-                </span>
-                <input
-                  className="modal-input"
-                  type="text"
-                  placeholder={t("addFeed.nlUserPlaceholder")}
-                  aria-label={t("addFeed.nlUserLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={nlUser}
-                  onChange={(e) => setNlUser(e.target.value)}
-                  onKeyDown={nlKeyDown}
-                />
-              </label>
-              <label className="html-field">
-                <span className="html-field-label">
-                  {t("addFeed.nlPassLabel")}
-                </span>
-                <input
-                  className="modal-input"
-                  type="password"
-                  placeholder={t("addFeed.nlPassPlaceholder")}
-                  aria-label={t("addFeed.nlPassLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={nlPass}
-                  onChange={(e) => setNlPass(e.target.value)}
-                  onKeyDown={nlKeyDown}
-                />
-              </label>
-              <label className="html-field">
-                <span className="html-field-label">
-                  {t("addFeed.nlFolderLabel")}
-                </span>
-                <input
-                  className="modal-input"
-                  type="text"
-                  placeholder="INBOX"
-                  aria-label={t("addFeed.nlFolderLabel")}
-                  {...NO_AUTOCORRECT}
-                  value={nlFolder}
-                  onChange={(e) => setNlFolder(e.target.value)}
-                  onKeyDown={nlKeyDown}
-                />
-              </label>
-              {addNewsletter.isError && (
-                <div className="modal-error">
-                  {errorText(addNewsletter.error)}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : tab === "local" ? (
-          <div className="add-source-form-body">
-            <div className="add-source-form-inner">
-              <p className="modal-hint">{t("localDocs.hint")}</p>
-              <div className="u-row">
-                <button
-                  type="button"
-                  className="s-btn primary"
-                  disabled={importLocalDocs.isPending}
-                  onClick={() => importLocalDocs.mutate()}
-                >
-                  <Icon name="doc" size={13} />
-                  {importLocalDocs.isPending
-                    ? t("localDocs.importing")
-                    : t("localDocs.chooseFiles")}
-                </button>
-              </div>
-              <p className="modal-hint u-mt-2">{t("localDocs.dropHint")}</p>
-              {importLocalDocs.isError && (
-                <div className="modal-error">
-                  {errorText(importLocalDocs.error)}
-                </div>
-              )}
-              {localResults.length > 0 && (
-                <div className="discover-list u-mt-3">
-                  {localResults.map((item) => {
-                    const isError =
-                      Boolean(item.error) || item.status === "error";
-                    return (
-                      <div key={item.path} className="discover-row">
-                        <div className="discover-text">
-                          <span className="discover-title">
-                            {item.title || item.path}
-                          </span>
-                          {isError ? (
-                            <span
-                              className="discover-desc modal-error"
-                              role="alert"
-                            >
-                              {item.error
-                                ? persistedErrorText(item.error)
-                                : t("localDocs.importFailedToast")}
+                          <input
+                            className="modal-input"
+                            type="number"
+                            min={1}
+                            max={60}
+                            aria-invalid={!scriptTimeoutValid}
+                            value={scriptTimeout}
+                            onChange={(e) => {
+                              setScriptTimeout(e.target.value);
+                              setScriptConfigDirty(true);
+                              addScriptFeed.reset();
+                            }}
+                          />
+                          {scriptTimeoutValid ? (
+                            <span className="script-field-hint">
+                              {t("addFeed.scriptTimeoutHint")}
                             </span>
                           ) : (
-                            <span className="discover-desc">
-                              {item.isScannedPdf
-                                ? t("localDocs.statusScannedPdf")
-                                : item.status === "skipped"
-                                  ? t("localDocs.statusSkipped")
-                                  : item.status === "updated"
-                                    ? t("localDocs.statusUpdated")
-                                    : t("localDocs.statusImported")}
+                            <div className="modal-error" role="alert">
+                              {t("addFeed.scriptTimeoutHint")}
+                            </div>
+                          )}
+                        </label>
+
+                        {previewScript.isError && (
+                          <div className="modal-error">
+                            {errorText(previewScript.error)}
+                          </div>
+                        )}
+                        {addScriptFeed.isError && (
+                          <div className="modal-error">
+                            {errorText(addScriptFeed.error)}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="html-preview-pane">
+                        <div className="html-preview-head">
+                          <span className="html-preview-heading">
+                            {t("addFeed.htmlPreviewHeading")}
+                          </span>
+                          {scriptPreview && scriptPreview.totalItems > 0 && (
+                            <span className="html-preview-count">
+                              {t("addFeed.scriptPreviewCount", {
+                                shown: Math.min(
+                                  scriptPreview.samples.length,
+                                  5,
+                                ),
+                                total: scriptPreview.totalItems,
+                              })}
                             </span>
                           )}
                         </div>
-                        {!isError &&
-                          item.articleId != null &&
-                          onOpenArticle && (
-                            <button
-                              type="button"
-                              className="s-btn sm"
-                              onClick={() => {
-                                onOpenArticle(item.articleId as number);
-                              }}
-                            >
-                              {t("localDocs.readNow")}
-                            </button>
-                          )}
+
+                        {scriptConfigDirty && scriptPreview && (
+                          <div className="html-preview-stale">
+                            {t("addFeed.scriptPreviewStale")}
+                          </div>
+                        )}
+
+                        {!scriptPreview ? (
+                          <div className="html-preview-stale">
+                            {previewScript.isPending
+                              ? t("addFeed.scriptRunning")
+                              : t("addFeed.scriptPreviewIdle")}
+                          </div>
+                        ) : scriptPreview.samples.length === 0 ? (
+                          <div className="html-preview-stale">
+                            {t("addFeed.scriptPreviewEmpty")}
+                          </div>
+                        ) : (
+                          <FeedPreviewList items={scriptPreview.samples} />
+                        )}
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+                    </div>
+                  </>
+                )}
+
+                <CustomScriptGuide />
+              </div>
             </div>
-          </div>
-        ) : (
-          <div className="add-source-form-body">
-            <div className="add-source-form-inner">
-              <p className="modal-hint">{t("clip.hint")}</p>
-              <input
-                className="modal-input"
-                type="url"
-                placeholder={t("clip.urlPlaceholder")}
-                aria-label={t("clip.urlLabel")}
-                {...NO_AUTOCORRECT}
-                value={clipUrlInput}
-                onChange={(e) => setClipUrlInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    submit();
-                  }
-                }}
-              />
-              {clipPage.isError && (
-                <div className="modal-error" role="alert">
-                  {errorText(clipPage.error)}
-                </div>
-              )}
-              {clipResult && !clipPage.isPending && (
-                <div className="discover-row u-mt-2">
-                  <div className="discover-text">
-                    <span className="discover-desc">
-                      {clipResult.isFallbackBookmark
-                        ? t("clip.savedBookmarkToast", {
-                            title: clipResult.title,
-                          })
-                        : clipResult.alreadyExisted
-                          ? t("clip.updatedToast", { title: clipResult.title })
-                          : t("clip.savedToast", { title: clipResult.title })}
+          ) : tab === "newsletter" ? (
+            <div className="add-source-form-body">
+              <div className="add-source-form-inner">
+                <p className="modal-hint">{t("addFeed.newsletterHint")}</p>
+                <label className="html-field">
+                  <span className="html-field-label">
+                    {t("addFeed.nlTitleLabel")}
+                  </span>
+                  <input
+                    className="modal-input"
+                    type="text"
+                    // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                    autoFocus
+                    placeholder={t("addFeed.nlTitlePlaceholder")}
+                    aria-label={t("addFeed.nlTitleLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={nlTitle}
+                    onChange={(e) => setNlTitle(e.target.value)}
+                    onKeyDown={nlKeyDown}
+                  />
+                </label>
+                <div className="u-row">
+                  <label className="html-field u-flex-2">
+                    <span className="html-field-label">
+                      {t("addFeed.nlHostLabel")}
                     </span>
-                  </div>
-                  {clipResult.articleId != null && onOpenArticle && (
-                    <button
-                      type="button"
-                      className="s-btn sm"
-                      onClick={() => {
-                        onOpenArticle(clipResult.articleId);
-                      }}
-                    >
-                      {t("clip.readNow")}
-                    </button>
-                  )}
+                    <input
+                      className="modal-input"
+                      type="text"
+                      placeholder={t("addFeed.nlHostPlaceholder")}
+                      aria-label={t("addFeed.nlHostLabel")}
+                      {...NO_AUTOCORRECT}
+                      value={nlHost}
+                      onChange={(e) => setNlHost(e.target.value)}
+                      onKeyDown={nlKeyDown}
+                    />
+                  </label>
+                  <label className="html-field u-flex-1">
+                    <span className="html-field-label">
+                      {t("addFeed.nlPortLabel")}
+                    </span>
+                    <input
+                      className="modal-input"
+                      type="text"
+                      placeholder="993"
+                      aria-label={t("addFeed.nlPortLabel")}
+                      aria-invalid={!nlPortValid}
+                      {...NO_AUTOCORRECT}
+                      value={nlPort}
+                      onChange={(e) => setNlPort(e.target.value)}
+                      onKeyDown={nlKeyDown}
+                    />
+                  </label>
                 </div>
-              )}
+                {!nlPortValid && (
+                  <div className="modal-error" role="alert">
+                    {t("addFeed.nlPortLabel")}: 1–65535
+                  </div>
+                )}
+                <label className="html-field">
+                  <span className="html-field-label">
+                    {t("addFeed.nlUserLabel")}
+                  </span>
+                  <input
+                    className="modal-input"
+                    type="text"
+                    placeholder={t("addFeed.nlUserPlaceholder")}
+                    aria-label={t("addFeed.nlUserLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={nlUser}
+                    onChange={(e) => setNlUser(e.target.value)}
+                    onKeyDown={nlKeyDown}
+                  />
+                </label>
+                <label className="html-field">
+                  <span className="html-field-label">
+                    {t("addFeed.nlPassLabel")}
+                  </span>
+                  <input
+                    className="modal-input"
+                    type="password"
+                    placeholder={t("addFeed.nlPassPlaceholder")}
+                    aria-label={t("addFeed.nlPassLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={nlPass}
+                    onChange={(e) => setNlPass(e.target.value)}
+                    onKeyDown={nlKeyDown}
+                  />
+                </label>
+                <label className="html-field">
+                  <span className="html-field-label">
+                    {t("addFeed.nlFolderLabel")}
+                  </span>
+                  <input
+                    className="modal-input"
+                    type="text"
+                    placeholder="INBOX"
+                    aria-label={t("addFeed.nlFolderLabel")}
+                    {...NO_AUTOCORRECT}
+                    value={nlFolder}
+                    onChange={(e) => setNlFolder(e.target.value)}
+                    onKeyDown={nlKeyDown}
+                  />
+                </label>
+                {addNewsletter.isError && (
+                  <div className="modal-error">
+                    {errorText(addNewsletter.error)}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          ) : tab === "local" ? (
+            <div className="add-source-form-body">
+              <div className="add-source-form-inner">
+                <p className="modal-hint">{t("localDocs.hint")}</p>
+                <div className="u-row">
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    disabled={importLocalDocs.isPending}
+                    onClick={() => importLocalDocs.mutate()}
+                  >
+                    <Icon name="doc" size={13} />
+                    {importLocalDocs.isPending
+                      ? t("localDocs.importing")
+                      : t("localDocs.chooseFiles")}
+                  </button>
+                </div>
+                <p className="modal-hint u-mt-2">{t("localDocs.dropHint")}</p>
+                {importLocalDocs.isError && (
+                  <div className="modal-error">
+                    {errorText(importLocalDocs.error)}
+                  </div>
+                )}
+                {localResults.length > 0 && (
+                  <div className="discover-list u-mt-3">
+                    {localResults.map((item) => {
+                      const isError =
+                        Boolean(item.error) || item.status === "error";
+                      return (
+                        <div key={item.path} className="discover-row">
+                          <div className="discover-text">
+                            <span className="discover-title">
+                              {item.title || item.path}
+                            </span>
+                            {isError ? (
+                              <span
+                                className="discover-desc modal-error"
+                                role="alert"
+                              >
+                                {item.error
+                                  ? persistedErrorText(item.error)
+                                  : t("localDocs.importFailedToast")}
+                              </span>
+                            ) : (
+                              <span className="discover-desc">
+                                {item.isScannedPdf
+                                  ? t("localDocs.statusScannedPdf")
+                                  : item.status === "skipped"
+                                    ? t("localDocs.statusSkipped")
+                                    : item.status === "updated"
+                                      ? t("localDocs.statusUpdated")
+                                      : t("localDocs.statusImported")}
+                              </span>
+                            )}
+                          </div>
+                          {!isError &&
+                            item.articleId != null &&
+                            onOpenArticle && (
+                              <button
+                                type="button"
+                                className="s-btn sm"
+                                onClick={() => {
+                                  onOpenArticle(item.articleId as number);
+                                }}
+                              >
+                                {t("localDocs.readNow")}
+                              </button>
+                            )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="add-source-form-body">
+              <div className="add-source-form-inner">
+                <p className="modal-hint">{t("clip.hint")}</p>
+                <input
+                  className="modal-input"
+                  type="url"
+                  placeholder={t("clip.urlPlaceholder")}
+                  aria-label={t("clip.urlLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={clipUrlInput}
+                  onChange={(e) => setClipUrlInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      submit();
+                    }
+                  }}
+                />
+                {clipPage.isError && (
+                  <div className="modal-error" role="alert">
+                    {errorText(clipPage.error)}
+                  </div>
+                )}
+                {clipResult && !clipPage.isPending && (
+                  <div className="discover-row u-mt-2">
+                    <div className="discover-text">
+                      <span className="discover-desc">
+                        {clipResult.isFallbackBookmark
+                          ? t("clip.savedBookmarkToast", {
+                              title: clipResult.title,
+                            })
+                          : clipResult.alreadyExisted
+                            ? t("clip.updatedToast", {
+                                title: clipResult.title,
+                              })
+                            : t("clip.savedToast", { title: clipResult.title })}
+                      </span>
+                    </div>
+                    {clipResult.articleId != null && onOpenArticle && (
+                      <button
+                        type="button"
+                        className="s-btn sm"
+                        onClick={() => {
+                          onOpenArticle(clipResult.articleId);
+                        }}
+                      >
+                        {t("clip.readNow")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="explore-footer">
           {showFolderSelect ? (

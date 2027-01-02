@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { useCallback, useEffect, useId, useState } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { errorCode, errorText } from "../lib/errors";
 import { formatBytes } from "../lib/formatBytes";
 import {
@@ -306,6 +306,36 @@ export default function TinyAsrSettingsPanel({
     );
   };
 
+  const engineTabsId = useId();
+  const qwen3TabId = `${engineTabsId}-tab-qwen3`;
+  const tinyasrTabId = `${engineTabsId}-tab-tinyasr`;
+  const qwen3PanelId = `${engineTabsId}-panel-qwen3`;
+  const tinyasrPanelId = `${engineTabsId}-panel-tinyasr`;
+  const engineTabRefs = useRef<
+    Record<TinyAsrLocalEngine, HTMLButtonElement | null>
+  >({
+    qwen3: null,
+    tinyasr: null,
+  });
+
+  const handleEngineTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (savingEngine) return;
+    const order: TinyAsrLocalEngine[] = ["qwen3", "tinyasr"];
+    const idx = order.indexOf(activeEngine);
+    let next: TinyAsrLocalEngine | null = null;
+    if (e.key === "ArrowRight") next = order[(idx + 1) % order.length];
+    else if (e.key === "ArrowLeft")
+      next = order[(idx - 1 + order.length) % order.length];
+    else if (e.key === "Home") next = order[0];
+    else if (e.key === "End") next = order[order.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    engineTabRefs.current[next]?.focus();
+    if (next !== activeEngine) {
+      void handleEngineSwitch(next);
+    }
+  };
+
   return (
     <div className="tinyasr-panel" data-testid="tinyasr-settings-panel">
       <div className="tinyasr-engine-row">
@@ -317,11 +347,18 @@ export default function TinyAsrSettingsPanel({
           className="tinyasr-engine-seg"
           role="tablist"
           aria-label={copy.engineLabel}
+          onKeyDown={handleEngineTabKeyDown}
         >
           <button
+            ref={(el) => {
+              engineTabRefs.current.qwen3 = el;
+            }}
+            id={qwen3TabId}
             type="button"
             role="tab"
             aria-selected={activeEngine === "qwen3"}
+            aria-controls={qwen3PanelId}
+            tabIndex={activeEngine === "qwen3" ? 0 : -1}
             className={`tinyasr-engine-btn${activeEngine === "qwen3" ? " active" : ""}`}
             disabled={savingEngine}
             onClick={() => void handleEngineSwitch("qwen3")}
@@ -329,9 +366,15 @@ export default function TinyAsrSettingsPanel({
             {copy.engineQwen3}
           </button>
           <button
+            ref={(el) => {
+              engineTabRefs.current.tinyasr = el;
+            }}
+            id={tinyasrTabId}
             type="button"
             role="tab"
             aria-selected={activeEngine === "tinyasr"}
+            aria-controls={tinyasrPanelId}
+            tabIndex={activeEngine === "tinyasr" ? 0 : -1}
             className={`tinyasr-engine-btn${activeEngine === "tinyasr" ? " active" : ""}`}
             disabled={savingEngine}
             onClick={() => void handleEngineSwitch("tinyasr")}
@@ -342,9 +385,17 @@ export default function TinyAsrSettingsPanel({
       </div>
 
       {activeEngine === "qwen3" ? (
-        children
+        <div role="tabpanel" id={qwen3PanelId} aria-labelledby={qwen3TabId}>
+          {children}
+        </div>
       ) : (
-        <div className="tinyasr-card" data-testid="tinyasr-manager-card">
+        <div
+          className="tinyasr-card"
+          data-testid="tinyasr-manager-card"
+          role="tabpanel"
+          id={tinyasrPanelId}
+          aria-labelledby={tinyasrTabId}
+        >
           <div className="tinyasr-section-head">
             <div>
               <div className="tinyasr-title-row">

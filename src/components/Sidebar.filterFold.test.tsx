@@ -254,12 +254,17 @@ describe("Sidebar quick filter and collapse/expand all folders", () => {
     fireEvent.click(container.querySelector(".sb-quick-filter-empty-btn")!);
     expect(input.value).toBe("");
 
-    // Escape clears query and collapses filter bar, restoring original collapsed folder state
+    // Escape clears query and collapses filter bar, restoring original collapsed folder state and focus
     fireEvent.change(input, { target: { value: "rust" } });
     expect(queryByText("This Week in Rust")).toBeTruthy();
+    input.focus();
+    expect(document.activeElement).toBe(input);
     fireEvent.keyDown(input, { key: "Escape" });
     expect(container.querySelector(".sb-quick-filter-input")).toBeNull();
     expect(queryByText("This Week in Rust")).toBeNull();
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-testid="sb-feeds-menu-btn"]'),
+    );
   });
 
   it("intersects quick filter with unread-only mode", async () => {

@@ -2392,6 +2392,7 @@ function Reader({ onToast }: Props) {
 
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const chaptersWrapRef = useRef<HTMLDivElement>(null);
+  const chaptersBtnRef = useRef<HTMLButtonElement>(null);
   const podcastAutoTranslatedRef = useRef<number | null>(null);
   const podcastSubtitleInitRef = useRef<number | null>(null);
   const asrRunningForId = usePodcastAsr((s) =>
@@ -2474,7 +2475,20 @@ function Reader({ onToast }: Props) {
     startTranslate,
   ]);
 
-  useDismiss(chaptersWrapRef, () => setChaptersOpen(false), {
+  const closeChapters = useCallback(() => {
+    setChaptersOpen(false);
+    const active = document.activeElement;
+    if (
+      chaptersBtnRef.current &&
+      (!active ||
+        active === document.body ||
+        chaptersWrapRef.current?.contains(active))
+    ) {
+      chaptersBtnRef.current.focus();
+    }
+  }, []);
+
+  useDismiss(chaptersWrapRef, closeChapters, {
     enabled: chaptersOpen,
     defer: false,
   });
@@ -2484,9 +2498,9 @@ function Reader({ onToast }: Props) {
       if (primaryAudioTrack) {
         playAndSeek(primaryAudioTrack, startSec);
       }
-      setChaptersOpen(false);
+      closeChapters();
     },
-    [playAndSeek, primaryAudioTrack],
+    [closeChapters, playAndSeek, primaryAudioTrack],
   );
 
   const [officialTranscriptError, setOfficialTranscriptError] = useState<{
@@ -5848,7 +5862,7 @@ function Reader({ onToast }: Props) {
                           className="article-meta-comments-btn"
                           data-testid="reader-meta-original-link"
                           title={t("reader.tbOpenInBrowser")}
-                          aria-label={t("reader.tbOpenInBrowser")}
+                          aria-label={`${t("reader.metaOriginal")} (${t("reader.tbOpenInBrowser")})`}
                           onClick={() => {
                             if (isSafeWebUrl(a.url)) {
                               openUrl(a.url).catch(() => {});
@@ -6568,9 +6582,11 @@ function Reader({ onToast }: Props) {
                                 ref={chaptersWrapRef}
                               >
                                 <button
+                                  ref={chaptersBtnRef}
                                   type="button"
                                   className={`episode-action-btn${chaptersOpen ? " active" : ""}`}
                                   onClick={() => setChaptersOpen((v) => !v)}
+                                  aria-haspopup="menu"
                                   aria-expanded={chaptersOpen}
                                 >
                                   <Icon name="list" size={12} />

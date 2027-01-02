@@ -5,7 +5,7 @@
 // In-Scope 3). There is intentionally no extra confirm dialog.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
@@ -44,6 +44,8 @@ export default function TriageDrawer({
   const { t, i18n } = useTranslation();
   const ft = getTriageDrawerFilterCopy(i18n.language);
   const qc = useQueryClient();
+  const drawerListId = useId();
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [expanded, setExpanded] = useState(false);
   // The drawer pages rather than silently truncating at 100 rows.
   const [limit, setLimit] = useState(100);
@@ -348,6 +350,7 @@ export default function TriageDrawer({
           className="triage-drawer-toggle"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
+          aria-controls={drawerListId}
         >
           <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
           <span className="triage-drawer-title">
@@ -378,6 +381,8 @@ export default function TriageDrawer({
           <button
             type="button"
             className="triage-drawer-collapse"
+            aria-expanded={expanded}
+            aria-controls={drawerListId}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? t("triage.drawerCollapse") : t("triage.drawerExpand")}
@@ -385,12 +390,13 @@ export default function TriageDrawer({
         </span>
       </div>
       {expanded && (
-        <div className="triage-drawer-list">
+        <div className="triage-drawer-list" id={drawerListId}>
           {!lowQuery.isLoading && !lowQuery.isError && rows.length > 0 && (
             <div className="triage-filter-bar">
               <div className="triage-filter-top">
                 <div className="triage-filter-search">
                   <input
+                    ref={searchInputRef}
                     type="text"
                     className="triage-filter-input"
                     value={filter.query}
@@ -406,9 +412,10 @@ export default function TriageDrawer({
                       className="triage-filter-clear"
                       aria-label={ft.clearSearch}
                       title={ft.clearSearch}
-                      onClick={() =>
-                        setFilter((prev) => ({ ...prev, query: "" }))
-                      }
+                      onClick={() => {
+                        setFilter((prev) => ({ ...prev, query: "" }));
+                        searchInputRef.current?.focus();
+                      }}
                     >
                       ×
                     </button>
@@ -416,7 +423,12 @@ export default function TriageDrawer({
                 </div>
                 <div className="triage-filter-meta">
                   {filterActive && (
-                    <span className="triage-filter-count">
+                    <span
+                      className="triage-filter-count"
+                      role="status"
+                      aria-live="polite"
+                      aria-atomic="true"
+                    >
                       {ft.matchCount(filteredRows.length, rows.length)}
                     </span>
                   )}
@@ -503,10 +515,16 @@ export default function TriageDrawer({
             </div>
           )}
           {lowQuery.isLoading && (
-            <div className="triage-drawer-empty">{t("common.loading")}</div>
+            <div
+              className="triage-drawer-empty"
+              role="status"
+              aria-live="polite"
+            >
+              {t("common.loading")}
+            </div>
           )}
           {lowQuery.isError && !lowQuery.isLoading && (
-            <div className="triage-drawer-empty">
+            <div className="triage-drawer-empty" role="alert">
               {t("common.loadFailed")}{" "}
               <button type="button" onClick={() => void lowQuery.refetch()}>
                 {t("common.retry")}
@@ -521,7 +539,11 @@ export default function TriageDrawer({
             rows.length > 0 &&
             filterActive &&
             filteredRows.length === 0 && (
-              <div className="triage-filter-empty">
+              <div
+                className="triage-filter-empty"
+                role="status"
+                aria-live="polite"
+              >
                 <span>{ft.noMatches}</span>
                 <button
                   type="button"

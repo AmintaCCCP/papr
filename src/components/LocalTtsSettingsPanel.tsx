@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
 import { errorText } from "../lib/errors";
@@ -63,6 +63,7 @@ export default function LocalTtsSettingsPanel({
 }) {
   const { i18n } = useTranslation();
   const copy = getLocalTtsCopy(i18n.language);
+  const progressLabelId = useId();
 
   const [status, setStatus] = useState<LocalTtsStatus>(DEFAULT_STATUS);
   const [config, setConfig] = useState<LocalTtsConfig>(DEFAULT_CONFIG);
@@ -433,7 +434,7 @@ export default function LocalTtsSettingsPanel({
         {activeRun && progress && (
           <div className="local-tts-progress-box">
             <div className="local-tts-progress-head">
-              <span>
+              <span id={progressLabelId}>
                 {copy.stageLabels[progress.stage] ?? progress.stage} ({pct}%)
                 {progress.downloadedBytes != null &&
                 progress.downloadedBytes > 0
@@ -456,6 +457,7 @@ export default function LocalTtsSettingsPanel({
             <div
               className="local-tts-progress-track"
               role="progressbar"
+              aria-labelledby={progressLabelId}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={pct}

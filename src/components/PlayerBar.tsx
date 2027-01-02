@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { decodeBase64ToBlobUrl } from "../lib/base64";
@@ -222,6 +223,18 @@ export default function PlayerBar() {
   );
 
   const popoverRef = useRef<HTMLDivElement>(null);
+  const menuListRef = useRef<HTMLElement>(null);
+  const chaptersHeadId = useId();
+  const sleepHeadId = useId();
+  const [selectedSleepMinutes, setSelectedSleepMinutes] = useState<
+    number | null
+  >(null);
+
+  const onPopoverMenuKeyDown = useMenuKeyboard(
+    menuListRef,
+    openMenu === "chapters" || openMenu === "sleep",
+    { preserveSelection: true },
+  );
 
   // Close popovers on outside click or Escape, trap focus, and restore trigger focus.
   useOverlaySurface({
@@ -1538,50 +1551,59 @@ export default function PlayerBar() {
               <div
                 ref={popoverRef}
                 className="player-popover player-chapters-popover"
-                role="menu"
-                aria-label={t("player.chapters")}
                 tabIndex={-1}
                 data-papr-overlay="popover"
               >
-                <div className="player-popover-header">
+                <div id={chaptersHeadId} className="player-popover-header">
                   <span>
                     {t("player.chapters")} ({track.chapters.length})
                   </span>
                 </div>
-                <ul className="player-chapters-list">
-                  {track.chapters.map((ch, idx) => {
-                    const nextStart =
-                      idx + 1 < (track.chapters?.length ?? 0)
-                        ? (track.chapters?.[idx + 1]?.startSec ??
-                          Number.POSITIVE_INFINITY)
-                        : Number.POSITIVE_INFINITY;
-                    const active = time >= ch.startSec && time < nextStart;
-                    return (
-                      <li
-                        key={`${ch.startSec}-${ch.title}`}
-                        className="player-chapter-item"
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className={`player-chapter-btn${active ? " active" : ""}`}
-                          onClick={() => {
-                            seek(ch.startSec);
-                            setPlaying(true);
-                            setOpenMenu(null);
-                          }}
+                <div
+                  ref={(el) => {
+                    menuListRef.current = el;
+                  }}
+                  role="menu"
+                  aria-labelledby={chaptersHeadId}
+                  onKeyDown={onPopoverMenuKeyDown}
+                >
+                  <ul className="player-chapters-list" role="none">
+                    {track.chapters.map((ch, idx) => {
+                      const nextStart =
+                        idx + 1 < (track.chapters?.length ?? 0)
+                          ? (track.chapters?.[idx + 1]?.startSec ??
+                            Number.POSITIVE_INFINITY)
+                          : Number.POSITIVE_INFINITY;
+                      const active = time >= ch.startSec && time < nextStart;
+                      return (
+                        <li
+                          key={`${ch.startSec}-${ch.title}`}
+                          className="player-chapter-item"
+                          role="none"
                         >
-                          <span className="player-chapter-ts">
-                            {formatTimestamp(ch.startSec)}
-                          </span>
-                          <span className="player-chapter-title">
-                            {ch.title}
-                          </span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            className={`player-chapter-btn${active ? " active" : ""}`}
+                            onClick={() => {
+                              seek(ch.startSec);
+                              setPlaying(true);
+                              setOpenMenu(null);
+                            }}
+                          >
+                            <span className="player-chapter-ts">
+                              {formatTimestamp(ch.startSec)}
+                            </span>
+                            <span className="player-chapter-title">
+                              {ch.title}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
               </div>
             )}
           </div>
@@ -1607,35 +1629,50 @@ export default function PlayerBar() {
             <div
               ref={popoverRef}
               className="player-popover player-sleep-popover"
-              role="menu"
-              aria-label={t("player.sleepTimer")}
               tabIndex={-1}
               data-papr-overlay="popover"
             >
-              <div className="player-popover-header">
+              <div id={sleepHeadId} className="player-popover-header">
                 <span>{t("player.sleepTimer")}</span>
               </div>
-              <div className="player-sleep-options">
-                {SLEEP_PRESETS_MIN.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    role="menuitem"
-                    className="player-sleep-option"
-                    onClick={() => {
-                      setSleepTimerMinutes(m);
-                      setOpenMenu(null);
-                    }}
-                  >
-                    {t("player.sleepMinutes", { minutes: m })}
-                  </button>
-                ))}
+              <div
+                ref={(el) => {
+                  menuListRef.current = el;
+                }}
+                className="player-sleep-options"
+                role="menu"
+                aria-labelledby={sleepHeadId}
+                onKeyDown={onPopoverMenuKeyDown}
+              >
+                {SLEEP_PRESETS_MIN.map((m) => {
+                  const presetActive =
+                    sleepTimer?.mode === "countdown" &&
+                    selectedSleepMinutes === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={presetActive}
+                      className={`player-sleep-option${presetActive ? " active" : ""}`}
+                      onClick={() => {
+                        setSelectedSleepMinutes(m);
+                        setSleepTimerMinutes(m);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      {t("player.sleepMinutes", { minutes: m })}
+                    </button>
+                  );
+                })}
                 {isAudio && (
                   <button
                     type="button"
-                    role="menuitem"
+                    role="menuitemradio"
+                    aria-checked={sleepTimer?.mode === "end_of_episode"}
                     className={`player-sleep-option${sleepTimer?.mode === "end_of_episode" ? " active" : ""}`}
                     onClick={() => {
+                      setSelectedSleepMinutes(null);
                       setSleepTimerEndOfEpisode();
                       setOpenMenu(null);
                     }}
@@ -1649,6 +1686,7 @@ export default function PlayerBar() {
                     role="menuitem"
                     className="player-sleep-option danger"
                     onClick={() => {
+                      setSelectedSleepMinutes(null);
                       clearSleepTimer();
                       setOpenMenu(null);
                     }}

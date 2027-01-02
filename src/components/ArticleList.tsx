@@ -12,6 +12,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -24,7 +25,6 @@ import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { useHoverPopover } from "../hooks/useHoverPopover";
-import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { useReleaseRevealOnInteract } from "../hooks/useRevealSelected";
 import { pushTriageDrawerEmptyToast } from "../hooks/useTriageDrawerShortcut";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
@@ -1819,6 +1819,8 @@ function ArticleList({ onToast }: Props) {
     query.kind !== "aiDedup";
 
   const [listMenuOpen, setListMenuOpen] = useState(false);
+  const listMenuDialogId = useId();
+  const readingTimeLabelId = useId();
   const listMenuBtnRef = useRef<HTMLButtonElement>(null);
   const listMenuPopRef = useRef<HTMLDivElement>(null);
   const closeListMenu = useCallback(() => setListMenuOpen(false), []);
@@ -1831,7 +1833,16 @@ function ArticleList({ onToast }: Props) {
     fallbackHeight: 360,
     offsetY: 12,
   });
-  const onListMenuKeyDown = useMenuKeyboard(listMenuPopRef, listMenuOpen);
+
+  useEffect(() => {
+    if (!listMenuOpen) return;
+    const pop = listMenuPopRef.current;
+    if (!pop) return;
+    const firstFocusable = pop.querySelector<HTMLElement>(
+      'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? pop).focus();
+  }, [listMenuOpen]);
 
   const olderCopy = getArticleListAgeGroupCopy(i18n.language);
   const [olderCounts, setOlderCounts] = useState<OlderUnreadCounts | null>(
@@ -2070,8 +2081,9 @@ function ArticleList({ onToast }: Props) {
                   )
                 : t("articleList.moreOptions")
             }
-            aria-haspopup="menu"
+            aria-haspopup="dialog"
             aria-expanded={listMenuOpen}
+            aria-controls={listMenuOpen ? listMenuDialogId : undefined}
             onClick={() => setListMenuOpen((v) => !v)}
           >
             <Icon name="more" size={14} />
@@ -2088,13 +2100,15 @@ function ArticleList({ onToast }: Props) {
         {listMenuOpen &&
           createPortal(
             <div
+              id={listMenuDialogId}
               ref={listMenuPopRef}
               className="toolbar-menu-pop list-more-menu"
-              role="menu"
+              role="dialog"
+              aria-modal="false"
               aria-label={t("articleList.moreOptions")}
+              tabIndex={-1}
               data-papr-overlay="menu"
               style={{ left: listMenuPos.left, top: listMenuPos.top }}
-              onKeyDown={onListMenuKeyDown}
             >
               {topicId != null && (
                 <div className="toolbar-menu-group">
@@ -2117,7 +2131,6 @@ function ArticleList({ onToast }: Props) {
                   </div>
                   <button
                     type="button"
-                    role="menuitem"
                     className="toolbar-menu-item"
                     onClick={() => {
                       setListMenuOpen(false);
@@ -2131,7 +2144,6 @@ function ArticleList({ onToast }: Props) {
                   </button>
                   <button
                     type="button"
-                    role="menuitem"
                     className="toolbar-menu-item"
                     disabled={!currentTopic}
                     onClick={() => {
@@ -2153,7 +2165,10 @@ function ArticleList({ onToast }: Props) {
                   data-testid="reading-time-menu-group"
                 >
                   <div className="toolbar-menu-group-header">
-                    <div className="toolbar-menu-group-label">
+                    <div
+                      id={readingTimeLabelId}
+                      className="toolbar-menu-group-label"
+                    >
                       {polishCopy.listFilter.readingTimeGroup}
                     </div>
                     {readingTimeBucket !== "all" && (
@@ -2167,40 +2182,43 @@ function ArticleList({ onToast }: Props) {
                       </button>
                     )}
                   </div>
-                  {READING_TIME_BUCKETS.map((bucket) => {
-                    const active = readingTimeBucket === bucket;
-                    const bucketCount = readingTimeCounts[bucket];
-                    return (
-                      <button
-                        key={bucket}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={active}
-                        className={`toolbar-menu-item reading-time-menu-item${active ? " on" : ""}`}
-                        data-reading-time-bucket={bucket}
-                        onClick={() =>
-                          setReadingTimeBucket((prev) =>
-                            prev === bucket && bucket !== "all"
-                              ? "all"
-                              : bucket,
-                          )
-                        }
-                      >
-                        <Icon name="clock" size={13} />
-                        <span className="toolbar-menu-label">
-                          {readingTimeCopy.buckets[bucket]}
-                        </span>
-                        <span className="toolbar-menu-meta">
-                          {bucket !== "all" && bucketCount > 0 && (
-                            <span className="reading-time-pill-count">
-                              {bucketCount}
-                            </span>
-                          )}
-                          {active ? <Icon name="check" size={12} /> : null}
-                        </span>
-                      </button>
-                    );
-                  })}
+                  <div role="radiogroup" aria-labelledby={readingTimeLabelId}>
+                    {READING_TIME_BUCKETS.map((bucket) => {
+                      const active = readingTimeBucket === bucket;
+                      const bucketCount = readingTimeCounts[bucket];
+                      return (
+                        // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA radio button inside reading-time radiogroup
+                        <button
+                          key={bucket}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`toolbar-menu-item reading-time-menu-item${active ? " on" : ""}`}
+                          data-reading-time-bucket={bucket}
+                          onClick={() =>
+                            setReadingTimeBucket((prev) =>
+                              prev === bucket && bucket !== "all"
+                                ? "all"
+                                : bucket,
+                            )
+                          }
+                        >
+                          <Icon name="clock" size={13} />
+                          <span className="toolbar-menu-label">
+                            {readingTimeCopy.buckets[bucket]}
+                          </span>
+                          <span className="toolbar-menu-meta">
+                            {bucket !== "all" && bucketCount > 0 && (
+                              <span className="reading-time-pill-count">
+                                {bucketCount}
+                              </span>
+                            )}
+                            {active ? <Icon name="check" size={12} /> : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
@@ -2239,7 +2257,7 @@ function ArticleList({ onToast }: Props) {
                   ) : (
                     <button
                       type="button"
-                      role="menuitemcheckbox"
+                      role="switch"
                       aria-checked={listTranslateMode === "auto"}
                       className={`toolbar-menu-item list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
                       disabled={
@@ -2271,7 +2289,6 @@ function ArticleList({ onToast }: Props) {
 
                   <button
                     type="button"
-                    role="menuitem"
                     className="toolbar-menu-item"
                     onClick={() => {
                       toggleSort();
@@ -2293,7 +2310,7 @@ function ArticleList({ onToast }: Props) {
 
                   <button
                     type="button"
-                    role="menuitemcheckbox"
+                    role="switch"
                     aria-checked={hideListSummary}
                     className={`toolbar-menu-item${hideListSummary ? " on" : ""}`}
                     onClick={() =>
@@ -2371,7 +2388,7 @@ function ArticleList({ onToast }: Props) {
                   {!topicDetailMode && (
                     <button
                       type="button"
-                      role="menuitemcheckbox"
+                      role="switch"
                       aria-checked={multiSelectMode}
                       className={`toolbar-menu-item${multiSelectMode ? " on" : ""}`}
                       onClick={() => {
@@ -2396,7 +2413,6 @@ function ArticleList({ onToast }: Props) {
                     <>
                       <button
                         type="button"
-                        role="menuitem"
                         className="toolbar-menu-item"
                         onClick={() => {
                           setListMenuOpen(false);
@@ -2419,7 +2435,6 @@ function ArticleList({ onToast }: Props) {
                       </button>
                       <button
                         type="button"
-                        role="menuitem"
                         className="toolbar-menu-item"
                         onClick={() => {
                           setListMenuOpen(false);
@@ -2496,7 +2511,6 @@ function ArticleList({ onToast }: Props) {
                       <button
                         key={days}
                         type="button"
-                        role="menuitem"
                         className="toolbar-menu-item"
                         disabled={markingOlderBusy || markingAll || isZero}
                         onClick={() => void handleMarkOlder(days)}

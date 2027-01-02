@@ -503,4 +503,68 @@ describe("RsshubMarketplacePanel", () => {
       useToasts.getState().toasts.some((item) => item.tone === "error"),
     ).toBe(false);
   });
+
+  it("supports WAI-ARIA roving tablist keyboard navigation, tabpanel linkage, and icon-only button aria-labels", async () => {
+    h.rsshubMarketplaceCatalog.mockResolvedValue(SAMPLE_CATALOG);
+    h.rsshubRoutesInstalled.mockResolvedValue(INSTALLED_ROWS);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole, container } = render(
+      <QueryClientProvider client={qc}>
+        <RsshubMarketplacePanel
+          onToast={() => {}}
+          onOpenEngineSettings={() => {}}
+          inlineTabs
+        />
+      </QueryClientProvider>,
+    );
+
+    const tablist = getByRole("tablist");
+    expect(tablist.getAttribute("aria-label")).toBeTruthy();
+
+    const marketTab = getByRole("tab", { name: /Market/i });
+    const installedTab = getByRole("tab", { name: /Installed/i });
+    expect(marketTab.getAttribute("tabindex")).toBe("0");
+    expect(installedTab.getAttribute("tabindex")).toBe("-1");
+
+    const marketPanel = getByRole("tabpanel");
+    expect(marketPanel.id).toBe(marketTab.getAttribute("aria-controls"));
+    expect(marketPanel.getAttribute("aria-labelledby")).toBe(marketTab.id);
+    // Tablist must not be nested inside its own tabpanel.
+    expect(marketPanel.contains(tablist)).toBe(false);
+
+    // ArrowRight switches to Installed tab and moves focus to it.
+    marketTab.focus();
+    fireEvent.keyDown(tablist, { key: "ArrowRight" });
+    await waitFor(() => {
+      const nextInstalledTab = getByRole("tab", { name: /Installed/i });
+      expect(nextInstalledTab.getAttribute("aria-selected")).toBe("true");
+      expect(nextInstalledTab.getAttribute("tabindex")).toBe("0");
+      expect(document.activeElement).toBe(nextInstalledTab);
+    });
+
+    const installedPanel = getByRole("tabpanel");
+    expect(installedPanel.getAttribute("aria-labelledby")).toBe(
+      getByRole("tab", { name: /Installed/i }).id,
+    );
+
+    // Installed row icon-only buttons have explicit aria-labels.
+    await waitFor(() => {
+      expect(
+        container.querySelector(".rsshub-installed .rsshub-row"),
+      ).toBeTruthy();
+    });
+    const editEnvBtn = getByRole("button", { name: /Environment variables/i });
+    expect(editEnvBtn.getAttribute("aria-label")).toBeTruthy();
+    const uninstallBtn = getByRole("button", { name: /Uninstall/i });
+    expect(uninstallBtn.getAttribute("aria-label")).toBeTruthy();
+
+    // Open env editor modal and add a row -> remove button has explicit aria-label.
+    fireEvent.click(editEnvBtn);
+    const addVarBtn = getByRole("button", { name: /Add variable/i });
+    fireEvent.click(addVarBtn);
+    const removeVarBtn = getByRole("button", { name: /Remove/i });
+    expect(removeVarBtn.getAttribute("aria-label")).toBeTruthy();
+  });
 });

@@ -178,7 +178,7 @@ describe("ArticleList multi-select, directional mark-read, and Undo", () => {
     fireEvent.click(
       document.querySelector('[data-testid="list-more-menu-btn"]')!,
     );
-    const selectBtn = getByRole("menuitemcheckbox", {
+    const selectBtn = getByRole("switch", {
       name: i18n.t("articleList.selectMode"),
     });
     fireEvent.click(selectBtn);
@@ -317,7 +317,7 @@ describe("ArticleList multi-select, directional mark-read, and Undo", () => {
     fireEvent.click(
       container.querySelector('[data-testid="list-more-menu-btn"]')!,
     );
-    const selectBtn = getByRole("menuitemcheckbox", {
+    const selectBtn = getByRole("switch", {
       name: i18n.t("articleList.selectMode"),
     });
     fireEvent.click(selectBtn);

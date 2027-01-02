@@ -929,21 +929,13 @@ export default function TopicTimelineView({
                   </button>
                 )}
               </div>
-              {/* biome-ignore lint/a11y/useSemanticElements: segmented source distribution bar */}
-              <div
-                className="ttf-dist-track"
-                role="group"
-                aria-label={copy.sourceDistBarAria}
-              >
+              <div className="ttf-dist-track" aria-hidden="true">
                 {filtered.sourceSegments.map((seg) => {
-                  const name = seg.isOther ? copy.sourceOther : seg.feedTitle;
                   const isSelected = selectedSource === seg.filterValue;
                   const isDimmed = selectedSource !== null && !isSelected;
-                  const tip = copy.sourceTooltip(name, seg.count, seg.ratio);
                   return (
-                    <button
+                    <span
                       key={seg.key}
-                      type="button"
                       className={`ttf-dist-seg ttf-seg-slot-${seg.colorSlot} ${
                         isSelected ? "is-selected" : ""
                       } ${isDimmed ? "is-dimmed" : ""}`}
@@ -951,10 +943,6 @@ export default function TopicTimelineView({
                         flexGrow: Math.max(seg.ratio, 1),
                         flexBasis: 0,
                       }}
-                      title={tip}
-                      aria-label={tip}
-                      aria-pressed={isSelected}
-                      onClick={() => toggleSourceFilter(seg.filterValue)}
                     />
                   );
                 })}

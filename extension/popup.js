@@ -467,11 +467,13 @@
         subBtn.appendChild(label);
         subBtn.classList.add("is-sent");
         subBtn.setAttribute("aria-disabled", "true");
+        subBtn.setAttribute("aria-label", `${sentLabel}: ${feedName}`);
         clearTimeout(sentTimer);
         sentTimer = setTimeout(() => {
           subBtn.classList.remove("is-sent");
           subBtn.textContent = subscribeLabel;
           subBtn.removeAttribute("aria-disabled");
+          subBtn.setAttribute("aria-label", `${subscribeLabel}: ${feedName}`);
         }, SENT_RESET_MS);
       });
 
@@ -489,12 +491,14 @@
             copyBtn.classList.remove("is-copied");
             copyBtn.classList.add("is-error");
             copyBtn.textContent = copyFailedLabel;
+            copyBtn.setAttribute("aria-label", failStatus);
             if (copyStatus) {
               copyStatus.textContent = failStatus;
             }
             copyTimer = setTimeout(() => {
               copyBtn.classList.remove("is-error");
               copyBtn.textContent = copyLabel;
+              copyBtn.setAttribute("aria-label", `${copyLabel}: ${feedName}`);
               if (copyStatus && copyStatus.textContent === failStatus) {
                 copyStatus.textContent = "";
               }
@@ -505,12 +509,14 @@
           copyBtn.classList.remove("is-error");
           copyBtn.textContent = copiedLabel;
           copyBtn.classList.add("is-copied");
+          copyBtn.setAttribute("aria-label", okStatus);
           if (copyStatus) {
             copyStatus.textContent = okStatus;
           }
           copyTimer = setTimeout(() => {
             copyBtn.classList.remove("is-copied");
             copyBtn.textContent = copyLabel;
+            copyBtn.setAttribute("aria-label", `${copyLabel}: ${feedName}`);
             if (copyStatus && copyStatus.textContent === okStatus) {
               copyStatus.textContent = "";
             }

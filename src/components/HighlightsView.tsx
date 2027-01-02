@@ -8,6 +8,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -15,6 +16,7 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDismiss } from "../hooks/useDismiss";
+import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import {
   buildClozeSegments,
   formatClozeHint,
@@ -472,6 +474,10 @@ export default function HighlightsView({ onToast }: Props) {
     void qc.invalidateQueries({ queryKey: ["all-highlights"] });
     void qc.invalidateQueries({ queryKey: ["counts"] });
   }, [highlightsRevision, qc]);
+
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const exportHeadId = useId();
+  const onExportMenuKeyDown = useMenuKeyboard(exportMenuRef, exportOpen);
 
   // Dismiss export dropdown on outside click or Escape.
   useDismiss(exportWrapRef, () => setExportOpen(false), {
@@ -1343,93 +1349,95 @@ export default function HighlightsView({ onToast }: Props) {
               </span>
             </button>
             {exportOpen && (
-              <div
-                className="ctx-menu hl-export-menu"
-                data-papr-overlay="menu"
-                role="menu"
-                aria-label={t("highlights.exportMenuLabel")}
-              >
-                <div className="hl-export-head">
+              <div className="ctx-menu hl-export-menu" data-papr-overlay="menu">
+                <div id={exportHeadId} className="hl-export-head">
                   {t("highlights.exportCount", { count: exportTargets.length })}
                 </div>
-                <button
-                  type="button"
-                  className="ctx-item"
-                  role="menuitem"
-                  onClick={() => void handleCopyMarkdown()}
+                <div
+                  ref={exportMenuRef}
+                  role="menu"
+                  aria-labelledby={exportHeadId}
+                  onKeyDown={onExportMenuKeyDown}
                 >
-                  <Icon name="copy" size={13} />
-                  <span>{t("highlights.exportCopy")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ctx-item"
-                  role="menuitem"
-                  onClick={() => void handleSaveMarkdown()}
-                >
-                  <Icon name="download" size={13} />
-                  <span>{t("highlights.exportSave")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ctx-item"
-                  role="menuitem"
-                  disabled={!obsidianVaultPath}
-                  title={
-                    obsidianVaultPath
-                      ? obsidianVaultPath
-                      : t("highlights.obsidianNoVault")
-                  }
-                  onClick={() => void handleExportObsidian()}
-                >
-                  <Icon name="obsidian" size={13} />
-                  <span>{t("highlights.exportObsidian")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ctx-item"
-                  role="menuitem"
-                  disabled={!notionReady}
-                  title={
-                    notionReady
-                      ? t("highlights.exportNotion")
-                      : t("highlights.notionNotConfigured")
-                  }
-                  onClick={() => void handleExportNotion()}
-                >
-                  <Icon name="notion" size={13} />
-                  <span>{t("highlights.exportNotion")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ctx-item"
-                  role="menuitem"
-                  disabled={!siyuanReady}
-                  title={
-                    siyuanReady
-                      ? t("highlights.exportSiyuan")
-                      : t("highlights.siyuanNotConfigured")
-                  }
-                  onClick={() => void handleExportSiyuan()}
-                >
-                  <Icon name="siyuan" size={13} />
-                  <span>{t("highlights.exportSiyuan")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ctx-item"
-                  role="menuitem"
-                  disabled={!ankiConfig.enabled}
-                  title={
-                    ankiConfig.enabled
-                      ? `${ankiConfig.deckName || "Papr"} · ${ankiConfig.endpoint || "http://127.0.0.1:8765"}`
-                      : t("highlights.ankiNotEnabled")
-                  }
-                  onClick={() => void handleExportAnki()}
-                >
-                  <Icon name="ankiconnect" size={13} />
-                  <span>{t("highlights.exportAnki")}</span>
-                </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    role="menuitem"
+                    onClick={() => void handleCopyMarkdown()}
+                  >
+                    <Icon name="copy" size={13} />
+                    <span>{t("highlights.exportCopy")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    role="menuitem"
+                    onClick={() => void handleSaveMarkdown()}
+                  >
+                    <Icon name="download" size={13} />
+                    <span>{t("highlights.exportSave")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    role="menuitem"
+                    disabled={!obsidianVaultPath}
+                    title={
+                      obsidianVaultPath
+                        ? obsidianVaultPath
+                        : t("highlights.obsidianNoVault")
+                    }
+                    onClick={() => void handleExportObsidian()}
+                  >
+                    <Icon name="obsidian" size={13} />
+                    <span>{t("highlights.exportObsidian")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    role="menuitem"
+                    disabled={!notionReady}
+                    title={
+                      notionReady
+                        ? t("highlights.exportNotion")
+                        : t("highlights.notionNotConfigured")
+                    }
+                    onClick={() => void handleExportNotion()}
+                  >
+                    <Icon name="notion" size={13} />
+                    <span>{t("highlights.exportNotion")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    role="menuitem"
+                    disabled={!siyuanReady}
+                    title={
+                      siyuanReady
+                        ? t("highlights.exportSiyuan")
+                        : t("highlights.siyuanNotConfigured")
+                    }
+                    onClick={() => void handleExportSiyuan()}
+                  >
+                    <Icon name="siyuan" size={13} />
+                    <span>{t("highlights.exportSiyuan")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    role="menuitem"
+                    disabled={!ankiConfig.enabled}
+                    title={
+                      ankiConfig.enabled
+                        ? `${ankiConfig.deckName || "Papr"} · ${ankiConfig.endpoint || "http://127.0.0.1:8765"}`
+                        : t("highlights.ankiNotEnabled")
+                    }
+                    onClick={() => void handleExportAnki()}
+                  >
+                    <Icon name="ankiconnect" size={13} />
+                    <span>{t("highlights.exportAnki")}</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

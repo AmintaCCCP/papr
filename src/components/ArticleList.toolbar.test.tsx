@@ -231,4 +231,41 @@ describe("ArticleList toolbar controls", () => {
     );
     expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
+
+  it("renders .list-more-menu as a non-modal dialog with switch/radiogroup semantics and restores focus on Escape", async () => {
+    const { container } = renderToolbar();
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="list-more-menu-btn"]',
+    )!;
+    expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = document.querySelector<HTMLElement>(".list-more-menu")!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("false");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.getAttribute("aria-controls")).toBe(dialog.id);
+    expect(
+      dialog.querySelector(
+        '[role="menu"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
+      ),
+    ).toBeNull();
+    expect(dialog.querySelector('[role="radiogroup"]')).toBeTruthy();
+    expect(dialog.querySelectorAll('[role="radio"]').length).toBeGreaterThan(0);
+    expect(dialog.querySelectorAll('[role="switch"]').length).toBeGreaterThan(
+      0,
+    );
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape closes the dialog and restores focus to trigger.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(document.querySelector(".list-more-menu")).toBeNull();
+    });
+    expect(document.activeElement).toBe(trigger);
+  });
 });

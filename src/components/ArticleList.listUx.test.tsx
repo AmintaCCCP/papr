@@ -195,7 +195,7 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
     const toggleBtn = mustFind(
       Array.from(
         document.querySelectorAll<HTMLButtonElement>(
-          ".list-more-menu [role='menuitemcheckbox']",
+          ".list-more-menu [role='switch']",
         ),
       ).find((b) =>
         b.textContent?.includes(i18n.t("articleList.hideSummary")),
@@ -215,7 +215,7 @@ describe("ArticleList minimal no-summary mode & auto-mark-read UX", () => {
     const showBtn = mustFind(
       Array.from(
         document.querySelectorAll<HTMLButtonElement>(
-          ".list-more-menu [role='menuitemcheckbox']",
+          ".list-more-menu [role='switch']",
         ),
       ).find((b) =>
         b.textContent?.includes(i18n.t("articleList.showSummary")),
