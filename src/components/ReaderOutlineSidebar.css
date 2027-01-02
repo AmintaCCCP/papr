@@ -1,0 +1,157 @@
+/* Side-by-side & narrow-drawer article outline layout.
+ * Uses only design tokens declared in src/styles.css. */
+
+.reader-body-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.reader-scroll-column {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.reader-outline-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: 244px;
+  min-width: 204px;
+  max-width: 260px;
+  flex-shrink: 0;
+  background: var(--paper);
+  border-left: 1px solid var(--hair);
+  font-family: var(--ui);
+  overflow: hidden;
+}
+
+.reader-outline-sidebar.is-docked {
+  position: relative;
+  height: 100%;
+}
+
+.reader-outline-sidebar.is-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(252px, calc(100% - 28px));
+  z-index: 40;
+  background: var(--panel);
+  border-left: 1px solid var(--hair-strong);
+  box-shadow: var(--shadow-pop);
+}
+
+.reader-outline-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+}
+
+.reader-outline-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 10px 8px 8px 10px;
+  border-bottom: 1px solid var(--hair);
+  flex-shrink: 0;
+}
+
+.reader-outline-sidebar-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reader-outline-sidebar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.reader-outline-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.reader-outline-pin-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.reader-outline-pin-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.reader-outline-pin-btn:focus-visible,
+.reader-outline-close-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.reader-outline-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.reader-outline-close-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.reader-outline-sidebar .reader-outline-list {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 4px 16px;
+}
+
+:root[data-reduce-motion="true"] .reader-outline-pin-btn,
+:root[data-reduce-motion="true"] .reader-outline-close-btn {
+  transition: none;
+}

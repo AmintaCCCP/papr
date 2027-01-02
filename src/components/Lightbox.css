@@ -107,3 +107,26 @@
 :root[data-reduce-motion="true"] .lightbox-thumb {
   transition: none;
 }
+
+.lightbox-original-status {
+  position: absolute;
+  top: 18px;
+  left: 20px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--lightbox-bar-bg);
+  color: var(--lightbox-ink);
+  font-size: 12px;
+  font-family: var(--ui);
+  line-height: 1;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.lightbox-img.is-upgrading {
+  transition: opacity 0.16s ease;
+}

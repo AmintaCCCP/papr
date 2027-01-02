@@ -6626,6 +6626,7 @@ svg.spinning,
 }
 .article-body img {
   max-width: 100%;
+  width: auto;
   height: auto;
   border-radius: var(--radius-md);
   margin: 1.2em 0;
@@ -6637,23 +6638,45 @@ svg.spinning,
 .article-body img[data-papr-state="loading"] {
   background: var(--hover);
 }
-/* Unsized body images (missing width or height) reserve a 16/9 frame so prose
-   never jumps while images stream in or settle. `object-fit: contain` keeps
-   full diagrams and tall screenshots uncropped inside the reserved frame. */
-.article-body img:not([width]),
-.article-body img:not([height]) {
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  object-fit: contain;
-  background: var(--hover);
+/* Unsized large images reserve a gentle loading surface while streaming in,
+   then settle to their natural size capped at column width so small icons and
+   narrow illustrations are never stretched to 100% width. */
+.article-body
+  img[data-papr-state="loading"]:not([width]):not(
+    [data-papr-img-kind="inline"]
+  ):not([data-papr-img-kind="small"]),
+.article-body
+  img[data-papr-state="loading"]:not([height]):not(
+    [data-papr-img-kind="inline"]
+  ):not([data-papr-img-kind="small"]) {
+  min-height: 120px;
+  min-width: 160px;
 }
-.article-body img[data-papr-state="loaded"]:not([width]),
-.article-body img[data-papr-state="loaded"]:not([height]) {
+.article-body img[data-papr-state="loaded"] {
   background: transparent;
+}
+.article-body img[data-papr-img-kind="inline"] {
+  display: inline-block;
+  vertical-align: -0.15em;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  margin: 0 0.16em;
+  border-radius: var(--radius-sm);
+  cursor: default;
+}
+.article-body img[data-papr-img-kind="small"] {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  margin: 0.8em 0;
 }
 /* Quiet non-collapsing placeholder for images that fail direct load and
    backend proxy recovery. */
 .article-body img[data-papr-state="error"] {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
   background: var(--hover);
   border: 1px solid var(--hair);
   cursor: default;
