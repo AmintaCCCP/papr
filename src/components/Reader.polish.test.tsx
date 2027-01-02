@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
-import { useUi } from "../store";
+import { OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY, useUi } from "../store";
 import Reader from "./Reader";
 
 const h = vi.hoisted(() => {
@@ -164,6 +164,7 @@ describe("Reader UX polish features", () => {
     expect(pinBtn.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(pinBtn);
     expect(useUi.getState().outlineAlwaysVisible).toBe(true);
+    expect(localStorage.getItem(OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY)).toBe("1");
     expect(pinBtn.getAttribute("aria-pressed")).toBe("true");
 
     // Switch to another multi-heading article: outline stays open automatically.
@@ -310,5 +311,80 @@ describe("Reader UX polish features", () => {
     } finally {
       vi.stubGlobal("Image", OriginalImage);
     }
+  });
+
+  it("manages focus, dialog semantics, and focus trapping in narrow outline drawer mode", async () => {
+    const origGetBoundingClientRect =
+      HTMLElement.prototype.getBoundingClientRect;
+    const origGetClientRects = HTMLElement.prototype.getClientRects;
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.classList.contains("reader-body-stage")) {
+          return {
+            x: 0,
+            y: 0,
+            width: 520,
+            height: 700,
+            top: 0,
+            right: 520,
+            bottom: 700,
+            left: 0,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return origGetBoundingClientRect.call(this);
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.closest("#reader-outline-sidebar")) {
+          return [{ width: 100, height: 24 }] as unknown as DOMRectList;
+        }
+        return origGetClientRects.call(this);
+      },
+    );
+
+    renderReader();
+
+    const outlineBtn = await waitFor(() =>
+      screen.getByRole("button", { name: "Outline" }),
+    );
+    outlineBtn.focus();
+    expect(document.activeElement).toBe(outlineBtn);
+
+    fireEvent.click(outlineBtn);
+
+    const drawer = await waitFor(() =>
+      screen.getByTestId("reader-outline-sidebar"),
+    );
+    expect(drawer.getAttribute("data-outline-mode")).toBe("drawer");
+    expect(drawer.getAttribute("role")).toBe("dialog");
+    expect(drawer.getAttribute("aria-modal")).toBe("true");
+
+    // Focus moves inside the drawer upon opening.
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    const pinBtn = screen.getByTestId("reader-outline-always-show");
+    expect(document.activeElement).toBe(pinBtn);
+
+    // Shift+Tab on the first focusable item wraps to the last item inside the drawer.
+    const lastHeadingBtn = screen.getByRole("button", { name: "Conclusion" });
+    fireEvent.keyDown(drawer, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(lastHeadingBtn);
+
+    // Tab on the last focusable item wraps back to the first item.
+    fireEvent.keyDown(drawer, { key: "Tab" });
+    expect(document.activeElement).toBe(pinBtn);
+
+    // Backdrop is a semantic button with accessible close label.
+    const backdrop = screen.getByTestId("reader-outline-backdrop");
+    expect(backdrop.tagName).toBe("BUTTON");
+
+    // Escape closes the drawer and restores focus to the toolbar outline button.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("reader-outline-sidebar")).toBeNull();
+    });
+    expect(document.activeElement).toBe(outlineBtn);
   });
 });

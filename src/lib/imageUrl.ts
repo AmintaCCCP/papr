@@ -51,27 +51,59 @@ const SIGNED_PARAM_NAMES = new Set([
   "key-pair-id",
   "hdnts",
   "hmac",
+  "hash",
 ]);
 
-const THUMB_QUERY_PARAMS = new Set([
-  "w",
-  "width",
-  "h",
-  "height",
-  "resize",
-  "fit",
-  "crop",
-  "quality",
-  "q",
-  "dpr",
-  "auto",
-  "s",
-  "size",
+/** Explicit cloud-storage image processing query parameter names that are
+ *  unambiguous vendor directives (never generic application parameters). */
+const EXPLICIT_PROCESSOR_QUERY_PARAMS = new Set([
   "x-oss-process",
   "imagemogr2",
   "imageview2",
   "imageprocess",
 ]);
+
+/** Known image CDN hosts and the specific resize/quality query params that are
+ *  safe to strip on each host to request the original full-resolution asset. */
+const KNOWN_CDN_RESIZE_RULES: ReadonlyArray<{
+  matchHost: (host: string) => boolean;
+  params: ReadonlySet<string>;
+}> = [
+  {
+    // WordPress / Jetpack Photon (`i0.wp.com` .. `i3.wp.com`, `*.wordpress.com`)
+    matchHost: (h) =>
+      h === "wp.com" ||
+      h.endsWith(".wp.com") ||
+      h === "wordpress.com" ||
+      h.endsWith(".wordpress.com"),
+    params: new Set(["w", "h", "resize", "fit", "crop", "quality", "zoom"]),
+  },
+  {
+    // Unsplash / Imgix (`images.unsplash.com`, `*.imgix.net`)
+    matchHost: (h) => h === "images.unsplash.com" || h.endsWith(".imgix.net"),
+    params: new Set(["w", "h", "q", "fit", "crop", "dpr", "auto"]),
+  },
+  {
+    // Contentful (`images.ctfassets.net`)
+    matchHost: (h) => h === "images.ctfassets.net",
+    params: new Set(["w", "h", "q", "fit", "f", "fm"]),
+  },
+  {
+    // Sanity (`cdn.sanity.io`)
+    matchHost: (h) => h === "cdn.sanity.io",
+    params: new Set(["w", "h", "q", "fit", "dpr", "auto"]),
+  },
+  {
+    // Pexels (`images.pexels.com`)
+    matchHost: (h) => h === "images.pexels.com",
+    params: new Set(["w", "h", "dpr", "auto", "cs", "fit"]),
+  },
+  {
+    // Shopify (`cdn.shopify.com`)
+    matchHost: (h) => h === "cdn.shopify.com",
+    params: new Set(["width", "height", "crop"]),
+  },
+];
 
 /** Parse an HTML `srcset` attribute and return the highest-resolution candidate URL. */
 export function parseLargestSrcsetUrl(
@@ -187,8 +219,13 @@ export function stripThumbnailParams(rawUrl: string): string {
   }
 
   let changed = false;
+  const cdnRule = KNOWN_CDN_RESIZE_RULES.find((rule) => rule.matchHost(host));
   for (const key of Array.from(parsed.searchParams.keys())) {
-    if (THUMB_QUERY_PARAMS.has(key.toLowerCase())) {
+    const lower = key.toLowerCase();
+    if (
+      EXPLICIT_PROCESSOR_QUERY_PARAMS.has(lower) ||
+      cdnRule?.params.has(lower)
+    ) {
       parsed.searchParams.delete(key);
       changed = true;
     }

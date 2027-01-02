@@ -25,12 +25,36 @@ describe("parseLargestSrcsetUrl", () => {
 });
 
 describe("stripThumbnailParams", () => {
-  it("removes common resize query parameters from unsigned CDN URLs", () => {
+  it("removes resize query parameters on allowlisted CDN hosts", () => {
     expect(
       stripThumbnailParams(
-        "https://cdn.example.com/media/photo.jpg?w=600&quality=75&fit=cover",
+        "https://i0.wp.com/blog.example.com/media/photo.jpg?w=600&quality=75&fit=cover",
       ),
-    ).toBe("https://cdn.example.com/media/photo.jpg");
+    ).toBe("https://i0.wp.com/blog.example.com/media/photo.jpg");
+
+    expect(
+      stripThumbnailParams(
+        "https://images.unsplash.com/photo-1234?w=800&q=80&auto=format&fit=crop",
+      ),
+    ).toBe("https://images.unsplash.com/photo-1234");
+  });
+
+  it("removes explicit cloud-storage processor params regardless of host", () => {
+    expect(
+      stripThumbnailParams(
+        "https://assets.example.com/media/photo.jpg?x-oss-process=image/resize,w_600",
+      ),
+    ).toBe("https://assets.example.com/media/photo.jpg");
+  });
+
+  it("leaves generic query parameters untouched on unknown hosts", () => {
+    const unknownProxy =
+      "https://proxy.example.com/media/photo.jpg?s=600&size=medium&v=2";
+    expect(stripThumbnailParams(unknownProxy)).toBe(unknownProxy);
+
+    const unknownHashCdn =
+      "https://cdn.example.com/media/photo.jpg?w=600&hash=deadbeef";
+    expect(stripThumbnailParams(unknownHashCdn)).toBe(unknownHashCdn);
   });
 
   it("upgrades pbs.twimg.com size params to orig", () => {
@@ -59,7 +83,7 @@ describe("stripThumbnailParams", () => {
 
   it("leaves signed URLs untouched so signatures remain valid", () => {
     const signed =
-      "https://cdn.example.com/private/img.jpg?w=640&X-Amz-Signature=deadbeef&Expires=999999";
+      "https://images.unsplash.com/private/img.jpg?w=640&X-Amz-Signature=deadbeef&Expires=999999";
     expect(stripThumbnailParams(signed)).toBe(signed);
   });
 });

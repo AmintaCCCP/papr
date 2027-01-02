@@ -701,7 +701,6 @@ function Reader({ onToast }: Props) {
   }, []);
   const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
   const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
-  outlineHeadingsRef.current = outlineHeadings;
   const outlineAlwaysVisible = useUi((s) => s.outlineAlwaysVisible);
   const setOutlineAlwaysVisible = useUi((s) => s.setOutlineAlwaysVisible);
   const [outlineOpen, setOutlineOpen] = useState(false);
@@ -732,7 +731,12 @@ function Reader({ onToast }: Props) {
     readerView !== "web" &&
     outlineHeadings.length >= 2 &&
     (outlineNarrowMode ? outlineOpen : outlineOpen || outlineAlwaysVisible);
-  outlineOpenRef.current = outlineVisible;
+  useEffect(() => {
+    outlineHeadingsRef.current = outlineHeadings;
+  }, [outlineHeadings]);
+  useEffect(() => {
+    outlineOpenRef.current = outlineVisible;
+  }, [outlineVisible]);
   const pendingHighlightScroll = useUi((s) => s.pendingHighlightScroll);
   const highlightJumpArticleRef = useRef<number | null>(null);
   const probedHighlightArticleRef = useRef<number | null>(null);
@@ -5353,6 +5357,7 @@ function Reader({ onToast }: Props) {
               activeIndex={activeHeadingIdx}
               alwaysVisible={outlineAlwaysVisible}
               narrowMode={outlineNarrowMode}
+              returnFocusTo={outlineBtnRef}
               onSelectHeading={(heading) => {
                 jumpToHeading(heading);
                 if (outlineNarrowMode) {

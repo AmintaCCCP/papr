@@ -310,6 +310,7 @@ export interface Prefs {
 export const CUSTOM_CSS_MAX_BYTES = 262_144;
 export const CUSTOM_CSS_STORAGE_KEY = "customCss";
 export const CUSTOM_CSS_ENABLED_STORAGE_KEY = "customCssEnabled";
+export const OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY = "outlineAlwaysVisible";
 export const SHORTCUT_OVERRIDES_STORAGE_KEY = "pref.shortcutOverrides";
 
 export type CustomCssSaveResult =
@@ -1019,7 +1020,7 @@ export const useUi = create<UiState>((set, get) => ({
   ),
   customCss: loadCustomCss(),
   customCssEnabled: ls.bool(CUSTOM_CSS_ENABLED_STORAGE_KEY, true),
-  outlineAlwaysVisible: ls.bool("outlineAlwaysVisible", false),
+  outlineAlwaysVisible: ls.bool(OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY, false),
 
   sidebarWidth: ls.num(
     "sidebarWidth",
@@ -1472,7 +1473,7 @@ export const useUi = create<UiState>((set, get) => ({
   },
   setOutlineAlwaysVisible: (outlineAlwaysVisible) => {
     try {
-      ls.set("outlineAlwaysVisible", outlineAlwaysVisible);
+      ls.set(OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY, outlineAlwaysVisible);
     } catch {
       /* ignore storage errors */
     }

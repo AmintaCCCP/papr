@@ -3238,7 +3238,6 @@ function HoverPreview({
     margin: 8,
   });
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: hover continuity keeps passive preview visible per WCAG 1.4.13
     <div
       id={`hover-preview-${article.id}`}
       role="tooltip"

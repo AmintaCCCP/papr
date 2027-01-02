@@ -741,7 +741,6 @@ export default function Lightbox({
         </div>
       )}
 
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: image supports pointer drag pan alongside toolbar/keyboard controls */}
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: keyboard zoom/pan/navigation handled via Lightbox toolbar and keydown */}
       <img
         ref={imgRef}
@@ -902,7 +901,6 @@ export default function Lightbox({
 
       {showFilmstrip && (
         // biome-ignore lint/a11y/useKeyWithClickEvents: stops backdrop click propagation on the filmstrip container
-        // biome-ignore lint/a11y/noStaticElementInteractions: filmstrip container only stops backdrop click
         <nav
           ref={filmstripRef}
           className="lightbox-filmstrip"
