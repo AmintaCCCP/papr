@@ -368,7 +368,7 @@ const EXTRA_SHORTCUTS: readonly ShortcutEntry[] = [
   {
     id: "find-in-article",
     category: "view",
-    labelKey: "reader.findInArticle",
+    labelKey: "settings.shortcuts.findInArticle",
     keys: ["Mod", "F"],
     customizable: false,
     isCharacterShortcut: false,
@@ -768,7 +768,7 @@ export function findShortcutConflicts(
   characterShortcutsMode: CharacterShortcutsMode = "single",
 ): Map<ShortcutId, ShortcutId[]> {
   const bySignature = new Map<string, ShortcutId[]>();
-  for (const entry of SHORTCUTS) {
+  for (const entry of [...SHORTCUTS, ...EXTRA_SHORTCUTS]) {
     const effective = getEffectiveShortcutKeys(entry.id, {
       overrides,
       characterShortcutsMode,
