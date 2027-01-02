@@ -94,6 +94,53 @@ export interface AutoTagCopy {
     addedAliases: string[];
   }) => string;
   selectTagForMergeAria: (name: string) => string;
+
+  // Large-scale discovery, searchable merge picker, sticky merge bar, pagination
+  searchPlaceholder: string;
+  searchAriaLabel: string;
+  clearSearchAria: string;
+  matchedCountText: (matched: number, total: number) => string;
+  filterAll: string;
+  filterDuplicates: string;
+  filterAliased: string;
+  filterUnused: string;
+  sortGroupAria: string;
+  sortArticlesDesc: string;
+  sortNameAsc: string;
+  sortArticlesAsc: string;
+  noMatchingTagsHint: string;
+  resetFiltersButton: string;
+  duplicateSectionSummary: (clusterCount: number) => string;
+  duplicateToggleExpand: string;
+  duplicateToggleCollapse: string;
+  duplicateShowMore: (remaining: number) => string;
+  duplicateShowLess: string;
+  duplicateFilterShortcut: string;
+  mergeIntoButton: string;
+  quickMergeTitle: (sourceName: string) => string;
+  targetPickerPlaceholder: string;
+  targetPickerAria: string;
+  targetPickerEmpty: string;
+  targetPickerTruncatedHint: (shown: number, total: number) => string;
+  targetPickerSelectedBadge: string;
+  selectAllFilteredButton: (count: number) => string;
+  clearSelectionButton: string;
+  selectedSourcesSummary: (count: number) => string;
+  showSelectedSources: string;
+  hideSelectedSources: string;
+  removeSelectedTagAria: (name: string) => string;
+  mergeAliasRetentionNote: string;
+  paginationStatus: (
+    start: number,
+    end: number,
+    total: number,
+    page: number,
+    totalPages: number,
+  ) => string;
+  paginationPrev: string;
+  paginationNext: string;
+  paginationJumpAria: string;
+  paginationPageLabel: (page: number, totalPages: number) => string;
 }
 
 const ZH_COPY: AutoTagCopy = {
@@ -196,6 +243,49 @@ const ZH_COPY: AutoTagCopy = {
   }) =>
     `已将 ${mergedCount} 个标签合并至「${targetName}」（迁移 ${migratedArticles} 篇关联${addedAliases.length > 0 ? `，新增别名：${addedAliases.join("、")}` : ""}）`,
   selectTagForMergeAria: (name) => `选择标签 ${name} 参与合并`,
+
+  searchPlaceholder: "搜索规范标签或别名…",
+  searchAriaLabel: "搜索规范标签或别名",
+  clearSearchAria: "清空标签搜索",
+  matchedCountText: (matched, total) => `${matched} / ${total}`,
+  filterAll: "全部",
+  filterDuplicates: "近义重复簇",
+  filterAliased: "有别名",
+  filterUnused: "零文章标签",
+  sortGroupAria: "标签排序方式",
+  sortArticlesDesc: "文章数降序",
+  sortNameAsc: "名称 A-Z",
+  sortArticlesAsc: "文章数升序",
+  noMatchingTagsHint: "没有符合当前搜索或筛选条件的标签。",
+  resetFiltersButton: "重置筛选",
+  duplicateSectionSummary: (clusterCount) =>
+    `检测到 ${clusterCount} 组近义/重复标签`,
+  duplicateToggleExpand: "展开",
+  duplicateToggleCollapse: "收起",
+  duplicateShowMore: (remaining) => `展开其余 ${remaining} 组`,
+  duplicateShowLess: "仅看前 2 组",
+  duplicateFilterShortcut: "在列表中筛选",
+  mergeIntoButton: "合并到…",
+  quickMergeTitle: (sourceName) => `将「${sourceName}」快速合并到目标规范标签`,
+  targetPickerPlaceholder: "输入标签名或别名搜索目标…",
+  targetPickerAria: "搜索保留的目标规范标签",
+  targetPickerEmpty: "未找到匹配的目标规范标签",
+  targetPickerTruncatedHint: (shown, total) =>
+    `已显示前 ${shown} 项（共 ${total} 项匹配），继续输入以缩小范围`,
+  targetPickerSelectedBadge: "当前目标",
+  selectAllFilteredButton: (count) => `全选当前筛选 (${count})`,
+  clearSelectionButton: "清空已选",
+  selectedSourcesSummary: (count) => `已选 ${count} 个标签`,
+  showSelectedSources: "查看已选",
+  hideSelectedSources: "收起已选",
+  removeSelectedTagAria: (name) => `移出已选标签 ${name}`,
+  mergeAliasRetentionNote: "原标签名及已有别名将自动保留为目标标签的同义词。",
+  paginationStatus: (start, end, total, page, totalPages) =>
+    `显示第 ${start}–${end} / ${total} 个 · 第 ${page}/${totalPages} 页`,
+  paginationPrev: "上一页",
+  paginationNext: "下一页",
+  paginationJumpAria: "跳转到指定页码",
+  paginationPageLabel: (page, totalPages) => `${page} / ${totalPages}`,
 };
 
 const EN_COPY: AutoTagCopy = {
@@ -307,6 +397,51 @@ const EN_COPY: AutoTagCopy = {
   }) =>
     `Merged ${mergedCount} tags into "${targetName}" (${migratedArticles} links migrated${addedAliases.length > 0 ? `, aliases added: ${addedAliases.join(", ")}` : ""})`,
   selectTagForMergeAria: (name) => `Select tag ${name} for merge`,
+
+  searchPlaceholder: "Search tags or aliases…",
+  searchAriaLabel: "Search canonical tags or aliases",
+  clearSearchAria: "Clear tag search",
+  matchedCountText: (matched, total) => `${matched} / ${total}`,
+  filterAll: "All",
+  filterDuplicates: "Duplicate clusters",
+  filterAliased: "Has aliases",
+  filterUnused: "Zero articles",
+  sortGroupAria: "Sort tags",
+  sortArticlesDesc: "Most articles",
+  sortNameAsc: "Name A–Z",
+  sortArticlesAsc: "Fewest articles",
+  noMatchingTagsHint: "No tags match the current search or filter.",
+  resetFiltersButton: "Reset filters",
+  duplicateSectionSummary: (clusterCount) =>
+    `${clusterCount} duplicate / synonym clusters detected`,
+  duplicateToggleExpand: "Expand",
+  duplicateToggleCollapse: "Collapse",
+  duplicateShowMore: (remaining) => `Show ${remaining} more`,
+  duplicateShowLess: "Show fewer",
+  duplicateFilterShortcut: "Filter in list",
+  mergeIntoButton: "Merge into…",
+  quickMergeTitle: (sourceName) =>
+    `Merge "${sourceName}" into a target canonical tag`,
+  targetPickerPlaceholder: "Type name or alias to find target…",
+  targetPickerAria: "Search target canonical tag",
+  targetPickerEmpty: "No matching target canonical tags",
+  targetPickerTruncatedHint: (shown, total) =>
+    `Showing first ${shown} of ${total} matches — type to narrow down`,
+  targetPickerSelectedBadge: "Target",
+  selectAllFilteredButton: (count) => `Select all filtered (${count})`,
+  clearSelectionButton: "Clear selection",
+  selectedSourcesSummary: (count) => `${count} selected`,
+  showSelectedSources: "Inspect selected",
+  hideSelectedSources: "Hide selected",
+  removeSelectedTagAria: (name) => `Remove ${name} from selection`,
+  mergeAliasRetentionNote:
+    "Merged tag names and aliases are preserved as synonyms on the target.",
+  paginationStatus: (start, end, total, page, totalPages) =>
+    `Showing ${start}–${end} of ${total} · Page ${page}/${totalPages}`,
+  paginationPrev: "Previous",
+  paginationNext: "Next",
+  paginationJumpAria: "Jump to page",
+  paginationPageLabel: (page, totalPages) => `${page} / ${totalPages}`,
 };
 
 const JA_COPY: AutoTagCopy = {
@@ -338,6 +473,23 @@ const JA_COPY: AutoTagCopy = {
   confirmDeleteButton: "削除する",
   confirmMergeButton: "統合する",
   oneClickMergeButton: "今すぐ統合",
+  searchPlaceholder: "タグ名・別名で検索…",
+  searchAriaLabel: "正規タグまたは別名を検索",
+  clearSearchAria: "検索をクリア",
+  filterAll: "すべて",
+  filterDuplicates: "重複クラスタ",
+  filterAliased: "別名あり",
+  filterUnused: "記事0件",
+  sortGroupAria: "タグの並び替え",
+  sortArticlesDesc: "記事数が多い順",
+  sortNameAsc: "名前 A-Z",
+  sortArticlesAsc: "記事数が少ない順",
+  mergeIntoButton: "統合先を選ぶ…",
+  targetPickerPlaceholder: "統合先のタグ名・別名を入力…",
+  targetPickerAria: "統合先の正規タグを検索",
+  clearSelectionButton: "選択解除",
+  paginationPrev: "前へ",
+  paginationNext: "次へ",
 };
 
 export function getAutoTagCopy(lang: string): AutoTagCopy {

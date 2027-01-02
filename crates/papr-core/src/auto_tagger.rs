@@ -1375,6 +1375,11 @@ pub fn detect_tag_conflicts(
     conflicts
 }
 
+/// Maximum number of vectorized tags compared pairwise for semantic duplicate
+/// clustering. Alias overlap and built-in synonym clusters always run in O(N)
+/// across all tags regardless of total count.
+const MAX_SEMANTIC_PAIRWISE_TAGS: usize = 512;
+
 /// Find groups of existing user tags that appear to be synonyms or semantic
 /// duplicates based on alias overlap, shared built-in synonym clusters, and
 /// optional local embedding cosine similarity (`>= SEMANTIC_CLUSTER_THRESHOLD`).
@@ -1406,61 +1411,128 @@ pub fn find_duplicate_tag_clusters(
 
     let mut pair_reason: HashMap<(usize, usize), String> = HashMap::new();
 
-    // Precompute term sets and built-in cluster memberships for each tag.
-    let term_sets: Vec<HashSet<String>> = existing_tags
-        .iter()
-        .map(|t| {
-            let mut s = HashSet::new();
-            let k = norm_key(&t.name);
-            if !k.is_empty() {
-                s.insert(k);
+    // O(N) inverted indices for exact term/alias overlap and built-in synonym
+    // clusters so 1,000+ tags avoid O(N^2) HashSet intersection checks.
+    let mut term_buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut builtin_buckets: HashMap<usize, Vec<usize>> = HashMap::new();
+
+    for (idx, tag) in existing_tags.iter().enumerate() {
+        let mut seen_terms: HashSet<String> = HashSet::new();
+        let mut seen_builtins: HashSet<usize> = HashSet::new();
+
+        let mut register_term = |raw: &str| {
+            let key = norm_key(raw);
+            if key.is_empty() || !seen_terms.insert(key.clone()) {
+                return;
             }
-            if let Some(aliases) = aliases_map.get(&t.id) {
-                for a in aliases {
-                    let ak = norm_key(a);
-                    if !ak.is_empty() {
-                        s.insert(ak);
-                    }
+            if let Some(cluster_idx) = builtin_cluster_index_for_term(&key) {
+                if seen_builtins.insert(cluster_idx) {
+                    builtin_buckets.entry(cluster_idx).or_default().push(idx);
                 }
             }
-            s
-        })
-        .collect();
+            term_buckets.entry(key).or_default().push(idx);
+        };
 
-    let builtin_sets: Vec<HashSet<usize>> = term_sets
-        .iter()
-        .map(|terms| {
-            terms
-                .iter()
-                .filter_map(|t| builtin_cluster_index_for_term(t))
-                .collect()
-        })
-        .collect();
+        register_term(&tag.name);
+        if let Some(aliases) = aliases_map.get(&tag.id) {
+            for alias in aliases {
+                register_term(alias);
+            }
+        }
+    }
 
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if !term_sets[i].is_disjoint(&term_sets[j]) {
-                union(&mut parent, i, j);
-                pair_reason.insert((i, j), "alias_overlap".to_string());
-                continue;
+    for indices in term_buckets.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let first = indices[0];
+        for &other in &indices[1..] {
+            union(&mut parent, first, other);
+            let pair = if first < other {
+                (first, other)
+            } else {
+                (other, first)
+            };
+            pair_reason.insert(pair, "alias_overlap".to_string());
+        }
+    }
+
+    for indices in builtin_buckets.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let first = indices[0];
+        for &other in &indices[1..] {
+            union(&mut parent, first, other);
+            let pair = if first < other {
+                (first, other)
+            } else {
+                (other, first)
+            };
+            pair_reason
+                .entry(pair)
+                .or_insert_with(|| "synonym_cluster".to_string());
+        }
+    }
+
+    // Optional L2 vector similarity clustering with dense unit-normalized
+    // slices, component short-circuiting, and a safety cap for large tag sets.
+    if let Some(vecs) = tag_vectors {
+        let mut indexed_vecs: Vec<(usize, Vec<f32>)> = Vec::new();
+        for (idx, tag) in existing_tags.iter().enumerate() {
+            if let Some(raw) = vecs.get(&tag.id) {
+                if raw.is_empty() {
+                    continue;
+                }
+                let norm_sq: f32 = raw.iter().map(|v| v * v).sum();
+                if norm_sq <= f32::EPSILON {
+                    continue;
+                }
+                let normalized = if (norm_sq - 1.0).abs() <= 1e-3 {
+                    raw.clone()
+                } else {
+                    let inv = 1.0 / norm_sq.sqrt();
+                    raw.iter().map(|v| v * inv).collect()
+                };
+                indexed_vecs.push((idx, normalized));
             }
-            if !builtin_sets[i].is_disjoint(&builtin_sets[j]) {
-                union(&mut parent, i, j);
-                pair_reason.insert((i, j), "synonym_cluster".to_string());
-                continue;
-            }
-            if let Some(vecs) = tag_vectors {
-                if let (Some(vi), Some(vj)) = (
-                    vecs.get(&existing_tags[i].id),
-                    vecs.get(&existing_tags[j].id),
-                ) {
-                    if vi.len() == vj.len() && !vi.is_empty() {
-                        let sim = embeddings::dot_product(vi, vj);
-                        if sim >= SEMANTIC_CLUSTER_THRESHOLD {
-                            union(&mut parent, i, j);
-                            pair_reason.insert((i, j), format!("semantic:{sim:.2}"));
-                        }
-                    }
+        }
+
+        if indexed_vecs.len() > MAX_SEMANTIC_PAIRWISE_TAGS {
+            indexed_vecs.sort_by(|a, b| {
+                existing_tags[b.0]
+                    .article_count
+                    .cmp(&existing_tags[a.0].article_count)
+                    .then_with(|| {
+                        existing_tags[a.0]
+                            .position
+                            .cmp(&existing_tags[b.0].position)
+                    })
+            });
+            indexed_vecs.truncate(MAX_SEMANTIC_PAIRWISE_TAGS);
+        }
+
+        for a in 0..indexed_vecs.len() {
+            let (idx_i, ref vi) = indexed_vecs[a];
+            for (idx_j, vj) in indexed_vecs.iter().skip(a + 1) {
+                if vi.len() != vj.len() {
+                    continue;
+                }
+                // Skip pairs already merged via alias or built-in synonym clusters.
+                if find(&mut parent, idx_i) == find(&mut parent, *idx_j) {
+                    continue;
+                }
+                let sim = embeddings::dot_product(vi, vj);
+                if sim >= SEMANTIC_CLUSTER_THRESHOLD {
+                    union(&mut parent, idx_i, *idx_j);
+                    let pair = if idx_i < *idx_j {
+                        (idx_i, *idx_j)
+                    } else {
+                        (*idx_j, idx_i)
+                    };
+                    pair_reason
+                        .entry(pair)
+                        .or_insert_with(|| format!("semantic:{sim:.2}"));
                 }
             }
         }
@@ -2232,5 +2304,74 @@ mod tests {
 
         let loaded = AutoTagSettings::from_conn(&conn);
         assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn duplicate_cluster_detection_scales_cleanly_to_1000_tags() {
+        let mut tags: Vec<Tag> = Vec::with_capacity(1000);
+        let mut aliases: TagAliasesMap = BTreeMap::new();
+        let mut vectors: HashMap<i64, Vec<f32>> = HashMap::with_capacity(1000);
+
+        // Two synonym tags + two alias-overlap tags + 996 distinct tags.
+        tags.push(Tag {
+            id: 1,
+            name: "AI".to_string(),
+            color: "indigo".to_string(),
+            position: 0,
+            article_count: 120,
+        });
+        tags.push(Tag {
+            id: 2,
+            name: "人工智能".to_string(),
+            color: "amber".to_string(),
+            position: 1,
+            article_count: 25,
+        });
+        tags.push(Tag {
+            id: 3,
+            name: "Kubernetes".to_string(),
+            color: "teal".to_string(),
+            position: 2,
+            article_count: 60,
+        });
+        aliases.insert(3, vec!["K8s".to_string()]);
+        tags.push(Tag {
+            id: 4,
+            name: "K8s Ops".to_string(),
+            color: "slate".to_string(),
+            position: 3,
+            article_count: 8,
+        });
+        aliases.insert(4, vec!["K8s".to_string()]);
+
+        for i in 5..=1000_i64 {
+            tags.push(Tag {
+                id: i,
+                name: format!("Topic-{i:04}"),
+                color: "clay".to_string(),
+                position: i,
+                article_count: (i % 40),
+            });
+            // Distinct 8-dim vectors so only explicit duplicates cluster.
+            let angle = (i as f32) * 0.618_034;
+            let mut v = vec![0.0_f32; 8];
+            v[(i as usize) % 8] = angle.cos().abs() + 0.2;
+            v[((i as usize) + 3) % 8] = angle.sin().abs() + 0.2;
+            vectors.insert(i, v);
+        }
+
+        let clusters = find_duplicate_tag_clusters(&tags, &aliases, Some(&vectors));
+        assert!(
+            clusters
+                .iter()
+                .any(|c| c.suggested_target_id == 1 && c.member_tag_ids.contains(&2)),
+            "expected AI + 人工智能 synonym cluster among 1000 tags"
+        );
+        assert!(
+            clusters
+                .iter()
+                .any(|c| c.suggested_target_id == 3 && c.member_tag_ids.contains(&4)),
+            "expected Kubernetes + K8s Ops alias-overlap cluster among 1000 tags"
+        );
     }
 }

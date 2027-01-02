@@ -34,9 +34,17 @@ const mocks = vi.hoisted(() => {
   };
 
   let managedTags: ManagedTagItem[] = [];
+  let customClusters: Array<{
+    suggestedTargetId: number;
+    suggestedTargetName: string;
+    memberTagIds: number[];
+    memberTagNames: string[];
+    reason: string;
+  }> | null = null;
   let nextId = 20;
 
   const makeClusters = () => {
+    if (customClusters) return customClusters;
     const ai = managedTags.find((t) => t.name === "AI");
     const cnAi = managedTags.find((t) => t.name === "人工智能");
     if (ai && cnAi) {
@@ -51,6 +59,50 @@ const mocks = vi.hoisted(() => {
       ];
     }
     return [];
+  };
+
+  const seedLargeTags = (count: number) => {
+    const items: ManagedTagItem[] = [];
+    for (let i = 1; i <= count; i += 1) {
+      items.push({
+        id: i,
+        name:
+          i === 1
+            ? "AI"
+            : i === 2
+              ? "Alpha-Topic"
+              : i === 3
+                ? "Beta-Topic"
+                : i === 4
+                  ? "Zeta-Canonical"
+                  : `Topic-${String(i).padStart(4, "0")}`,
+        color: "indigo",
+        position: i - 1,
+        articleCount: i === 1 ? 150 : i % 5 === 0 ? 0 : (i % 40) + 1,
+        aliases:
+          i === 2
+            ? ["alpha-synonym"]
+            : i === 3
+              ? ["beta-synonym"]
+              : i === 4
+                ? ["zeta-alias"]
+                : i % 4 === 0
+                  ? [`alias-${i}`]
+                  : [],
+      });
+    }
+    managedTags = items;
+    customClusters = Array.from({ length: 8 }, (_, idx) => {
+      const a = items[10 + idx * 2];
+      const b = items[11 + idx * 2];
+      return {
+        suggestedTargetId: a.id,
+        suggestedTargetName: a.name,
+        memberTagIds: [a.id, b.id],
+        memberTagNames: [a.name, b.name],
+        reason: "synonym_cluster",
+      };
+    });
   };
 
   const reset = (overrides?: Partial<AutoTagSettingsSnapshot>) => {
@@ -73,6 +125,7 @@ const mocks = vi.hoisted(() => {
       ...overrides,
     };
     nextId = 20;
+    customClusters = null;
     managedTags = [
       {
         id: 1,
@@ -103,6 +156,7 @@ const mocks = vi.hoisted(() => {
 
   return {
     reset,
+    seedLargeTags,
     getAutoTagSettings: vi.fn(async () => ({
       ...snapshot,
       settings: { ...snapshot.settings },
@@ -487,6 +541,152 @@ describe("AutoTagSettingsSection", () => {
 
     await waitFor(() => {
       expect(mocks.mergeManagedTags).toHaveBeenCalledWith(1, [3]);
+    });
+  });
+
+  it("handles 1,000 tags with bounded DOM pagination, search by name/alias, filters, sort, and collapsible duplicates", async () => {
+    mocks.seedLargeTags(1000);
+    const { container, getByRole, getByLabelText, getByText } = renderSection();
+
+    await waitFor(() => {
+      expect(getByText("1000 / 1000")).toBeTruthy();
+    });
+
+    // DOM node count is strictly bounded (page size = 50, never 1000 rows).
+    expect(container.querySelectorAll(".tag-manager-row").length).toBe(50);
+    expect(getByText(/Showing 1–50 of 1000 · Page 1\/20/)).toBeTruthy();
+
+    // Duplicate clusters section shows only 2 banners initially out of 8.
+    expect(container.querySelectorAll(".tag-manager-dup-banner").length).toBe(
+      2,
+    );
+    fireEvent.click(getByRole("button", { name: /Collapse/i }));
+    expect(container.querySelectorAll(".tag-manager-dup-banner").length).toBe(
+      0,
+    );
+
+    // Next page advances window to 51-100.
+    fireEvent.click(getByRole("button", { name: /^Next$/i }));
+    await waitFor(() => {
+      expect(getByText(/Showing 51–100 of 1000 · Page 2\/20/)).toBeTruthy();
+      expect(container.querySelectorAll(".tag-manager-row").length).toBe(50);
+    });
+
+    // Search by alias matches Alpha-Topic immediately.
+    const searchInput = getByLabelText(/Search canonical tags or aliases/i);
+    fireEvent.change(searchInput, { target: { value: "alpha-synonym" } });
+    await waitFor(() => {
+      expect(getByText("1 / 1000")).toBeTruthy();
+      expect(getByText("Alpha-Topic")).toBeTruthy();
+    });
+
+    // Clear search and filter by zero-article tags (200 out of 1000).
+    fireEvent.click(getByRole("button", { name: /Clear tag search/i }));
+    await waitFor(() => {
+      expect(getByText("1000 / 1000")).toBeTruthy();
+    });
+    fireEvent.click(getByRole("button", { name: /Zero articles/i }));
+    await waitFor(() => {
+      expect(getByText("200 / 1000")).toBeTruthy();
+      expect(container.querySelectorAll(".tag-manager-row").length).toBe(50);
+    });
+
+    // Filter by duplicate clusters (8 pairs = 16 tags).
+    fireEvent.click(getByRole("button", { name: /Duplicate clusters/i }));
+    await waitFor(() => {
+      expect(getByText("16 / 1000")).toBeTruthy();
+    });
+
+    // Reset to All and sort by Name A-Z -> AI & Alpha-Topic appear first.
+    fireEvent.click(getByRole("button", { name: /^All/i }));
+    fireEvent.click(getByRole("button", { name: /Name A–Z/i }));
+    await waitFor(() => {
+      const firstRowName =
+        container.querySelector(".tag-manager-name")?.textContent;
+      expect(firstRowName).toBe("AI");
+    });
+  });
+
+  it("supports single-row Merge into… with searchable capped picker and cross-search bulk merge", async () => {
+    mocks.seedLargeTags(800);
+    const { container, getByRole, getByLabelText, getByText } = renderSection();
+
+    await waitFor(() => {
+      expect(getByText("800 / 800")).toBeTruthy();
+    });
+
+    // Search for Beta-Topic and open single-row "Merge into…".
+    const searchInput = getByLabelText(/Search canonical tags or aliases/i);
+    fireEvent.change(searchInput, { target: { value: "Beta-Topic" } });
+    await waitFor(() => {
+      expect(getByText("1 / 800")).toBeTruthy();
+    });
+
+    fireEvent.click(getByRole("button", { name: /Merge into…/i }));
+
+    // Ensure NO native <select> is used for picking target tags.
+    expect(container.querySelector(".tag-manager-panel select")).toBeNull();
+
+    // Focus searchable picker -> options are capped at 50 with truncation hint.
+    const pickerInput = getByLabelText(/Search target canonical tag/i);
+    fireEvent.focus(pickerInput);
+    await waitFor(() => {
+      expect(container.querySelectorAll(".tag-target-option").length).toBe(50);
+      expect(getByText(/Showing first 50 of 799 matches/i)).toBeTruthy();
+    });
+
+    // Type alias "zeta-alias" and select Zeta-Canonical via keyboard Enter.
+    fireEvent.change(pickerInput, { target: { value: "zeta-alias" } });
+    await waitFor(() => {
+      expect(container.querySelectorAll(".tag-target-option").length).toBe(1);
+    });
+    fireEvent.keyDown(pickerInput, { key: "Enter" });
+    fireEvent.click(getByRole("button", { name: /Confirm merge/i }));
+
+    await waitFor(() => {
+      expect(mocks.mergeManagedTags).toHaveBeenCalledWith(4, [3]);
+    });
+
+    // Bulk merge preserving selection across different search queries.
+    fireEvent.click(getByRole("button", { name: /Clear tag search/i }));
+    fireEvent.click(getByRole("button", { name: /^Merge tags$/i }));
+
+    // Select Alpha-Topic under search "Alpha-Topic"
+    fireEvent.change(searchInput, { target: { value: "Alpha-Topic" } });
+    await waitFor(() => {
+      expect(
+        getByRole("checkbox", { name: /Select tag Alpha-Topic for merge/i }),
+      ).toBeTruthy();
+    });
+    fireEvent.click(
+      getByRole("checkbox", { name: /Select tag Alpha-Topic for merge/i }),
+    );
+
+    // Switch search to "Topic-0050" and select it too — Alpha-Topic stays selected!
+    fireEvent.change(searchInput, { target: { value: "Topic-0050" } });
+    await waitFor(() => {
+      expect(
+        getByRole("checkbox", { name: /Select tag Topic-0050 for merge/i }),
+      ).toBeTruthy();
+    });
+    fireEvent.click(
+      getByRole("checkbox", { name: /Select tag Topic-0050 for merge/i }),
+    );
+
+    expect(getByText("2 selected")).toBeTruthy();
+
+    // Pick target "AI" via searchable picker (even though AI wasn't checked!)
+    const bulkPicker = getByLabelText(/Search target canonical tag/i);
+    fireEvent.focus(bulkPicker);
+    fireEvent.change(bulkPicker, { target: { value: "AI" } });
+    await waitFor(() => {
+      expect(getByRole("option", { name: /^AI/i })).toBeTruthy();
+    });
+    fireEvent.click(getByRole("option", { name: /^AI/i }));
+
+    fireEvent.click(getByRole("button", { name: /Confirm merge/i }));
+    await waitFor(() => {
+      expect(mocks.mergeManagedTags).toHaveBeenCalledWith(1, [2, 50]);
     });
   });
 });
