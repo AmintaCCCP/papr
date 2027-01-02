@@ -1,6 +1,10 @@
 // Thin typed wrappers over the Tauri command surface (src-tauri/src/commands.rs).
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  BriefingEngineConfig,
+  BriefingProfileId,
+} from "./lib/briefingProfiles";
 import type { RssFeedPreviewResponse } from "./lib/feedPreviewTypes";
 import { type ImageBytesResponse, imageBytes } from "./lib/imageBytes";
 import type {
@@ -865,6 +869,10 @@ export const aiRateArticles = (
 export const aiListBriefings = () => invoke<AiBriefing[]>("ai_list_briefings");
 export const aiDeleteBriefing = (id: number) =>
   invoke<void>("ai_delete_briefing", { id });
+export const briefingGetEngineConfig = () =>
+  invoke<BriefingEngineConfig>("briefing_get_engine_config");
+export const briefingSaveEngineConfig = (config: BriefingEngineConfig) =>
+  invoke<BriefingEngineConfig>("briefing_save_engine_config", { config });
 export const briefingListSchedules = () =>
   invoke<BriefingSchedule[]>("briefing_list_schedules");
 export const briefingCreateSchedule = (input: BriefingScheduleInput) =>
@@ -965,6 +973,8 @@ export function aiGenerateBriefing(
     unreadOnly: boolean;
     starredOnly: boolean;
     scopeLabel: string;
+    profile?: BriefingProfileId | null;
+    focusInstruction?: string | null;
   },
   onToken: (e: AiEvent) => void,
   bypassBudgetOnce?: boolean,
@@ -973,6 +983,8 @@ export function aiGenerateBriefing(
   channel.onmessage = onToken;
   return invoke<AiBriefing | null>("ai_generate_briefing", {
     ...args,
+    profile: args.profile ?? null,
+    focusInstruction: args.focusInstruction ?? null,
     onToken: channel,
     bypassBudgetOnce: bypassBudgetOnce ?? null,
   });

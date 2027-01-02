@@ -3,6 +3,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import {
+  BRIEFING_PROFILE_IDS,
+  type BriefingProfileId,
+  defaultBriefingEngineConfig,
+  MAX_FOCUS_INSTRUCTION_CHARS,
+  normalizeProfileId,
+  withUpdatedScheduleOverride,
+} from "../lib/briefingProfiles";
+import { getBriefingProfilesCopy } from "../lib/briefingProfilesI18n";
+import {
   BRIEFING_DAY_OPTIONS,
   formatBriefingScopeKey,
   resolveBriefingScope,
@@ -195,6 +204,18 @@ export default function BriefingSchedulesPanel({
     queryKey: ["briefing-smtp"],
     queryFn: api.briefingGetSmtpConfig,
   });
+  const engineConfigQuery = useQuery({
+    queryKey: ["briefing-engine-config"],
+    queryFn: async () => {
+      try {
+        return await api.briefingGetEngineConfig();
+      } catch {
+        return defaultBriefingEngineConfig();
+      }
+    },
+  });
+  const profilesCopy = getBriefingProfilesCopy(i18n.language);
+  const scheduleOverrides = engineConfigQuery.data?.scheduleOverrides ?? {};
   const smtpBoxRef = useRef<HTMLDivElement>(null);
   const [showImManager, setShowImManager] = useState(false);
 
@@ -230,6 +251,10 @@ export default function BriefingSchedulesPanel({
   const [autoBackfill, setAutoBackfill] = useState<boolean>(true);
   const [webhookIds, setWebhookIds] = useState<string[]>([]);
   const [emailTo, setEmailTo] = useState<string>("");
+  const [scheduleProfile, setScheduleProfile] = useState<
+    BriefingProfileId | ""
+  >("");
+  const [scheduleFocus, setScheduleFocus] = useState<string>("");
 
   // SMTP config state (when showSmtp is true)
   const [smtp, setSmtp] = useState<BriefingSmtpConfig>({
@@ -293,9 +318,12 @@ export default function BriefingSchedulesPanel({
     setAutoBackfill(true);
     setWebhookIds([]);
     setEmailTo("");
+    setScheduleProfile("");
+    setScheduleFocus("");
   };
 
   const openEditForm = (s: BriefingSchedule) => {
+    const ov = scheduleOverrides[String(s.id)];
     setEditingId(s.id);
     setName(s.name);
     setCadence(s.cadence === "weekly" ? "weekly" : "daily");
@@ -307,6 +335,8 @@ export default function BriefingSchedulesPanel({
     setAutoBackfill(s.backfillDays > 0 ? s.autoBackfill : false);
     setWebhookIds(s.webhookIds);
     setEmailTo(s.emailTo);
+    setScheduleProfile(ov?.profile ? normalizeProfileId(ov.profile) : "");
+    setScheduleFocus(ov?.focusInstruction ?? "");
   };
 
   const toggleWebhook = (id: string) => {
@@ -345,12 +375,26 @@ export default function BriefingSchedulesPanel({
         webhookIds,
         emailTo: emailTo.trim(),
       };
+      let savedSchedule: BriefingSchedule;
       if (typeof editingId === "number") {
-        await api.briefingUpdateSchedule(editingId, input);
+        savedSchedule = await api.briefingUpdateSchedule(editingId, input);
         toast.show(t("briefing.schedule.updated"));
       } else {
-        await api.briefingCreateSchedule(input);
+        savedSchedule = await api.briefingCreateSchedule(input);
         toast.show(t("briefing.schedule.created"));
+      }
+      try {
+        const baseCfg = engineConfigQuery.data ?? defaultBriefingEngineConfig();
+        const nextCfg = withUpdatedScheduleOverride(
+          baseCfg,
+          savedSchedule.id,
+          scheduleProfile ? normalizeProfileId(scheduleProfile) : null,
+          scheduleFocus,
+        );
+        const persistedCfg = await api.briefingSaveEngineConfig(nextCfg);
+        qc.setQueryData(["briefing-engine-config"], persistedCfg);
+      } catch {
+        // Schedule itself succeeded; don't block closing the form if config save fails.
       }
       if (input.emailTo && smtpLoaded && !smtpReady) {
         useToasts.getState().push({
@@ -653,6 +697,42 @@ export default function BriefingSchedulesPanel({
               />
               <span>{t("briefing.schedule.autoBackfill")}</span>
             </label>
+
+            <label className="briefing-field">
+              <span>{profilesCopy.scheduleProfileLabel}</span>
+              <select
+                className="s-select"
+                value={scheduleProfile}
+                onChange={(e) =>
+                  setScheduleProfile(
+                    e.target.value ? normalizeProfileId(e.target.value) : "",
+                  )
+                }
+              >
+                <option value="">{profilesCopy.scheduleProfileInherit}</option>
+                {BRIEFING_PROFILE_IDS.map((pid) => (
+                  <option key={pid} value={pid}>
+                    {profilesCopy.profiles[pid].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="briefing-field briefing-field-wide">
+              <span>{profilesCopy.scheduleFocusLabel}</span>
+              <input
+                className="s-text-input"
+                type="text"
+                maxLength={MAX_FOCUS_INSTRUCTION_CHARS}
+                value={scheduleFocus}
+                onChange={(e) =>
+                  setScheduleFocus(
+                    e.target.value.slice(0, MAX_FOCUS_INSTRUCTION_CHARS),
+                  )
+                }
+                placeholder={profilesCopy.scheduleFocusPlaceholder}
+              />
+            </label>
           </div>
 
           <div className="briefing-delivery-fields">
@@ -865,6 +945,23 @@ export default function BriefingSchedulesPanel({
                       ? `${t(WEEKDAY_KEYS[s.dayOfWeek ?? 0] ?? WEEKDAY_KEYS[0])} ${s.timeOfDay}`
                       : `${t("briefing.schedule.daily")} · ${s.timeOfDay}`}
                   </span>
+                  {scheduleOverrides[String(s.id)]?.profile && (
+                    <span
+                      className="briefing-schedule-badge briefing-schedule-profile-badge"
+                      title={
+                        scheduleOverrides[String(s.id)]?.focusInstruction ||
+                        undefined
+                      }
+                    >
+                      {
+                        profilesCopy.profiles[
+                          normalizeProfileId(
+                            scheduleOverrides[String(s.id)]?.profile,
+                          )
+                        ].shortLabel
+                      }
+                    </span>
+                  )}
                   {s.lastStatus === "error" && (
                     <span
                       className="briefing-status-pill error"

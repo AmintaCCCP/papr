@@ -191,6 +191,14 @@ pub(crate) struct BriefingRequest {
     pub scheduled_date: Option<String>,
 }
 
+/// Optional per-run briefing overrides kept separate from [`BriefingRequest`]
+/// so existing callers (such as background schedules) stay signature-compatible.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BriefingRunOptions {
+    pub profile_override: Option<ai::ProcessingProfile>,
+    pub focus_instruction: Option<String>,
+}
+
 /// Terminal outcome of [`run_briefing`], letting desktop and LAN web map
 /// incomplete/empty/stream-error states to their surface-specific contracts.
 pub(crate) enum BriefingOutcome {
@@ -271,7 +279,70 @@ pub(crate) fn load_briefing_engine_config(conn: &rusqlite::Connection) -> ai::Br
             cfg.default_profile = raw_profile;
         }
     }
+    cfg.default_focus_instruction =
+        ai::sanitize_focus_instruction(cfg.default_focus_instruction.as_deref());
+    for ov in cfg.schedule_overrides.values_mut() {
+        ov.focus_instruction = ai::sanitize_focus_instruction(ov.focus_instruction.as_deref());
+    }
     cfg
+}
+
+/// Persist [`ai::BriefingEngineConfig`] into existing `settings` KV keys
+/// without requiring any database schema changes.
+pub(crate) fn save_briefing_engine_config(
+    conn: &rusqlite::Connection,
+    cfg: &ai::BriefingEngineConfig,
+) -> AppResult<ai::BriefingEngineConfig> {
+    let mut sanitized = cfg.clone();
+    sanitized.default_focus_instruction =
+        ai::sanitize_focus_instruction(sanitized.default_focus_instruction.as_deref());
+    sanitized.schedule_overrides.retain(|id, ov| {
+        if id.trim().is_empty() {
+            return false;
+        }
+        ov.focus_instruction = ai::sanitize_focus_instruction(ov.focus_instruction.as_deref());
+        ov.profile.is_some() || ov.focus_instruction.is_some()
+    });
+    let payload = serde_json::to_string(&sanitized)
+        .map_err(|e| AppError::Other(format!("briefing_engine_config serialize failed: {e}")))?;
+    db::set_setting(conn, BRIEFING_ENGINE_CONFIG_SETTING, &payload)?;
+    db::set_setting(
+        conn,
+        BRIEFING_PROFILE_SETTING,
+        sanitized.default_profile.as_str(),
+    )?;
+    Ok(sanitized)
+}
+
+/// Resolve the effective [`ai::ProcessingProfile`] and optional custom focus
+/// instruction following the precedence:
+/// `explicit single-run override -> schedule binding -> engine default / auto-detect`.
+pub(crate) fn resolve_effective_briefing_settings(
+    scope_label: &str,
+    profile_source: &[ai::BriefingArticleInput],
+    engine_cfg: &ai::BriefingEngineConfig,
+    schedule_id: Option<i64>,
+    opts: &BriefingRunOptions,
+) -> (ai::ProcessingProfile, Option<String>) {
+    let schedule_override =
+        schedule_id.and_then(|sid| engine_cfg.schedule_overrides.get(&sid.to_string()));
+    let profile = opts
+        .profile_override
+        .or_else(|| schedule_override.and_then(|ov| ov.profile))
+        .unwrap_or_else(|| ai::resolve_processing_profile(scope_label, profile_source, engine_cfg));
+    let focus = ai::sanitize_focus_instruction(opts.focus_instruction.as_deref())
+        .or_else(|| {
+            schedule_override
+                .and_then(|ov| ai::sanitize_focus_instruction(ov.focus_instruction.as_deref()))
+        })
+        .or_else(|| {
+            if schedule_id.is_none() {
+                ai::sanitize_focus_instruction(engine_cfg.default_focus_instruction.as_deref())
+            } else {
+                None
+            }
+        });
+    (profile, focus)
 }
 
 /// Map the `response_language` prompt directive (or raw language code) to the
@@ -327,6 +398,7 @@ fn tool_hit_to_briefing_input(
 ///   articles (with Stage-2 `head-middle-tail` sampled bodies), compact overflow
 ///   articles (guaranteeing 100% zero-news-loss), optional BM25 history context,
 ///   and optional saved highlights to resurface.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_briefing_prompts_with_context(
     scope_label: &str,
@@ -337,6 +409,31 @@ pub(crate) fn build_briefing_prompts_with_context(
     resurface_highlights: &[HighlightWithArticle],
     sampling: &ai::SamplingConfig,
     lang: &str,
+) -> (String, String) {
+    build_briefing_prompts_with_focus(
+        scope_label,
+        days,
+        plan,
+        profile,
+        history_matches,
+        resurface_highlights,
+        sampling,
+        lang,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_briefing_prompts_with_focus(
+    scope_label: &str,
+    days: i64,
+    plan: &ai::BriefingQuotaPlan,
+    profile: ai::ProcessingProfile,
+    history_matches: &[ai::HistoryMatch],
+    resurface_highlights: &[HighlightWithArticle],
+    sampling: &ai::SamplingConfig,
+    lang: &str,
+    focus_instruction: Option<&str>,
 ) -> (String, String) {
     let capped_highlights = &resurface_highlights[..resurface_highlights.len().min(3)];
     let resurface_heading = resurface_heading_for_lang(lang);
@@ -467,12 +564,30 @@ pub(crate) fn build_briefing_prompts_with_context(
         }
     }
 
+    if let Some(focus) = ai::sanitize_focus_instruction(focus_instruction) {
+        user.push_str("\n### Focus Instruction\n");
+        user.push_str(
+            "Give extra attention to the following reader focus while remaining strictly factual and grounded in the cited articles: ",
+        );
+        user.push_str(&focus);
+        user.push('\n');
+    }
+
     (system, user)
 }
 
 pub(crate) async fn run_briefing(
     app: &AppHandle,
     req: BriefingRequest,
+    on_token: impl FnMut(&str) -> bool + Send,
+) -> AppResult<BriefingOutcome> {
+    run_briefing_with_options(app, req, BriefingRunOptions::default(), on_token).await
+}
+
+pub(crate) async fn run_briefing_with_options(
+    app: &AppHandle,
+    req: BriefingRequest,
+    opts: BriefingRunOptions,
     mut on_token: impl FnMut(&str) -> bool + Send,
 ) -> AppResult<BriefingOutcome> {
     let state = app.state::<AppState>();
@@ -485,9 +600,20 @@ pub(crate) async fn run_briefing(
     let starred_only = req.starred_only;
     let as_of_utc = req.as_of_utc.clone();
     let scope_label_for_read = req.scope_label.clone();
+    let schedule_id_for_read = req.schedule_id;
+    let opts_for_read = opts.clone();
     let now_rfc3339 = chrono::Utc::now().to_rfc3339();
 
-    let (resolved, plan, profile, history_matches, resurface_highlights, sampling, lang) = state
+    let (
+        resolved,
+        plan,
+        profile,
+        focus_instruction,
+        history_matches,
+        resurface_highlights,
+        sampling,
+        lang,
+    ) = state
         .db
         .read(move |conn| {
             let engine_cfg = load_briefing_engine_config(conn);
@@ -566,8 +692,13 @@ pub(crate) async fn run_briefing(
             } else {
                 plan.featured.as_slice()
             };
-            let profile =
-                ai::resolve_processing_profile(&scope_label_for_read, profile_source, &engine_cfg);
+            let (profile, focus_instruction) = resolve_effective_briefing_settings(
+                &scope_label_for_read,
+                profile_source,
+                &engine_cfg,
+                schedule_id_for_read,
+                &opts_for_read,
+            );
 
             // Local BM25 history_search over recent persisted briefings.
             let history_matches = if engine_cfg.history.enabled
@@ -617,6 +748,7 @@ pub(crate) async fn run_briefing(
                 resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
                 plan,
                 profile,
+                focus_instruction,
                 history_matches,
                 resurface_highlights,
                 engine_cfg.sampling,
@@ -630,7 +762,7 @@ pub(crate) async fn run_briefing(
     }
 
     let article_count = total_articles as i64;
-    let (system, user) = build_briefing_prompts_with_context(
+    let (system, user) = build_briefing_prompts_with_focus(
         &req.scope_label,
         days,
         &plan,
@@ -639,6 +771,7 @@ pub(crate) async fn run_briefing(
         &resurface_highlights,
         &sampling,
         lang,
+        focus_instruction.as_deref(),
     );
 
     let http = state.http();
@@ -2168,5 +2301,156 @@ mod tests {
         assert!(detail.translated_html.is_none());
         let saved_blocks = db::get_translation_blocks(&conn, 10, "zh", Some(&source_hash)).unwrap();
         assert_eq!(saved_blocks, batch0);
+    }
+
+    #[test]
+    fn resolve_effective_briefing_settings_respects_precedence_and_schedule_isolation() {
+        let mut cfg = ai::BriefingEngineConfig {
+            default_profile: ai::ProcessingProfile::Default,
+            default_focus_instruction: Some("Manual default focus".to_string()),
+            auto_detect_profile: false,
+            ..Default::default()
+        };
+        cfg.schedule_overrides.insert(
+            "7".to_string(),
+            ai::BriefingScheduleOverride {
+                profile: Some(ai::ProcessingProfile::FinanceBrief),
+                focus_instruction: Some("Earnings and macro".to_string()),
+            },
+        );
+
+        // 1. Explicit single-run override wins over schedule binding and engine default.
+        let (p1, f1) = resolve_effective_briefing_settings(
+            "All Articles",
+            &[],
+            &cfg,
+            Some(7),
+            &BriefingRunOptions {
+                profile_override: Some(ai::ProcessingProfile::TechDeepDive),
+                focus_instruction: Some("  Rust\tcompiler  ".to_string()),
+            },
+        );
+        assert_eq!(p1, ai::ProcessingProfile::TechDeepDive);
+        assert_eq!(f1.as_deref(), Some("Rust compiler"));
+
+        // 2. Schedule binding wins over engine default when explicit override is absent.
+        let (p2, f2) = resolve_effective_briefing_settings(
+            "All Articles",
+            &[],
+            &cfg,
+            Some(7),
+            &BriefingRunOptions::default(),
+        );
+        assert_eq!(p2, ai::ProcessingProfile::FinanceBrief);
+        assert_eq!(f2.as_deref(), Some("Earnings and macro"));
+
+        // 3. Unbound schedule does not inherit manual default_focus_instruction.
+        let (p3, f3) = resolve_effective_briefing_settings(
+            "All Articles",
+            &[],
+            &cfg,
+            Some(99),
+            &BriefingRunOptions::default(),
+        );
+        assert_eq!(p3, ai::ProcessingProfile::Default);
+        assert_eq!(f3, None);
+
+        // 4. Manual run without explicit focus falls back to engine default_focus_instruction.
+        let (_, f4) = resolve_effective_briefing_settings(
+            "All Articles",
+            &[],
+            &cfg,
+            None,
+            &BriefingRunOptions::default(),
+        );
+        assert_eq!(f4.as_deref(), Some("Manual default focus"));
+    }
+
+    #[test]
+    fn build_briefing_prompts_with_focus_appends_to_user_and_preserves_system_prefix() {
+        let plan = ai::BriefingQuotaPlan {
+            featured: vec![ai::BriefingArticleInput {
+                id: 1,
+                feed_id: 10,
+                feed_title: "Tech Feed".to_string(),
+                folder_name: None,
+                title: "Compiler update".to_string(),
+                published_at: Some("2027-01-01".to_string()),
+                url: None,
+                snippet: "Faster incremental builds.".to_string(),
+                sampled_body: None,
+            }],
+            overflow: Vec::new(),
+        };
+        let sampling = ai::SamplingConfig::default();
+        let (sys_plain, user_plain) = build_briefing_prompts_with_focus(
+            "All",
+            1,
+            &plan,
+            ai::ProcessingProfile::TechDeepDive,
+            &[],
+            &[],
+            &sampling,
+            " Respond in English.",
+            None,
+        );
+        let (sys_focus, user_focus) = build_briefing_prompts_with_focus(
+            "All",
+            1,
+            &plan,
+            ai::ProcessingProfile::TechDeepDive,
+            &[],
+            &[],
+            &sampling,
+            " Respond in English.",
+            Some("  Highlight\x07 compiler\nbenchmarks  "),
+        );
+
+        assert_eq!(sys_plain, sys_focus);
+        assert!(!user_plain.contains("### Focus Instruction"));
+        assert!(user_focus.ends_with("Highlight compiler benchmarks\n"));
+        assert!(user_focus.contains("### Focus Instruction"));
+    }
+
+    #[test]
+    fn save_and_load_briefing_engine_config_roundtrip() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        let mut cfg = ai::BriefingEngineConfig {
+            default_profile: ai::ProcessingProfile::NewsFlash,
+            default_focus_instruction: Some("  Breaking\nnews  ".to_string()),
+            ..Default::default()
+        };
+        cfg.schedule_overrides.insert(
+            "12".to_string(),
+            ai::BriefingScheduleOverride {
+                profile: Some(ai::ProcessingProfile::TechDeepDive),
+                focus_instruction: Some("Systems engineering".to_string()),
+            },
+        );
+        cfg.schedule_overrides.insert(
+            "99".to_string(),
+            ai::BriefingScheduleOverride {
+                profile: None,
+                focus_instruction: Some("   ".to_string()),
+            },
+        );
+
+        let saved = save_briefing_engine_config(&conn, &cfg).unwrap();
+        assert_eq!(
+            saved.default_focus_instruction.as_deref(),
+            Some("Breaking news")
+        );
+        assert!(!saved.schedule_overrides.contains_key("99"));
+
+        let loaded = load_briefing_engine_config(&conn);
+        assert_eq!(loaded.default_profile, ai::ProcessingProfile::NewsFlash);
+        assert_eq!(
+            loaded.default_focus_instruction.as_deref(),
+            Some("Breaking news")
+        );
+        assert_eq!(
+            loaded.schedule_overrides.get("12").and_then(|v| v.profile),
+            Some(ai::ProcessingProfile::TechDeepDive)
+        );
     }
 }

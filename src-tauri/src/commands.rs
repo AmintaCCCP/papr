@@ -8068,12 +8068,17 @@ pub async fn ai_generate_briefing(
     starred_only: bool,
     scope_label: String,
     bypass_budget_once: Option<bool>,
+    profile: Option<String>,
+    focus_instruction: Option<String>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<Option<AiBriefing>> {
     let cancel = state.register_ai_run(&run_id, None);
     let cancel_sink = Arc::clone(&cancel);
     let on_token_sink = on_token.clone();
-    let outcome = ai_pipelines::run_briefing(
+    let profile_override = profile
+        .as_deref()
+        .and_then(crate::ai::ProcessingProfile::parse_str);
+    let outcome = ai_pipelines::run_briefing_with_options(
         &app,
         BriefingRequest {
             days,
@@ -8087,6 +8092,10 @@ pub async fn ai_generate_briefing(
             as_of_utc: None,
             schedule_id: None,
             scheduled_date: None,
+        },
+        ai_pipelines::BriefingRunOptions {
+            profile_override,
+            focus_instruction,
         },
         move |tok| {
             if cancel_sink.is_cancelled() {
@@ -8111,6 +8120,27 @@ pub async fn ai_generate_briefing(
             Err(e)
         }
     }
+}
+
+#[tauri::command]
+pub async fn briefing_get_engine_config(
+    state: State<'_, AppState>,
+) -> AppResult<crate::ai::BriefingEngineConfig> {
+    state
+        .db
+        .read(|conn| Ok(ai_pipelines::load_briefing_engine_config(conn)))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_save_engine_config(
+    state: State<'_, AppState>,
+    config: crate::ai::BriefingEngineConfig,
+) -> AppResult<crate::ai::BriefingEngineConfig> {
+    state
+        .db
+        .write(move |conn| ai_pipelines::save_briefing_engine_config(conn, &config))
+        .await
 }
 
 #[tauri::command]
