@@ -1004,6 +1004,7 @@ raw</pre>
             <img class="size-6" src="https://example.com/d.png">
             <img class="w-[30px] h-[30px]" src="https://example.com/e.png">
             <div class="author-photo w-10 h-10"><img src="https://example.com/f.png"></div>
+            <div class="author-photo" style="width:40px;height:40px"><img src="https://example.com/f-style.png"></div>
             <div class="author-photo"><img src="https://example.com/f-unsized.png"></div>
             <div class="author-photo" style="width:120px;height:120px"><img src="https://example.com/f-large.png"></div>
             <span class="inline-icon"><img src="https://example.com/g.png"></span>
@@ -1045,6 +1046,9 @@ raw</pre>
 
         let f = find_img("https://example.com/f.png");
         assert_eq!(f.value().attr("data-papr-img-role"), Some("avatar"));
+
+        let f_style = find_img("https://example.com/f-style.png");
+        assert_eq!(f_style.value().attr("data-papr-img-role"), Some("avatar"));
 
         let f_unsized = find_img("https://example.com/f-unsized.png");
         assert_eq!(f_unsized.value().attr("data-papr-img-role"), None);
