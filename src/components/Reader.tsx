@@ -69,6 +69,11 @@ import {
   isTinyAsrReadyForLanguage,
 } from "../lib/podcastAsr";
 import {
+  clearReaderFindHighlights,
+  getSelectedFindSeed,
+} from "../lib/readerFind";
+import { getReaderFindCopy } from "../lib/readerFindI18n";
+import {
   computeRemainingMinutes,
   extractFootnoteData,
   isFootnoteLink,
@@ -89,7 +94,11 @@ import {
 import { isSafeExternalUrl, isSafeWebUrl } from "../lib/safeUrl";
 import { exportArticleMarkdown } from "../lib/save";
 import { dispatchOpenSettings } from "../lib/settingsNav";
-import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
+import {
+  formatShortcutKeys,
+  isEditableTarget,
+  matchesShortcut,
+} from "../lib/shortcuts";
 import { tagColor } from "../lib/tagColors";
 import { getTinyAsrStatus } from "../lib/tinyasrApi";
 import {
@@ -133,6 +142,7 @@ import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import ReaderChaptersPopover from "./ReaderChaptersPopover";
+import ReaderFindBar from "./ReaderFindBar";
 import {
   type ActiveFootnoteState,
   ReaderFootnotePopover,
@@ -2268,6 +2278,85 @@ function Reader({ onToast }: Props) {
   );
   const podcastAutoFollow = useUi((s) => s.prefs.podcastAutoFollow);
   const [podcastView, setPodcastView] = useState<PodcastTab>("shownotes");
+  const isPodcastTranscriptView =
+    (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
+    podcastView === "transcript";
+  const isPodcastStudyView =
+    Boolean(primaryAudioTrack) &&
+    podcastStudyTabsEnabled &&
+    (podcastView === "guide" || podcastView === "deepread");
+  const canUseReaderFind =
+    Boolean(a) &&
+    readerView !== "web" &&
+    !isPodcastTranscriptView &&
+    !isPodcastStudyView;
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findFocusTrigger, setFindFocusTrigger] = useState(0);
+
+  const closeReaderFind = useCallback(() => {
+    clearReaderFindHighlights(bodyRef.current);
+    setFindOpen(false);
+  }, []);
+
+  const openReaderFind = useCallback(() => {
+    const seed = getSelectedFindSeed(bodyRef.current);
+    if (seed) setFindQuery(seed);
+    setFindOpen(true);
+    setFindFocusTrigger((n) => n + 1);
+  }, []);
+
+  // Reset find state and clear any temporary search highlights on article change
+  // or when leaving standard article body view (e.g., web iframe / podcast transcript).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id intentionally triggers cleanup when switching articles
+  useEffect(() => {
+    clearReaderFindHighlights(bodyRef.current);
+    setFindOpen(false);
+    setFindQuery("");
+  }, [id]);
+
+  useEffect(() => {
+    if (!canUseReaderFind && findOpen) {
+      closeReaderFind();
+    }
+  }, [canUseReaderFind, findOpen, closeReaderFind]);
+
+  // `Mod+F` opens/focuses the in-article floating find bar when viewing a
+  // standard article body with no modal/overlay owning the keyboard.
+  useEffect(() => {
+    if (!canUseReaderFind) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingKey(e)) return;
+      const st = useUi.getState();
+      if (st.recordingShortcut) return;
+      if (hasActiveOverlay()) return;
+      if (st.topicModalCount > 0) return;
+
+      if (
+        matchesShortcut(e, "find-in-article", {
+          overrides: st.shortcutOverrides,
+          characterShortcutsMode: st.prefs.characterShortcutsMode,
+        })
+      ) {
+        const targetEl = e.target instanceof Element ? e.target : null;
+        const inFindBar = Boolean(targetEl?.closest(".reader-find-bar"));
+        if (isEditableTarget(e.target) && !inFindBar) return;
+        e.preventDefault();
+        openReaderFind();
+        return;
+      }
+
+      if (findOpen && e.key === "Escape") {
+        e.preventDefault();
+        closeReaderFind();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canUseReaderFind, findOpen, openReaderFind, closeReaderFind]);
+
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const chaptersWrapRef = useRef<HTMLDivElement>(null);
   const podcastAutoTranslatedRef = useRef<number | null>(null);
@@ -4687,6 +4776,25 @@ function Reader({ onToast }: Props) {
             }
             onProbeHighlightVariant={probeHighlightVariantForArticle}
           />
+          {canUseReaderFind && (
+            <button
+              type="button"
+              className={`tb-btn ${findOpen ? "on" : ""}`}
+              data-testid="reader-find-btn"
+              title={`${getReaderFindCopy(i18n.language).toolbarButton} (${formatShortcutKeys(["Mod", "F"])})`}
+              aria-label={getReaderFindCopy(i18n.language).toolbarButton}
+              aria-pressed={findOpen}
+              onClick={() => {
+                if (findOpen) {
+                  closeReaderFind();
+                } else {
+                  openReaderFind();
+                }
+              }}
+            >
+              <Icon name="search" size={15} />
+            </button>
+          )}
           {readerView !== "web" && outlineHeadings.length >= 2 && (
             <button
               ref={outlineBtnRef}
@@ -5495,6 +5603,20 @@ function Reader({ onToast }: Props) {
                 />
               ))}
             </div>
+          )}
+          {findOpen && canUseReaderFind && (
+            <ReaderFindBar
+              query={findQuery}
+              onQueryChange={setFindQuery}
+              caseSensitive={findCaseSensitive}
+              onToggleCaseSensitive={() => setFindCaseSensitive((v) => !v)}
+              focusTrigger={findFocusTrigger}
+              bodyRef={bodyRef}
+              scrollRef={scrollRef}
+              contentRevision={`${a.id}:${translationMode}:${bodyMountVersion}:${displayBody.length}:${a.extractedHtml ? 1 : 0}`}
+              language={i18n.language}
+              onClose={closeReaderFind}
+            />
           )}
           <article className="article reader-content" key={a.id}>
             {a.sourceType === "ai_dedup" ? (
