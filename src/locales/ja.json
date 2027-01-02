@@ -2001,6 +2001,8 @@
     "emptyFeedTitle": "フィード名を空にはできません",
     "emptyFolderName": "フォルダー名を空にはできません",
     "tagNameExists": "同じ名前のタグがすでに存在します",
+    "tagNotFound": "タグが見つかりません",
+    "articleNotFound": "記事が見つかりません",
     "folderNameExists": "同じ名前のフォルダーがすでに存在します",
     "folderCycle": "フォルダを自身またはサブフォルダ内に移動できません",
     "folderDepthExceeded": "フォルダは16階層より深くネストできません",

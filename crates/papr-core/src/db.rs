@@ -8109,6 +8109,94 @@ pub fn delete_tag(conn: &Connection, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// Summary returned by [`merge_tags`] describing migrated associations and
+/// deleted source tag names.
+#[derive(Debug, Clone, Default)]
+pub struct MergeTagsDbResult {
+    pub merged_source_names: Vec<String>,
+    pub merged_source_ids: Vec<i64>,
+    pub migrated_article_links: usize,
+}
+
+/// Atomically merge one or more source tags into `target_id` within a single
+/// SQLite transaction, invoking `after_merge` on the same transaction before
+/// committing so callers can persist related metadata (such as synonym aliases)
+/// atomically with the tag deletion.
+///
+/// Every article linked to any source tag is linked to `target_id` using
+/// `INSERT OR IGNORE` (preserving existing associations without duplicates),
+/// then the source tags are deleted (cascading their old `article_tags` rows).
+pub fn merge_tags_in_tx<F>(
+    conn: &Connection,
+    target_id: i64,
+    source_ids: &[i64],
+    after_merge: F,
+) -> AppResult<MergeTagsDbResult>
+where
+    F: FnOnce(&Connection, &MergeTagsDbResult) -> AppResult<()>,
+{
+    let tx = conn.unchecked_transaction()?;
+
+    let target_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM tags WHERE id = ?1",
+            params![target_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !target_exists {
+        return Err(AppError::code("tagNotFound"));
+    }
+
+    let mut unique_sources: Vec<i64> = Vec::new();
+    for &sid in source_ids {
+        if sid != target_id && !unique_sources.contains(&sid) {
+            unique_sources.push(sid);
+        }
+    }
+
+    let mut result = MergeTagsDbResult::default();
+    for sid in unique_sources {
+        let source_name: Option<String> = tx
+            .query_row("SELECT name FROM tags WHERE id = ?1", params![sid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(name) = source_name else {
+            continue;
+        };
+
+        let migrated = tx.execute(
+            "INSERT OR IGNORE INTO article_tags(article_id, tag_id)
+             SELECT article_id, ?1 FROM article_tags WHERE tag_id = ?2",
+            params![target_id, sid],
+        )?;
+        tx.execute("DELETE FROM tags WHERE id = ?1", params![sid])?;
+
+        result.migrated_article_links += migrated;
+        result.merged_source_names.push(name);
+        result.merged_source_ids.push(sid);
+    }
+
+    after_merge(&tx, &result)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Atomically merge one or more source tags into `target_id`.
+///
+/// Every article linked to any source tag is linked to `target_id` using
+/// `INSERT OR IGNORE` (preserving existing associations without duplicates),
+/// then the source tags are deleted (cascading their old `article_tags` rows).
+pub fn merge_tags(
+    conn: &Connection,
+    target_id: i64,
+    source_ids: &[i64],
+) -> AppResult<MergeTagsDbResult> {
+    merge_tags_in_tx(conn, target_id, source_ids, |_, _| Ok(()))
+}
+
 /// Attach (`on = true`) or detach a tag from one article.
 pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool) -> AppResult<()> {
     if on {
@@ -8145,6 +8233,176 @@ pub fn tags_for_article(conn: &Connection, article_id: i64) -> AppResult<Vec<Tag
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Lightweight article payload read by the low-cost auto-tagging engine.
+#[derive(Debug, Clone)]
+pub struct AutoTagArticleInput {
+    pub id: i64,
+    pub title: String,
+    pub feed_title: String,
+    pub folder_name: Option<String>,
+    pub url: Option<String>,
+    pub body_text: String,
+    pub categories: Vec<String>,
+    pub existing_tag_names: Vec<String>,
+}
+
+/// Count articles that currently have zero rows in `article_tags`.
+pub fn count_untagged_articles(conn: &Connection) -> AppResult<i64> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM articles a
+         WHERE NOT EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count)
+}
+
+/// Load auto-tagging input for a single article, including any existing tags.
+pub fn load_auto_tag_article_input(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<AutoTagArticleInput>> {
+    let row = conn
+        .query_row(
+            "SELECT a.id, a.title, f.title, fl.name, a.url, COALESCE(a.body_text, a.summary, '')
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN folders fl ON fl.id = f.folder_id
+             WHERE a.id = ?1",
+            params![article_id],
+            |r| {
+                Ok(AutoTagArticleInput {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    feed_title: r.get(2)?,
+                    folder_name: r.get(3)?,
+                    url: r.get(4)?,
+                    body_text: r.get(5)?,
+                    categories: Vec::new(),
+                    existing_tag_names: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut input) = row else {
+        return Ok(None);
+    };
+    input.existing_tag_names = tags_for_article(conn, article_id)?
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    Ok(Some(input))
+}
+
+/// List recent untagged articles (newest first) for batched auto-tag backfill.
+pub fn list_untagged_articles_for_auto_tag(
+    conn: &Connection,
+    limit: usize,
+) -> AppResult<Vec<AutoTagArticleInput>> {
+    let cap = limit.clamp(1, 1000) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.title, f.title, fl.name, a.url, COALESCE(a.body_text, a.summary, '')
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN folders fl ON fl.id = f.folder_id
+         WHERE NOT EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id)
+         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![cap], |r| {
+            Ok(AutoTagArticleInput {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                feed_title: r.get(2)?,
+                folder_name: r.get(3)?,
+                url: r.get(4)?,
+                body_text: r.get(5)?,
+                categories: Vec::new(),
+                existing_tag_names: Vec::new(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Load auto-tagging inputs for a specific set of article IDs (e.g. freshly
+/// embedded or freshly ingested batches), attaching their current tag names.
+///
+/// Uses chunked `WHERE id IN (...)` queries (bounded by [`ID_CHUNK`]) — one
+/// query for article payloads and one for tags grouped by `article_id` — to
+/// avoid N+1 round-trips on batch hooks.
+pub fn list_articles_for_auto_tag_by_ids(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<Vec<AutoTagArticleInput>> {
+    if article_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::with_capacity(article_ids.len());
+    let mut unique_ids = Vec::with_capacity(article_ids.len());
+    for &id in article_ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    let mut by_id: HashMap<i64, AutoTagArticleInput> = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let article_sql = format!(
+            "SELECT a.id, a.title, f.title, fl.name, a.url, COALESCE(a.body_text, a.summary, '')
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN folders fl ON fl.id = f.folder_id
+             WHERE a.id IN ({placeholders})"
+        );
+        let mut article_stmt = conn.prepare(&article_sql)?;
+        let article_binds: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+        let rows = article_stmt.query_map(params_from_iter(article_binds), |r| {
+            Ok(AutoTagArticleInput {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                feed_title: r.get(2)?,
+                folder_name: r.get(3)?,
+                url: r.get(4)?,
+                body_text: r.get(5)?,
+                categories: Vec::new(),
+                existing_tag_names: Vec::new(),
+            })
+        })?;
+        for row in rows {
+            let input = row?;
+            by_id.insert(input.id, input);
+        }
+
+        let tags_sql = format!(
+            "SELECT at.article_id, t.name
+             FROM article_tags at
+             JOIN tags t ON t.id = at.tag_id
+             WHERE at.article_id IN ({placeholders})
+             ORDER BY at.article_id ASC, t.position ASC, t.name COLLATE NOCASE ASC"
+        );
+        let mut tags_stmt = conn.prepare(&tags_sql)?;
+        let tag_binds: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+        let tag_rows = tags_stmt.query_map(params_from_iter(tag_binds), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in tag_rows {
+            let (article_id, tag_name) = row?;
+            if let Some(input) = by_id.get_mut(&article_id) {
+                input.existing_tag_names.push(tag_name);
+            }
+        }
+    }
+
+    Ok(unique_ids
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect())
 }
 
 // ─────────────────────────── filter rules ───────────────────────────

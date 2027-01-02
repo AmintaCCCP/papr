@@ -2001,6 +2001,8 @@
     "emptyFeedTitle": "订阅源名称不能为空",
     "emptyFolderName": "文件夹名称不能为空",
     "tagNameExists": "已存在同名标签",
+    "tagNotFound": "未找到该标签",
+    "articleNotFound": "未找到该文章",
     "folderNameExists": "已存在同名文件夹",
     "folderCycle": "不能将文件夹移入自身或其子文件夹",
     "folderDepthExceeded": "文件夹嵌套层级不能超过 16 层",

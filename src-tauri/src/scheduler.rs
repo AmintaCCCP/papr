@@ -289,6 +289,11 @@ pub async fn refresh_all(
                 }
             });
         }
+
+        // Low-cost local auto-tagging for freshly ingested untagged articles.
+        // Detached, single-flight, and error-tolerant so feed refresh is never
+        // delayed or overlapped with concurrent batches.
+        spawn_background_auto_tag(app.clone(), None, 60, "refresh");
     }
     Ok(total_new)
 }
@@ -495,6 +500,48 @@ impl Drop for PrefetchRunningGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+static AUTO_TAG_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct AutoTagRunningGuard;
+impl Drop for AutoTagRunningGuard {
+    fn drop(&mut self) {
+        AUTO_TAG_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Spawn a detached, single-flight background auto-tagging pass so overlapping
+/// `refresh_all` and `run_embedding_batch` completions cannot process the same
+/// untagged articles concurrently or contend on SQLite writes.
+fn spawn_background_auto_tag(
+    app: AppHandle,
+    article_ids: Option<Vec<i64>>,
+    limit: usize,
+    trigger: &'static str,
+) {
+    if AUTO_TAG_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        log::debug!("auto tagging after {trigger} skipped: another batch is already running");
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = AutoTagRunningGuard;
+        let state = app.state::<AppState>();
+        if let Err(e) = crate::auto_tag_commands::run_auto_tag_batch_inner(
+            state.inner(),
+            article_ids,
+            limit,
+            false,
+        )
+        .await
+        {
+            log::warn!("auto tagging after {trigger} failed: {e}");
+        }
+    });
 }
 
 /// Prune the disk media cache using current settings while protecting all
@@ -866,6 +913,11 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
             .await;
         let status = state.embeddings.status(&settings, indexed, total);
         let _ = app.emit("embedding:index-progress", status);
+
+        // Once new article vectors land in SQLite, opportunistically run
+        // L1+L2 local auto-tagging on those untagged articles without blocking
+        // the indexer loop.
+        spawn_background_auto_tag(app.clone(), Some(committed_ids), 64, "embedding batch");
     }
     written
 }

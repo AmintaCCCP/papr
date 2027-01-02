@@ -165,6 +165,7 @@ import {
   RULE_OPEN_ACTIONS,
   RULE_OPERATORS,
 } from "../types";
+import AutoTagSettingsSection from "./AutoTagSettingsSection";
 import BrandLogo from "./BrandLogo";
 import ConfirmDialog from "./ConfirmDialog";
 import CustomFontPicker from "./CustomFontPicker";
@@ -532,7 +533,10 @@ export default function SettingsDialog({
               </Suspense>
             )}
             {section === "semantic" && (
-              <SemanticSettingsSection onToast={onToast} />
+              <>
+                <SemanticSettingsSection onToast={onToast} />
+                <AutoTagSettingsSection onToast={onToast} />
+              </>
             )}
             {section === "subscriptions" && (
               <SubscriptionsSection
