@@ -807,11 +807,17 @@ pub fn run() {
             wiki_commands::wiki_compile_highlights,
             wiki_commands::wiki_preview_merge,
             wiki_commands::wiki_approve_batch,
-            // Low-cost local auto-tagging
+            // Low-cost local auto-tagging & canonical tag management
             auto_tag_commands::get_auto_tag_settings,
             auto_tag_commands::save_auto_tag_settings,
             auto_tag_commands::preview_article_auto_tags,
             auto_tag_commands::run_auto_tag_backfill,
+            auto_tag_commands::list_managed_tags,
+            auto_tag_commands::check_tag_conflicts,
+            auto_tag_commands::create_managed_tag,
+            auto_tag_commands::update_managed_tag,
+            auto_tag_commands::delete_managed_tag,
+            auto_tag_commands::merge_managed_tags,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

@@ -8109,6 +8109,76 @@ pub fn delete_tag(conn: &Connection, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// Summary returned by [`merge_tags`] describing migrated associations and
+/// deleted source tag names.
+#[derive(Debug, Clone, Default)]
+pub struct MergeTagsDbResult {
+    pub merged_source_names: Vec<String>,
+    pub merged_source_ids: Vec<i64>,
+    pub migrated_article_links: usize,
+}
+
+/// Atomically merge one or more source tags into `target_id`.
+///
+/// Every article linked to any source tag is linked to `target_id` using
+/// `INSERT OR IGNORE` (preserving existing associations without duplicates),
+/// then the source tags are deleted (cascading their old `article_tags` rows).
+pub fn merge_tags(
+    conn: &Connection,
+    target_id: i64,
+    source_ids: &[i64],
+) -> AppResult<MergeTagsDbResult> {
+    let target_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM tags WHERE id = ?1",
+            params![target_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !target_exists {
+        return Err(AppError::code("tagNotFound"));
+    }
+
+    let mut unique_sources: Vec<i64> = Vec::new();
+    for &sid in source_ids {
+        if sid != target_id && !unique_sources.contains(&sid) {
+            unique_sources.push(sid);
+        }
+    }
+    if unique_sources.is_empty() {
+        return Ok(MergeTagsDbResult::default());
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    let mut result = MergeTagsDbResult::default();
+
+    for sid in unique_sources {
+        let source_name: Option<String> = tx
+            .query_row("SELECT name FROM tags WHERE id = ?1", params![sid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(name) = source_name else {
+            continue;
+        };
+
+        let migrated = tx.execute(
+            "INSERT OR IGNORE INTO article_tags(article_id, tag_id)
+             SELECT article_id, ?1 FROM article_tags WHERE tag_id = ?2",
+            params![target_id, sid],
+        )?;
+        tx.execute("DELETE FROM tags WHERE id = ?1", params![sid])?;
+
+        result.migrated_article_links += migrated;
+        result.merged_source_names.push(name);
+        result.merged_source_ids.push(sid);
+    }
+
+    tx.commit()?;
+    Ok(result)
+}
+
 /// Attach (`on = true`) or detach a tag from one article.
 pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool) -> AppResult<()> {
     if on {

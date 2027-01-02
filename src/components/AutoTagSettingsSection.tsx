@@ -14,6 +14,7 @@ import {
 } from "../lib/autoTagTypes";
 import { errorText } from "../lib/errors";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
+import TagManagerPanel from "./TagManagerPanel";
 import "./AutoTagSettingsSection.css";
 
 interface AutoTagSettingsSectionProps {
@@ -226,6 +227,7 @@ export default function AutoTagSettingsSection({
         )}
 
         <p className="auto-tag-note">{copy.manualSafetyNote}</p>
+        <p className="auto-tag-note">{copy.controlledTaxonomyNote}</p>
 
         {lastReport && (
           <div className="auto-tag-feedback is-success" role="status">
@@ -240,6 +242,8 @@ export default function AutoTagSettingsSection({
             {backfillError}
           </div>
         )}
+
+        <TagManagerPanel copy={copy} onToast={onToast} />
       </div>
     </section>
   );

@@ -1,16 +1,24 @@
-//! Low-cost, local-first article auto-tagging engine.
+//! Low-cost, local-first article auto-tagging engine with controlled canonical
+//! taxonomy, synonym disambiguation, semantic deduplication, and tag lifecycle
+//! management.
 //!
 //! Implements a two-stage zero-API-cost tagging funnel with explicit config
 //! hooks for an optional L3 LLM fallback:
 //!
-//! * **L1 (Rules & Metadata, 0ms, $0)**: matches article title, feed title,
-//!   folder name, optional RSS categories, and body excerpt against existing
-//!   user tags and an optional curated bilingual topic lexicon using
-//!   word-boundary-safe ASCII matching and CJK substring matching.
-//! * **L2 (Local Embedding Semantic Matching, ms-level, $0)**: reuses Papr's
-//!   offline `multilingual-e5-small` ONNX or local Ollama embedding vectors in
-//!   `article_embeddings`, scoring cosine similarity against tag prototype
-//!   vectors with configurable threshold and per-article tag cap.
+//! * **Controlled Canonical Taxonomy (Anti-Tag-Explosion)**: auto-tagging can
+//!   ONLY map to tags in the controlled canonical vocabulary (existing user
+//!   tags + optional curated bilingual built-in topics). Noisy raw RSS
+//!   `<category>` values that do not map to a canonical tag or its aliases are
+//!   strictly discarded and never persisted.
+//! * **L1 (Rules, Aliases & Metadata, 0ms, $0)**: matches article title, feed
+//!   title, folder name, normalized RSS categories, and body excerpt against
+//!   canonical tags and their synonym aliases using word-boundary-safe ASCII
+//!   matching and CJK substring matching.
+//! * **L2 (Local Embedding Semantic Matching & Dedup, ms-level, $0)**: reuses
+//!   Papr's offline `multilingual-e5-small` ONNX or local Ollama embedding
+//!   vectors in `article_embeddings`, scoring cosine similarity against
+//!   canonical tag prototype vectors with configurable threshold, per-article
+//!   tag cap, and semantic duplicate suppression (`>= 0.90`).
 //! * **L3 (Optional LLM Fallback, disabled by default)**: reserved policy
 //!   fields (`mode = "hybrid"`, `llm_fallback_enabled`, `llm_daily_limit`) so
 //!   future batched fallback remains strictly opt-in and budget-bounded.
@@ -21,23 +29,39 @@
 
 use crate::db::{self, AutoTagArticleInput};
 use crate::embeddings::{self, EmbeddingManager, EmbeddingSettings};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::Tag;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Persisted JSON key in the SQLite `settings` table.
+/// Persisted JSON key in the SQLite `settings` table for auto-tag settings.
 pub const SETTING_AUTO_TAG: &str = "auto_tag_settings";
+/// Persisted JSON key in the SQLite `settings` table for per-tag synonym aliases.
+pub const SETTING_TAG_ALIASES: &str = "auto_tag_aliases";
 
 /// Default maximum number of tags attached automatically to a single article.
 pub const DEFAULT_MAX_TAGS_PER_ARTICLE: usize = 3;
 /// Default cosine similarity threshold for L2 local embedding matching.
 pub const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.78;
+/// Cosine similarity threshold above which two L2 tag prototypes are treated as
+/// semantic duplicates on the same article.
+pub const SEMANTIC_DEDUP_THRESHOLD: f32 = 0.90;
+/// Cosine similarity threshold above which two existing user tags are flagged
+/// as a likely synonym/duplicate cluster for merge suggestions.
+pub const SEMANTIC_CLUSTER_THRESHOLD: f32 = 0.88;
 /// Default batch size for a single backfill invocation.
 pub const DEFAULT_BACKFILL_LIMIT: usize = 200;
 /// Maximum characters of body text inspected during L1 keyword matching.
 const L1_BODY_EXCERPT_CHARS: usize = 1500;
+
+/// Allowed tag color keys matching Papr's palette (`db::TAG_COLORS`).
+pub const VALID_TAG_COLORS: &[&str] = &[
+    "clay", "amber", "pine", "teal", "indigo", "violet", "rose", "slate",
+];
+
+/// Map from `tag_id` -> deduplicated synonym aliases.
+pub type TagAliasesMap = BTreeMap<i64, Vec<String>>;
 
 /// Operating mode of the auto-tagging funnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -175,6 +199,59 @@ pub struct AutoTagBackfillReport {
     pub embedding_used: bool,
 }
 
+/// Managed canonical tag returned to the Settings Tag Manager UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedTagItem {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub position: i64,
+    pub article_count: i64,
+    pub aliases: Vec<String>,
+}
+
+/// Kind of duplicate or synonym conflict detected when adding/editing a tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagConflictKind {
+    ExactName,
+    AliasMatch,
+    BuiltinSynonym,
+}
+
+/// Warning surfaced when a proposed tag name or alias collides with an existing
+/// canonical tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagConflict {
+    pub kind: TagConflictKind,
+    pub conflicting_tag_id: i64,
+    pub conflicting_tag_name: String,
+    pub matched_term: String,
+}
+
+/// Group of existing user tags detected as likely synonyms or duplicates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagDuplicateCluster {
+    pub suggested_target_id: i64,
+    pub suggested_target_name: String,
+    pub member_tag_ids: Vec<i64>,
+    pub member_tag_names: Vec<String>,
+    pub reason: String,
+}
+
+/// Summary returned after merging source tags into a target canonical tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeTagsResult {
+    pub target: ManagedTagItem,
+    pub merged_count: usize,
+    pub migrated_articles: usize,
+    pub added_aliases: Vec<String>,
+}
+
 /// Curated bilingual topic entry for zero-cost cold-start tagging.
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinTopicSpec {
@@ -201,6 +278,7 @@ pub const BUILTIN_TOPIC_LEXICON: &[BuiltinTopicSpec] = &[
             "machine learning",
             "deep learning",
             "neural network",
+            "artificial intelligence",
             "人工智能",
             "大模型",
             "大语言模型",
@@ -432,7 +510,9 @@ pub const BUILTIN_TOPIC_LEXICON: &[BuiltinTopicSpec] = &[
     BuiltinTopicSpec {
         name: "Web",
         keywords: &[
+            "web",
             "frontend",
+            "front-end",
             "browser",
             "css",
             "html",
@@ -442,11 +522,13 @@ pub const BUILTIN_TOPIC_LEXICON: &[BuiltinTopicSpec] = &[
             "webassembly",
             "http",
             "pwa",
+            "前端",
+            "web前端",
             "前端开发",
             "浏览器",
             "网页性能",
         ],
-        semantic_description: "Web development, browsers, frontend frameworks, CSS, JavaScript, WebAssembly, and web standards. 前端开发、浏览器技术、Web 标准与网页性能。",
+        semantic_description: "Web development, browsers, frontend frameworks, CSS, JavaScript, WebAssembly, and web standards. 前端开发、Web前端、浏览器技术、Web 标准与网页性能。",
     },
 ];
 
@@ -456,6 +538,280 @@ pub struct TagPrototype {
     pub tag_name: String,
     pub existing_tag_id: Option<i64>,
     pub vector: Vec<f32>,
+}
+
+/// Normalize a tag or alias string for case-insensitive lookup.
+fn norm_key(name: &str) -> String {
+    name.trim().trim_start_matches('#').trim().to_lowercase()
+}
+
+/// Clean, deduplicate, and filter a list of synonym aliases for a canonical tag.
+pub fn normalize_alias_list(canonical_name: &str, aliases: &[String]) -> Vec<String> {
+    let canonical_key = norm_key(canonical_name);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in aliases {
+        let trimmed = raw.trim().trim_start_matches('#').trim();
+        let key = norm_key(trimmed);
+        if key.is_empty() || key == canonical_key {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Load persisted per-tag aliases from SQLite `settings`.
+pub fn load_tag_aliases(conn: &Connection) -> TagAliasesMap {
+    let raw = db::get_setting(conn, SETTING_TAG_ALIASES).ok().flatten();
+    let Some(json) = raw else {
+        return TagAliasesMap::new();
+    };
+    // Stored as map from stringified tag_id -> Vec<String> for JSON object compatibility.
+    let parsed: BTreeMap<String, Vec<String>> = serde_json::from_str(&json).unwrap_or_default();
+    let mut out = TagAliasesMap::new();
+    for (k, v) in parsed {
+        if let Ok(id) = k.parse::<i64>() {
+            let cleaned: Vec<String> = v
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                out.insert(id, cleaned);
+            }
+        }
+    }
+    out
+}
+
+/// Persist per-tag aliases into SQLite `settings`.
+pub fn save_tag_aliases(conn: &Connection, aliases: &TagAliasesMap) -> AppResult<()> {
+    let serialized: BTreeMap<String, Vec<String>> = aliases
+        .iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(id, list)| (id.to_string(), list.clone()))
+        .collect();
+    let raw = serde_json::to_string(&serialized).map_err(anyhow::Error::from)?;
+    db::set_setting(conn, SETTING_TAG_ALIASES, &raw)?;
+    Ok(())
+}
+
+/// Return the index into [`BUILTIN_TOPIC_LEXICON`] if `term` matches a built-in
+/// canonical topic name or one of its synonym keywords.
+fn builtin_cluster_index_for_term(term: &str) -> Option<usize> {
+    let key = norm_key(term);
+    if key.is_empty() {
+        return None;
+    }
+    for (idx, spec) in BUILTIN_TOPIC_LEXICON.iter().enumerate() {
+        if norm_key(spec.name) == key || spec.keywords.iter().any(|kw| norm_key(kw) == key) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// One entry in the strictly bounded controlled canonical taxonomy.
+#[derive(Debug, Clone)]
+pub struct CanonicalTagEntry {
+    pub canonical_name: String,
+    pub canonical_key: String,
+    pub existing_tag_id: Option<i64>,
+    /// User-defined aliases (higher confidence than generic built-in keywords).
+    pub user_aliases: Vec<String>,
+    /// Built-in topic keywords inherited when this entry represents or absorbs a
+    /// curated built-in topic.
+    pub builtin_keywords: Vec<String>,
+    pub semantic_description: String,
+}
+
+/// Controlled canonical vocabulary (whitelist) that strictly bounds all
+/// automatic tagging outputs.
+#[derive(Debug, Clone)]
+pub struct CanonicalTaxonomy {
+    pub entries: Vec<CanonicalTagEntry>,
+    /// Exact normalized canonical name / alias -> entry index.
+    alias_to_entry: HashMap<String, usize>,
+}
+
+impl CanonicalTaxonomy {
+    /// Build a strictly bounded canonical taxonomy from existing user tags,
+    /// their configured aliases, and (optionally) non-overlapping built-in
+    /// curated topics.
+    ///
+    /// If a user already owns a tag that belongs to a built-in synonym cluster
+    /// (for example, user created `"人工智能"` or `"前端"`), that user tag
+    /// absorbs the built-in topic's aliases & semantic description so the engine
+    /// never creates a duplicate sibling tag like `"AI"` or `"Web"`.
+    pub fn build(
+        existing_tags: &[Tag],
+        aliases_map: &TagAliasesMap,
+        scope: AutoTagSourceScope,
+    ) -> Self {
+        let mut entries: Vec<CanonicalTagEntry> = Vec::new();
+        let mut alias_to_entry: HashMap<String, usize> = HashMap::new();
+        let mut seen_canonical: HashSet<String> = HashSet::new();
+        let mut absorbed_builtin: HashSet<usize> = HashSet::new();
+
+        for tag in existing_tags {
+            let trimmed = tag.name.trim();
+            let key = norm_key(trimmed);
+            if key.is_empty() || !seen_canonical.insert(key.clone()) {
+                continue;
+            }
+            let raw_aliases = aliases_map.get(&tag.id).cloned().unwrap_or_default();
+            let user_aliases = normalize_alias_list(trimmed, &raw_aliases);
+
+            // Check whether this user tag represents an existing built-in
+            // synonym cluster (by canonical name or any configured alias).
+            let mut matched_builtin = builtin_cluster_index_for_term(trimmed);
+            if matched_builtin.is_none() {
+                for alias in &user_aliases {
+                    if let Some(bidx) = builtin_cluster_index_for_term(alias) {
+                        matched_builtin = Some(bidx);
+                        break;
+                    }
+                }
+            }
+
+            let mut builtin_keywords: Vec<String> = Vec::new();
+            let semantic_description = if let Some(bidx) = matched_builtin {
+                let spec = &BUILTIN_TOPIC_LEXICON[bidx];
+                absorbed_builtin.insert(bidx);
+                // Inherit the built-in topic name + keywords as synonym mappings
+                // when built-in lexicon is enabled, or always inherit canonical
+                // cluster name so `"AI"` and `"人工智能"` unify cleanly.
+                if scope == AutoTagSourceScope::ExistingAndBuiltin {
+                    builtin_keywords.push(spec.name.to_string());
+                    builtin_keywords.extend(spec.keywords.iter().map(|s| (*s).to_string()));
+                }
+                if user_aliases.is_empty() {
+                    format!("{trimmed}: {}", spec.semantic_description)
+                } else {
+                    format!(
+                        "{trimmed} ({}): {}",
+                        user_aliases.join(", "),
+                        spec.semantic_description
+                    )
+                }
+            } else if user_aliases.is_empty() {
+                format!("Topic tag: {trimmed}")
+            } else {
+                format!("Topic tag: {trimmed} ({})", user_aliases.join(", "))
+            };
+
+            let entry_idx = entries.len();
+            alias_to_entry.entry(key.clone()).or_insert(entry_idx);
+            for alias in &user_aliases {
+                alias_to_entry.entry(norm_key(alias)).or_insert(entry_idx);
+            }
+            for kw in &builtin_keywords {
+                alias_to_entry.entry(norm_key(kw)).or_insert(entry_idx);
+            }
+
+            entries.push(CanonicalTagEntry {
+                canonical_name: trimmed.to_string(),
+                canonical_key: key,
+                existing_tag_id: Some(tag.id),
+                user_aliases,
+                builtin_keywords,
+                semantic_description,
+            });
+        }
+
+        if scope == AutoTagSourceScope::ExistingAndBuiltin {
+            for (bidx, spec) in BUILTIN_TOPIC_LEXICON.iter().enumerate() {
+                if absorbed_builtin.contains(&bidx) {
+                    continue;
+                }
+                let key = norm_key(spec.name);
+                if !seen_canonical.insert(key.clone()) {
+                    continue;
+                }
+                let entry_idx = entries.len();
+                let builtin_keywords: Vec<String> =
+                    spec.keywords.iter().map(|s| (*s).to_string()).collect();
+                alias_to_entry.entry(key.clone()).or_insert(entry_idx);
+                for kw in &builtin_keywords {
+                    alias_to_entry.entry(norm_key(kw)).or_insert(entry_idx);
+                }
+                entries.push(CanonicalTagEntry {
+                    canonical_name: spec.name.to_string(),
+                    canonical_key: key,
+                    existing_tag_id: None,
+                    user_aliases: Vec::new(),
+                    builtin_keywords,
+                    semantic_description: format!("{}: {}", spec.name, spec.semantic_description),
+                });
+            }
+        }
+
+        Self {
+            entries,
+            alias_to_entry,
+        }
+    }
+
+    /// Resolve a raw RSS `<category>` or metadata label strictly into a
+    /// canonical taxonomy entry. Returns `None` for any noisy/unknown category
+    /// so it is strictly dropped and never creates an arbitrary tag.
+    pub fn resolve_raw_category(&self, raw_category: &str) -> Option<&CanonicalTagEntry> {
+        let key = norm_key(raw_category);
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.alias_to_entry.get(&key) {
+            return self.entries.get(idx);
+        }
+        // Secondary pass: check if a canonical name or alias appears as a
+        // boundary-safe token inside a compound category label (e.g. "AI / ML",
+        // "前端技术专栏"). Still strictly outputs only a canonical entry.
+        for entry in &self.entries {
+            if contains_keyword_boundary(&key, &entry.canonical_name) {
+                return Some(entry);
+            }
+            if entry
+                .user_aliases
+                .iter()
+                .any(|a| contains_keyword_boundary(&key, a))
+            {
+                return Some(entry);
+            }
+            if entry
+                .builtin_keywords
+                .iter()
+                .any(|kw| contains_keyword_boundary(&key, kw))
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Map existing tag names attached to an article into their canonical keys
+    /// so we never attach a synonym of a tag the article already has.
+    pub fn canonical_keys_for_article_tags(
+        &self,
+        existing_article_tags: &[String],
+    ) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        for name in existing_article_tags {
+            let key = norm_key(name);
+            if key.is_empty() {
+                continue;
+            }
+            keys.insert(key.clone());
+            if let Some(&idx) = self.alias_to_entry.get(&key) {
+                if let Some(entry) = self.entries.get(idx) {
+                    keys.insert(entry.canonical_key.clone());
+                }
+            }
+        }
+        keys
+    }
 }
 
 /// Returns `true` when `needle` appears in `haystack_lower` respecting ASCII
@@ -497,82 +853,55 @@ pub fn contains_keyword_boundary(haystack_lower: &str, needle: &str) -> bool {
     false
 }
 
-/// Normalize a tag name key for case-insensitive deduplication.
-fn norm_key(name: &str) -> String {
-    name.trim().to_lowercase()
-}
-
 /// Build the list of `(tag_name, existing_tag_id, prototype_text)` tuples for
-/// L2 local embedding matching based on `source_scope`.
+/// L2 local embedding matching strictly from the controlled canonical taxonomy.
 pub fn build_prototype_specs(
     existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
     scope: AutoTagSourceScope,
 ) -> Vec<(String, Option<i64>, String)> {
-    let mut specs: Vec<(String, Option<i64>, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    // Map built-in descriptions by normalized name so user tags that match a
-    // curated topic inherit its richer bilingual semantic description.
-    let builtin_by_key: HashMap<String, &BuiltinTopicSpec> = BUILTIN_TOPIC_LEXICON
-        .iter()
-        .map(|b| (norm_key(b.name), b))
-        .collect();
-
-    for tag in existing_tags {
-        let key = norm_key(&tag.name);
-        if key.is_empty() || !seen.insert(key.clone()) {
-            continue;
-        }
-        let desc = if let Some(spec) = builtin_by_key.get(&key) {
-            format!("{}: {}", tag.name.trim(), spec.semantic_description)
-        } else {
-            format!("Topic tag: {}", tag.name.trim())
-        };
-        specs.push((tag.name.trim().to_string(), Some(tag.id), desc));
-    }
-
-    if scope == AutoTagSourceScope::ExistingAndBuiltin {
-        for spec in BUILTIN_TOPIC_LEXICON {
-            let key = norm_key(spec.name);
-            if seen.insert(key) {
-                specs.push((
-                    spec.name.to_string(),
-                    None,
-                    format!("{}: {}", spec.name, spec.semantic_description),
-                ));
-            }
-        }
-    }
-
-    specs
+    let taxonomy = CanonicalTaxonomy::build(existing_tags, aliases_map, scope);
+    taxonomy
+        .entries
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.canonical_name,
+                entry.existing_tag_id,
+                entry.semantic_description,
+            )
+        })
+        .collect()
 }
 
-/// L1 deterministic rule & metadata matcher ($0, <1ms).
+/// L1 deterministic controlled-vocabulary rule, alias & metadata matcher
+/// ($0, <1ms).
 ///
-/// Scores matches across title, feed/folder metadata, optional RSS categories,
-/// and a bounded body excerpt. Never proposes tags already attached to the
-/// article.
+/// Strictly outputs ONLY canonical tags from [`CanonicalTaxonomy`]. Noisy RSS
+/// `<category>` values that do not map to a canonical tag or its aliases are
+/// discarded and never persisted.
 pub fn match_l1_rules(
     article: &AutoTagArticleInput,
     existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
     settings: &AutoTagSettings,
 ) -> Vec<AutoTagCandidate> {
     if settings.mode == AutoTagMode::Off {
         return Vec::new();
     }
 
-    let existing_on_article: HashSet<String> = article
-        .existing_tag_names
-        .iter()
-        .map(|s| norm_key(s))
-        .collect();
+    let taxonomy = CanonicalTaxonomy::build(existing_tags, aliases_map, settings.source_scope);
+    if taxonomy.entries.is_empty() {
+        return Vec::new();
+    }
+
+    let existing_on_article = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
 
     let title_lower = article.title.to_lowercase();
     let meta_lower = format!(
-        "{} {} {}",
+        "{} {}",
         article.feed_title,
-        article.folder_name.as_deref().unwrap_or(""),
-        article.categories.join(" ")
+        article.folder_name.as_deref().unwrap_or("")
     )
     .to_lowercase();
     let body_excerpt: String = article
@@ -584,20 +913,18 @@ pub fn match_l1_rules(
 
     let mut best_by_key: HashMap<String, AutoTagCandidate> = HashMap::new();
 
-    // Helper to record a candidate keeping the highest score per normalized tag.
-    let mut record = |name: String, existing_id: Option<i64>, score: f32, reason: String| {
-        let key = norm_key(&name);
-        if key.is_empty() || existing_on_article.contains(&key) {
+    let mut record = |entry: &CanonicalTagEntry, score: f32, reason: String| {
+        if existing_on_article.contains(&entry.canonical_key) {
             return;
         }
-        match best_by_key.get(&key) {
+        match best_by_key.get(&entry.canonical_key) {
             Some(prev) if prev.score >= score => {}
             _ => {
                 best_by_key.insert(
-                    key,
+                    entry.canonical_key.clone(),
                     AutoTagCandidate {
-                        tag_name: name,
-                        existing_tag_id: existing_id,
+                        tag_name: entry.canonical_name.clone(),
+                        existing_tag_id: entry.existing_tag_id,
                         layer: TagMatchLayer::L1Rules,
                         score,
                         reason,
@@ -607,85 +934,58 @@ pub fn match_l1_rules(
         }
     };
 
-    // 1. Match user's existing tags first (preserves personal vocabulary).
-    let mut existing_id_by_key: HashMap<String, (i64, String)> = HashMap::new();
-    for tag in existing_tags {
-        let trimmed = tag.name.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let key = norm_key(trimmed);
-        existing_id_by_key.insert(key.clone(), (tag.id, trimmed.to_string()));
-
-        // Exact RSS category or folder name match is the highest-confidence L1 signal.
-        let exact_category_or_folder = article.categories.iter().any(|c| norm_key(c) == key)
-            || article
-                .folder_name
-                .as_deref()
-                .is_some_and(|f| norm_key(f) == key);
-        if exact_category_or_folder {
+    // 1. Strictly normalize RSS <category> values through the controlled
+    //    canonical taxonomy. Unmatched noisy categories are dropped.
+    for raw_cat in &article.categories {
+        if let Some(entry) = taxonomy.resolve_raw_category(raw_cat) {
             record(
-                trimmed.to_string(),
-                Some(tag.id),
+                entry,
                 0.98,
-                "metadata:category_or_folder".to_string(),
-            );
-            continue;
-        }
-
-        if contains_keyword_boundary(&title_lower, trimmed) {
-            record(
-                trimmed.to_string(),
-                Some(tag.id),
-                0.95,
-                format!("title:{trimmed}"),
-            );
-        } else if contains_keyword_boundary(&meta_lower, trimmed) {
-            record(
-                trimmed.to_string(),
-                Some(tag.id),
-                0.90,
-                format!("feed_meta:{trimmed}"),
-            );
-        } else if contains_keyword_boundary(&body_excerpt, trimmed) {
-            record(
-                trimmed.to_string(),
-                Some(tag.id),
-                0.82,
-                format!("body:{trimmed}"),
+                format!("category_canonical:{}", raw_cat.trim()),
             );
         }
     }
 
-    // 2. Match curated bilingual built-in topic lexicon when enabled.
-    if settings.source_scope == AutoTagSourceScope::ExistingAndBuiltin {
-        for spec in BUILTIN_TOPIC_LEXICON {
-            let key = norm_key(spec.name);
-            let (tag_id, canonical_name) = existing_id_by_key
-                .get(&key)
-                .map(|(id, name)| (Some(*id), name.clone()))
-                .unwrap_or_else(|| (None, spec.name.to_string()));
-
-            let mut best_hit: Option<(f32, String)> = None;
-            for kw in spec.keywords {
-                let hit = if contains_keyword_boundary(&title_lower, kw) {
-                    Some((0.94_f32, format!("lexicon_title:{kw}")))
-                } else if contains_keyword_boundary(&meta_lower, kw) {
-                    Some((0.88_f32, format!("lexicon_meta:{kw}")))
-                } else if contains_keyword_boundary(&body_excerpt, kw) {
-                    Some((0.80_f32, format!("lexicon_body:{kw}")))
-                } else {
-                    None
-                };
-                if let Some((score, reason)) = hit {
-                    if best_hit.as_ref().is_none_or(|(prev, _)| score > *prev) {
-                        best_hit = Some((score, reason));
-                    }
+    // 2. Match folder name, title, feed metadata, and body excerpt against
+    //    each canonical tag's display name, user aliases, and inherited
+    //    built-in keywords.
+    for entry in &taxonomy.entries {
+        if let Some(folder) = article.folder_name.as_deref() {
+            if let Some(resolved) = taxonomy.resolve_raw_category(folder) {
+                if resolved.canonical_key == entry.canonical_key {
+                    record(entry, 0.97, format!("folder_canonical:{}", folder.trim()));
                 }
             }
+        }
 
-            if let Some((score, reason)) = best_hit {
-                record(canonical_name, tag_id, score, reason);
+        // Canonical display name
+        if contains_keyword_boundary(&title_lower, &entry.canonical_name) {
+            record(entry, 0.95, format!("title:{}", entry.canonical_name));
+        } else if contains_keyword_boundary(&meta_lower, &entry.canonical_name) {
+            record(entry, 0.90, format!("feed_meta:{}", entry.canonical_name));
+        } else if contains_keyword_boundary(&body_excerpt, &entry.canonical_name) {
+            record(entry, 0.82, format!("body:{}", entry.canonical_name));
+        }
+
+        // User-configured synonym aliases
+        for alias in &entry.user_aliases {
+            if contains_keyword_boundary(&title_lower, alias) {
+                record(entry, 0.95, format!("alias_title:{alias}"));
+            } else if contains_keyword_boundary(&meta_lower, alias) {
+                record(entry, 0.90, format!("alias_meta:{alias}"));
+            } else if contains_keyword_boundary(&body_excerpt, alias) {
+                record(entry, 0.82, format!("alias_body:{alias}"));
+            }
+        }
+
+        // Curated built-in synonym keywords (when built-in scope is active)
+        for kw in &entry.builtin_keywords {
+            if contains_keyword_boundary(&title_lower, kw) {
+                record(entry, 0.94, format!("lexicon_title:{kw}"));
+            } else if contains_keyword_boundary(&meta_lower, kw) {
+                record(entry, 0.88, format!("lexicon_meta:{kw}"));
+            } else if contains_keyword_boundary(&body_excerpt, kw) {
+                record(entry, 0.80, format!("lexicon_body:{kw}"));
             }
         }
     }
@@ -700,12 +1000,14 @@ pub fn match_l1_rules(
     candidates
 }
 
-/// L2 local embedding cosine-similarity matcher ($0 API cost).
+/// L2 local embedding cosine-similarity matcher with semantic deduplication
+/// ($0 API cost).
 ///
-/// Ranks tag prototypes against the normalized article vector using
-/// [`embeddings::dot_product`], filters by `settings.similarity_threshold`,
-/// excludes tags already present on the article or already selected by L1, and
-/// returns up to `remaining_slots` candidates.
+/// Ranks canonical tag prototypes against the normalized article vector using
+/// [`embeddings::dot_product`], filters by `similarity_threshold`, excludes
+/// tags already present on the article or selected by L1, and suppresses any
+/// candidate prototype whose cosine similarity to an already-selected prototype
+/// is `>= SEMANTIC_DEDUP_THRESHOLD` (`0.90`).
 pub fn match_l2_embeddings(
     article_vector: &[f32],
     prototypes: &[TagPrototype],
@@ -721,7 +1023,18 @@ pub fn match_l2_embeddings(
     let mut normalized_article = article_vector.to_vec();
     embeddings::l2_normalize(&mut normalized_article);
 
-    let mut scored: Vec<AutoTagCandidate> = Vec::new();
+    // Collect vectors of prototypes that are already excluded (existing article
+    // tags or L1 selections) so L2 won't attach a near-synonym alongside them.
+    let mut accepted_vectors: Vec<Vec<f32>> = prototypes
+        .iter()
+        .filter(|p| {
+            p.vector.len() == normalized_article.len()
+                && exclude_keys.contains(&norm_key(&p.tag_name))
+        })
+        .map(|p| p.vector.clone())
+        .collect();
+
+    let mut scored: Vec<(AutoTagCandidate, &Vec<f32>)> = Vec::new();
     for proto in prototypes {
         if proto.vector.len() != normalized_article.len() {
             continue;
@@ -732,29 +1045,48 @@ pub fn match_l2_embeddings(
         }
         let sim = embeddings::dot_product(&normalized_article, &proto.vector);
         if sim >= similarity_threshold {
-            scored.push(AutoTagCandidate {
-                tag_name: proto.tag_name.clone(),
-                existing_tag_id: proto.existing_tag_id,
-                layer: TagMatchLayer::L2Embedding,
-                score: sim,
-                reason: format!("cosine:{sim:.3}"),
-            });
+            scored.push((
+                AutoTagCandidate {
+                    tag_name: proto.tag_name.clone(),
+                    existing_tag_id: proto.existing_tag_id,
+                    layer: TagMatchLayer::L2Embedding,
+                    score: sim,
+                    reason: format!("cosine:{sim:.3}"),
+                },
+                &proto.vector,
+            ));
         }
     }
 
-    scored.sort_by(|a, b| {
+    scored.sort_by(|(a, _), (b, _)| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.tag_name.to_lowercase().cmp(&b.tag_name.to_lowercase()))
     });
-    scored.truncate(remaining_slots);
-    scored
+
+    let mut out: Vec<AutoTagCandidate> = Vec::new();
+    for (candidate, vec) in scored {
+        if out.len() >= remaining_slots {
+            break;
+        }
+        let is_semantic_dup = accepted_vectors
+            .iter()
+            .any(|v| embeddings::dot_product(v, vec) >= SEMANTIC_DEDUP_THRESHOLD);
+        if is_semantic_dup {
+            continue;
+        }
+        accepted_vectors.push(vec.clone());
+        out.push(candidate);
+    }
+
+    out
 }
 
 /// Evaluate L1 + L2 auto-tag candidates for one article without mutating DB.
 pub fn evaluate_article_auto_tags(
     article: &AutoTagArticleInput,
     existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
     settings: &AutoTagSettings,
     article_vector: Option<&[f32]>,
     prototypes: &[TagPrototype],
@@ -769,15 +1101,13 @@ pub fn evaluate_article_auto_tags(
         };
     }
 
-    let mut selected = match_l1_rules(article, existing_tags, &settings);
+    let mut selected = match_l1_rules(article, existing_tags, aliases_map, &settings);
 
     if settings.uses_embeddings() && selected.len() < settings.max_tags_per_article {
         if let Some(vec) = article_vector {
-            let mut exclude: HashSet<String> = article
-                .existing_tag_names
-                .iter()
-                .map(|s| norm_key(s))
-                .collect();
+            let taxonomy =
+                CanonicalTaxonomy::build(existing_tags, aliases_map, settings.source_scope);
+            let mut exclude = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
             for c in &selected {
                 exclude.insert(norm_key(&c.tag_name));
             }
@@ -852,6 +1182,7 @@ pub fn run_backfill_on_inputs(
     }
 
     let mut existing_tags = db::list_tags(conn)?;
+    let aliases_map = load_tag_aliases(conn);
 
     for article in articles {
         report.processed += 1;
@@ -861,7 +1192,14 @@ pub fn run_backfill_on_inputs(
         }
 
         let vec = article_vectors.get(&article.id).map(Vec::as_slice);
-        let eval = evaluate_article_auto_tags(article, &existing_tags, &settings, vec, prototypes);
+        let eval = evaluate_article_auto_tags(
+            article,
+            &existing_tags,
+            &aliases_map,
+            &settings,
+            vec,
+            prototypes,
+        );
         if eval.applied_tags.is_empty() {
             report.skipped += 1;
             continue;
@@ -877,8 +1215,8 @@ pub fn run_backfill_on_inputs(
                     TagMatchLayer::L2Embedding => report.l2_hits += 1,
                 }
             }
-            // Refresh existing_tags if a new built-in tag was materialized so
-            // subsequent articles reuse its tag id immediately.
+            // Refresh existing_tags if a new built-in canonical tag was
+            // materialized so subsequent articles reuse its tag id immediately.
             if eval
                 .applied_tags
                 .iter()
@@ -901,12 +1239,13 @@ pub async fn build_tag_prototypes(
     embeddings_mgr: &EmbeddingManager,
     emb_settings: &EmbeddingSettings,
     existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
     scope: AutoTagSourceScope,
 ) -> Vec<TagPrototype> {
     if emb_settings.engine == "disabled" {
         return Vec::new();
     }
-    let specs = build_prototype_specs(existing_tags, scope);
+    let specs = build_prototype_specs(existing_tags, aliases_map, scope);
     if specs.is_empty() {
         return Vec::new();
     }
@@ -935,6 +1274,428 @@ pub async fn build_tag_prototypes(
             })
         })
         .collect()
+}
+
+/// Detect exact-name, alias, or built-in synonym conflicts for a proposed tag
+/// name and alias list against existing user tags.
+pub fn detect_tag_conflicts(
+    existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
+    candidate_name: &str,
+    candidate_aliases: &[String],
+    exclude_tag_id: Option<i64>,
+) -> Vec<TagConflict> {
+    let name_key = norm_key(candidate_name);
+    let cleaned_aliases = normalize_alias_list(candidate_name, candidate_aliases);
+    let candidate_terms: Vec<(String, String)> =
+        std::iter::once((candidate_name.trim().to_string(), name_key.clone()))
+            .chain(cleaned_aliases.iter().map(|a| (a.clone(), norm_key(a))))
+            .filter(|(_, k)| !k.is_empty())
+            .collect();
+
+    if candidate_terms.is_empty() {
+        return Vec::new();
+    }
+
+    let candidate_builtin_clusters: HashSet<usize> = candidate_terms
+        .iter()
+        .filter_map(|(_, k)| builtin_cluster_index_for_term(k))
+        .collect();
+
+    let mut conflicts: Vec<TagConflict> = Vec::new();
+    let mut seen_tag_ids: HashSet<i64> = HashSet::new();
+
+    for tag in existing_tags {
+        if exclude_tag_id == Some(tag.id) {
+            continue;
+        }
+        let tag_key = norm_key(&tag.name);
+        let tag_aliases = aliases_map.get(&tag.id).cloned().unwrap_or_default();
+        let tag_alias_keys: HashSet<String> = tag_aliases.iter().map(|a| norm_key(a)).collect();
+
+        // 1. Exact canonical name collision
+        if !name_key.is_empty() && tag_key == name_key {
+            if seen_tag_ids.insert(tag.id) {
+                conflicts.push(TagConflict {
+                    kind: TagConflictKind::ExactName,
+                    conflicting_tag_id: tag.id,
+                    conflicting_tag_name: tag.name.clone(),
+                    matched_term: candidate_name.trim().to_string(),
+                });
+            }
+            continue;
+        }
+
+        // 2. Alias collision (proposed name matches existing alias, or proposed
+        //    alias matches existing name/alias)
+        let mut alias_hit: Option<String> = None;
+        for (raw_term, term_key) in &candidate_terms {
+            if term_key == &tag_key || tag_alias_keys.contains(term_key) {
+                alias_hit = Some(raw_term.clone());
+                break;
+            }
+        }
+        if let Some(matched_term) = alias_hit {
+            if seen_tag_ids.insert(tag.id) {
+                conflicts.push(TagConflict {
+                    kind: TagConflictKind::AliasMatch,
+                    conflicting_tag_id: tag.id,
+                    conflicting_tag_name: tag.name.clone(),
+                    matched_term,
+                });
+            }
+            continue;
+        }
+
+        // 3. Built-in bilingual synonym cluster collision (e.g. "AI" vs "人工智能")
+        let mut tag_clusters: HashSet<usize> = HashSet::new();
+        if let Some(idx) = builtin_cluster_index_for_term(&tag.name) {
+            tag_clusters.insert(idx);
+        }
+        for alias in &tag_aliases {
+            if let Some(idx) = builtin_cluster_index_for_term(alias) {
+                tag_clusters.insert(idx);
+            }
+        }
+        if let Some(&shared_idx) = candidate_builtin_clusters
+            .iter()
+            .find(|idx| tag_clusters.contains(idx))
+        {
+            if seen_tag_ids.insert(tag.id) {
+                conflicts.push(TagConflict {
+                    kind: TagConflictKind::BuiltinSynonym,
+                    conflicting_tag_id: tag.id,
+                    conflicting_tag_name: tag.name.clone(),
+                    matched_term: BUILTIN_TOPIC_LEXICON[shared_idx].name.to_string(),
+                });
+            }
+        }
+    }
+
+    conflicts
+}
+
+/// Find groups of existing user tags that appear to be synonyms or semantic
+/// duplicates based on alias overlap, shared built-in synonym clusters, and
+/// optional local embedding cosine similarity (`>= SEMANTIC_CLUSTER_THRESHOLD`).
+pub fn find_duplicate_tag_clusters(
+    existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
+    tag_vectors: Option<&HashMap<i64, Vec<f32>>>,
+) -> Vec<TagDuplicateCluster> {
+    let n = existing_tags.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let union = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    };
+
+    let mut pair_reason: HashMap<(usize, usize), String> = HashMap::new();
+
+    // Precompute term sets and built-in cluster memberships for each tag.
+    let term_sets: Vec<HashSet<String>> = existing_tags
+        .iter()
+        .map(|t| {
+            let mut s = HashSet::new();
+            let k = norm_key(&t.name);
+            if !k.is_empty() {
+                s.insert(k);
+            }
+            if let Some(aliases) = aliases_map.get(&t.id) {
+                for a in aliases {
+                    let ak = norm_key(a);
+                    if !ak.is_empty() {
+                        s.insert(ak);
+                    }
+                }
+            }
+            s
+        })
+        .collect();
+
+    let builtin_sets: Vec<HashSet<usize>> = term_sets
+        .iter()
+        .map(|terms| {
+            terms
+                .iter()
+                .filter_map(|t| builtin_cluster_index_for_term(t))
+                .collect()
+        })
+        .collect();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if !term_sets[i].is_disjoint(&term_sets[j]) {
+                union(&mut parent, i, j);
+                pair_reason.insert((i, j), "alias_overlap".to_string());
+                continue;
+            }
+            if !builtin_sets[i].is_disjoint(&builtin_sets[j]) {
+                union(&mut parent, i, j);
+                pair_reason.insert((i, j), "synonym_cluster".to_string());
+                continue;
+            }
+            if let Some(vecs) = tag_vectors {
+                if let (Some(vi), Some(vj)) = (
+                    vecs.get(&existing_tags[i].id),
+                    vecs.get(&existing_tags[j].id),
+                ) {
+                    if vi.len() == vj.len() && !vi.is_empty() {
+                        let sim = embeddings::dot_product(vi, vj);
+                        if sim >= SEMANTIC_CLUSTER_THRESHOLD {
+                            union(&mut parent, i, j);
+                            pair_reason.insert((i, j), format!("semantic:{sim:.2}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let root = find(&mut parent, i);
+        groups.entry(root).or_default().push(i);
+    }
+
+    let mut clusters: Vec<TagDuplicateCluster> = Vec::new();
+    for indices in groups.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        // Choose suggested canonical target: most linked articles, then lowest
+        // display position, then lowest id.
+        let best_idx = *indices
+            .iter()
+            .max_by(|&&a, &&b| {
+                let ta = &existing_tags[a];
+                let tb = &existing_tags[b];
+                ta.article_count
+                    .cmp(&tb.article_count)
+                    .then_with(|| tb.position.cmp(&ta.position))
+                    .then_with(|| tb.id.cmp(&ta.id))
+            })
+            .expect("cluster has >= 2 members");
+
+        let pair_reason_ref = &pair_reason;
+        let reason = indices
+            .iter()
+            .flat_map(|&a| {
+                indices
+                    .iter()
+                    .filter(move |&&b| a < b)
+                    .filter_map(move |&b| pair_reason_ref.get(&(a, b)).cloned())
+            })
+            .next()
+            .unwrap_or_else(|| "synonym_cluster".to_string());
+
+        let target = &existing_tags[best_idx];
+        clusters.push(TagDuplicateCluster {
+            suggested_target_id: target.id,
+            suggested_target_name: target.name.clone(),
+            member_tag_ids: indices.iter().map(|&idx| existing_tags[idx].id).collect(),
+            member_tag_names: indices
+                .iter()
+                .map(|&idx| existing_tags[idx].name.clone())
+                .collect(),
+            reason,
+        });
+    }
+
+    clusters
+}
+
+/// List all user tags enriched with their configured synonym aliases.
+pub fn list_managed_tags(conn: &Connection) -> AppResult<Vec<ManagedTagItem>> {
+    let tags = db::list_tags(conn)?;
+    let aliases_map = load_tag_aliases(conn);
+    Ok(tags
+        .into_iter()
+        .map(|t| {
+            let aliases = aliases_map
+                .get(&t.id)
+                .map(|list| normalize_alias_list(&t.name, list))
+                .unwrap_or_default();
+            ManagedTagItem {
+                id: t.id,
+                name: t.name,
+                color: t.color,
+                position: t.position,
+                article_count: t.article_count,
+                aliases,
+            }
+        })
+        .collect())
+}
+
+/// Create a new canonical tag with optional color and synonym aliases.
+/// Rejects empty names and case-insensitive duplicates (`tagNameExists`).
+pub fn create_managed_tag(
+    conn: &Connection,
+    name: &str,
+    color: Option<&str>,
+    aliases: &[String],
+) -> AppResult<ManagedTagItem> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::code("tagNameEmpty"));
+    }
+
+    let existing = db::list_tags(conn)?;
+    if existing
+        .iter()
+        .any(|t| norm_key(&t.name) == norm_key(trimmed))
+    {
+        return Err(AppError::code("tagNameExists"));
+    }
+
+    let id = db::create_tag(conn, trimmed)?;
+    if let Some(c) = color.filter(|c| VALID_TAG_COLORS.contains(c)) {
+        db::set_tag_color(conn, id, c)?;
+    }
+
+    let cleaned_aliases = normalize_alias_list(trimmed, aliases);
+    if !cleaned_aliases.is_empty() {
+        let mut map = load_tag_aliases(conn);
+        map.insert(id, cleaned_aliases);
+        save_tag_aliases(conn, &map)?;
+    }
+
+    list_managed_tags(conn)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AppError::code("tagNotFound"))
+}
+
+/// Update an existing canonical tag's display name, color, and synonym aliases.
+/// Linked articles automatically reflect the updated name & color via `tag_id`.
+pub fn update_managed_tag(
+    conn: &Connection,
+    id: i64,
+    name: &str,
+    color: Option<&str>,
+    aliases: &[String],
+) -> AppResult<ManagedTagItem> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::code("tagNameEmpty"));
+    }
+
+    db::rename_tag(conn, id, trimmed)?;
+    if let Some(c) = color.filter(|c| VALID_TAG_COLORS.contains(c)) {
+        db::set_tag_color(conn, id, c)?;
+    }
+
+    let cleaned_aliases = normalize_alias_list(trimmed, aliases);
+    let mut map = load_tag_aliases(conn);
+    if cleaned_aliases.is_empty() {
+        map.remove(&id);
+    } else {
+        map.insert(id, cleaned_aliases);
+    }
+    save_tag_aliases(conn, &map)?;
+
+    list_managed_tags(conn)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AppError::code("tagNotFound"))
+}
+
+/// Delete a canonical tag, cascading its `article_tags` links and removing its
+/// persisted alias entry.
+pub fn delete_managed_tag(conn: &Connection, id: i64) -> AppResult<()> {
+    db::delete_tag(conn, id)?;
+    let mut map = load_tag_aliases(conn);
+    if map.remove(&id).is_some() {
+        save_tag_aliases(conn, &map)?;
+    }
+    Ok(())
+}
+
+/// Merge one or more duplicate/synonym source tags into `target_id`.
+///
+/// Atomically migrates all article associations into `target_id`, deletes the
+/// source tags, and preserves every merged source tag's display name and
+/// aliases inside `target_id`'s deduplicated alias list so future auto-tagging
+/// maps them straight to the canonical target instead of recreating duplicates.
+pub fn merge_managed_tags(
+    conn: &Connection,
+    target_id: i64,
+    source_ids: &[i64],
+) -> AppResult<MergeTagsResult> {
+    let before_tags = db::list_tags(conn)?;
+    let target_tag = before_tags
+        .iter()
+        .find(|t| t.id == target_id)
+        .cloned()
+        .ok_or_else(|| AppError::code("tagNotFound"))?;
+
+    let mut aliases_map = load_tag_aliases(conn);
+    let db_res = db::merge_tags(conn, target_id, source_ids)?;
+
+    let mut combined_aliases = aliases_map.get(&target_id).cloned().unwrap_or_default();
+    let existing_keys: HashSet<String> = combined_aliases
+        .iter()
+        .map(|a| norm_key(a))
+        .chain(std::iter::once(norm_key(&target_tag.name)))
+        .collect();
+
+    let mut newly_added_aliases: Vec<String> = Vec::new();
+    let mut candidate_new: Vec<String> = Vec::new();
+
+    for source_name in &db_res.merged_source_names {
+        candidate_new.push(source_name.clone());
+    }
+    for &sid in &db_res.merged_source_ids {
+        if let Some(src_aliases) = aliases_map.remove(&sid) {
+            candidate_new.extend(src_aliases);
+        }
+    }
+
+    for term in candidate_new {
+        let key = norm_key(&term);
+        if !key.is_empty()
+            && !existing_keys.contains(&key)
+            && !newly_added_aliases.iter().any(|a| norm_key(a) == key)
+        {
+            newly_added_aliases.push(term.trim().to_string());
+        }
+    }
+
+    combined_aliases.extend(newly_added_aliases.clone());
+    let final_aliases = normalize_alias_list(&target_tag.name, &combined_aliases);
+    if final_aliases.is_empty() {
+        aliases_map.remove(&target_id);
+    } else {
+        aliases_map.insert(target_id, final_aliases);
+    }
+    save_tag_aliases(conn, &aliases_map)?;
+
+    let updated_target = list_managed_tags(conn)?
+        .into_iter()
+        .find(|t| t.id == target_id)
+        .ok_or_else(|| AppError::code("tagNotFound"))?;
+
+    Ok(MergeTagsResult {
+        target: updated_target,
+        merged_count: db_res.merged_source_ids.len(),
+        migrated_articles: db_res.migrated_article_links,
+        added_aliases: newly_added_aliases,
+    })
 }
 
 #[cfg(test)]
@@ -1010,6 +1771,7 @@ mod tests {
             position: 0,
             article_count: 1,
         }];
+        let aliases = TagAliasesMap::new();
         let settings = AutoTagSettings {
             enabled: true,
             mode: AutoTagMode::RulesOnly,
@@ -1023,7 +1785,7 @@ mod tests {
             "Building a local LLM agent in Rust",
             "An open source engineering deep dive into compiler performance.",
         );
-        let hits = match_l1_rules(&en_article, &existing, &settings);
+        let hits = match_l1_rules(&en_article, &existing, &aliases, &settings);
         let names: Vec<&str> = hits.iter().map(|c| c.tag_name.as_str()).collect();
         assert!(
             names.contains(&"Rust"),
@@ -1037,7 +1799,7 @@ mod tests {
             "大模型漏洞分析与网络安全防护指南",
             "本文介绍最新的开源安全工具与加密实践。",
         );
-        let zh_hits = match_l1_rules(&zh_article, &existing, &settings);
+        let zh_hits = match_l1_rules(&zh_article, &existing, &aliases, &settings);
         let zh_names: Vec<&str> = zh_hits.iter().map(|c| c.tag_name.as_str()).collect();
         assert!(
             zh_names.contains(&"AI"),
@@ -1050,6 +1812,100 @@ mod tests {
     }
 
     #[test]
+    fn controlled_taxonomy_normalizes_rss_categories_and_drops_noise() {
+        let existing = vec![
+            Tag {
+                id: 1,
+                name: "AI".to_string(),
+                color: "clay".to_string(),
+                position: 0,
+                article_count: 3,
+            },
+            Tag {
+                id: 2,
+                name: "前端".to_string(),
+                color: "teal".to_string(),
+                position: 1,
+                article_count: 2,
+            },
+        ];
+        let mut aliases = TagAliasesMap::new();
+        aliases.insert(
+            1,
+            vec![
+                "人工智能".to_string(),
+                "LLM".to_string(),
+                "大模型".to_string(),
+            ],
+        );
+        aliases.insert(2, vec!["Frontend".to_string(), "Web前端".to_string()]);
+
+        let settings = AutoTagSettings {
+            enabled: true,
+            mode: AutoTagMode::RulesOnly,
+            source_scope: AutoTagSourceScope::ExistingAndBuiltin,
+            max_tags_per_article: 5,
+            ..Default::default()
+        };
+
+        let mut article = sample_article(10, "Weekly digest", "Short summary without keywords.");
+        article.categories = vec![
+            "大模型".to_string(),
+            "Web前端".to_string(),
+            "random-blog-2026-misc".to_string(),
+            "周末随笔杂谈".to_string(),
+            "uncategorized".to_string(),
+        ];
+
+        let hits = match_l1_rules(&article, &existing, &aliases, &settings);
+        let names: Vec<&str> = hits.iter().map(|c| c.tag_name.as_str()).collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "noisy categories must be dropped: {names:?}"
+        );
+        assert!(names.contains(&"AI"));
+        assert!(names.contains(&"前端"));
+        // Built-in "Web" must be absorbed by user's "前端" tag, not duplicated!
+        assert!(!names.contains(&"Web"));
+    }
+
+    #[test]
+    fn user_synonym_tag_absorbs_builtin_cluster_preventing_double_tagging() {
+        let existing = vec![Tag {
+            id: 5,
+            name: "人工智能".to_string(),
+            color: "indigo".to_string(),
+            position: 0,
+            article_count: 4,
+        }];
+        let aliases = TagAliasesMap::new();
+        let settings = AutoTagSettings {
+            enabled: true,
+            mode: AutoTagMode::RulesOnly,
+            source_scope: AutoTagSourceScope::ExistingAndBuiltin,
+            max_tags_per_article: 3,
+            ..Default::default()
+        };
+
+        let article = sample_article(
+            1,
+            "New LLM agent architecture and AI reasoning",
+            "Transformer benchmarks.",
+        );
+        let hits = match_l1_rules(&article, &existing, &aliases, &settings);
+        let names: Vec<&str> = hits.iter().map(|c| c.tag_name.as_str()).collect();
+        assert!(
+            names.contains(&"人工智能"),
+            "must map to user's canonical tag 人工智能: {names:?}"
+        );
+        assert!(
+            !names.contains(&"AI"),
+            "must NOT create duplicate sibling built-in tag AI: {names:?}"
+        );
+    }
+
+    #[test]
     fn l1_respects_existing_only_scope() {
         let existing = vec![Tag {
             id: 1,
@@ -1058,6 +1914,7 @@ mod tests {
             position: 0,
             article_count: 0,
         }];
+        let aliases = TagAliasesMap::new();
         let settings = AutoTagSettings {
             enabled: true,
             mode: AutoTagMode::RulesOnly,
@@ -1070,7 +1927,7 @@ mod tests {
             "Zero-day vulnerability in browser",
             "Cybersecurity advisory with CVE details.",
         );
-        let hits = match_l1_rules(&article, &existing, &settings);
+        let hits = match_l1_rules(&article, &existing, &aliases, &settings);
         assert!(
             hits.is_empty(),
             "existing_only must not emit built-in tags: {hits:?}"
@@ -1078,17 +1935,24 @@ mod tests {
     }
 
     #[test]
-    fn l2_ranks_by_cosine_similarity_and_filters_by_threshold() {
+    fn l2_ranks_by_cosine_similarity_and_deduplicates_semantic_synonyms() {
         let prototypes = vec![
             TagPrototype {
                 tag_name: "AI".to_string(),
                 existing_tag_id: Some(1),
-                vector: unit_vec(&[0.95, 0.30, 0.0, 0.0]),
+                vector: unit_vec(&[0.95, 0.31, 0.0, 0.0]),
             },
+            // Near-identical semantic vector to AI (cosine > 0.99) — must be suppressed!
+            TagPrototype {
+                tag_name: "Machine Intelligence".to_string(),
+                existing_tag_id: Some(2),
+                vector: unit_vec(&[0.98, 0.20, 0.0, 0.0]),
+            },
+            // Distinct topic vector that still passes similarity threshold
             TagPrototype {
                 tag_name: "Research".to_string(),
                 existing_tag_id: None,
-                vector: unit_vec(&[0.85, 0.50, 0.0, 0.0]),
+                vector: unit_vec(&[0.65, 0.75, 0.0, 0.0]),
             },
             TagPrototype {
                 tag_name: "Finance".to_string(),
@@ -1096,15 +1960,146 @@ mod tests {
                 vector: unit_vec(&[0.0, 0.0, 1.0, 0.0]),
             },
         ];
-        let article_vec = unit_vec(&[1.0, 0.25, 0.0, 0.0]);
-        let hits = match_l2_embeddings(&article_vec, &prototypes, &HashSet::new(), 0.80, 2);
+        let article_vec = unit_vec(&[0.92, 0.39, 0.0, 0.0]);
+        let hits = match_l2_embeddings(&article_vec, &prototypes, &HashSet::new(), 0.80, 3);
 
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].tag_name, "AI");
+        let names: Vec<&str> = hits.iter().map(|h| h.tag_name.as_str()).collect();
+        assert_eq!(names, vec!["AI", "Research"]);
         assert_eq!(hits[0].layer, TagMatchLayer::L2Embedding);
-        assert_eq!(hits[1].tag_name, "Research");
         assert!(hits[0].score > hits[1].score);
         assert!(hits.iter().all(|h| h.score >= 0.80));
+    }
+
+    #[test]
+    fn conflict_and_duplicate_cluster_detection_catches_synonyms_and_vectors() {
+        let existing = vec![
+            Tag {
+                id: 1,
+                name: "AI".to_string(),
+                color: "clay".to_string(),
+                position: 0,
+                article_count: 10,
+            },
+            Tag {
+                id: 2,
+                name: "人工智能".to_string(),
+                color: "amber".to_string(),
+                position: 1,
+                article_count: 3,
+            },
+            Tag {
+                id: 3,
+                name: "Cloud Native".to_string(),
+                color: "teal".to_string(),
+                position: 2,
+                article_count: 5,
+            },
+            Tag {
+                id: 4,
+                name: "Infrastructure".to_string(),
+                color: "slate".to_string(),
+                position: 3,
+                article_count: 1,
+            },
+        ];
+        let mut aliases = TagAliasesMap::new();
+        aliases.insert(1, vec!["LLM".to_string()]);
+
+        // Exact name conflict (also reports synonym collision with "人工智能")
+        let exact = detect_tag_conflicts(&existing, &aliases, "ai", &[], None);
+        assert!(exact
+            .iter()
+            .any(|c| c.kind == TagConflictKind::ExactName && c.conflicting_tag_id == 1));
+
+        // Alias conflict
+        let alias_hit = detect_tag_conflicts(&existing, &aliases, "LLM", &[], None);
+        assert!(alias_hit
+            .iter()
+            .any(|c| c.kind == TagConflictKind::AliasMatch));
+
+        // Built-in synonym conflict ("大模型" -> AI / 人工智能)
+        let syn_hit = detect_tag_conflicts(&existing, &aliases, "大模型", &[], None);
+        assert!(syn_hit
+            .iter()
+            .any(|c| c.kind == TagConflictKind::BuiltinSynonym));
+
+        // Duplicate cluster detection combining built-in synonym + semantic vectors
+        let mut tag_vecs = HashMap::new();
+        tag_vecs.insert(3, unit_vec(&[0.0, 1.0, 0.05, 0.0]));
+        tag_vecs.insert(4, unit_vec(&[0.0, 0.99, 0.10, 0.0]));
+        let clusters = find_duplicate_tag_clusters(&existing, &aliases, Some(&tag_vecs));
+        assert_eq!(
+            clusters.len(),
+            2,
+            "expected 2 duplicate clusters: {clusters:?}"
+        );
+        assert!(clusters
+            .iter()
+            .any(|c| c.suggested_target_id == 1 && c.member_tag_ids.contains(&2)));
+        assert!(clusters
+            .iter()
+            .any(|c| c.suggested_target_id == 3 && c.member_tag_ids.contains(&4)));
+    }
+
+    #[test]
+    fn managed_tag_crud_and_atomic_merge_preserve_articles_and_aliases() {
+        let conn = open_test_db();
+
+        // Create two synonym tags
+        let ai = create_managed_tag(
+            &conn,
+            "AI",
+            Some("indigo"),
+            &["LLM".to_string(), "大模型".to_string()],
+        )
+        .expect("create AI");
+        assert_eq!(ai.color, "indigo");
+        assert_eq!(ai.aliases, vec!["LLM", "大模型"]);
+
+        // Duplicate creation must fail with tagNameExists
+        assert!(create_managed_tag(&conn, "ai", None, &[]).is_err());
+
+        let cn_ai = create_managed_tag(&conn, "人工智能", Some("amber"), &["AI研究".to_string()])
+            .expect("create 人工智能");
+
+        // Attach to articles (a1 has AI, a2 has 人工智能, a3 has both)
+        let a1 = seed_feed_and_article(&conn, "FeedA", "m-1", "Article 1", "Body 1");
+        let a2 = seed_feed_and_article(&conn, "FeedA", "m-2", "Article 2", "Body 2");
+        let a3 = seed_feed_and_article(&conn, "FeedA", "m-3", "Article 3", "Body 3");
+        db::set_article_tag(&conn, a1, ai.id, true).unwrap();
+        db::set_article_tag(&conn, a2, cn_ai.id, true).unwrap();
+        db::set_article_tag(&conn, a3, ai.id, true).unwrap();
+        db::set_article_tag(&conn, a3, cn_ai.id, true).unwrap();
+
+        // Merge 人工智能 -> AI
+        let merge_res = merge_managed_tags(&conn, ai.id, &[cn_ai.id]).expect("merge");
+        assert_eq!(merge_res.merged_count, 1);
+        assert_eq!(merge_res.migrated_articles, 1); // a2 migrated; a3 already had AI
+        assert_eq!(merge_res.target.article_count, 3);
+        assert!(merge_res.target.aliases.contains(&"人工智能".to_string()));
+        assert!(merge_res.target.aliases.contains(&"AI研究".to_string()));
+
+        // Edit/rename AI -> "AI & LLM" and verify articles follow via tag_id
+        let updated = update_managed_tag(
+            &conn,
+            ai.id,
+            "AI & LLM",
+            Some("pine"),
+            &["人工智能".to_string(), "大模型".to_string()],
+        )
+        .expect("update");
+        assert_eq!(updated.name, "AI & LLM");
+        assert_eq!(updated.color, "pine");
+        assert_eq!(updated.article_count, 3);
+        let a2_tags = db::tags_for_article(&conn, a2).unwrap();
+        assert_eq!(a2_tags.len(), 1);
+        assert_eq!(a2_tags[0].name, "AI & LLM");
+
+        // Delete tag and verify associations & aliases are cleaned up
+        delete_managed_tag(&conn, ai.id).expect("delete");
+        assert!(list_managed_tags(&conn).unwrap().is_empty());
+        assert!(db::tags_for_article(&conn, a2).unwrap().is_empty());
+        assert!(load_tag_aliases(&conn).is_empty());
     }
 
     #[test]
@@ -1124,6 +2119,7 @@ mod tests {
             .expect("load input")
             .expect("exists");
         let existing_tags = db::list_tags(&conn).expect("list tags");
+        let aliases = load_tag_aliases(&conn);
         let settings = AutoTagSettings {
             enabled: true,
             mode: AutoTagMode::RulesOnly,
@@ -1132,7 +2128,8 @@ mod tests {
             ..Default::default()
         };
 
-        let eval1 = evaluate_article_auto_tags(&input, &existing_tags, &settings, None, &[]);
+        let eval1 =
+            evaluate_article_auto_tags(&input, &existing_tags, &aliases, &settings, None, &[]);
         assert!(!eval1.applied_tags.is_empty());
         let added1 = apply_candidates_to_article(&conn, article_id, &eval1.applied_tags)
             .expect("apply first time");
