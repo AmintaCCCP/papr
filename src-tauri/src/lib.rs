@@ -68,6 +68,7 @@ pub mod models {
 }
 
 mod ai_pipelines;
+mod auto_tag_commands;
 mod backing;
 mod briefing_channel_commands;
 mod briefing_channels;
@@ -806,6 +807,11 @@ pub fn run() {
             wiki_commands::wiki_compile_highlights,
             wiki_commands::wiki_preview_merge,
             wiki_commands::wiki_approve_batch,
+            // Low-cost local auto-tagging
+            auto_tag_commands::get_auto_tag_settings,
+            auto_tag_commands::save_auto_tag_settings,
+            auto_tag_commands::preview_article_auto_tags,
+            auto_tag_commands::run_auto_tag_backfill,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

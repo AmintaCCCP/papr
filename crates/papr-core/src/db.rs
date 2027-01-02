@@ -8147,6 +8147,117 @@ pub fn tags_for_article(conn: &Connection, article_id: i64) -> AppResult<Vec<Tag
     Ok(rows)
 }
 
+/// Lightweight article payload read by the low-cost auto-tagging engine.
+#[derive(Debug, Clone)]
+pub struct AutoTagArticleInput {
+    pub id: i64,
+    pub title: String,
+    pub feed_title: String,
+    pub folder_name: Option<String>,
+    pub url: Option<String>,
+    pub body_text: String,
+    pub categories: Vec<String>,
+    pub existing_tag_names: Vec<String>,
+}
+
+/// Count articles that currently have zero rows in `article_tags`.
+pub fn count_untagged_articles(conn: &Connection) -> AppResult<i64> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM articles a
+         WHERE NOT EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count)
+}
+
+/// Load auto-tagging input for a single article, including any existing tags.
+pub fn load_auto_tag_article_input(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<AutoTagArticleInput>> {
+    let row = conn
+        .query_row(
+            "SELECT a.id, a.title, f.title, fl.name, a.url, COALESCE(a.body_text, a.summary, '')
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN folders fl ON fl.id = f.folder_id
+             WHERE a.id = ?1",
+            params![article_id],
+            |r| {
+                Ok(AutoTagArticleInput {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    feed_title: r.get(2)?,
+                    folder_name: r.get(3)?,
+                    url: r.get(4)?,
+                    body_text: r.get(5)?,
+                    categories: Vec::new(),
+                    existing_tag_names: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut input) = row else {
+        return Ok(None);
+    };
+    input.existing_tag_names = tags_for_article(conn, article_id)?
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    Ok(Some(input))
+}
+
+/// List recent untagged articles (newest first) for batched auto-tag backfill.
+pub fn list_untagged_articles_for_auto_tag(
+    conn: &Connection,
+    limit: usize,
+) -> AppResult<Vec<AutoTagArticleInput>> {
+    let cap = limit.clamp(1, 1000) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.title, f.title, fl.name, a.url, COALESCE(a.body_text, a.summary, '')
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN folders fl ON fl.id = f.folder_id
+         WHERE NOT EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id)
+         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![cap], |r| {
+            Ok(AutoTagArticleInput {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                feed_title: r.get(2)?,
+                folder_name: r.get(3)?,
+                url: r.get(4)?,
+                body_text: r.get(5)?,
+                categories: Vec::new(),
+                existing_tag_names: Vec::new(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Load auto-tagging inputs for a specific set of article IDs (e.g. freshly
+/// embedded or freshly ingested batches), attaching their current tag names.
+pub fn list_articles_for_auto_tag_by_ids(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<Vec<AutoTagArticleInput>> {
+    if article_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(article_ids.len());
+    for &id in article_ids {
+        if let Some(input) = load_auto_tag_article_input(conn, id)? {
+            out.push(input);
+        }
+    }
+    Ok(out)
+}
+
 // ─────────────────────────── filter rules ───────────────────────────
 
 fn row_to_rule(r: &rusqlite::Row) -> rusqlite::Result<Rule> {

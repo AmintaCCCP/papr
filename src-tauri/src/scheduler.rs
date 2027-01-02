@@ -289,6 +289,19 @@ pub async fn refresh_all(
                 }
             });
         }
+
+        // Low-cost local auto-tagging for freshly ingested untagged articles.
+        // Detached and error-tolerant so feed refresh is never delayed.
+        let app_for_tags = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app_for_tags.state::<AppState>();
+            if let Err(e) =
+                crate::auto_tag_commands::run_auto_tag_batch_inner(state.inner(), None, 60, false)
+                    .await
+            {
+                log::debug!("auto tagging after refresh skipped/failed: {e}");
+            }
+        });
     }
     Ok(total_new)
 }
@@ -866,6 +879,25 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
             .await;
         let status = state.embeddings.status(&settings, indexed, total);
         let _ = app.emit("embedding:index-progress", status);
+
+        // Once new article vectors land in SQLite, opportunistically run
+        // L1+L2 local auto-tagging on those untagged articles without blocking
+        // the indexer loop.
+        let app_for_tags = app.clone();
+        let ids_for_tags = committed_ids;
+        tauri::async_runtime::spawn(async move {
+            let state = app_for_tags.state::<AppState>();
+            if let Err(e) = crate::auto_tag_commands::run_auto_tag_batch_inner(
+                state.inner(),
+                Some(ids_for_tags),
+                64,
+                false,
+            )
+            .await
+            {
+                log::debug!("auto tagging after embedding batch skipped/failed: {e}");
+            }
+        });
     }
     written
 }
