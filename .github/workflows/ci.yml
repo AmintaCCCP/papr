@@ -259,3 +259,67 @@ jobs:
 
       - name: Test CLI (Windows)
         run: cargo test --locked -p papr-cli
+
+  # Single stable aggregation gate for GitHub branch rulesets.
+  # Future required CI jobs only need to be added to `needs:` and checked below
+  # without modifying GitHub repository ruleset settings.
+  ci-gate:
+    name: CI Gate
+    needs: [changes, frontend, rust, rust-windows]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify required CI job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          RUST_WINDOWS_RESULT: ${{ needs.rust-windows.result }}
+        run: |
+          set -euo pipefail
+
+          changes_result="${CHANGES_RESULT:-}"
+          frontend_result="${FRONTEND_RESULT:-}"
+          rust_result="${RUST_RESULT:-}"
+          rust_windows_result="${RUST_WINDOWS_RESULT:-}"
+
+          echo "CI Gate upstream job results:"
+          echo "  changes:      ${changes_result:-<empty>}"
+          echo "  frontend:     ${frontend_result:-<empty>}"
+          echo "  rust:         ${rust_result:-<empty>}"
+          echo "  rust-windows: ${rust_windows_result:-<empty>}"
+
+          failed=0
+
+          if [ "${changes_result}" != "success" ]; then
+            echo "::error::Required job 'changes' must succeed (actual: ${changes_result:-<empty>})."
+            failed=1
+          fi
+
+          check_allowed() {
+            local job_name="$1"
+            local result="$2"
+            case "${result}" in
+              success|skipped)
+                return 0
+                ;;
+              *)
+                echo "::error::Required job '${job_name}' did not pass (actual: ${result:-<empty>}; expected 'success' or 'skipped')."
+                failed=1
+                ;;
+            esac
+          }
+
+          check_allowed "frontend" "${frontend_result}"
+          check_allowed "rust" "${rust_result}"
+          check_allowed "rust-windows" "${rust_windows_result}"
+
+          if [ "${failed}" -ne 0 ]; then
+            echo "CI Gate failed: one or more upstream CI jobs did not pass."
+            exit 1
+          fi
+
+          echo "CI Gate passed: all required CI jobs succeeded or were skipped by path filters."
