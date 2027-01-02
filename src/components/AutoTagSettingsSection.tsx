@@ -142,7 +142,7 @@ export default function AutoTagSettingsSection({
       <p className="settings-group-desc">{copy.desc}</p>
 
       {snapshotQuery.isError && (
-        <p className="settings-group-desc">
+        <p className="settings-group-desc" role="alert">
           {errorText(snapshotQuery.error)}{" "}
           <button
             type="button"
@@ -322,7 +322,7 @@ export default function AutoTagSettingsSection({
         )}
 
         {backfillError && (
-          <div className="auto-tag-feedback" role="status">
+          <div className="auto-tag-feedback" role="alert">
             {backfillError}
           </div>
         )}

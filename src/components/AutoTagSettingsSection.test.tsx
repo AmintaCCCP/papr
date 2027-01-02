@@ -689,4 +689,62 @@ describe("AutoTagSettingsSection", () => {
       expect(mocks.mergeManagedTags).toHaveBeenCalledWith(1, [2, 50]);
     });
   });
+
+  it('announces async load and backfill errors with role="alert"', async () => {
+    mocks.getAutoTagSettings.mockRejectedValueOnce(
+      new Error("settings load boom"),
+    );
+    const { getByRole, unmount } = renderSection();
+    await waitFor(() => {
+      expect(getByRole("alert").textContent).toContain("settings load boom");
+    });
+    unmount();
+
+    mocks.reset({
+      settings: {
+        enabled: true,
+        mode: "local_embedding",
+        sourceScope: "existing_and_builtin",
+        maxTagsPerArticle: 3,
+        similarityThreshold: 0.78,
+        autoOnIngest: true,
+        llmFallbackEnabled: false,
+        llmDailyLimit: 20,
+      },
+    });
+    mocks.runAutoTagBackfill.mockRejectedValueOnce(new Error("backfill boom"));
+    const rendered = renderSection();
+    const backfillBtn = await waitFor(() =>
+      rendered.getByRole("button", { name: /Auto-tag untagged articles/i }),
+    );
+    fireEvent.click(backfillBtn);
+    await waitFor(() => {
+      expect(rendered.getByRole("alert").textContent).toContain(
+        "backfill boom",
+      );
+    });
+  });
+
+  it("provides localized aria-label on the tag search clear button in en/zh/ja", async () => {
+    const expectedLabels = [
+      ["en", "Clear tag search"],
+      ["zh", "清空标签搜索"],
+      ["ja", "検索をクリア"],
+    ] as const;
+
+    for (const [lang, expectedLabel] of expectedLabels) {
+      await i18n.changeLanguage(lang);
+      const { container, getByRole, unmount } = renderSection();
+      const input = await waitFor(() => {
+        const el = container.querySelector(".tag-manager-search-input");
+        if (!el) throw new Error("search input not rendered yet");
+        return el;
+      });
+      fireEvent.change(input, { target: { value: "AI" } });
+      await waitFor(() => {
+        expect(getByRole("button", { name: expectedLabel })).toBeTruthy();
+      });
+      unmount();
+    }
+  });
 });
