@@ -296,13 +296,12 @@ describe("Reader scroll performance", () => {
     await flushRaf();
 
     // Open outline mid-article; "Deep Dive" should immediately be active and
-    // the popover must be portaled to document.body so toolbar/pane overflow
-    // never clips it.
+    // render in the side-by-side outline column alongside the article body.
     fireEvent.click(screen.getByRole("button", { name: "Outline" }));
     await waitFor(() => {
-      const outlinePopover = document.getElementById("reader-outline-popover");
-      expect(outlinePopover).toBeTruthy();
-      expect(outlinePopover?.parentElement).toBe(document.body);
+      const outlineSidebar = document.getElementById("reader-outline-sidebar");
+      expect(outlineSidebar).toBeTruthy();
+      expect(outlineSidebar?.closest(".reader-body-stage")).toBeTruthy();
       expect(
         screen
           .getByRole("button", { name: "Deep Dive" })

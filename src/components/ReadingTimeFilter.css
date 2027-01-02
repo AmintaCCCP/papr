@@ -1,69 +1,171 @@
-/* Quiet editorial reading-time filter strip & metadata numerals */
+/* Quiet editorial reading-time filter menu & list toolbar polish styles.
+ * Uses only design tokens declared in src/styles.css. */
 
-.reading-time-strip {
+.toolbar-menu-group-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px var(--list-px, 18px) 8px;
-  border-bottom: 1px solid var(--hair);
-  overflow-x: auto;
-  scrollbar-width: none;
-  flex-shrink: 0;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.reading-time-strip::-webkit-scrollbar {
-  display: none;
-}
-
-.reading-time-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--hair-strong);
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 12px;
+.toolbar-menu-clear-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: 11px;
   font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  transition:
-    background var(--transition-fast),
-    border-color var(--transition-fast),
-    color var(--transition-fast);
 }
 
-.reading-time-pill:hover {
-  background: var(--hover);
-  color: var(--ink);
-  border-color: var(--hair-strong);
+.toolbar-menu-clear-btn:hover {
+  background: var(--accent-soft);
 }
 
-.reading-time-pill:focus-visible {
-  outline: var(--focus-ring-width, 2px) solid var(--focus-ring);
+.toolbar-menu-clear-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: 1px;
 }
 
-.reading-time-pill.is-active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-
-.reading-time-pill.is-active:hover {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+.reading-time-menu-item .toolbar-menu-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .reading-time-pill-count {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
-  opacity: 0.78;
+  color: var(--muted);
+}
+
+/* Active filter indicator dot on the list header "More" button */
+.list-toolbar-actions .tb-btn.has-active-filter {
+  position: relative;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+
+.tb-btn-filter-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--paper);
+  pointer-events: none;
+}
+
+/* Topbar list refresh button & new-articles arrival dot badge */
+.list-toolbar-actions .tb-btn.list-refresh-btn {
+  position: relative;
+}
+
+.list-toolbar-actions .tb-btn.list-refresh-btn.has-new-articles {
+  color: var(--ink);
+}
+
+.list-refresh-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--paper);
+  pointer-events: none;
+  animation: list-refresh-dot-in 0.2s ease-out;
+}
+
+@keyframes list-refresh-dot-in {
+  from {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+/* Merge & deduplicate button click / running / done dynamic feedback */
+.list-header .tb-btn.list-action-btn {
+  position: relative;
+}
+
+.dedup-btn-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.list-header .tb-btn.list-action-btn.is-running {
+  animation: dedup-btn-pulse 1.35s ease-in-out infinite;
+}
+
+.list-header .tb-btn.list-action-btn.is-running::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: inherit;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  pointer-events: none;
+  animation: dedup-btn-ring 1.35s ease-out infinite;
+}
+
+.list-header .tb-btn.list-action-btn.is-done {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+@keyframes dedup-btn-pulse {
+  0%,
+  100% {
+    background: var(--accent-soft);
+    transform: scale(1);
+  }
+  50% {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    transform: scale(1.04);
+  }
+}
+
+@keyframes dedup-btn-ring {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.92);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.22);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.22);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .list-refresh-dot,
+  .list-header .tb-btn.list-action-btn.is-running,
+  .list-header .tb-btn.list-action-btn.is-running::after {
+    animation: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .list-refresh-dot,
+:root[data-reduce-motion="true"]
+  .list-header
+  .tb-btn.list-action-btn.is-running,
+:root[data-reduce-motion="true"]
+  .list-header
+  .tb-btn.list-action-btn.is-running::after {
+  animation: none;
 }
 
 .art-read-time {

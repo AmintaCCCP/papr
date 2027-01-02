@@ -403,7 +403,7 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
     });
   });
 
-  it("shows an in-place refresh banner when pendingListRefresh arrives while parked and refetches on click", async () => {
+  it("shows a dot badge on the topbar refresh button (without an in-list banner) when pendingListRefresh arrives and refetches on click", async () => {
     const folder = { kind: "folder" as const, value: 8 };
     h.listArticles.mockImplementation(() =>
       Promise.resolve(pageFor(0).slice(0, 10)),
@@ -431,11 +431,15 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
 
     const refreshBtn = await waitFor(() => {
       const btn = container.querySelector<HTMLButtonElement>(
-        ".list-refresh-bar-action",
+        '[data-testid="list-refresh-btn"]',
       );
       expect(btn).toBeTruthy();
+      expect(
+        container.querySelector('[data-testid="list-refresh-dot"]'),
+      ).toBeTruthy();
       return btn!;
     });
+    expect(container.querySelector(".list-refresh-bar")).toBeNull();
     const callsBefore = h.listArticles.mock.calls.length;
 
     await act(async () => {
@@ -445,6 +449,9 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
     await waitFor(() => {
       expect(useUi.getState().pendingListRefresh).toBe(false);
       expect(container.querySelector(".list-refresh-bar")).toBeNull();
+      expect(
+        container.querySelector('[data-testid="list-refresh-dot"]'),
+      ).toBeNull();
       expect(h.listArticles.mock.calls.length).toBeGreaterThan(callsBefore);
     });
   });

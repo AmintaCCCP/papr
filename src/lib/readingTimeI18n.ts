@@ -1,7 +1,6 @@
 import type { ReadingTimeBucket } from "./readingTimeFilter";
 
 export interface ReadingTimeCopy {
-  stripAriaLabel: string;
   buckets: Record<ReadingTimeBucket, string>;
   approxMinutes: (minutes: number) => string;
 }
@@ -17,7 +16,6 @@ function resolveLang(language?: string): Lang {
 
 const DICT: Record<Lang, ReadingTimeCopy> = {
   zh: {
-    stripAriaLabel: "按预估阅读时长筛选",
     buckets: {
       all: "全部",
       quick: "5分钟速读",
@@ -27,7 +25,6 @@ const DICT: Record<Lang, ReadingTimeCopy> = {
     approxMinutes: (minutes) => `约 ${Math.max(1, Math.round(minutes))} 分钟`,
   },
   en: {
-    stripAriaLabel: "Filter by estimated reading time",
     buckets: {
       all: "All",
       quick: "≤5 min",
@@ -37,7 +34,6 @@ const DICT: Record<Lang, ReadingTimeCopy> = {
     approxMinutes: (minutes) => `~${Math.max(1, Math.round(minutes))} min`,
   },
   ja: {
-    stripAriaLabel: "推定読了時間で絞り込み",
     buckets: {
       all: "すべて",
       quick: "5分速読",

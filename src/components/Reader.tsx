@@ -25,6 +25,7 @@ import { useDismiss } from "../hooks/useDismiss";
 import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
+import { copyTextToClipboard } from "../lib/clipboard";
 import {
   extractCommentsHost,
   getCommentsEntryCopy,
@@ -37,9 +38,11 @@ import { formatBytes } from "../lib/formatBytes";
 import { probeHighlightVariant } from "../lib/highlightProbe";
 import { imageDataUrl } from "../lib/imageBytes";
 import {
+  classifyBodyImage,
   isActionableImageUrl,
   isHttpImageUrl,
   resolveArticleImageUrl as resolveArticleImageSrc,
+  resolveOriginalImageUrl,
 } from "../lib/imageUrl";
 import { isComposingKey } from "../lib/ime";
 import {
@@ -79,6 +82,7 @@ import {
   isFootnoteLink,
 } from "../lib/readerFootnote";
 import { getReaderFootnoteCopy } from "../lib/readerFootnoteI18n";
+import { getReaderListPolishCopy } from "../lib/readerListPolishI18n";
 import {
   flushReadingSession,
   isArticlePlayingAudio,
@@ -135,6 +139,7 @@ import {
   useTranslationJobs,
 } from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
+import ReaderOutlineSidebar from "./ReaderOutlineSidebar";
 import "./CommentsEntry.css";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
@@ -696,14 +701,16 @@ function Reader({ onToast }: Props) {
   }, []);
   const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
   const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
-  outlineHeadingsRef.current = outlineHeadings;
+  const outlineAlwaysVisible = useUi((s) => s.outlineAlwaysVisible);
+  const setOutlineAlwaysVisible = useUi((s) => s.setOutlineAlwaysVisible);
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [outlineNarrowMode, setOutlineNarrowMode] = useState(false);
   const [infoCardOpen, setInfoCardOpen] = useState(false);
   const outlineOpenRef = useRef(false);
-  outlineOpenRef.current = outlineOpen;
   const [activeHeadingIdx, setActiveHeadingIdx] = useState(0);
   const outlineBtnRef = useRef<HTMLButtonElement>(null);
-  const outlinePopoverRef = useRef<HTMLElement>(null);
+  const readerStageRef = useRef<HTMLDivElement>(null);
+  const polishCopy = getReaderListPolishCopy(i18n.language);
   // Which body to show when an extraction exists follows the default open
   // mode: "reader" (the default) shows the feed's own content and extraction
   // is opt-in via the toolbar button; "extracted" shows the full text.
@@ -720,6 +727,16 @@ function Reader({ onToast }: Props) {
   // way — the in-frame hint points those back to "open in browser".
   const readerView = useUi((s) => s.readerView);
   const setReaderView = useUi((s) => s.setReaderView);
+  const outlineVisible =
+    readerView !== "web" &&
+    outlineHeadings.length >= 2 &&
+    (outlineNarrowMode ? outlineOpen : outlineOpen || outlineAlwaysVisible);
+  useEffect(() => {
+    outlineHeadingsRef.current = outlineHeadings;
+  }, [outlineHeadings]);
+  useEffect(() => {
+    outlineOpenRef.current = outlineVisible;
+  }, [outlineVisible]);
   const pendingHighlightScroll = useUi((s) => s.pendingHighlightScroll);
   const highlightJumpArticleRef = useRef<number | null>(null);
   const probedHighlightArticleRef = useRef<number | null>(null);
@@ -760,6 +777,7 @@ function Reader({ onToast }: Props) {
     srcs: string[];
     items: {
       url: string;
+      originalUrl?: string;
       displaySrc?: string;
       referer?: string;
       alt?: string;
@@ -1636,10 +1654,22 @@ function Reader({ onToast }: Props) {
         markFailed(img, src);
       }
     };
+    const applyImageClassification = (img: HTMLImageElement) => {
+      if (img.dataset.paprState === "error") return;
+      const kind = classifyBodyImage(img);
+      img.dataset.paprImgKind = kind;
+      if (kind === "inline") {
+        const trigger = img.closest("button.reader-img-trigger");
+        if (trigger && trigger.childElementCount === 1) {
+          trigger.replaceWith(img);
+        }
+      }
+    };
     const onLoad = (e: Event) => {
       const img = e.currentTarget as HTMLImageElement;
       if (img.dataset.paprState === "error") return;
       img.dataset.paprState = "loaded";
+      applyImageClassification(img);
     };
     const onError = (e: Event) =>
       void recover(e.currentTarget as HTMLImageElement);
@@ -1648,10 +1678,12 @@ function Reader({ onToast }: Props) {
       img.addEventListener("load", onLoad);
       img.addEventListener("error", onError);
       watched.push(img);
+      applyImageClassification(img);
       if (img.complete) {
         if (img.naturalWidth > 0) {
           if (img.dataset.paprState !== "error") {
             img.dataset.paprState = "loaded";
+            applyImageClassification(img);
           }
         } else {
           void recover(img);
@@ -2629,6 +2661,10 @@ function Reader({ onToast }: Props) {
       if (im.style.display === "none" || im.dataset.paprState === "error") {
         continue;
       }
+      if (classifyBodyImage(im) === "inline") {
+        im.dataset.paprImgKind = "inline";
+        continue;
+      }
       const parent = im.parentNode;
       if (!parent) continue;
       const btn = document.createElement("button");
@@ -3242,27 +3278,68 @@ function Reader({ onToast }: Props) {
     updateShowBackToTop,
   ]);
 
-  // Sync active heading once when the outline popover opens so it immediately
+  // Sync active heading once when the outline becomes visible so it immediately
   // highlights the heading at the current scroll position.
-  const prevOutlineOpenRef = useRef(false);
+  const prevOutlineVisibleRef = useRef(false);
   useEffect(() => {
-    const wasOpen = prevOutlineOpenRef.current;
-    prevOutlineOpenRef.current = outlineOpen;
-    if (!wasOpen && outlineOpen) {
+    const wasVisible = prevOutlineVisibleRef.current;
+    prevOutlineVisibleRef.current = outlineVisible;
+    if (!wasVisible && outlineVisible) {
       syncScrollState();
     }
-  }, [outlineOpen, syncScrollState]);
+  }, [outlineVisible, syncScrollState]);
 
-  const closeOutline = useCallback(() => setOutlineOpen(false), []);
-  const outlinePos = useAnchoredPopover({
-    open: outlineOpen,
-    anchorRef: outlineBtnRef,
-    popoverRef: outlinePopoverRef,
-    onClose: closeOutline,
-    fallbackWidth: 264,
-    fallbackHeight: 320,
-    offsetY: 12,
-  });
+  // Measure the reader body stage width so the outline renders side-by-side on
+  // desktop widths (>= 680px) and falls back to a compact drawer on narrow widths.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach observer when reader stage mounts for a new article or view mode
+  useEffect(() => {
+    const stage = readerStageRef.current;
+    if (!stage || typeof ResizeObserver === "undefined") return;
+    const updateWidth = (w: number) => {
+      if (w <= 0) return;
+      setOutlineNarrowMode(w < 680);
+    };
+    updateWidth(stage.getBoundingClientRect().width);
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      updateWidth(entry.contentRect.width);
+    });
+    ro.observe(stage);
+    return () => ro.disconnect();
+  }, [a?.id, readerView]);
+
+  const closeOutline = useCallback(() => {
+    setOutlineOpen(false);
+    if (outlineAlwaysVisible) {
+      setOutlineAlwaysVisible(false);
+    }
+  }, [outlineAlwaysVisible, setOutlineAlwaysVisible]);
+
+  // Escape dismisses a transient outline or narrow outline drawer.
+  useEffect(() => {
+    if (!outlineVisible) return;
+    if (outlineAlwaysVisible && !outlineNarrowMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || isComposingKey(e)) return;
+      e.preventDefault();
+      setOutlineOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [outlineVisible, outlineAlwaysVisible, outlineNarrowMode]);
+
+  const toggleOutlineVisibility = useCallback(() => {
+    setActiveFootnote(null);
+    if (outlineVisible) {
+      setOutlineOpen(false);
+      if (outlineAlwaysVisible) {
+        setOutlineAlwaysVisible(false);
+      }
+    } else {
+      setOutlineOpen(true);
+    }
+  }, [outlineVisible, outlineAlwaysVisible, setOutlineAlwaysVisible]);
 
   // Listen for article-scoped Command Palette actions dispatched from App.tsx.
   const readerCmdRef = useRef({
@@ -3278,7 +3355,7 @@ function Reader({ onToast }: Props) {
     toggleOutline: () => {
       if (readerView === "web") return;
       if (outlineHeadingsRef.current.length >= 2) {
-        setOutlineOpen((v) => !v);
+        toggleOutlineVisibility();
       }
     },
     toggleTypography: () => {
@@ -3379,11 +3456,11 @@ function Reader({ onToast }: Props) {
     return () => window.clearTimeout(timer);
   }, [markReadIfAtFoot, showExtracted, a?.extractedHtml, a?.contentHtml]);
 
-  const copyLink = () => {
+  const copyLink = async () => {
     if (!a?.url) return;
-    navigator.clipboard.writeText(a.url).then(
-      () => onToast(t("reader.linkCopied")),
-      () => {},
+    const ok = await copyTextToClipboard(a.url);
+    onToast(
+      ok ? t("reader.linkCopied") : polishCopy.readerMore.copyArticleUrlFailed,
     );
   };
   const copyText = (text: string, toastKey: string) => {
@@ -3740,7 +3817,7 @@ function Reader({ onToast }: Props) {
   const ytOverlayOpen =
     overlayOpen ||
     lightbox != null ||
-    outlineOpen ||
+    (outlineVisible && outlineNarrowMode) ||
     typoOpen ||
     activeFootnote != null ||
     mutePopover != null;
@@ -4209,16 +4286,17 @@ function Reader({ onToast }: Props) {
     ) as HTMLButtonElement | null;
     const img = (imgTrigger?.querySelector("img") ??
       target.closest("img")) as HTMLImageElement | null;
-    if (img && root?.contains(img)) {
+    if (img && root?.contains(img) && img.dataset.paprImgKind !== "inline") {
       // Use the src the DOM actually renders — a proxied data: URL when the
       // original hotlink-protected host needed a Referer — and skip hidden /
-      // broken images so the gallery matches what the reader shows.
+      // broken / inline icon images so the gallery matches what the reader shows.
       const imgs = Array.from(
         root.querySelectorAll<HTMLImageElement>("img"),
       ).filter(
         (im) =>
           im.style.display !== "none" &&
           im.dataset.paprState !== "error" &&
+          im.dataset.paprImgKind !== "inline" &&
           (im.currentSrc || im.getAttribute("src")),
       );
       const index = imgs.indexOf(img);
@@ -4227,16 +4305,23 @@ function Reader({ onToast }: Props) {
         setHoveredImage(null);
         setLightbox({
           srcs: imgs.map((im) => im.currentSrc || im.src),
-          items: imgs.map((im) => ({
-            url:
+          items: imgs.map((im) => {
+            const displaySrc =
+              im.currentSrc || im.getAttribute("src") || undefined;
+            const resolvedOriginal = resolveOriginalImageUrl(im, a?.url);
+            const fallbackUrl =
               im.dataset.paprSrc ||
               im.currentSrc ||
               im.getAttribute("src") ||
-              "",
-            displaySrc: im.currentSrc || im.getAttribute("src") || undefined,
-            referer: im.getAttribute("data-source-url") || undefined,
-            alt: im.getAttribute("alt")?.trim() || undefined,
-          })),
+              "";
+            return {
+              url: resolvedOriginal || fallbackUrl,
+              originalUrl: resolvedOriginal || undefined,
+              displaySrc,
+              referer: im.getAttribute("data-source-url") || undefined,
+              alt: im.getAttribute("alt")?.trim() || undefined,
+            };
+          }),
           index,
         });
         return;
@@ -4799,15 +4884,18 @@ function Reader({ onToast }: Props) {
             <button
               ref={outlineBtnRef}
               type="button"
-              className={`tb-btn ${outlineOpen ? "on" : ""}`}
-              title={t("reader.tbOutline")}
+              className={`tb-btn ${outlineVisible ? "on" : ""}`}
+              title={
+                outlineVisible
+                  ? polishCopy.outline.hideOutline
+                  : t("reader.tbOutline")
+              }
               aria-label={t("reader.tbOutline")}
-              aria-expanded={outlineOpen}
-              aria-controls={outlineOpen ? "reader-outline-popover" : undefined}
-              onClick={() => {
-                setActiveFootnote(null);
-                setOutlineOpen((v) => !v);
-              }}
+              aria-expanded={outlineVisible}
+              aria-controls={
+                outlineVisible ? "reader-outline-sidebar" : undefined
+              }
+              onClick={toggleOutlineVisibility}
             >
               <Icon name="list" size={15} />
             </button>
@@ -4985,6 +5073,22 @@ function Reader({ onToast }: Props) {
                     type="button"
                     role="menuitem"
                     className="toolbar-menu-item"
+                    data-testid="reader-copy-url-btn"
+                    disabled={!isSafeWebUrl(a.url)}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void copyLink();
+                    }}
+                  >
+                    <Icon name="link" size={13} />
+                    <span className="toolbar-menu-label">
+                      {polishCopy.readerMore.copyArticleUrl}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="toolbar-menu-item"
                     disabled={!a.url}
                     onClick={() => {
                       setMoreMenuOpen(false);
@@ -5147,53 +5251,6 @@ function Reader({ onToast }: Props) {
         )}
       </div>
 
-      {outlineOpen &&
-        readerView !== "web" &&
-        outlineHeadings.length >= 2 &&
-        createPortal(
-          <nav
-            id="reader-outline-popover"
-            ref={outlinePopoverRef}
-            className="reader-outline"
-            data-papr-overlay="popover"
-            aria-label={t("reader.outlineLabel")}
-            style={{ left: outlinePos.left, top: outlinePos.top }}
-          >
-            <div className="reader-outline-header">
-              {t("reader.outlineLabel")}
-            </div>
-            <ul className="reader-outline-list">
-              {(() => {
-                const minLevel = Math.min(
-                  ...outlineHeadings.map((h) => h.level),
-                );
-                return outlineHeadings.map((heading) => {
-                  const depth = Math.min(
-                    4,
-                    Math.max(0, heading.level - minLevel),
-                  );
-                  const isActive = heading.index === activeHeadingIdx;
-                  return (
-                    <li key={`${heading.index}-${heading.text}`}>
-                      <button
-                        type="button"
-                        className={`reader-outline-item ${isActive ? "active" : ""}`}
-                        data-depth={depth}
-                        aria-current={isActive ? "location" : undefined}
-                        title={heading.text}
-                        onClick={() => jumpToHeading(heading)}
-                      >
-                        {heading.text}
-                      </button>
-                    </li>
-                  );
-                });
-              })()}
-            </ul>
-          </nav>,
-          document.body,
-        )}
-
       {backBar}
 
       {readerView === "web" && isSafeWebUrl(a.url) ? (
@@ -5290,1604 +5347,1738 @@ function Reader({ onToast }: Props) {
           </div>
         </div>
       ) : (
-        // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
         <div
-          className={`reader-scroll${ytDocked ? " has-yt-docked" : ""}${
-            readerView !== "web" && showBackToTop && !ytDocked
-              ? " has-back-to-top"
-              : ""
-          }`}
-          ref={scrollRef}
-          onScroll={onScroll}
-          onMouseOver={(e) => {
-            const target = e.target as HTMLElement | null;
-            if (!target || target.closest(".img-action-bar")) return;
-            const img = target.closest("img") as HTMLImageElement | null;
-            const validImg =
-              img &&
-              (bodyRef.current?.contains(img) ||
-                img.classList.contains("reader-hero")) &&
-              img.dataset.paprState !== "error" &&
-              img.style.display !== "none"
-                ? img
-                : null;
-            if (!validImg) {
-              if (hoveredImage) setHoveredImage(null);
-              return;
-            }
-            const rawSrc =
-              validImg.dataset.paprSrc ||
-              validImg.currentSrc ||
-              validImg.getAttribute("src") ||
-              "";
-            const resolved = resolveArticleImageUrl(rawSrc);
-            if (!isActionableImageUrl(resolved)) {
-              if (hoveredImage) setHoveredImage(null);
-              return;
-            }
-            const scroller = scrollRef.current;
-            if (!scroller) return;
-            const scRect = scroller.getBoundingClientRect();
-            const imgRect = validImg.getBoundingClientRect();
-            const hasLayoutSize = imgRect.width > 0 || imgRect.height > 0;
-            if (hasLayoutSize && (imgRect.width < 64 || imgRect.height < 64)) {
-              if (hoveredImage) setHoveredImage(null);
-              return;
-            }
-            const top = Math.max(
-              0,
-              Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
-            );
-            const minLeft = scRect.width > 0 ? 88 : 0;
-            const left = Math.max(
-              minLeft,
-              Math.round(
-                imgRect.right - scRect.left + scroller.scrollLeft - 10,
-              ),
-            );
-            const displaySrc =
-              validImg.currentSrc || validImg.getAttribute("src") || undefined;
-            const referer =
-              validImg.getAttribute("data-source-url") || undefined;
-            const alt = validImg.getAttribute("alt")?.trim() || undefined;
-            if (
-              hoveredImage &&
-              hoveredImage.url === resolved &&
-              hoveredImage.top === top &&
-              hoveredImage.left === left
-            ) {
-              return;
-            }
-            setHoveredImage({
-              url: resolved,
-              displaySrc,
-              referer,
-              alt,
-              top,
-              left,
-            });
-          }}
-          onFocus={(e) => {
-            const target = e.target as HTMLElement | null;
-            if (!target || target.closest(".img-action-bar")) return;
-            const img = target.closest("img") as HTMLImageElement | null;
-            const validImg =
-              img &&
-              (bodyRef.current?.contains(img) ||
-                img.classList.contains("reader-hero")) &&
-              img.dataset.paprState !== "error" &&
-              img.style.display !== "none"
-                ? img
-                : null;
-            if (!validImg) return;
-            const rawSrc =
-              validImg.dataset.paprSrc ||
-              validImg.currentSrc ||
-              validImg.getAttribute("src") ||
-              "";
-            const resolved = resolveArticleImageUrl(rawSrc);
-            if (!isActionableImageUrl(resolved)) return;
-            const scroller = scrollRef.current;
-            if (!scroller) return;
-            const scRect = scroller.getBoundingClientRect();
-            const imgRect = validImg.getBoundingClientRect();
-            const hasLayoutSize = imgRect.width > 0 || imgRect.height > 0;
-            if (hasLayoutSize && (imgRect.width < 64 || imgRect.height < 64)) {
-              return;
-            }
-            const minLeft = scRect.width > 0 ? 88 : 0;
-            setHoveredImage({
-              url: resolved,
-              displaySrc:
-                validImg.currentSrc ||
-                validImg.getAttribute("src") ||
-                undefined,
-              referer: validImg.getAttribute("data-source-url") || undefined,
-              alt: validImg.getAttribute("alt")?.trim() || undefined,
-              top: Math.max(
-                0,
-                Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
-              ),
-              left: Math.max(
-                minLeft,
-                Math.round(
-                  imgRect.right - scRect.left + scroller.scrollLeft - 10,
-                ),
-              ),
-            });
-          }}
-          onBlur={(e) => {
-            const next = e.relatedTarget as HTMLElement | null;
-            if (
-              hoveredImage &&
-              (!next ||
-                (!next.closest(".img-action-bar") && !next.closest("img")))
-            ) {
-              setHoveredImage(null);
-            }
-          }}
-          onMouseLeave={() => {
-            if (hoveredImage) setHoveredImage(null);
-          }}
-          onMouseDownCapture={(e) => {
-            // Snapshot the range before WebKit/WKWebView can collapse or replace it
-            // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
-            // in WKWebView that swallows the contextmenu event itself.
-            if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
-              if (ctxSyntheticLinkRef.current) {
-                clearCtxVisualHighlight();
-              }
-              rightClickActiveRef.current = true;
-              const sel = window.getSelection();
-              const liveRange =
-                sel && !sel.isCollapsed && sel.rangeCount > 0
-                  ? sel.getRangeAt(0)
-                  : null;
-              if (liveRange && rangeInsideScroller(liveRange)) {
-                ctxSavedRangeRef.current = liveRange.cloneRange();
-                ctxSavedTextRef.current = sel!.toString().trim();
-              } else if (
-                isRangeUsable(lastSelectionRangeRef.current) &&
-                lastSelectionTextRef.current &&
-                (lastSelectionCollapsedAtRef.current === 0 ||
-                  Date.now() - lastSelectionCollapsedAtRef.current < 300)
-              ) {
-                ctxSavedRangeRef.current =
-                  lastSelectionRangeRef.current.cloneRange();
-                ctxSavedTextRef.current = lastSelectionTextRef.current;
-              } else {
-                ctxSavedRangeRef.current = null;
-                ctxSavedTextRef.current = "";
-              }
-            }
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            if (ctxSyntheticLinkRef.current) {
-              clearCtxVisualHighlight();
-            }
-            // Capture what the click landed on so the menu can add image-, link-,
-            // and selection-specific actions (the native menu is suppressed
-            // app-wide; see main.tsx).
-            const target = e.target as HTMLElement;
-            const img = target.closest("img") as HTMLImageElement | null;
-            const anchor = target.closest(
-              "a[href]",
-            ) as HTMLAnchorElement | null;
-            let linkUrl: string | undefined;
-            if (anchor) {
-              const rawHref = anchor.getAttribute("href")?.trim();
-              if (rawHref && !rawHref.startsWith("#")) {
-                try {
-                  const parsed = a.url
-                    ? new URL(rawHref, a.url)
-                    : new URL(rawHref);
-                  if (
-                    parsed.protocol === "http:" ||
-                    parsed.protocol === "https:" ||
-                    parsed.protocol === "mailto:"
-                  ) {
-                    linkUrl = parsed.href;
-                  }
-                } catch {
-                  // Ignore malformed or unsupported link URLs.
-                }
-              }
-            }
-            if (
-              ctxActiveLinkRef.current &&
-              ctxActiveLinkRef.current !== anchor
-            ) {
-              ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
-              ctxActiveLinkRef.current = null;
-            }
-            const sel = window.getSelection();
-            const liveRange =
-              sel && !sel.isCollapsed && sel.rangeCount > 0
-                ? sel.getRangeAt(0).cloneRange()
-                : null;
-            const savedRange = isRangeUsable(ctxSavedRangeRef.current)
-              ? ctxSavedRangeRef.current.cloneRange()
-              : null;
-            const activeRange =
-              rightClickActiveRef.current && savedRange
-                ? savedRange
-                : (liveRange ?? savedRange);
-            const selection =
-              rightClickActiveRef.current &&
-              savedRange &&
-              ctxSavedTextRef.current
-                ? ctxSavedTextRef.current
-                : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
-                  (savedRange ? ctxSavedTextRef.current : "");
-
-            let selectionRects: {
-              left: number;
-              top: number;
-              width: number;
-              height: number;
-            }[] = [];
-            if (activeRange) {
-              ctxSyntheticLinkRef.current = false;
-              ctxSavedRangeRef.current = activeRange.cloneRange();
-              ctxSavedTextRef.current = selection;
-              selectionRects = measureSelectionRects(activeRange);
-              const useCssHighlight = selectionRects.length === 0;
-              applyCtxVisualHighlight(activeRange, useCssHighlight);
-              if (ctxRafRef.current != null) {
-                window.cancelAnimationFrame(ctxRafRef.current);
-              }
-              ctxRafRef.current = window.requestAnimationFrame(() => {
-                ctxRafRef.current = null;
-                applyCtxVisualHighlight(activeRange, useCssHighlight);
-              });
-            } else if (anchor) {
-              anchor.setAttribute("data-ctx-active", "1");
-              ctxActiveLinkRef.current = anchor;
-              ctxSyntheticLinkRef.current = true;
-              try {
-                const linkRange = document.createRange();
-                linkRange.selectNodeContents(anchor);
-                ctxSavedRangeRef.current = linkRange.cloneRange();
-                applyCtxVisualHighlight(linkRange);
-                if (ctxRafRef.current != null) {
-                  window.cancelAnimationFrame(ctxRafRef.current);
-                }
-                ctxRafRef.current = window.requestAnimationFrame(() => {
-                  ctxRafRef.current = null;
-                  applyCtxVisualHighlight(linkRange);
-                });
-              } catch {
-                // Ignore range errors on detached anchors.
-              }
-            }
-
-            setCtxMenu({
-              x: e.clientX,
-              y: e.clientY,
-              // data-papr-src holds the real address when the image was
-              // recovered through the backend and src is an inline data: URL.
-              imageUrl:
-                img?.dataset.paprSrc ||
-                img?.currentSrc ||
-                img?.getAttribute("src") ||
-                undefined,
-              imageDisplaySrc:
-                img?.currentSrc || img?.getAttribute("src") || undefined,
-              // Merged-digest images carry the original article URL for the
-              // Referer walk (see saveImage); absent for ordinary articles.
-              imageUrlReferer:
-                img?.getAttribute("data-source-url") || undefined,
-              imageAlt: img?.getAttribute("alt")?.trim() || undefined,
-              linkUrl,
-              selection: selection || undefined,
-              hasActiveRange: Boolean(activeRange),
-              selectionRects:
-                selectionRects.length > 0 ? selectionRects : undefined,
-            });
-          }}
+          className={`reader-body-stage${outlineVisible && !outlineNarrowMode ? " has-docked-outline" : ""}`}
+          ref={readerStageRef}
         >
-          {ctxMenu?.selectionRects && ctxMenu.selectionRects.length > 0 && (
-            <div className="ctx-sel-overlay" aria-hidden="true">
-              {ctxMenu.selectionRects.map((r, i) => (
-                <span
-                  // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                  key={i}
-                  className="ctx-sel-rect"
-                  style={{
-                    left: r.left,
-                    top: r.top,
-                    width: r.width,
-                    height: r.height,
-                  }}
-                />
-              ))}
-            </div>
-          )}
-          {findOpen && canUseReaderFind && (
-            <ReaderFindBar
-              query={findQuery}
-              onQueryChange={setFindQuery}
-              caseSensitive={findCaseSensitive}
-              onToggleCaseSensitive={() => setFindCaseSensitive((v) => !v)}
-              focusTrigger={findFocusTrigger}
-              bodyRef={bodyRef}
-              scrollRef={scrollRef}
-              contentRevision={`${a.id}:${translationMode}:${bodyMountVersion}:${displayBody.length}:${a.extractedHtml ? 1 : 0}`}
-              language={i18n.language}
-              onClose={closeReaderFind}
+          {outlineVisible && (
+            <ReaderOutlineSidebar
+              headings={outlineHeadings}
+              activeIndex={activeHeadingIdx}
+              alwaysVisible={outlineAlwaysVisible}
+              narrowMode={outlineNarrowMode}
+              returnFocusTo={outlineBtnRef}
+              onSelectHeading={(heading) => {
+                jumpToHeading(heading);
+                if (outlineNarrowMode) {
+                  setOutlineOpen(false);
+                }
+              }}
+              onToggleAlwaysVisible={() => {
+                const next = !outlineAlwaysVisible;
+                setOutlineAlwaysVisible(next);
+                if (next) {
+                  setOutlineOpen(true);
+                } else {
+                  // Keep visible on the current article when unpinning so the
+                  // panel does not vanish unexpectedly.
+                  setOutlineOpen(true);
+                }
+              }}
+              onClose={closeOutline}
             />
           )}
-          <article className="article reader-content" key={a.id}>
-            {a.sourceType === "ai_dedup" ? (
-              // The AI-dedup virtual source is hidden from the sidebar —
-              // rendering it as a clickable feed button would jump to an
-              // orphaned query, so it stays a plain label.
-              <span className="article-feed">
-                <Icon name="rss" size={13} />
-                {a.feedTitle}
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="article-feed"
-                title={t("reader.viewAllFromFeed")}
-                onClick={() =>
-                  useUi
-                    .getState()
-                    .select({ kind: "feed", value: a.feedId }, a.feedTitle)
+          <div className="reader-scroll-column">
+            {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
+            <div
+              className={`reader-scroll${ytDocked ? " has-yt-docked" : ""}${
+                readerView !== "web" && showBackToTop && !ytDocked
+                  ? " has-back-to-top"
+                  : ""
+              }`}
+              ref={scrollRef}
+              onScroll={onScroll}
+              onMouseOver={(e) => {
+                const target = e.target as HTMLElement | null;
+                if (!target || target.closest(".img-action-bar")) return;
+                const img = target.closest("img") as HTMLImageElement | null;
+                const validImg =
+                  img &&
+                  (bodyRef.current?.contains(img) ||
+                    img.classList.contains("reader-hero")) &&
+                  img.dataset.paprState !== "error" &&
+                  img.style.display !== "none"
+                    ? img
+                    : null;
+                if (!validImg) {
+                  if (hoveredImage) setHoveredImage(null);
+                  return;
                 }
-              >
-                {isXPost ? (
-                  <span className="src-badge" aria-hidden="true">
-                    {parserGlyph}
+                const rawSrc =
+                  validImg.dataset.paprSrc ||
+                  validImg.currentSrc ||
+                  validImg.getAttribute("src") ||
+                  "";
+                const resolved = resolveArticleImageUrl(rawSrc);
+                if (!isActionableImageUrl(resolved)) {
+                  if (hoveredImage) setHoveredImage(null);
+                  return;
+                }
+                const scroller = scrollRef.current;
+                if (!scroller) return;
+                const scRect = scroller.getBoundingClientRect();
+                const imgRect = validImg.getBoundingClientRect();
+                const hasLayoutSize = imgRect.width > 0 || imgRect.height > 0;
+                if (
+                  hasLayoutSize &&
+                  (imgRect.width < 64 || imgRect.height < 64)
+                ) {
+                  if (hoveredImage) setHoveredImage(null);
+                  return;
+                }
+                const top = Math.max(
+                  0,
+                  Math.round(
+                    imgRect.top - scRect.top + scroller.scrollTop + 10,
+                  ),
+                );
+                const minLeft = scRect.width > 0 ? 88 : 0;
+                const left = Math.max(
+                  minLeft,
+                  Math.round(
+                    imgRect.right - scRect.left + scroller.scrollLeft - 10,
+                  ),
+                );
+                const displaySrc =
+                  validImg.currentSrc ||
+                  validImg.getAttribute("src") ||
+                  undefined;
+                const referer =
+                  validImg.getAttribute("data-source-url") || undefined;
+                const alt = validImg.getAttribute("alt")?.trim() || undefined;
+                if (
+                  hoveredImage &&
+                  hoveredImage.url === resolved &&
+                  hoveredImage.top === top &&
+                  hoveredImage.left === left
+                ) {
+                  return;
+                }
+                setHoveredImage({
+                  url: resolved,
+                  displaySrc,
+                  referer,
+                  alt,
+                  top,
+                  left,
+                });
+              }}
+              onFocus={(e) => {
+                const target = e.target as HTMLElement | null;
+                if (!target || target.closest(".img-action-bar")) return;
+                const img = target.closest("img") as HTMLImageElement | null;
+                const validImg =
+                  img &&
+                  (bodyRef.current?.contains(img) ||
+                    img.classList.contains("reader-hero")) &&
+                  img.dataset.paprState !== "error" &&
+                  img.style.display !== "none"
+                    ? img
+                    : null;
+                if (!validImg) return;
+                const rawSrc =
+                  validImg.dataset.paprSrc ||
+                  validImg.currentSrc ||
+                  validImg.getAttribute("src") ||
+                  "";
+                const resolved = resolveArticleImageUrl(rawSrc);
+                if (!isActionableImageUrl(resolved)) return;
+                const scroller = scrollRef.current;
+                if (!scroller) return;
+                const scRect = scroller.getBoundingClientRect();
+                const imgRect = validImg.getBoundingClientRect();
+                const hasLayoutSize = imgRect.width > 0 || imgRect.height > 0;
+                if (
+                  hasLayoutSize &&
+                  (imgRect.width < 64 || imgRect.height < 64)
+                ) {
+                  return;
+                }
+                const minLeft = scRect.width > 0 ? 88 : 0;
+                setHoveredImage({
+                  url: resolved,
+                  displaySrc:
+                    validImg.currentSrc ||
+                    validImg.getAttribute("src") ||
+                    undefined,
+                  referer:
+                    validImg.getAttribute("data-source-url") || undefined,
+                  alt: validImg.getAttribute("alt")?.trim() || undefined,
+                  top: Math.max(
+                    0,
+                    Math.round(
+                      imgRect.top - scRect.top + scroller.scrollTop + 10,
+                    ),
+                  ),
+                  left: Math.max(
+                    minLeft,
+                    Math.round(
+                      imgRect.right - scRect.left + scroller.scrollLeft - 10,
+                    ),
+                  ),
+                });
+              }}
+              onBlur={(e) => {
+                const next = e.relatedTarget as HTMLElement | null;
+                if (
+                  hoveredImage &&
+                  (!next ||
+                    (!next.closest(".img-action-bar") && !next.closest("img")))
+                ) {
+                  setHoveredImage(null);
+                }
+              }}
+              onMouseLeave={() => {
+                if (hoveredImage) setHoveredImage(null);
+              }}
+              onMouseDownCapture={(e) => {
+                // Snapshot the range before WebKit/WKWebView can collapse or replace it
+                // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
+                // in WKWebView that swallows the contextmenu event itself.
+                if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
+                  if (ctxSyntheticLinkRef.current) {
+                    clearCtxVisualHighlight();
+                  }
+                  rightClickActiveRef.current = true;
+                  const sel = window.getSelection();
+                  const liveRange =
+                    sel && !sel.isCollapsed && sel.rangeCount > 0
+                      ? sel.getRangeAt(0)
+                      : null;
+                  if (liveRange && rangeInsideScroller(liveRange)) {
+                    ctxSavedRangeRef.current = liveRange.cloneRange();
+                    ctxSavedTextRef.current = sel!.toString().trim();
+                  } else if (
+                    isRangeUsable(lastSelectionRangeRef.current) &&
+                    lastSelectionTextRef.current &&
+                    (lastSelectionCollapsedAtRef.current === 0 ||
+                      Date.now() - lastSelectionCollapsedAtRef.current < 300)
+                  ) {
+                    ctxSavedRangeRef.current =
+                      lastSelectionRangeRef.current.cloneRange();
+                    ctxSavedTextRef.current = lastSelectionTextRef.current;
+                  } else {
+                    ctxSavedRangeRef.current = null;
+                    ctxSavedTextRef.current = "";
+                  }
+                }
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                if (ctxSyntheticLinkRef.current) {
+                  clearCtxVisualHighlight();
+                }
+                // Capture what the click landed on so the menu can add image-, link-,
+                // and selection-specific actions (the native menu is suppressed
+                // app-wide; see main.tsx).
+                const target = e.target as HTMLElement;
+                const img = target.closest("img") as HTMLImageElement | null;
+                const anchor = target.closest(
+                  "a[href]",
+                ) as HTMLAnchorElement | null;
+                let linkUrl: string | undefined;
+                if (anchor) {
+                  const rawHref = anchor.getAttribute("href")?.trim();
+                  if (rawHref && !rawHref.startsWith("#")) {
+                    try {
+                      const parsed = a.url
+                        ? new URL(rawHref, a.url)
+                        : new URL(rawHref);
+                      if (
+                        parsed.protocol === "http:" ||
+                        parsed.protocol === "https:" ||
+                        parsed.protocol === "mailto:"
+                      ) {
+                        linkUrl = parsed.href;
+                      }
+                    } catch {
+                      // Ignore malformed or unsupported link URLs.
+                    }
+                  }
+                }
+                if (
+                  ctxActiveLinkRef.current &&
+                  ctxActiveLinkRef.current !== anchor
+                ) {
+                  ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
+                  ctxActiveLinkRef.current = null;
+                }
+                const sel = window.getSelection();
+                const liveRange =
+                  sel && !sel.isCollapsed && sel.rangeCount > 0
+                    ? sel.getRangeAt(0).cloneRange()
+                    : null;
+                const savedRange = isRangeUsable(ctxSavedRangeRef.current)
+                  ? ctxSavedRangeRef.current.cloneRange()
+                  : null;
+                const activeRange =
+                  rightClickActiveRef.current && savedRange
+                    ? savedRange
+                    : (liveRange ?? savedRange);
+                const selection =
+                  rightClickActiveRef.current &&
+                  savedRange &&
+                  ctxSavedTextRef.current
+                    ? ctxSavedTextRef.current
+                    : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
+                      (savedRange ? ctxSavedTextRef.current : "");
+
+                let selectionRects: {
+                  left: number;
+                  top: number;
+                  width: number;
+                  height: number;
+                }[] = [];
+                if (activeRange) {
+                  ctxSyntheticLinkRef.current = false;
+                  ctxSavedRangeRef.current = activeRange.cloneRange();
+                  ctxSavedTextRef.current = selection;
+                  selectionRects = measureSelectionRects(activeRange);
+                  const useCssHighlight = selectionRects.length === 0;
+                  applyCtxVisualHighlight(activeRange, useCssHighlight);
+                  if (ctxRafRef.current != null) {
+                    window.cancelAnimationFrame(ctxRafRef.current);
+                  }
+                  ctxRafRef.current = window.requestAnimationFrame(() => {
+                    ctxRafRef.current = null;
+                    applyCtxVisualHighlight(activeRange, useCssHighlight);
+                  });
+                } else if (anchor) {
+                  anchor.setAttribute("data-ctx-active", "1");
+                  ctxActiveLinkRef.current = anchor;
+                  ctxSyntheticLinkRef.current = true;
+                  try {
+                    const linkRange = document.createRange();
+                    linkRange.selectNodeContents(anchor);
+                    ctxSavedRangeRef.current = linkRange.cloneRange();
+                    applyCtxVisualHighlight(linkRange);
+                    if (ctxRafRef.current != null) {
+                      window.cancelAnimationFrame(ctxRafRef.current);
+                    }
+                    ctxRafRef.current = window.requestAnimationFrame(() => {
+                      ctxRafRef.current = null;
+                      applyCtxVisualHighlight(linkRange);
+                    });
+                  } catch {
+                    // Ignore range errors on detached anchors.
+                  }
+                }
+
+                setCtxMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  // data-papr-src holds the real address when the image was
+                  // recovered through the backend and src is an inline data: URL.
+                  imageUrl:
+                    img?.dataset.paprSrc ||
+                    img?.currentSrc ||
+                    img?.getAttribute("src") ||
+                    undefined,
+                  imageDisplaySrc:
+                    img?.currentSrc || img?.getAttribute("src") || undefined,
+                  // Merged-digest images carry the original article URL for the
+                  // Referer walk (see saveImage); absent for ordinary articles.
+                  imageUrlReferer:
+                    img?.getAttribute("data-source-url") || undefined,
+                  imageAlt: img?.getAttribute("alt")?.trim() || undefined,
+                  linkUrl,
+                  selection: selection || undefined,
+                  hasActiveRange: Boolean(activeRange),
+                  selectionRects:
+                    selectionRects.length > 0 ? selectionRects : undefined,
+                });
+              }}
+            >
+              {ctxMenu?.selectionRects && ctxMenu.selectionRects.length > 0 && (
+                <div className="ctx-sel-overlay" aria-hidden="true">
+                  {ctxMenu.selectionRects.map((r, i) => (
+                    <span
+                      // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                      key={i}
+                      className="ctx-sel-rect"
+                      style={{
+                        left: r.left,
+                        top: r.top,
+                        width: r.width,
+                        height: r.height,
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
+              {findOpen && canUseReaderFind && (
+                <ReaderFindBar
+                  query={findQuery}
+                  onQueryChange={setFindQuery}
+                  caseSensitive={findCaseSensitive}
+                  onToggleCaseSensitive={() => setFindCaseSensitive((v) => !v)}
+                  focusTrigger={findFocusTrigger}
+                  bodyRef={bodyRef}
+                  scrollRef={scrollRef}
+                  contentRevision={`${a.id}:${translationMode}:${bodyMountVersion}:${displayBody.length}:${a.extractedHtml ? 1 : 0}`}
+                  language={i18n.language}
+                  onClose={closeReaderFind}
+                />
+              )}
+              <article className="article reader-content" key={a.id}>
+                {a.sourceType === "ai_dedup" ? (
+                  // The AI-dedup virtual source is hidden from the sidebar —
+                  // rendering it as a clickable feed button would jump to an
+                  // orphaned query, so it stays a plain label.
+                  <span className="article-feed">
+                    <Icon name="rss" size={13} />
+                    {a.feedTitle}
                   </span>
                 ) : (
-                  <Icon name="rss" size={13} />
-                )}
-                {a.feedTitle}
-              </button>
-            )}
-            {isXPost ? (
-              <h1
-                className="sr-only"
-                lang={translatedTitle ? normalizedTargetLang : undefined}
-              >
-                {translatedTitle || a.title}
-              </h1>
-            ) : translationMode === "bilingual" &&
-              translatedTitle &&
-              translatedTitle.trim() !== a.title.trim() ? (
-              <div className="article-title-bilingual">
-                <h1 className="article-title" lang={normalizedTargetLang}>
-                  {translatedTitle}
-                </h1>
-                <p className="article-title-orig">{a.title}</p>
-              </div>
-            ) : (
-              <h1
-                className="article-title"
-                lang={translatedTitle ? normalizedTargetLang : undefined}
-              >
-                {translatedTitle || a.title}
-              </h1>
-            )}
-            {/* An X post's date lives in the card head, so the generic meta line
-              would print it twice — it only surfaces here while a full-text
-              extraction is in flight. */}
-            {(!isXPost || extract.isPending) && (
-              <ArticleMetaRow>
-                {!isXPost && a.author && (
-                  <span className="author">{a.author}</span>
-                )}
-                {!isXPost && a.publishedAt && (
-                  <span className="article-meta-item">
-                    {a.author && (
-                      <span className="article-meta-sep" aria-hidden="true">
-                        ·
-                      </span>
-                    )}
-                    <span>{fullDate(a.publishedAt)}</span>
-                  </span>
-                )}
-                {showReadingTime && !isXPost && (
-                  <span className="article-meta-item">
-                    {(a.author || a.publishedAt) && (
-                      <span className="article-meta-sep" aria-hidden="true">
-                        ·
-                      </span>
-                    )}
-                    <span>
-                      {t("reader.readMinutes", { count: readMinutes })}
-                    </span>
-                  </span>
-                )}
-                {extract.isPending && (
-                  <span className="article-meta-item">
-                    {!isXPost &&
-                      (a.author || a.publishedAt || showReadingTime) && (
-                        <span className="article-meta-sep" aria-hidden="true">
-                          ·
-                        </span>
-                      )}
-                    <span>{t("reader.extractingFullText")}</span>
-                  </span>
-                )}
-                {isSafeWebUrl(a.url) && !isXPost && (
-                  <span className="article-meta-item">
-                    {(a.author ||
-                      a.publishedAt ||
-                      showReadingTime ||
-                      extract.isPending) && (
-                      <span className="article-meta-sep" aria-hidden="true">
-                        ·
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="article-meta-comments-btn"
-                      data-testid="reader-meta-original-link"
-                      title={t("reader.tbOpenInBrowser")}
-                      aria-label={t("reader.tbOpenInBrowser")}
-                      onClick={() => {
-                        if (isSafeWebUrl(a.url)) {
-                          openUrl(a.url).catch(() => {});
-                        }
-                      }}
-                    >
-                      <Icon name="open" size={12} />
-                      <span>{t("reader.metaOriginal")}</span>
-                    </button>
-                  </span>
-                )}
-                {commentsUrl && !isXPost && (
-                  <span className="article-meta-item">
-                    {(a.author ||
-                      a.publishedAt ||
-                      showReadingTime ||
-                      extract.isPending ||
-                      isSafeWebUrl(a.url)) && (
-                      <span className="article-meta-sep" aria-hidden="true">
-                        ·
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="article-meta-comments-btn"
-                      data-testid="reader-comments-meta-btn"
-                      title={commentsCopy.toolbarTooltip(commentsHost)}
-                      aria-label={commentsCopy.toolbarAriaLabel(commentsHost)}
-                      onClick={() => {
-                        openUrl(commentsUrl).catch(() => {});
-                      }}
-                    >
-                      <Icon name="chat" size={13} />
-                      <span>{commentsCopy.metaLabel(commentsHost)}</span>
-                    </button>
-                  </span>
-                )}
-              </ArticleMetaRow>
-            )}
-
-            {a.sourceType === "local_document" && a.url && (
-              <div className="article-meta reader-meta-compact">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    void api.openLocalDocumentFile(a.id).catch(reportError);
-                  }}
-                >
-                  <Icon name="open" size={13} />
-                  <span>{t("localDocs.openOriginalFile")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={reimportingDoc}
-                  onClick={() => {
-                    setReimportingDoc(true);
-                    api
-                      .reimportLocalDocument(a.id)
-                      .then((res) => {
-                        if (res.error) {
-                          toast.error(res.error);
-                        } else {
-                          void qc.invalidateQueries({
-                            queryKey: ["article", a.id],
-                          });
-                          void qc.invalidateQueries({ queryKey: ["articles"] });
-                          onToast(t("localDocs.reimportedToast"));
-                        }
-                      })
-                      .catch(reportError)
-                      .finally(() => setReimportingDoc(false));
-                  }}
-                >
-                  <Icon name="refresh" size={13} />
-                  <span>
-                    {reimportingDoc
-                      ? t("localDocs.reimporting")
-                      : t("localDocs.reimport")}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            <TriageBadge
-              triage={a.triage}
-              variant="reader"
-              onRescue={rescueFromTriage}
-            />
-
-            {articleTopics.data && articleTopics.data.length > 0 && (
-              <div className="article-topics">
-                {articleTopics.data.map((tp) => (
-                  <span key={tp.topicId} className="article-topic-chip-wrap">
-                    <button
-                      type="button"
-                      className="article-topic-chip"
-                      style={
-                        { "--tag-c": tagColor(tp.color) } as React.CSSProperties
-                      }
-                      onClick={() =>
-                        useUi
-                          .getState()
-                          .select(
-                            { kind: "topic", value: tp.topicId },
-                            tp.topicName,
-                          )
-                      }
-                    >
-                      <span className="tag-dot" />
-                      {tp.topicName}
-                    </button>
-                    <button
-                      type="button"
-                      className="article-topic-pin"
-                      title={t("topics.pinMilestone")}
-                      aria-label={t("topics.pinMilestone")}
-                      onClick={() => openPinEditor(tp.topicId)}
-                    >
-                      📌
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {topicPinId != null && (
-              // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-              <div
-                className="topic-pin-bar"
-                role="group"
-                aria-label={t("topics.pinMilestone")}
-              >
-                <span>
-                  {t("topics.pinMilestone")} ·{" "}
-                  {
-                    articleTopics.data?.find((tp) => tp.topicId === topicPinId)
-                      ?.topicName
-                  }
-                </span>
-                <input
-                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-                  autoFocus
-                  aria-label={t("topics.milestoneNotePlaceholder")}
-                  value={topicNote}
-                  maxLength={100}
-                  placeholder={t("topics.milestoneNotePlaceholder")}
-                  onChange={(e) => {
-                    noteVersionRef.current += 1;
-                    setTopicNote(e.target.value);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      pinTopicMilestone(topicPinId);
-                    }
-                    if (e.key === "Escape" && !e.nativeEvent.isComposing)
-                      setTopicPinId(null);
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => pinTopicMilestone(topicPinId)}
-                >
-                  {t("common.save")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => unpinTopicMilestone(topicPinId)}
-                >
-                  {t("topics.unpinMilestone")}
-                </button>
-              </div>
-            )}
-
-            {a.tags.length > 0 && (
-              <div className="article-tags">
-                {a.tags.map((tag) => (
                   <button
                     type="button"
-                    key={tag.id}
-                    className="article-tag"
-                    style={
-                      { "--tag-c": tagColor(tag.color) } as React.CSSProperties
-                    }
+                    className="article-feed"
+                    title={t("reader.viewAllFromFeed")}
                     onClick={() =>
                       useUi
                         .getState()
-                        .select({ kind: "tag", value: tag.id }, tag.name)
+                        .select({ kind: "feed", value: a.feedId }, a.feedTitle)
                     }
                   >
-                    <span className="tag-dot" />
-                    {tag.name}
+                    {isXPost ? (
+                      <span className="src-badge" aria-hidden="true">
+                        {parserGlyph}
+                      </span>
+                    ) : (
+                      <Icon name="rss" size={13} />
+                    )}
+                    {a.feedTitle}
                   </button>
-                ))}
-              </div>
-            )}
-
-            {a.articleKind === "ai_merged" && (
-              <div className="reader-merged-banner">
-                <span>
-                  <Icon name="layers" size={13} />{" "}
-                  {t("dedup.mergedBanner", { count: a.mergedSources.length })}
-                </span>
-                <div className="reader-merged-actions">
-                  <button
-                    type="button"
-                    className="reader-merged-undo"
-                    disabled={undoingMerge || deletingDigest}
-                    onClick={handleUndoMerge}
+                )}
+                {isXPost ? (
+                  <h1
+                    className="sr-only"
+                    lang={translatedTitle ? normalizedTargetLang : undefined}
                   >
-                    {t("dedup.undoMerge")}
-                  </button>
-                  <button
-                    type="button"
-                    className="reader-merged-delete"
-                    disabled={undoingMerge || deletingDigest}
-                    aria-label={t("dedup.deleteDigest")}
-                    onClick={() => setConfirmDeleteDigest(true)}
+                    {translatedTitle || a.title}
+                  </h1>
+                ) : translationMode === "bilingual" &&
+                  translatedTitle &&
+                  translatedTitle.trim() !== a.title.trim() ? (
+                  <div className="article-title-bilingual">
+                    <h1 className="article-title" lang={normalizedTargetLang}>
+                      {translatedTitle}
+                    </h1>
+                    <p className="article-title-orig">{a.title}</p>
+                  </div>
+                ) : (
+                  <h1
+                    className="article-title"
+                    lang={translatedTitle ? normalizedTargetLang : undefined}
                   >
-                    {t("dedup.deleteDigest")}
-                  </button>
-                </div>
-              </div>
-            )}
+                    {translatedTitle || a.title}
+                  </h1>
+                )}
+                {/* An X post's date lives in the card head, so the generic meta line
+              would print it twice — it only surfaces here while a full-text
+              extraction is in flight. */}
+                {(!isXPost || extract.isPending) && (
+                  <ArticleMetaRow>
+                    {!isXPost && a.author && (
+                      <span className="author">{a.author}</span>
+                    )}
+                    {!isXPost && a.publishedAt && (
+                      <span className="article-meta-item">
+                        {a.author && (
+                          <span className="article-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <span>{fullDate(a.publishedAt)}</span>
+                      </span>
+                    )}
+                    {showReadingTime && !isXPost && (
+                      <span className="article-meta-item">
+                        {(a.author || a.publishedAt) && (
+                          <span className="article-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <span>
+                          {t("reader.readMinutes", { count: readMinutes })}
+                        </span>
+                      </span>
+                    )}
+                    {extract.isPending && (
+                      <span className="article-meta-item">
+                        {!isXPost &&
+                          (a.author || a.publishedAt || showReadingTime) && (
+                            <span
+                              className="article-meta-sep"
+                              aria-hidden="true"
+                            >
+                              ·
+                            </span>
+                          )}
+                        <span>{t("reader.extractingFullText")}</span>
+                      </span>
+                    )}
+                    {isSafeWebUrl(a.url) && !isXPost && (
+                      <span className="article-meta-item">
+                        {(a.author ||
+                          a.publishedAt ||
+                          showReadingTime ||
+                          extract.isPending) && (
+                          <span className="article-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="article-meta-comments-btn"
+                          data-testid="reader-meta-original-link"
+                          title={t("reader.tbOpenInBrowser")}
+                          aria-label={t("reader.tbOpenInBrowser")}
+                          onClick={() => {
+                            if (isSafeWebUrl(a.url)) {
+                              openUrl(a.url).catch(() => {});
+                            }
+                          }}
+                        >
+                          <Icon name="open" size={12} />
+                          <span>{t("reader.metaOriginal")}</span>
+                        </button>
+                      </span>
+                    )}
+                    {commentsUrl && !isXPost && (
+                      <span className="article-meta-item">
+                        {(a.author ||
+                          a.publishedAt ||
+                          showReadingTime ||
+                          extract.isPending ||
+                          isSafeWebUrl(a.url)) && (
+                          <span className="article-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="article-meta-comments-btn"
+                          data-testid="reader-comments-meta-btn"
+                          title={commentsCopy.toolbarTooltip(commentsHost)}
+                          aria-label={commentsCopy.toolbarAriaLabel(
+                            commentsHost,
+                          )}
+                          onClick={() => {
+                            openUrl(commentsUrl).catch(() => {});
+                          }}
+                        >
+                          <Icon name="chat" size={13} />
+                          <span>{commentsCopy.metaLabel(commentsHost)}</span>
+                        </button>
+                      </span>
+                    )}
+                  </ArticleMetaRow>
+                )}
 
-            {/* The AI summary card sits between the article head (title, meta,
+                {a.sourceType === "local_document" && a.url && (
+                  <div className="article-meta reader-meta-compact">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        void api.openLocalDocumentFile(a.id).catch(reportError);
+                      }}
+                    >
+                      <Icon name="open" size={13} />
+                      <span>{t("localDocs.openOriginalFile")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={reimportingDoc}
+                      onClick={() => {
+                        setReimportingDoc(true);
+                        api
+                          .reimportLocalDocument(a.id)
+                          .then((res) => {
+                            if (res.error) {
+                              toast.error(res.error);
+                            } else {
+                              void qc.invalidateQueries({
+                                queryKey: ["article", a.id],
+                              });
+                              void qc.invalidateQueries({
+                                queryKey: ["articles"],
+                              });
+                              onToast(t("localDocs.reimportedToast"));
+                            }
+                          })
+                          .catch(reportError)
+                          .finally(() => setReimportingDoc(false));
+                      }}
+                    >
+                      <Icon name="refresh" size={13} />
+                      <span>
+                        {reimportingDoc
+                          ? t("localDocs.reimporting")
+                          : t("localDocs.reimport")}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                <TriageBadge
+                  triage={a.triage}
+                  variant="reader"
+                  onRescue={rescueFromTriage}
+                />
+
+                {articleTopics.data && articleTopics.data.length > 0 && (
+                  <div className="article-topics">
+                    {articleTopics.data.map((tp) => (
+                      <span
+                        key={tp.topicId}
+                        className="article-topic-chip-wrap"
+                      >
+                        <button
+                          type="button"
+                          className="article-topic-chip"
+                          style={
+                            {
+                              "--tag-c": tagColor(tp.color),
+                            } as React.CSSProperties
+                          }
+                          onClick={() =>
+                            useUi
+                              .getState()
+                              .select(
+                                { kind: "topic", value: tp.topicId },
+                                tp.topicName,
+                              )
+                          }
+                        >
+                          <span className="tag-dot" />
+                          {tp.topicName}
+                        </button>
+                        <button
+                          type="button"
+                          className="article-topic-pin"
+                          title={t("topics.pinMilestone")}
+                          aria-label={t("topics.pinMilestone")}
+                          onClick={() => openPinEditor(tp.topicId)}
+                        >
+                          📌
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {topicPinId != null && (
+                  // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+                  <div
+                    className="topic-pin-bar"
+                    role="group"
+                    aria-label={t("topics.pinMilestone")}
+                  >
+                    <span>
+                      {t("topics.pinMilestone")} ·{" "}
+                      {
+                        articleTopics.data?.find(
+                          (tp) => tp.topicId === topicPinId,
+                        )?.topicName
+                      }
+                    </span>
+                    <input
+                      // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                      autoFocus
+                      aria-label={t("topics.milestoneNotePlaceholder")}
+                      value={topicNote}
+                      maxLength={100}
+                      placeholder={t("topics.milestoneNotePlaceholder")}
+                      onChange={(e) => {
+                        noteVersionRef.current += 1;
+                        setTopicNote(e.target.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          pinTopicMilestone(topicPinId);
+                        }
+                        if (e.key === "Escape" && !e.nativeEvent.isComposing)
+                          setTopicPinId(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => pinTopicMilestone(topicPinId)}
+                    >
+                      {t("common.save")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => unpinTopicMilestone(topicPinId)}
+                    >
+                      {t("topics.unpinMilestone")}
+                    </button>
+                  </div>
+                )}
+
+                {a.tags.length > 0 && (
+                  <div className="article-tags">
+                    {a.tags.map((tag) => (
+                      <button
+                        type="button"
+                        key={tag.id}
+                        className="article-tag"
+                        style={
+                          {
+                            "--tag-c": tagColor(tag.color),
+                          } as React.CSSProperties
+                        }
+                        onClick={() =>
+                          useUi
+                            .getState()
+                            .select({ kind: "tag", value: tag.id }, tag.name)
+                        }
+                      >
+                        <span className="tag-dot" />
+                        {tag.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {a.articleKind === "ai_merged" && (
+                  <div className="reader-merged-banner">
+                    <span>
+                      <Icon name="layers" size={13} />{" "}
+                      {t("dedup.mergedBanner", {
+                        count: a.mergedSources.length,
+                      })}
+                    </span>
+                    <div className="reader-merged-actions">
+                      <button
+                        type="button"
+                        className="reader-merged-undo"
+                        disabled={undoingMerge || deletingDigest}
+                        onClick={handleUndoMerge}
+                      >
+                        {t("dedup.undoMerge")}
+                      </button>
+                      <button
+                        type="button"
+                        className="reader-merged-delete"
+                        disabled={undoingMerge || deletingDigest}
+                        aria-label={t("dedup.deleteDigest")}
+                        onClick={() => setConfirmDeleteDigest(true)}
+                      >
+                        {t("dedup.deleteDigest")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* The AI summary card sits between the article head (title, meta,
               tags) and its content — the same above-the-article placement
               Folo uses. Keyed with the article element, so it remounts and
               re-seeds from the new article's cached summary on switch. */}
-            <AISummary article={a} />
+                <AISummary article={a} />
 
-            {showInlineExtractPrompt && (
-              <div className="reader-extract-prompt">
-                <span className="reader-extract-prompt-text">
-                  <Icon name="text" size={13} />
-                  <span>{t("reader.extractPromptHint")}</span>
-                </span>
-                <button
-                  type="button"
-                  className="reader-extract-prompt-btn"
-                  disabled={extract.isPending}
-                  onClick={() => extract.mutate(a.id)}
-                >
-                  {extract.isPending
-                    ? t("reader.extractingFullText")
-                    : t("reader.extractPromptBtn")}
-                </button>
-              </div>
-            )}
-
-            {ytId ? (
-              <>
-                <div
-                  ref={ytSlotRef}
-                  className={`reader-yt-slot${ytDocked ? " is-docked" : ""}`}
-                >
-                  <div
-                    className="reader-yt-player"
-                    style={
-                      ytDocked && ytMiniPos
-                        ? { right: ytMiniPos.right, bottom: ytMiniPos.bottom }
-                        : undefined
-                    }
-                  >
-                    <div className="reader-yt-mini-head" hidden={!ytDocked}>
-                      <span className="reader-yt-mini-status">
-                        {activeYtSec !== null
-                          ? t("reader.ytMiniPlaying", {
-                              time: formatYtTimestamp(activeYtSec),
-                            })
-                          : t("reader.ytMiniLabel")}
-                      </span>
-                      <div className="reader-yt-mini-actions">
-                        <button
-                          type="button"
-                          className="reader-yt-mini-btn"
-                          title={t("reader.ytMiniReturnTop")}
-                          aria-label={t("reader.ytMiniReturnTop")}
-                          onClick={handleYtReturnToTop}
-                        >
-                          <Icon name="arrow-up" size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="reader-yt-mini-btn"
-                          title={t("reader.ytMiniDismiss")}
-                          aria-label={t("reader.ytMiniDismiss")}
-                          onClick={() => setYtMiniDismissed(true)}
-                        >
-                          <Icon name="x" size={14} />
-                        </button>
-                      </div>
-                    </div>
-                    {useNativeYtView ? (
-                      <div
-                        ref={ytFrameHostRef}
-                        className="reader-yt-frame"
-                        data-yt-native="true"
-                      />
-                    ) : ytPlayerFailed ? (
-                      <div
-                        className="reader-yt-frame reader-yt-frame-error"
-                        role="alert"
-                      >
-                        <span>{t("reader.ytPlayerFailed")}</span>
-                        <button
-                          type="button"
-                          className="reader-yt-bar-action"
-                          onClick={() => {
-                            if (tauriDesktop) {
-                              setYtNativeFailed(false);
-                            } else {
-                              void ytEmbedOriginQuery.refetch();
-                            }
-                          }}
-                        >
-                          {t("reader.ytRetryTranscript")}
-                        </button>
-                      </div>
-                    ) : ytBridgePending || !ytEmbed ? (
-                      <div className="reader-yt-frame" aria-busy="true" />
-                    ) : (
-                      <iframe
-                        key="yt-iframe"
-                        ref={ytIframeRef}
-                        className="reader-yt-frame"
-                        // Privacy-enhanced host (routed through the local
-                        // loopback HTTP bridge when falling back from the
-                        // native child webview). `enablejsapi=1` allows
-                        // jump-to-time `seekTo` commands via `postMessage`
-                        // without reloading the iframe or reader.
-                        src={ytEmbed.src}
-                        title={a.title}
-                        referrerPolicy="strict-origin-when-cross-origin"
-                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-                        allowFullScreen
-                        onLoad={() => {
-                          ytIframeRef.current?.contentWindow?.postMessage(
-                            JSON.stringify({ event: "listening" }),
-                            ytEmbed.targetOrigin,
-                          );
-                        }}
-                      />
-                    )}
+                {showInlineExtractPrompt && (
+                  <div className="reader-extract-prompt">
+                    <span className="reader-extract-prompt-text">
+                      <Icon name="text" size={13} />
+                      <span>{t("reader.extractPromptHint")}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="reader-extract-prompt-btn"
+                      disabled={extract.isPending}
+                      onClick={() => extract.mutate(a.id)}
+                    >
+                      {extract.isPending
+                        ? t("reader.extractingFullText")
+                        : t("reader.extractPromptBtn")}
+                    </button>
                   </div>
-                </div>
-                {(() => {
-                  const isLoadingTranscript =
-                    extract.isPending && extract.variables === a.id;
-                  const issueForArticle =
-                    ytExtractIssue?.articleId === a.id
-                      ? ytExtractIssue.kind
-                      : null;
-                  const issueMessageForArticle =
-                    ytExtractIssue?.articleId === a.id
-                      ? ytExtractIssue.message
-                      : null;
-                  const issueCodeForArticle =
-                    ytExtractIssue?.articleId === a.id
-                      ? ytExtractIssue.code
-                      : null;
-                  const isAuthIssue = Boolean(
-                    issueCodeForArticle &&
-                      YOUTUBE_AUTH_ERROR_CODES.has(issueCodeForArticle),
-                  );
-                  const needsReauthButton = ytNeedsReauth || isAuthIssue;
-                  const barState = isLoadingTranscript
-                    ? "loading"
-                    : hasExtracted
-                      ? showExtracted
-                        ? "showing"
-                        : "ready"
-                      : issueForArticle === "no_captions"
-                        ? "empty"
-                        : issueForArticle === "error"
-                          ? "error"
-                          : "idle";
-                  const isInitialSignInRequired =
-                    needsReauthButton &&
-                    issueCodeForArticle === "youtubeSignInRequired" &&
-                    !ytSignedIn;
-                  return (
+                )}
+
+                {ytId ? (
+                  <>
                     <div
-                      className={`reader-yt-bar reader-yt-bar--${barState}`}
-                      data-state={barState}
+                      ref={ytSlotRef}
+                      className={`reader-yt-slot${ytDocked ? " is-docked" : ""}`}
                     >
-                      <span
-                        className="reader-yt-bar-status"
-                        role={barState === "error" ? "alert" : "status"}
-                        aria-live={
-                          barState === "error" ? "assertive" : "polite"
-                        }
-                      >
-                        <span
-                          className="reader-yt-bar-dot"
-                          aria-hidden="true"
-                        />
-                        <span>
-                          {barState === "showing"
-                            ? t("reader.ytTranscriptShowing")
-                            : barState === "ready"
-                              ? t("reader.ytTranscriptReady")
-                              : barState === "empty"
-                                ? t("reader.ytNoCaptions")
-                                : barState === "error"
-                                  ? (issueMessageForArticle ??
-                                    t("reader.ytTranscriptFailed"))
-                                  : t("reader.ytTranscriptLabel")}
-                        </span>
-                      </span>
-                      <div className="reader-yt-bar-actions">
-                        {tauriDesktop && (
-                          <>
-                            <button
-                              type="button"
-                              className={`reader-yt-bar-util${needsReauthButton ? " is-reauth" : ""}`}
-                              title={
-                                isInitialSignInRequired
-                                  ? t("reader.ytSignInHint")
-                                  : needsReauthButton
-                                    ? t("reader.ytReSignInHint")
-                                    : ytSignedIn
-                                      ? t("reader.ytAccountHint")
-                                      : t("reader.ytSignInHint")
+                      <div
+                        className="reader-yt-player"
+                        style={
+                          ytDocked && ytMiniPos
+                            ? {
+                                right: ytMiniPos.right,
+                                bottom: ytMiniPos.bottom,
                               }
-                              onClick={handleYoutubeSignin}
-                            >
-                              {isInitialSignInRequired
-                                ? t("reader.ytSignIn")
-                                : needsReauthButton
-                                  ? t("reader.ytReSignIn")
-                                  : ytSignedIn
-                                    ? t("reader.ytSignedIn")
-                                    : t("reader.ytSignIn")}
-                            </button>
-                            <button
-                              type="button"
-                              className="reader-yt-bar-util reader-yt-bar-util-icon"
-                              title={t("reader.ytReloadPlayer")}
-                              aria-label={t("reader.ytReloadPlayer")}
-                              onClick={handleYoutubeReload}
-                            >
-                              <Icon name="refresh" size={13} />
-                            </button>
-                          </>
-                        )}
-                        {barState !== "empty" && (
-                          <button
-                            type="button"
-                            className="reader-yt-bar-action"
-                            disabled={
-                              extract.isPending || (!hasExtracted && !a.url)
-                            }
-                            aria-busy={isLoadingTranscript || undefined}
-                            onClick={() =>
-                              hasExtracted
-                                ? setShowExtracted((v) => !v)
-                                : extract.mutate(a.id)
-                            }
-                          >
-                            {isLoadingTranscript
-                              ? t("reader.ytLoadingTranscript")
-                              : barState === "showing"
-                                ? t("reader.ytShowDescription")
-                                : barState === "ready"
-                                  ? t("reader.ytShowTranscript")
-                                  : barState === "error"
-                                    ? t("reader.ytRetryTranscript")
-                                    : t("reader.ytLoadTranscript")}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </>
-            ) : (
-              a.imageUrl &&
-              // Skip the hero when the body already embeds the same image, so
-              // feeds that repeat their lead image don't show it twice.
-              !body.includes(a.imageUrl) &&
-              // Also skip it when the body opens with its own image/video — the
-              // article already leads with a visual, so a separate thumbnail on
-              // top would just be a redundant (often mismatched) image (#97).
-              !leadsWithMedia && (
-                <div
-                  className={`reader-hero-frame${heroStatus === "error" ? " reader-hero-frame--broken" : ""}`}
-                  data-papr-state={heroStatus}
-                >
-                  {heroStatus === "error" ? (
-                    <div
-                      className="reader-hero-placeholder"
-                      role="img"
-                      aria-label={t("reader.imageUnavailable")}
-                    >
-                      <span>{t("reader.imageUnavailable")}</span>
-                    </div>
-                  ) : (
-                    <img
-                      className="reader-hero"
-                      src={heroDataUrl ?? a.imageUrl}
-                      alt=""
-                      // The original URL when src is a recovered data: URL, so the
-                      // context-menu copy/save actions see a real address.
-                      data-papr-src={heroDataUrl ? a.imageUrl : undefined}
-                      // No Referer, for the same hotlink-protection reason feed-body
-                      // images are sanitized this way (e.g. *.sinaimg.cn 403s a
-                      // request carrying our origin). See `sanitize`.
-                      referrerPolicy="no-referrer"
-                      onLoad={() => setHeroStatus("loaded")}
-                      // Same recovery as body images: hosts that *require* a Referer
-                      // (cdnfile.sspai.com) 403 the direct load, so retry through
-                      // the backend's Referer-fallback fetch before giving up.
-                      onError={() => {
-                        // A failing data: URL means the recovered bytes weren't a
-                        // renderable image — don't loop, give up.
-                        if (heroDataUrl) {
-                          setHeroStatus("error");
-                          return;
+                            : undefined
                         }
-                        const articleId = a.id;
-                        api
-                          .fetchImage(a.imageUrl!, a.url)
-                          .then((buf) => {
-                            if (
-                              useUi.getState().selectedArticleId !== articleId
-                            )
-                              return;
-                            setHeroDataUrl(imageDataUrl(a.imageUrl!, buf));
-                          })
-                          .catch(() => {
-                            if (
-                              useUi.getState().selectedArticleId !== articleId
-                            )
-                              return;
-                            setHeroStatus("error");
-                          });
-                      }}
-                    />
-                  )}
-                </div>
-              )
-            )}
-
-            {primaryAudioTrack &&
-              (() => {
-                const isPlaying = playingSrc === primaryAudioTrack.src;
-                const isQueued = playerQueue.some((q) => q.articleId === a.id);
-                const durBadge = formatDurationBadge(a.durationSecs);
-                const isThisEpisodePlaying =
-                  playerTrack?.kind === "audio" &&
-                  playerTrack.articleId === a.id;
-                return (
-                  <div className="episode-bar">
-                    <div className="episode-bar-main">
-                      <button
-                        type="button"
-                        className={`episode ${isPlaying ? "playing" : ""}`}
-                        onClick={() => playTrack(primaryAudioTrack)}
                       >
-                        <span className="episode-play">
-                          <Icon name={isPlaying ? "pause" : "play"} size={15} />
-                        </span>
-                        <span className="episode-text">
-                          {isPlaying
-                            ? t("reader.episodePlaying")
-                            : t("reader.episodePlay")}
-                        </span>
-                        {durBadge && (
-                          <span className="episode-duration">{durBadge}</span>
-                        )}
-                      </button>
-
-                      <div className="episode-bar-actions">
-                        <button
-                          type="button"
-                          className={`episode-action-btn${isQueued ? " active" : ""}`}
-                          onClick={() => {
-                            enqueueTrack(primaryAudioTrack);
-                            onToast(t("reader.podcastQueued"));
-                          }}
-                          title={t("reader.podcastAddQueue")}
-                        >
-                          <Icon name={isQueued ? "check" : "plus"} size={12} />
-                          <span>
-                            {isQueued
-                              ? t("reader.podcastInQueue")
-                              : t("reader.podcastQueue")}
+                        <div className="reader-yt-mini-head" hidden={!ytDocked}>
+                          <span className="reader-yt-mini-status">
+                            {activeYtSec !== null
+                              ? t("reader.ytMiniPlaying", {
+                                  time: formatYtTimestamp(activeYtSec),
+                                })
+                              : t("reader.ytMiniLabel")}
                           </span>
-                        </button>
-
-                        {typeof api.downloadPodcastEpisode === "function" &&
-                          (() => {
-                            const isStartingForThis =
-                              startPodcastDownload.isPending &&
-                              startPodcastDownload.variables === a.id;
-                            const isDeletingForThis =
-                              deletePodcastDownloadMut.isPending &&
-                              deletePodcastDownloadMut.variables === a.id;
-                            const progressForThis =
-                              downloadProgress?.articleId === a.id
-                                ? downloadProgress
-                                : null;
-                            const isDownloading =
-                              isStartingForThis ||
-                              progressForThis?.status === "downloading" ||
-                              podcastDownload?.status === "downloading";
-                            const isCached =
-                              !isDownloading &&
-                              podcastDownload?.status === "completed";
-                            const pct =
-                              progressForThis?.totalBytes &&
-                              progressForThis.totalBytes > 0
-                                ? Math.min(
-                                    100,
-                                    Math.round(
-                                      (progressForThis.downloadedBytes /
-                                        progressForThis.totalBytes) *
-                                        100,
-                                    ),
-                                  )
-                                : null;
-                            if (isDownloading) {
-                              return (
-                                <button
-                                  type="button"
-                                  className="episode-action-btn active"
-                                  onClick={() =>
-                                    cancelPodcastDownloadMut.mutate(a.id)
-                                  }
-                                  title={t("reader.podcastCancelDownload")}
-                                >
-                                  <Icon name="x" size={12} />
-                                  <span>
-                                    {pct !== null
-                                      ? t("reader.podcastDownloadingPct", {
-                                          pct,
-                                        })
-                                      : t("reader.podcastDownloading")}
-                                  </span>
-                                </button>
-                              );
-                            }
-                            if (isCached) {
-                              return (
-                                <button
-                                  type="button"
-                                  className="episode-action-btn active"
-                                  onClick={() =>
-                                    setConfirmDeleteDownload({
-                                      articleId: a.id,
-                                      sizeBytes:
-                                        podcastDownload?.totalBytes ??
-                                        podcastDownload?.downloadedBytes ??
-                                        0,
-                                    })
-                                  }
-                                  disabled={isDeletingForThis}
-                                  title={t("reader.podcastRemoveOffline")}
-                                >
-                                  <Icon name="check" size={12} />
-                                  <span>{t("reader.podcastOfflineReady")}</span>
-                                </button>
-                              );
-                            }
-                            return (
-                              <button
-                                type="button"
-                                className="episode-action-btn"
-                                onClick={() =>
-                                  startPodcastDownload.mutate(a.id)
-                                }
-                                title={t("reader.podcastDownloadOffline")}
-                              >
-                                <Icon name="download" size={12} />
-                                <span>{t("reader.podcastDownload")}</span>
-                              </button>
-                            );
-                          })()}
-
-                        {podcastChapters.length > 0 && (
-                          <div
-                            className="podcast-chapters-wrap"
-                            ref={chaptersWrapRef}
-                          >
+                          <div className="reader-yt-mini-actions">
                             <button
                               type="button"
-                              className={`episode-action-btn${chaptersOpen ? " active" : ""}`}
-                              onClick={() => setChaptersOpen((v) => !v)}
-                              aria-expanded={chaptersOpen}
+                              className="reader-yt-mini-btn"
+                              title={t("reader.ytMiniReturnTop")}
+                              aria-label={t("reader.ytMiniReturnTop")}
+                              onClick={handleYtReturnToTop}
                             >
-                              <Icon name="list" size={12} />
-                              <span>
-                                {t("reader.podcastChapters", {
-                                  count: podcastChapters.length,
-                                })}
-                              </span>
+                              <Icon name="arrow-up" size={14} />
                             </button>
-                            {chaptersOpen && (
-                              <ReaderChaptersPopover
-                                chapters={podcastChapters}
-                                isThisEpisodePlaying={isThisEpisodePlaying}
-                                onSelectChapter={handleSelectChapter}
-                              />
-                            )}
-                          </div>
-                        )}
-
-                        {canLoadPodcastTranscript && (
-                          <button
-                            type="button"
-                            className="episode-action-btn"
-                            disabled={
-                              loadingOfficialTranscriptForThis ||
-                              asrRunningForThis
-                            }
-                            aria-busy={
-                              loadingOfficialTranscriptForThis || undefined
-                            }
-                            onClick={() => loadPodcastTranscript.mutate(a.id)}
-                          >
-                            <Icon name="text" size={12} />
-                            <span>
-                              {loadingOfficialTranscriptForThis
-                                ? t("reader.podcastLoadingTranscript")
-                                : t("reader.podcastLoadTranscript")}
-                            </span>
-                          </button>
-                        )}
-
-                        {!hasPodcastTranscript &&
-                          (!canLoadPodcastTranscript ||
-                            Boolean(officialTranscriptErrorForThis) ||
-                            asrRunningForThis) && (
                             <button
                               type="button"
-                              className="episode-action-btn"
+                              className="reader-yt-mini-btn"
+                              title={t("reader.ytMiniDismiss")}
+                              aria-label={t("reader.ytMiniDismiss")}
+                              onClick={() => setYtMiniDismissed(true)}
+                            >
+                              <Icon name="x" size={14} />
+                            </button>
+                          </div>
+                        </div>
+                        {useNativeYtView ? (
+                          <div
+                            ref={ytFrameHostRef}
+                            className="reader-yt-frame"
+                            data-yt-native="true"
+                          />
+                        ) : ytPlayerFailed ? (
+                          <div
+                            className="reader-yt-frame reader-yt-frame-error"
+                            role="alert"
+                          >
+                            <span>{t("reader.ytPlayerFailed")}</span>
+                            <button
+                              type="button"
+                              className="reader-yt-bar-action"
                               onClick={() => {
-                                if (asrRunningForThis || asrNeedsConfig) {
-                                  setPodcastView("transcript");
+                                if (tauriDesktop) {
+                                  setYtNativeFailed(false);
                                 } else {
-                                  startPodcastAsr(Boolean(a.transcriptUrl));
+                                  void ytEmbedOriginQuery.refetch();
                                 }
                               }}
                             >
-                              <Icon name="sparkle" size={12} />
-                              <span>
-                                {asrRunningForThis
-                                  ? t("reader.podcastAsrTranscribingShort")
-                                  : t("reader.podcastAsrTranscribe")}
-                              </span>
+                              {t("reader.ytRetryTranscript")}
                             </button>
-                          )}
-                      </div>
-                    </div>
-
-                    <div className="episode-bar-nav">
-                      <div
-                        className="podcast-view-seg"
-                        role="tablist"
-                        aria-label={t("reader.podcastViewMode")}
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={podcastView === "shownotes"}
-                          className={podcastView === "shownotes" ? "on" : ""}
-                          onClick={() => {
-                            setPodcastView("shownotes");
-                            setShowExtracted(false);
-                          }}
-                        >
-                          {t("reader.podcastShowNotes")}
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={podcastView === "transcript"}
-                          className={podcastView === "transcript" ? "on" : ""}
-                          onClick={() => {
-                            setPodcastView("transcript");
-                            if (hasPodcastTranscript) setShowExtracted(true);
-                          }}
-                        >
-                          {t("reader.podcastTranscript")}
-                        </button>
-                        {podcastStudyTabsEnabled && (
-                          <>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={podcastView === "guide"}
-                              className={podcastView === "guide" ? "on" : ""}
-                              onClick={() => setPodcastView("guide")}
-                            >
-                              {t("reader.podcastGuide")}
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={podcastView === "deepread"}
-                              className={podcastView === "deepread" ? "on" : ""}
-                              onClick={() => setPodcastView("deepread")}
-                            >
-                              {t("reader.podcastDeepRead")}
-                            </button>
-                          </>
+                          </div>
+                        ) : ytBridgePending || !ytEmbed ? (
+                          <div className="reader-yt-frame" aria-busy="true" />
+                        ) : (
+                          <iframe
+                            key="yt-iframe"
+                            ref={ytIframeRef}
+                            className="reader-yt-frame"
+                            // Privacy-enhanced host (routed through the local
+                            // loopback HTTP bridge when falling back from the
+                            // native child webview). `enablejsapi=1` allows
+                            // jump-to-time `seekTo` commands via `postMessage`
+                            // without reloading the iframe or reader.
+                            src={ytEmbed.src}
+                            title={a.title}
+                            referrerPolicy="strict-origin-when-cross-origin"
+                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                            allowFullScreen
+                            onLoad={() => {
+                              ytIframeRef.current?.contentWindow?.postMessage(
+                                JSON.stringify({ event: "listening" }),
+                                ytEmbed.targetOrigin,
+                              );
+                            }}
+                          />
                         )}
                       </div>
                     </div>
-                  </div>
-                );
-              })()}
-            {a.enclosures
-              .filter((e) => e.mimeType?.startsWith("video"))
-              .map((e, i) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                <div className="enclosure" key={`v${i}`}>
-                  {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
-                  <video controls src={e.url} />
-                </div>
-              ))}
+                    {(() => {
+                      const isLoadingTranscript =
+                        extract.isPending && extract.variables === a.id;
+                      const issueForArticle =
+                        ytExtractIssue?.articleId === a.id
+                          ? ytExtractIssue.kind
+                          : null;
+                      const issueMessageForArticle =
+                        ytExtractIssue?.articleId === a.id
+                          ? ytExtractIssue.message
+                          : null;
+                      const issueCodeForArticle =
+                        ytExtractIssue?.articleId === a.id
+                          ? ytExtractIssue.code
+                          : null;
+                      const isAuthIssue = Boolean(
+                        issueCodeForArticle &&
+                          YOUTUBE_AUTH_ERROR_CODES.has(issueCodeForArticle),
+                      );
+                      const needsReauthButton = ytNeedsReauth || isAuthIssue;
+                      const barState = isLoadingTranscript
+                        ? "loading"
+                        : hasExtracted
+                          ? showExtracted
+                            ? "showing"
+                            : "ready"
+                          : issueForArticle === "no_captions"
+                            ? "empty"
+                            : issueForArticle === "error"
+                              ? "error"
+                              : "idle";
+                      const isInitialSignInRequired =
+                        needsReauthButton &&
+                        issueCodeForArticle === "youtubeSignInRequired" &&
+                        !ytSignedIn;
+                      return (
+                        <div
+                          className={`reader-yt-bar reader-yt-bar--${barState}`}
+                          data-state={barState}
+                        >
+                          <span
+                            className="reader-yt-bar-status"
+                            role={barState === "error" ? "alert" : "status"}
+                            aria-live={
+                              barState === "error" ? "assertive" : "polite"
+                            }
+                          >
+                            <span
+                              className="reader-yt-bar-dot"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {barState === "showing"
+                                ? t("reader.ytTranscriptShowing")
+                                : barState === "ready"
+                                  ? t("reader.ytTranscriptReady")
+                                  : barState === "empty"
+                                    ? t("reader.ytNoCaptions")
+                                    : barState === "error"
+                                      ? (issueMessageForArticle ??
+                                        t("reader.ytTranscriptFailed"))
+                                      : t("reader.ytTranscriptLabel")}
+                            </span>
+                          </span>
+                          <div className="reader-yt-bar-actions">
+                            {tauriDesktop && (
+                              <>
+                                <button
+                                  type="button"
+                                  className={`reader-yt-bar-util${needsReauthButton ? " is-reauth" : ""}`}
+                                  title={
+                                    isInitialSignInRequired
+                                      ? t("reader.ytSignInHint")
+                                      : needsReauthButton
+                                        ? t("reader.ytReSignInHint")
+                                        : ytSignedIn
+                                          ? t("reader.ytAccountHint")
+                                          : t("reader.ytSignInHint")
+                                  }
+                                  onClick={handleYoutubeSignin}
+                                >
+                                  {isInitialSignInRequired
+                                    ? t("reader.ytSignIn")
+                                    : needsReauthButton
+                                      ? t("reader.ytReSignIn")
+                                      : ytSignedIn
+                                        ? t("reader.ytSignedIn")
+                                        : t("reader.ytSignIn")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="reader-yt-bar-util reader-yt-bar-util-icon"
+                                  title={t("reader.ytReloadPlayer")}
+                                  aria-label={t("reader.ytReloadPlayer")}
+                                  onClick={handleYoutubeReload}
+                                >
+                                  <Icon name="refresh" size={13} />
+                                </button>
+                              </>
+                            )}
+                            {barState !== "empty" && (
+                              <button
+                                type="button"
+                                className="reader-yt-bar-action"
+                                disabled={
+                                  extract.isPending || (!hasExtracted && !a.url)
+                                }
+                                aria-busy={isLoadingTranscript || undefined}
+                                onClick={() =>
+                                  hasExtracted
+                                    ? setShowExtracted((v) => !v)
+                                    : extract.mutate(a.id)
+                                }
+                              >
+                                {isLoadingTranscript
+                                  ? t("reader.ytLoadingTranscript")
+                                  : barState === "showing"
+                                    ? t("reader.ytShowDescription")
+                                    : barState === "ready"
+                                      ? t("reader.ytShowTranscript")
+                                      : barState === "error"
+                                        ? t("reader.ytRetryTranscript")
+                                        : t("reader.ytLoadTranscript")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  a.imageUrl &&
+                  // Skip the hero when the body already embeds the same image, so
+                  // feeds that repeat their lead image don't show it twice.
+                  !body.includes(a.imageUrl) &&
+                  // Also skip it when the body opens with its own image/video — the
+                  // article already leads with a visual, so a separate thumbnail on
+                  // top would just be a redundant (often mismatched) image (#97).
+                  !leadsWithMedia && (
+                    <div
+                      className={`reader-hero-frame${heroStatus === "error" ? " reader-hero-frame--broken" : ""}`}
+                      data-papr-state={heroStatus}
+                    >
+                      {heroStatus === "error" ? (
+                        <div
+                          className="reader-hero-placeholder"
+                          role="img"
+                          aria-label={t("reader.imageUnavailable")}
+                        >
+                          <span>{t("reader.imageUnavailable")}</span>
+                        </div>
+                      ) : (
+                        <img
+                          className="reader-hero"
+                          src={heroDataUrl ?? a.imageUrl}
+                          alt=""
+                          // The original URL when src is a recovered data: URL, so the
+                          // context-menu copy/save actions see a real address.
+                          data-papr-src={heroDataUrl ? a.imageUrl : undefined}
+                          // No Referer, for the same hotlink-protection reason feed-body
+                          // images are sanitized this way (e.g. *.sinaimg.cn 403s a
+                          // request carrying our origin). See `sanitize`.
+                          referrerPolicy="no-referrer"
+                          onLoad={() => setHeroStatus("loaded")}
+                          // Same recovery as body images: hosts that *require* a Referer
+                          // (cdnfile.sspai.com) 403 the direct load, so retry through
+                          // the backend's Referer-fallback fetch before giving up.
+                          onError={() => {
+                            // A failing data: URL means the recovered bytes weren't a
+                            // renderable image — don't loop, give up.
+                            if (heroDataUrl) {
+                              setHeroStatus("error");
+                              return;
+                            }
+                            const articleId = a.id;
+                            api
+                              .fetchImage(a.imageUrl!, a.url)
+                              .then((buf) => {
+                                if (
+                                  useUi.getState().selectedArticleId !==
+                                  articleId
+                                )
+                                  return;
+                                setHeroDataUrl(imageDataUrl(a.imageUrl!, buf));
+                              })
+                              .catch(() => {
+                                if (
+                                  useUi.getState().selectedArticleId !==
+                                  articleId
+                                )
+                                  return;
+                                setHeroStatus("error");
+                              });
+                          }}
+                        />
+                      )}
+                    </div>
+                  )
+                )}
 
-            {showToggle &&
-              !(hasPodcastTranscript && podcastView === "transcript") &&
-              podcastView !== "guide" &&
-              podcastView !== "deepread" && (
-                // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-                <div
-                  className="tr-toggle"
-                  role="group"
-                  aria-label={t("reader.tbTranslate")}
-                >
-                  <div className="tr-seg">
-                    <button
-                      type="button"
-                      className={translationMode === "original" ? "on" : ""}
-                      aria-pressed={translationMode === "original"}
-                      onClick={() => setTranslationMode("original")}
+                {primaryAudioTrack &&
+                  (() => {
+                    const isPlaying = playingSrc === primaryAudioTrack.src;
+                    const isQueued = playerQueue.some(
+                      (q) => q.articleId === a.id,
+                    );
+                    const durBadge = formatDurationBadge(a.durationSecs);
+                    const isThisEpisodePlaying =
+                      playerTrack?.kind === "audio" &&
+                      playerTrack.articleId === a.id;
+                    return (
+                      <div className="episode-bar">
+                        <div className="episode-bar-main">
+                          <button
+                            type="button"
+                            className={`episode ${isPlaying ? "playing" : ""}`}
+                            onClick={() => playTrack(primaryAudioTrack)}
+                          >
+                            <span className="episode-play">
+                              <Icon
+                                name={isPlaying ? "pause" : "play"}
+                                size={15}
+                              />
+                            </span>
+                            <span className="episode-text">
+                              {isPlaying
+                                ? t("reader.episodePlaying")
+                                : t("reader.episodePlay")}
+                            </span>
+                            {durBadge && (
+                              <span className="episode-duration">
+                                {durBadge}
+                              </span>
+                            )}
+                          </button>
+
+                          <div className="episode-bar-actions">
+                            <button
+                              type="button"
+                              className={`episode-action-btn${isQueued ? " active" : ""}`}
+                              onClick={() => {
+                                enqueueTrack(primaryAudioTrack);
+                                onToast(t("reader.podcastQueued"));
+                              }}
+                              title={t("reader.podcastAddQueue")}
+                            >
+                              <Icon
+                                name={isQueued ? "check" : "plus"}
+                                size={12}
+                              />
+                              <span>
+                                {isQueued
+                                  ? t("reader.podcastInQueue")
+                                  : t("reader.podcastQueue")}
+                              </span>
+                            </button>
+
+                            {typeof api.downloadPodcastEpisode === "function" &&
+                              (() => {
+                                const isStartingForThis =
+                                  startPodcastDownload.isPending &&
+                                  startPodcastDownload.variables === a.id;
+                                const isDeletingForThis =
+                                  deletePodcastDownloadMut.isPending &&
+                                  deletePodcastDownloadMut.variables === a.id;
+                                const progressForThis =
+                                  downloadProgress?.articleId === a.id
+                                    ? downloadProgress
+                                    : null;
+                                const isDownloading =
+                                  isStartingForThis ||
+                                  progressForThis?.status === "downloading" ||
+                                  podcastDownload?.status === "downloading";
+                                const isCached =
+                                  !isDownloading &&
+                                  podcastDownload?.status === "completed";
+                                const pct =
+                                  progressForThis?.totalBytes &&
+                                  progressForThis.totalBytes > 0
+                                    ? Math.min(
+                                        100,
+                                        Math.round(
+                                          (progressForThis.downloadedBytes /
+                                            progressForThis.totalBytes) *
+                                            100,
+                                        ),
+                                      )
+                                    : null;
+                                if (isDownloading) {
+                                  return (
+                                    <button
+                                      type="button"
+                                      className="episode-action-btn active"
+                                      onClick={() =>
+                                        cancelPodcastDownloadMut.mutate(a.id)
+                                      }
+                                      title={t("reader.podcastCancelDownload")}
+                                    >
+                                      <Icon name="x" size={12} />
+                                      <span>
+                                        {pct !== null
+                                          ? t("reader.podcastDownloadingPct", {
+                                              pct,
+                                            })
+                                          : t("reader.podcastDownloading")}
+                                      </span>
+                                    </button>
+                                  );
+                                }
+                                if (isCached) {
+                                  return (
+                                    <button
+                                      type="button"
+                                      className="episode-action-btn active"
+                                      onClick={() =>
+                                        setConfirmDeleteDownload({
+                                          articleId: a.id,
+                                          sizeBytes:
+                                            podcastDownload?.totalBytes ??
+                                            podcastDownload?.downloadedBytes ??
+                                            0,
+                                        })
+                                      }
+                                      disabled={isDeletingForThis}
+                                      title={t("reader.podcastRemoveOffline")}
+                                    >
+                                      <Icon name="check" size={12} />
+                                      <span>
+                                        {t("reader.podcastOfflineReady")}
+                                      </span>
+                                    </button>
+                                  );
+                                }
+                                return (
+                                  <button
+                                    type="button"
+                                    className="episode-action-btn"
+                                    onClick={() =>
+                                      startPodcastDownload.mutate(a.id)
+                                    }
+                                    title={t("reader.podcastDownloadOffline")}
+                                  >
+                                    <Icon name="download" size={12} />
+                                    <span>{t("reader.podcastDownload")}</span>
+                                  </button>
+                                );
+                              })()}
+
+                            {podcastChapters.length > 0 && (
+                              <div
+                                className="podcast-chapters-wrap"
+                                ref={chaptersWrapRef}
+                              >
+                                <button
+                                  type="button"
+                                  className={`episode-action-btn${chaptersOpen ? " active" : ""}`}
+                                  onClick={() => setChaptersOpen((v) => !v)}
+                                  aria-expanded={chaptersOpen}
+                                >
+                                  <Icon name="list" size={12} />
+                                  <span>
+                                    {t("reader.podcastChapters", {
+                                      count: podcastChapters.length,
+                                    })}
+                                  </span>
+                                </button>
+                                {chaptersOpen && (
+                                  <ReaderChaptersPopover
+                                    chapters={podcastChapters}
+                                    isThisEpisodePlaying={isThisEpisodePlaying}
+                                    onSelectChapter={handleSelectChapter}
+                                  />
+                                )}
+                              </div>
+                            )}
+
+                            {canLoadPodcastTranscript && (
+                              <button
+                                type="button"
+                                className="episode-action-btn"
+                                disabled={
+                                  loadingOfficialTranscriptForThis ||
+                                  asrRunningForThis
+                                }
+                                aria-busy={
+                                  loadingOfficialTranscriptForThis || undefined
+                                }
+                                onClick={() =>
+                                  loadPodcastTranscript.mutate(a.id)
+                                }
+                              >
+                                <Icon name="text" size={12} />
+                                <span>
+                                  {loadingOfficialTranscriptForThis
+                                    ? t("reader.podcastLoadingTranscript")
+                                    : t("reader.podcastLoadTranscript")}
+                                </span>
+                              </button>
+                            )}
+
+                            {!hasPodcastTranscript &&
+                              (!canLoadPodcastTranscript ||
+                                Boolean(officialTranscriptErrorForThis) ||
+                                asrRunningForThis) && (
+                                <button
+                                  type="button"
+                                  className="episode-action-btn"
+                                  onClick={() => {
+                                    if (asrRunningForThis || asrNeedsConfig) {
+                                      setPodcastView("transcript");
+                                    } else {
+                                      startPodcastAsr(Boolean(a.transcriptUrl));
+                                    }
+                                  }}
+                                >
+                                  <Icon name="sparkle" size={12} />
+                                  <span>
+                                    {asrRunningForThis
+                                      ? t("reader.podcastAsrTranscribingShort")
+                                      : t("reader.podcastAsrTranscribe")}
+                                  </span>
+                                </button>
+                              )}
+                          </div>
+                        </div>
+
+                        <div className="episode-bar-nav">
+                          <div
+                            className="podcast-view-seg"
+                            role="tablist"
+                            aria-label={t("reader.podcastViewMode")}
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={podcastView === "shownotes"}
+                              className={
+                                podcastView === "shownotes" ? "on" : ""
+                              }
+                              onClick={() => {
+                                setPodcastView("shownotes");
+                                setShowExtracted(false);
+                              }}
+                            >
+                              {t("reader.podcastShowNotes")}
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={podcastView === "transcript"}
+                              className={
+                                podcastView === "transcript" ? "on" : ""
+                              }
+                              onClick={() => {
+                                setPodcastView("transcript");
+                                if (hasPodcastTranscript)
+                                  setShowExtracted(true);
+                              }}
+                            >
+                              {t("reader.podcastTranscript")}
+                            </button>
+                            {podcastStudyTabsEnabled && (
+                              <>
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={podcastView === "guide"}
+                                  className={
+                                    podcastView === "guide" ? "on" : ""
+                                  }
+                                  onClick={() => setPodcastView("guide")}
+                                >
+                                  {t("reader.podcastGuide")}
+                                </button>
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={podcastView === "deepread"}
+                                  className={
+                                    podcastView === "deepread" ? "on" : ""
+                                  }
+                                  onClick={() => setPodcastView("deepread")}
+                                >
+                                  {t("reader.podcastDeepRead")}
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                {a.enclosures
+                  .filter((e) => e.mimeType?.startsWith("video"))
+                  .map((e, i) => (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                    <div className="enclosure" key={`v${i}`}>
+                      {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
+                      <video controls src={e.url} />
+                    </div>
+                  ))}
+
+                {showToggle &&
+                  !(hasPodcastTranscript && podcastView === "transcript") &&
+                  podcastView !== "guide" &&
+                  podcastView !== "deepread" && (
+                    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+                    <div
+                      className="tr-toggle"
+                      role="group"
+                      aria-label={t("reader.tbTranslate")}
                     >
-                      {t("reader.original")}
-                    </button>
-                    <button
-                      type="button"
-                      className={translationMode === "bilingual" ? "on" : ""}
-                      aria-pressed={translationMode === "bilingual"}
-                      onClick={() => selectTranslationMode("bilingual")}
-                    >
-                      {t("reader.bilingual")}
-                    </button>
-                    <button
-                      type="button"
-                      className={translationMode === "translation" ? "on" : ""}
-                      aria-pressed={translationMode === "translation"}
-                      onClick={() => selectTranslationMode("translation")}
-                    >
-                      {t("reader.translation")}
-                    </button>
-                  </div>
-                  {/* Temporary per-article switchers — change engine or language for
+                      <div className="tr-seg">
+                        <button
+                          type="button"
+                          className={translationMode === "original" ? "on" : ""}
+                          aria-pressed={translationMode === "original"}
+                          onClick={() => setTranslationMode("original")}
+                        >
+                          {t("reader.original")}
+                        </button>
+                        <button
+                          type="button"
+                          className={
+                            translationMode === "bilingual" ? "on" : ""
+                          }
+                          aria-pressed={translationMode === "bilingual"}
+                          onClick={() => selectTranslationMode("bilingual")}
+                        >
+                          {t("reader.bilingual")}
+                        </button>
+                        <button
+                          type="button"
+                          className={
+                            translationMode === "translation" ? "on" : ""
+                          }
+                          aria-pressed={translationMode === "translation"}
+                          onClick={() => selectTranslationMode("translation")}
+                        >
+                          {t("reader.translation")}
+                        </button>
+                      </div>
+                      {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}
-                  <select
-                    className="s-select tr-sel"
-                    value={engine}
-                    aria-label={t("reader.translateEngine")}
-                    onChange={(e) => {
-                      setTmpEngine(e.target.value);
-                      run(targetLang, e.target.value, true);
-                    }}
-                  >
-                    <option value="llm">
-                      {t("reader.translateEngineLlm")}
-                    </option>
-                    <option value="google">Google</option>
-                    <option value="deepl">DeepL</option>
-                    <option value="bing">Bing</option>
-                  </select>
-                  <select
-                    className="s-select tr-sel"
-                    value={targetLang}
-                    aria-label={t("reader.translateTitle")}
-                    onChange={(e) => {
-                      setTmpLang(e.target.value);
-                      run(e.target.value, engine);
-                    }}
-                  >
-                    {LANGUAGES.map((l) => (
-                      <option key={l.code} value={l.code}>
-                        {l.label}
-                      </option>
-                    ))}
-                  </select>
-                  <TranslationStatusBar
-                    phase={statusPhase}
-                    done={statusDone}
-                    total={statusTotal}
-                    remaining={statusRemaining}
-                    isLegacyCachedOnly={isLegacyCachedOnly}
-                    legacyRetranslateLabel={t("reader.retranslateBilingual")}
-                    language={i18n.language}
-                    onCancel={() => cancelTranslate(a.id)}
-                    onResume={() => run(targetLang, engine, false)}
-                    onRetranslate={() => run(targetLang, engine, true)}
-                  />
-                </div>
-              )}
+                      <select
+                        className="s-select tr-sel"
+                        value={engine}
+                        aria-label={t("reader.translateEngine")}
+                        onChange={(e) => {
+                          setTmpEngine(e.target.value);
+                          run(targetLang, e.target.value, true);
+                        }}
+                      >
+                        <option value="llm">
+                          {t("reader.translateEngineLlm")}
+                        </option>
+                        <option value="google">Google</option>
+                        <option value="deepl">DeepL</option>
+                        <option value="bing">Bing</option>
+                      </select>
+                      <select
+                        className="s-select tr-sel"
+                        value={targetLang}
+                        aria-label={t("reader.translateTitle")}
+                        onChange={(e) => {
+                          setTmpLang(e.target.value);
+                          run(e.target.value, engine);
+                        }}
+                      >
+                        {LANGUAGES.map((l) => (
+                          <option key={l.code} value={l.code}>
+                            {l.label}
+                          </option>
+                        ))}
+                      </select>
+                      <TranslationStatusBar
+                        phase={statusPhase}
+                        done={statusDone}
+                        total={statusTotal}
+                        remaining={statusRemaining}
+                        isLegacyCachedOnly={isLegacyCachedOnly}
+                        legacyRetranslateLabel={t(
+                          "reader.retranslateBilingual",
+                        )}
+                        language={i18n.language}
+                        onCancel={() => cancelTranslate(a.id)}
+                        onResume={() => run(targetLang, engine, false)}
+                        onRetranslate={() => run(targetLang, engine, true)}
+                      />
+                    </div>
+                  )}
 
-            {primaryAudioTrack &&
-            podcastStudyTabsEnabled &&
-            (podcastView === "guide" || podcastView === "deepread") ? (
-              <div className="article-body podcast-study-body-wrap">
-                <Suspense fallback={null}>
-                  <PodcastStudyPanel
-                    key={`${a.id}-${podcastView}`}
-                    kind={podcastView}
-                    article={a}
-                    audioTrack={primaryAudioTrack}
-                    showInlineTimestamps={podcastShowInlineTimestamps}
-                  />
-                </Suspense>
-              </div>
-            ) : (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
-              podcastView === "transcript" ? (
-              <div className="article-body podcast-transcript-body">
-                <Suspense fallback={null}>
-                  <PodcastTranscriptView
-                    articleId={a.id}
-                    articleTitle={a.title}
-                    cues={podcastCues}
-                    audioTrack={primaryAudioTrack}
-                    translationMode={translationMode}
-                    translatedBlocks={translatedBlocks}
-                    translatedLang={normalizedTargetLang}
-                    translating={translating}
-                    translationProgress={
-                      jobForTarget
-                        ? { done: jobForTarget.done, total: jobForTarget.total }
-                        : null
-                    }
-                    onSelectTranslationMode={selectPodcastSubtitleMode}
-                    autoFollowDefault={podcastAutoFollow}
-                    scrollContainerRef={scrollRef}
-                    hasOfficialTranscript={Boolean(a.transcriptUrl)}
-                    onLoadOfficialTranscript={() =>
-                      loadPodcastTranscript.mutate(a.id)
-                    }
-                    loadingOfficialTranscript={loadingOfficialTranscriptForThis}
-                    officialTranscriptError={officialTranscriptErrorForThis}
-                    asrEngineLabel={asrEngineLabel}
-                    asrLocalEngine={effectiveAsrLocalEngine}
-                    asrNeedsConfig={asrNeedsConfig}
-                    asrMissingConfigMessage={asrMissingConfigMessage}
-                    asrRunning={asrRunningForThis}
-                    asrProgress={asrJob?.progress ?? null}
-                    asrError={asrJob?.error ?? null}
-                    onStartAsr={() => startPodcastAsr(Boolean(a.transcriptUrl))}
-                    onCancelAsr={cancelPodcastAsrRun}
-                  />
-                </Suspense>
-              </div>
-            ) : (
-              /* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */
-              /* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */
-              <div
-                className="article-body"
-                lang={
-                  translationMode === "translation" && hasTranslation
-                    ? normalizedTargetLang
-                    : undefined
-                }
-                ref={setBodyRef}
-                onClick={handleBodyClick}
-                // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-                dangerouslySetInnerHTML={bodyHtml}
-              />
-            )}
-          </article>
-          {hoveredImage && (
-            <div
-              className="img-action-bar"
-              role="toolbar"
-              aria-label={t("reader.imageActionsLabel")}
-              style={{ top: hoveredImage.top, left: hoveredImage.left }}
-            >
-              <button
-                type="button"
-                className={`img-action-btn${copyingImageUrl === hoveredImage.url ? " is-busy" : ""}`}
-                aria-label={t("reader.copyImage")}
-                title={
-                  copyingImageUrl === hoveredImage.url
-                    ? t("reader.copyingImage")
-                    : t("reader.copyImage")
-                }
-                aria-busy={copyingImageUrl === hoveredImage.url}
-                disabled={copyingImageUrl === hoveredImage.url}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void copyImage(
-                    hoveredImage.url,
-                    hoveredImage.referer,
-                    hoveredImage.displaySrc,
-                  );
-                }}
-              >
-                <Icon
-                  name={
-                    copyingImageUrl === hoveredImage.url ? "refresh" : "copy"
-                  }
-                  size={14}
-                  className={
-                    copyingImageUrl === hoveredImage.url
-                      ? "spinning"
-                      : undefined
-                  }
-                />
-              </button>
-              <button
-                type="button"
-                className={`img-action-btn${savingImageUrl === hoveredImage.url ? " is-busy" : ""}`}
-                aria-label={t("reader.saveImageToLocal")}
-                title={
-                  savingImageUrl === hoveredImage.url
-                    ? t("reader.savingImage")
-                    : t("reader.saveImageToLocal")
-                }
-                aria-busy={savingImageUrl === hoveredImage.url}
-                disabled={savingImageUrl === hoveredImage.url}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void saveImage(
-                    hoveredImage.url,
-                    hoveredImage.referer,
-                    hoveredImage.alt,
-                    hoveredImage.displaySrc,
-                  );
-                }}
-              >
-                <Icon
-                  name={
-                    savingImageUrl === hoveredImage.url ? "refresh" : "download"
-                  }
-                  size={14}
-                  className={
-                    savingImageUrl === hoveredImage.url ? "spinning" : undefined
-                  }
-                />
-              </button>
-              {eagleEnabled && isHttpImageUrl(hoveredImage.url) && (
-                <button
-                  type="button"
-                  className={`img-action-btn eagle-img-btn${savingEagleUrl === hoveredImage.url ? " is-saving" : ""}`}
-                  aria-label={t("reader.saveToEagle")}
-                  title={t("reader.saveToEagle")}
-                  aria-busy={savingEagleUrl === hoveredImage.url}
-                  disabled={savingEagleUrl === hoveredImage.url}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    void saveImageToEagle(
-                      hoveredImage.url,
-                      hoveredImage.referer,
-                      hoveredImage.alt,
-                    );
-                  }}
-                >
-                  <Icon
-                    name={
-                      savingEagleUrl === hoveredImage.url ? "refresh" : "eagle"
-                    }
-                    size={14}
-                    className={
-                      savingEagleUrl === hoveredImage.url
-                        ? "spinning"
+                {primaryAudioTrack &&
+                podcastStudyTabsEnabled &&
+                (podcastView === "guide" || podcastView === "deepread") ? (
+                  <div className="article-body podcast-study-body-wrap">
+                    <Suspense fallback={null}>
+                      <PodcastStudyPanel
+                        key={`${a.id}-${podcastView}`}
+                        kind={podcastView}
+                        article={a}
+                        audioTrack={primaryAudioTrack}
+                        showInlineTimestamps={podcastShowInlineTimestamps}
+                      />
+                    </Suspense>
+                  </div>
+                ) : (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
+                  podcastView === "transcript" ? (
+                  <div className="article-body podcast-transcript-body">
+                    <Suspense fallback={null}>
+                      <PodcastTranscriptView
+                        articleId={a.id}
+                        articleTitle={a.title}
+                        cues={podcastCues}
+                        audioTrack={primaryAudioTrack}
+                        translationMode={translationMode}
+                        translatedBlocks={translatedBlocks}
+                        translatedLang={normalizedTargetLang}
+                        translating={translating}
+                        translationProgress={
+                          jobForTarget
+                            ? {
+                                done: jobForTarget.done,
+                                total: jobForTarget.total,
+                              }
+                            : null
+                        }
+                        onSelectTranslationMode={selectPodcastSubtitleMode}
+                        autoFollowDefault={podcastAutoFollow}
+                        scrollContainerRef={scrollRef}
+                        hasOfficialTranscript={Boolean(a.transcriptUrl)}
+                        onLoadOfficialTranscript={() =>
+                          loadPodcastTranscript.mutate(a.id)
+                        }
+                        loadingOfficialTranscript={
+                          loadingOfficialTranscriptForThis
+                        }
+                        officialTranscriptError={officialTranscriptErrorForThis}
+                        asrEngineLabel={asrEngineLabel}
+                        asrLocalEngine={effectiveAsrLocalEngine}
+                        asrNeedsConfig={asrNeedsConfig}
+                        asrMissingConfigMessage={asrMissingConfigMessage}
+                        asrRunning={asrRunningForThis}
+                        asrProgress={asrJob?.progress ?? null}
+                        asrError={asrJob?.error ?? null}
+                        onStartAsr={() =>
+                          startPodcastAsr(Boolean(a.transcriptUrl))
+                        }
+                        onCancelAsr={cancelPodcastAsrRun}
+                      />
+                    </Suspense>
+                  </div>
+                ) : (
+                  /* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */
+                  /* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */
+                  <div
+                    className="article-body"
+                    lang={
+                      translationMode === "translation" && hasTranslation
+                        ? normalizedTargetLang
                         : undefined
                     }
+                    ref={setBodyRef}
+                    onClick={handleBodyClick}
+                    // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                    dangerouslySetInnerHTML={bodyHtml}
                   />
-                  <span>
-                    {savingEagleUrl === hoveredImage.url
-                      ? t("reader.savingToEagle")
-                      : t("reader.saveToEagle")}
-                  </span>
-                </button>
-              )}
-            </div>
-          )}
-          {ttsOverlayRects.length > 0 && (
-            <div className="tts-hl-overlay" aria-hidden="true">
-              {ttsOverlayRects.map((rect, i) => (
+                )}
+              </article>
+              {hoveredImage && (
                 <div
-                  // biome-ignore lint/suspicious/noArrayIndexKey: transient line-box geometry for active sentence
-                  key={i}
-                  className="tts-hl-rect"
-                  style={{
-                    top: rect.top,
-                    left: rect.left,
-                    width: rect.width,
-                    height: rect.height,
+                  className="img-action-bar"
+                  role="toolbar"
+                  aria-label={t("reader.imageActionsLabel")}
+                  style={{ top: hoveredImage.top, left: hoveredImage.left }}
+                >
+                  <button
+                    type="button"
+                    className={`img-action-btn${copyingImageUrl === hoveredImage.url ? " is-busy" : ""}`}
+                    aria-label={t("reader.copyImage")}
+                    title={
+                      copyingImageUrl === hoveredImage.url
+                        ? t("reader.copyingImage")
+                        : t("reader.copyImage")
+                    }
+                    aria-busy={copyingImageUrl === hoveredImage.url}
+                    disabled={copyingImageUrl === hoveredImage.url}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void copyImage(
+                        hoveredImage.url,
+                        hoveredImage.referer,
+                        hoveredImage.displaySrc,
+                      );
+                    }}
+                  >
+                    <Icon
+                      name={
+                        copyingImageUrl === hoveredImage.url
+                          ? "refresh"
+                          : "copy"
+                      }
+                      size={14}
+                      className={
+                        copyingImageUrl === hoveredImage.url
+                          ? "spinning"
+                          : undefined
+                      }
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    className={`img-action-btn${savingImageUrl === hoveredImage.url ? " is-busy" : ""}`}
+                    aria-label={t("reader.saveImageToLocal")}
+                    title={
+                      savingImageUrl === hoveredImage.url
+                        ? t("reader.savingImage")
+                        : t("reader.saveImageToLocal")
+                    }
+                    aria-busy={savingImageUrl === hoveredImage.url}
+                    disabled={savingImageUrl === hoveredImage.url}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void saveImage(
+                        hoveredImage.url,
+                        hoveredImage.referer,
+                        hoveredImage.alt,
+                        hoveredImage.displaySrc,
+                      );
+                    }}
+                  >
+                    <Icon
+                      name={
+                        savingImageUrl === hoveredImage.url
+                          ? "refresh"
+                          : "download"
+                      }
+                      size={14}
+                      className={
+                        savingImageUrl === hoveredImage.url
+                          ? "spinning"
+                          : undefined
+                      }
+                    />
+                  </button>
+                  {eagleEnabled && isHttpImageUrl(hoveredImage.url) && (
+                    <button
+                      type="button"
+                      className={`img-action-btn eagle-img-btn${savingEagleUrl === hoveredImage.url ? " is-saving" : ""}`}
+                      aria-label={t("reader.saveToEagle")}
+                      title={t("reader.saveToEagle")}
+                      aria-busy={savingEagleUrl === hoveredImage.url}
+                      disabled={savingEagleUrl === hoveredImage.url}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void saveImageToEagle(
+                          hoveredImage.url,
+                          hoveredImage.referer,
+                          hoveredImage.alt,
+                        );
+                      }}
+                    >
+                      <Icon
+                        name={
+                          savingEagleUrl === hoveredImage.url
+                            ? "refresh"
+                            : "eagle"
+                        }
+                        size={14}
+                        className={
+                          savingEagleUrl === hoveredImage.url
+                            ? "spinning"
+                            : undefined
+                        }
+                      />
+                      <span>
+                        {savingEagleUrl === hoveredImage.url
+                          ? t("reader.savingToEagle")
+                          : t("reader.saveToEagle")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {ttsOverlayRects.length > 0 && (
+                <div className="tts-hl-overlay" aria-hidden="true">
+                  {ttsOverlayRects.map((rect, i) => (
+                    <div
+                      // biome-ignore lint/suspicious/noArrayIndexKey: transient line-box geometry for active sentence
+                      key={i}
+                      className="tts-hl-rect"
+                      style={{
+                        top: rect.top,
+                        left: rect.left,
+                        width: rect.width,
+                        height: rect.height,
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
+              {a && (
+                <RelatedArticles
+                  articleId={a.id}
+                  onSelectArticle={(item) => {
+                    // Push the current position onto the reader back stack so ←
+                    // returns here; don't touch the list filters/selection.
+                    useUi.getState().jumpToCitedArticle(item.id, {
+                      articleId: a.id,
+                      title: a.title,
+                      scrollTop: scrollRef.current?.scrollTop ?? 0,
+                      isMergedDigest: a.articleKind === "ai_merged",
+                    });
                   }}
                 />
-              ))}
+              )}
+              {(prevArticle || nextArticle) && (
+                <nav
+                  className="reader-article-end"
+                  aria-label={`${t("reader.articleEndPrev")} / ${t("reader.articleEndNext")}`}
+                >
+                  {prevArticle ? (
+                    <button
+                      type="button"
+                      className="reader-end-btn is-prev"
+                      onClick={() =>
+                        useUi.getState().openArticle(prevArticle.id)
+                      }
+                    >
+                      <span className="reader-end-dir">
+                        <Icon name="chevron-left" size={13} />
+                        <span>{t("reader.articleEndPrev")}</span>
+                      </span>
+                      <span className="reader-end-title">
+                        {prevArticle.title}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="reader-end-spacer" />
+                  )}
+                  {nextArticle ? (
+                    <button
+                      type="button"
+                      className="reader-end-btn is-next"
+                      onClick={() =>
+                        useUi.getState().openArticle(nextArticle.id)
+                      }
+                    >
+                      <span className="reader-end-dir">
+                        <span>{t("reader.articleEndNext")}</span>
+                        <Icon name="chevron-right" size={13} />
+                      </span>
+                      <span className="reader-end-title">
+                        {nextArticle.title}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="reader-end-spacer" />
+                  )}
+                </nav>
+              )}
             </div>
-          )}
-          {a && (
-            <RelatedArticles
-              articleId={a.id}
-              onSelectArticle={(item) => {
-                // Push the current position onto the reader back stack so ←
-                // returns here; don't touch the list filters/selection.
-                useUi.getState().jumpToCitedArticle(item.id, {
-                  articleId: a.id,
-                  title: a.title,
-                  scrollTop: scrollRef.current?.scrollTop ?? 0,
-                  isMergedDigest: a.articleKind === "ai_merged",
-                });
-              }}
-            />
-          )}
-          {(prevArticle || nextArticle) && (
-            <nav
-              className="reader-article-end"
-              aria-label={`${t("reader.articleEndPrev")} / ${t("reader.articleEndNext")}`}
-            >
-              {prevArticle ? (
-                <button
-                  type="button"
-                  className="reader-end-btn is-prev"
-                  onClick={() => useUi.getState().openArticle(prevArticle.id)}
-                >
-                  <span className="reader-end-dir">
-                    <Icon name="chevron-left" size={13} />
-                    <span>{t("reader.articleEndPrev")}</span>
-                  </span>
-                  <span className="reader-end-title">{prevArticle.title}</span>
-                </button>
-              ) : (
-                <div className="reader-end-spacer" />
-              )}
-              {nextArticle ? (
-                <button
-                  type="button"
-                  className="reader-end-btn is-next"
-                  onClick={() => useUi.getState().openArticle(nextArticle.id)}
-                >
-                  <span className="reader-end-dir">
-                    <span>{t("reader.articleEndNext")}</span>
-                    <Icon name="chevron-right" size={13} />
-                  </span>
-                  <span className="reader-end-title">{nextArticle.title}</span>
-                </button>
-              ) : (
-                <div className="reader-end-spacer" />
-              )}
-            </nav>
-          )}
+
+            {readerView !== "web" && showBackToTop && !ytDocked && (
+              <button
+                type="button"
+                className="reader-back-to-top"
+                title={t("reader.backToTop")}
+                aria-label={t("reader.backToTop")}
+                onClick={scrollToTop}
+              >
+                <Icon name="arrow-up" size={14} />
+                <span>{t("reader.backToTop")}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -6911,19 +7102,6 @@ function Reader({ onToast }: Props) {
             footnoteJumpLandedTopRef.current = null;
           }}
         />
-      )}
-
-      {readerView !== "web" && showBackToTop && !ytDocked && (
-        <button
-          type="button"
-          className="reader-back-to-top"
-          title={t("reader.backToTop")}
-          aria-label={t("reader.backToTop")}
-          onClick={scrollToTop}
-        >
-          <Icon name="arrow-up" size={14} />
-          <span>{t("reader.backToTop")}</span>
-        </button>
       )}
 
       {confirmDeleteDownload && (
@@ -6959,6 +7137,7 @@ function Reader({ onToast }: Props) {
           <Lightbox
             items={lightbox.items.map((item, idx) => ({
               src: lightbox.srcs[idx] ?? item.displaySrc ?? item.url,
+              originalSrc: item.originalUrl,
               alt: item.alt ?? "",
             }))}
             index={lightbox.index}

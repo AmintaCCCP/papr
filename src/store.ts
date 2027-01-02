@@ -310,6 +310,7 @@ export interface Prefs {
 export const CUSTOM_CSS_MAX_BYTES = 262_144;
 export const CUSTOM_CSS_STORAGE_KEY = "customCss";
 export const CUSTOM_CSS_ENABLED_STORAGE_KEY = "customCssEnabled";
+export const OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY = "outlineAlwaysVisible";
 export const SHORTCUT_OVERRIDES_STORAGE_KEY = "pref.shortcutOverrides";
 
 export type CustomCssSaveResult =
@@ -513,7 +514,9 @@ interface UiState {
    *  article — the reader closes it on article switch (the auto-summarize
    *  preference re-opens it for the new article when on). */
   aiOpen: boolean;
-  /** The global AI-chat sidebar (docked on the right) is open. */
+  /** Whether the reader article outline stays open across article switches. */
+  outlineAlwaysVisible: boolean;
+  /** The reader's AI-chat sidebar (docked on the right) is open. */
   aiChatOpen: boolean;
   /** The AI Briefing view is active in the main area instead of list+reader. */
   briefingOpen: boolean;
@@ -674,6 +677,7 @@ interface UiState {
   setRecordingShortcut: (recording: boolean) => void;
 
   setFocusMode: (v: boolean) => void;
+  setOutlineAlwaysVisible: (enabled: boolean) => void;
   setAiOpen: (v: boolean) => void;
   setAiChatOpen: (v: boolean) => void;
   setBriefingOpen: (v: boolean) => void;
@@ -1016,6 +1020,7 @@ export const useUi = create<UiState>((set, get) => ({
   ),
   customCss: loadCustomCss(),
   customCssEnabled: ls.bool(CUSTOM_CSS_ENABLED_STORAGE_KEY, true),
+  outlineAlwaysVisible: ls.bool(OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY, false),
 
   sidebarWidth: ls.num(
     "sidebarWidth",
@@ -1465,6 +1470,14 @@ export const useUi = create<UiState>((set, get) => ({
       /* ignore storage errors */
     }
     set({ customCssEnabled });
+  },
+  setOutlineAlwaysVisible: (outlineAlwaysVisible) => {
+    try {
+      ls.set(OUTLINE_ALWAYS_VISIBLE_STORAGE_KEY, outlineAlwaysVisible);
+    } catch {
+      /* ignore storage errors */
+    }
+    set({ outlineAlwaysVisible });
   },
   resetCustomCss: () => {
     try {

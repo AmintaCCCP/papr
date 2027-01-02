@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import { isComposingKey } from "../lib/ime";
+import { getReaderListPolishCopy } from "../lib/readerListPolishI18n";
 import { useUi } from "../store";
 import Icon from "./Icon";
 import "./Lightbox.css";
 
 export interface LightboxItem {
   src: string;
+  originalSrc?: string;
   alt: string;
 }
 
@@ -143,6 +145,7 @@ export default function Lightbox({
   const { t, i18n } = useTranslation();
   const characterShortcutsMode = useUi((s) => s.prefs.characterShortcutsMode);
   const copy = getLightboxCopy(i18n.language);
+  const polishCopy = getReaderListPolishCopy(i18n.language);
   const [i, setI] = useState(index);
   const [zoomPct, setZoomPct] = useState(100);
   const [isPanned, setIsPanned] = useState(false);
@@ -152,6 +155,56 @@ export default function Lightbox({
   const many = items.length > 1;
   const showFilmstrip = many && filmstripOpen;
   const currentItem = items[i] ?? { src: "", alt: "" };
+  const loadedOriginalsRef = useRef<Set<string>>(new Set());
+  const [resolvedOriginal, setResolvedOriginal] = useState<{
+    index: number;
+    src: string;
+  } | null>(null);
+  const [loadingOriginal, setLoadingOriginal] = useState(false);
+
+  useEffect(() => {
+    const targetOriginal = currentItem.originalSrc?.trim() || "";
+    if (!targetOriginal || targetOriginal === currentItem.src) {
+      setResolvedOriginal(null);
+      setLoadingOriginal(false);
+      return;
+    }
+    if (loadedOriginalsRef.current.has(targetOriginal)) {
+      setResolvedOriginal({ index: i, src: targetOriginal });
+      setLoadingOriginal(false);
+      return;
+    }
+    let cancelled = false;
+    setResolvedOriginal(null);
+    setLoadingOriginal(true);
+    const preloader = new window.Image();
+    preloader.decoding = "async";
+    preloader.referrerPolicy = "no-referrer";
+    preloader.onload = () => {
+      if (cancelled) return;
+      loadedOriginalsRef.current.add(targetOriginal);
+      setResolvedOriginal({ index: i, src: targetOriginal });
+      setLoadingOriginal(false);
+    };
+    preloader.onerror = () => {
+      if (cancelled) return;
+      setLoadingOriginal(false);
+    };
+    preloader.src = targetOriginal;
+    return () => {
+      cancelled = true;
+      preloader.onload = null;
+      preloader.onerror = null;
+    };
+  }, [i, currentItem.src, currentItem.originalSrc]);
+
+  const activeImgSrc =
+    resolvedOriginal && resolvedOriginal.index === i
+      ? resolvedOriginal.src
+      : currentItem.src;
+  const usingOriginalSrc =
+    Boolean(currentItem.originalSrc) &&
+    activeImgSrc === currentItem.originalSrc;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -676,13 +729,25 @@ export default function Lightbox({
         </button>
       )}
 
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: image supports pointer drag pan alongside toolbar/keyboard controls */}
+      {loadingOriginal && (
+        <div
+          className="lightbox-original-status"
+          data-testid="lightbox-original-loading"
+          role="status"
+          aria-live="polite"
+        >
+          <Icon name="refresh" size={13} className="spinning" />
+          <span>{polishCopy.lightbox.loadingOriginal}</span>
+        </div>
+      )}
+
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: keyboard zoom/pan/navigation handled via Lightbox toolbar and keydown */}
       <img
         ref={imgRef}
-        className="lightbox-img"
-        src={currentItem.src}
+        className={`lightbox-img${loadingOriginal ? " is-upgrading" : ""}`}
+        src={activeImgSrc}
         alt={currentItem.alt}
+        data-original-loaded={usingOriginalSrc ? "true" : "false"}
         onClick={onImgClick}
         onDoubleClick={(e) => {
           // Already zoomed in → back to fit; otherwise jump to 2×.
@@ -836,7 +901,6 @@ export default function Lightbox({
 
       {showFilmstrip && (
         // biome-ignore lint/a11y/useKeyWithClickEvents: stops backdrop click propagation on the filmstrip container
-        // biome-ignore lint/a11y/noStaticElementInteractions: filmstrip container only stops backdrop click
         <nav
           ref={filmstripRef}
           className="lightbox-filmstrip"

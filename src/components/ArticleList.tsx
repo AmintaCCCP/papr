@@ -53,6 +53,7 @@ import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import { hasActiveOverlay } from "../lib/overlay";
 import { isMac, modCombo } from "../lib/platform";
+import { getReaderListPolishCopy } from "../lib/readerListPolishI18n";
 import {
   countReadingTimeBuckets,
   filterArticlesByReadingTime,
@@ -192,9 +193,16 @@ function ArticleList({ onToast }: Props) {
   // filters or scroll (see the locate effect below).
   const readerBackStackLen = useUi((s) => s.readerBackStack.length);
   const pendingListRefresh = useUi((s) => s.pendingListRefresh);
-  const dedupRunning = useDedupJob(
-    (s) => s.phase === "scanning" || s.phase === "merging",
-  );
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const refreshSpinTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (refreshSpinTimerRef.current !== null) {
+        window.clearTimeout(refreshSpinTimerRef.current);
+      }
+    };
+  }, []);
+  const polishCopy = getReaderListPolishCopy(i18n.language);
 
   const translateSetting = useQuery({
     queryKey: ["setting", "translate_target_lang"],
@@ -440,6 +448,29 @@ function ArticleList({ onToast }: Props) {
     [allLoadedItems, readingTimeBucket],
   );
   const readingTimeCopy = getReadingTimeCopy(i18n.language);
+  const isListRefreshing =
+    manualRefreshing || (browse.isRefetching && !browse.isFetchingNextPage);
+  const handleRefreshList = useCallback(() => {
+    useUi.getState().consumePendingListRefresh();
+    if (useUi.getState().listAnchor !== 0) useUi.getState().setListAnchor(0);
+    setManualRefreshing(true);
+    virtRef.current?.scrollToOffset(0);
+    if (refreshSpinTimerRef.current !== null) {
+      clearTimeout(refreshSpinTimerRef.current);
+      refreshSpinTimerRef.current = null;
+    }
+    void Promise.all([
+      qc.invalidateQueries({ queryKey: ["articles"] }),
+      qc.invalidateQueries({ queryKey: ["triage-counts"] }),
+    ]).finally(() => {
+      refreshSpinTimerRef.current = window.setTimeout(() => {
+        refreshSpinTimerRef.current = null;
+        setManualRefreshing(false);
+      }, 320);
+    });
+  }, [qc]);
+  const hasActiveReadingTimeFilter =
+    !timelineMode && !topicDetailMode && readingTimeBucket !== "all";
   // Global row offset of `items[0]` — the param of the earliest loaded page
   // (which can sit below the anchor once the user pages upward). Global index
   // of `items[k]` is `baseOffset + k`, the bridge between the virtual list's
@@ -1936,38 +1967,44 @@ function ArticleList({ onToast }: Props) {
 
         <div className="list-toolbar-actions">
           {canDedup && (
+            <DedupToolbarButton
+              query={query}
+              queryLabel={queryLabel}
+              onRefreshAfterBulk={actions.refreshAfterBulk}
+            />
+          )}
+          {!timelineMode && !topicDetailMode && (
             <button
               type="button"
-              className={`tb-btn list-action-btn${dedupRunning ? " on is-running spinning" : ""}`}
-              disabled={dedupRunning}
+              className={`tb-btn list-refresh-btn${isListRefreshing ? " is-refreshing" : ""}${pendingListRefresh ? " has-new-articles" : ""}`}
+              data-testid="list-refresh-btn"
+              aria-busy={isListRefreshing || undefined}
               title={
-                dedupRunning
-                  ? t("dedup.runningShort")
-                  : t("dedup.buttonTooltip")
+                isListRefreshing
+                  ? polishCopy.listRefresh.refreshing
+                  : pendingListRefresh
+                    ? `${t("articleList.pendingRefreshBanner")} · ${t("articleList.pendingRefreshAction")}`
+                    : polishCopy.listRefresh.refresh
               }
               aria-label={
-                dedupRunning
-                  ? t("dedup.runningShort")
-                  : t("dedup.buttonTooltip")
+                pendingListRefresh
+                  ? `${t("articleList.pendingRefreshBanner")} · ${t("articleList.pendingRefreshAction")}`
+                  : polishCopy.listRefresh.refresh
               }
-              onClick={() => {
-                const scopeTitle =
-                  query.kind === "feed" ||
-                  query.kind === "folder" ||
-                  query.kind === "tag" ||
-                  query.kind === "topic"
-                    ? queryLabel
-                    : t(`smart.${query.kind}`);
-                void useDedupJob.getState().start(query, scopeTitle, () => {
-                  actions.refreshAfterBulk();
-                });
-              }}
+              onClick={handleRefreshList}
             >
               <Icon
-                name={dedupRunning ? "refresh" : "layers"}
+                name="refresh"
                 size={14}
-                className={dedupRunning ? "spinning" : undefined}
+                className={isListRefreshing ? "spinning" : undefined}
               />
+              {pendingListRefresh && (
+                <span
+                  className="list-refresh-dot"
+                  data-testid="list-refresh-dot"
+                  aria-hidden="true"
+                />
+              )}
             </button>
           )}
           {query.kind === "aiDedup" && (
@@ -2013,15 +2050,37 @@ function ArticleList({ onToast }: Props) {
           <button
             ref={listMenuBtnRef}
             type="button"
-            className={`tb-btn${listMenuOpen ? " on" : ""}`}
+            className={`tb-btn${listMenuOpen ? " on" : ""}${hasActiveReadingTimeFilter ? " has-active-filter" : ""}`}
             data-testid="list-more-menu-btn"
-            aria-label={t("articleList.moreOptions")}
-            title={t("articleList.moreOptions")}
+            data-active-filter={
+              hasActiveReadingTimeFilter ? readingTimeBucket : undefined
+            }
+            aria-label={
+              hasActiveReadingTimeFilter
+                ? polishCopy.listFilter.moreWithFilter(
+                    readingTimeCopy.buckets[readingTimeBucket],
+                  )
+                : t("articleList.moreOptions")
+            }
+            title={
+              hasActiveReadingTimeFilter
+                ? polishCopy.listFilter.moreWithFilter(
+                    readingTimeCopy.buckets[readingTimeBucket],
+                  )
+                : t("articleList.moreOptions")
+            }
             aria-haspopup="menu"
             aria-expanded={listMenuOpen}
             onClick={() => setListMenuOpen((v) => !v)}
           >
             <Icon name="more" size={14} />
+            {hasActiveReadingTimeFilter && (
+              <span
+                className="tb-btn-filter-dot"
+                data-testid="list-more-filter-dot"
+                aria-hidden="true"
+              />
+            )}
           </button>
         </div>
 
@@ -2084,6 +2143,63 @@ function ArticleList({ onToast }: Props) {
                       {t("topics.editBtn")}
                     </span>
                   </button>
+                </div>
+              )}
+
+              {!timelineMode && !topicDetailMode && (
+                <div
+                  className="toolbar-menu-group"
+                  data-testid="reading-time-menu-group"
+                >
+                  <div className="toolbar-menu-group-header">
+                    <div className="toolbar-menu-group-label">
+                      {polishCopy.listFilter.readingTimeGroup}
+                    </div>
+                    {readingTimeBucket !== "all" && (
+                      <button
+                        type="button"
+                        className="toolbar-menu-clear-btn"
+                        data-testid="reading-time-clear-btn"
+                        onClick={() => setReadingTimeBucket("all")}
+                      >
+                        {polishCopy.listFilter.clearFilter}
+                      </button>
+                    )}
+                  </div>
+                  {READING_TIME_BUCKETS.map((bucket) => {
+                    const active = readingTimeBucket === bucket;
+                    const bucketCount = readingTimeCounts[bucket];
+                    return (
+                      <button
+                        key={bucket}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        className={`toolbar-menu-item reading-time-menu-item${active ? " on" : ""}`}
+                        data-reading-time-bucket={bucket}
+                        onClick={() =>
+                          setReadingTimeBucket((prev) =>
+                            prev === bucket && bucket !== "all"
+                              ? "all"
+                              : bucket,
+                          )
+                        }
+                      >
+                        <Icon name="clock" size={13} />
+                        <span className="toolbar-menu-label">
+                          {readingTimeCopy.buckets[bucket]}
+                        </span>
+                        <span className="toolbar-menu-meta">
+                          {bucket !== "all" && bucketCount > 0 && (
+                            <span className="reading-time-pill-count">
+                              {bucketCount}
+                            </span>
+                          )}
+                          {active ? <Icon name="check" size={12} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
@@ -2400,38 +2516,6 @@ function ArticleList({ onToast }: Props) {
           )}
       </div>
 
-      {!timelineMode && !topicDetailMode && (
-        <section
-          className="reading-time-strip"
-          aria-label={readingTimeCopy.stripAriaLabel}
-          data-testid="reading-time-filter-strip"
-        >
-          {READING_TIME_BUCKETS.map((bucket) => {
-            const active = readingTimeBucket === bucket;
-            const bucketCount = readingTimeCounts[bucket];
-            return (
-              <button
-                key={bucket}
-                type="button"
-                className={`reading-time-pill${active ? " is-active" : ""}`}
-                aria-pressed={active}
-                data-reading-time-bucket={bucket}
-                onClick={() =>
-                  setReadingTimeBucket((prev) =>
-                    prev === bucket && bucket !== "all" ? "all" : bucket,
-                  )
-                }
-              >
-                <span>{readingTimeCopy.buckets[bucket]}</span>
-                {bucket !== "all" && bucketCount > 0 && (
-                  <span className="reading-time-pill-count">{bucketCount}</span>
-                )}
-              </button>
-            );
-          })}
-        </section>
-      )}
-
       {/* Unified sleek status strip below the 48px topbar so transient banners
           never inflate the topbar height or stack into heavy multi-row chrome. */}
       <div className="list-status-strip">
@@ -2474,27 +2558,6 @@ function ArticleList({ onToast }: Props) {
               onClick={() => setTriageNotice(null)}
             >
               ×
-            </button>
-          </div>
-        )}
-
-        {pendingListRefresh && !timelineMode && !topicDetailMode && (
-          <div className="list-refresh-bar" role="status">
-            <span className="list-refresh-bar-text">
-              {t("articleList.pendingRefreshBanner")}
-            </span>
-            <button
-              type="button"
-              className="list-refresh-bar-action"
-              onClick={() => {
-                useUi.getState().consumePendingListRefresh();
-                if (listAnchor !== 0) useUi.getState().setListAnchor(0);
-                void qc.invalidateQueries({ queryKey: ["articles"] });
-                void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-                virt.scrollToOffset(0);
-              }}
-            >
-              {t("articleList.pendingRefreshAction")}
             </button>
           </div>
         )}
@@ -3175,7 +3238,6 @@ function HoverPreview({
     margin: 8,
   });
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: hover continuity keeps passive preview visible per WCAG 1.4.13
     <div
       id={`hover-preview-${article.id}`}
       role="tooltip"
@@ -3195,6 +3257,82 @@ function HoverPreview({
     </div>
   );
 }
+
+/** Isolated dedup trigger button so dedup phase transitions never re-render
+ *  the virtualized ArticleList body. */
+const DedupToolbarButton = memo(function DedupToolbarButton({
+  query,
+  queryLabel,
+  onRefreshAfterBulk,
+}: {
+  query: ReturnType<typeof useUi.getState>["query"];
+  queryLabel: string;
+  onRefreshAfterBulk: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const polishCopy = getReaderListPolishCopy(i18n.language);
+  const dedupPhase = useDedupJob((s) => s.phase);
+  const dedupRunning = dedupPhase === "scanning" || dedupPhase === "merging";
+  const [dedupJustDone, setDedupJustDone] = useState(false);
+  const prevRunningRef = useRef(dedupRunning);
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = dedupRunning;
+    if (wasRunning && !dedupRunning && dedupPhase === "done") {
+      setDedupJustDone(true);
+      const timer = window.setTimeout(() => setDedupJustDone(false), 1800);
+      return () => window.clearTimeout(timer);
+    }
+    if (dedupRunning) {
+      setDedupJustDone(false);
+    }
+  }, [dedupRunning, dedupPhase]);
+
+  return (
+    <button
+      type="button"
+      className={`tb-btn list-action-btn${dedupRunning ? " on is-running spinning" : ""}${!dedupRunning && dedupJustDone ? " is-done" : ""}`}
+      data-testid="list-dedup-btn"
+      data-dedup-phase={dedupPhase}
+      aria-busy={dedupRunning || undefined}
+      disabled={dedupRunning}
+      title={
+        dedupRunning
+          ? t("dedup.runningShort")
+          : dedupJustDone
+            ? polishCopy.dedup.doneShort
+            : t("dedup.buttonTooltip")
+      }
+      aria-label={
+        dedupRunning
+          ? t("dedup.runningShort")
+          : dedupJustDone
+            ? polishCopy.dedup.doneShort
+            : t("dedup.buttonTooltip")
+      }
+      onClick={() => {
+        const scopeTitle =
+          query.kind === "feed" ||
+          query.kind === "folder" ||
+          query.kind === "tag" ||
+          query.kind === "topic"
+            ? queryLabel
+            : t(`smart.${query.kind}`);
+        void useDedupJob.getState().start(query, scopeTitle, () => {
+          onRefreshAfterBulk();
+        });
+      }}
+    >
+      <span className="dedup-btn-icon-wrap" aria-hidden="true">
+        <Icon
+          name={dedupRunning ? "refresh" : dedupJustDone ? "check" : "layers"}
+          size={14}
+          className={dedupRunning ? "spinning" : undefined}
+        />
+      </span>
+    </button>
+  );
+});
 
 /** Isolated dedup progress/completion bar so streaming IPC events re-render
  *  only this strip rather than the entire `ArticleList`. */
