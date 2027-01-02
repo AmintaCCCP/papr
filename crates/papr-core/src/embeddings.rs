@@ -17,6 +17,12 @@
 
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::semantic::boilerplate::{build_weighted_sections, pool_weighted_vectors};
+use crate::semantic::presets::{
+    format_passage_for_style, format_query_for_style, requires_index_rebuild, PromptStyle,
+    SemanticModelSlot, SemanticPreset,
+};
+use crate::semantic::reranker::ZeroShotReranker;
 use async_trait::async_trait;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -33,20 +39,14 @@ use tokio::io::AsyncWriteExt;
 pub const BUILTIN_E5_MODEL_ID: &str = "builtin:multilingual-e5-small-q8";
 pub const BUILTIN_E5_DIM: usize = 384;
 
-/// The two files the built-in engine needs, with their published SHA-256
-/// digests and the URL each is fetched from (Hugging Face resolve endpoint).
+/// Legacy E5 filenames kept for backwards compatibility with pre-preset installs.
 pub const BUILTIN_TOKENIZER_FILE: &str = "tokenizer.json";
 pub const BUILTIN_MODEL_FILE: &str = "model_qint8_avx512_vnni.onnx";
-const TOKENIZER_URL: &str =
-    "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/onnx/tokenizer.json";
-const MODEL_URL: &str = "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/onnx/model_qint8_avx512_vnni.onnx";
-const TOKENIZER_SHA256: &str = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39";
-const MODEL_SHA256: &str = "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88";
-const MODEL_BYTES: u64 = 118_346_824;
-const TOKENIZER_BYTES: u64 = 17_082_730;
 
 /// Settings keys (written by the frontend settings card).
 pub const SETTING_ENGINE: &str = "embedding_engine";
+pub const SETTING_PRESET: &str = "embedding_preset";
+pub const SETTING_RERANKER_ENABLED: &str = "embedding_reranker_enabled";
 pub const SETTING_OLLAMA_MODEL: &str = "embedding_ollama_model";
 pub const SETTING_OLLAMA_URL: &str = "embedding_ollama_url";
 pub const SETTING_SCOPE_DAYS: &str = "embedding_scope_days";
@@ -68,10 +68,58 @@ pub struct EmbeddingIndexStatus {
     pub last_error: Option<String>,
 }
 
+/// Per-model-slot status returned to the Settings UI for model & cache management.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticModelStatus {
+    pub slot: SemanticModelSlot,
+    pub model_id: String,
+    pub display_name: String,
+    pub repo_id: String,
+    pub dim: usize,
+    pub approx_size_mb: u32,
+    pub license: String,
+    pub requires_gemma_notice: bool,
+    pub is_reranker: bool,
+    pub ready: bool,
+    pub downloading: bool,
+    pub disk_bytes: u64,
+}
+
+/// Full linked snapshot powering the 3-tier Semantic Settings UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticOverviewStatus {
+    pub engine: String,
+    pub preset: SemanticPreset,
+    pub model_id: String,
+    pub dim: usize,
+    pub builtin_supported: bool,
+    pub model_ready: bool,
+    pub downloading: bool,
+    pub downloading_slot: Option<SemanticModelSlot>,
+    pub download_pct: f32,
+    pub indexed_count: i64,
+    pub total_eligible: i64,
+    pub paused: bool,
+    pub last_error: Option<String>,
+    pub reranker_enabled: bool,
+    pub reranker_ready: bool,
+    pub reranker_loaded: bool,
+    pub needs_rebuild: bool,
+    pub previous_indexed_model_id: Option<String>,
+    pub previous_indexed_count: i64,
+    pub previous_indexed_dim: Option<usize>,
+    pub total_disk_bytes: u64,
+    pub models: Vec<SemanticModelStatus>,
+}
+
 /// The embedding configuration resolved from the settings table.
 #[derive(Debug, Clone)]
 pub struct EmbeddingSettings {
     pub engine: String,
+    pub preset: SemanticPreset,
+    pub reranker_enabled: bool,
     pub ollama_model: String,
     pub ollama_url: String,
     pub scope_days: i64,
@@ -88,6 +136,8 @@ impl Default for EmbeddingSettings {
                 "disabled"
             }
             .into(),
+            preset: SemanticPreset::Balanced,
+            reranker_enabled: true,
             ollama_model: "nomic-embed-text".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
             scope_days: 90,
@@ -103,6 +153,15 @@ impl EmbeddingSettings {
             if matches!(engine.as_str(), "builtin" | "ollama" | "disabled") {
                 settings.engine = engine;
             }
+        }
+        if let Some(preset) = read(SETTING_PRESET).and_then(|v| SemanticPreset::from_setting(&v)) {
+            settings.preset = preset;
+        }
+        if let Some(reranker_raw) = read(SETTING_RERANKER_ENABLED) {
+            settings.reranker_enabled = !matches!(
+                reranker_raw.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            );
         }
         if let Some(model) = read(SETTING_OLLAMA_MODEL) {
             if !model.trim().is_empty() {
@@ -132,12 +191,36 @@ impl EmbeddingSettings {
                 self.ollama_url.trim_end_matches('/')
             ),
             "disabled" => "disabled".to_string(),
-            _ => BUILTIN_E5_MODEL_ID.to_string(),
+            _ => self.preset.base_model_id().to_string(),
+        }
+    }
+
+    pub fn active_base_slot(&self) -> SemanticModelSlot {
+        self.preset.base_slot()
+    }
+
+    pub fn dim(&self) -> usize {
+        match self.engine.as_str() {
+            "builtin" => self.preset.base_dim(),
+            "ollama" => 768,
+            _ => 0,
+        }
+    }
+
+    pub fn prompt_style(&self) -> PromptStyle {
+        match self.engine.as_str() {
+            "builtin" => self.preset.base_slot().spec().prompt_style,
+            _ => PromptStyle::Raw,
         }
     }
 
     pub fn uses_e5_prefix(&self) -> bool {
-        self.engine == "builtin"
+        self.prompt_style() == PromptStyle::E5
+    }
+
+    /// Whether Stage-2 zero-shot reranking should run during auto-tagging.
+    pub fn stage2_reranker_active(&self) -> bool {
+        self.engine == "builtin" && self.preset == SemanticPreset::Quality && self.reranker_enabled
     }
 }
 
@@ -185,6 +268,21 @@ pub fn build_query_input(query: &str, is_e5: bool) -> String {
     } else {
         query.trim().to_string()
     }
+}
+
+/// Format an article passage using the active preset/engine's prompt template.
+pub fn build_passage_input_for_settings(
+    title: &str,
+    feed_title: &str,
+    body_text: &str,
+    settings: &EmbeddingSettings,
+) -> String {
+    format_passage_for_style(title, feed_title, body_text, settings.prompt_style())
+}
+
+/// Format a query or tag prototype using the active preset/engine's prompt template.
+pub fn build_query_input_for_settings(query: &str, settings: &EmbeddingSettings) -> String {
+    format_query_for_style(query, settings.prompt_style())
 }
 
 pub fn l2_normalize(vec: &mut [f32]) {
@@ -415,6 +513,11 @@ pub trait Embedder: Send + Sync {
 }
 
 #[cfg(feature = "builtin-embeddings")]
+pub(crate) fn shared_ort_environment() -> AppResult<ort::environment::Environment> {
+    environment()
+}
+
+#[cfg(feature = "builtin-embeddings")]
 fn environment() -> AppResult<ort::environment::Environment> {
     // Serialise first-time init: ORT registers a process-global environment
     // inside `build()`, so a second racing build would fail. The mutex makes
@@ -435,10 +538,14 @@ fn environment() -> AppResult<ort::environment::Environment> {
     Ok(env)
 }
 
-/// The in-process multilingual E5 engine.
+/// The in-process ONNX embedding engine supporting Speed (MiniLM 384d),
+/// Balanced/Quality base (EmbeddingGemma 768d), and legacy E5 (384d).
 #[cfg(feature = "builtin-embeddings")]
 pub struct BuiltinE5Embedder {
     model_id: String,
+    dim: usize,
+    prompt_style: PromptStyle,
+    max_seq_len: usize,
     inner: Arc<BuiltinInner>,
 }
 
@@ -446,25 +553,40 @@ pub struct BuiltinE5Embedder {
 struct BuiltinInner {
     tokenizer: tokenizers::Tokenizer,
     session: std::sync::Mutex<ort::session::Session>,
+    accepts_token_type_ids: bool,
 }
 
 #[cfg(feature = "builtin-embeddings")]
 impl BuiltinE5Embedder {
     pub fn load(model_dir: &Path) -> AppResult<Self> {
-        let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join(BUILTIN_TOKENIZER_FILE))
+        Self::load_slot(model_dir, SemanticModelSlot::LegacyE5)
+    }
+
+    pub fn load_slot(models_root: &Path, slot: SemanticModelSlot) -> AppResult<Self> {
+        let spec = slot.spec();
+        let dir = slot.resolve_dir(models_root);
+        let tokenizer = tokenizers::Tokenizer::from_file(dir.join(spec.tokenizer_file))
             .map_err(|e| AppError::coded_detail("embeddingTokenizerLoadFailed", e.to_string()))?;
         let env = environment()?;
         let session = ort::session::Session::builder(&env)
             .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?
             .with_intra_threads(2)
             .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?
-            .commit_from_file(model_dir.join(BUILTIN_MODEL_FILE))
+            .commit_from_file(dir.join(spec.onnx_file))
             .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?;
+        let accepts_token_type_ids = session
+            .inputs()
+            .iter()
+            .any(|input| input.name() == "token_type_ids");
         Ok(Self {
-            model_id: BUILTIN_E5_MODEL_ID.to_string(),
+            model_id: spec.model_id.to_string(),
+            dim: spec.dim,
+            prompt_style: spec.prompt_style,
+            max_seq_len: spec.max_seq_len,
             inner: Arc::new(BuiltinInner {
                 tokenizer,
                 session: std::sync::Mutex::new(session),
+                accepts_token_type_ids,
             }),
         })
     }
@@ -482,17 +604,16 @@ impl BuiltinE5Embedder {
             .map(|&m| m as i64)
             .collect();
         let mut types: Vec<i64> = encoding.get_type_ids().iter().map(|&t| t as i64).collect();
-        if ids.len() > 512 {
-            ids.truncate(512);
-            mask.truncate(512);
-            types.truncate(512);
+        let max_len = self.max_seq_len.max(64);
+        if ids.len() > max_len {
+            ids.truncate(max_len);
+            mask.truncate(max_len);
+            types.truncate(max_len);
         }
         let seq = ids.len();
         let ids_tensor = ort::value::Tensor::from_array(([1usize, seq], ids))
             .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         let mask_tensor = ort::value::Tensor::from_array(([1usize, seq], mask.clone()))
-            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
-        let types_tensor = ort::value::Tensor::from_array(([1usize, seq], types))
             .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
 
         let mut session = self
@@ -500,21 +621,50 @@ impl BuiltinE5Embedder {
             .session
             .lock()
             .map_err(|_| AppError::code("embeddingSessionPoisoned"))?;
-        let outputs = session
-            .run(ort::inputs![
-                "input_ids" => ids_tensor,
-                "attention_mask" => mask_tensor,
-                "token_type_ids" => types_tensor
-            ])
-            .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
-        let (shape, data) = outputs["last_hidden_state"]
+        let outputs = if self.inner.accepts_token_type_ids {
+            let types_tensor = ort::value::Tensor::from_array(([1usize, seq], types))
+                .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
+            session
+                .run(ort::inputs![
+                    "input_ids" => ids_tensor,
+                    "attention_mask" => mask_tensor,
+                    "token_type_ids" => types_tensor
+                ])
+                .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?
+        } else {
+            session
+                .run(ort::inputs![
+                    "input_ids" => ids_tensor,
+                    "attention_mask" => mask_tensor
+                ])
+                .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?
+        };
+
+        // Prefer pre-pooled `sentence_embedding` when exported (EmbeddingGemma ONNX),
+        // otherwise attention-masked mean pool over `last_hidden_state`.
+        if let Some(pooled_val) = outputs.get("sentence_embedding") {
+            let (shape, data) = pooled_val
+                .try_extract_tensor::<f32>()
+                .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
+            if shape.len() == 2 && shape[1] as usize == self.dim && data.len() >= self.dim {
+                let mut vec = data[..self.dim].to_vec();
+                l2_normalize(&mut vec);
+                return Ok(vec);
+            }
+        }
+
+        if outputs.len() == 0 {
+            return Err(AppError::code("embeddingOutputInvalid"));
+        }
+        let hidden_val = outputs.get("last_hidden_state").unwrap_or(&outputs[0]);
+        let (shape, data) = hidden_val
             .try_extract_tensor::<f32>()
             .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         if shape.len() != 3 {
             return Err(AppError::code("embeddingOutputInvalid"));
         }
         let hidden = shape[2] as usize;
-        if hidden != BUILTIN_E5_DIM || data.len() < seq * hidden {
+        if hidden != self.dim || data.len() < seq * hidden {
             return Err(AppError::code("embeddingOutputInvalid"));
         }
         // Attention-masked mean pooling over the sequence axis.
@@ -547,17 +697,24 @@ impl Embedder for BuiltinE5Embedder {
         &self.model_id
     }
     fn dim(&self) -> usize {
-        BUILTIN_E5_DIM
+        self.dim
     }
     fn uses_e5_prefix(&self) -> bool {
-        true
+        self.prompt_style == PromptStyle::E5
     }
     async fn embed_batch(&self, texts: &[String]) -> AppResult<Vec<Vec<f32>>> {
         let inner = Arc::clone(&self.inner);
+        let model_id = self.model_id.clone();
+        let dim = self.dim;
+        let prompt_style = self.prompt_style;
+        let max_seq_len = self.max_seq_len;
         let texts = texts.to_vec();
         tokio::task::spawn_blocking(move || {
             let embedder = BuiltinE5Embedder {
-                model_id: BUILTIN_E5_MODEL_ID.to_string(),
+                model_id,
+                dim,
+                prompt_style,
+                max_seq_len,
                 inner,
             };
             texts.iter().map(|text| embedder.embed_sync(text)).collect()
@@ -793,8 +950,10 @@ pub struct EmbeddingManager {
     http: reqwest::Client,
     paused: AtomicBool,
     downloading: AtomicBool,
+    downloading_slot: RwLock<Option<SemanticModelSlot>>,
     /// f32 bits, stored as u32 for an atomic.
     download_pct: AtomicU32,
+    reranker: ZeroShotReranker,
     inner: RwLock<ManagerInner>,
     vector_cache: RwLock<VectorCacheState>,
     /// Serializes cache (re)loads and owns the connection they read from.
@@ -821,12 +980,15 @@ enum BuiltinLoadOutcome {
 
 impl EmbeddingManager {
     pub fn new(model_dir: PathBuf, http: reqwest::Client) -> Self {
+        let reranker = ZeroShotReranker::new(&model_dir);
         Self {
             model_dir,
             http,
             paused: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
+            downloading_slot: RwLock::new(None),
             download_pct: AtomicU32::new(0),
+            reranker,
             inner: RwLock::new(ManagerInner {
                 key: String::new(),
                 embedder: None,
@@ -847,6 +1009,14 @@ impl EmbeddingManager {
 
     pub fn model_dir(&self) -> &Path {
         &self.model_dir
+    }
+
+    pub fn reranker(&self) -> &ZeroShotReranker {
+        &self.reranker
+    }
+
+    pub fn downloading_slot(&self) -> Option<SemanticModelSlot> {
+        self.downloading_slot.read().ok().and_then(|s| *s)
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -888,11 +1058,13 @@ impl EmbeddingManager {
     /// onto a blocking worker thread with single-flight coordination.
     pub async fn embedder(&self, settings: &EmbeddingSettings) -> Option<Arc<dyn Embedder>> {
         #[cfg(feature = "builtin-embeddings")]
-        let loader = Some(|model_dir: PathBuf| {
-            if !builtin_model_files_ready(&model_dir) {
+        let slot = settings.active_base_slot();
+        #[cfg(feature = "builtin-embeddings")]
+        let loader = Some(move |model_dir: PathBuf| {
+            if !slot.is_ready(&model_dir) {
                 BuiltinLoadOutcome::MissingFiles
             } else {
-                match BuiltinE5Embedder::load(&model_dir) {
+                match BuiltinE5Embedder::load_slot(&model_dir, slot) {
                     Ok(embedder) => {
                         BuiltinLoadOutcome::Loaded(Arc::new(embedder) as Arc<dyn Embedder>)
                     }
@@ -1248,7 +1420,7 @@ impl EmbeddingManager {
             model_ready: match settings.engine.as_str() {
                 "builtin" => {
                     cfg!(feature = "builtin-embeddings")
-                        && builtin_model_files_ready(&self.model_dir)
+                        && settings.active_base_slot().is_ready(&self.model_dir)
                 }
                 "ollama" => true,
                 _ => false,
@@ -1262,28 +1434,119 @@ impl EmbeddingManager {
         }
     }
 
-    /// Stream both built-in model files into `model_dir`, verifying SHA-256.
-    pub async fn download_builtin(&self) -> AppResult<()> {
-        self.download_builtin_with_progress(|_| {}).await
+    /// Build the full linked overview snapshot for the 3-tier Semantic Settings UI.
+    pub fn overview(
+        &self,
+        settings: &EmbeddingSettings,
+        indexed_count: i64,
+        total_eligible: i64,
+        inventory: &[(String, i64, usize)],
+    ) -> SemanticOverviewStatus {
+        let active_model_id = settings.model_id();
+        let active_downloading_slot = self.downloading_slot();
+        let last_error = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|inner| inner.last_error.clone());
+
+        let mut total_disk_bytes = 0u64;
+        let models: Vec<SemanticModelStatus> = SemanticModelSlot::ALL
+            .iter()
+            .map(|&slot| {
+                let spec = slot.spec();
+                let disk_bytes = slot.disk_bytes(&self.model_dir);
+                total_disk_bytes = total_disk_bytes.saturating_add(disk_bytes);
+                SemanticModelStatus {
+                    slot,
+                    model_id: spec.model_id.to_string(),
+                    display_name: spec.display_name.to_string(),
+                    repo_id: spec.repo_id.to_string(),
+                    dim: spec.dim,
+                    approx_size_mb: spec.approx_size_mb,
+                    license: spec.license.to_string(),
+                    requires_gemma_notice: spec.requires_gemma_notice,
+                    is_reranker: spec.is_reranker,
+                    ready: slot.is_ready(&self.model_dir),
+                    downloading: self.is_downloading() && active_downloading_slot == Some(slot),
+                    disk_bytes,
+                }
+            })
+            .collect();
+
+        // Detect vectors indexed by a *different* base model/dimension (e.g.
+        // switching Speed 384d <-> Balanced 768d, or upgrading from legacy E5).
+        let previous_other = inventory
+            .iter()
+            .find(|(mid, count, _)| *count > 0 && requires_index_rebuild(mid, &active_model_id));
+        let (previous_indexed_model_id, previous_indexed_count, previous_indexed_dim) =
+            match previous_other {
+                Some((mid, count, dim)) => (Some(mid.clone()), *count, Some(*dim)),
+                None => (None, 0, None),
+            };
+        let needs_rebuild = settings.engine != "disabled"
+            && previous_indexed_count > 0
+            && indexed_count < total_eligible;
+
+        let model_ready = match settings.engine.as_str() {
+            "builtin" => {
+                cfg!(feature = "builtin-embeddings")
+                    && settings.active_base_slot().is_ready(&self.model_dir)
+            }
+            "ollama" => true,
+            _ => false,
+        };
+        let reranker_ready = cfg!(feature = "builtin-embeddings")
+            && SemanticModelSlot::RerankerQuality.is_ready(&self.model_dir);
+
+        SemanticOverviewStatus {
+            engine: settings.engine.clone(),
+            preset: settings.preset,
+            model_id: active_model_id,
+            dim: settings.dim(),
+            builtin_supported: cfg!(feature = "builtin-embeddings"),
+            model_ready,
+            downloading: self.is_downloading(),
+            downloading_slot: active_downloading_slot,
+            download_pct: self.download_pct(),
+            indexed_count,
+            total_eligible,
+            paused: self.is_paused(),
+            last_error,
+            reranker_enabled: settings.reranker_enabled,
+            reranker_ready,
+            reranker_loaded: self.reranker.is_loaded(),
+            needs_rebuild,
+            previous_indexed_model_id,
+            previous_indexed_count,
+            previous_indexed_dim,
+            total_disk_bytes,
+            models,
+        }
     }
 
-    /// Same as [`Self::download_builtin`], reporting total progress 0..=100 to
-    /// the caller (the desktop app forwards it to the webview).
-    pub async fn download_builtin_with_progress<F: Fn(f32)>(
+    /// Stream one model slot's files into its subdirectory under `model_dir`,
+    /// verifying SHA-256 when pinned and reporting progress `0..=100`.
+    pub async fn download_slot_with_progress<F: Fn(f32)>(
         &self,
+        slot: SemanticModelSlot,
         on_progress: F,
     ) -> AppResult<()> {
         if self.downloading.swap(true, Ordering::SeqCst) {
-            // A download is already running. This method returns the outcome of
-            // a download, not "accepted", so a second caller must not be told
-            // it succeeded when the first may still fail verification.
             return Err(AppError::code("embeddingDownloadInProgress"));
         }
         let _guard = DownloadFlagGuard(&self.downloading);
+        if let Ok(mut ds) = self.downloading_slot.write() {
+            *ds = Some(slot);
+        }
         self.download_pct.store(0f32.to_bits(), Ordering::SeqCst);
         self.set_error(None);
         on_progress(0.0);
-        let result = self.download_builtin_inner(&on_progress).await;
+
+        let result = self.download_slot_inner(slot, &on_progress).await;
+        if let Ok(mut ds) = self.downloading_slot.write() {
+            *ds = None;
+        }
         match &result {
             Ok(()) => {
                 self.download_pct.store(100f32.to_bits(), Ordering::SeqCst);
@@ -1296,48 +1559,54 @@ impl EmbeddingManager {
         result
     }
 
-    async fn download_builtin_inner<F: Fn(f32)>(&self, on_progress: &F) -> AppResult<()> {
-        tokio::fs::create_dir_all(&self.model_dir)
+    async fn download_slot_inner<F: Fn(f32)>(
+        &self,
+        slot: SemanticModelSlot,
+        on_progress: &F,
+    ) -> AppResult<()> {
+        let spec = slot.spec();
+        let target_dir = slot.resolve_dir(&self.model_dir);
+        tokio::fs::create_dir_all(&target_dir)
             .await
             .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
-        let total = MODEL_BYTES + TOKENIZER_BYTES;
-        let done = self
-            .download_file(
-                TOKENIZER_URL,
-                BUILTIN_TOKENIZER_FILE,
-                TOKENIZER_SHA256,
-                total,
-                0,
-                on_progress,
-            )
-            .await?;
-        self.download_file(
-            MODEL_URL,
-            BUILTIN_MODEL_FILE,
-            MODEL_SHA256,
-            total,
-            done,
-            on_progress,
-        )
-        .await?;
+
+        let total: u64 = spec
+            .files
+            .iter()
+            .map(|f| f.expected_bytes)
+            .sum::<u64>()
+            .max(1);
+        let mut already = 0u64;
+        for file in spec.files {
+            let written = self
+                .download_file_to_dir(
+                    &target_dir,
+                    file.url,
+                    file.local_name,
+                    file.sha256,
+                    total,
+                    already,
+                    on_progress,
+                )
+                .await?;
+            already = already.saturating_add(written);
+        }
         Ok(())
     }
 
-    async fn download_file<F: Fn(f32)>(
+    #[allow(clippy::too_many_arguments)]
+    async fn download_file_to_dir<F: Fn(f32)>(
         &self,
+        target_dir: &Path,
         url: &str,
         file_name: &str,
-        expected_sha: &str,
+        expected_sha: Option<&str>,
         total: u64,
         already: u64,
         on_progress: &F,
     ) -> AppResult<u64> {
-        let target = self.model_dir.join(file_name);
-        let part = self.model_dir.join(format!("{file_name}.part"));
-        // Any failure mid-download (network drop, short write, failed rename)
-        // leaves a partial file behind; remove exactly this attempt's `.part`,
-        // never an already-verified published file (rename moves it away). The
-        // guard also fires when this future is dropped mid-download.
+        let target = target_dir.join(file_name);
+        let part = target_dir.join(format!("{file_name}.part"));
         let mut cleanup = PartCleanup {
             path: part.clone(),
             armed: true,
@@ -1369,16 +1638,24 @@ impl EmbeddingManager {
                 .await
                 .map_err(|e| AppError::coded_detail("embeddingModelIoFailed", e.to_string()))?;
             drop(file);
-            let digest = hasher
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            if digest != expected_sha {
+            if written == 0 {
                 return Err(AppError::coded_detail(
                     "embeddingChecksumMismatch",
                     file_name,
                 ));
+            }
+            if let Some(expected) = expected_sha {
+                let digest = hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                if digest != expected {
+                    return Err(AppError::coded_detail(
+                        "embeddingChecksumMismatch",
+                        file_name,
+                    ));
+                }
             }
             tokio::fs::rename(&part, &target)
                 .await
@@ -1392,24 +1669,58 @@ impl EmbeddingManager {
         result
     }
 
-    pub fn delete_builtin(&self) -> AppResult<()> {
-        for name in [BUILTIN_TOKENIZER_FILE, BUILTIN_MODEL_FILE] {
-            let path = self.model_dir.join(name);
-            if path.exists() {
-                std::fs::remove_file(&path).map_err(|e| {
-                    AppError::coded_detail("embeddingModelDeleteFailed", e.to_string())
-                })?;
+    /// Delete one model slot's local files from disk to reclaim storage.
+    pub fn delete_slot(&self, slot: SemanticModelSlot) -> AppResult<()> {
+        let spec = slot.spec();
+        let dir = slot.resolve_dir(&self.model_dir);
+        if spec.subdir.is_empty() {
+            for f in spec.files {
+                let path = dir.join(f.local_name);
+                if path.exists() {
+                    std::fs::remove_file(&path).map_err(|e| {
+                        AppError::coded_detail("embeddingModelDeleteFailed", e.to_string())
+                    })?;
+                }
             }
+        } else if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| AppError::coded_detail("embeddingModelDeleteFailed", e.to_string()))?;
         }
         self.invalidate();
         Ok(())
     }
 
-    /// Embed one query with the E5 query prefix, if the engine needs one.
+    /// Stream both built-in model files into `model_dir`, verifying SHA-256.
+    pub async fn download_builtin(&self) -> AppResult<()> {
+        self.download_builtin_with_progress(|_| {}).await
+    }
+
+    /// Same as [`Self::download_builtin`], reporting total progress 0..=100 to
+    /// the caller (the desktop app forwards it to the webview).
+    pub async fn download_builtin_with_progress<F: Fn(f32)>(
+        &self,
+        on_progress: F,
+    ) -> AppResult<()> {
+        self.download_slot_with_progress(SemanticModelSlot::BaseBalanced, on_progress)
+            .await
+    }
+
+    pub fn delete_builtin(&self) -> AppResult<()> {
+        for slot in [
+            SemanticModelSlot::BaseSpeed,
+            SemanticModelSlot::BaseBalanced,
+            SemanticModelSlot::LegacyE5,
+        ] {
+            self.delete_slot(slot)?;
+        }
+        Ok(())
+    }
+
+    /// Embed one query using the active engine/preset's prompt template.
     pub async fn embed_query(&self, settings: &EmbeddingSettings, query: &str) -> Option<Vec<f32>> {
         let key = settings.model_id();
         let embedder = self.embedder(settings).await?;
-        let input = build_query_input(query, embedder.uses_e5_prefix());
+        let input = build_query_input_for_settings(query, settings);
         match embedder.embed_batch(&[input]).await {
             Ok(mut vectors) => vectors.pop(),
             Err(e) => {
@@ -1417,6 +1728,69 @@ impl EmbeddingManager {
                 None
             }
         }
+    }
+
+    /// Embed one article using section-weighted pooling (`Title×3 + Lead×2 + Body×1`)
+    /// on boilerplate-stripped text, returning a single L2-normalized vector.
+    pub async fn embed_weighted_article(
+        &self,
+        settings: &EmbeddingSettings,
+        title: &str,
+        feed_title: &str,
+        cleaned_body: &str,
+    ) -> AppResult<Vec<f32>> {
+        let sections = build_weighted_sections(title, cleaned_body);
+        let style = settings.prompt_style();
+        let mut inputs = Vec::with_capacity(3);
+        let mut tags = Vec::with_capacity(3);
+        if !sections.title.is_empty() {
+            inputs.push(format_passage_for_style(
+                &sections.title,
+                feed_title,
+                "",
+                style,
+            ));
+            tags.push(0u8);
+        }
+        if !sections.lead.is_empty() {
+            inputs.push(format_passage_for_style(
+                "",
+                feed_title,
+                &sections.lead,
+                style,
+            ));
+            tags.push(1u8);
+        }
+        if !sections.body.is_empty() {
+            inputs.push(format_passage_for_style(
+                "",
+                feed_title,
+                &sections.body,
+                style,
+            ));
+            tags.push(2u8);
+        }
+        if inputs.is_empty() {
+            let fallback =
+                build_passage_input_for_settings(title, feed_title, cleaned_body, settings);
+            let mut vecs = self.embed_passages(settings, &[fallback]).await?;
+            return Ok(vecs.pop().unwrap_or_default());
+        }
+        let vecs = self.embed_passages(settings, &inputs).await?;
+        let mut title_v: Option<&[f32]> = None;
+        let mut lead_v: Option<&[f32]> = None;
+        let mut body_v: Option<&[f32]> = None;
+        for (tag, v) in tags.into_iter().zip(vecs.iter()) {
+            if v.is_empty() {
+                continue;
+            }
+            match tag {
+                0 => title_v = Some(v.as_slice()),
+                1 => lead_v = Some(v.as_slice()),
+                _ => body_v = Some(v.as_slice()),
+            }
+        }
+        Ok(pool_weighted_vectors(title_v, lead_v, body_v).unwrap_or_default())
     }
 
     /// Embed a batch of passages for indexing. The result is aligned with
@@ -2197,6 +2571,7 @@ mod tests {
             ollama_model: "nomic-embed-text".to_string(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             scope_days: 90,
+            ..EmbeddingSettings::default()
         };
 
         // Hold the built-in load open so the Ollama caller has to queue on
@@ -2543,6 +2918,7 @@ mod tests {
             ollama_model: "nomic-embed-text".to_string(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
             scope_days: 90,
+            ..EmbeddingSettings::default()
         };
         let emb = manager.embedder(&ollama).await.expect("ollama embedder");
         assert_eq!(emb.model_id(), "ollama:nomic-embed-text");

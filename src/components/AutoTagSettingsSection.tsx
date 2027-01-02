@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import * as api from "../api";
 import { getAutoTagCopy } from "../lib/autoTagI18n";
 import {
   type AutoTagBackfillReport,
@@ -13,9 +14,11 @@ import {
   saveAutoTagSettings,
 } from "../lib/autoTagTypes";
 import { errorText } from "../lib/errors";
+import type { SemanticRetagReport } from "../types";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TagManagerPanel from "./TagManagerPanel";
 import "./AutoTagSettingsSection.css";
+import "./SemanticSettingsSection.css";
 
 interface AutoTagSettingsSectionProps {
   onToast: (message: string) => void;
@@ -42,6 +45,12 @@ export default function AutoTagSettingsSection({
     null,
   );
   const [backfillError, setBackfillError] = useState<string | null>(null);
+  const [retagOpen, setRetagOpen] = useState(false);
+  const [clearOldAutoTags, setClearOldAutoTags] = useState(false);
+  const [retagging, setRetagging] = useState(false);
+  const [retagReport, setRetagReport] = useState<SemanticRetagReport | null>(
+    null,
+  );
 
   const snapshot = snapshotQuery.data;
   const settings: AutoTagSettings =
@@ -79,6 +88,26 @@ export default function AutoTagSettingsSection({
       onToast(msg);
     } finally {
       setBackfilling(false);
+    }
+  };
+
+  const handleRetag = async () => {
+    if (retagging) return;
+    setRetagging(true);
+    setBackfillError(null);
+    setRetagReport(null);
+    try {
+      const report = await api.semanticRetagArticles(clearOldAutoTags, 200);
+      setRetagReport(report);
+      await qc.invalidateQueries({ queryKey: ["auto-tag-settings"] });
+      await qc.invalidateQueries({ queryKey: ["tags"] });
+      await qc.invalidateQueries({ queryKey: ["articles"] });
+    } catch (err) {
+      const msg = errorText(err);
+      setBackfillError(msg);
+      onToast(msg);
+    } finally {
+      setRetagging(false);
     }
   };
 
@@ -223,6 +252,55 @@ export default function AutoTagSettingsSection({
             {settings.mode === "hybrid" && (
               <p className="auto-tag-note">{copy.hybridReservedNote}</p>
             )}
+
+            <div className="semantic-disclosures">
+              <div className="semantic-disclosure">
+                <button
+                  type="button"
+                  className="semantic-disclosure-trigger"
+                  aria-expanded={retagOpen}
+                  onClick={() => setRetagOpen((prev) => !prev)}
+                >
+                  <span>{copy.retagDisclosureTitle}</span>
+                  <span
+                    className="semantic-disclosure-chevron"
+                    aria-hidden="true"
+                  >
+                    ▸
+                  </span>
+                </button>
+                {retagOpen && (
+                  <div className="semantic-disclosure-body">
+                    <p className="semantic-banner-desc">{copy.retagDesc}</p>
+                    <label className="semantic-checkbox-label">
+                      <input
+                        type="checkbox"
+                        className="semantic-checkbox-input"
+                        checked={clearOldAutoTags}
+                        disabled={retagging || saving}
+                        onChange={(e) => setClearOldAutoTags(e.target.checked)}
+                      />
+                      <span
+                        className="semantic-checkbox-box"
+                        aria-hidden="true"
+                      />
+                      <span>{copy.retagClearAutoCheckbox}</span>
+                    </label>
+                    <div className="semantic-model-actions">
+                      <button
+                        type="button"
+                        className="s-btn semantic-primary-btn"
+                        disabled={retagging || saving}
+                        aria-busy={retagging || undefined}
+                        onClick={() => void handleRetag()}
+                      >
+                        {retagging ? copy.retagRunning : copy.retagButton}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           </>
         )}
 
@@ -234,6 +312,12 @@ export default function AutoTagSettingsSection({
             {lastReport.taggedArticles > 0
               ? copy.backfillSummary(lastReport)
               : copy.backfillEmpty}
+          </div>
+        )}
+
+        {retagReport && (
+          <div className="auto-tag-feedback is-success" role="status">
+            {copy.retagSummary(retagReport)}
           </div>
         )}
 

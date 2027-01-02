@@ -1,0 +1,476 @@
+/* Dedicated styles for the 3-tier Local Semantic Matching Settings UX.
+ * Strictly isolated from src/styles.css; inherits Papr theme tokens for
+ * light/dark parity and avoids native browser blue form controls. */
+
+.semantic-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.semantic-section-header .settings-group-title {
+  margin-bottom: 0;
+}
+
+.semantic-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--hair);
+  background: var(--hover);
+  color: var(--muted);
+  max-width: 100%;
+}
+
+.semantic-status-pill.is-ready {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.semantic-status-pill.is-warn {
+  border-color: var(--accent);
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.semantic-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--muted-2);
+  flex-shrink: 0;
+}
+
+.semantic-status-pill.is-ready .semantic-status-dot,
+.semantic-status-pill.is-warn .semantic-status-dot {
+  background: var(--accent);
+}
+
+/* ====== 3-Tier Preset Selector ====== */
+.semantic-preset-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.semantic-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.semantic-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+@media (max-width: 560px) {
+  .semantic-preset-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.semantic-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair);
+  background: var(--hover);
+  color: var(--ink);
+  cursor: pointer;
+  font: inherit;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.semantic-preset-card:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+
+.semantic-preset-card.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.semantic-preset-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.semantic-preset-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.semantic-preset-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.semantic-preset-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.semantic-preset-card.is-active .semantic-preset-name {
+  color: var(--accent-ink);
+}
+
+.semantic-preset-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  white-space: nowrap;
+}
+
+.semantic-preset-meta {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.semantic-preset-summary {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ====== Context-Aware Action Banner ====== */
+.semantic-banner {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair);
+  background: var(--hover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.semantic-banner.is-accent {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.semantic-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.semantic-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.semantic-banner-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.semantic-banner-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.semantic-banner-meta {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.semantic-section .s-btn.semantic-primary-btn,
+.auto-tag-section .s-btn.semantic-primary-btn {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--paper);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.semantic-section .s-btn.semantic-primary-btn:hover,
+.auto-tag-section .s-btn.semantic-primary-btn:hover {
+  opacity: 0.92;
+  background: var(--accent);
+  color: var(--paper);
+}
+
+.semantic-section .s-btn.semantic-primary-btn:disabled,
+.auto-tag-section .s-btn.semantic-primary-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.semantic-section .s-btn.semantic-primary-btn:focus-visible,
+.auto-tag-section .s-btn.semantic-primary-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.semantic-progress-bar {
+  width: 100%;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--hair);
+  overflow: hidden;
+}
+
+.semantic-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.semantic-shared-note {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* ====== Progressive Disclosure Panels ====== */
+.semantic-disclosures {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.semantic-disclosure {
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.semantic-disclosure-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.semantic-disclosure-trigger:hover {
+  background: var(--hover);
+}
+
+.semantic-disclosure-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.semantic-disclosure-meta {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.semantic-disclosure-chevron {
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.14s ease;
+  flex-shrink: 0;
+}
+
+.semantic-disclosure-trigger[aria-expanded="true"]
+  .semantic-disclosure-chevron {
+  transform: rotate(90deg);
+}
+
+.semantic-disclosure-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--hair);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ====== Model & Storage Management List ====== */
+.semantic-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.semantic-model-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair);
+  background: var(--hover);
+  flex-wrap: wrap;
+}
+
+.semantic-model-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.semantic-model-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.semantic-model-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.semantic-model-sub {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.semantic-model-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.semantic-ollama-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.semantic-text-input {
+  width: 220px;
+  max-width: 100%;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--control-border);
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+
+.semantic-text-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ====== Custom Papr-themed Checkbox (No Native Browser Blue) ====== */
+.semantic-checkbox-label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+  user-select: none;
+}
+
+.semantic-checkbox-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+
+.semantic-checkbox-box {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--paper);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.semantic-checkbox-label:hover .semantic-checkbox-box {
+  border-color: var(--accent);
+}
+
+.semantic-checkbox-input:checked + .semantic-checkbox-box {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.semantic-checkbox-input:checked + .semantic-checkbox-box::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  border-right: 1.8px solid var(--paper);
+  border-bottom: 1.8px solid var(--paper);
+  transform: rotate(42deg) translate(-0.5px, -0.5px);
+}
+
+.semantic-checkbox-input:focus-visible + .semantic-checkbox-box {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

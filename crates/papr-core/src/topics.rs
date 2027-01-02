@@ -2160,6 +2160,53 @@ pub fn build_timeline_summary_prompt(
     ))
 }
 
+/// Hybrid Followed-Topic retrieval combining SQLite FTS5 (BM25) lexical ranking
+/// and local embedding cosine ranking via Reciprocal Rank Fusion (RRF).
+///
+/// Guarantees exact hits on proper nouns, product names, and acronyms (via
+/// Porter + CJK trigram FTS5) while recalling cross-language paraphrases via
+/// the active local embedding vector index.
+/// `(article_id, match_kind, vector_pct, rrf_score)` returned by
+/// [`hybrid_topic_fts_vector_rrf`].
+pub type HybridTopicHit = (i64, String, Option<u8>, f64);
+
+pub fn hybrid_topic_fts_vector_rrf(
+    conn: &Connection,
+    topic_query: &str,
+    model_id: &str,
+    topic_vec: Option<&[f32]>,
+    limit: usize,
+) -> AppResult<Vec<HybridTopicHit>> {
+    let trimmed = topic_query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let leg_limit = limit.saturating_mul(3).max(30);
+    let lexical_ranks = crate::search::lexical_search_ranked(conn, trimmed, leg_limit)?;
+    let vector_ranks = match topic_vec {
+        Some(vec) if !vec.is_empty() && model_id != "disabled" => {
+            let profile =
+                crate::semantic::calibration::ModelThresholdProfile::for_model_id(model_id);
+            crate::search::vector_ranks_from_index(
+                conn,
+                model_id,
+                vec,
+                leg_limit,
+                profile.hybrid_vector_min,
+            )?
+        }
+        _ => Vec::new(),
+    };
+    let exact_title_ids = HashSet::new();
+    Ok(crate::search::rrf_fuse(
+        &lexical_ranks,
+        &vector_ranks,
+        &exact_title_ids,
+        true,
+        limit,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

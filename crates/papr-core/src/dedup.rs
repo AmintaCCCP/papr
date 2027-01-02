@@ -23,6 +23,7 @@ use crate::embeddings::{
 };
 use crate::error::{AppError, AppResult};
 use crate::sanitize::{escape_html, html_to_text, sanitize_ai_merged};
+use crate::semantic::calibration::ModelThresholdProfile;
 use ego_tree::iter::Edge;
 use rusqlite::Connection;
 use scraper::node::Node;
@@ -516,6 +517,22 @@ impl Default for PreclusterConfig {
             max_batch_size: STAGE1_MAX_BATCH_SIZE,
             standard_lead_chars: STAGE1_LEAD_CHARS,
             ambiguous_lead_chars: STAGE1_AMBIGUOUS_LEAD_CHARS,
+        }
+    }
+}
+
+impl PreclusterConfig {
+    /// Return a [`PreclusterConfig`] whose vector thresholds are calibrated for
+    /// `model_id`'s embedding geometry (EmbeddingGemma 768d, MiniLM 384d, E5,
+    /// or Ollama), preventing false merges while preserving high-precision recall.
+    pub fn for_model_id(model_id: &str) -> Self {
+        let profile = ModelThresholdProfile::for_model_id(model_id);
+        Self {
+            vector_z_threshold: profile.dedup_vector_z,
+            corroborated_z_threshold: profile.dedup_corroborated_z,
+            min_centered_cosine: profile.dedup_min_centered_cosine,
+            raw_cosine_safety_net: profile.dedup_raw_safety_net,
+            ..Self::default()
         }
     }
 }

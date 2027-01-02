@@ -1487,7 +1487,7 @@ pub(crate) async fn run_dedup_job(
         return Ok(());
     }
 
-    let precluster_cfg = dedup::PreclusterConfig::default();
+    let precluster_cfg = dedup::PreclusterConfig::for_model_id(&embedding_settings.model_id());
     let (plan, candidates) =
         plan_stage1_batches_blocking(candidates, vectors, precluster_cfg.clone()).await?;
     if cancel.is_cancelled() {

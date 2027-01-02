@@ -834,7 +834,7 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     let passages: Vec<String> = batch
         .iter()
         .map(|(_, title, feed_title, body)| {
-            embeddings::build_passage_input(title, feed_title, body, settings.uses_e5_prefix())
+            embeddings::build_passage_input_for_settings(title, feed_title, body, &settings)
         })
         .collect();
     let vectors = match state.embeddings.embed_passages(&settings, &passages).await {

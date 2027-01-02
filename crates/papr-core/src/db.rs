@@ -1535,6 +1535,13 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
              CREATE INDEX idx_articles_reading_time
                  ON articles(reading_time_mins, published_at DESC);",
         ),
+        // v58: track tag provenance (`manual` vs `auto`) on `article_tags` so
+        // re-tagging can safely refresh automatic tags without ever removing
+        // user-curated manual tags. Existing rows default to `manual`.
+        M::up(
+            "ALTER TABLE article_tags ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+             CREATE INDEX idx_article_tags_source ON article_tags(source);",
+        ),
     ])
 });
 
@@ -8197,13 +8204,33 @@ pub fn merge_tags(
     merge_tags_in_tx(conn, target_id, source_ids, |_, _| Ok(()))
 }
 
-/// Attach (`on = true`) or detach a tag from one article.
+/// Attach (`on = true`) or detach a tag from one article as a manual user action.
 pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool) -> AppResult<()> {
+    set_article_tag_with_source(conn, article_id, tag_id, on, "manual")
+}
+
+/// Attach (`on = true`) or detach a tag from one article with explicit provenance
+/// (`"manual"` or `"auto"`). Manual provenance is strictly preserved: an `"auto"`
+/// write never downgrades an existing `"manual"` tag, while a `"manual"` write
+/// upgrades an existing `"auto"` tag to `"manual"`.
+pub fn set_article_tag_with_source(
+    conn: &Connection,
+    article_id: i64,
+    tag_id: i64,
+    on: bool,
+    source: &str,
+) -> AppResult<()> {
+    let clean_source = if source == "auto" { "auto" } else { "manual" };
     if on {
         conn.execute(
-            "INSERT INTO article_tags(article_id, tag_id) VALUES (?1, ?2)
-             ON CONFLICT DO NOTHING",
-            params![article_id, tag_id],
+            "INSERT INTO article_tags(article_id, tag_id, source) VALUES (?1, ?2, ?3)
+             ON CONFLICT(article_id, tag_id) DO UPDATE SET
+                 source = CASE
+                     WHEN article_tags.source = 'manual' OR excluded.source = 'manual'
+                     THEN 'manual'
+                     ELSE excluded.source
+                 END",
+            params![article_id, tag_id, clean_source],
         )?;
     } else {
         conn.execute(
@@ -8212,6 +8239,95 @@ pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool
         )?;
     }
     Ok(())
+}
+
+/// Delete only `source = 'auto'` rows from `article_tags` (either across all
+/// articles or restricted to `article_ids`). Never deletes `source = 'manual'`.
+pub fn clear_auto_article_tags(conn: &Connection, article_ids: Option<&[i64]>) -> AppResult<usize> {
+    let removed = match article_ids {
+        None => conn.execute("DELETE FROM article_tags WHERE source = 'auto'", [])?,
+        Some(ids) => {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders = std::iter::repeat_n("?", ids.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "DELETE FROM article_tags WHERE source = 'auto' AND article_id IN ({placeholders})"
+            );
+            conn.execute(&sql, rusqlite::params_from_iter(ids.iter()))?
+        }
+    };
+    Ok(removed)
+}
+
+/// Load recent articles (newest first) for a full or partial re-tagging pass,
+/// including both tagged and untagged articles.
+pub fn list_articles_for_retag(
+    conn: &Connection,
+    limit: usize,
+) -> AppResult<Vec<AutoTagArticleInput>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.id
+         FROM articles a
+         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+         LIMIT ?1",
+    )?;
+    let ids: Vec<i64> = stmt
+        .query_map(params![limit as i64], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    list_articles_for_auto_tag_by_ids(conn, &ids)
+}
+
+/// Return `(model_id, count, dim)` for every model that currently has stored
+/// vectors in `article_embeddings`, ordered by highest count first.
+pub fn embedding_model_inventory(conn: &Connection) -> AppResult<Vec<(String, i64, usize)>> {
+    let mut stmt = conn.prepare(
+        "SELECT model_id, COUNT(*) AS cnt, MAX(dim) AS dim
+         FROM article_embeddings
+         GROUP BY model_id
+         ORDER BY cnt DESC, model_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let model_id: String = r.get(0)?;
+            let count: i64 = r.get(1)?;
+            let dim: i64 = r.get(2)?;
+            Ok((model_id, count, dim.max(0) as usize))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Delete stored article vectors belonging to models other than `keep_model_id`.
+pub fn delete_other_model_embeddings(conn: &Connection, keep_model_id: &str) -> AppResult<usize> {
+    Ok(conn.execute(
+        "DELETE FROM article_embeddings WHERE model_id != ?1",
+        params![keep_model_id],
+    )?)
+}
+
+/// Load recent body texts for one feed to compute boilerplate fingerprints.
+pub fn list_recent_feed_bodies(
+    conn: &Connection,
+    feed_id: i64,
+    limit: i64,
+) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(a.body_text, '')
+         FROM articles a
+         WHERE a.feed_id = ?1
+         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![feed_id, limit], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Tags attached to one article (article_count left at 0 — unused per-article).
@@ -16353,7 +16469,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -16365,7 +16481,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(57)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(58)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -16377,27 +16493,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 58 {
+            if version == 59 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 58).unwrap();
+                conn.pragma_update(None, "user_version", 59).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 58 {
+            if version == 59 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    58
+                    59
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    57
+                    58
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -28131,12 +28247,15 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        // Opening upgrades to v57 and runs lightweight backfill.
+        // Opening upgrades through v57 (and any newer migrations) and runs lightweight backfill.
         let conn = open(&path).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 57);
+        assert!(
+            version >= 57,
+            "expected schema version >= 57, got {version}"
+        );
 
         let summaries =
             list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).unwrap();

@@ -6,6 +6,11 @@ use crate::db;
 use crate::embeddings::{dot_product, FlatVectorIndex};
 use crate::error::AppResult;
 use crate::models::ArticleSummary;
+use crate::semantic::calibration::ModelThresholdProfile;
+use crate::semantic::related::{
+    center_single, center_vectors, rank_related_mmr, RelatedCandidate, RelatedMmrConfig,
+    RELATED_MMR_LAMBDA,
+};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -795,7 +800,9 @@ where
 
 /// Score a contiguous [`FlatVectorIndex`] against one target article's vector,
 /// filtering self, dedup siblings, weak matches, stale rows and same-feed
-/// flooding using a bounded top-K heap with automatic widening.
+/// flooding using a bounded top-K heap with automatic widening, then applying
+/// vector centering (anisotropy removal) and MMR (`λ = 0.80`) diversity
+/// re-ranking with a hard quality gate.
 pub fn find_related_from_flat_index(
     conn: &Connection,
     model_id: &str,
@@ -804,13 +811,77 @@ pub fn find_related_from_flat_index(
     index: &FlatVectorIndex,
     limit: usize,
 ) -> AppResult<Vec<RelatedArticle>> {
-    if index.dim() != target_vec.len() || index.is_empty() {
+    if index.dim() != target_vec.len() || index.is_empty() || limit == 0 {
         LAST_SORTED_CANDIDATES.with(|c| c.set(0));
         return Ok(Vec::new());
     }
-    find_related_from_source(conn, model_id, target_id, target_vec, limit, || {
-        index.iter()
-    })
+    // Retrieve a bounded pool (up to limit+3, capped at 2*limit) so MMR has
+    // diverse candidates to choose from while keeping top-K heap sorting tight
+    // (e.g. for limit=5, pool_limit=8 => initial k_cap=32).
+    let pool_limit = limit.saturating_add(3).min(limit.saturating_mul(2));
+    let raw_pool =
+        find_related_from_source(conn, model_id, target_id, target_vec, pool_limit, || {
+            index.iter()
+        })?;
+    if raw_pool.len() <= 1 {
+        return Ok(raw_pool.into_iter().take(limit).collect());
+    }
+
+    // Center vectors against the *corpus* mean (anisotropy removal) only when
+    // the index is high-dimensional (>= 32d) and large enough (>= 32 docs) to
+    // estimate global anisotropy reliably. Centering on a tiny top-K pool
+    // would subtract the topic itself rather than global anisotropy.
+    let use_centered_gate = index.dim() >= 32 && index.len() >= 32;
+    let mean = if use_centered_gate {
+        let total = index.len();
+        let stride = (total / 256).max(1);
+        let sample_refs: Vec<&[f32]> = index
+            .iter()
+            .step_by(stride)
+            .take(256)
+            .map(|(_, v)| v)
+            .collect();
+        let (corpus_mean, _) = center_vectors(&sample_refs);
+        corpus_mean
+    } else {
+        vec![0.0f32; target_vec.len()]
+    };
+    let target_centered = center_single(target_vec, &mean);
+
+    let mut by_id: HashMap<i64, RelatedArticle> = HashMap::with_capacity(raw_pool.len());
+    let mut mmr_candidates: Vec<RelatedCandidate> = Vec::with_capacity(raw_pool.len());
+    for art in raw_pool {
+        let Some(raw_v) = index.vector_for(art.id) else {
+            continue;
+        };
+        let raw_sim = dot_product(target_vec, raw_v);
+        mmr_candidates.push(RelatedCandidate {
+            id: art.id,
+            feed_id: art.feed_id,
+            raw_similarity: raw_sim,
+            centered_vector: center_single(raw_v, &mean),
+        });
+        by_id.insert(art.id, art);
+    }
+
+    let profile = ModelThresholdProfile::for_model_id(model_id);
+    let cfg = RelatedMmrConfig {
+        lambda: RELATED_MMR_LAMBDA,
+        min_raw_cosine: RELATED_MIN_SIMILARITY.min(profile.related_raw_min),
+        min_centered_cosine: profile.related_centered_min,
+        max_per_feed: RELATED_MAX_PER_FEED,
+    };
+    let ranked = rank_related_mmr(
+        &target_centered,
+        &mmr_candidates,
+        limit,
+        &cfg,
+        use_centered_gate,
+    );
+    Ok(ranked
+        .into_iter()
+        .filter_map(|(id, _)| by_id.remove(&id))
+        .collect())
 }
 
 use rusqlite::OptionalExtension;
