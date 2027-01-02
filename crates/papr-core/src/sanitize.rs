@@ -1334,6 +1334,13 @@ fn has_large_image_token(tokens: &[String]) -> bool {
     })
 }
 
+/// Check whether a `class`/`id` string contains a large-image token such as
+/// `hero`, `cover`, `banner`, `featured`, or `poster`.
+pub(crate) fn has_large_image_class_or_id(class_or_id: &str) -> bool {
+    let tokens = split_ident_tokens(class_or_id);
+    has_large_image_token(&tokens)
+}
+
 /// Infer a whitelisted semantic small-image role (`"avatar"`, `"badge"`, or
 /// `"icon"`) from an `<img>` element's own `class`/`id` string.
 pub(crate) fn infer_semantic_img_role(class_or_id: &str) -> Option<&'static str> {
@@ -1379,6 +1386,9 @@ pub(crate) fn infer_semantic_img_role(class_or_id: &str) -> Option<&'static str>
 /// layout wrappers like `.author-bio` do not tag normal editorial photos).
 pub(crate) fn infer_parent_container_img_role(class_or_id: &str) -> Option<&'static str> {
     let tokens = split_ident_tokens(class_or_id);
+    if has_large_image_token(&tokens) {
+        return None;
+    }
     if tokens
         .iter()
         .any(|t| matches!(t.as_str(), "avatar" | "avatars" | "gravatar"))
@@ -3201,5 +3211,24 @@ mod tests {
             "hero/cover logo should not receive icon role: {}",
             &out[j_idx..j_tag_end]
         );
+    }
+
+    #[test]
+    fn infer_parent_container_img_role_excludes_large_image_tokens() {
+        assert_eq!(infer_parent_container_img_role("hero-author-photo"), None);
+        assert_eq!(infer_parent_container_img_role("cover-avatar"), None);
+        assert_eq!(infer_parent_container_img_role("banner-badge"), None);
+        assert_eq!(infer_parent_container_img_role("featured-icon"), None);
+        assert_eq!(infer_parent_container_img_role("poster-avatar"), None);
+        assert_eq!(
+            infer_parent_container_img_role("author-photo"),
+            Some("avatar")
+        );
+        assert_eq!(
+            infer_parent_container_img_role("user-avatar"),
+            Some("avatar")
+        );
+        assert_eq!(infer_parent_container_img_role("site-badge"), Some("badge"));
+        assert_eq!(infer_parent_container_img_role("inline-icon"), Some("icon"));
     }
 }

@@ -6632,12 +6632,33 @@ svg.spinning,
 }
 .article-body img {
   max-width: 100%;
-  width: auto;
-  height: auto;
   border-radius: var(--radius-md);
   margin: 1.2em 0;
   display: block;
   cursor: zoom-in;
+}
+/* Default responsive auto-sizing for block images and any inline/small/role
+   image lacking an explicit HTML dimension attribute. Using :where() keeps
+   specificity equal to `.article-body img` while letting the browser apply
+   HTML width/height presentational hints natively when present on constrained
+   inline/small/role images (avoiding `revert`, which resets HTML hints too). */
+.article-body
+  img:where(
+    :not([width]),
+    :not([data-papr-img-kind="inline"]):not([data-papr-img-kind="small"]):not(
+      [data-papr-img-role]
+    )
+  ) {
+  width: auto;
+}
+.article-body
+  img:where(
+    :not([height]),
+    :not([data-papr-img-kind="inline"]):not([data-papr-img-kind="small"]):not(
+      [data-papr-img-role]
+    )
+  ) {
+  height: auto;
 }
 /* Images with intrinsic HTML width/height attributes reserve their exact ratio
    via browser UA aspect-ratio; give them a quiet surface while loading. */
@@ -6664,8 +6685,6 @@ svg.spinning,
 .article-body img[data-papr-img-kind="inline"] {
   display: inline-block;
   vertical-align: -0.15em;
-  width: auto;
-  height: auto;
   max-width: 100%;
   max-height: 3em;
   margin: 0 0.16em;
@@ -6673,13 +6692,8 @@ svg.spinning,
   object-fit: contain;
   cursor: default;
 }
-.article-body img[data-papr-img-kind="inline"][width] {
-  width: revert;
-  max-width: 100%;
-  max-height: 96px;
-}
+.article-body img[data-papr-img-kind="inline"][width],
 .article-body img[data-papr-img-kind="inline"][height] {
-  height: revert;
   max-width: 100%;
   max-height: 96px;
 }
@@ -6714,17 +6728,8 @@ svg.spinning,
   max-height: 40px;
 }
 .article-body img[data-papr-img-kind="small"] {
-  width: auto;
-  height: auto;
   max-width: 100%;
   margin: 0.8em 0;
-}
-.article-body img[data-papr-img-kind="small"][width] {
-  width: revert;
-  max-width: 100%;
-}
-.article-body img[data-papr-img-kind="small"][height] {
-  height: revert;
 }
 /* Quiet non-collapsing placeholder for images that fail direct load and
    backend proxy recovery. */

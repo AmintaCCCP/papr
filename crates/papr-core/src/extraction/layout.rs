@@ -10,8 +10,8 @@
 //!    extracted output when embedded inside main containers.
 
 use crate::sanitize::{
-    escape_html, infer_parent_container_img_role, infer_semantic_img_role, parse_css_box_dims,
-    parse_utility_class_dims, SMALL_IMG_MAX_PX,
+    escape_html, has_large_image_class_or_id, infer_parent_container_img_role,
+    infer_semantic_img_role, parse_css_box_dims, parse_utility_class_dims, SMALL_IMG_MAX_PX,
 };
 use ego_tree::{NodeId, NodeRef};
 use scraper::node::Node;
@@ -251,7 +251,12 @@ pub fn normalize_layout_html(html: &str) -> String {
         let is_explicitly_large = final_w.is_some_and(|w| w > SMALL_IMG_MAX_PX)
             || final_h.is_some_and(|h| h > SMALL_IMG_MAX_PX);
 
-        let role = if !is_explicitly_large && el.attr("data-papr-img-role").is_none() {
+        let has_own_large_token = class_attr.is_some_and(has_large_image_class_or_id)
+            || el.attr("id").is_some_and(has_large_image_class_or_id);
+        let role = if !is_explicitly_large
+            && !has_own_large_token
+            && el.attr("data-papr-img-role").is_none()
+        {
             class_attr
                 .and_then(infer_semantic_img_role)
                 .or_else(|| el.attr("id").and_then(infer_semantic_img_role))
@@ -953,6 +958,8 @@ raw</pre>
             <img class="w-[30px] h-[30px]" src="https://example.com/e.png">
             <div class="author-photo"><img src="https://example.com/f.png"></div>
             <span class="inline-icon"><img src="https://example.com/g.png"></span>
+            <div class="hero-author-photo"><img src="https://example.com/hero-wrap.png"></div>
+            <div class="author-photo"><img class="cover-banner" src="https://example.com/cover-in-author.png"></div>
             <img class="hero-photo" src="https://example.com/hero.png">
         </article></body></html>"#;
 
@@ -997,5 +1004,11 @@ raw</pre>
         assert_eq!(hero.value().attr("width"), None);
         assert_eq!(hero.value().attr("height"), None);
         assert_eq!(hero.value().attr("data-papr-img-role"), None);
+
+        let hero_wrap = find_img("https://example.com/hero-wrap.png");
+        assert_eq!(hero_wrap.value().attr("data-papr-img-role"), None);
+
+        let cover_in_author = find_img("https://example.com/cover-in-author.png");
+        assert_eq!(cover_in_author.value().attr("data-papr-img-role"), None);
     }
 }
