@@ -42,6 +42,7 @@ pub mod podcast_downloads;
 pub mod sanitize;
 pub mod saved_views;
 pub mod search;
+pub mod semantic;
 pub mod sync;
 pub mod topics;
 pub mod trends;

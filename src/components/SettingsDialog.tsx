@@ -6814,6 +6814,7 @@ function ParserCard({
             type="button"
             className="icon-btn"
             title={t("settings.integrations.configure")}
+            aria-label={t("settings.integrations.configure")}
             onClick={onConfigure}
           >
             <Icon name="settings" size={13} />

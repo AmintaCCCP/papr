@@ -1290,6 +1290,60 @@ export interface EmbeddingIndexStatus {
   lastError?: string | null;
 }
 
+export type SemanticPreset = "speed" | "balanced" | "quality";
+export type SemanticModelSlot =
+  "base_speed" | "base_balanced" | "reranker_quality" | "legacy_e5";
+
+export interface SemanticModelStatus {
+  slot: SemanticModelSlot;
+  modelId: string;
+  displayName: string;
+  repoId: string;
+  dim: number;
+  approxSizeMb: number;
+  license: string;
+  requiresGemmaNotice: boolean;
+  isReranker: boolean;
+  ready: boolean;
+  downloading: boolean;
+  diskBytes: number;
+}
+
+export interface SemanticOverviewStatus {
+  engine: "builtin" | "ollama" | "disabled";
+  preset: SemanticPreset;
+  modelId: string;
+  dim: number;
+  builtinSupported: boolean;
+  modelReady: boolean;
+  downloading: boolean;
+  downloadingSlot?: SemanticModelSlot | null;
+  downloadPct: number;
+  indexedCount: number;
+  totalEligible: number;
+  paused: boolean;
+  lastError?: string | null;
+  rerankerEnabled: boolean;
+  rerankerReady: boolean;
+  rerankerLoaded: boolean;
+  needsRebuild: boolean;
+  previousIndexedModelId?: string | null;
+  previousIndexedCount: number;
+  previousIndexedDim?: number | null;
+  totalDiskBytes: number;
+  models: SemanticModelStatus[];
+}
+
+export interface SemanticRetagReport {
+  processed: number;
+  clearedAutoLinks: number;
+  taggedArticles: number;
+  addedTags: number;
+  l1Hits: number;
+  l2Hits: number;
+  rerankerUsed: boolean;
+}
+
 // ────────────────────── topic swimlanes (PR-04) ──────────────────────
 
 export type TopicColor =

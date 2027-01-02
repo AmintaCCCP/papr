@@ -89,6 +89,7 @@ mod platform_auth;
 // The tauri-coupled refresh scheduler (progress channels, AppHandle) — built on
 // top of `papr_core::ingestion`. Was `ingestion::scheduler` before the split.
 mod scheduler;
+mod semantic_commands;
 mod server_lifecycle;
 mod state;
 mod tinyasr_commands;
@@ -818,6 +819,14 @@ pub fn run() {
             auto_tag_commands::update_managed_tag,
             auto_tag_commands::delete_managed_tag,
             auto_tag_commands::merge_managed_tags,
+            // 3-tier local semantic presets & model/index lifecycle
+            semantic_commands::semantic_get_overview,
+            semantic_commands::semantic_set_preset,
+            semantic_commands::semantic_set_reranker_enabled,
+            semantic_commands::semantic_download_model,
+            semantic_commands::semantic_delete_model,
+            semantic_commands::semantic_rebuild_index,
+            semantic_commands::semantic_retag_articles,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

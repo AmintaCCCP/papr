@@ -5366,12 +5366,14 @@ pub async fn search_articles_hybrid(
             } else {
                 Vec::new()
             };
-            let min_similarity = if mode == SearchMode::Semantic {
-                search::SEMANTIC_VECTOR_MIN_SIMILARITY
-            } else {
-                search::HYBRID_VECTOR_MIN_SIMILARITY
-            };
             let model_id = settings.model_id();
+            let profile =
+                papr_core::semantic::calibration::ModelThresholdProfile::for_model_id(&model_id);
+            let min_similarity = if mode == SearchMode::Semantic {
+                profile.semantic_vector_min
+            } else {
+                profile.hybrid_vector_min
+            };
             let vector_ranks = match query_vec {
                 Some(query_vec) => embeddings.with_vector_index(&tx, &model_id, |index| {
                     search::vector_ranks_from_flat_index(
@@ -5437,11 +5439,12 @@ pub async fn embedding_get_status(
 
 #[tauri::command]
 pub async fn embedding_download_model(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let settings = state.db.read(EmbeddingSettings::from_conn).await;
     let manager = state.embeddings.clone();
     tauri::async_runtime::spawn(async move {
         let emitter = app.clone();
         let result = manager
-            .download_builtin_with_progress(move |pct| {
+            .download_builtin_with_progress(&settings, move |pct| {
                 let _ = emitter.emit("embedding:download-progress", pct);
             })
             .await;

@@ -797,7 +797,7 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     let model_id = settings.model_id();
     let scope_days = settings.scope_days;
     let model_id_for_read = model_id.clone();
-    let (batch, needs_false_stale_clear) = state
+    let (batch, needs_false_stale_clear, article_feed_ids, feed_filters) = state
         .db
         .read(move |conn| {
             let batch = db::list_articles_needing_embedding(
@@ -818,7 +818,25 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
             } else {
                 false
             };
-            (batch, needs_clear)
+            // Sample recent bodies per feed so repeated headers/footers/CTAs
+            // are stripped before section-weighted pooling.
+            let batch_ids: Vec<i64> = batch.iter().map(|(id, _, _, _)| *id).collect();
+            let feed_ids = db::feed_ids_for_articles(conn, &batch_ids).unwrap_or_default();
+            let mut filters: HashMap<i64, papr_core::semantic::boilerplate::FeedBoilerplateFilter> =
+                HashMap::new();
+            for &feed_id in feed_ids.values() {
+                if filters.contains_key(&feed_id) {
+                    continue;
+                }
+                let recent = db::list_recent_feed_bodies(conn, feed_id, 20).unwrap_or_default();
+                filters.insert(
+                    feed_id,
+                    papr_core::semantic::boilerplate::FeedBoilerplateFilter::from_feed_bodies(
+                        &recent,
+                    ),
+                );
+            }
+            (batch, needs_clear, feed_ids, filters)
         })
         .await;
     if needs_false_stale_clear {
@@ -831,13 +849,32 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     if batch.is_empty() {
         return 0;
     }
-    let passages: Vec<String> = batch
+    let cleaned_bodies: Vec<String> = batch
         .iter()
-        .map(|(_, title, feed_title, body)| {
-            embeddings::build_passage_input(title, feed_title, body, settings.uses_e5_prefix())
+        .map(|(id, _, _, body)| {
+            if let Some(filter) = article_feed_ids
+                .get(id)
+                .and_then(|fid| feed_filters.get(fid))
+            {
+                if !filter.is_empty() {
+                    return filter.strip(body);
+                }
+            }
+            body.clone()
         })
         .collect();
-    let vectors = match state.embeddings.embed_passages(&settings, &passages).await {
+    let weighted_inputs: Vec<(&str, &str, &str)> = batch
+        .iter()
+        .zip(cleaned_bodies.iter())
+        .map(|((_, title, feed_title, _), cleaned_body)| {
+            (title.as_str(), feed_title.as_str(), cleaned_body.as_str())
+        })
+        .collect();
+    let vectors = match state
+        .embeddings
+        .embed_weighted_articles(&settings, &weighted_inputs)
+        .await
+    {
         Ok(vectors) => vectors,
         Err(e) => {
             log::warn!("embedding batch failed: {e}");

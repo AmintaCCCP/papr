@@ -43,6 +43,18 @@ export interface AutoTagCopy {
   controlledTaxonomyNote: string;
   hybridReservedNote: string;
   retry: string;
+  retagDisclosureTitle: string;
+  retagDesc: string;
+  retagClearAutoCheckbox: string;
+  retagButton: string;
+  retagRunning: string;
+  retagSummary: (args: {
+    processed: number;
+    clearedAutoLinks: number;
+    taggedArticles: number;
+    addedTags: number;
+    rerankerUsed: boolean;
+  }) => string;
 
   // Canonical Tag Manager copy
   tagManagerTitle: string;
@@ -184,6 +196,24 @@ const ZH_COPY: AutoTagCopy = {
   hybridReservedNote:
     "L3 低成本 LLM 兜底默认关闭，当前执行 L1 + L2 零费用本地管线。",
   retry: "重试",
+  retagDisclosureTitle: "重新打标选项",
+  retagDesc:
+    "使用当前本地语义档位（高质量档将自动启用二阶段精排）重新为近期文章打标。",
+  retagClearAutoCheckbox: "重新打标前清除旧的自动标签（始终完整保留手动标签）",
+  retagButton: "重新打标文章",
+  retagRunning: "正在重新打标…",
+  retagSummary: ({
+    processed,
+    clearedAutoLinks,
+    taggedArticles,
+    addedTags,
+    rerankerUsed,
+  }) =>
+    `已处理 ${processed} 篇文章` +
+    (clearedAutoLinks > 0 ? `，清除 ${clearedAutoLinks} 条旧自动标签` : "") +
+    `，为 ${taggedArticles} 篇添加了 ${addedTags} 个标签` +
+    (rerankerUsed ? "（已启用二阶段精排并自动释放内存）" : "") +
+    "。",
 
   tagManagerTitle: "规范标签与同义词管理",
   tagManagerDesc:
@@ -336,6 +366,27 @@ const EN_COPY: AutoTagCopy = {
   hybridReservedNote:
     "Optional L3 LLM fallback is disabled by default; running $0 local L1 + L2 pipeline.",
   retry: "Retry",
+  retagDisclosureTitle: "Re-tag options",
+  retagDesc:
+    "Re-run local auto-tagging on recent articles using the active semantic tier (Quality automatically runs Stage-2 reranking).",
+  retagClearAutoCheckbox:
+    "Clear previous auto-tags before re-tagging (keeps all manual tags)",
+  retagButton: "Re-tag articles",
+  retagRunning: "Re-tagging…",
+  retagSummary: ({
+    processed,
+    clearedAutoLinks,
+    taggedArticles,
+    addedTags,
+    rerankerUsed,
+  }) =>
+    `Processed ${processed} articles` +
+    (clearedAutoLinks > 0
+      ? `, cleared ${clearedAutoLinks} old auto-tags`
+      : "") +
+    `, added ${addedTags} tags across ${taggedArticles} articles` +
+    (rerankerUsed ? " (Stage-2 reranker used & unloaded)" : "") +
+    ".",
 
   tagManagerTitle: "Canonical Tags & Synonyms",
   tagManagerDesc:
@@ -464,6 +515,27 @@ const JA_COPY: AutoTagCopy = {
   backfillRunning: "処理中…",
   savedToast: "自動タグ付け設定を保存しました",
   retry: "再試行",
+  retagDisclosureTitle: "再タグ付けオプション",
+  retagDesc:
+    "現在のローカル意味ティア（高品質では第 2 段階リランカーを使用）で最近の記事を再タグ付けします。",
+  retagClearAutoCheckbox:
+    "再タグ付け前に既存の自動タグを消去する（手動タグはすべて保持されます）",
+  retagButton: "記事を再タグ付け",
+  retagRunning: "再タグ付け中…",
+  retagSummary: ({
+    processed,
+    clearedAutoLinks,
+    taggedArticles,
+    addedTags,
+    rerankerUsed,
+  }) =>
+    `${processed} 件を処理` +
+    (clearedAutoLinks > 0
+      ? `し、旧自動タグ ${clearedAutoLinks} 件を消去`
+      : "") +
+    `、${taggedArticles} 件に ${addedTags} 個のタグを付与しました` +
+    (rerankerUsed ? "（第 2 段階リランカー使用後に自動解放済み）" : "") +
+    "。",
   tagManagerTitle: "正規タグと同義語管理",
   addTagButton: "タグを追加",
   mergeModeButton: "タグを統合",

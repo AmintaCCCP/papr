@@ -1725,6 +1725,9 @@ fn rematch_topic_with_window(
     let prepared = PreparedTopic::new(&seeds, &muted, &broad, &name_terms);
     let empty = HashSet::new();
     let mut rows: Vec<(i64, f64, &'static str, Option<String>)> = Vec::new();
+    let mut matched_ids: HashSet<i64> = HashSet::new();
+    let candidate_by_id: HashMap<i64, &WindowCandidate> =
+        window.candidates.iter().map(|c| (c.id, c)).collect();
     for candidate in &window.candidates {
         let tags = window.tag_map.get(&candidate.id).unwrap_or(&empty);
         let vector = match (&model, window.embeddings.get(&candidate.id)) {
@@ -1734,9 +1737,80 @@ fn rematch_topic_with_window(
         if let Some((score, source, tag)) =
             score_article_prepared(tags, &candidate.title_lower, vector, &prepared)
         {
+            matched_ids.insert(candidate.id);
             rows.push((candidate.id, score, source, tag));
         }
     }
+
+    // Augment with FTS5 + Vector RRF hybrid retrieval (calibrated via
+    // `ModelThresholdProfile::for_model_id`) using the preloaded `window.embeddings`
+    // (zero extra SQLite embedding scans) so exact proper nouns/product names
+    // in article bodies and cross-language semantic hits are recalled even when
+    // title/tag matching misses them.
+    if !topic.name.trim().is_empty() && !prepared.broad_only {
+        if let Ok(rrf_hits) = hybrid_topic_fts_vector_rrf_in_window(
+            conn,
+            &topic.name,
+            active.unwrap_or("disabled"),
+            fallback_vec.as_deref(),
+            window,
+            100,
+        ) {
+            for (art_id, match_kind, vector_pct, rrf_score) in rrf_hits {
+                if matched_ids.contains(&art_id) {
+                    continue;
+                }
+                let Some(candidate) = candidate_by_id.get(&art_id) else {
+                    continue;
+                };
+                let tags = window.tag_map.get(&art_id).unwrap_or(&empty);
+                if tags.iter().any(|t| muted.contains(t)) {
+                    continue;
+                }
+                if match_kind == "semantic" {
+                    if !candidate.vector_eligible || active.is_none() {
+                        continue;
+                    }
+                    // When a calibrated TopicModel exists, do not bypass the
+                    // topic's sensitivity threshold (`z_cut`) for pure semantic hits.
+                    if let Some(m) = &model {
+                        let admitted = window
+                            .embeddings
+                            .get(&art_id)
+                            .and_then(|v| m.admits(v, z_cut))
+                            .is_some();
+                        if !admitted {
+                            continue;
+                        }
+                    }
+                }
+                let (source, score, matched_tag): (&'static str, f64, Option<String>) =
+                    match match_kind.as_str() {
+                        "both" => (
+                            "both",
+                            (0.75 + (rrf_score * 10.0).min(0.25)).clamp(0.0, 1.0),
+                            name_terms.first().cloned(),
+                        ),
+                        "lexical" => (
+                            "tag",
+                            (LITERAL_SCORE * 0.92 + (rrf_score * 5.0).min(0.15)).clamp(0.0, 1.0),
+                            name_terms.first().cloned(),
+                        ),
+                        _ => (
+                            "vector",
+                            vector_pct
+                                .map(|p| f64::from(p) / 100.0)
+                                .unwrap_or(0.65)
+                                .clamp(0.0, 1.0),
+                            None,
+                        ),
+                    };
+                matched_ids.insert(art_id);
+                rows.push((art_id, score, source, matched_tag));
+            }
+        }
+    }
+
     let count = rows.len();
     db::replace_topic_matches(conn, topic.id, &rows)?;
     Ok(count)
@@ -2157,6 +2231,109 @@ pub fn build_timeline_summary_prompt(
 
     Ok(format!(
         "{intro}\n\n## Pinned milestones\n{milestone_lines}\n## Matched articles\n{article_lines}\n## Instructions\n{sections}\n",
+    ))
+}
+
+/// Hybrid Followed-Topic retrieval combining SQLite FTS5 (BM25) lexical ranking
+/// and local embedding cosine ranking via Reciprocal Rank Fusion (RRF).
+///
+/// Guarantees exact hits on proper nouns, product names, and acronyms (via
+/// Porter + CJK trigram FTS5) while recalling cross-language paraphrases via
+/// the active local embedding vector index.
+/// `(article_id, match_kind, vector_pct, rrf_score)` returned by
+/// [`hybrid_topic_fts_vector_rrf`].
+pub type HybridTopicHit = (i64, String, Option<u8>, f64);
+
+pub fn hybrid_topic_fts_vector_rrf(
+    conn: &Connection,
+    topic_query: &str,
+    model_id: &str,
+    topic_vec: Option<&[f32]>,
+    limit: usize,
+) -> AppResult<Vec<HybridTopicHit>> {
+    let trimmed = topic_query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let leg_limit = limit.saturating_mul(3).max(30);
+    let lexical_ranks = crate::search::lexical_search_ranked(conn, trimmed, leg_limit)?;
+    let vector_ranks = match topic_vec {
+        Some(vec) if !vec.is_empty() && model_id != "disabled" => {
+            let profile =
+                crate::semantic::calibration::ModelThresholdProfile::for_model_id(model_id);
+            crate::search::vector_ranks_from_index(
+                conn,
+                model_id,
+                vec,
+                leg_limit,
+                profile.hybrid_vector_min,
+            )?
+        }
+        _ => Vec::new(),
+    };
+    let exact_title_ids = HashSet::new();
+    Ok(crate::search::rrf_fuse(
+        &lexical_ranks,
+        &vector_ranks,
+        &exact_title_ids,
+        true,
+        limit,
+    ))
+}
+
+/// Window-local variant of [`hybrid_topic_fts_vector_rrf`] that scores vector
+/// candidates against the already-loaded `window.embeddings` map so
+/// `rematch_all` performs zero extra `article_embeddings` SQLite scans.
+fn hybrid_topic_fts_vector_rrf_in_window(
+    conn: &Connection,
+    topic_query: &str,
+    model_id: &str,
+    topic_vec: Option<&[f32]>,
+    window: &RematchWindow,
+    limit: usize,
+) -> AppResult<Vec<HybridTopicHit>> {
+    let trimmed = topic_query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let leg_limit = limit.saturating_mul(3).max(30);
+    let lexical_ranks = crate::search::lexical_search_ranked(conn, trimmed, leg_limit)?;
+    let vector_ranks: Vec<(i64, usize, f32)> = match topic_vec {
+        Some(vec) if !vec.is_empty() && model_id != "disabled" => {
+            let profile =
+                crate::semantic::calibration::ModelThresholdProfile::for_model_id(model_id);
+            let mut scored: Vec<(i64, f32)> = window
+                .embeddings
+                .iter()
+                .filter_map(|(&art_id, emb)| {
+                    if emb.len() != vec.len() {
+                        return None;
+                    }
+                    let sim = embeddings::dot_product(vec, emb);
+                    if sim >= profile.hybrid_vector_min {
+                        Some((art_id, sim))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(leg_limit);
+            scored
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (art_id, sim))| (art_id, idx + 1, sim))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let exact_title_ids = HashSet::new();
+    Ok(crate::search::rrf_fuse(
+        &lexical_ranks,
+        &vector_ranks,
+        &exact_title_ids,
+        true,
+        limit,
     ))
 }
 

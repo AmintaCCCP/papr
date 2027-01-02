@@ -101,6 +101,10 @@ import type {
   SavedViewPreview,
   SavedViewValidation,
   SearchMode,
+  SemanticModelSlot,
+  SemanticOverviewStatus,
+  SemanticPreset,
+  SemanticRetagReport,
   SmartCounts,
   StarterPackSubscribeResult,
   Tag,
@@ -649,6 +653,25 @@ export const embeddingSetPaused = (paused: boolean) =>
   invoke<void>("embedding_set_paused", { paused });
 export const embeddingRebuildIndex = () =>
   invoke<void>("embedding_rebuild_index");
+
+export const semanticGetOverview = () =>
+  invoke<SemanticOverviewStatus>("semantic_get_overview");
+export const semanticSetPreset = (preset: SemanticPreset) =>
+  invoke<SemanticOverviewStatus>("semantic_set_preset", { preset });
+export const semanticSetRerankerEnabled = (enabled: boolean) =>
+  invoke<SemanticOverviewStatus>("semantic_set_reranker_enabled", { enabled });
+export const semanticDownloadModel = (
+  slot: SemanticModelSlot | "active_base" = "active_base",
+) => invoke<void>("semantic_download_model", { slot });
+export const semanticDeleteModel = (slot: SemanticModelSlot) =>
+  invoke<SemanticOverviewStatus>("semantic_delete_model", { slot });
+export const semanticRebuildIndex = () =>
+  invoke<SemanticOverviewStatus>("semantic_rebuild_index");
+export const semanticRetagArticles = (clearOldAutoTags: boolean, limit = 200) =>
+  invoke<SemanticRetagReport>("semantic_retag_articles", {
+    clearOldAutoTags,
+    limit,
+  });
 
 /** 0-based position of `articleId` in the list these filters produce, or null
  *  when it isn't in that list (filtered out / different feed). Drives paging the

@@ -4,6 +4,11 @@
 //! the 15k/30k runs are a timing harness and are ignored by default.
 
 use papr_core::embeddings::{self, EmbeddingManager};
+use papr_core::semantic::calibration::ModelThresholdProfile;
+use papr_core::semantic::related::{
+    center_single, center_vectors, rank_related_mmr, RelatedCandidate, RelatedMmrConfig,
+    RELATED_MMR_LAMBDA,
+};
 use papr_core::{db, search};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -117,13 +122,18 @@ fn baseline_vector_ranks(
 }
 
 /// Reference uncached baseline for `related_articles`: reloads every BLOB via
-/// `load_all_embeddings_for_model` and runs a full `O(M log M)` sort.
+/// `load_all_embeddings_for_model`, runs a full `O(M log M)` sort to gather
+/// the same candidate pool, then applies the same corpus-mean centering and
+/// MMR re-ranking as `find_related_from_flat_index`.
 fn baseline_related_articles(
     conn: &Connection,
     model_id: &str,
     target_id: i64,
     limit: usize,
 ) -> Vec<i64> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let tx = conn.unchecked_transaction().unwrap();
     let target_blob: Vec<u8> = tx
         .query_row(
@@ -134,25 +144,28 @@ fn baseline_related_articles(
         .unwrap();
     let target_vec = embeddings::decode_f32_le(&target_blob).unwrap();
     let all_vecs = load_all_embeddings_for_model(&tx, model_id);
+    let profile = ModelThresholdProfile::for_model_id(model_id);
+    let min_raw_similarity = search::RELATED_MIN_SIMILARITY.min(profile.related_raw_min);
     let mut candidates: Vec<(i64, f32)> = all_vecs
         .iter()
         .filter(|(id, _)| *id != target_id)
         .filter(|(_, v)| v.len() == target_vec.len())
         .map(|(id, v)| (*id, embeddings::dot_product(&target_vec, v)))
-        .filter(|(_, sim)| *sim >= search::RELATED_MIN_SIMILARITY)
+        .filter(|(_, sim)| *sim >= min_raw_similarity)
         .collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    let pool_limit = limit.saturating_add(3).min(limit.saturating_mul(2));
     let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
     let mut checked_through = 0usize;
     let mut current: HashSet<i64> = HashSet::new();
     let mut per_feed: HashMap<i64, usize> = HashMap::new();
-    let mut out = Vec::new();
+    let mut raw_pool: Vec<(i64, i64, f32)> = Vec::new();
     let mut stmt = tx
         .prepare("SELECT feed_id FROM articles WHERE id = ?1")
         .unwrap();
-    for (idx, (id, _)) in candidates.into_iter().enumerate() {
-        if out.len() >= limit {
+    for (idx, (id, sim)) in candidates.into_iter().enumerate() {
+        if raw_pool.len() >= pool_limit {
             break;
         }
         let feed_id: i64 = stmt.query_row(params![id], |r| r.get(0)).unwrap();
@@ -161,7 +174,7 @@ fn baseline_related_articles(
             continue;
         }
         if idx >= checked_through {
-            let end = (idx + limit.max(1)).min(ids.len());
+            let end = (idx + pool_limit.max(1)).min(ids.len());
             current = db::fresh_embedding_ids(&tx, model_id, &ids[idx..end]).unwrap();
             checked_through = end;
         }
@@ -169,9 +182,64 @@ fn baseline_related_articles(
             continue;
         }
         *seen += 1;
-        out.push(id);
+        raw_pool.push((id, feed_id, sim));
     }
-    out
+    if raw_pool.len() <= 1 {
+        return raw_pool
+            .into_iter()
+            .take(limit)
+            .map(|(id, _, _)| id)
+            .collect();
+    }
+
+    let use_centered_gate = target_vec.len() >= 32 && all_vecs.len() >= 32;
+    let mean = if use_centered_gate {
+        let stride = (all_vecs.len() / 256).max(1);
+        let sample_refs: Vec<&[f32]> = all_vecs
+            .iter()
+            .step_by(stride)
+            .take(256)
+            .map(|(_, v)| v.as_slice())
+            .collect();
+        let (corpus_mean, _) = center_vectors(&sample_refs);
+        corpus_mean
+    } else {
+        vec![0.0f32; target_vec.len()]
+    };
+    let target_centered = center_single(&target_vec, &mean);
+
+    let vec_by_id: HashMap<i64, &[f32]> =
+        all_vecs.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+    let mmr_candidates: Vec<RelatedCandidate> = raw_pool
+        .into_iter()
+        .filter_map(|(id, feed_id, raw_similarity)| {
+            let raw_v = vec_by_id.get(&id)?;
+            Some(RelatedCandidate {
+                id,
+                feed_id,
+                raw_similarity,
+                centered_vector: center_single(raw_v, &mean),
+            })
+        })
+        .collect();
+
+    let profile = ModelThresholdProfile::for_model_id(model_id);
+    let cfg = RelatedMmrConfig {
+        lambda: RELATED_MMR_LAMBDA,
+        min_raw_cosine: search::RELATED_MIN_SIMILARITY.min(profile.related_raw_min),
+        min_centered_cosine: profile.related_centered_min,
+        max_per_feed: search::RELATED_MAX_PER_FEED,
+    };
+    rank_related_mmr(
+        &target_centered,
+        &mmr_candidates,
+        limit,
+        &cfg,
+        use_centered_gate,
+    )
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect()
 }
 
 fn seed_synthetic_db(conn: &Connection, count: usize) -> (i64, Vec<f32>) {
