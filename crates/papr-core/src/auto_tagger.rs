@@ -31,7 +31,7 @@ use crate::db::{self, AutoTagArticleInput};
 use crate::embeddings::{self, EmbeddingManager, EmbeddingSettings};
 use crate::error::{AppError, AppResult};
 use crate::models::Tag;
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -183,7 +183,6 @@ pub struct AutoTagArticleResult {
     pub article_id: i64,
     pub applied_tags: Vec<AutoTagCandidate>,
     pub existing_tags: Vec<String>,
-    pub skipped_already_tagged: bool,
 }
 
 /// Aggregate statistics returned by a batched backfill run.
@@ -891,7 +890,15 @@ pub fn match_l1_rules(
     }
 
     let taxonomy = CanonicalTaxonomy::build(existing_tags, aliases_map, settings.source_scope);
-    if taxonomy.entries.is_empty() {
+    match_l1_rules_with_taxonomy(article, &taxonomy, settings)
+}
+
+fn match_l1_rules_with_taxonomy(
+    article: &AutoTagArticleInput,
+    taxonomy: &CanonicalTaxonomy,
+    settings: &AutoTagSettings,
+) -> Vec<AutoTagCandidate> {
+    if settings.mode == AutoTagMode::Off || taxonomy.entries.is_empty() {
         return Vec::new();
     }
 
@@ -946,18 +953,21 @@ pub fn match_l1_rules(
         }
     }
 
-    // 2. Match folder name, title, feed metadata, and body excerpt against
-    //    each canonical tag's display name, user aliases, and inherited
-    //    built-in keywords.
-    for entry in &taxonomy.entries {
-        if let Some(folder) = article.folder_name.as_deref() {
-            if let Some(resolved) = taxonomy.resolve_raw_category(folder) {
-                if resolved.canonical_key == entry.canonical_key {
-                    record(entry, 0.97, format!("folder_canonical:{}", folder.trim()));
-                }
-            }
+    // 2. Match folder name once against the controlled canonical taxonomy
+    //    (hoisted outside the per-tag loop to avoid O(N) redundant lookups).
+    if let Some(folder) = article.folder_name.as_deref() {
+        if let Some(resolved) = taxonomy.resolve_raw_category(folder) {
+            record(
+                resolved,
+                0.97,
+                format!("folder_canonical:{}", folder.trim()),
+            );
         }
+    }
 
+    // 3. Match title, feed metadata, and body excerpt against each canonical
+    //    tag's display name, user aliases, and inherited built-in keywords.
+    for entry in &taxonomy.entries {
         // Canonical display name
         if contains_keyword_boundary(&title_lower, &entry.canonical_name) {
             record(entry, 0.95, format!("title:{}", entry.canonical_name));
@@ -1097,16 +1107,38 @@ pub fn evaluate_article_auto_tags(
             article_id: article.id,
             applied_tags: Vec::new(),
             existing_tags: article.existing_tag_names.clone(),
-            skipped_already_tagged: false,
         };
     }
 
-    let mut selected = match_l1_rules(article, existing_tags, aliases_map, &settings);
+    let taxonomy = CanonicalTaxonomy::build(existing_tags, aliases_map, settings.source_scope);
+    evaluate_article_auto_tags_with_taxonomy(
+        article,
+        &taxonomy,
+        &settings,
+        article_vector,
+        prototypes,
+    )
+}
+
+fn evaluate_article_auto_tags_with_taxonomy(
+    article: &AutoTagArticleInput,
+    taxonomy: &CanonicalTaxonomy,
+    settings: &AutoTagSettings,
+    article_vector: Option<&[f32]>,
+    prototypes: &[TagPrototype],
+) -> AutoTagArticleResult {
+    if settings.mode == AutoTagMode::Off {
+        return AutoTagArticleResult {
+            article_id: article.id,
+            applied_tags: Vec::new(),
+            existing_tags: article.existing_tag_names.clone(),
+        };
+    }
+
+    let mut selected = match_l1_rules_with_taxonomy(article, taxonomy, settings);
 
     if settings.uses_embeddings() && selected.len() < settings.max_tags_per_article {
         if let Some(vec) = article_vector {
-            let taxonomy =
-                CanonicalTaxonomy::build(existing_tags, aliases_map, settings.source_scope);
             let mut exclude = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
             for c in &selected {
                 exclude.insert(norm_key(&c.tag_name));
@@ -1127,7 +1159,6 @@ pub fn evaluate_article_auto_tags(
         article_id: article.id,
         applied_tags: selected,
         existing_tags: article.existing_tag_names.clone(),
-        skipped_already_tagged: false,
     }
 }
 
@@ -1183,6 +1214,8 @@ pub fn run_backfill_on_inputs(
 
     let mut existing_tags = db::list_tags(conn)?;
     let aliases_map = load_tag_aliases(conn);
+    let mut taxonomy =
+        CanonicalTaxonomy::build(&existing_tags, &aliases_map, settings.source_scope);
 
     for article in articles {
         report.processed += 1;
@@ -1192,13 +1225,8 @@ pub fn run_backfill_on_inputs(
         }
 
         let vec = article_vectors.get(&article.id).map(Vec::as_slice);
-        let eval = evaluate_article_auto_tags(
-            article,
-            &existing_tags,
-            &aliases_map,
-            &settings,
-            vec,
-            prototypes,
+        let eval = evaluate_article_auto_tags_with_taxonomy(
+            article, &taxonomy, &settings, vec, prototypes,
         );
         if eval.applied_tags.is_empty() {
             report.skipped += 1;
@@ -1215,14 +1243,17 @@ pub fn run_backfill_on_inputs(
                     TagMatchLayer::L2Embedding => report.l2_hits += 1,
                 }
             }
-            // Refresh existing_tags if a new built-in canonical tag was
-            // materialized so subsequent articles reuse its tag id immediately.
+            // Refresh existing_tags & taxonomy only if a new built-in canonical
+            // tag was materialized so subsequent articles reuse its tag id
+            // immediately.
             if eval
                 .applied_tags
                 .iter()
                 .any(|c| c.existing_tag_id.is_none())
             {
                 existing_tags = db::list_tags(conn)?;
+                taxonomy =
+                    CanonicalTaxonomy::build(&existing_tags, &aliases_map, settings.source_scope);
             }
         } else {
             report.skipped += 1;
@@ -1667,6 +1698,16 @@ pub fn update_managed_tag(
         return Err(AppError::code("emptyTagName"));
     }
 
+    let exists: bool = conn
+        .query_row("SELECT 1 FROM tags WHERE id = ?1", params![id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(AppError::code("tagNotFound"));
+    }
+
+    // Note: case-insensitive duplicate name checking (`tagNameExists`) is
+    // enforced inside `db::rename_tag` via `WHERE name = ?1 COLLATE NOCASE AND id != ?2`.
     db::rename_tag(conn, id, trimmed)?;
     if let Some(c) = color.filter(|c| VALID_TAG_COLORS.contains(c)) {
         db::set_tag_color(conn, id, c)?;
@@ -1688,8 +1729,16 @@ pub fn update_managed_tag(
 }
 
 /// Delete a canonical tag, cascading its `article_tags` links and removing its
-/// persisted alias entry.
+/// persisted alias entry. Returns `tagNotFound` if `id` does not exist.
 pub fn delete_managed_tag(conn: &Connection, id: i64) -> AppResult<()> {
+    let exists: bool = conn
+        .query_row("SELECT 1 FROM tags WHERE id = ?1", params![id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(AppError::code("tagNotFound"));
+    }
+
     db::delete_tag(conn, id)?;
     let mut map = load_tag_aliases(conn);
     if map.remove(&id).is_some() {
@@ -1702,60 +1751,63 @@ pub fn delete_managed_tag(conn: &Connection, id: i64) -> AppResult<()> {
 ///
 /// Atomically migrates all article associations into `target_id`, deletes the
 /// source tags, and preserves every merged source tag's display name and
-/// aliases inside `target_id`'s deduplicated alias list so future auto-tagging
-/// maps them straight to the canonical target instead of recreating duplicates.
+/// aliases inside `target_id`'s deduplicated alias list within the same SQLite
+/// transaction so future auto-tagging maps them straight to the canonical
+/// target instead of recreating duplicates.
 pub fn merge_managed_tags(
     conn: &Connection,
     target_id: i64,
     source_ids: &[i64],
 ) -> AppResult<MergeTagsResult> {
-    let before_tags = db::list_tags(conn)?;
-    let target_tag = before_tags
-        .iter()
-        .find(|t| t.id == target_id)
-        .cloned()
-        .ok_or_else(|| AppError::code("tagNotFound"))?;
-
-    let mut aliases_map = load_tag_aliases(conn);
-    let db_res = db::merge_tags(conn, target_id, source_ids)?;
-
-    let mut combined_aliases = aliases_map.get(&target_id).cloned().unwrap_or_default();
-    let existing_keys: HashSet<String> = combined_aliases
-        .iter()
-        .map(|a| norm_key(a))
-        .chain(std::iter::once(norm_key(&target_tag.name)))
-        .collect();
-
     let mut newly_added_aliases: Vec<String> = Vec::new();
-    let mut candidate_new: Vec<String> = Vec::new();
-
-    for source_name in &db_res.merged_source_names {
-        candidate_new.push(source_name.clone());
-    }
-    for &sid in &db_res.merged_source_ids {
-        if let Some(src_aliases) = aliases_map.remove(&sid) {
-            candidate_new.extend(src_aliases);
+    let db_res = db::merge_tags_in_tx(conn, target_id, source_ids, |tx_conn, res| {
+        if res.merged_source_ids.is_empty() {
+            return Ok(());
         }
-    }
 
-    for term in candidate_new {
-        let key = norm_key(&term);
-        if !key.is_empty()
-            && !existing_keys.contains(&key)
-            && !newly_added_aliases.iter().any(|a| norm_key(a) == key)
-        {
-            newly_added_aliases.push(term.trim().to_string());
+        let target_name: String = tx_conn.query_row(
+            "SELECT name FROM tags WHERE id = ?1",
+            params![target_id],
+            |r| r.get(0),
+        )?;
+
+        let mut aliases_map = load_tag_aliases(tx_conn);
+        let mut combined_aliases = aliases_map.get(&target_id).cloned().unwrap_or_default();
+        let existing_keys: HashSet<String> = combined_aliases
+            .iter()
+            .map(|a| norm_key(a))
+            .chain(std::iter::once(norm_key(&target_name)))
+            .collect();
+
+        let mut candidate_new: Vec<String> = Vec::new();
+        for source_name in &res.merged_source_names {
+            candidate_new.push(source_name.clone());
         }
-    }
+        for &sid in &res.merged_source_ids {
+            if let Some(src_aliases) = aliases_map.remove(&sid) {
+                candidate_new.extend(src_aliases);
+            }
+        }
 
-    combined_aliases.extend(newly_added_aliases.clone());
-    let final_aliases = normalize_alias_list(&target_tag.name, &combined_aliases);
-    if final_aliases.is_empty() {
-        aliases_map.remove(&target_id);
-    } else {
-        aliases_map.insert(target_id, final_aliases);
-    }
-    save_tag_aliases(conn, &aliases_map)?;
+        for term in candidate_new {
+            let key = norm_key(&term);
+            if !key.is_empty()
+                && !existing_keys.contains(&key)
+                && !newly_added_aliases.iter().any(|a| norm_key(a) == key)
+            {
+                newly_added_aliases.push(term.trim().to_string());
+            }
+        }
+
+        combined_aliases.extend(newly_added_aliases.clone());
+        let final_aliases = normalize_alias_list(&target_name, &combined_aliases);
+        if final_aliases.is_empty() {
+            aliases_map.remove(&target_id);
+        } else {
+            aliases_map.insert(target_id, final_aliases);
+        }
+        save_tag_aliases(tx_conn, &aliases_map)
+    })?;
 
     let updated_target = list_managed_tags(conn)?
         .into_iter()
@@ -2373,5 +2425,115 @@ mod tests {
                 .any(|c| c.suggested_target_id == 3 && c.member_tag_ids.contains(&4)),
             "expected Kubernetes + K8s Ops alias-overlap cluster among 1000 tags"
         );
+    }
+
+    #[test]
+    fn merge_tags_in_tx_rolls_back_when_post_merge_callback_fails() {
+        let conn = open_test_db();
+        let target = create_managed_tag(&conn, "AI", Some("indigo"), &["LLM".to_string()])
+            .expect("create target");
+        let source = create_managed_tag(&conn, "人工智能", Some("amber"), &["AI研究".to_string()])
+            .expect("create source");
+        let article_id = seed_feed_and_article(
+            &conn,
+            "Tech",
+            "tx-rollback-1",
+            "Deep dive",
+            "Testing transactional merge rollback.",
+        );
+        db::set_article_tag(&conn, article_id, source.id, true).expect("attach source tag");
+
+        let err = db::merge_tags_in_tx(&conn, target.id, &[source.id], |_tx, _res| {
+            Err(AppError::other("simulated alias save failure"))
+        })
+        .expect_err("merge should fail when callback fails");
+        assert!(err.to_string().contains("simulated alias save failure"));
+
+        // Source tag, article association, and aliases must all remain intact.
+        let tags_after = db::list_tags(&conn).expect("list tags");
+        assert!(tags_after.iter().any(|t| t.id == source.id));
+        let article_tags = db::tags_for_article(&conn, article_id).expect("article tags");
+        assert_eq!(article_tags.len(), 1);
+        assert_eq!(article_tags[0].id, source.id);
+        let aliases_after = load_tag_aliases(&conn);
+        assert_eq!(
+            aliases_after.get(&source.id),
+            Some(&vec!["AI研究".to_string()])
+        );
+    }
+
+    #[test]
+    fn list_articles_for_auto_tag_by_ids_batches_tags_and_preserves_order() {
+        let conn = open_test_db();
+        let t1 = db::create_tag(&conn, "Alpha").expect("t1");
+        let t2 = db::create_tag(&conn, "Beta").expect("t2");
+        let a1 = seed_feed_and_article(&conn, "F1", "batch-1", "First", "Body 1");
+        let a2 = seed_feed_and_article(&conn, "F2", "batch-2", "Second", "Body 2");
+        let a3 = seed_feed_and_article(&conn, "F3", "batch-3", "Third", "Body 3");
+        db::set_article_tag(&conn, a1, t1, true).expect("a1 t1");
+        db::set_article_tag(&conn, a1, t2, true).expect("a1 t2");
+        db::set_article_tag(&conn, a3, t2, true).expect("a3 t2");
+
+        // Pass duplicate IDs, non-ascending order, and a nonexistent ID.
+        let rows = db::list_articles_for_auto_tag_by_ids(&conn, &[a3, 999_999, a1, a3, a2])
+            .expect("batch load");
+        let loaded_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(loaded_ids, vec![a3, a1, a2]);
+        assert_eq!(rows[0].existing_tag_names, vec!["Beta".to_string()]);
+        assert_eq!(
+            rows[1].existing_tag_names,
+            vec!["Alpha".to_string(), "Beta".to_string()]
+        );
+        assert!(rows[2].existing_tag_names.is_empty());
+    }
+
+    #[test]
+    fn delete_and_update_managed_tag_return_tag_not_found_for_missing_id() {
+        let conn = open_test_db();
+        let del_err = delete_managed_tag(&conn, 424_242)
+            .expect_err("deleting nonexistent tag should return tagNotFound");
+        assert!(matches!(del_err, AppError::Coded(code, ..) if code == "tagNotFound"));
+
+        let upd_err = update_managed_tag(&conn, 424_242, "Ghost", Some("indigo"), &["G".into()])
+            .expect_err("updating nonexistent tag should return tagNotFound");
+        assert!(matches!(upd_err, AppError::Coded(code, ..) if code == "tagNotFound"));
+        assert!(
+            load_tag_aliases(&conn).is_empty(),
+            "failed update on missing tag must not persist orphan aliases"
+        );
+    }
+
+    #[test]
+    fn match_l1_rules_resolves_folder_canonical_once() {
+        let tags = vec![Tag {
+            id: 10,
+            name: "Web".to_string(),
+            color: "teal".to_string(),
+            position: 0,
+            article_count: 5,
+        }];
+        let mut aliases: TagAliasesMap = BTreeMap::new();
+        aliases.insert(10, vec!["前端开发".to_string()]);
+        let article = AutoTagArticleInput {
+            id: 1,
+            title: "Weekly notes".to_string(),
+            feed_title: "Blog".to_string(),
+            folder_name: Some("前端开发".to_string()),
+            url: None,
+            body_text: "General summary without keywords.".to_string(),
+            categories: Vec::new(),
+            existing_tag_names: Vec::new(),
+        };
+        let settings = AutoTagSettings {
+            enabled: true,
+            mode: AutoTagMode::RulesOnly,
+            source_scope: AutoTagSourceScope::ExistingOnly,
+            ..Default::default()
+        };
+
+        let candidates = match_l1_rules(&article, &tags, &aliases, &settings);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].tag_name, "Web");
+        assert_eq!(candidates[0].reason, "folder_canonical:前端开发");
     }
 }

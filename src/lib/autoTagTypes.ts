@@ -40,7 +40,6 @@ export interface AutoTagArticleResult {
   articleId: number;
   appliedTags: AutoTagCandidate[];
   existingTags: string[];
-  skippedAlreadyTagged: boolean;
 }
 
 export interface AutoTagBackfillReport {
@@ -689,7 +688,6 @@ export async function previewArticleAutoTags(
         },
       ],
       existingTags: [],
-      skippedAlreadyTagged: false,
     };
   }
   return invoke<AutoTagArticleResult>("preview_article_auto_tags", {
@@ -845,6 +843,9 @@ export async function updateManagedTag(
 
 export async function deleteManagedTag(id: number): Promise<void> {
   if (!isTauriRuntime()) {
+    if (!previewTags.some((t) => t.id === id)) {
+      throw new Error("tagNotFound");
+    }
     previewTags = previewTags.filter((t) => t.id !== id);
     return;
   }
