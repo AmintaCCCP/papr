@@ -812,6 +812,7 @@ pub fn run() {
             auto_tag_commands::save_auto_tag_settings,
             auto_tag_commands::preview_article_auto_tags,
             auto_tag_commands::run_auto_tag_backfill,
+            auto_tag_commands::retag_existing_articles,
             auto_tag_commands::list_managed_tags,
             auto_tag_commands::check_tag_conflicts,
             auto_tag_commands::create_managed_tag,

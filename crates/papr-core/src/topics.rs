@@ -253,6 +253,50 @@ fn vector_z_cut(threshold: f64) -> f64 {
 /// Small numerical safety margin for Cauchy-Schwarz bounding-sphere pruning so
 /// `f32`/`f64` rounding can never falsely prune a qualifying cluster.
 const PRUNE_EPS: f64 = 1e-5;
+/// Floor on robust upper-tail scale `p84.13 - median` so tight similarity bands
+/// never explode Z-scores on minor noise.
+const ROBUST_UPPER_SIGMA_FLOOR: f64 = 0.008;
+/// Low-similarity safety floor so completely unrelated articles are never
+/// admitted even if a topic's background median sits unusually low.
+const MIN_VECTOR_ADMISSION_SIM: f64 = 0.55;
+
+fn percentile_sorted_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f64);
+        sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    }
+}
+
+/// Robust upper-tail band calibration `(median, upper_sigma)` where
+/// `upper_sigma = (p84.13 - median).max(0.008)`.
+///
+/// In multilingual libraries (e.g. Chinese topics evaluated against mixed
+/// Chinese + English articles), cross-language non-matches create a heavy
+/// left-skewed tail that depresses symmetric `mean` and inflates `std`.
+/// Measuring spread strictly on the upper half (`p84.13 - median`) keeps
+/// recall consistent across all languages.
+fn robust_upper_tail_band(sims: &[f64]) -> (f64, f64) {
+    let mut sorted: Vec<f64> = sims.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return (0.0, 0.0);
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = percentile_sorted_f64(&sorted, 0.50);
+    let p84 = percentile_sorted_f64(&sorted, 0.8413);
+    let upper_sigma = (p84 - median).max(ROBUST_UPPER_SIGMA_FLOOR);
+    (median, upper_sigma)
+}
 
 #[cfg(test)]
 mod model_stats {
@@ -535,13 +579,14 @@ impl TopicModel {
         best
     }
 
-    /// The similarity when it clears `z_cut`, else `None`.
+    /// The similarity when it clears `z_cut` (and the low-similarity safety
+    /// floor), else `None`.
     fn admits(&self, v: &[f32], z_cut: f64) -> Option<f64> {
         if self.dim == 0 || v.len() != self.dim || self.std <= 0.0 || self.clusters.is_empty() {
             return None;
         }
         let v_norm = f64::from(embeddings::dot_product(v, v)).sqrt();
-        let min_sim = self.mean + z_cut * self.std;
+        let min_sim = (self.mean + z_cut * self.std).max(MIN_VECTOR_ADMISSION_SIM);
         let mut best: Option<f64> = None;
         for cluster in &self.clusters {
             let mean_vec = &self.cluster_means[cluster.mean_offset..cluster.mean_offset + self.dim];
@@ -564,7 +609,7 @@ impl TopicModel {
             }
         }
         let sim = best?;
-        ((sim - self.mean) / self.std >= z_cut).then_some(sim)
+        (sim >= MIN_VECTOR_ADMISSION_SIM && (sim - self.mean) / self.std >= z_cut).then_some(sim)
     }
 }
 
@@ -665,11 +710,9 @@ fn build_topic_model(
         .iter()
         .map(|v| model.similarity(v))
         .collect::<Option<Vec<f64>>>()?;
-    let n = sims.len() as f64;
-    let mean = sims.iter().sum::<f64>() / n;
-    let var = sims.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n;
-    model.mean = mean;
-    model.std = var.sqrt();
+    let (median, upper_sigma) = robust_upper_tail_band(&sims);
+    model.mean = median;
+    model.std = upper_sigma;
     Some(model)
 }
 
@@ -2095,7 +2138,11 @@ pub fn build_timeline_summary_prompt(
     };
     let days = days.clamp(1, 3650);
     let lang = db::get_setting(conn, "language")?.unwrap_or_else(|| "en".into());
-    let rows = db::topic_summary_rows(conn, topic_id, days, 18)?;
+    let max_articles = db::get_setting(conn, "timeline_summary_max_articles")?
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(10, 200))
+        .unwrap_or(18);
+    let rows = db::topic_summary_rows(conn, topic_id, days, max_articles as i64)?;
 
     // Only pins whose article is inside the window, by the same date test as
     // the article rows: a year-old pin is history, not progress in the period
@@ -3410,12 +3457,7 @@ mod tests {
                 .collect();
             if sample.len() >= 50 {
                 let sims: Option<Vec<f64>> = sample.iter().map(|v| bf_sim(v, &seed_vecs)).collect();
-                sims.map(|sims| {
-                    let n = sims.len() as f64;
-                    let mean = sims.iter().sum::<f64>() / n;
-                    let var = sims.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n;
-                    (mean, var.sqrt())
-                })
+                sims.map(|sims| robust_upper_tail_band(&sims))
             } else {
                 None
             }
@@ -3429,11 +3471,13 @@ mod tests {
         for (article_id, title, author) in &candidates {
             let tags = tag_map.get(article_id).unwrap_or(&empty);
             let vector = match (band, stored.get(article_id)) {
-                (Some((mean, std)), Some(v))
-                    if std > 0.0 && vector_eligible(title, author.as_deref()) =>
+                (Some((median, upper_sigma)), Some(v))
+                    if upper_sigma > 0.0 && vector_eligible(title, author.as_deref()) =>
                 {
-                    bf_sim(v, &seed_vecs)
-                        .and_then(|sim| ((sim - mean) / std >= z_cut).then_some(sim))
+                    bf_sim(v, &seed_vecs).and_then(|sim| {
+                        (sim >= MIN_VECTOR_ADMISSION_SIM && (sim - median) / upper_sigma >= z_cut)
+                            .then_some(sim)
+                    })
                 }
                 _ => None,
             };
@@ -4096,5 +4140,81 @@ mod tests {
             "expected large dot-product reduction: opt={opt_dots} vs baseline={baseline_dots}"
         );
         assert!(opt_pruned > 0);
+    }
+
+    #[test]
+    fn robust_upper_tail_band_recovers_left_skewed_multilingual_recall() {
+        // Simulate a Chinese topic scored against a mixed corpus:
+        // 30 English/other articles form a heavy left tail (0.72..0.77),
+        // 65 background articles cluster around 0.82..0.84,
+        // and 5 true Chinese matches sit at 0.87..0.89.
+        let mut sims = Vec::new();
+        for i in 0..30 {
+            sims.push(0.72 + (i as f64) * 0.0015);
+        }
+        for i in 0..65 {
+            sims.push(0.82 + (i as f64) * 0.0003);
+        }
+        for i in 0..5 {
+            sims.push(0.87 + (i as f64) * 0.004);
+        }
+
+        // Compare old symmetric (mean, std) vs new robust upper-tail (median, p84.13 - median).
+        let n = sims.len() as f64;
+        let mean = sims.iter().sum::<f64>() / n;
+        let std = (sims.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n).sqrt();
+        let (median, upper_scale) = robust_upper_tail_band(&sims);
+
+        // With left skew, upper_scale is much tighter than symmetric std.
+        assert!(
+            upper_scale < std * 0.6,
+            "expected tighter upper_scale ({upper_scale:.4}) than symmetric std ({std:.4})"
+        );
+
+        let z_cut = vector_z_cut(DEFAULT_THRESHOLD); // 2.2
+        let robust_cutoff = median + z_cut * upper_scale;
+        let sym_cutoff = mean + z_cut * std;
+
+        // True match at 0.875 is admitted by robust upper-tail but rejected by symmetric std.
+        assert!(
+            0.875 >= robust_cutoff,
+            "true match 0.875 should pass robust cutoff {robust_cutoff:.4}"
+        );
+        assert!(
+            0.875 < sym_cutoff,
+            "symmetric cutoff {sym_cutoff:.4} would have rejected true match 0.875"
+        );
+        // Background article at 0.835 is still rejected by robust upper-tail.
+        assert!(
+            0.835 < robust_cutoff,
+            "background 0.835 must remain below robust cutoff {robust_cutoff:.4}"
+        );
+    }
+
+    #[test]
+    fn timeline_summary_prompt_respects_configurable_max_articles_setting() {
+        let conn = conn();
+        let topic_id = new_topic(&conn, &["rust"], DEFAULT_THRESHOLD);
+
+        for i in 1..=30i64 {
+            let aid = seed_article(&conn, &format!("tg-{i}"), &format!("Topic Article {i}"), 1);
+            match_article(&conn, topic_id, aid, 0.9, "tag");
+        }
+
+        let count_article_refs = |prompt: &str| prompt.matches("Topic Article ").count();
+
+        // Default limit is 18.
+        let prompt_default = build_timeline_summary_prompt(&conn, topic_id, 30).unwrap();
+        assert_eq!(count_article_refs(&prompt_default), 18);
+
+        // Custom setting of 25 expands context to 25.
+        db::set_setting(&conn, "timeline_summary_max_articles", "25").unwrap();
+        let prompt_custom = build_timeline_summary_prompt(&conn, topic_id, 30).unwrap();
+        assert_eq!(count_article_refs(&prompt_custom), 25);
+
+        // Lower clamp at 10.
+        db::set_setting(&conn, "timeline_summary_max_articles", "3").unwrap();
+        let prompt_min = build_timeline_summary_prompt(&conn, topic_id, 30).unwrap();
+        assert_eq!(count_article_refs(&prompt_min), 10);
     }
 }

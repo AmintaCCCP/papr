@@ -1535,6 +1535,13 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
              CREATE INDEX idx_articles_reading_time
                  ON articles(reading_time_mins, published_at DESC);",
         ),
+        // v58: track tag assignment provenance (`manual` vs `auto`) on
+        // `article_tags` so re-tagging can safely reset automatic tags without
+        // touching user-added manual tags.
+        M::up(
+            "ALTER TABLE article_tags ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+             CREATE INDEX idx_article_tags_source ON article_tags(source);",
+        ),
     ])
 });
 
@@ -8197,11 +8204,11 @@ pub fn merge_tags(
     merge_tags_in_tx(conn, target_id, source_ids, |_, _| Ok(()))
 }
 
-/// Attach (`on = true`) or detach a tag from one article.
+/// Attach (`on = true`) or detach a tag from one article (defaults to `'manual'` source).
 pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool) -> AppResult<()> {
     if on {
         conn.execute(
-            "INSERT INTO article_tags(article_id, tag_id) VALUES (?1, ?2)
+            "INSERT INTO article_tags(article_id, tag_id, source) VALUES (?1, ?2, 'manual')
              ON CONFLICT DO NOTHING",
             params![article_id, tag_id],
         )?;
@@ -8212,6 +8219,66 @@ pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool
         )?;
     }
     Ok(())
+}
+
+/// Attach a tag to an article with an explicit provenance `source` (`"manual"`
+/// or `"auto"`). Uses `ON CONFLICT DO NOTHING` so existing manual tags are
+/// never overwritten. Returns `true` if a new link was inserted.
+pub fn set_article_tag_with_source(
+    conn: &Connection,
+    article_id: i64,
+    tag_id: i64,
+    source: &str,
+) -> AppResult<bool> {
+    let normalized = if source == "auto" { "auto" } else { "manual" };
+    let changed = conn.execute(
+        "INSERT INTO article_tags(article_id, tag_id, source) VALUES (?1, ?2, ?3)
+         ON CONFLICT DO NOTHING",
+        params![article_id, tag_id, normalized],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Clear existing `article_tags` links prior to re-tagging.
+///
+/// When `clear_all_existing` is `false` (the safe default), only rows with
+/// `source = 'auto'` are removed so user-added manual tags are preserved.
+/// When `clear_all_existing` is `true`, all tag links on the target articles
+/// are removed (useful when re-testing legacy tags created before source
+/// tracking existed).
+pub fn clear_article_tags_for_retag(
+    conn: &Connection,
+    clear_all_existing: bool,
+    article_ids: Option<&[i64]>,
+) -> AppResult<usize> {
+    let mut removed = 0usize;
+    match article_ids {
+        None => {
+            removed = if clear_all_existing {
+                conn.execute("DELETE FROM article_tags", [])?
+            } else {
+                conn.execute("DELETE FROM article_tags WHERE source = 'auto'", [])?
+            };
+        }
+        Some(ids) => {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            for chunk in ids.chunks(ID_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = if clear_all_existing {
+                    format!("DELETE FROM article_tags WHERE article_id IN ({placeholders})")
+                } else {
+                    format!(
+                        "DELETE FROM article_tags WHERE source = 'auto' AND article_id IN ({placeholders})"
+                    )
+                };
+                let binds: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+                removed += conn.execute(&sql, params_from_iter(binds))?;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Tags attached to one article (article_count left at 0 — unused per-article).
@@ -8326,6 +8393,24 @@ pub fn list_untagged_articles_for_auto_tag(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// List the `limit` most recent article IDs (newest first) for re-tagging.
+pub fn list_recent_article_ids_for_auto_tag(
+    conn: &Connection,
+    limit: usize,
+) -> AppResult<Vec<i64>> {
+    let cap = limit.clamp(1, 2000) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT a.id
+         FROM articles a
+         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+         LIMIT ?1",
+    )?;
+    let ids = stmt
+        .query_map(params![cap], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
 }
 
 /// Load auto-tagging inputs for a specific set of article IDs (e.g. freshly
@@ -16261,7 +16346,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -16273,7 +16358,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(57)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(58)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -16285,27 +16370,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 58 {
+            if version == 59 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 58).unwrap();
+                conn.pragma_update(None, "user_version", 59).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 58 {
+            if version == 59 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    58
+                    59
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    57
+                    58
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -27937,12 +28022,12 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        // Opening upgrades to v57 and runs lightweight backfill.
+        // Opening upgrades to latest schema (v58) and runs lightweight backfill.
         let conn = open(&path).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 57);
+        assert_eq!(version, 58);
 
         let summaries =
             list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).unwrap();
@@ -27970,5 +28055,55 @@ mod tests {
         assert_eq!(manual.reading_time_mins, Some(3));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_v58_tracks_article_tag_source_and_retag_clear() {
+        let (conn, feed_id) = test_db();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, published_at) VALUES (10, ?1, 'retag-g1', 'Article One', '2026-01-01T00:00:00Z')",
+            params![feed_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, published_at) VALUES (11, ?1, 'retag-g2', 'Article Two', '2026-01-02T00:00:00Z')",
+            params![feed_id],
+        )
+        .unwrap();
+
+        let tag_manual = create_tag(&conn, "ManualTag").unwrap();
+        let tag_auto = create_tag(&conn, "AutoTag").unwrap();
+
+        set_article_tag(&conn, 10, tag_manual, true).unwrap();
+        set_article_tag_with_source(&conn, 10, tag_auto, "auto").unwrap();
+        set_article_tag_with_source(&conn, 11, tag_auto, "auto").unwrap();
+
+        let recent = list_recent_article_ids_for_auto_tag(&conn, 10).unwrap();
+        let pos_11 = recent.iter().position(|&id| id == 11).unwrap();
+        let pos_10 = recent.iter().position(|&id| id == 10).unwrap();
+        assert!(pos_11 < pos_10);
+
+        let tag_names_for = |article_id: i64| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.name FROM article_tags at JOIN tags t ON t.id = at.tag_id WHERE at.article_id = ?1",
+                )
+                .unwrap();
+            stmt.query_map(params![article_id], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        // Clearing auto-only tags preserves manual tags on article 10.
+        let cleared_auto = clear_article_tags_for_retag(&conn, false, Some(&[10, 11])).unwrap();
+        assert_eq!(cleared_auto, 2);
+        assert_eq!(tag_names_for(10), vec!["ManualTag".to_string()]);
+        assert!(tag_names_for(11).is_empty());
+
+        // Clearing all existing tags removes manual/legacy tags too.
+        let cleared_all = clear_article_tags_for_retag(&conn, true, Some(&[10, 11])).unwrap();
+        assert_eq!(cleared_all, 1);
+        assert!(tag_names_for(10).is_empty());
     }
 }

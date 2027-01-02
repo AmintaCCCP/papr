@@ -155,6 +155,85 @@ pub async fn run_auto_tag_backfill(
     run_auto_tag_batch_inner(state.inner(), None, batch_limit, true).await
 }
 
+/// Clear previously attached automatic tags (or all existing tags on the target
+/// batch when `clear_legacy_tags = Some(true)`) and immediately re-run
+/// auto-tagging over the most recent articles so users can test calibrated
+/// settings without losing manual tags.
+#[tauri::command]
+pub async fn retag_existing_articles(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    clear_legacy_tags: Option<bool>,
+) -> AppResult<AutoTagBackfillReport> {
+    let batch_limit = limit.unwrap_or(500).clamp(1, 2000);
+    let clear_all = clear_legacy_tags.unwrap_or(false);
+
+    let (settings, emb_settings, existing_tags, aliases_map, article_ids) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let settings = AutoTagSettings::from_conn(conn);
+            let emb_settings = EmbeddingSettings::from_conn(conn);
+            if settings.mode == AutoTagMode::Off {
+                return Ok((
+                    settings,
+                    emb_settings,
+                    Vec::new(),
+                    Default::default(),
+                    Vec::new(),
+                ));
+            }
+            let tags = db::list_tags(conn)?;
+            let aliases = auto_tagger::load_tag_aliases(conn);
+            let ids = db::list_recent_article_ids_for_auto_tag(conn, batch_limit)?;
+            Ok((settings, emb_settings, tags, aliases, ids))
+        })
+        .await?;
+
+    if article_ids.is_empty() || settings.mode == AutoTagMode::Off {
+        return Ok(AutoTagBackfillReport::default());
+    }
+
+    let (article_vectors, prototypes) = if settings.uses_embeddings() {
+        let ids_for_load = article_ids.clone();
+        let model_id = emb_settings.model_id();
+        let loaded = state
+            .db
+            .read(move |conn| db::load_embeddings_for_articles(conn, &model_id, &ids_for_load))
+            .await
+            .unwrap_or_default();
+        let vec_map: HashMap<i64, Vec<f32>> = loaded.into_iter().collect();
+        let protos = if !vec_map.is_empty() {
+            auto_tagger::build_tag_prototypes(
+                &state.embeddings,
+                &emb_settings,
+                &existing_tags,
+                &aliases_map,
+                settings.source_scope,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        (vec_map, protos)
+    } else {
+        (HashMap::new(), Vec::new())
+    };
+
+    state
+        .db
+        .write(move |conn| {
+            auto_tagger::retag_articles_on_inputs(
+                conn,
+                &article_ids,
+                &settings,
+                &article_vectors,
+                &prototypes,
+                clear_all,
+            )
+        })
+        .await
+}
+
 /// List all canonical user tags with their synonym aliases and detected
 /// synonym/semantic duplicate clusters.
 #[tauri::command]

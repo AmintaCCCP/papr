@@ -38,6 +38,20 @@ export interface AutoTagCopy {
     l1Hits: number;
     l2Hits: number;
   }) => string;
+  retagLabel: string;
+  retagDesc: string;
+  retagButton: string;
+  retagRunning: string;
+  retagClearLegacyLabel: string;
+  retagSummary: (args: {
+    clearedTags: number;
+    processed: number;
+    taggedArticles: number;
+    addedTags: number;
+    l1Hits: number;
+    l2Hits: number;
+  }) => string;
+  retagEmpty: (clearedTags: number, processed: number) => string;
   savedToast: string;
   manualSafetyNote: string;
   controlledTaxonomyNote: string;
@@ -177,6 +191,23 @@ const ZH_COPY: AutoTagCopy = {
   backfillEmpty: "未发现可新增标签的存量未打标文章。",
   backfillSummary: ({ processed, taggedArticles, addedTags, l1Hits, l2Hits }) =>
     `已处理 ${processed} 篇 · 新打标 ${taggedArticles} 篇 · 新增 ${addedTags} 个标签（L1 规则 ${l1Hits} / L2 向量 ${l2Hits}）`,
+  retagLabel: "重新打标（校准测试）",
+  retagDesc:
+    "清理已有自动标签后对最近文章重新执行自动打标；默认保留所有手动标签。",
+  retagButton: "重新打标",
+  retagRunning: "正在重新打标…",
+  retagClearLegacyLabel: "同时清理升级前未记录来源的旧标签（全量重测）",
+  retagSummary: ({
+    clearedTags,
+    processed,
+    taggedArticles,
+    addedTags,
+    l1Hits,
+    l2Hits,
+  }) =>
+    `已清理 ${clearedTags} 条标签 · 处理 ${processed} 篇 · 成功打标 ${taggedArticles} 篇 · 新增 ${addedTags} 个标签（L1 规则 ${l1Hits} / L2 向量 ${l2Hits}）`,
+  retagEmpty: (clearedTags, processed) =>
+    `已清理 ${clearedTags} 条标签 · 处理 ${processed} 篇，当前阈值下未命中可新增标签。`,
   savedToast: "自动打标设置已保存",
   manualSafetyNote: "保护原则：仅追加新标签，绝不修改或删除手动添加的标签。",
   controlledTaxonomyNote:
@@ -328,6 +359,24 @@ const EN_COPY: AutoTagCopy = {
   backfillEmpty: "No untagged articles matched the current rules or threshold.",
   backfillSummary: ({ processed, taggedArticles, addedTags, l1Hits, l2Hits }) =>
     `Processed ${processed} · Tagged ${taggedArticles} · Added ${addedTags} tags (L1 rules ${l1Hits} / L2 vectors ${l2Hits})`,
+  retagLabel: "Re-tag existing articles",
+  retagDesc:
+    "Reset previous auto-tags and re-run tagging on recent articles. Manual tags are preserved by default.",
+  retagButton: "Re-tag articles",
+  retagRunning: "Re-tagging…",
+  retagClearLegacyLabel:
+    "Also clear legacy tags created before source tracking (full re-test)",
+  retagSummary: ({
+    clearedTags,
+    processed,
+    taggedArticles,
+    addedTags,
+    l1Hits,
+    l2Hits,
+  }) =>
+    `Cleared ${clearedTags} · Processed ${processed} · Tagged ${taggedArticles} · Added ${addedTags} tags (L1 rules ${l1Hits} / L2 vectors ${l2Hits})`,
+  retagEmpty: (clearedTags, processed) =>
+    `Cleared ${clearedTags} · Processed ${processed} articles; no new tags matched the current threshold.`,
   savedToast: "Auto-tagging settings saved",
   manualSafetyNote:
     "Safety guarantee: additive only — manual tags are never overwritten or deleted.",
@@ -462,6 +511,24 @@ const JA_COPY: AutoTagCopy = {
   backfillLabel: "未タグ記事の一括タグ付け",
   backfillButton: "未タグ記事に一括タグ付け",
   backfillRunning: "処理中…",
+  retagLabel: "既存記事を再タグ付け",
+  retagDesc:
+    "既存の自動タグをクリアして最近の記事を再タグ付けします。手動タグはデフォルトで保持されます。",
+  retagButton: "再タグ付け",
+  retagRunning: "再タグ付け中…",
+  retagClearLegacyLabel:
+    "ソース未記録の旧タグも同時にクリアする（全体再テスト）",
+  retagSummary: ({
+    clearedTags,
+    processed,
+    taggedArticles,
+    addedTags,
+    l1Hits,
+    l2Hits,
+  }) =>
+    `${clearedTags} 件をクリア · ${processed} 件処理 · ${taggedArticles} 件タグ付け · ${addedTags} 個追加（L1 ルール ${l1Hits} / L2 ベクトル ${l2Hits}）`,
+  retagEmpty: (clearedTags, processed) =>
+    `${clearedTags} 件をクリア · ${processed} 件処理しましたが、現在のしきい値に一致するタグはありませんでした。`,
   savedToast: "自動タグ付け設定を保存しました",
   retry: "再試行",
   tagManagerTitle: "正規タグと同義語管理",

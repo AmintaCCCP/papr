@@ -506,10 +506,10 @@ pub struct PreclusterConfig {
 impl Default for PreclusterConfig {
     fn default() -> Self {
         Self {
-            mutual_top_k: 8,
-            vector_z_threshold: 2.05,
-            corroborated_z_threshold: 1.45,
-            min_centered_cosine: 0.24,
+            mutual_top_k: 5,
+            vector_z_threshold: 2.6,
+            corroborated_z_threshold: 1.85,
+            min_centered_cosine: 0.44,
             raw_cosine_safety_net: 0.945,
             lexical_edge_threshold: 0.42,
             time_boost_window_hours: 36.0,
@@ -711,18 +711,226 @@ struct CandidateFeatures {
     timestamp_secs: Option<i64>,
 }
 
-/// High-frequency English stopwords ignored when extracting Latin entity anchors.
+/// High-frequency English stopwords and generic web/tech boilerplate terms
+/// ignored when extracting Latin entity anchors.
 const LATIN_STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "from", "that", "this", "will", "have", "has", "had", "are",
-    "was", "were", "been", "into", "over", "after", "about", "amid", "says", "said", "says",
-    "report", "reports", "reported", "news", "update", "updates", "breaking", "latest", "new",
-    "more", "than", "also", "its", "their", "they", "them", "our", "you", "your", "not", "but",
-    "can", "could", "would", "should", "may", "might", "how", "why", "what", "when", "where",
-    "who", "all", "out", "now", "just", "first", "last", "year", "years", "month", "months",
-    "week", "weeks", "day", "days", "time", "today", "here", "there", "some", "many", "most",
-    "very", "much", "only", "still", "even", "back", "down", "make", "makes", "made", "take",
-    "takes", "took", "come", "comes", "came", "get", "gets", "got", "use", "uses", "used", "using",
-    "via", "per", "two", "three", "four", "five", "one", "million", "billion", "percent",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "will",
+    "have",
+    "has",
+    "had",
+    "are",
+    "was",
+    "were",
+    "been",
+    "into",
+    "over",
+    "after",
+    "about",
+    "amid",
+    "says",
+    "said",
+    "report",
+    "reports",
+    "reported",
+    "news",
+    "update",
+    "updates",
+    "breaking",
+    "latest",
+    "new",
+    "more",
+    "than",
+    "also",
+    "its",
+    "their",
+    "they",
+    "them",
+    "our",
+    "you",
+    "your",
+    "not",
+    "but",
+    "can",
+    "could",
+    "would",
+    "should",
+    "may",
+    "might",
+    "how",
+    "why",
+    "what",
+    "when",
+    "where",
+    "who",
+    "all",
+    "out",
+    "now",
+    "just",
+    "first",
+    "last",
+    "year",
+    "years",
+    "month",
+    "months",
+    "week",
+    "weeks",
+    "day",
+    "days",
+    "time",
+    "today",
+    "here",
+    "there",
+    "some",
+    "many",
+    "most",
+    "very",
+    "much",
+    "only",
+    "still",
+    "even",
+    "back",
+    "down",
+    "make",
+    "makes",
+    "made",
+    "take",
+    "takes",
+    "took",
+    "come",
+    "comes",
+    "came",
+    "get",
+    "gets",
+    "got",
+    "use",
+    "uses",
+    "used",
+    "using",
+    "via",
+    "per",
+    "two",
+    "three",
+    "four",
+    "five",
+    "one",
+    "million",
+    "billion",
+    "percent",
+    // Generic web / RSS / tech boilerplate terms that cause noisy lexical edges
+    "http",
+    "https",
+    "www",
+    "com",
+    "org",
+    "net",
+    "io",
+    "html",
+    "htm",
+    "rss",
+    "feed",
+    "feeds",
+    "blog",
+    "post",
+    "posts",
+    "read",
+    "reading",
+    "article",
+    "articles",
+    "link",
+    "links",
+    "web",
+    "app",
+    "apps",
+    "api",
+    "apis",
+    "github",
+    "ai",
+    "version",
+    "release",
+    "releases",
+    "released",
+    "data",
+    "code",
+    "open",
+    "source",
+    "free",
+    "tool",
+    "tools",
+    "system",
+    "systems",
+    "model",
+    "models",
+    "user",
+    "users",
+    "project",
+    "projects",
+    "support",
+    "supports",
+    "feature",
+    "features",
+    "build",
+    "building",
+    "built",
+    "work",
+    "works",
+    "working",
+    "like",
+    "good",
+    "best",
+    "better",
+    "great",
+    "need",
+    "want",
+    "know",
+    "think",
+    "look",
+    "see",
+    "way",
+    "part",
+    "high",
+    "full",
+    "real",
+    "based",
+    "next",
+    "help",
+    "start",
+    "run",
+    "running",
+    "check",
+    "find",
+    "list",
+    "guide",
+    "review",
+    "tech",
+    "software",
+    "developer",
+    "developers",
+    "company",
+    "world",
+    "global",
+    "online",
+    "digital",
+    "service",
+    "services",
+    "platform",
+    "cloud",
+    "server",
+    "page",
+    "site",
+    "video",
+    "image",
+    "text",
+    "file",
+    "files",
+    "test",
+    "testing",
 ];
 
 fn parse_candidate_timestamp(c: &DedupCandidateRow) -> Option<i64> {
@@ -777,13 +985,15 @@ fn extract_lexical_tokens(text: &str) -> LexicalTokens {
                     nums.insert(lower);
                 }
             } else if has_digit {
-                // Pure number: ignore bare common years 2020..=2030 alone to prevent
-                // linking every article mentioning the current year.
-                let is_common_year = lower.len() == 4
-                    && lower
-                        .parse::<u32>()
-                        .is_ok_and(|y| (2020..=2030).contains(&y));
-                if !is_common_year {
+                // Pure number: ignore bare common years (2020..=2030), small
+                // integers (<= 100), and round multiples of 10 below 1000
+                // (dates, list indices, round figures) to avoid false links.
+                let is_noisy_int = lower.parse::<u64>().is_ok_and(|n| {
+                    n <= 100
+                        || (n < 1000 && n % 10 == 0)
+                        || (lower.len() == 4 && (2020..=2030).contains(&n))
+                });
+                if !is_noisy_int {
                     nums.insert(lower);
                 }
             }
@@ -828,7 +1038,7 @@ fn extract_lexical_tokens(text: &str) -> LexicalTokens {
 }
 
 fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
-    let lead: String = c.body_text.trim().chars().take(240).collect();
+    let lead: String = c.body_text.trim().chars().take(120).collect();
     let combined = format!("{} {}", c.title, lead);
     let tokens = extract_lexical_tokens(&combined);
 
@@ -883,8 +1093,10 @@ fn lexical_pair_score(
     let mut shared_latin_cnt = 0usize;
     for tok in &a.latin_tokens {
         if b.latin_tokens.contains(tok) {
-            shared_latin_w += latin_idf.get(tok.as_str()).copied().unwrap_or(1.0);
-            shared_latin_cnt += 1;
+            if let Some(&w) = latin_idf.get(tok.as_str()) {
+                shared_latin_w += w;
+                shared_latin_cnt += 1;
+            }
         }
     }
 
@@ -892,8 +1104,10 @@ fn lexical_pair_score(
     let mut shared_num_cnt = 0usize;
     for tok in &a.numeric_tokens {
         if b.numeric_tokens.contains(tok) {
-            shared_num_w += num_idf.get(tok.as_str()).copied().unwrap_or(1.2);
-            shared_num_cnt += 1;
+            if let Some(&w) = num_idf.get(tok.as_str()) {
+                shared_num_w += w;
+                shared_num_cnt += 1;
+            }
         }
     }
 
@@ -902,34 +1116,34 @@ fn lexical_pair_score(
     if !a.cjk_bigrams.is_empty() && !b.cjk_bigrams.is_empty() {
         for bg in &a.cjk_bigrams {
             if b.cjk_bigrams.contains(bg) {
-                shared_cjk_w += cjk_idf.get(bg.as_str()).copied().unwrap_or(1.0);
-                shared_cjk_cnt += 1;
+                if let Some(&w) = cjk_idf.get(bg.as_str()) {
+                    shared_cjk_w += w;
+                    shared_cjk_cnt += 1;
+                }
             }
         }
     }
 
-    // Normalised Latin overlap (dice-like with IDF weighting). Require at least
-    // 2 shared Latin tokens for a standalone Latin lexical edge so a single
-    // ubiquitous word (e.g. "AI" or boilerplate in a CJK article) cannot bridge
-    // unrelated stories; single-entity + number matches are handled by
-    // `cross_lingual_anchor` below.
+    // Normalised Latin overlap (Dice average-length denominator with floor).
     let latin_score = if shared_latin_cnt >= 2 {
-        let denom = (a.latin_tokens.len().min(b.latin_tokens.len()).max(2)) as f32;
+        let denom = ((a.latin_tokens.len() + b.latin_tokens.len()) as f32 * 0.5).max(4.0);
         (shared_latin_w / (denom * 2.5)).min(1.0)
     } else {
         0.0
     };
 
-    // Normalised CJK bigram overlap.
-    let cjk_score = if shared_cjk_cnt >= 2 {
-        let denom = (a.cjk_bigrams.len().min(b.cjk_bigrams.len()).max(1)) as f32;
+    // Normalised CJK bigram overlap (require >= 4 rare shared bigrams and
+    // Dice average-length denominator with floor).
+    let cjk_score = if shared_cjk_cnt >= 4 {
+        let denom = ((a.cjk_bigrams.len() + b.cjk_bigrams.len()) as f32 * 0.5).max(8.0);
         (shared_cjk_w / (denom * 2.2)).min(1.0)
     } else {
         0.0
     };
 
-    // Cross-lingual entity + number anchor (e.g. `OpenAI` + `GPT-5` or `Nvidia` + `5090`).
-    let cross_lingual_anchor = if shared_num_cnt >= 1 && shared_latin_cnt >= 1 {
+    // Cross-lingual entity + number anchor: require >= 1 rare number + >= 2
+    // rare Latin tokens (or >= 2 rare numbers).
+    let cross_lingual_anchor = if shared_num_cnt >= 1 && shared_latin_cnt >= 2 {
         ((shared_num_w + shared_latin_w) / 6.0).min(0.85)
     } else if shared_num_cnt >= 2 {
         (shared_num_w / 5.0).min(0.75)
@@ -940,7 +1154,9 @@ fn lexical_pair_score(
     let base = latin_score.max(cjk_score).max(cross_lingual_anchor);
     let time_factor = time_proximity_factor(a.timestamp_secs, b.timestamp_secs, time_window_hours);
     let score = (base * time_factor).min(1.0);
-    let corroborated = shared_num_cnt >= 1 || shared_latin_cnt >= 2 || shared_cjk_cnt >= 3;
+    let corroborated = (shared_num_cnt >= 1 && shared_latin_cnt >= 2)
+        || shared_latin_cnt >= 3
+        || shared_cjk_cnt >= 4;
     (score, corroborated)
 }
 
@@ -1249,41 +1465,61 @@ pub fn plan_stage1_batches(
         }
     }
     let nf = (n as f32) + 1.0;
-    fn to_idf(df_map: HashMap<&str, usize>, nf: f32) -> HashMap<&str, f32> {
+    // Skip ultra-high-DF tokens/bigrams (DF > 8% when batch N >= 30) so common
+    // domain words or boilerplate bigrams cannot bridge unrelated stories.
+    let max_token_df = if n >= 30 {
+        ((n as f32) * 0.08).floor().max(2.0) as usize
+    } else {
+        usize::MAX
+    };
+    fn to_idf(df_map: HashMap<&str, usize>, nf: f32, max_df: usize) -> HashMap<&str, f32> {
         df_map
             .into_iter()
+            .filter(|&(_, df)| df <= max_df)
             .map(|(k, df)| (k, (nf / (df as f32 + 1.0)).ln() + 1.0))
             .collect()
     }
-    let latin_idf = to_idf(latin_df, nf);
-    let num_idf = to_idf(num_df, nf);
-    let cjk_idf = to_idf(cjk_df, nf);
+    let latin_idf = to_idf(latin_df, nf, max_token_df);
+    let num_idf = to_idf(num_df, nf, max_token_df);
+    let cjk_idf = to_idf(cjk_df, nf, max_token_df);
 
     // 1. Lexical & metadata edges (and corroboration flags for vector calibration).
     let mut edge_weights: HashMap<(usize, usize), f32> = HashMap::new();
     let mut lexical_corroborated: HashSet<(usize, usize)> = HashSet::new();
 
-    // Only compare pairs that share at least one inverted-index key (URL, Latin
-    // token, numeric token, or CJK bigram) so this stays sub-quadratic at N=1000.
+    // Only compare pairs that share at least one inverted-index key (URL, rare
+    // Latin token, rare numeric token, or rare CJK bigram) so this stays
+    // sub-quadratic at N=1000.
     let mut postings: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, f) in features.iter().enumerate() {
         if let Some(u) = &f.canonical_url {
             postings.entry(format!("u:{u}")).or_default().push(idx);
         }
         for t in &f.latin_tokens {
-            postings.entry(format!("l:{t}")).or_default().push(idx);
+            if latin_idf.contains_key(t.as_str()) {
+                postings.entry(format!("l:{t}")).or_default().push(idx);
+            }
         }
         for t in &f.numeric_tokens {
-            postings.entry(format!("n:{t}")).or_default().push(idx);
+            if num_idf.contains_key(t.as_str()) {
+                postings.entry(format!("n:{t}")).or_default().push(idx);
+            }
         }
         for bg in &f.cjk_bigrams {
-            postings.entry(format!("c:{bg}")).or_default().push(idx);
+            if cjk_idf.contains_key(bg.as_str()) {
+                postings.entry(format!("c:{bg}")).or_default().push(idx);
+            }
         }
     }
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
-    let max_posting_df = (n / 3).max(16);
-    for list in postings.values() {
-        if list.len() < 2 || list.len() > max_posting_df {
+    let max_posting_df = if n >= 30 {
+        max_token_df
+    } else {
+        (n / 3).max(16)
+    };
+    for (key, list) in &postings {
+        let is_url = key.starts_with("u:");
+        if list.len() < 2 || (!is_url && list.len() > max_posting_df) {
             continue;
         }
         for a in 0..list.len() {
@@ -4719,5 +4955,153 @@ mod tests {
         assert!(compat.has_cjk);
         assert!(compat.cjk_bigrams.contains("\u{F900}\u{FAFF}"));
         assert_eq!(compat.cjk_bigrams.len(), 1);
+    }
+
+    #[test]
+    fn lexical_denoising_filters_boilerplate_small_numbers_and_high_df_tokens() {
+        // Boilerplate web/tech words and small/round integers (<= 100 or < 1000 && % 10 == 0)
+        // must be excluded while specific product numbers remain.
+        let tokens = extract_lexical_tokens(
+            "https www com github post blog 10 42 100 200 500 vs 5090 1337 rustc",
+        );
+        for noise in ["https", "www", "com", "github", "post", "blog"] {
+            assert!(
+                !tokens.latin_tokens.contains(noise),
+                "boilerplate token `{noise}` should be filtered"
+            );
+        }
+        for small_num in ["10", "42", "100", "200", "500"] {
+            assert!(
+                !tokens.numeric_tokens.contains(small_num),
+                "small/round number `{small_num}` should be filtered"
+            );
+        }
+        assert!(tokens.numeric_tokens.contains("5090"));
+        assert!(tokens.numeric_tokens.contains("1337"));
+        assert!(tokens.latin_tokens.contains("rustc"));
+
+        // Corpus-level DF > 8% filter (active when N >= 30) prevents a ubiquitous token
+        // from linking unrelated articles into giant Stage 1 batches.
+        let mut sources = Vec::new();
+        for i in 1..=35i64 {
+            sources.push(DedupCandidateRow {
+                id: i,
+                guid: format!("guid-{i}"),
+                feed_id: i,
+                feed_url: format!("https://example.invalid/feed-{i}.xml"),
+                folder_id: None,
+                feed_title: format!("Feed {i}"),
+                title: format!("Daily quantumalpha dispatch item {i} unique{i}"),
+                url: Some(format!("https://example.invalid/post/{i}")),
+                published_at: Some("2026-01-01T00:00:00Z".to_string()),
+                effective_date: "2026-01-01 00:00:00".to_string(),
+                content_html: None,
+                extracted_html: None,
+                summary: None,
+                body_text: format!("Distinct summary content number {i}."),
+                image_url: None,
+            });
+        }
+        let plan = plan_stage1_batches(&sources, &HashMap::new(), &PreclusterConfig::default());
+        assert_eq!(
+            plan.edge_count, 0,
+            "high-DF token `quantumalpha` (>8% of 35) must not create false lexical edges"
+        );
+    }
+
+    #[test]
+    fn lexical_pair_score_requires_cjk_four_bigrams_and_cross_lingual_corroboration() {
+        let latin_idf: HashMap<&str, f32> = [("rust", 3.0), ("compiler", 3.0), ("benchmark", 3.0)]
+            .into_iter()
+            .collect();
+        let num_idf: HashMap<&str, f32> = [("5090", 3.0)].into_iter().collect();
+        let cjk_idf: HashMap<&str, f32> = [
+            ("人工", 3.0),
+            ("工智", 3.0),
+            ("智能", 3.0),
+            ("能芯", 3.0),
+            ("芯片", 3.0),
+        ]
+        .into_iter()
+        .collect();
+
+        // Only 3 shared CJK bigrams ("人工", "工智", "智能") must NOT trigger a lexical edge.
+        let cjk_a = CandidateFeatures {
+            canonical_url: None,
+            timestamp_secs: Some(1_767_225_600),
+            latin_tokens: HashSet::new(),
+            cjk_bigrams: ["人工", "工智", "智能", "甲乙", "丙丁"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            numeric_tokens: HashSet::new(),
+            has_latin: false,
+            has_cjk: true,
+        };
+        let cjk_b = CandidateFeatures {
+            canonical_url: None,
+            timestamp_secs: Some(1_767_225_600),
+            latin_tokens: HashSet::new(),
+            cjk_bigrams: ["人工", "工智", "智能", "戊己", "庚辛"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            numeric_tokens: HashSet::new(),
+            has_latin: false,
+            has_cjk: true,
+        };
+        assert_eq!(
+            lexical_pair_score(&cjk_a, &cjk_b, &latin_idf, &num_idf, &cjk_idf, 72.0).0,
+            0.0
+        );
+
+        // Cross-lingual pair sharing only 1 number ("5090") and 1 Latin token ("rust")
+        // must be rejected (requires >= 1 rare number AND >= 2 rare Latin tokens).
+        let en_doc = CandidateFeatures {
+            canonical_url: None,
+            timestamp_secs: Some(1_767_225_600),
+            latin_tokens: ["rust", "benchmark"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            cjk_bigrams: HashSet::new(),
+            numeric_tokens: ["5090"].into_iter().map(String::from).collect(),
+            has_latin: true,
+            has_cjk: false,
+        };
+        let zh_doc_weak = CandidateFeatures {
+            canonical_url: None,
+            timestamp_secs: Some(1_767_225_600),
+            latin_tokens: ["rust"].into_iter().map(String::from).collect(),
+            cjk_bigrams: ["测试", "报告"].into_iter().map(String::from).collect(),
+            numeric_tokens: ["5090"].into_iter().map(String::from).collect(),
+            has_latin: true,
+            has_cjk: true,
+        };
+        assert_eq!(
+            lexical_pair_score(&en_doc, &zh_doc_weak, &latin_idf, &num_idf, &cjk_idf, 72.0).0,
+            0.0
+        );
+
+        // Adding a second shared rare Latin token ("compiler") satisfies cross-lingual corroboration.
+        let en_doc_strong = CandidateFeatures {
+            latin_tokens: ["rust", "compiler"].into_iter().map(String::from).collect(),
+            ..en_doc
+        };
+        let zh_doc_strong = CandidateFeatures {
+            latin_tokens: ["rust", "compiler"].into_iter().map(String::from).collect(),
+            ..zh_doc_weak
+        };
+        assert!(
+            lexical_pair_score(
+                &en_doc_strong,
+                &zh_doc_strong,
+                &latin_idf,
+                &num_idf,
+                &cjk_idf,
+                72.0
+            )
+            .0 > 0.0
+        );
     }
 }

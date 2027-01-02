@@ -185,7 +185,7 @@ pub struct AutoTagArticleResult {
     pub existing_tags: Vec<String>,
 }
 
-/// Aggregate statistics returned by a batched backfill run.
+/// Aggregate statistics returned by a batched backfill or re-tagging run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoTagBackfillReport {
@@ -196,6 +196,8 @@ pub struct AutoTagBackfillReport {
     pub l1_hits: usize,
     pub l2_hits: usize,
     pub embedding_used: bool,
+    #[serde(default)]
+    pub cleared_tags: usize,
 }
 
 /// Managed canonical tag returned to the Settings Tag Manager UI.
@@ -697,9 +699,9 @@ impl CanonicalTaxonomy {
                     )
                 }
             } else if user_aliases.is_empty() {
-                format!("Topic tag: {trimmed}")
+                trimmed.to_string()
             } else {
-                format!("Topic tag: {trimmed} ({})", user_aliases.join(", "))
+                format!("{trimmed} ({})", user_aliases.join(", "))
             };
 
             let entry_idx = entries.len();
@@ -893,10 +895,67 @@ pub fn match_l1_rules(
     match_l1_rules_with_taxonomy(article, &taxonomy, settings)
 }
 
+/// Generic single-word terms that frequently occur in unrelated article bodies.
+/// In body excerpts, a single hit on one of these terms is not strong enough by
+/// itself and requires corroboration from at least one additional distinct term
+/// for the same canonical tag.
+const BROAD_BODY_KEYWORDS: &[&str] = &[
+    "ai",
+    "web",
+    "design",
+    "product",
+    "research",
+    "study",
+    "paper",
+    "cloud",
+    "data",
+    "market",
+    "science",
+    "html",
+    "http",
+    "css",
+    "ui",
+    "ux",
+    "sql",
+    "github",
+    "linux",
+    "performance",
+    "architecture",
+    "distributed",
+    "growth",
+    "pricing",
+    "economy",
+    "开源",
+    "前端",
+    "设计",
+    "创业",
+    "投资",
+    "研究",
+    "论文",
+    "硬件",
+    "芯片",
+    "加密",
+    "漏洞",
+];
+
+fn is_broad_body_keyword(term: &str) -> bool {
+    let key = norm_key(term);
+    BROAD_BODY_KEYWORDS.contains(&key.as_str())
+}
+
 fn match_l1_rules_with_taxonomy(
     article: &AutoTagArticleInput,
     taxonomy: &CanonicalTaxonomy,
     settings: &AutoTagSettings,
+) -> Vec<AutoTagCandidate> {
+    match_l1_rules_internal(article, taxonomy, settings, false)
+}
+
+fn match_l1_rules_internal(
+    article: &AutoTagArticleInput,
+    taxonomy: &CanonicalTaxonomy,
+    settings: &AutoTagSettings,
+    strong_only: bool,
 ) -> Vec<AutoTagCandidate> {
     if settings.mode == AutoTagMode::Off || taxonomy.entries.is_empty() {
         return Vec::new();
@@ -911,12 +970,16 @@ fn match_l1_rules_with_taxonomy(
         article.folder_name.as_deref().unwrap_or("")
     )
     .to_lowercase();
-    let body_excerpt: String = article
-        .body_text
-        .chars()
-        .take(L1_BODY_EXCERPT_CHARS)
-        .collect::<String>()
-        .to_lowercase();
+    let body_excerpt: String = if strong_only {
+        String::new()
+    } else {
+        article
+            .body_text
+            .chars()
+            .take(L1_BODY_EXCERPT_CHARS)
+            .collect::<String>()
+            .to_lowercase()
+    };
 
     let mut best_by_key: HashMap<String, AutoTagCandidate> = HashMap::new();
 
@@ -965,16 +1028,27 @@ fn match_l1_rules_with_taxonomy(
         }
     }
 
-    // 3. Match title, feed metadata, and body excerpt against each canonical
-    //    tag's display name, user aliases, and inherited built-in keywords.
+    // 3. Match title, feed metadata, and (when `!strong_only`) body excerpt
+    //    against each canonical tag's display name, user aliases, and inherited
+    //    built-in keywords.
     for entry in &taxonomy.entries {
+        let mut body_hits: Vec<(f32, String, bool)> = Vec::new();
+        let mut seen_body_terms: HashSet<String> = HashSet::new();
+
         // Canonical display name
         if contains_keyword_boundary(&title_lower, &entry.canonical_name) {
             record(entry, 0.95, format!("title:{}", entry.canonical_name));
         } else if contains_keyword_boundary(&meta_lower, &entry.canonical_name) {
             record(entry, 0.90, format!("feed_meta:{}", entry.canonical_name));
-        } else if contains_keyword_boundary(&body_excerpt, &entry.canonical_name) {
-            record(entry, 0.82, format!("body:{}", entry.canonical_name));
+        } else if !strong_only && contains_keyword_boundary(&body_excerpt, &entry.canonical_name) {
+            let term_key = norm_key(&entry.canonical_name);
+            if seen_body_terms.insert(term_key) {
+                body_hits.push((
+                    0.82,
+                    format!("body:{}", entry.canonical_name),
+                    is_broad_body_keyword(&entry.canonical_name),
+                ));
+            }
         }
 
         // User-configured synonym aliases
@@ -983,8 +1057,15 @@ fn match_l1_rules_with_taxonomy(
                 record(entry, 0.95, format!("alias_title:{alias}"));
             } else if contains_keyword_boundary(&meta_lower, alias) {
                 record(entry, 0.90, format!("alias_meta:{alias}"));
-            } else if contains_keyword_boundary(&body_excerpt, alias) {
-                record(entry, 0.82, format!("alias_body:{alias}"));
+            } else if !strong_only && contains_keyword_boundary(&body_excerpt, alias) {
+                let term_key = norm_key(alias);
+                if seen_body_terms.insert(term_key) {
+                    body_hits.push((
+                        0.82,
+                        format!("alias_body:{alias}"),
+                        is_broad_body_keyword(alias),
+                    ));
+                }
             }
         }
 
@@ -994,8 +1075,28 @@ fn match_l1_rules_with_taxonomy(
                 record(entry, 0.94, format!("lexicon_title:{kw}"));
             } else if contains_keyword_boundary(&meta_lower, kw) {
                 record(entry, 0.88, format!("lexicon_meta:{kw}"));
-            } else if contains_keyword_boundary(&body_excerpt, kw) {
-                record(entry, 0.80, format!("lexicon_body:{kw}"));
+            } else if !strong_only && contains_keyword_boundary(&body_excerpt, kw) {
+                let term_key = norm_key(kw);
+                if seen_body_terms.insert(term_key) {
+                    body_hits.push((
+                        0.80,
+                        format!("lexicon_body:{kw}"),
+                        is_broad_body_keyword(kw),
+                    ));
+                }
+            }
+        }
+
+        // Accept body-only matches if at least one non-broad keyword matched
+        // OR at least 2 distinct keywords for this entry appeared in the body.
+        if !strong_only && !body_hits.is_empty() {
+            let has_specific = body_hits.iter().any(|(_, _, broad)| !broad);
+            if has_specific || body_hits.len() >= 2 {
+                if let Some((score, reason, _)) =
+                    body_hits.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))
+                {
+                    record(entry, score, reason);
+                }
             }
         }
     }
@@ -1010,14 +1111,102 @@ fn match_l1_rules_with_taxonomy(
     candidates
 }
 
+/// Minimum number of vectorized articles in a batch before column-wise robust
+/// upper-tail Z-score calibration engages.
+const BATCH_CALIBRATION_MIN_ARTICLES: usize = 12;
+/// Minimum vectorized articles in BOTH CJK-dominant and non-CJK script groups
+/// before per-script column statistics are computed separately.
+const SCRIPT_GROUP_MIN_ARTICLES: usize = 15;
+/// Floor on robust upper-tail scale `p84.13 - median` so near-constant columns
+/// never divide by zero or explode Z-scores on noise.
+const ROBUST_UPPER_SCALE_FLOOR: f32 = 0.008;
+/// Minimum embedding dimension for narrow-cone anisotropy detection on single
+/// articles (keeps small synthetic unit-vector unit tests on raw cosine).
+const SINGLE_ARTICLE_ANISOTROPY_MIN_DIM: usize = 8;
+
+/// Monotonic calibrated L2 decision thresholds derived from the user's
+/// `similarity_threshold` slider (default `0.78`).
+#[derive(Debug, Clone, Copy)]
+struct CalibratedL2Params {
+    min_col_z: f32,
+    min_row_z: f32,
+    max_margin: f32,
+    abs_floor: f32,
+}
+
+fn calibrated_l2_params(similarity_threshold: f32) -> CalibratedL2Params {
+    let clamped = if similarity_threshold.is_finite() {
+        similarity_threshold.clamp(0.50, 0.95)
+    } else {
+        DEFAULT_SIMILARITY_THRESHOLD
+    };
+    let delta = clamped - DEFAULT_SIMILARITY_THRESHOLD;
+    CalibratedL2Params {
+        min_col_z: (1.25 + delta * 5.0).clamp(0.50, 2.50),
+        min_row_z: (1.00 + delta * 3.0).clamp(0.40, 2.00),
+        max_margin: (0.70 - delta * 2.0).clamp(0.25, 1.40),
+        abs_floor: (0.74 + delta * 0.5).clamp(0.60, 0.88),
+    }
+}
+
+fn percentile_sorted(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f32);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f32);
+        sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    }
+}
+
+/// Compute `(median, upper_scale)` where `upper_scale = (p84.13 - median).max(0.008)`.
+fn robust_upper_tail_stats(values: &[f32]) -> (f32, f32) {
+    let mut sorted: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return (0.0, ROBUST_UPPER_SCALE_FLOOR);
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = percentile_sorted(&sorted, 0.50);
+    let p84 = percentile_sorted(&sorted, 0.8413);
+    (median, (p84 - median).max(ROBUST_UPPER_SCALE_FLOOR))
+}
+
+/// Whether an article's title and opening excerpt are predominantly CJK.
+fn is_cjk_dominant_article(article: &AutoTagArticleInput) -> bool {
+    let mut cjk = 0usize;
+    let mut ascii_alpha = 0usize;
+    for ch in article
+        .title
+        .chars()
+        .chain(article.body_text.chars().take(200))
+    {
+        if crate::search::is_cjk_char(ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            ascii_alpha += 1;
+        }
+    }
+    cjk >= 2 && (cjk as f32) / ((cjk + ascii_alpha).max(1) as f32) >= 0.15
+}
+
 /// L2 local embedding cosine-similarity matcher with semantic deduplication
 /// ($0 API cost).
 ///
 /// Ranks canonical tag prototypes against the normalized article vector using
-/// [`embeddings::dot_product`], filters by `similarity_threshold`, excludes
-/// tags already present on the article or selected by L1, and suppresses any
-/// candidate prototype whose cosine similarity to an already-selected prototype
-/// is `>= SEMANTIC_DEDUP_THRESHOLD` (`0.90`).
+/// [`embeddings::dot_product`], filters by `similarity_threshold` (with
+/// automatic row-wise robust Z-score + top-1 margin calibration when
+/// narrow-cone anisotropy is detected), excludes tags already present on the
+/// article or selected by L1, and suppresses any candidate prototype whose
+/// cosine similarity to an already-selected prototype is
+/// `>= SEMANTIC_DEDUP_THRESHOLD` (`0.90`).
 pub fn match_l2_embeddings(
     article_vector: &[f32],
     prototypes: &[TagPrototype],
@@ -1044,17 +1233,58 @@ pub fn match_l2_embeddings(
         .map(|p| p.vector.clone())
         .collect();
 
-    let mut scored: Vec<(AutoTagCandidate, &Vec<f32>)> = Vec::new();
-    for proto in prototypes {
+    // First compute raw cosines across all dimension-compatible prototypes so
+    // we can detect narrow-cone anisotropy on real high-dimensional models
+    // (e.g. multilingual-e5-small) while preserving exact raw cosine behavior
+    // on isotropic or low-dimensional synthetic unit vectors.
+    let mut all_sims: Vec<(usize, f32)> = Vec::with_capacity(prototypes.len());
+    for (idx, proto) in prototypes.iter().enumerate() {
         if proto.vector.len() != normalized_article.len() {
             continue;
         }
+        let sim = embeddings::dot_product(&normalized_article, &proto.vector);
+        if sim.is_finite() {
+            all_sims.push((idx, sim));
+        }
+    }
+    if all_sims.is_empty() {
+        return Vec::new();
+    }
+
+    let raw_values: Vec<f32> = all_sims.iter().map(|(_, s)| *s).collect();
+    let (row_med, row_scale) = robust_upper_tail_stats(&raw_values);
+    let row_min = raw_values.iter().copied().fold(f32::INFINITY, f32::min);
+    let row_max = raw_values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let anisotropic_single = normalized_article.len() >= SINGLE_ARTICLE_ANISOTROPY_MIN_DIM
+        && all_sims.len() >= 4
+        && row_min >= 0.55
+        && row_med >= 0.65;
+    let params = calibrated_l2_params(similarity_threshold);
+
+    let mut scored: Vec<(AutoTagCandidate, &Vec<f32>)> = Vec::new();
+    for (idx, sim) in all_sims {
+        let proto = &prototypes[idx];
         let key = norm_key(&proto.tag_name);
         if key.is_empty() || exclude_keys.contains(&key) {
             continue;
         }
-        let sim = embeddings::dot_product(&normalized_article, &proto.vector);
-        if sim >= similarity_threshold {
+        if anisotropic_single {
+            let row_z = (sim - row_med) / row_scale;
+            let margin_z = (row_max - sim) / row_scale;
+            if sim >= params.abs_floor && row_z >= params.min_row_z && margin_z <= params.max_margin
+            {
+                scored.push((
+                    AutoTagCandidate {
+                        tag_name: proto.tag_name.clone(),
+                        existing_tag_id: proto.existing_tag_id,
+                        layer: TagMatchLayer::L2Embedding,
+                        score: sim,
+                        reason: format!("cosine:{sim:.3}|rz:{row_z:.2}"),
+                    },
+                    &proto.vector,
+                ));
+            }
+        } else if sim >= similarity_threshold {
             scored.push((
                 AutoTagCandidate {
                     tag_name: proto.tag_name.clone(),
@@ -1120,6 +1350,53 @@ pub fn evaluate_article_auto_tags(
     )
 }
 
+fn supplement_with_strong_l1(
+    article: &AutoTagArticleInput,
+    taxonomy: &CanonicalTaxonomy,
+    settings: &AutoTagSettings,
+    prototypes: &[TagPrototype],
+    selected: &mut Vec<AutoTagCandidate>,
+) {
+    if selected.len() >= settings.max_tags_per_article {
+        return;
+    }
+    let mut exclude = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
+    for c in selected.iter() {
+        exclude.insert(norm_key(&c.tag_name));
+    }
+    let mut accepted_vectors: Vec<&Vec<f32>> = prototypes
+        .iter()
+        .filter(|p| exclude.contains(&norm_key(&p.tag_name)))
+        .map(|p| &p.vector)
+        .collect();
+    let proto_by_key: HashMap<String, &Vec<f32>> = prototypes
+        .iter()
+        .map(|p| (norm_key(&p.tag_name), &p.vector))
+        .collect();
+
+    let strong_l1 = match_l1_rules_internal(article, taxonomy, settings, true);
+    for cand in strong_l1 {
+        if selected.len() >= settings.max_tags_per_article {
+            break;
+        }
+        let key = norm_key(&cand.tag_name);
+        if exclude.contains(&key) {
+            continue;
+        }
+        if let Some(&vec) = proto_by_key.get(&key) {
+            let is_dup = accepted_vectors.iter().any(|v| {
+                v.len() == vec.len() && embeddings::dot_product(v, vec) >= SEMANTIC_DEDUP_THRESHOLD
+            });
+            if is_dup {
+                continue;
+            }
+            accepted_vectors.push(vec);
+        }
+        exclude.insert(key);
+        selected.push(cand);
+    }
+}
+
 fn evaluate_article_auto_tags_with_taxonomy(
     article: &AutoTagArticleInput,
     taxonomy: &CanonicalTaxonomy,
@@ -1135,25 +1412,27 @@ fn evaluate_article_auto_tags_with_taxonomy(
         };
     }
 
-    let mut selected = match_l1_rules_with_taxonomy(article, taxonomy, settings);
-
-    if settings.uses_embeddings() && selected.len() < settings.max_tags_per_article {
+    let selected = if settings.uses_embeddings() && !prototypes.is_empty() {
         if let Some(vec) = article_vector {
-            let mut exclude = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
-            for c in &selected {
-                exclude.insert(norm_key(&c.tag_name));
-            }
-            let remaining = settings.max_tags_per_article.saturating_sub(selected.len());
-            let l2 = match_l2_embeddings(
+            // Prioritize L2 semantic matching when vectors and prototypes are
+            // available so broad L1 keyword hits cannot fill `max_tags_per_article`
+            // and starve L2; supplement remaining slots with strong L1 rules.
+            let exclude = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
+            let mut picks = match_l2_embeddings(
                 vec,
                 prototypes,
                 &exclude,
                 settings.similarity_threshold,
-                remaining,
+                settings.max_tags_per_article,
             );
-            selected.extend(l2);
+            supplement_with_strong_l1(article, taxonomy, settings, prototypes, &mut picks);
+            picks
+        } else {
+            match_l1_rules_with_taxonomy(article, taxonomy, settings)
         }
-    }
+    } else {
+        match_l1_rules_with_taxonomy(article, taxonomy, settings)
+    };
 
     AutoTagArticleResult {
         article_id: article.id,
@@ -1162,8 +1441,9 @@ fn evaluate_article_auto_tags_with_taxonomy(
     }
 }
 
-/// Persist candidate tags to `article_tags` without ever removing or modifying
-/// existing user-added tags. Returns the count of newly attached tag links.
+/// Persist candidate tags to `article_tags` with `source = 'auto'` without ever
+/// removing or modifying existing user-added tags. Returns the count of newly
+/// attached tag links.
 pub fn apply_candidates_to_article(
     conn: &Connection,
     article_id: i64,
@@ -1183,12 +1463,206 @@ pub fn apply_candidates_to_article(
             Some(id) => id,
             None => db::create_tag(conn, &candidate.tag_name)?,
         };
-        if !existing_before.contains(&tag_id) {
-            db::set_article_tag(conn, article_id, tag_id, true)?;
+        if !existing_before.contains(&tag_id)
+            && db::set_article_tag_with_source(conn, article_id, tag_id, "auto")?
+        {
             added += 1;
         }
     }
     Ok(added)
+}
+
+/// Precomputed batch-level script-aware column statistics for L2 calibration.
+struct BatchL2Calibrator<'a> {
+    prototypes: &'a [TagPrototype],
+    proto_dim: usize,
+    global_stats: Vec<(f32, f32)>,
+    cjk_stats: Option<Vec<(f32, f32)>>,
+    non_cjk_stats: Option<Vec<(f32, f32)>>,
+    /// Per-article normalized vectors keyed by article ID.
+    norm_vectors: HashMap<i64, Vec<f32>>,
+}
+
+impl<'a> BatchL2Calibrator<'a> {
+    fn build(
+        articles: &[AutoTagArticleInput],
+        article_vectors: &HashMap<i64, Vec<f32>>,
+        prototypes: &'a [TagPrototype],
+    ) -> Option<Self> {
+        let proto_dim = prototypes.first().map(|p| p.vector.len()).unwrap_or(0);
+        if proto_dim == 0 || prototypes.len() < 2 {
+            return None;
+        }
+        if !prototypes.iter().all(|p| p.vector.len() == proto_dim) {
+            return None;
+        }
+
+        let mut norm_vectors: HashMap<i64, Vec<f32>> = HashMap::new();
+        let mut cjk_rows: Vec<Vec<f32>> = Vec::new();
+        let mut non_cjk_rows: Vec<Vec<f32>> = Vec::new();
+        let mut all_rows: Vec<Vec<f32>> = Vec::new();
+
+        for article in articles {
+            let Some(raw_vec) = article_vectors.get(&article.id) else {
+                continue;
+            };
+            if raw_vec.len() != proto_dim {
+                continue;
+            }
+            let mut norm_v = raw_vec.clone();
+            embeddings::l2_normalize(&mut norm_v);
+            let sims: Vec<f32> = prototypes
+                .iter()
+                .map(|p| embeddings::dot_product(&norm_v, &p.vector))
+                .collect();
+            if is_cjk_dominant_article(article) {
+                cjk_rows.push(sims.clone());
+            } else {
+                non_cjk_rows.push(sims.clone());
+            }
+            all_rows.push(sims);
+            norm_vectors.insert(article.id, norm_v);
+        }
+
+        if all_rows.len() < BATCH_CALIBRATION_MIN_ARTICLES {
+            return None;
+        }
+
+        let compute_col_stats = |rows: &[Vec<f32>]| -> Vec<(f32, f32)> {
+            (0..prototypes.len())
+                .map(|p_idx| {
+                    let col: Vec<f32> = rows.iter().map(|r| r[p_idx]).collect();
+                    robust_upper_tail_stats(&col)
+                })
+                .collect()
+        };
+
+        let global_stats = compute_col_stats(&all_rows);
+        let (cjk_stats, non_cjk_stats) = if cjk_rows.len() >= SCRIPT_GROUP_MIN_ARTICLES
+            && non_cjk_rows.len() >= SCRIPT_GROUP_MIN_ARTICLES
+        {
+            (
+                Some(compute_col_stats(&cjk_rows)),
+                Some(compute_col_stats(&non_cjk_rows)),
+            )
+        } else {
+            (None, None)
+        };
+
+        Some(Self {
+            prototypes,
+            proto_dim,
+            global_stats,
+            cjk_stats,
+            non_cjk_stats,
+            norm_vectors,
+        })
+    }
+
+    fn match_article(
+        &self,
+        article: &AutoTagArticleInput,
+        exclude_keys: &HashSet<String>,
+        settings: &AutoTagSettings,
+    ) -> Option<Vec<AutoTagCandidate>> {
+        let norm_v = self.norm_vectors.get(&article.id)?;
+        if norm_v.len() != self.proto_dim || settings.max_tags_per_article == 0 {
+            return Some(Vec::new());
+        }
+
+        let col_stats = match (&self.cjk_stats, &self.non_cjk_stats) {
+            (Some(cjk), Some(non_cjk)) => {
+                if is_cjk_dominant_article(article) {
+                    cjk.as_slice()
+                } else {
+                    non_cjk.as_slice()
+                }
+            }
+            _ => self.global_stats.as_slice(),
+        };
+
+        let params = calibrated_l2_params(settings.similarity_threshold);
+        let mut sims = Vec::with_capacity(self.prototypes.len());
+        let mut col_zs = Vec::with_capacity(self.prototypes.len());
+        let mut best_col_z = f32::NEG_INFINITY;
+
+        for (idx, proto) in self.prototypes.iter().enumerate() {
+            let sim = embeddings::dot_product(norm_v, &proto.vector);
+            let (med, scale) = col_stats[idx];
+            let cz = (sim - med) / scale;
+            sims.push(sim);
+            col_zs.push(cz);
+            if cz > best_col_z {
+                best_col_z = cz;
+            }
+        }
+
+        let (row_med, row_scale) = robust_upper_tail_stats(&col_zs);
+        let require_row_z = col_zs.len() >= 3;
+
+        let mut accepted_vectors: Vec<&Vec<f32>> = self
+            .prototypes
+            .iter()
+            .filter(|p| exclude_keys.contains(&norm_key(&p.tag_name)))
+            .map(|p| &p.vector)
+            .collect();
+
+        let mut scored: Vec<(AutoTagCandidate, f32, &Vec<f32>)> = Vec::new();
+        for (idx, proto) in self.prototypes.iter().enumerate() {
+            let key = norm_key(&proto.tag_name);
+            if key.is_empty() || exclude_keys.contains(&key) {
+                continue;
+            }
+            let sim = sims[idx];
+            let cz = col_zs[idx];
+            let rz = (cz - row_med) / row_scale;
+            let margin = best_col_z - cz;
+            if sim >= params.abs_floor
+                && cz >= params.min_col_z
+                && (!require_row_z || rz >= params.min_row_z)
+                && margin <= params.max_margin
+            {
+                scored.push((
+                    AutoTagCandidate {
+                        tag_name: proto.tag_name.clone(),
+                        existing_tag_id: proto.existing_tag_id,
+                        layer: TagMatchLayer::L2Embedding,
+                        score: sim,
+                        reason: format!("cosine:{sim:.3}|cz:{cz:.2}|rz:{rz:.2}"),
+                    },
+                    cz,
+                    &proto.vector,
+                ));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.score.total_cmp(&a.0.score))
+                .then_with(|| {
+                    a.0.tag_name
+                        .to_lowercase()
+                        .cmp(&b.0.tag_name.to_lowercase())
+                })
+        });
+
+        let mut out: Vec<AutoTagCandidate> = Vec::new();
+        for (candidate, _, vec) in scored {
+            if out.len() >= settings.max_tags_per_article {
+                break;
+            }
+            let is_semantic_dup = accepted_vectors
+                .iter()
+                .any(|v| embeddings::dot_product(v, vec) >= SEMANTIC_DEDUP_THRESHOLD);
+            if is_semantic_dup {
+                continue;
+            }
+            accepted_vectors.push(vec);
+            out.push(candidate);
+        }
+
+        Some(out)
+    }
 }
 
 /// Synchronous batched backfill helper (usable in unit tests and offline CLI
@@ -1217,6 +1691,12 @@ pub fn run_backfill_on_inputs(
     let mut taxonomy =
         CanonicalTaxonomy::build(&existing_tags, &aliases_map, settings.source_scope);
 
+    let batch_calibrator = if settings.uses_embeddings() && !prototypes.is_empty() {
+        BatchL2Calibrator::build(articles, article_vectors, prototypes)
+    } else {
+        None
+    };
+
     for article in articles {
         report.processed += 1;
         if skip_if_already_tagged && !article.existing_tag_names.is_empty() {
@@ -1224,10 +1704,26 @@ pub fn run_backfill_on_inputs(
             continue;
         }
 
-        let vec = article_vectors.get(&article.id).map(Vec::as_slice);
-        let eval = evaluate_article_auto_tags_with_taxonomy(
-            article, &taxonomy, &settings, vec, prototypes,
-        );
+        let eval = if let Some(ref calibrator) = batch_calibrator {
+            let exclude = taxonomy.canonical_keys_for_article_tags(&article.existing_tag_names);
+            if let Some(mut picks) = calibrator.match_article(article, &exclude, &settings) {
+                supplement_with_strong_l1(article, &taxonomy, &settings, prototypes, &mut picks);
+                AutoTagArticleResult {
+                    article_id: article.id,
+                    applied_tags: picks,
+                    existing_tags: article.existing_tag_names.clone(),
+                }
+            } else {
+                let vec = article_vectors.get(&article.id).map(Vec::as_slice);
+                evaluate_article_auto_tags_with_taxonomy(
+                    article, &taxonomy, &settings, vec, prototypes,
+                )
+            }
+        } else {
+            let vec = article_vectors.get(&article.id).map(Vec::as_slice);
+            evaluate_article_auto_tags_with_taxonomy(article, &taxonomy, &settings, vec, prototypes)
+        };
+
         if eval.applied_tags.is_empty() {
             report.skipped += 1;
             continue;
@@ -1260,6 +1756,34 @@ pub fn run_backfill_on_inputs(
         }
     }
 
+    Ok(report)
+}
+
+/// Clear existing automatic (or all, when `clear_all_existing = true`) tags on
+/// `article_ids` and immediately re-run auto-tagging, returning aggregate stats
+/// including `cleared_tags`.
+pub fn retag_articles_on_inputs(
+    conn: &Connection,
+    article_ids: &[i64],
+    settings: &AutoTagSettings,
+    article_vectors: &HashMap<i64, Vec<f32>>,
+    prototypes: &[TagPrototype],
+    clear_all_existing: bool,
+) -> AppResult<AutoTagBackfillReport> {
+    if article_ids.is_empty() {
+        return Ok(AutoTagBackfillReport::default());
+    }
+    let cleared = db::clear_article_tags_for_retag(conn, clear_all_existing, Some(article_ids))?;
+    let reloaded = db::list_articles_for_auto_tag_by_ids(conn, article_ids)?;
+    let mut report = run_backfill_on_inputs(
+        conn,
+        &reloaded,
+        settings,
+        article_vectors,
+        prototypes,
+        false,
+    )?;
+    report.cleared_tags = cleared;
     Ok(report)
 }
 
@@ -2535,5 +3059,309 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].tag_name, "Web");
         assert_eq!(candidates[0].reason, "folder_canonical:前端开发");
+    }
+
+    #[test]
+    fn custom_tag_prototype_omits_english_topic_tag_prefix() {
+        let tags = vec![
+            Tag {
+                id: 1,
+                name: "摄影笔记".to_string(),
+                color: "amber".to_string(),
+                position: 0,
+                article_count: 2,
+            },
+            Tag {
+                id: 2,
+                name: "Rust Systems".to_string(),
+                color: "blue".to_string(),
+                position: 1,
+                article_count: 1,
+            },
+        ];
+        let mut aliases: TagAliasesMap = BTreeMap::new();
+        aliases.insert(1, vec!["胶片".to_string(), "光影".to_string()]);
+
+        let specs = build_prototype_specs(&tags, &aliases, AutoTagSourceScope::ExistingOnly);
+        let photo = specs.iter().find(|(n, _, _)| n == "摄影笔记").unwrap();
+        assert_eq!(photo.2, "摄影笔记 (胶片, 光影)");
+        assert!(!photo.2.starts_with("Topic tag:"));
+
+        let rust = specs.iter().find(|(n, _, _)| n == "Rust Systems").unwrap();
+        assert_eq!(rust.2, "Rust Systems");
+        assert!(!rust.2.starts_with("Topic tag:"));
+    }
+
+    #[test]
+    fn local_embedding_mode_prioritizes_l2_and_suppresses_single_broad_body_keyword() {
+        // An article with a single broad keyword ("ai") in the body should not get
+        // a weak L1 tag when running in LocalEmbedding mode, while L2 wins first.
+        let article = AutoTagArticleInput {
+            id: 101,
+            title: "Morning coffee roasting notes".to_string(),
+            feed_title: "Daily Journal".to_string(),
+            folder_name: None,
+            url: None,
+            body_text: "Today we adjusted the grinder and briefly mentioned ai in passing."
+                .to_string(),
+            categories: Vec::new(),
+            existing_tag_names: Vec::new(),
+        };
+        let settings = AutoTagSettings {
+            enabled: true,
+            mode: AutoTagMode::LocalEmbedding,
+            source_scope: AutoTagSourceScope::ExistingAndBuiltin,
+            max_tags_per_article: 2,
+            similarity_threshold: 0.78,
+            ..Default::default()
+        };
+
+        // L1 alone with strong_only=false also requires >=2 broad hits in body.
+        let l1_hits = match_l1_rules(&article, &[], &BTreeMap::new(), &settings);
+        assert!(
+            l1_hits.is_empty(),
+            "single broad body keyword should not trigger L1: {l1_hits:?}"
+        );
+
+        // With an L2 prototype match, L2 runs first and populates the candidate.
+        let prototypes = vec![TagPrototype {
+            tag_name: "Science".to_string(),
+            existing_tag_id: None,
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+        }];
+        let vec = vec![0.95, 0.31, 0.0, 0.0];
+        let result = evaluate_article_auto_tags(
+            &article,
+            &[],
+            &BTreeMap::new(),
+            &settings,
+            Some(&vec),
+            &prototypes,
+        );
+        assert_eq!(result.applied_tags.len(), 1);
+        assert_eq!(result.applied_tags[0].tag_name, "Science");
+        assert_eq!(result.applied_tags[0].layer, TagMatchLayer::L2Embedding);
+    }
+
+    fn normalized_cone_vector(dim: usize, base: &[f32], delta_dim: usize, delta: f32) -> Vec<f32> {
+        let mut v = base.to_vec();
+        v.resize(dim, 0.0);
+        v[delta_dim] += delta;
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn batch_l2_calibrator_separates_scripts_and_maps_threshold_monotonically() {
+        // Construct an anisotropic 16D cone (shared direction on dims 0..4) with
+        // 16 CJK articles and 16 Latin articles, plus 6 prototypes.
+        let dim = 16;
+        let mut base = vec![0.0f32; dim];
+        base[0] = 0.88;
+        base[1] = 0.35;
+
+        let prototypes: Vec<TagPrototype> = (0..6)
+            .map(|p| TagPrototype {
+                tag_name: format!("Topic{p}"),
+                existing_tag_id: Some((p + 1) as i64),
+                vector: normalized_cone_vector(dim, &base, 4 + p, 0.45),
+            })
+            .collect();
+
+        let mut articles = Vec::new();
+        let mut vectors = HashMap::new();
+        for i in 0..32usize {
+            let is_cjk = i < 16;
+            let id = (i + 1) as i64;
+            let title = if is_cjk {
+                format!("中文技术观察第{i}期")
+            } else {
+                format!("English engineering digest issue {i}")
+            };
+            articles.push(AutoTagArticleInput {
+                id,
+                title,
+                feed_title: "Synthetic Feed".to_string(),
+                folder_name: None,
+                url: None,
+                body_text: "General synthetic body text.".to_string(),
+                categories: Vec::new(),
+                existing_tag_names: Vec::new(),
+            });
+            // Only articles 0 and 16 strongly align with Topic0; the rest are near the
+            // cone axis with slight spread across other dims.
+            let vec = if i == 0 || i == 16 {
+                normalized_cone_vector(dim, &base, 4, 0.48)
+            } else {
+                let d = 10 + (i % 6);
+                normalized_cone_vector(dim, &base, d, 0.14 + (i % 3) as f32 * 0.02)
+            };
+            vectors.insert(id, vec);
+        }
+
+        let calibrator = BatchL2Calibrator::build(&articles, &vectors, &prototypes)
+            .expect("calibrator should activate for 32 anisotropic articles");
+        let empty_excl = HashSet::new();
+        let settings_with = |threshold: f32| AutoTagSettings {
+            enabled: true,
+            mode: AutoTagMode::LocalEmbedding,
+            source_scope: AutoTagSourceScope::ExistingOnly,
+            max_tags_per_article: 3,
+            similarity_threshold: threshold,
+            ..Default::default()
+        };
+
+        // Strong matches on both CJK (idx=0) and Latin (idx=16) should match Topic0 at default 0.78.
+        let hit_cjk = calibrator
+            .match_article(&articles[0], &empty_excl, &settings_with(0.78))
+            .unwrap();
+        let hit_latin = calibrator
+            .match_article(&articles[16], &empty_excl, &settings_with(0.78))
+            .unwrap();
+        assert_eq!(hit_cjk.len(), 1);
+        assert_eq!(hit_cjk[0].tag_name, "Topic0");
+        assert_eq!(hit_latin.len(), 1);
+        assert_eq!(hit_latin[0].tag_name, "Topic0");
+
+        // Background articles in the narrow cone must not all be tagged despite raw cosine > 0.78.
+        let bg_tagged: usize = articles[1..16]
+            .iter()
+            .filter(|a| {
+                !calibrator
+                    .match_article(a, &empty_excl, &settings_with(0.78))
+                    .unwrap_or_default()
+                    .is_empty()
+            })
+            .count();
+        assert!(
+            bg_tagged <= 2,
+            "background articles should be suppressed by batch calibration, got {bg_tagged}"
+        );
+
+        // Monotonic threshold: higher slider must produce <= matches than lower slider.
+        let count_low: usize = articles
+            .iter()
+            .map(|a| {
+                calibrator
+                    .match_article(a, &empty_excl, &settings_with(0.65))
+                    .unwrap_or_default()
+                    .len()
+            })
+            .sum();
+        let count_mid: usize = articles
+            .iter()
+            .map(|a| {
+                calibrator
+                    .match_article(a, &empty_excl, &settings_with(0.78))
+                    .unwrap_or_default()
+                    .len()
+            })
+            .sum();
+        let count_high: usize = articles
+            .iter()
+            .map(|a| {
+                calibrator
+                    .match_article(a, &empty_excl, &settings_with(0.90))
+                    .unwrap_or_default()
+                    .len()
+            })
+            .sum();
+        assert!(
+            count_low >= count_mid && count_mid >= count_high,
+            "expected monotonic counts: low={count_low}, mid={count_mid}, high={count_high}"
+        );
+    }
+
+    #[test]
+    fn single_article_anisotropic_l2_filters_background_prototypes() {
+        let dim = 16;
+        let mut base = vec![0.0f32; dim];
+        base[0] = 0.90;
+        base[1] = 0.30;
+
+        let prototypes: Vec<TagPrototype> = (0..6)
+            .map(|p| TagPrototype {
+                tag_name: format!("Proto{p}"),
+                existing_tag_id: Some((p + 1) as i64),
+                vector: normalized_cone_vector(dim, &base, 4 + p, 0.38),
+            })
+            .collect();
+        let empty_excl = HashSet::new();
+
+        // A neutral article sitting on the cone axis has raw cosine > 0.80 to every
+        // prototype, yet row-wise Z-score calibration must reject all of them.
+        let neutral = normalized_cone_vector(dim, &base, 12, 0.10);
+        let neutral_hits = match_l2_embeddings(&neutral, &prototypes, &empty_excl, 0.78, 3);
+        assert!(
+            neutral_hits.is_empty(),
+            "neutral anisotropic article should not match background prototypes: {neutral_hits:?}"
+        );
+
+        // An article with clear signal along Proto2 should match Proto2 only.
+        let focused = normalized_cone_vector(dim, &base, 6, 0.48);
+        let focused_hits = match_l2_embeddings(&focused, &prototypes, &empty_excl, 0.78, 3);
+        assert_eq!(focused_hits.len(), 1);
+        assert_eq!(focused_hits[0].tag_name, "Proto2");
+    }
+
+    #[test]
+    fn retag_articles_preserves_manual_tags_unless_clear_all_requested() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(id, feed_url, title) VALUES (1, 'https://example.invalid/rss', 'Synthetic Feed')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, body_text, published_at)
+             VALUES (1, 1, 'a1', 'Kubernetes cluster upgrade notes', 'Helm charts and container orchestration', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let manual_tag = db::create_tag(&conn, "KeepManual").unwrap();
+        let stale_auto_tag = db::create_tag(&conn, "StaleAuto").unwrap();
+        db::set_article_tag(&conn, 1, manual_tag, true).unwrap();
+        db::set_article_tag_with_source(&conn, 1, stale_auto_tag, "auto").unwrap();
+
+        let settings = AutoTagSettings {
+            enabled: true,
+            mode: AutoTagMode::RulesOnly,
+            source_scope: AutoTagSourceScope::ExistingAndBuiltin,
+            max_tags_per_article: 3,
+            ..Default::default()
+        };
+
+        let article_tag_names = |article_id: i64| -> HashSet<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.name FROM article_tags at JOIN tags t ON t.id = at.tag_id WHERE at.article_id = ?1",
+                )
+                .unwrap();
+            stmt.query_map(rusqlite::params![article_id], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        // clear_all_existing = false: removes StaleAuto, keeps KeepManual, applies fresh auto tag.
+        let report_keep =
+            retag_articles_on_inputs(&conn, &[1], &settings, &HashMap::new(), &[], false).unwrap();
+        assert_eq!(report_keep.cleared_tags, 1);
+        let tags_after_keep = article_tag_names(1);
+        assert!(tags_after_keep.contains("KeepManual"));
+        assert!(!tags_after_keep.contains("StaleAuto"));
+
+        // clear_all_existing = true: removes KeepManual as well as auto tags.
+        let report_clear_all =
+            retag_articles_on_inputs(&conn, &[1], &settings, &HashMap::new(), &[], true).unwrap();
+        assert!(report_clear_all.cleared_tags >= 1);
+        let tags_after_clear = article_tag_names(1);
+        assert!(!tags_after_clear.contains("KeepManual"));
     }
 }

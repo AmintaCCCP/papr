@@ -12,8 +12,35 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-/// Related articles below this cosine similarity are not close enough to show.
+/// Related articles below this cosine similarity are not close enough to show
+/// when vectors are isotropic (non-anisotropic fallback path).
 pub const RELATED_MIN_SIMILARITY: f32 = 0.62;
+/// Related articles below this mean-centered cosine similarity are dropped when
+/// narrow-cone anisotropy is detected (calibrated for multilingual-e5-small).
+pub const RELATED_CENTERED_MIN_SIMILARITY: f32 = 0.42;
+/// Minimum candidate vectors required before corpus-level anisotropy detection
+/// and mean-centering engage for related articles.
+const ANISOTROPY_MIN_VECTORS: usize = 16;
+/// Minimum embedding dimension required for narrow-cone anisotropy calibration
+/// (preserves exact raw-cosine behavior on 2D/4D synthetic test fixtures).
+const ANISOTROPY_MIN_DIM: usize = 8;
+/// Corpus centroid L2 norm at or above which embeddings are treated as
+/// narrow-cone anisotropic.
+const ANISOTROPY_CENTROID_NORM_THRESHOLD: f32 = 0.50;
+/// Minimum indexed vectors required before query-level robust Z-score filtering
+/// engages for semantic/hybrid vector search.
+const SEARCH_Z_MIN_VECTORS: usize = 20;
+/// Median query-to-corpus cosine at or above which high-baseline anisotropy is
+/// detected for a search query.
+const SEARCH_ANISOTROPY_MEDIAN_FLOOR: f32 = 0.65;
+/// Robust upper-tail Z-score threshold for hybrid vector search leg.
+const SEARCH_ROBUST_Z_HYBRID: f32 = 1.5;
+/// Robust upper-tail Z-score threshold for pure semantic search mode.
+const SEARCH_ROBUST_Z_SEMANTIC: f32 = 1.75;
+/// Floor on robust upper-tail scale `(p84.13 - median)` to avoid division noise.
+const SEARCH_ROBUST_SCALE_FLOOR: f32 = 0.008;
+/// Maximum sampled vectors when estimating query-level robust distribution.
+const SEARCH_Z_SAMPLE_CAP: usize = 2048;
 /// At most this many recommendations from any single feed, so one prolific
 /// source cannot fill the whole strip.
 pub const RELATED_MAX_PER_FEED: usize = 2;
@@ -441,31 +468,80 @@ impl PartialOrd for HeapCandidate {
     }
 }
 
-/// Maintain a bounded top-K heap over an iterator of `(id, vec)` pairs,
-/// skipping dimension mismatches and candidates below `min_similarity`.
-///
-/// When `after` is `Some(cursor)`, only candidates strictly worse than `cursor`
-/// are considered, allowing callers to widen past an exhausted initial `k_cap`
-/// batch without re-evaluating earlier candidates.
-///
-/// Returns `(sorted_best_first, total_qualifying_seen_in_pass)`.
-fn top_k_from_iter<'a>(
+fn percentile_sorted_f32(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f32);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f32);
+        sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    }
+}
+
+/// Estimate an effective minimum similarity threshold for `query_vec` over
+/// `index`. When the index is sufficiently large, high-dimensional, and
+/// exhibits high-baseline anisotropy (`median >= 0.65`), raises the floor to
+/// `median + z_cut * upper_scale` so unrelated queries do not pass 100% noise.
+fn calibrated_query_min_similarity(
+    index: &FlatVectorIndex,
     query_vec: &[f32],
-    iter: impl Iterator<Item = (i64, &'a [f32])>,
+    base_min_similarity: f32,
+) -> f32 {
+    let n = index.len();
+    let dim = index.dim();
+    if n < SEARCH_Z_MIN_VECTORS || dim < ANISOTROPY_MIN_DIM || dim != query_vec.len() {
+        return base_min_similarity;
+    }
+    let stride = (n / SEARCH_Z_SAMPLE_CAP).max(1);
+    let mut sims: Vec<f32> = Vec::with_capacity(n.min(SEARCH_Z_SAMPLE_CAP));
+    for (_, vec) in index.iter().step_by(stride).take(SEARCH_Z_SAMPLE_CAP) {
+        if vec.len() == dim {
+            let s = dot_product(query_vec, vec);
+            if s.is_finite() {
+                sims.push(s);
+            }
+        }
+    }
+    if sims.len() < SEARCH_Z_MIN_VECTORS {
+        return base_min_similarity;
+    }
+    sims.sort_by(|a, b| a.total_cmp(b));
+    let median = percentile_sorted_f32(&sims, 0.50);
+    if median < SEARCH_ANISOTROPY_MEDIAN_FLOOR {
+        return base_min_similarity;
+    }
+    let p84 = percentile_sorted_f32(&sims, 0.8413);
+    let upper_scale = (p84 - median).max(SEARCH_ROBUST_SCALE_FLOOR);
+    let z_cut = if base_min_similarity >= SEMANTIC_VECTOR_MIN_SIMILARITY {
+        SEARCH_ROBUST_Z_SEMANTIC
+    } else {
+        SEARCH_ROBUST_Z_HYBRID
+    };
+    base_min_similarity.max(median + z_cut * upper_scale)
+}
+
+/// Maintain a bounded top-K heap over an iterator of pre-scored `(id, similarity)`
+/// pairs, dropping NaNs and candidates below `min_similarity`.
+fn top_k_from_scored_iter(
+    iter: impl Iterator<Item = (i64, f32)>,
     min_similarity: f32,
     k_cap: usize,
     after: Option<HeapCandidate>,
 ) -> (Vec<HeapCandidate>, usize) {
-    if k_cap == 0 || query_vec.is_empty() {
+    if k_cap == 0 {
         return (Vec::new(), 0);
     }
     let mut heap: BinaryHeap<HeapCandidate> = BinaryHeap::with_capacity(k_cap.min(1024));
     let mut qualifying = 0usize;
-    for (id, vec) in iter {
-        if vec.len() != query_vec.len() {
-            continue;
-        }
-        let similarity = dot_product(query_vec, vec);
+    for (id, similarity) in iter {
         // Not plain `<`: a NaN (a corrupt vector) compares false against the
         // threshold and `total_cmp` then orders it above every real score, so
         // it would head the ranking instead of being dropped as the full sort
@@ -491,6 +567,34 @@ fn top_k_from_iter<'a>(
     let mut sorted = heap.into_vec();
     sorted.sort_unstable();
     (sorted, qualifying)
+}
+
+/// Maintain a bounded top-K heap over an iterator of `(id, vec)` pairs,
+/// skipping dimension mismatches and candidates below `min_similarity`.
+///
+/// When `after` is `Some(cursor)`, only candidates strictly worse than `cursor`
+/// are considered, allowing callers to widen past an exhausted initial `k_cap`
+/// batch without re-evaluating earlier candidates.
+///
+/// Returns `(sorted_best_first, total_qualifying_seen_in_pass)`.
+fn top_k_from_iter<'a>(
+    query_vec: &[f32],
+    iter: impl Iterator<Item = (i64, &'a [f32])>,
+    min_similarity: f32,
+    k_cap: usize,
+    after: Option<HeapCandidate>,
+) -> (Vec<HeapCandidate>, usize) {
+    if k_cap == 0 || query_vec.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let dim = query_vec.len();
+    top_k_from_scored_iter(
+        iter.filter(|(_, vec)| vec.len() == dim)
+            .map(|(id, vec)| (id, dot_product(query_vec, vec))),
+        min_similarity,
+        k_cap,
+        after,
+    )
 }
 
 fn to_ranks(scored: Vec<(i64, f32)>) -> Vec<(i64, usize, f32)> {
@@ -520,14 +624,21 @@ pub fn vector_ranks_from_flat_index(
     if limit == 0 || query_vec.is_empty() || index.dim() != query_vec.len() || index.is_empty() {
         return Ok(Vec::new());
     }
+    let effective_min_similarity =
+        calibrated_query_min_similarity(index, query_vec, min_similarity);
     let mut kept = Vec::with_capacity(limit);
     let mut k_cap = limit.saturating_mul(2).max(16);
     let mut cursor: Option<HeapCandidate> = None;
     let mut total_sorted = 0usize;
 
     loop {
-        let (batch, qualifying) =
-            top_k_from_iter(query_vec, index.iter(), min_similarity, k_cap, cursor);
+        let (batch, qualifying) = top_k_from_iter(
+            query_vec,
+            index.iter(),
+            effective_min_similarity,
+            k_cap,
+            cursor,
+        );
         total_sorted += batch.len();
         if batch.is_empty() {
             break;
@@ -694,6 +805,85 @@ pub fn build_hits(
         .collect())
 }
 
+/// Compute mean-centered cosine similarity between an already L2-normalized
+/// centered target vector and `(vec - centroid)` without heap allocation.
+#[inline]
+fn centered_cosine(centered_target: &[f32], centroid: &[f32], vec: &[f32]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut norm_sq = 0.0f32;
+    for ((&ct, &mu), &x) in centered_target.iter().zip(centroid).zip(vec) {
+        let d = x - mu;
+        dot += ct * d;
+        norm_sq += d * d;
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 1e-12 {
+        dot / norm
+    } else {
+        0.0
+    }
+}
+
+/// Detect narrow-cone anisotropy over `make_iter()`. Returns
+/// `Some((centroid, centered_target))` when `n >= ANISOTROPY_MIN_VECTORS`,
+/// `dim >= ANISOTROPY_MIN_DIM`, and `||centroid||_2 >= ANISOTROPY_CENTROID_NORM_THRESHOLD`.
+fn detect_anisotropic_centering<'a, F, I>(
+    target_vec: &[f32],
+    make_iter: &F,
+) -> Option<(Vec<f32>, Vec<f32>)>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = (i64, &'a [f32])>,
+{
+    let dim = target_vec.len();
+    if dim < ANISOTROPY_MIN_DIM {
+        return None;
+    }
+    let mut centroid = vec![0.0f32; dim];
+    let mut count = 0usize;
+    for (_, vec) in make_iter() {
+        if vec.len() != dim {
+            continue;
+        }
+        for (acc, &x) in centroid.iter_mut().zip(vec) {
+            *acc += x;
+        }
+        count += 1;
+    }
+    if count < ANISOTROPY_MIN_VECTORS {
+        return None;
+    }
+    let inv = 1.0 / (count as f32);
+    for c in &mut centroid {
+        *c *= inv;
+    }
+    let centroid_norm = dot_product(&centroid, &centroid).sqrt();
+    if !centroid_norm.is_finite() || centroid_norm < ANISOTROPY_CENTROID_NORM_THRESHOLD {
+        return None;
+    }
+    // `dot(target_vec, centroid)` equals the mean raw cosine similarity of
+    // `target_vec` to the entire corpus. Only activate mean-centering when
+    // that corpus-wide baseline genuinely sits in narrow-cone territory
+    // (>= 0.72, well above the raw 0.62 threshold; e.g. ~0.81 on multilingual-e5).
+    let target_mean_raw_cos = dot_product(target_vec, &centroid);
+    if !target_mean_raw_cos.is_finite() || target_mean_raw_cos < 0.72 {
+        return None;
+    }
+    let mut centered_target: Vec<f32> = target_vec
+        .iter()
+        .zip(&centroid)
+        .map(|(&x, &mu)| x - mu)
+        .collect();
+    let target_norm = dot_product(&centered_target, &centered_target).sqrt();
+    if !target_norm.is_finite() || target_norm <= 1e-12 {
+        return None;
+    }
+    for x in &mut centered_target {
+        *x /= target_norm;
+    }
+    Some((centroid, centered_target))
+}
+
 fn find_related_from_source<'a, F, I>(
     conn: &Connection,
     model_id: &str,
@@ -711,6 +901,7 @@ where
         return Ok(Vec::new());
     }
     let siblings = db::dedup_sibling_article_ids(conn, target_id)?;
+    let centering = detect_anisotropic_centering(target_vec, &make_iter);
     let mut per_feed: HashMap<i64, usize> = HashMap::new();
     let mut out = Vec::with_capacity(limit);
     let mut stmt = conn.prepare(
@@ -722,15 +913,30 @@ where
     let mut k_cap = limit.saturating_mul(4).max(32);
     let mut cursor: Option<HeapCandidate> = None;
     let mut total_sorted = 0usize;
+    let dim = target_vec.len();
 
     loop {
-        let (batch, qualifying) = top_k_from_iter(
-            target_vec,
-            make_iter().filter(|(id, _)| *id != target_id && !siblings.contains(id)),
-            RELATED_MIN_SIMILARITY,
-            k_cap,
-            cursor,
-        );
+        let (batch, qualifying) = if let Some((ref centroid, ref centered_target)) = centering {
+            top_k_from_scored_iter(
+                make_iter().filter_map(|(id, vec)| {
+                    if id == target_id || siblings.contains(&id) || vec.len() != dim {
+                        return None;
+                    }
+                    Some((id, centered_cosine(centered_target, centroid, vec)))
+                }),
+                RELATED_CENTERED_MIN_SIMILARITY,
+                k_cap,
+                cursor,
+            )
+        } else {
+            top_k_from_iter(
+                target_vec,
+                make_iter().filter(|(id, _)| *id != target_id && !siblings.contains(id)),
+                RELATED_MIN_SIMILARITY,
+                k_cap,
+                cursor,
+            )
+        };
         total_sorted += batch.len();
         if batch.is_empty() {
             break;
@@ -770,6 +976,14 @@ where
                 continue;
             }
             *seen += 1;
+            let similarity_pct = if centering.is_some() {
+                let norm = ((similarity - RELATED_CENTERED_MIN_SIMILARITY)
+                    / (1.0 - RELATED_CENTERED_MIN_SIMILARITY))
+                    .clamp(0.0, 1.0);
+                ((0.62 + norm * 0.38) * 100.0).round() as u8
+            } else {
+                (similarity.clamp(0.0, 1.0) * 100.0).round() as u8
+            };
             out.push(RelatedArticle {
                 id,
                 feed_id,
@@ -778,7 +992,7 @@ where
                 published_at,
                 is_read,
                 is_starred,
-                similarity_pct: (similarity.clamp(0.0, 1.0) * 100.0).round() as u8,
+                similarity_pct,
             });
         }
 
@@ -1638,6 +1852,106 @@ mod tests {
             Some(LexicalRoute::Like {
                 terms: vec!["端侧推理"],
             })
+        );
+    }
+
+    fn unit_cone_vec(dim: usize, axis: f32, signal_dim: usize, signal: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        v[0] = axis;
+        v[signal_dim] = signal;
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        v
+    }
+
+    #[test]
+    fn related_articles_centers_anisotropic_vectors_to_filter_unrelated_neighbors() {
+        let tmp = TempDb::new("related-anisotropic");
+        let conn = tmp.open();
+        let model = "intfloat/multilingual-e5-small";
+        let dim = 16usize;
+
+        // Seed 20 feeds & 20 articles in an anisotropic narrow cone (centroid norm > 0.85).
+        // Articles 1 and 2 share signal_dim 4 (true neighbors); articles 3..=20 each lie on
+        // distinct orthogonal residual dimensions so raw cosine is > 0.80 while centered cosine is <= 0.
+        let mut ids = Vec::new();
+        for i in 1..=20usize {
+            let feed_id = seed(&conn, &format!("feed-{i}"));
+            let art_id = add_article(
+                &conn,
+                feed_id,
+                &format!("Synthetic Article {i}"),
+                "Synthetic body",
+            );
+            ids.push(art_id);
+            let vec = if i == 1 || i == 2 {
+                unit_cone_vec(dim, 0.90, 4, 0.43)
+            } else {
+                let d = 5 + (i % (dim - 5));
+                unit_cone_vec(dim, 0.90, d, 0.43)
+            };
+            seed_vector(&conn, art_id, model, &vec);
+        }
+
+        let related = related_articles(&conn, model, ids[0], 5).unwrap();
+        assert_eq!(
+            related.len(),
+            1,
+            "anisotropic mean-centering should keep only the true neighbor: {related:?}"
+        );
+        assert_eq!(related[0].id, ids[1]);
+        assert!(related[0].similarity_pct >= 90);
+    }
+
+    #[test]
+    fn vector_search_calibrates_anisotropic_query_threshold() {
+        let tmp = TempDb::new("search-anisotropic");
+        let conn = tmp.open();
+        let model = "intfloat/multilingual-e5-small";
+        let dim = 16usize;
+
+        let mut ids = Vec::new();
+        let mut index = crate::embeddings::FlatVectorIndex::with_capacity(model, dim, 24);
+        for i in 0..24usize {
+            let feed_id = seed(&conn, &format!("sfeed-{i}"));
+            let art_id = add_article(
+                &conn,
+                feed_id,
+                &format!("Synthetic Search Article {i}"),
+                "Synthetic body",
+            );
+            ids.push(art_id);
+            let v = if i == 0 {
+                unit_cone_vec(dim, 0.88, 3, 0.47)
+            } else {
+                let d = 4 + (i % (dim - 4));
+                unit_cone_vec(dim, 0.88, d, 0.47)
+            };
+            seed_vector(&conn, art_id, model, &v);
+            index.upsert(art_id, &v);
+        }
+
+        // Query aligned with article 0 (dim 3) should return article 0 at rank 1 without
+        // returning the entire narrow cone.
+        let focused_query = unit_cone_vec(dim, 0.88, 3, 0.47);
+        let focused_ranks =
+            vector_ranks_from_flat_index(&conn, model, &index, &focused_query, 10, 0.30).unwrap();
+        assert_eq!(focused_ranks.first().map(|(id, _, _)| *id), Some(ids[0]));
+        assert!(
+            focused_ranks.len() <= 3,
+            "focused query should not flood results: {focused_ranks:?}"
+        );
+
+        // Unrelated query aligned only with the shared cone axis (dim 0) + unused dim 2
+        // has raw cosine ~0.78 against all 24 articles, yet calibrated Z-score rejects all.
+        let unrelated_query = unit_cone_vec(dim, 0.88, 2, 0.47);
+        let unrelated_ranks =
+            vector_ranks_from_flat_index(&conn, model, &index, &unrelated_query, 10, 0.30).unwrap();
+        assert!(
+            unrelated_ranks.is_empty(),
+            "unrelated query on narrow-cone index should return empty: {unrelated_ranks:?}"
         );
     }
 }

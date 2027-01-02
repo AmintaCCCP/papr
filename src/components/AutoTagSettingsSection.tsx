@@ -9,6 +9,7 @@ import {
   type AutoTagSourceScope,
   DEFAULT_AUTO_TAG_SETTINGS,
   getAutoTagSettings,
+  retagExistingArticles,
   runAutoTagBackfill,
   saveAutoTagSettings,
 } from "../lib/autoTagTypes";
@@ -38,8 +39,13 @@ export default function AutoTagSettingsSection({
 
   const [saving, setSaving] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
+  const [retagging, setRetagging] = useState(false);
+  const [clearLegacyTags, setClearLegacyTags] = useState(false);
   const [lastReport, setLastReport] = useState<AutoTagBackfillReport | null>(
     null,
+  );
+  const [lastReportKind, setLastReportKind] = useState<"backfill" | "retag">(
+    "backfill",
   );
   const [backfillError, setBackfillError] = useState<string | null>(null);
 
@@ -64,11 +70,12 @@ export default function AutoTagSettingsSection({
   };
 
   const handleBackfill = async () => {
-    if (backfilling) return;
+    if (backfilling || retagging) return;
     setBackfilling(true);
     setBackfillError(null);
     try {
       const report = await runAutoTagBackfill(200);
+      setLastReportKind("backfill");
       setLastReport(report);
       await qc.invalidateQueries({ queryKey: ["auto-tag-settings"] });
       await qc.invalidateQueries({ queryKey: ["tags"] });
@@ -79,6 +86,26 @@ export default function AutoTagSettingsSection({
       onToast(msg);
     } finally {
       setBackfilling(false);
+    }
+  };
+
+  const handleRetag = async () => {
+    if (retagging || backfilling) return;
+    setRetagging(true);
+    setBackfillError(null);
+    try {
+      const report = await retagExistingArticles(500, clearLegacyTags);
+      setLastReportKind("retag");
+      setLastReport(report);
+      await qc.invalidateQueries({ queryKey: ["auto-tag-settings"] });
+      await qc.invalidateQueries({ queryKey: ["tags"] });
+      await qc.invalidateQueries({ queryKey: ["articles"] });
+    } catch (err) {
+      const msg = errorText(err);
+      setBackfillError(msg);
+      onToast(msg);
+    } finally {
+      setRetagging(false);
     }
   };
 
@@ -212,13 +239,42 @@ export default function AutoTagSettingsSection({
               <button
                 type="button"
                 className="s-btn"
-                disabled={backfilling || saving}
+                disabled={backfilling || retagging || saving}
                 aria-busy={backfilling || undefined}
                 onClick={() => void handleBackfill()}
               >
                 {backfilling ? copy.backfillRunning : copy.backfillButton}
               </button>
             </Row>
+
+            <Row
+              label={copy.retagLabel}
+              desc={copy.retagDesc}
+              controlClassName="auto-tag-backfill-control"
+            >
+              <button
+                type="button"
+                className="s-btn"
+                disabled={retagging || backfilling || saving}
+                aria-busy={retagging || undefined}
+                onClick={() => void handleRetag()}
+              >
+                {retagging ? copy.retagRunning : copy.retagButton}
+              </button>
+            </Row>
+
+            <label
+              className="auto-tag-note"
+              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+            >
+              <input
+                type="checkbox"
+                checked={clearLegacyTags}
+                disabled={retagging || backfilling || saving}
+                onChange={(e) => setClearLegacyTags(e.target.checked)}
+              />
+              <span>{copy.retagClearLegacyLabel}</span>
+            </label>
 
             {settings.mode === "hybrid" && (
               <p className="auto-tag-note">{copy.hybridReservedNote}</p>
@@ -231,9 +287,23 @@ export default function AutoTagSettingsSection({
 
         {lastReport && (
           <div className="auto-tag-feedback is-success" role="status">
-            {lastReport.taggedArticles > 0
-              ? copy.backfillSummary(lastReport)
-              : copy.backfillEmpty}
+            {lastReportKind === "retag"
+              ? lastReport.taggedArticles > 0
+                ? copy.retagSummary({
+                    clearedTags: lastReport.clearedTags ?? 0,
+                    processed: lastReport.processed,
+                    taggedArticles: lastReport.taggedArticles,
+                    addedTags: lastReport.addedTags,
+                    l1Hits: lastReport.l1Hits,
+                    l2Hits: lastReport.l2Hits,
+                  })
+                : copy.retagEmpty(
+                    lastReport.clearedTags ?? 0,
+                    lastReport.processed,
+                  )
+              : lastReport.taggedArticles > 0
+                ? copy.backfillSummary(lastReport)
+                : copy.backfillEmpty}
           </div>
         )}
 

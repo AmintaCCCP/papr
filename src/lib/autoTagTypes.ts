@@ -50,6 +50,7 @@ export interface AutoTagBackfillReport {
   l1Hits: number;
   l2Hits: number;
   embeddingUsed: boolean;
+  clearedTags?: number;
 }
 
 export interface ManagedTagItem {
@@ -659,9 +660,51 @@ export async function runAutoTagBackfill(
       l1Hits,
       l2Hits,
       embeddingUsed,
+      clearedTags: 0,
     };
   }
   return invoke<AutoTagBackfillReport>("run_auto_tag_backfill", { limit });
+}
+
+export async function retagExistingArticles(
+  limit = 500,
+  clearLegacyTags = false,
+): Promise<AutoTagBackfillReport> {
+  if (!isTauriRuntime()) {
+    const processed = Math.min(
+      Math.max(previewSnapshot.embeddingTotalEligible, 60),
+      limit,
+    );
+    const clearedTags = clearLegacyTags
+      ? Math.round(processed * 1.8)
+      : Math.round(processed * 0.9);
+    const taggedArticles = Math.max(0, Math.round(processed * 0.38));
+    const embeddingUsed =
+      previewSnapshot.embeddingReady &&
+      previewSnapshot.settings.mode !== "rules_only" &&
+      previewSnapshot.settings.mode !== "off";
+    const l2Hits = embeddingUsed ? Math.round(taggedArticles * 1.2) : 0;
+    const l1Hits = Math.round(taggedArticles * 0.35);
+    const addedTags = l1Hits + l2Hits;
+    previewSnapshot = {
+      ...previewSnapshot,
+      untaggedCount: Math.max(0, processed - taggedArticles),
+    };
+    return {
+      processed,
+      taggedArticles,
+      addedTags,
+      skipped: Math.max(0, processed - taggedArticles),
+      l1Hits,
+      l2Hits,
+      embeddingUsed,
+      clearedTags,
+    };
+  }
+  return invoke<AutoTagBackfillReport>("retag_existing_articles", {
+    limit,
+    clearLegacyTags,
+  });
 }
 
 export async function previewArticleAutoTags(
