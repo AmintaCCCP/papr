@@ -790,6 +790,9 @@ pub struct ArticleSummary {
     /// Native RSS `<comments>` or Atom `<link rel="replies">` discussion URL.
     #[serde(default)]
     pub comments_url: Option<String>,
+    /// Estimated reading time in minutes (mixed CJK/Latin plain-text estimate).
+    #[serde(default)]
+    pub reading_time_mins: Option<i64>,
 }
 
 /// One original article folded into an AI-merged digest, in list order.

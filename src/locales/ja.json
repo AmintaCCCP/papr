@@ -1598,6 +1598,7 @@
       "markAllRead": "現在のリストをすべて既読にする",
       "view": "表示",
       "focusReading": "集中して読む",
+      "findInArticle": "記事内を検索",
       "hideRead": "既読を非表示",
       "toggleTheme": "ダーク / ライトを切り替え",
       "triage": "トリアージ",

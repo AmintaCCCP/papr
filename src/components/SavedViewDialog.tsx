@@ -92,13 +92,22 @@ const SAVED_VIEW_TEMPLATES: readonly SavedViewTemplate[] = [
     query: "type:podcast score:>=85 state:unread",
   },
   {
+    id: "quick-reads",
+    label: {
+      zh: "5 分钟速读",
+      ja: "5分速読",
+      en: "5-Min Quick Reads",
+    },
+    query: "state:unread minutes:<=5 saved:7d..",
+  },
+  {
     id: "translated-longreads",
     label: {
       zh: "已翻译长文",
       ja: "翻訳済み長文",
       en: "Translated Longreads",
     },
-    query: "has:translated has:fulltext saved:30d..",
+    query: "has:translated has:fulltext minutes:>=15 saved:30d..",
   },
 ];
 
@@ -130,6 +139,11 @@ const OPERATOR_CHIP_GROUPS: readonly OperatorChipGroup[] = [
       "has:fulltext",
       "has:translated",
     ],
+  },
+  {
+    id: "reading-time",
+    label: { zh: "阅读时长", ja: "読了時間", en: "Reading Time" },
+    chips: ["minutes:<=5", "minutes:5..15", "minutes:>=15"],
   },
   {
     id: "author-site",

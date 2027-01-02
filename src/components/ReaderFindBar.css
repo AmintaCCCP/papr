@@ -1,0 +1,160 @@
+/* Floating in-article find bar & lossless search highlight styles */
+
+.reader-find-anchor {
+  position: sticky;
+  top: 12px;
+  height: 0;
+  overflow: visible;
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 20px;
+  z-index: 25;
+  pointer-events: none;
+}
+
+.reader-find-bar {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  max-width: min(360px, calc(100% - 16px));
+  padding: 0 6px 0 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  box-shadow: var(--shadow-pop);
+  color: var(--ink);
+}
+
+.reader-find-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.reader-find-input {
+  width: 156px;
+  min-width: 96px;
+  height: 26px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.reader-find-input::placeholder {
+  color: var(--muted);
+}
+
+.reader-find-bar:focus-within {
+  border-color: var(--accent);
+}
+
+.reader-find-input:focus,
+.reader-find-input:focus-visible {
+  outline: none;
+}
+
+.reader-find-count {
+  min-width: 34px;
+  padding: 0 4px;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.reader-find-count.is-empty {
+  opacity: 0.72;
+}
+
+.reader-find-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--hair-strong);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.reader-find-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs, 4px);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.reader-find-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.reader-find-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+.reader-find-btn.is-active:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.reader-find-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.reader-find-btn:disabled:hover {
+  background: transparent;
+  color: var(--muted);
+}
+
+.reader-find-btn:focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* CSS Custom Highlight API paint (lossless, preserves mark[data-hl]) */
+::highlight(papr-find-match) {
+  background-color: var(--hl-yellow-bg);
+  color: inherit;
+}
+
+::highlight(papr-find-current) {
+  background-color: var(--accent);
+  color: var(--on-accent);
+}
+
+/* Reversible DOM fallback when CSS.highlights is unavailable */
+mark[data-reader-find="1"] {
+  background: var(--hl-yellow-bg);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0;
+}
+
+mark[data-reader-find="1"][data-reader-find-current="1"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}

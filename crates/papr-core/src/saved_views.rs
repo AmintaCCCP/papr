@@ -12,6 +12,7 @@
 //!   `COALESCE(a.published_at, a.fetched_at)`
 //! - `triage:` (`must_read`, `worth_reading`, `skippable`, `archived`, `high`, `normal`, `low`, `rescued`, `failed`, `untriaged`)
 //! - `score:` numeric threshold (`>=`, `>`, `<=`, `<`, `=`) supporting 0–10 native scale and 0–100 percentage scale
+//! - `minutes:` estimated reading time in minutes (`<5`, `<=5`, `>15`, `>=15`, `=10`, `5..15`, `..5`, `15..`)
 //! - `type:` (`rss`, `youtube`, `podcast`, `newsletter`, `social`, `web`, `local`, plus exact `SourceType` values)
 //! - `author:` case-insensitive substring match against `articles.author`
 //! - `site:` / `domain:` host-boundary match against `articles.url` and `feeds.site_url`
@@ -104,6 +105,13 @@ impl PartialEq for ScoreFilter {
 
 impl Eq for ScoreFilter {}
 
+/// Reading-time filter for `minutes:`, comparing against `articles.reading_time_mins`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinutesFilter {
+    Compare { op: ScoreOp, mins: i64 },
+    Range { min: Option<i64>, max: Option<i64> },
+}
+
 /// Supported `type:` values (semantic categories + exact `SourceType` values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeFilter {
@@ -153,6 +161,7 @@ pub enum FilterPredicate {
     Saved(SavedRange),
     Triage(TriageFilter),
     Score(ScoreFilter),
+    Minutes(MinutesFilter),
     Type(TypeFilter),
     Author(String),
     Site(String),
@@ -497,6 +506,28 @@ fn compile_predicate(pred: &FilterPredicate) -> (String, Vec<Value>) {
             ),
             vec![Value::Real(score.threshold_10)],
         ),
+        FilterPredicate::Minutes(minutes) => match minutes {
+            MinutesFilter::Compare { op, mins } => (
+                format!(
+                    "(a.reading_time_mins IS NOT NULL AND a.reading_time_mins {} ?)",
+                    op.as_sql()
+                ),
+                vec![Value::Integer(*mins)],
+            ),
+            MinutesFilter::Range { min, max } => {
+                let mut parts = vec!["a.reading_time_mins IS NOT NULL".to_string()];
+                let mut binds = Vec::new();
+                if let Some(lo) = min {
+                    parts.push("a.reading_time_mins >= ?".into());
+                    binds.push(Value::Integer(*lo));
+                }
+                if let Some(hi) = max {
+                    parts.push("a.reading_time_mins <= ?".into());
+                    binds.push(Value::Integer(*hi));
+                }
+                (format!("({})", parts.join(" AND ")), binds)
+            }
+        },
         FilterPredicate::Type(tf) => match tf {
             TypeFilter::Social => (
                 "f.source_type IN (?, ?, ?, ?, ?, ?)".into(),
@@ -628,7 +659,7 @@ fn split_operator(token: &str) -> Option<(bool, &str, String)> {
     Some((negated, key, val.to_string()))
 }
 
-const SUPPORTED_OPERATORS_HINT: &str = "Supported operators: state:, tag:, feed:, folder:, has:, saved:, triage:, score:, type:, author:, site:/domain:";
+const SUPPORTED_OPERATORS_HINT: &str = "Supported operators: state:, tag:, feed:, folder:, has:, saved:, triage:, score:, minutes:, type:, author:, site:/domain:";
 
 fn operator_suggestion(key: &str) -> Option<String> {
     match key.to_ascii_lowercase().as_str() {
@@ -649,6 +680,10 @@ fn operator_suggestion(key: &str) -> Option<String> {
         ),
         "score" => Some(
             "Use score:>=80, score:>7.5, score:<=40, or score:=90 (supports 0-10 or 0-100 scale)"
+                .into(),
+        ),
+        "minutes" => Some(
+            "Use minutes:<=5, minutes:5..15, minutes:>=15, minutes:<5, minutes:=10, or -minutes:<5"
                 .into(),
         ),
         "type" => Some(
@@ -715,6 +750,7 @@ fn parse_operator(key: &str, value: &str, raw: &str) -> Result<FilterPredicate, 
             }),
         },
         "score" => parse_score_filter(value, raw).map(FilterPredicate::Score),
+        "minutes" => parse_minutes_filter(value, raw).map(FilterPredicate::Minutes),
         "type" => parse_type_filter(value, raw).map(FilterPredicate::Type),
         "author" => {
             let trimmed = value.trim();
@@ -766,6 +802,76 @@ fn parse_score_filter(value: &str, raw: &str) -> Result<ScoreFilter, ParseError>
     }
     let threshold_10 = if parsed > 10.0 { parsed / 10.0 } else { parsed };
     Ok(ScoreFilter { op, threshold_10 })
+}
+
+fn parse_minutes_value(num_str: &str, raw: &str) -> Result<i64, ParseError> {
+    let trimmed = num_str.trim();
+    let parsed: i64 = trimmed.parse().map_err(|_| ParseError {
+        message: format!("Invalid minutes value '{num_str}'"),
+        invalid_token: raw.to_string(),
+        suggestion: operator_suggestion("minutes"),
+    })?;
+    if !(0..=10_000).contains(&parsed) {
+        return Err(ParseError {
+            message: format!("Minutes '{num_str}' must be between 0 and 10000"),
+            invalid_token: raw.to_string(),
+            suggestion: operator_suggestion("minutes"),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_minutes_filter(value: &str, raw: &str) -> Result<MinutesFilter, ParseError> {
+    let trimmed = value.trim();
+    if let Some((left, right)) = trimmed.split_once("..") {
+        let left_t = left.trim();
+        let right_t = right.trim();
+        if left_t.is_empty() && right_t.is_empty() {
+            return Err(ParseError {
+                message: "Empty minutes range '..'".into(),
+                invalid_token: raw.to_string(),
+                suggestion: operator_suggestion("minutes"),
+            });
+        }
+        let min = if left_t.is_empty() {
+            None
+        } else {
+            Some(parse_minutes_value(left_t, raw)?)
+        };
+        let max = if right_t.is_empty() {
+            None
+        } else {
+            Some(parse_minutes_value(right_t, raw)?)
+        };
+        if let (Some(lo), Some(hi)) = (min, max) {
+            if lo > hi {
+                return Err(ParseError {
+                    message: format!(
+                        "Invalid minutes range '{value}': minimum cannot exceed maximum"
+                    ),
+                    invalid_token: raw.to_string(),
+                    suggestion: Some("Example: minutes:5..15".into()),
+                });
+            }
+        }
+        return Ok(MinutesFilter::Range { min, max });
+    }
+
+    let (op, num_str) = if let Some(rest) = trimmed.strip_prefix(">=") {
+        (ScoreOp::Gte, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("<=") {
+        (ScoreOp::Lte, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('>') {
+        (ScoreOp::Gt, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('<') {
+        (ScoreOp::Lt, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('=') {
+        (ScoreOp::Eq, rest)
+    } else {
+        (ScoreOp::Eq, trimmed)
+    };
+    let mins = parse_minutes_value(num_str, raw)?;
+    Ok(MinutesFilter::Compare { op, mins })
 }
 
 fn parse_type_filter(value: &str, raw: &str) -> Result<TypeFilter, ParseError> {
@@ -1621,5 +1727,82 @@ mod tests {
             preview_query(&conn, "triage:failed").unwrap().total_count,
             1
         );
+    }
+
+    #[test]
+    fn parse_and_execute_minutes_filter() {
+        // Parse comparisons, closed/half-open ranges, and negation.
+        let p = parse_query("minutes:<5 minutes:<=10 minutes:>15 minutes:>=20 minutes:=12 minutes:5..15 -minutes:<3").unwrap();
+        assert_eq!(p.terms.len(), 7);
+        assert_eq!(
+            p.terms[0],
+            StructuredTerm {
+                negated: false,
+                predicate: FilterPredicate::Minutes(MinutesFilter::Compare {
+                    op: ScoreOp::Lt,
+                    mins: 5,
+                }),
+            }
+        );
+        assert_eq!(
+            p.terms[5],
+            StructuredTerm {
+                negated: false,
+                predicate: FilterPredicate::Minutes(MinutesFilter::Range {
+                    min: Some(5),
+                    max: Some(15),
+                }),
+            }
+        );
+        assert_eq!(
+            p.terms[6],
+            StructuredTerm {
+                negated: true,
+                predicate: FilterPredicate::Minutes(MinutesFilter::Compare {
+                    op: ScoreOp::Lt,
+                    mins: 3,
+                }),
+            }
+        );
+
+        // Validation errors.
+        assert!(parse_query("minutes:").is_err());
+        assert!(parse_query("minutes:abc").is_err());
+        assert!(parse_query("minutes:..").is_err());
+        assert!(parse_query("minutes:15..5").is_err());
+        assert!(parse_query("minutes:-5").is_err());
+
+        // Live SQLite execution including NULL handling & negation.
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO feeds(id, feed_url, title) VALUES (1, 'https://example.com/rss', 'Feed')",
+            [],
+        )
+        .unwrap();
+        for (guid, mins) in [
+            ("a1", Some(3_i64)),
+            ("a2", Some(5_i64)),
+            ("a3", Some(10_i64)),
+            ("a4", Some(20_i64)),
+            ("a5", None),
+        ] {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, reading_time_mins) VALUES (1, ?1, ?1, ?2)",
+                rusqlite::params![guid, mins],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(preview_query(&conn, "minutes:<5").unwrap().total_count, 1);
+        assert_eq!(preview_query(&conn, "minutes:<=5").unwrap().total_count, 2);
+        assert_eq!(preview_query(&conn, "minutes:>15").unwrap().total_count, 1);
+        assert_eq!(preview_query(&conn, "minutes:>=15").unwrap().total_count, 1);
+        assert_eq!(preview_query(&conn, "minutes:=10").unwrap().total_count, 1);
+        assert_eq!(
+            preview_query(&conn, "minutes:5..15").unwrap().total_count,
+            2
+        );
+        // Negation excludes only rows matching minutes:<5 (a1), keeping a2, a3, a4, and NULL a5.
+        assert_eq!(preview_query(&conn, "-minutes:<5").unwrap().total_count, 4);
     }
 }

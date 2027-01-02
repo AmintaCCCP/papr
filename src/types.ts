@@ -624,6 +624,8 @@ export interface ArticleSummary {
   durationSecs?: number | null;
   /** Native RSS `<comments>` or Atom `<link rel="replies">` discussion URL. */
   commentsUrl?: string | null;
+  /** Estimated reading time in minutes (mixed CJK/Latin plain-text estimate). */
+  readingTimeMins?: number | null;
 }
 
 /** One original article merged into an AI-deduplicated digest (mirrors
