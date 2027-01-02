@@ -1,0 +1,184 @@
+.briefing-profile-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.briefing-profile-trigger {
+  height: 28px;
+  gap: 5px;
+  padding: 0 9px;
+  max-width: 148px;
+}
+
+.briefing-profile-trigger.has-custom {
+  border-color: var(--accent);
+}
+
+.briefing-profile-trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.briefing-profile-focus-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.briefing-profile-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 312px;
+  padding: 12px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.briefing-profile-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.briefing-profile-popover-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.briefing-profile-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.briefing-profile-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.briefing-profile-option:hover {
+  background: var(--hover);
+}
+
+.briefing-profile-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.briefing-profile-option.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.briefing-profile-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
+.briefing-profile-option-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.briefing-profile-option.active .briefing-profile-option-name,
+.briefing-profile-option-check {
+  color: var(--accent);
+}
+
+.briefing-profile-option-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.briefing-profile-focus-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+
+.briefing-profile-focus-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.briefing-profile-focus-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.briefing-profile-focus-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.briefing-profile-focus-input-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.briefing-profile-focus-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  font-size: 12px;
+}
+
+.briefing-profile-focus-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.briefing-profile-focus-clear:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.briefing-profile-focus-clear:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

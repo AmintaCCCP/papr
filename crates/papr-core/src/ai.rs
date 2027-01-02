@@ -1961,6 +1961,65 @@ impl Default for SamplingConfig {
     }
 }
 
+/// Maximum number of Unicode scalar values allowed in a user-supplied custom
+/// focus instruction for an AI briefing.
+pub const MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS: usize = 200;
+
+/// Sanitize a user-supplied briefing focus instruction by stripping control
+/// characters, collapsing runs of whitespace into single spaces, and clamping
+/// to [`MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS`]. Returns `None` when empty.
+pub fn sanitize_focus_instruction(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let mut cleaned = String::with_capacity(text.len().min(MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS));
+    let mut prev_space = true;
+    let mut char_count = 0usize;
+    for ch in text.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') && !prev_space {
+                if char_count >= MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS {
+                    break;
+                }
+                cleaned.push(' ');
+                prev_space = true;
+                char_count += 1;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                if char_count >= MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS {
+                    break;
+                }
+                cleaned.push(' ');
+                prev_space = true;
+                char_count += 1;
+            }
+            continue;
+        }
+        if char_count >= MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS {
+            break;
+        }
+        cleaned.push(ch);
+        prev_space = false;
+        char_count += 1;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Per-schedule profile and custom focus override stored inside
+/// [`BriefingEngineConfig::schedule_overrides`] keyed by schedule ID string.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BriefingScheduleOverride {
+    pub profile: Option<ProcessingProfile>,
+    pub focus_instruction: Option<String>,
+}
+
 /// Unified, backward-compatible configuration for the briefing engine.
 /// Stored optionally in `settings` (`"briefing_engine_config"` JSON); every
 /// field carries `#[serde(default)]` so missing or partial payloads deserialize
@@ -1969,10 +2028,14 @@ impl Default for SamplingConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct BriefingEngineConfig {
     pub default_profile: ProcessingProfile,
+    /// Optional default single-line focus instruction persisted for manual runs.
+    pub default_focus_instruction: Option<String>,
     /// Optional explicit folder-name -> profile bindings (matched case-insensitively).
     pub folder_profiles: std::collections::HashMap<String, ProcessingProfile>,
     /// Optional explicit feed-id or feed-title -> profile bindings.
     pub feed_profiles: std::collections::HashMap<String, ProcessingProfile>,
+    /// Optional per-schedule overrides keyed by schedule ID string.
+    pub schedule_overrides: std::collections::HashMap<String, BriefingScheduleOverride>,
     /// Automatically infer a profile from folder/feed names and article signals
     /// when no explicit binding or non-default global profile is set.
     pub auto_detect_profile: bool,
@@ -1985,8 +2048,10 @@ impl Default for BriefingEngineConfig {
     fn default() -> Self {
         Self {
             default_profile: ProcessingProfile::Default,
+            default_focus_instruction: None,
             folder_profiles: std::collections::HashMap::new(),
             feed_profiles: std::collections::HashMap::new(),
+            schedule_overrides: std::collections::HashMap::new(),
             auto_detect_profile: true,
             quota: BriefingQuotaConfig::default(),
             history: HistorySearchConfig::default(),
@@ -6315,6 +6380,51 @@ Trailing note: {}"#;
         assert_eq!(
             super::extract_balanced_json_spans("[foo} {\"ok\":1} {bar] [2,3]"),
             vec!["{\"ok\":1}", "[2,3]"]
+        );
+    }
+
+    #[test]
+    fn briefing_engine_config_backward_compat_and_schedule_overrides() {
+        let legacy_json = r#"{"defaultProfile":"tech_deep_dive","autoDetectProfile":false}"#;
+        let parsed: super::BriefingEngineConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            parsed.default_profile,
+            super::ProcessingProfile::TechDeepDive
+        );
+        assert_eq!(parsed.default_focus_instruction, None);
+        assert!(parsed.schedule_overrides.is_empty());
+        assert!(!parsed.auto_detect_profile);
+
+        let with_overrides = r#"{
+            "defaultProfile": "news_flash",
+            "defaultFocusInstruction": "Focus on Rust releases",
+            "scheduleOverrides": {
+                "42": { "profile": "finance_brief", "focusInstruction": "Earnings & rates" }
+            }
+        }"#;
+        let parsed2: super::BriefingEngineConfig = serde_json::from_str(with_overrides).unwrap();
+        assert_eq!(
+            parsed2.default_focus_instruction.as_deref(),
+            Some("Focus on Rust releases")
+        );
+        let sched = parsed2.schedule_overrides.get("42").unwrap();
+        assert_eq!(sched.profile, Some(super::ProcessingProfile::FinanceBrief));
+        assert_eq!(sched.focus_instruction.as_deref(), Some("Earnings & rates"));
+    }
+
+    #[test]
+    fn sanitize_focus_instruction_strips_controls_and_clamps() {
+        assert_eq!(super::sanitize_focus_instruction(None), None);
+        assert_eq!(super::sanitize_focus_instruction(Some("  \n\t\x00 ")), None);
+        assert_eq!(
+            super::sanitize_focus_instruction(Some("  Focus\x07 on\nAI\t\tinfra  ")),
+            Some("Focus on AI infra".to_string())
+        );
+        let long = "a".repeat(250);
+        let clamped = super::sanitize_focus_instruction(Some(&long)).unwrap();
+        assert_eq!(
+            clamped.chars().count(),
+            super::MAX_BRIEFING_FOCUS_INSTRUCTION_CHARS
         );
     }
 }

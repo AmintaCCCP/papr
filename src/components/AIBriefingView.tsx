@@ -16,9 +16,18 @@ import {
   getBriefingActionsCopy,
 } from "../lib/briefingActions";
 import {
+  type BriefingEngineConfig,
+  type BriefingProfileId,
+  defaultBriefingEngineConfig,
+  normalizeProfileId,
+  sanitizeFocusInstruction,
+} from "../lib/briefingProfiles";
+import { getBriefingProfilesCopy } from "../lib/briefingProfilesI18n";
+import {
   BRIEFING_DAY_OPTIONS,
   resolveBriefingScope,
 } from "../lib/briefingScope";
+import { parseBriefingSections } from "../lib/briefingSectionFold";
 import {
   type BriefingCitationRef,
   extractBriefingCitations,
@@ -49,6 +58,7 @@ import { useUi } from "../store";
 import { reportError, toast, useToasts, withUndo } from "../toast";
 import type { AiBriefing, BriefingRun } from "../types";
 import "../briefingUi.css";
+import { BriefingProfilePopover } from "./BriefingProfilePopover";
 import BriefingScheduleModal from "./BriefingScheduleModal";
 import { computeNextRunLabel } from "./BriefingSchedulesPanel";
 import { BriefingScopeOptions } from "./BriefingScopeOptions";
@@ -145,6 +155,7 @@ export default function AIBriefingView() {
   const { t, i18n } = useTranslation();
   const actionsCopy = getBriefingActionsCopy(i18n.language);
   const previewCopy = getBriefingSourcePreviewCopy(i18n.language);
+  const profilesCopy = getBriefingProfilesCopy(i18n.language);
   const qc = useQueryClient();
   const { refreshAfterBulk } = useArticleActions();
   const askAiAboutBriefing = useUi((s) => s.askAiAboutBriefing);
@@ -186,6 +197,58 @@ export default function AIBriefingView() {
     queryKey: ["setting", "briefing_resurface_highlights"],
     queryFn: () => api.getSetting("briefing_resurface_highlights"),
   });
+  const engineConfigQuery = useQuery({
+    queryKey: ["briefing-engine-config"],
+    queryFn: async () => {
+      try {
+        return await api.briefingGetEngineConfig();
+      } catch {
+        return defaultBriefingEngineConfig();
+      }
+    },
+  });
+  const [selectedProfile, setSelectedProfile] =
+    useState<BriefingProfileId>("default");
+  const [focusInstruction, setFocusInstruction] = useState("");
+  const profileHydratedRef = useRef(false);
+  const profileSaveSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!engineConfigQuery.data || profileHydratedRef.current) return;
+    profileHydratedRef.current = true;
+    setSelectedProfile(
+      normalizeProfileId(engineConfigQuery.data.defaultProfile),
+    );
+    setFocusInstruction(engineConfigQuery.data.defaultFocusInstruction ?? "");
+  }, [engineConfigQuery.data]);
+
+  const persistProfileConfig = useCallback(
+    (nextProfile: BriefingProfileId, nextFocus: string) => {
+      profileHydratedRef.current = true;
+      const base =
+        qc.getQueryData<BriefingEngineConfig>(["briefing-engine-config"]) ??
+        defaultBriefingEngineConfig();
+      const cleanedFocus = sanitizeFocusInstruction(nextFocus);
+      const nextConfig = {
+        ...base,
+        defaultProfile: nextProfile,
+        defaultFocusInstruction: cleanedFocus || null,
+      };
+      const seq = ++profileSaveSeqRef.current;
+      qc.setQueryData(["briefing-engine-config"], nextConfig);
+      api
+        .briefingSaveEngineConfig(nextConfig)
+        .then((saved) => {
+          if (seq === profileSaveSeqRef.current) {
+            qc.setQueryData(["briefing-engine-config"], saved);
+          }
+        })
+        .catch(() => {
+          // Keep local selection responsive if backend persistence fails.
+        });
+    },
+    [qc],
+  );
   const resurfaceEnabled =
     resurfaceSetting.data !== "false" && resurfaceSetting.data !== "0";
 
@@ -478,6 +541,7 @@ export default function AIBriefingView() {
     );
 
     try {
+      const cleanedFocus = sanitizeFocusInstruction(focusInstruction);
       const saved = await api.aiGenerateBriefing(
         {
           runId,
@@ -487,6 +551,8 @@ export default function AIBriefingView() {
           unreadOnly: scope.unreadOnly,
           starredOnly: scope.starredOnly,
           scopeLabel: scope.scopeLabel,
+          profile: selectedProfile === "default" ? null : selectedProfile,
+          focusInstruction: cleanedFocus || null,
         },
         (ev) => {
           if (runIdRef.current !== runId) return;
@@ -583,6 +649,66 @@ export default function AIBriefingView() {
   );
   const proseHtml = useMemo(() => ({ __html: renderedHtml }), [renderedHtml]);
 
+  const parsedSections = useMemo(
+    () => parseBriefingSections(displayMarkdown),
+    [displayMarkdown],
+  );
+  const canFoldSections = !streaming && parsedSections.sections.length >= 2;
+  const renderedLeadHtml = useMemo(
+    () =>
+      canFoldSections && parsedSections.leadMarkdown
+        ? renderMarkdown(parsedSections.leadMarkdown)
+        : "",
+    [canFoldSections, parsedSections.leadMarkdown],
+  );
+  const renderedSectionItems = useMemo(
+    () =>
+      canFoldSections
+        ? parsedSections.sections.map((sec) => ({
+            ...sec,
+            bodyHtml: sec.bodyMarkdown ? renderMarkdown(sec.bodyMarkdown) : "",
+          }))
+        : [],
+    [canFoldSections, parsedSections.sections],
+  );
+  const [collapsedSectionIds, setCollapsedSectionIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const activeBriefingKey = activeBriefing?.id ?? null;
+
+  // Reset collapsed state when switching briefings or starting a new stream.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset fold state on briefing switch or stream start
+  useEffect(() => {
+    setCollapsedSectionIds(new Set());
+  }, [activeBriefingKey, streaming]);
+
+  const allSectionsCollapsed =
+    canFoldSections &&
+    renderedSectionItems.length > 0 &&
+    renderedSectionItems.every((sec) => collapsedSectionIds.has(sec.id));
+
+  const toggleSectionFold = useCallback((sectionId: string) => {
+    setCollapsedSectionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sectionId)) {
+        next.delete(sectionId);
+      } else {
+        next.add(sectionId);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleAllSectionsFold = useCallback(() => {
+    if (allSectionsCollapsed) {
+      setCollapsedSectionIds(new Set());
+    } else {
+      setCollapsedSectionIds(
+        new Set(renderedSectionItems.map((sec) => sec.id)),
+      );
+    }
+  }, [allSectionsCollapsed, renderedSectionItems]);
+
   const briefingBodyVersion = activeBriefing
     ? `briefing:${activeBriefing.id}:${activeBriefing.content.length}`
     : "";
@@ -594,11 +720,11 @@ export default function AIBriefingView() {
       playerTrack.bodyVersion === briefingBodyVersion,
   );
 
-  // Rebuild cached sentence spans whenever the rendered briefing HTML changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: renderedHtml triggers re-extraction when briefing content changes
+  // Rebuild cached sentence spans whenever the rendered briefing HTML or fold state changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: renderedHtml and collapsedSectionIds trigger re-extraction when visible briefing DOM changes
   useEffect(() => {
     ttsSpansRef.current = [];
-  }, [renderedHtml]);
+  }, [renderedHtml, collapsedSectionIds]);
 
   // Highlight active TTS sentence in `.briefing-prose` using CSS Custom Highlight API.
   useEffect(() => {
@@ -810,6 +936,16 @@ export default function AIBriefingView() {
               t={t}
             />
           </select>
+
+          <BriefingProfilePopover
+            profile={selectedProfile}
+            focusInstruction={focusInstruction}
+            locale={i18n.language}
+            disabled={streaming}
+            onProfileChange={setSelectedProfile}
+            onFocusInstructionChange={setFocusInstruction}
+            onCommit={persistProfileConfig}
+          />
 
           <button
             type="button"
@@ -1204,6 +1340,25 @@ export default function AIBriefingView() {
                       </button>
                     </div>
                     <div className="briefing-article-utility-actions">
+                      {canFoldSections && (
+                        <button
+                          type="button"
+                          className="s-btn"
+                          onClick={toggleAllSectionsFold}
+                        >
+                          <Icon
+                            name={
+                              allSectionsCollapsed
+                                ? "chevron-down"
+                                : "chevron-right"
+                            }
+                            size={13}
+                          />
+                          {allSectionsCollapsed
+                            ? profilesCopy.expandAll
+                            : profilesCopy.collapseAll}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="s-btn"
@@ -1303,17 +1458,97 @@ export default function AIBriefingView() {
                     <span className="ai-dot" />
                   </div>
                 )}
-                {renderedHtml && (
-                  // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-                  // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
-                  <div
-                    ref={proseRef}
-                    className="ai-prose briefing-prose"
-                    onClick={handleProseClick}
-                    // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-                    dangerouslySetInnerHTML={proseHtml}
-                  />
-                )}
+                {renderedHtml &&
+                  (canFoldSections ? (
+                    // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved for delegated citation links and TTS click-to-jump
+                    // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved for delegated citation links and TTS click-to-jump
+                    <div
+                      ref={proseRef}
+                      className="ai-prose briefing-prose briefing-prose-folded"
+                      onClick={handleProseClick}
+                    >
+                      {renderedLeadHtml && (
+                        <div
+                          className="briefing-lead-block"
+                          // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                          dangerouslySetInnerHTML={{ __html: renderedLeadHtml }}
+                        />
+                      )}
+                      <div className="briefing-sections">
+                        {renderedSectionItems.map((sec) => {
+                          const isCollapsed = collapsedSectionIds.has(sec.id);
+                          return (
+                            <section
+                              key={sec.id}
+                              className={`briefing-section-card${isCollapsed ? " is-collapsed" : ""}`}
+                            >
+                              <button
+                                type="button"
+                                className="briefing-section-toggle"
+                                aria-expanded={!isCollapsed}
+                                aria-label={
+                                  isCollapsed
+                                    ? profilesCopy.sectionToggleExpand(
+                                        sec.title,
+                                      )
+                                    : profilesCopy.sectionToggleCollapse(
+                                        sec.title,
+                                      )
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleSectionFold(sec.id);
+                                }}
+                              >
+                                <span
+                                  className="briefing-section-chevron"
+                                  aria-hidden="true"
+                                >
+                                  <Icon
+                                    name={
+                                      isCollapsed
+                                        ? "chevron-right"
+                                        : "chevron-down"
+                                    }
+                                    size={14}
+                                  />
+                                </span>
+                                <span className="briefing-section-head-text">
+                                  <span className="briefing-section-title">
+                                    {sec.title}
+                                  </span>
+                                  {isCollapsed && sec.previewText && (
+                                    <span className="briefing-section-preview">
+                                      {sec.previewText}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                              {!isCollapsed && sec.bodyHtml && (
+                                <div
+                                  className="briefing-section-body"
+                                  // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                                  dangerouslySetInnerHTML={{
+                                    __html: sec.bodyHtml,
+                                  }}
+                                />
+                              )}
+                            </section>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+                    // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+                    <div
+                      ref={proseRef}
+                      className="ai-prose briefing-prose"
+                      onClick={handleProseClick}
+                      // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                      dangerouslySetInnerHTML={proseHtml}
+                    />
+                  ))}
               </article>
             )}
           </div>

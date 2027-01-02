@@ -126,6 +126,18 @@
       pairOpenBtn: "输入 Token",
       offlineBanner: "无法连接电脑端 Papr（可能已休眠或停止服务）",
       reconnectingBanner: "正在重新连接电脑端…",
+      savedViews: "智能视图",
+      topics: "专题",
+      tags: "标签",
+      offlineCachedBadge: "离线可读",
+      offlineCachedOnly: "仅看离线缓存",
+      offlineCachedView: "离线缓存",
+      offlineListBanner: "当前离线，仅显示已缓存文章",
+      offlineReaderBanner: "离线阅读 · 显示本地缓存正文",
+      offlineUncachedTitle: "该文章尚未离线缓存",
+      offlineUncachedDesc:
+        "当前无法连接电脑端，且该文章未缓存在本地。你可以返回查看已缓存的离线文章。",
+      offlineBackToCached: "返回已缓存列表",
       retry: "重试",
       retrying: "重试中…",
       listLoadErrorTitle: "无法加载文章列表",
@@ -329,6 +341,18 @@
       pairOpenBtn: "Enter token",
       offlineBanner: "Desktop host unreachable — Papr may be asleep or stopped",
       reconnectingBanner: "Reconnecting to desktop…",
+      savedViews: "Smart Views",
+      topics: "Topics",
+      tags: "Tags",
+      offlineCachedBadge: "Offline ready",
+      offlineCachedOnly: "Cached only",
+      offlineCachedView: "Offline Cache",
+      offlineListBanner: "Offline — showing cached articles",
+      offlineReaderBanner: "Offline reading · local cached copy",
+      offlineUncachedTitle: "Article not cached offline",
+      offlineUncachedDesc:
+        "Desktop host is unreachable and this article is not cached locally yet. Return to browse cached articles.",
+      offlineBackToCached: "Back to cached list",
       retry: "Retry",
       retrying: "Retrying…",
       listLoadErrorTitle: "Couldn't load articles",
@@ -543,6 +567,18 @@
       offlineBanner:
         "PC 版 Papr に接続できません（スリープ中または停止中の可能性があります）",
       reconnectingBanner: "PC に再接続中…",
+      savedViews: "スマートビュー",
+      topics: "トピック",
+      tags: "タグ",
+      offlineCachedBadge: "オフライン可",
+      offlineCachedOnly: "キャッシュのみ",
+      offlineCachedView: "オフラインキャッシュ",
+      offlineListBanner: "オフライン中：キャッシュ済み記事のみ表示",
+      offlineReaderBanner: "オフライン閲覧 · ローカルキャッシュ表示中",
+      offlineUncachedTitle: "この記事はオフライン未キャッシュです",
+      offlineUncachedDesc:
+        "PC 版に接続できず、この記事はまだキャッシュされていません。キャッシュ済み記事一覧に戻れます。",
+      offlineBackToCached: "キャッシュ一覧へ戻る",
       retry: "再試行",
       retrying: "再試行中…",
       listLoadErrorTitle: "記事一覧を読み込めませんでした",
@@ -744,6 +780,12 @@
     lastArticleId: null,
     folders: [],
     feeds: [],
+    savedViews: [],
+    tags: [],
+    topics: [],
+    cachedArticleIds: new Set(),
+    offlineFallbackActive: false,
+    readingOfflineCopy: false,
     collapsedFolders: loadCollapsedFolders(),
     counts: { unread: 0, starred: 0, readLater: 0, aiDedup: 0, highlights: 0 },
     integrations: null,
@@ -1116,18 +1158,46 @@
     ];
     const isOffline = state.connection === "offline";
     const isReconnecting = state.connection === "reconnecting";
-    const visible = isOffline || isReconnecting;
-    const text = isReconnecting
-      ? tr("reconnectingBanner")
-      : tr("offlineBanner");
+    const visible =
+      isOffline ||
+      isReconnecting ||
+      state.offlineFallbackActive ||
+      state.readingOfflineCopy;
     const btnLabel = isReconnecting ? tr("retrying") : tr("retry");
     for (const id of ids) {
       const el = $(id);
       if (!el) continue;
+      let text = isReconnecting
+        ? tr("reconnectingBanner")
+        : tr("offlineBanner");
+      if (id === "list-connection-banner" && !isReconnecting) {
+        if (
+          state.offlineFallbackActive ||
+          state.query.kind === "offlineCache"
+        ) {
+          text = tr("offlineListBanner");
+        }
+      } else if (
+        id === "reader-connection-banner" &&
+        !isReconnecting &&
+        state.readingOfflineCopy
+      ) {
+        text = tr("offlineReaderBanner");
+      }
       el.classList.toggle("hidden", !visible);
       el.classList.toggle("is-reconnecting", isReconnecting);
       const textEl = el.querySelector(".connection-text");
       if (textEl) textEl.textContent = text;
+      const cachedBtn = el.querySelector("#list-offline-cached-btn");
+      if (cachedBtn) {
+        const showCachedBtn =
+          visible &&
+          !isReconnecting &&
+          state.cachedArticleIds.size > 0 &&
+          state.query.kind !== "offlineCache";
+        cachedBtn.classList.toggle("hidden", !showCachedBtn);
+        setTextIfChanged(cachedBtn, tr("offlineCachedOnly"));
+      }
       const btnEl = el.querySelector(".connection-retry-btn");
       if (btnEl) {
         btnEl.textContent = btnLabel;
@@ -1884,6 +1954,21 @@
       const f = state.feeds.find((x) => x.id === q.value);
       return f ? f.title : tr("feeds");
     }
+    if (q.kind === "savedView") {
+      const sv = state.savedViews.find((x) => x.id === q.value);
+      return sv ? sv.name : tr("savedViews");
+    }
+    if (q.kind === "topic") {
+      const tp = state.topics.find((x) => x.id === q.value);
+      return tp ? tp.name : tr("topics");
+    }
+    if (q.kind === "tag") {
+      const tg = state.tags.find((x) => x.id === q.value);
+      return tg ? `#${tg.name}` : tr("tags");
+    }
+    if (q.kind === "offlineCache") {
+      return tr("offlineCachedView");
+    }
     return "Papr";
   }
 
@@ -2059,9 +2144,42 @@
     if (nav) return `nav:${nav}`;
     const kind = el.getAttribute("data-kind");
     const val = el.getAttribute("data-value");
-    if (kind === "feed" && val != null) return `feed:${val}`;
+    if (
+      (kind === "feed" ||
+        kind === "savedView" ||
+        kind === "topic" ||
+        kind === "tag") &&
+      val != null
+    ) {
+      return `${kind}:${val}`;
+    }
     if (kind) return `smart:${kind}`;
     return null;
+  }
+
+  function createColoredNavButton(kind, value, color) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "nav-item";
+    btn.setAttribute("data-kind", kind);
+    btn.setAttribute("data-value", String(value));
+    const main = document.createElement("span");
+    main.className = "nav-item-main";
+    if (color) {
+      const dot = document.createElement("span");
+      dot.className = "nav-color-dot";
+      dot.style.background = color;
+      dot.setAttribute("aria-hidden", "true");
+      main.appendChild(dot);
+    }
+    const labelEl = document.createElement("span");
+    labelEl.className = "nav-item-label";
+    main.appendChild(labelEl);
+    const countEl = document.createElement("span");
+    countEl.className = "nav-count";
+    btn.appendChild(main);
+    btn.appendChild(countEl);
+    return btn;
   }
 
   function renderDrawer() {
@@ -2117,6 +2235,132 @@
     }
     patchNavButton(briefingBtn, tr("briefing"), "", state.briefingOpen);
     desired.push(briefingBtn);
+
+    if (
+      state.connection === "offline" ||
+      state.offlineFallbackActive ||
+      state.query.kind === "offlineCache"
+    ) {
+      const key = "smart:offlineCache";
+      let offlineBtn = existing.get(key);
+      if (!offlineBtn) offlineBtn = createNavButton("offlineCache", null, "");
+      patchNavButton(
+        offlineBtn,
+        tr("offlineCachedView"),
+        state.cachedArticleIds.size || "",
+        isAct("offlineCache"),
+      );
+      desired.push(offlineBtn);
+    }
+
+    if (state.savedViews.length > 0) {
+      let titleEl = existing.get("section:savedViews");
+      if (!titleEl) {
+        titleEl = document.createElement("div");
+        titleEl.className = "nav-section-title";
+        titleEl.setAttribute("data-section", "savedViews");
+      }
+      setTextIfChanged(titleEl, tr("savedViews"));
+      desired.push(titleEl);
+
+      for (const sv of state.savedViews) {
+        const key = `savedView:${sv.id}`;
+        let itemEl = existing.get(key);
+        if (!itemEl) itemEl = createNavButton("savedView", sv.id, "");
+        const count = sv.unreadCount || sv.totalCount || "";
+        patchNavButton(itemEl, sv.name, count, isAct("savedView", sv.id));
+        desired.push(itemEl);
+      }
+    }
+
+    if (state.topics.length > 0) {
+      let titleEl = existing.get("section:topics");
+      if (!titleEl) {
+        titleEl = document.createElement("div");
+        titleEl.className = "nav-section-title";
+        titleEl.setAttribute("data-section", "topics");
+      }
+      setTextIfChanged(titleEl, tr("topics"));
+      desired.push(titleEl);
+
+      for (const topic of state.topics) {
+        const key = `topic:${topic.id}`;
+        let itemEl = existing.get(key);
+        if (!itemEl) {
+          itemEl = createColoredNavButton("topic", topic.id, topic.color || "");
+        }
+        const dot = itemEl.querySelector(".nav-color-dot");
+        if (dot && topic.color) dot.style.background = topic.color;
+        patchNavButton(
+          itemEl,
+          topic.name,
+          topic.articleCount || "",
+          isAct("topic", topic.id),
+        );
+        desired.push(itemEl);
+      }
+    }
+
+    if (state.tags.length > 0) {
+      let titleEl = existing.get("section:tags");
+      if (!titleEl) {
+        titleEl = document.createElement("div");
+        titleEl.className = "nav-section-title";
+        titleEl.setAttribute("data-section", "tags");
+      }
+      setTextIfChanged(titleEl, tr("tags"));
+      desired.push(titleEl);
+
+      let pillsWrap = existing.get("section:tag-pills");
+      if (!pillsWrap) {
+        pillsWrap = document.createElement("div");
+        pillsWrap.className = "nav-tag-pills";
+        pillsWrap.setAttribute("data-section", "tag-pills");
+      }
+      const existingPills = new Map();
+      for (const child of pillsWrap.children) {
+        const val = child.getAttribute("data-value");
+        if (val != null) existingPills.set(val, child);
+      }
+      const desiredPills = [];
+      for (const tag of state.tags) {
+        const pKey = String(tag.id);
+        let pill = existingPills.get(pKey);
+        if (!pill) {
+          pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "nav-item nav-tag-pill";
+          pill.setAttribute("data-kind", "tag");
+          pill.setAttribute("data-value", pKey);
+          if (tag.color) {
+            const dot = document.createElement("span");
+            dot.className = "nav-color-dot";
+            dot.style.background = tag.color;
+            dot.setAttribute("aria-hidden", "true");
+            pill.appendChild(dot);
+          }
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "nav-tag-pill-label";
+          pill.appendChild(nameSpan);
+          const countSpan = document.createElement("span");
+          countSpan.className = "nav-tag-pill-count";
+          pill.appendChild(countSpan);
+        }
+        pill.classList.toggle("active", isAct("tag", tag.id));
+        const nameSpan = pill.querySelector(".nav-tag-pill-label");
+        if (nameSpan) setTextIfChanged(nameSpan, `#${tag.name}`);
+        const countSpan = pill.querySelector(".nav-tag-pill-count");
+        if (countSpan) {
+          setTextIfChanged(
+            countSpan,
+            tag.articleCount ? String(tag.articleCount) : "",
+          );
+        }
+        desiredPills.push(pill);
+      }
+      reconcileChildren(pillsWrap, desiredPills);
+      desired.push(pillsWrap);
+    }
 
     if (state.folders.length > 0) {
       let titleEl = existing.get("section:folders");
@@ -3823,6 +4067,20 @@
         bookmarkEl.remove();
       }
 
+      let offlineEl = meta.querySelector(".article-offline-badge");
+      const isCachedOffline = state.cachedArticleIds.has(Number(a.id));
+      if (isCachedOffline) {
+        const offlineLabel = tr("offlineCachedBadge");
+        if (!offlineEl) {
+          offlineEl = document.createElement("span");
+          offlineEl.className = "article-offline-badge";
+          meta.insertBefore(offlineEl, timeEl);
+        }
+        setTextIfChanged(offlineEl, offlineLabel);
+      } else if (offlineEl) {
+        offlineEl.remove();
+      }
+
       if (timeEl)
         setTextIfChanged(timeEl, relTime(a.publishedAt || a.fetchedAt));
     }
@@ -5370,6 +5628,81 @@
       : tr("star");
   }
 
+  function getOfflineCache() {
+    return typeof window !== "undefined" && window.PaprOfflineCache
+      ? window.PaprOfflineCache
+      : null;
+  }
+
+  let readLaterPrefetchRunning = false;
+
+  async function refreshCachedArticleIds() {
+    const cache = getOfflineCache();
+    if (!cache || typeof cache.listCachedArticleIds !== "function") return;
+    try {
+      const ids = await cache.listCachedArticleIds();
+      state.cachedArticleIds = new Set(ids);
+      renderConnectionBanners();
+      if (state.articles.length > 0) {
+        renderArticleList();
+      }
+    } catch {
+      // Ignore IndexedDB read errors in restricted environments.
+    }
+  }
+
+  function scheduleReadLaterPrefetch(rows) {
+    const cache = getOfflineCache();
+    if (!cache || !cache.isAvailable() || readLaterPrefetchRunning) return;
+    if (state.connection === "offline" || navigator.onLine === false) return;
+    const candidates = (rows || [])
+      .slice(0, 10)
+      .filter((a) => a && a.id != null && !state.cachedArticleIds.has(a.id));
+    if (candidates.length === 0) return;
+
+    const run = async () => {
+      if (readLaterPrefetchRunning) return;
+      readLaterPrefetchRunning = true;
+      try {
+        for (const item of candidates) {
+          if (state.connection === "offline" || navigator.onLine === false) {
+            break;
+          }
+          if (state.cachedArticleIds.has(item.id)) continue;
+          try {
+            const [detail, highlights] = await Promise.all([
+              apiFetch(`/api/articles/${item.id}`, { silentAuth: true }),
+              apiFetch(`/api/articles/${item.id}/highlights`, {
+                silentAuth: true,
+              }).catch(() => []),
+            ]);
+            if (detail && detail.id != null) {
+              await cache.putArticle(
+                detail.id,
+                detail,
+                Array.isArray(highlights) ? highlights : [],
+              );
+              state.cachedArticleIds.add(Number(detail.id));
+            }
+          } catch {
+            // Stop prefetch loop on network errors to avoid hammering offline host.
+            break;
+          }
+        }
+        renderConnectionBanners();
+        if (state.articles.length > 0) renderArticleList();
+      } finally {
+        readLaterPrefetchRunning = false;
+      }
+    };
+
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(() => void run(), { timeout: 2500 });
+    } else {
+      setTimeout(() => void run(), 600);
+    }
+  }
+
   async function loadBootstrap(silent = false) {
     try {
       const res = await apiFetch("/api/bootstrap", {
@@ -5390,6 +5723,9 @@
       const data = res.data || {};
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];
+      state.savedViews = data.savedViews || [];
+      state.tags = data.tags || [];
+      state.topics = data.topics || [];
       state.counts = {
         unread: 0,
         starred: 0,
@@ -5409,11 +5745,45 @@
       if (data.readerTypography && typeof data.readerTypography === "object") {
         setBootstrapTypography(data.readerTypography);
       }
+      const cache = getOfflineCache();
+      if (cache) {
+        void cache.putMeta("bootstrap", {
+          folders: state.folders,
+          feeds: state.feeds,
+          savedViews: state.savedViews,
+          tags: state.tags,
+          topics: state.topics,
+          counts: state.counts,
+          language: state.lang,
+        });
+      }
       updateStaticLabels();
       renderDrawer();
       $("current-category-title").textContent = currentCategoryLabel();
       return { ok: true, notModified: false };
     } catch (e) {
+      if (e.isNetwork || state.connection === "offline") {
+        const cache = getOfflineCache();
+        if (cache) {
+          const cachedMeta = await cache.getMeta("bootstrap");
+          if (cachedMeta && typeof cachedMeta === "object") {
+            if (Array.isArray(cachedMeta.folders))
+              state.folders = cachedMeta.folders;
+            if (Array.isArray(cachedMeta.feeds)) state.feeds = cachedMeta.feeds;
+            if (Array.isArray(cachedMeta.savedViews))
+              state.savedViews = cachedMeta.savedViews;
+            if (Array.isArray(cachedMeta.tags)) state.tags = cachedMeta.tags;
+            if (Array.isArray(cachedMeta.topics))
+              state.topics = cachedMeta.topics;
+            if (cachedMeta.counts) {
+              state.counts = { ...state.counts, ...cachedMeta.counts };
+            }
+            updateStaticLabels();
+            renderDrawer();
+            $("current-category-title").textContent = currentCategoryLabel();
+          }
+        }
+      }
       if (!silent && !e.authCancelled && !e.isNetwork)
         showToast(formatApiError(e));
       return { ok: false, notModified: false };
@@ -5493,10 +5863,36 @@
     const count =
       reset && preserveScroll ? Math.max(40, state.articles.length) : 40;
 
+    if (state.query.kind === "offlineCache") {
+      const cache = getOfflineCache();
+      state.loadingList = true;
+      state.listError = null;
+      const cachedRows = cache ? await cache.listCachedArticles() : [];
+      if (seq !== listSeq) return false;
+      const needle = state.search.trim().toLowerCase();
+      state.articles = needle
+        ? cachedRows.filter(
+            (a) =>
+              (a.title || "").toLowerCase().includes(needle) ||
+              (a.feedTitle || "").toLowerCase().includes(needle) ||
+              (a.summary || "").toLowerCase().includes(needle),
+          )
+        : cachedRows;
+      state.hasMore = false;
+      state.loadingList = false;
+      state.offlineFallbackActive = true;
+      lastLoadedQueryKey = queryKey;
+      renderConnectionBanners();
+      renderArticleList();
+      updateReaderNav();
+      return true;
+    }
+
     try {
       const rows = await fetchArticles(count, offset, silent);
       if (seq !== listSeq) return false;
       state.listError = null;
+      state.offlineFallbackActive = false;
       if (reset) {
         const prevScroll = $("article-list").scrollTop;
         state.articles = rows;
@@ -5512,6 +5908,14 @@
       state.hasMore = rows.length === count;
       state.loadingList = false;
       if (!reset) loadingMore = false;
+      const cache = getOfflineCache();
+      if (cache) {
+        void cache.putList(queryKey, state.articles.slice(0, 100));
+        if (state.query.kind === "readLater") {
+          scheduleReadLaterPrefetch(state.articles);
+        }
+      }
+      renderConnectionBanners();
       renderArticleList();
       // A reload can reshuffle (or filter out) the open article, which moves
       // the prev/next window — keep the floating shortcuts honest.
@@ -5521,6 +5925,35 @@
       if (seq === listSeq) {
         state.loadingList = false;
         if (!reset) loadingMore = false;
+        if (
+          !e.authCancelled &&
+          (e.isNetwork || state.connection === "offline")
+        ) {
+          const cache = getOfflineCache();
+          if (cache) {
+            const cachedIds = new Set(await cache.listCachedArticleIds());
+            state.cachedArticleIds = cachedIds;
+            const cachedList = await cache.getList(queryKey);
+            let fallbackRows =
+              cachedList && Array.isArray(cachedList.items)
+                ? cachedList.items
+                : [];
+            if (fallbackRows.length === 0) {
+              fallbackRows = await cache.listCachedArticles();
+            }
+            if (fallbackRows.length > 0) {
+              state.articles = fallbackRows;
+              state.hasMore = false;
+              state.listError = null;
+              state.offlineFallbackActive = true;
+              renderConnectionBanners();
+              renderDrawer();
+              renderArticleList();
+              updateReaderNav();
+              return true;
+            }
+          }
+        }
         if (!e.authCancelled) {
           const msg = formatApiError(e);
           if (state.articles.length === 0) {
@@ -5673,6 +6106,8 @@
     $("reader-view").classList.remove("active");
     state.loadingReader = false;
     state.currentArticle = null;
+    state.readingOfflineCopy = false;
+    renderConnectionBanners();
     syncFulltextButtonState();
     updateReaderScrollUi();
     updateMiniPlayerUi();
@@ -6024,12 +6459,19 @@
       ]);
       if (seq !== openSeq) return;
       state.loadingReader = false;
+      state.readingOfflineCopy = false;
       const shouldMarkRead = !detail.isRead;
       state.currentArticle = detail;
       if (prevId !== detail.id) {
         state.podcastTab = "show-notes";
       }
       state.articleHighlights = Array.isArray(highlights) ? highlights : [];
+      const cache = getOfflineCache();
+      if (cache && detail && detail.id != null) {
+        void cache.putArticle(detail.id, detail, state.articleHighlights);
+        state.cachedArticleIds.add(Number(detail.id));
+      }
+      renderConnectionBanners();
       state.translationMode = detail.translatedHtml
         ? hasTranslatedBlocks(detail)
           ? "bilingual"
@@ -6099,6 +6541,37 @@
           $("reader-view").classList.add("active");
           renderReaderAuthNeeded(id, options);
           updateMiniPlayerUi();
+        } else if (e.isNetwork || state.connection === "offline") {
+          const cache = getOfflineCache();
+          const cachedRec = cache ? await cache.getArticle(id) : null;
+          if (seq !== openSeq) return;
+          if (cachedRec && cachedRec.detail) {
+            state.currentArticle = cachedRec.detail;
+            state.articleHighlights = Array.isArray(cachedRec.highlights)
+              ? cachedRec.highlights
+              : [];
+            state.readingOfflineCopy = true;
+            state.translationMode = cachedRec.detail.translatedHtml
+              ? hasTranslatedBlocks(cachedRec.detail)
+                ? "bilingual"
+                : targetHighlightId != null
+                  ? "original"
+                  : "translation"
+              : "original";
+            state.translating = false;
+            state.summarizing = false;
+            $("reader-view").classList.add("active");
+            renderConnectionBanners();
+            renderReader();
+            $("reader-scroll").scrollTop = restoreScrollTop || 0;
+            updateReaderScrollUi();
+            updateMiniPlayerUi();
+            return;
+          }
+          state.readingOfflineCopy = false;
+          $("reader-view").classList.add("active");
+          renderReaderOfflineUncached(id, options);
+          updateMiniPlayerUi();
         } else {
           const msg = formatApiError(e);
           $("reader-view").classList.add("active");
@@ -6106,6 +6579,48 @@
           updateMiniPlayerUi();
         }
       }
+    }
+  }
+
+  function renderReaderOfflineUncached(id, options) {
+    resetReaderBodyCache();
+    state.loadingReader = false;
+    state.readerError = tr("offlineUncachedDesc");
+    state.currentArticle = null;
+    state.articleHighlights = [];
+    state.translating = false;
+    state.summarizing = false;
+    hideHighlightFallback();
+    closeAllSheets();
+    updateReaderNav();
+    updateReaderReturnPill();
+    resetReaderActionButtons();
+    $("reader-article").innerHTML = `<div class="state-card">
+      <h3 class="state-card-title">${escapeHtml(tr("offlineUncachedTitle"))}</h3>
+      <p class="state-card-desc">${escapeHtml(tr("offlineUncachedDesc"))}</p>
+      <div class="state-card-actions">
+        <button id="reader-back-cached-btn" type="button" class="state-card-secondary-btn">${escapeHtml(tr("offlineBackToCached"))}</button>
+        <button id="reader-retry-btn" type="button" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
+      </div>
+    </div>`;
+    const backBtn = $("reader-back-cached-btn");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        closeReader();
+        state.query = { kind: "offlineCache", value: null };
+        renderDrawer();
+        loadArticles(true);
+      });
+    }
+    const retryBtn = $("reader-retry-btn");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", () =>
+        openArticle(id, {
+          ...options,
+          preserveStack: true,
+          historyMode: "none",
+        }),
+      );
     }
   }
 
@@ -8994,6 +9509,16 @@
     document.querySelectorAll(".connection-retry-btn").forEach((btn) => {
       btn.addEventListener("click", () => reconnectNow());
     });
+    const offlineCachedBtn = $("list-offline-cached-btn");
+    if (offlineCachedBtn) {
+      offlineCachedBtn.addEventListener("click", () => {
+        state.query = { kind: "offlineCache", value: null };
+        hideBriefing();
+        hideHighlights();
+        renderDrawer();
+        loadArticles(true);
+      });
+    }
 
     window.addEventListener("offline", () => {
       setConnectionState("offline");
@@ -9119,6 +9644,7 @@
     // No service worker: the LAN server is plain HTTP, and browsers only
     // install SWs on secure origins. "Add to Home Screen" still gives the
     // standalone UI from the manifest.
+    await refreshCachedArticleIds();
     await loadBootstrap(false);
     if (state.authNeeded) {
       renderArticleList();

@@ -66,6 +66,7 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 const INDEX_HTML: &str = include_str!("../mobile-web/index.html");
 const STYLES_CSS: &str = include_str!("../mobile-web/styles.css");
+const OFFLINE_CACHE_JS: &str = include_str!("../mobile-web/offline-cache.js");
 const APP_JS: &str = include_str!("../mobile-web/app.js");
 const MANIFEST_JSON: &str = include_str!("../mobile-web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../icons/papr-icon.svg");
@@ -1439,6 +1440,7 @@ fn build_article_query(kind: Option<&str>, value: Option<i64>) -> ArticleQuery {
         "folder" => ArticleQuery::Folder(value.unwrap_or(0)),
         "tag" => ArticleQuery::Tag(value.unwrap_or(0)),
         "topic" => ArticleQuery::Topic(value.unwrap_or(0)),
+        "savedView" | "saved_view" => ArticleQuery::SavedView(value.unwrap_or(0)),
         "aiDedup" => ArticleQuery::AiDedup,
         _ => ArticleQuery::Unread,
     }
@@ -1746,6 +1748,13 @@ async fn handle_request(
                     StatusCode::OK,
                     "text/css; charset=utf-8",
                     STYLES_CSS,
+                ))
+            }
+            "/offline-cache.js" => {
+                return Ok(text_resp(
+                    StatusCode::OK,
+                    "application/javascript; charset=utf-8",
+                    OFFLINE_CACHE_JS,
                 ))
             }
             "/app.js" => {
@@ -2881,6 +2890,27 @@ async fn api_bootstrap_from_pool(db: &db::DbPool) -> AppResult<Value> {
     db.read(|conn| -> AppResult<Value> {
         let folders = db::list_folders(conn)?;
         let feeds = db::list_feeds(conn)?;
+        let saved_views_raw = db::list_saved_views(conn).unwrap_or_default();
+        let pinned_counts: HashMap<i64, (i64, i64)> = db::list_pinned_saved_view_counts(conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.id, (c.total_count, c.unread_count)))
+            .collect();
+        let saved_views: Vec<Value> = saved_views_raw
+            .into_iter()
+            .map(|sv| {
+                let (total_count, unread_count) =
+                    pinned_counts.get(&sv.id).copied().unwrap_or((0, 0));
+                let mut val = serde_json::to_value(&sv).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("totalCount".to_string(), json!(total_count));
+                    obj.insert("unreadCount".to_string(), json!(unread_count));
+                }
+                val
+            })
+            .collect();
+        let tags = db::list_tags(conn).unwrap_or_default();
+        let topics = db::list_topics(conn).unwrap_or_default();
         let (unread, starred, read_later, ai_dedup, highlights) = db::smart_counts(conn)?;
         let language = db::get_setting(conn, "language")
             .ok()
@@ -2899,6 +2929,9 @@ async fn api_bootstrap_from_pool(db: &db::DbPool) -> AppResult<Value> {
         Ok(json!({
             "folders": folders,
             "feeds": feeds,
+            "savedViews": saved_views,
+            "tags": tags,
+            "topics": topics,
             "counts": {
                 "unread": unread,
                 "starred": starred,
@@ -4478,6 +4511,78 @@ mod tests {
         )
         .await;
         assert_eq!(missing_tag.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn build_article_query_supports_saved_view_aliases() {
+        assert!(matches!(
+            build_article_query(Some("savedView"), Some(7)),
+            ArticleQuery::SavedView(7)
+        ));
+        assert!(matches!(
+            build_article_query(Some("saved_view"), Some(12)),
+            ArticleQuery::SavedView(12)
+        ));
+        assert!(matches!(
+            build_article_query(Some("savedView"), None),
+            ArticleQuery::SavedView(0)
+        ));
+    }
+
+    #[tokio::test]
+    async fn api_bootstrap_includes_saved_views_tags_and_topics() {
+        let db_path = std::env::temp_dir().join(format!(
+            "papr_web_bootstrap_views_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let pool = db::DbPool::open(&db_path).unwrap();
+
+        pool.write(|conn| -> AppResult<()> {
+            db::create_tag(conn, "Rust")?;
+            db::create_topic(
+                conn,
+                &db::TopicWrite {
+                    name: "AI Infra",
+                    description: "",
+                    color: "#006768",
+                    seed_tags: &[],
+                    muted_tags: &[],
+                    threshold: 0.5,
+                    pinned: true,
+                },
+            )?;
+            db::create_saved_view(
+                conn,
+                &crate::models::SavedViewInput {
+                    name: "Deep Reads".to_string(),
+                    icon: Some("article".to_string()),
+                    query_text: "rust".to_string(),
+                    search_mode: Some("text".to_string()),
+                    pinned: Some(true),
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let bootstrap = api_bootstrap_from_pool(&pool).await.unwrap();
+        let saved_views = bootstrap["savedViews"].as_array().unwrap();
+        let tags = bootstrap["tags"].as_array().unwrap();
+        let topics = bootstrap["topics"].as_array().unwrap();
+
+        assert_eq!(saved_views.len(), 1);
+        assert_eq!(saved_views[0]["name"].as_str(), Some("Deep Reads"));
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0]["name"].as_str(), Some("Rust"));
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0]["name"].as_str(), Some("AI Infra"));
+        assert!(OFFLINE_CACHE_JS.contains("PaprOfflineCache"));
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
