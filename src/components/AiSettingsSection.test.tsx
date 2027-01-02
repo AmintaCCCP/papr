@@ -826,4 +826,93 @@ describe("AiSettingsSection", () => {
     expect(clampTimelineSummaryMaxArticles("-9223372036854775809")).toBe(50);
     expect(clampTimelineSummaryMaxArticles("-99999999999999999999")).toBe(50);
   });
+
+  it("persists 50 when user drags before delayed getSetting resolves with 120 and releases back to 50", async () => {
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "timeline_summary_max_articles") return pending;
+      return null;
+    });
+
+    const { container } = renderSection();
+    const slider = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>(
+        "#ai-timeline-summary-limit",
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // User starts dragging before getSetting resolves.
+    fireEvent.change(slider, { target: { value: "80" } });
+    expect(slider.value).toBe("80");
+
+    // Delayed getSetting returns stored DB value "120": UI stays at 80,
+    // while saved baseline updates to 120.
+    release("120");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(slider.value).toBe("80");
+
+    // User drags back to 50 and releases: must write 50 because DB still has 120.
+    fireEvent.change(slider, { target: { value: "50" } });
+    fireEvent.pointerUp(slider);
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "timeline_summary_max_articles",
+        "50",
+      ),
+    );
+  });
+
+  it("does not clobber a persisted slider baseline when delayed getSetting resolves afterwards", async () => {
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "timeline_summary_max_articles") return pending;
+      return null;
+    });
+
+    const { container } = renderSection();
+    const slider = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>(
+        "#ai-timeline-summary-limit",
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // User drags and commits 80 before getSetting resolves.
+    fireEvent.change(slider, { target: { value: "80" } });
+    fireEvent.pointerUp(slider);
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "timeline_summary_max_articles",
+        "80",
+      ),
+    );
+
+    // Stale getSetting finally returns "120": must not revert UI or baseline.
+    release("120");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(slider.value).toBe("80");
+
+    // Committing 80 again is a no-op; committing 120 writes to DB (not skipped).
+    fireEvent.pointerUp(slider);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(slider, { target: { value: "120" } });
+    fireEvent.pointerUp(slider);
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "timeline_summary_max_articles",
+        "120",
+      ),
+    );
+  });
 });

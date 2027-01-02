@@ -385,6 +385,7 @@ export default function AiSettingsSection({
   );
   const timelineLimitEdited = useRef(false);
   const timelineLimitLoaded = useRef(false);
+  const timelineLimitSaved = useRef(false);
   const timelineLimitSeq = useRef(0);
   const savedTimelineLimitRef = useRef(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT);
   const timelineLimitSaveChain = useRef<Promise<void>>(Promise.resolve());
@@ -393,10 +394,15 @@ export default function AiSettingsSection({
     api
       .getSetting("timeline_summary_max_articles")
       .then((raw) => {
+        const loaded = clampTimelineSummaryMaxArticles(raw);
         if (!timelineLimitEdited.current) {
-          const next = clampTimelineSummaryMaxArticles(raw);
-          setTimelineSummaryLimit(next);
-          savedTimelineLimitRef.current = next;
+          setTimelineSummaryLimit(loaded);
+        }
+        // Always record the persisted baseline unless a user save has already
+        // succeeded, so dragging before load finishes and releasing back to 50
+        // still detects the diff against the stored DB value.
+        if (!timelineLimitSaved.current) {
+          savedTimelineLimitRef.current = loaded;
         }
         timelineLimitLoaded.current = true;
       })
@@ -1139,6 +1145,7 @@ export default function AiSettingsSection({
                   );
                   if (ok) {
                     savedTimelineLimitRef.current = next;
+                    timelineLimitSaved.current = true;
                   } else if (timelineLimitSeq.current === seq) {
                     setTimelineSummaryLimit(savedTimelineLimitRef.current);
                   }

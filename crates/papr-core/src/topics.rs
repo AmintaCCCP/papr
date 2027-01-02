@@ -2095,7 +2095,8 @@ pub fn build_timeline_summary_prompt(
     };
     let days = days.clamp(1, 3650);
     let lang = db::get_setting(conn, "language")?.unwrap_or_else(|| "en".into());
-    let rows = db::topic_summary_rows(conn, topic_id, days, 18)?;
+    let max_articles = db::load_timeline_summary_max_articles(conn);
+    let rows = db::topic_summary_rows(conn, topic_id, days, max_articles)?;
 
     // Only pins whose article is inside the window, by the same date test as
     // the article rows: a year-old pin is history, not progress in the period
@@ -2919,6 +2920,45 @@ mod tests {
             !prompt.contains("ancient"),
             "an old pin is not recent progress"
         );
+    }
+
+    #[test]
+    fn summary_prompt_respects_timeline_summary_max_articles_setting() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        for i in 0..90 {
+            let id = seed_article(&conn, &format!("tl-art-{i}"), &format!("AI update {i}"), 1);
+            match_article(&conn, topic, id, 0.90, "tag");
+        }
+
+        let count_matched_lines = |prompt: &str| -> usize {
+            let after_matched = prompt
+                .split("## Matched articles\n")
+                .nth(1)
+                .expect("matched articles section");
+            let section = after_matched
+                .split("\n## Instructions")
+                .next()
+                .expect("instructions section");
+            section
+                .lines()
+                .filter(|line| line.starts_with("- ["))
+                .count()
+        };
+
+        // Unset -> default 50.
+        let default_prompt = build_timeline_summary_prompt(&conn, topic, 14).unwrap();
+        assert_eq!(count_matched_lines(&default_prompt), 50);
+
+        // Configured to 80 -> returns 80 articles.
+        db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "80").unwrap();
+        let expanded_prompt = build_timeline_summary_prompt(&conn, topic, 14).unwrap();
+        assert_eq!(count_matched_lines(&expanded_prompt), 80);
+
+        // Below minimum -> clamped to 10.
+        db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "5").unwrap();
+        let clamped_prompt = build_timeline_summary_prompt(&conn, topic, 14).unwrap();
+        assert_eq!(count_matched_lines(&clamped_prompt), 10);
     }
 
     #[test]
