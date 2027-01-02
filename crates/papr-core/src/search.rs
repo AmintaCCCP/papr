@@ -27,20 +27,20 @@ const ANISOTROPY_MIN_DIM: usize = 8;
 /// Corpus centroid L2 norm at or above which embeddings are treated as
 /// narrow-cone anisotropic.
 const ANISOTROPY_CENTROID_NORM_THRESHOLD: f32 = 0.50;
-/// Minimum indexed vectors required before query-level robust Z-score filtering
+/// Minimum indexed vectors required before query-level `Delta(p25)` filtering
 /// engages for semantic/hybrid vector search.
-const SEARCH_Z_MIN_VECTORS: usize = 20;
+const SEARCH_DELTA_MIN_VECTORS: usize = 20;
 /// Median query-to-corpus cosine at or above which high-baseline anisotropy is
 /// detected for a search query.
 const SEARCH_ANISOTROPY_MEDIAN_FLOOR: f32 = 0.65;
-/// Robust upper-tail Z-score threshold for hybrid vector search leg.
-const SEARCH_ROBUST_Z_HYBRID: f32 = 1.5;
-/// Robust upper-tail Z-score threshold for pure semantic search mode.
-const SEARCH_ROBUST_Z_SEMANTIC: f32 = 1.75;
-/// Floor on robust upper-tail scale `(p84.13 - median)` to avoid division noise.
-const SEARCH_ROBUST_SCALE_FLOOR: f32 = 0.008;
-/// Maximum sampled vectors when estimating query-level robust distribution.
-const SEARCH_Z_SAMPLE_CAP: usize = 2048;
+/// Minimum cosine delta above the query's 25th percentile (`p25`) for the
+/// hybrid vector search leg.
+const SEARCH_DELTA_P25_HYBRID: f32 = 0.045;
+/// Minimum cosine delta above the query's 25th percentile (`p25`) for pure
+/// semantic search mode.
+const SEARCH_DELTA_P25_SEMANTIC: f32 = 0.050;
+/// Maximum sampled vectors when estimating query-level `p25` / median baseline.
+const SEARCH_DELTA_SAMPLE_CAP: usize = 2048;
 /// At most this many recommendations from any single feed, so one prolific
 /// source cannot fill the whole strip.
 pub const RELATED_MAX_PER_FEED: usize = 2;
@@ -497,12 +497,12 @@ fn calibrated_query_min_similarity(
 ) -> f32 {
     let n = index.len();
     let dim = index.dim();
-    if n < SEARCH_Z_MIN_VECTORS || dim < ANISOTROPY_MIN_DIM || dim != query_vec.len() {
+    if n < SEARCH_DELTA_MIN_VECTORS || dim < ANISOTROPY_MIN_DIM || dim != query_vec.len() {
         return base_min_similarity;
     }
-    let stride = (n / SEARCH_Z_SAMPLE_CAP).max(1);
-    let mut sims: Vec<f32> = Vec::with_capacity(n.min(SEARCH_Z_SAMPLE_CAP));
-    for (_, vec) in index.iter().step_by(stride).take(SEARCH_Z_SAMPLE_CAP) {
+    let stride = (n / SEARCH_DELTA_SAMPLE_CAP).max(1);
+    let mut sims: Vec<f32> = Vec::with_capacity(n.min(SEARCH_DELTA_SAMPLE_CAP));
+    for (_, vec) in index.iter().step_by(stride).take(SEARCH_DELTA_SAMPLE_CAP) {
         if vec.len() == dim {
             let s = dot_product(query_vec, vec);
             if s.is_finite() {
@@ -510,7 +510,7 @@ fn calibrated_query_min_similarity(
             }
         }
     }
-    if sims.len() < SEARCH_Z_MIN_VECTORS {
+    if sims.len() < SEARCH_DELTA_MIN_VECTORS {
         return base_min_similarity;
     }
     sims.sort_by(|a, b| a.total_cmp(b));
@@ -518,14 +518,13 @@ fn calibrated_query_min_similarity(
     if median < SEARCH_ANISOTROPY_MEDIAN_FLOOR {
         return base_min_similarity;
     }
-    let p84 = percentile_sorted_f32(&sims, 0.8413);
-    let upper_scale = (p84 - median).max(SEARCH_ROBUST_SCALE_FLOOR);
-    let z_cut = if base_min_similarity >= SEMANTIC_VECTOR_MIN_SIMILARITY {
-        SEARCH_ROBUST_Z_SEMANTIC
+    let p25 = percentile_sorted_f32(&sims, 0.25);
+    let delta_min = if base_min_similarity >= SEMANTIC_VECTOR_MIN_SIMILARITY {
+        SEARCH_DELTA_P25_SEMANTIC
     } else {
-        SEARCH_ROBUST_Z_HYBRID
+        SEARCH_DELTA_P25_HYBRID
     };
-    base_min_similarity.max(median + z_cut * upper_scale)
+    base_min_similarity.max(p25 + delta_min)
 }
 
 /// Maintain a bounded top-K heap over an iterator of pre-scored `(id, similarity)`

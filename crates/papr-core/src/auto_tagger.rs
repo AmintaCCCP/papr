@@ -1111,27 +1111,44 @@ fn match_l1_rules_internal(
     candidates
 }
 
-/// Minimum number of vectorized articles in a batch before column-wise robust
-/// upper-tail Z-score calibration engages.
+/// Minimum number of vectorized articles in a batch before column-wise
+/// `Delta(p20)` + `Row-Z` calibration engages.
 const BATCH_CALIBRATION_MIN_ARTICLES: usize = 12;
 /// Minimum vectorized articles in BOTH CJK-dominant and non-CJK script groups
-/// before per-script column statistics are computed separately.
+/// before per-script `p20` baselines are computed separately.
 const SCRIPT_GROUP_MIN_ARTICLES: usize = 15;
-/// Floor on robust upper-tail scale `p84.13 - median` so near-constant columns
-/// never divide by zero or explode Z-scores on noise.
-const ROBUST_UPPER_SCALE_FLOOR: f32 = 0.008;
+/// Minimum median raw cosine across `(article, prototype)` pairs before
+/// narrow-cone batch `Delta(p20)` calibration engages (keeps isotropic/synthetic
+/// unit tests on raw cosine fallback).
+const BATCH_ANISOTROPY_MEDIAN_FLOOR: f32 = 0.60;
+/// Floor on row-wise standard deviation `row_std` so flat rows never explode
+/// `row_z` on noise.
+const ROW_STD_FLOOR: f32 = 0.006;
 /// Minimum embedding dimension for narrow-cone anisotropy detection on single
 /// articles (keeps small synthetic unit-vector unit tests on raw cosine).
 const SINGLE_ARTICLE_ANISOTROPY_MIN_DIM: usize = 8;
+/// Minimum row mean cosine for single-article narrow-cone anisotropy detection.
+const SINGLE_ARTICLE_ANISOTROPY_ROW_MEAN_FLOOR: f32 = 0.65;
+/// Minimum CJK characters in title + opening excerpt to classify an article
+/// into the CJK script group.
+const CJK_SCRIPT_MIN_CHARS: usize = 6;
 
 /// Monotonic calibrated L2 decision thresholds derived from the user's
 /// `similarity_threshold` slider (default `0.78`).
 #[derive(Debug, Clone, Copy)]
 struct CalibratedL2Params {
-    min_col_z: f32,
+    /// Batch `Delta(p20)` minimum cosine increment above per-tag `p20` (default `0.022`).
+    min_delta: f32,
+    /// Batch row-wise Z-score minimum over `delta[0..M]` (default `1.20`).
     min_row_z: f32,
+    /// Batch maximum gap `best_delta - delta[j]` allowed for secondary tags (default `0.015`).
     max_margin: f32,
-    abs_floor: f32,
+    /// Single-article anisotropic fallback minimum `row_z` (default `1.35`).
+    single_min_row_z: f32,
+    /// Single-article anisotropic fallback minimum `sim - row_mean` (default `0.015`).
+    single_min_delta: f32,
+    /// Single-article anisotropic fallback maximum `best_row_z - row_z` (default `0.60`).
+    single_max_margin_z: f32,
 }
 
 fn calibrated_l2_params(similarity_threshold: f32) -> CalibratedL2Params {
@@ -1140,12 +1157,14 @@ fn calibrated_l2_params(similarity_threshold: f32) -> CalibratedL2Params {
     } else {
         DEFAULT_SIMILARITY_THRESHOLD
     };
-    let delta = clamped - DEFAULT_SIMILARITY_THRESHOLD;
+    let shift = clamped - DEFAULT_SIMILARITY_THRESHOLD;
     CalibratedL2Params {
-        min_col_z: (1.25 + delta * 5.0).clamp(0.50, 2.50),
-        min_row_z: (1.00 + delta * 3.0).clamp(0.40, 2.00),
-        max_margin: (0.70 - delta * 2.0).clamp(0.25, 1.40),
-        abs_floor: (0.74 + delta * 0.5).clamp(0.60, 0.88),
+        min_delta: (0.022 + shift * 0.12).clamp(0.008, 0.055),
+        min_row_z: (1.20 + shift * 3.0).clamp(0.60, 2.20),
+        max_margin: (0.015 - shift * 0.05).clamp(0.005, 0.035),
+        single_min_row_z: (1.35 + shift * 3.0).clamp(0.75, 2.35),
+        single_min_delta: (0.015 + shift * 0.08).clamp(0.005, 0.040),
+        single_max_margin_z: (0.60 - shift * 2.0).clamp(0.20, 1.20),
     }
 }
 
@@ -1167,22 +1186,35 @@ fn percentile_sorted(sorted: &[f32], p: f32) -> f32 {
     }
 }
 
-/// Compute `(median, upper_scale)` where `upper_scale = (p84.13 - median).max(0.008)`.
-fn robust_upper_tail_stats(values: &[f32]) -> (f32, f32) {
-    let mut sorted: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
-        return (0.0, ROBUST_UPPER_SCALE_FLOOR);
+/// Compute `(mean, std.max(ROW_STD_FLOOR))` over finite values in a row.
+fn row_mean_std(values: &[f32]) -> (f32, f32) {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for &v in values {
+        if v.is_finite() {
+            sum += f64::from(v);
+            count += 1;
+        }
     }
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let median = percentile_sorted(&sorted, 0.50);
-    let p84 = percentile_sorted(&sorted, 0.8413);
-    (median, (p84 - median).max(ROBUST_UPPER_SCALE_FLOOR))
+    if count == 0 {
+        return (0.0, ROW_STD_FLOOR);
+    }
+    let mean = sum / (count as f64);
+    let mut var_sum = 0.0f64;
+    for &v in values {
+        if v.is_finite() {
+            let d = f64::from(v) - mean;
+            var_sum += d * d;
+        }
+    }
+    let std = (var_sum / (count as f64)).sqrt() as f32;
+    (mean as f32, std.max(ROW_STD_FLOOR))
 }
 
-/// Whether an article's title and opening excerpt are predominantly CJK.
+/// Whether an article's title and opening excerpt belong to the CJK script group
+/// (`>= 6` CJK characters).
 fn is_cjk_dominant_article(article: &AutoTagArticleInput) -> bool {
     let mut cjk = 0usize;
-    let mut ascii_alpha = 0usize;
     for ch in article
         .title
         .chars()
@@ -1190,11 +1222,12 @@ fn is_cjk_dominant_article(article: &AutoTagArticleInput) -> bool {
     {
         if crate::search::is_cjk_char(ch) {
             cjk += 1;
-        } else if ch.is_ascii_alphabetic() {
-            ascii_alpha += 1;
+            if cjk >= CJK_SCRIPT_MIN_CHARS {
+                return true;
+            }
         }
     }
-    cjk >= 2 && (cjk as f32) / ((cjk + ascii_alpha).max(1) as f32) >= 0.15
+    false
 }
 
 /// L2 local embedding cosine-similarity matcher with semantic deduplication
@@ -1202,9 +1235,9 @@ fn is_cjk_dominant_article(article: &AutoTagArticleInput) -> bool {
 ///
 /// Ranks canonical tag prototypes against the normalized article vector using
 /// [`embeddings::dot_product`], filters by `similarity_threshold` (with
-/// automatic row-wise robust Z-score + top-1 margin calibration when
-/// narrow-cone anisotropy is detected), excludes tags already present on the
-/// article or selected by L1, and suppresses any candidate prototype whose
+/// automatic row-wise `row_z` + `sim - row_mean` + top-1 margin calibration
+/// when narrow-cone anisotropy is detected), excludes tags already present on
+/// the article or selected by L1, and suppresses any candidate prototype whose
 /// cosine similarity to an already-selected prototype is
 /// `>= SEMANTIC_DEDUP_THRESHOLD` (`0.90`).
 pub fn match_l2_embeddings(
@@ -1252,13 +1285,12 @@ pub fn match_l2_embeddings(
     }
 
     let raw_values: Vec<f32> = all_sims.iter().map(|(_, s)| *s).collect();
-    let (row_med, row_scale) = robust_upper_tail_stats(&raw_values);
-    let row_min = raw_values.iter().copied().fold(f32::INFINITY, f32::min);
+    let (row_mean, row_std) = row_mean_std(&raw_values);
     let row_max = raw_values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let best_row_z = (row_max - row_mean) / row_std;
     let anisotropic_single = normalized_article.len() >= SINGLE_ARTICLE_ANISOTROPY_MIN_DIM
         && all_sims.len() >= 4
-        && row_min >= 0.55
-        && row_med >= 0.65;
+        && row_mean >= SINGLE_ARTICLE_ANISOTROPY_ROW_MEAN_FLOOR;
     let params = calibrated_l2_params(similarity_threshold);
 
     let mut scored: Vec<(AutoTagCandidate, &Vec<f32>)> = Vec::new();
@@ -1269,9 +1301,12 @@ pub fn match_l2_embeddings(
             continue;
         }
         if anisotropic_single {
-            let row_z = (sim - row_med) / row_scale;
-            let margin_z = (row_max - sim) / row_scale;
-            if sim >= params.abs_floor && row_z >= params.min_row_z && margin_z <= params.max_margin
+            let row_delta = sim - row_mean;
+            let row_z = row_delta / row_std;
+            let margin_z = best_row_z - row_z;
+            if row_z >= params.single_min_row_z
+                && row_delta >= params.single_min_delta
+                && margin_z <= params.single_max_margin_z
             {
                 scored.push((
                     AutoTagCandidate {
@@ -1279,7 +1314,7 @@ pub fn match_l2_embeddings(
                         existing_tag_id: proto.existing_tag_id,
                         layer: TagMatchLayer::L2Embedding,
                         score: sim,
-                        reason: format!("cosine:{sim:.3}|rz:{row_z:.2}"),
+                        reason: format!("cosine:{sim:.3}|rd:{row_delta:.3}|rz:{row_z:.2}"),
                     },
                     &proto.vector,
                 ));
@@ -1472,13 +1507,14 @@ pub fn apply_candidates_to_article(
     Ok(added)
 }
 
-/// Precomputed batch-level script-aware column statistics for L2 calibration.
+/// Precomputed batch-level script-aware `p20` baselines for L2 `Delta(p20)` +
+/// `Row-Z` calibration.
 struct BatchL2Calibrator<'a> {
     prototypes: &'a [TagPrototype],
     proto_dim: usize,
-    global_stats: Vec<(f32, f32)>,
-    cjk_stats: Option<Vec<(f32, f32)>>,
-    non_cjk_stats: Option<Vec<(f32, f32)>>,
+    global_p20: Vec<f32>,
+    cjk_p20: Option<Vec<f32>>,
+    non_cjk_p20: Option<Vec<f32>>,
     /// Per-article normalized vectors keyed by article ID.
     norm_vectors: HashMap<i64, Vec<f32>>,
 }
@@ -1501,6 +1537,7 @@ impl<'a> BatchL2Calibrator<'a> {
         let mut cjk_rows: Vec<Vec<f32>> = Vec::new();
         let mut non_cjk_rows: Vec<Vec<f32>> = Vec::new();
         let mut all_rows: Vec<Vec<f32>> = Vec::new();
+        let mut all_sims_flat: Vec<f32> = Vec::new();
 
         for article in articles {
             let Some(raw_vec) = article_vectors.get(&article.id) else {
@@ -1515,6 +1552,11 @@ impl<'a> BatchL2Calibrator<'a> {
                 .iter()
                 .map(|p| embeddings::dot_product(&norm_v, &p.vector))
                 .collect();
+            for &s in &sims {
+                if s.is_finite() {
+                    all_sims_flat.push(s);
+                }
+            }
             if is_cjk_dominant_article(article) {
                 cjk_rows.push(sims.clone());
             } else {
@@ -1524,26 +1566,40 @@ impl<'a> BatchL2Calibrator<'a> {
             norm_vectors.insert(article.id, norm_v);
         }
 
-        if all_rows.len() < BATCH_CALIBRATION_MIN_ARTICLES {
+        if all_rows.len() < BATCH_CALIBRATION_MIN_ARTICLES || all_sims_flat.is_empty() {
             return None;
         }
 
-        let compute_col_stats = |rows: &[Vec<f32>]| -> Vec<(f32, f32)> {
+        // Fall back to single-article / raw cosine path on isotropic or
+        // synthetic unit-vector corpora whose median prototype cosine sits
+        // below the narrow-cone anisotropy floor.
+        all_sims_flat.sort_by(|a, b| a.total_cmp(b));
+        let overall_median = percentile_sorted(&all_sims_flat, 0.50);
+        if overall_median < BATCH_ANISOTROPY_MEDIAN_FLOOR {
+            return None;
+        }
+
+        let compute_col_p20 = |rows: &[Vec<f32>]| -> Vec<f32> {
             (0..prototypes.len())
                 .map(|p_idx| {
-                    let col: Vec<f32> = rows.iter().map(|r| r[p_idx]).collect();
-                    robust_upper_tail_stats(&col)
+                    let mut col: Vec<f32> = rows
+                        .iter()
+                        .map(|r| r[p_idx])
+                        .filter(|v| v.is_finite())
+                        .collect();
+                    col.sort_by(|a, b| a.total_cmp(b));
+                    percentile_sorted(&col, 0.20)
                 })
                 .collect()
         };
 
-        let global_stats = compute_col_stats(&all_rows);
-        let (cjk_stats, non_cjk_stats) = if cjk_rows.len() >= SCRIPT_GROUP_MIN_ARTICLES
+        let global_p20 = compute_col_p20(&all_rows);
+        let (cjk_p20, non_cjk_p20) = if cjk_rows.len() >= SCRIPT_GROUP_MIN_ARTICLES
             && non_cjk_rows.len() >= SCRIPT_GROUP_MIN_ARTICLES
         {
             (
-                Some(compute_col_stats(&cjk_rows)),
-                Some(compute_col_stats(&non_cjk_rows)),
+                Some(compute_col_p20(&cjk_rows)),
+                Some(compute_col_p20(&non_cjk_rows)),
             )
         } else {
             (None, None)
@@ -1552,9 +1608,9 @@ impl<'a> BatchL2Calibrator<'a> {
         Some(Self {
             prototypes,
             proto_dim,
-            global_stats,
-            cjk_stats,
-            non_cjk_stats,
+            global_p20,
+            cjk_p20,
+            non_cjk_p20,
             norm_vectors,
         })
     }
@@ -1570,7 +1626,7 @@ impl<'a> BatchL2Calibrator<'a> {
             return Some(Vec::new());
         }
 
-        let col_stats = match (&self.cjk_stats, &self.non_cjk_stats) {
+        let col_p20 = match (&self.cjk_p20, &self.non_cjk_p20) {
             (Some(cjk), Some(non_cjk)) => {
                 if is_cjk_dominant_article(article) {
                     cjk.as_slice()
@@ -1578,27 +1634,29 @@ impl<'a> BatchL2Calibrator<'a> {
                     non_cjk.as_slice()
                 }
             }
-            _ => self.global_stats.as_slice(),
+            _ => self.global_p20.as_slice(),
         };
 
         let params = calibrated_l2_params(settings.similarity_threshold);
         let mut sims = Vec::with_capacity(self.prototypes.len());
-        let mut col_zs = Vec::with_capacity(self.prototypes.len());
-        let mut best_col_z = f32::NEG_INFINITY;
+        let mut deltas = Vec::with_capacity(self.prototypes.len());
+        let mut best_delta = f32::NEG_INFINITY;
 
         for (idx, proto) in self.prototypes.iter().enumerate() {
             let sim = embeddings::dot_product(norm_v, &proto.vector);
-            let (med, scale) = col_stats[idx];
-            let cz = (sim - med) / scale;
+            // Absolute cosine increment above negative-sample p20 baseline;
+            // intentionally NOT divided by per-tag variance so popular tags
+            // are never crushed and rare noisy tags are never inflated.
+            let delta = sim - col_p20[idx];
             sims.push(sim);
-            col_zs.push(cz);
-            if cz > best_col_z {
-                best_col_z = cz;
+            deltas.push(delta);
+            if delta > best_delta {
+                best_delta = delta;
             }
         }
 
-        let (row_med, row_scale) = robust_upper_tail_stats(&col_zs);
-        let require_row_z = col_zs.len() >= 3;
+        let (row_mean, row_std) = row_mean_std(&deltas);
+        let require_row_z = deltas.len() >= 3;
 
         let mut accepted_vectors: Vec<&Vec<f32>> = self
             .prototypes
@@ -1614,11 +1672,10 @@ impl<'a> BatchL2Calibrator<'a> {
                 continue;
             }
             let sim = sims[idx];
-            let cz = col_zs[idx];
-            let rz = (cz - row_med) / row_scale;
-            let margin = best_col_z - cz;
-            if sim >= params.abs_floor
-                && cz >= params.min_col_z
+            let delta = deltas[idx];
+            let rz = (delta - row_mean) / row_std;
+            let margin = best_delta - delta;
+            if delta >= params.min_delta
                 && (!require_row_z || rz >= params.min_row_z)
                 && margin <= params.max_margin
             {
@@ -1628,9 +1685,9 @@ impl<'a> BatchL2Calibrator<'a> {
                         existing_tag_id: proto.existing_tag_id,
                         layer: TagMatchLayer::L2Embedding,
                         score: sim,
-                        reason: format!("cosine:{sim:.3}|cz:{cz:.2}|rz:{rz:.2}"),
+                        reason: format!("cosine:{sim:.3}|d20:{delta:.3}|rz:{rz:.2}"),
                     },
-                    cz,
+                    delta,
                     &proto.vector,
                 ));
             }
@@ -3290,6 +3347,49 @@ mod tests {
         assert!(
             count_low >= count_mid && count_mid >= count_high,
             "expected monotonic counts: low={count_low}, mid={count_mid}, high={count_high}"
+        );
+
+        // High-prevalence tag resilience: even if ~44% of articles in each script
+        // group match Topic0 (7/16 CJK + 7/16 non-CJK, which contaminates p84 and
+        // crushes col_z), Delta(p20) keeps full recall because p20 stays in the
+        // negative baseline.
+        let mut popular_vectors = vectors.clone();
+        for i in (0..7usize).chain(16..23usize) {
+            let id = (i + 1) as i64;
+            popular_vectors.insert(id, normalized_cone_vector(dim, &base, 4, 0.48));
+        }
+        let popular_cal = BatchL2Calibrator::build(&articles, &popular_vectors, &prototypes)
+            .expect("popular-tag anisotropic batch should activate");
+        let popular_hit = popular_cal
+            .match_article(&articles[0], &empty_excl, &settings_with(0.78))
+            .unwrap();
+        assert_eq!(popular_hit.len(), 1);
+        assert_eq!(popular_hit[0].tag_name, "Topic0");
+
+        // Isotropic synthetic vectors (median cosine < 0.60) must fall back (return None).
+        let iso_protos: Vec<TagPrototype> = (0..4)
+            .map(|p| {
+                let mut v = vec![0.0f32; dim];
+                v[p] = 1.0;
+                TagPrototype {
+                    tag_name: format!("Iso{p}"),
+                    existing_tag_id: Some((p + 1) as i64),
+                    vector: v,
+                }
+            })
+            .collect();
+        let iso_vectors: HashMap<i64, Vec<f32>> = articles
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let mut v = vec![0.0f32; dim];
+                v[i % dim] = 1.0;
+                (a.id, v)
+            })
+            .collect();
+        assert!(
+            BatchL2Calibrator::build(&articles, &iso_vectors, &iso_protos).is_none(),
+            "isotropic vectors (median < 0.60) should fall back to raw cosine path"
         );
     }
 

@@ -253,12 +253,47 @@ fn vector_z_cut(threshold: f64) -> f64 {
 /// Small numerical safety margin for Cauchy-Schwarz bounding-sphere pruning so
 /// `f32`/`f64` rounding can never falsely prune a qualifying cluster.
 const PRUNE_EPS: f64 = 1e-5;
-/// Floor on robust upper-tail scale `p84.13 - median` so tight similarity bands
-/// never explode Z-scores on minor noise.
-const ROBUST_UPPER_SIGMA_FLOOR: f64 = 0.008;
-/// Low-similarity safety floor so completely unrelated articles are never
-/// admitted even if a topic's background median sits unusually low.
+/// Minimum sampled articles before narrow-cone `Delta(p25)` calibration engages.
+const DELTA_P25_MIN_SAMPLES: usize = 20;
+/// Minimum sampled articles in BOTH CJK and non-CJK script groups before
+/// per-script `p25` baselines are computed separately.
+const DELTA_P25_MIN_SCRIPT_GROUP: usize = 15;
+/// Median cosine at or above which a topic's window distribution is treated as
+/// narrow-cone anisotropic (below this, symmetric `(mean, std)` Z-score runs).
+const DELTA_P25_ANISOTROPY_MEDIAN_FLOOR: f64 = 0.60;
+/// Default script-group `Delta(p25)` threshold at `DEFAULT_THRESHOLD`.
+const DEFAULT_SCRIPT_DELTA_P25: f64 = 0.050;
+/// Default global `Delta(p25)` threshold at `DEFAULT_THRESHOLD`.
+const DEFAULT_GLOBAL_DELTA_P25: f64 = 0.035;
+/// Low-similarity safety floor for anisotropic `Delta(p25)` admission.
 const MIN_VECTOR_ADMISSION_SIM: f64 = 0.55;
+
+/// Whether a headline belongs to the CJK script group for per-script `p25`
+/// baseline calibration.
+fn is_cjk_title(title: &str) -> bool {
+    title
+        .chars()
+        .filter(|&ch| crate::search::is_cjk_char(ch))
+        .take(2)
+        .count()
+        >= 2
+}
+
+/// Smoothly map a topic's `z_cut` (derived from `threshold` via
+/// [`vector_z_cut`]) to `(script_delta_min, global_delta_min)`.
+///
+/// At `DEFAULT_THRESHOLD` (`z_cut = 2.0`), returns `(0.050, 0.035)`.
+fn topic_delta_thresholds(z_cut: f64) -> (f64, f64) {
+    let default_z = vector_z_cut(DEFAULT_THRESHOLD);
+    let shift = if z_cut.is_finite() {
+        z_cut - default_z
+    } else {
+        0.0
+    };
+    let script_delta_min = (DEFAULT_SCRIPT_DELTA_P25 + shift * 0.025).clamp(0.025, 0.095);
+    let global_delta_min = (DEFAULT_GLOBAL_DELTA_P25 + shift * 0.020).clamp(0.015, 0.075);
+    (script_delta_min, global_delta_min)
+}
 
 fn percentile_sorted_f64(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
@@ -278,24 +313,114 @@ fn percentile_sorted_f64(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Robust upper-tail band calibration `(median, upper_sigma)` where
-/// `upper_sigma = (p84.13 - median).max(0.008)`.
-///
-/// In multilingual libraries (e.g. Chinese topics evaluated against mixed
-/// Chinese + English articles), cross-language non-matches create a heavy
-/// left-skewed tail that depresses symmetric `mean` and inflates `std`.
-/// Measuring spread strictly on the upper half (`p84.13 - median`) keeps
-/// recall consistent across all languages.
-fn robust_upper_tail_band(sims: &[f64]) -> (f64, f64) {
-    let mut sorted: Vec<f64> = sims.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
-        return (0.0, 0.0);
+/// Similarity band calibration mode for a topic's vector channel.
+#[derive(Debug, Clone, Copy)]
+enum TopicBand {
+    /// Original symmetric `(mean, std)` Z-score for isotropic / synthetic
+    /// vectors (`median < 0.60`) or small samples (`< 20`).
+    ZScore { mean: f64, std: f64 },
+    /// Script-aware + global dual-baseline `Delta(p25)` for anisotropic
+    /// multilingual embeddings (`median >= 0.60`, `n >= 20`).
+    DeltaP25 {
+        global_p25: f64,
+        /// `(cjk_p25, non_cjk_p25)` when both script groups have `>= 15` samples.
+        script_p25: Option<(f64, f64)>,
+    },
+}
+
+impl TopicBand {
+    /// Minimum cosine similarity required to admit an article, or `None` if
+    /// the band cannot admit anything (e.g. zero variance in Z-score mode).
+    fn min_admission_sim(&self, is_cjk: bool, z_cut: f64) -> Option<f64> {
+        match *self {
+            TopicBand::ZScore { mean, std } => (std > 0.0).then_some(mean + z_cut * std),
+            TopicBand::DeltaP25 {
+                global_p25,
+                script_p25,
+            } => {
+                let (script_delta_min, global_delta_min) = topic_delta_thresholds(z_cut);
+                let cut = match script_p25 {
+                    Some((cjk_p25, non_cjk_p25)) => {
+                        let sp25 = if is_cjk { cjk_p25 } else { non_cjk_p25 };
+                        (sp25 + script_delta_min).max(global_p25 + global_delta_min)
+                    }
+                    None => global_p25 + script_delta_min.max(global_delta_min),
+                };
+                Some(cut.max(MIN_VECTOR_ADMISSION_SIM))
+            }
+        }
     }
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let median = percentile_sorted_f64(&sorted, 0.50);
-    let p84 = percentile_sorted_f64(&sorted, 0.8413);
-    let upper_sigma = (p84 - median).max(ROBUST_UPPER_SIGMA_FLOOR);
-    (median, upper_sigma)
+
+    fn admits_sim(&self, sim: f64, is_cjk: bool, z_cut: f64) -> bool {
+        match *self {
+            TopicBand::ZScore { mean, std } => std > 0.0 && (sim - mean) / std >= z_cut,
+            TopicBand::DeltaP25 { .. } => self
+                .min_admission_sim(is_cjk, z_cut)
+                .is_some_and(|cut| sim >= cut),
+        }
+    }
+}
+
+/// Calibrate a topic's similarity band from `(similarity, is_cjk)` window
+/// samples.
+///
+/// When `n >= 20` and narrow-cone anisotropy is detected (`median >= 0.60`),
+/// uses script-aware + global dual-baseline `Delta(p25)` (immune to both
+/// cross-language left-skew and high-prevalence topic contamination of `p84`).
+/// Otherwise falls back to symmetric `(mean, std)` Z-score.
+fn calibrate_topic_band(samples: &[(f64, bool)]) -> TopicBand {
+    let mut all: Vec<f64> = samples
+        .iter()
+        .map(|(s, _)| *s)
+        .filter(|s| s.is_finite())
+        .collect();
+    if all.is_empty() {
+        return TopicBand::ZScore {
+            mean: 0.0,
+            std: 0.0,
+        };
+    }
+    all.sort_by(|a, b| a.total_cmp(b));
+    let median = percentile_sorted_f64(&all, 0.50);
+    if all.len() >= DELTA_P25_MIN_SAMPLES && median >= DELTA_P25_ANISOTROPY_MEDIAN_FLOOR {
+        let global_p25 = percentile_sorted_f64(&all, 0.25);
+        let mut cjk: Vec<f64> = Vec::new();
+        let mut non_cjk: Vec<f64> = Vec::new();
+        for &(s, is_cjk) in samples {
+            if !s.is_finite() {
+                continue;
+            }
+            if is_cjk {
+                cjk.push(s);
+            } else {
+                non_cjk.push(s);
+            }
+        }
+        let script_p25 = if cjk.len() >= DELTA_P25_MIN_SCRIPT_GROUP
+            && non_cjk.len() >= DELTA_P25_MIN_SCRIPT_GROUP
+        {
+            cjk.sort_by(|a, b| a.total_cmp(b));
+            non_cjk.sort_by(|a, b| a.total_cmp(b));
+            Some((
+                percentile_sorted_f64(&cjk, 0.25),
+                percentile_sorted_f64(&non_cjk, 0.25),
+            ))
+        } else {
+            None
+        };
+        return TopicBand::DeltaP25 {
+            global_p25,
+            script_p25,
+        };
+    }
+
+    let n = all.len() as f64;
+    let mean = all.iter().sum::<f64>() / n;
+    let variance = all.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n;
+    TopicBand::ZScore {
+        mean,
+        std: variance.sqrt(),
+    }
 }
 
 #[cfg(test)]
@@ -368,12 +493,11 @@ struct TopicModel {
     seeds: Vec<f32>,
     cluster_means: Vec<f32>,
     clusters: Vec<SeedCluster>,
-    mean: f64,
-    std: f64,
+    band: TopicBand,
 }
 
 impl TopicModel {
-    fn from_seeds(seed_vecs: Vec<Vec<f32>>, mean: f64, std: f64) -> Self {
+    fn from_seeds(seed_vecs: Vec<Vec<f32>>, band: TopicBand) -> Self {
         let dim = seed_vecs.first().map_or(0, Vec::len);
         if dim == 0 {
             return Self {
@@ -381,8 +505,7 @@ impl TopicModel {
                 seeds: Vec::new(),
                 cluster_means: Vec::new(),
                 clusters: Vec::new(),
-                mean,
-                std,
+                band,
             };
         }
         // Exact bit-level deduplication (canonicalizing -0.0 to 0.0) in input order.
@@ -413,8 +536,7 @@ impl TopicModel {
                 seeds: Vec::new(),
                 cluster_means: Vec::new(),
                 clusters: Vec::new(),
-                mean,
-                std,
+                band,
             };
         }
 
@@ -544,8 +666,7 @@ impl TopicModel {
             seeds,
             cluster_means,
             clusters,
-            mean,
-            std,
+            band,
         }
     }
 
@@ -579,14 +700,14 @@ impl TopicModel {
         best
     }
 
-    /// The similarity when it clears `z_cut` (and the low-similarity safety
-    /// floor), else `None`.
-    fn admits(&self, v: &[f32], z_cut: f64) -> Option<f64> {
-        if self.dim == 0 || v.len() != self.dim || self.std <= 0.0 || self.clusters.is_empty() {
+    /// The similarity when it clears the topic's calibrated band threshold,
+    /// else `None`.
+    fn admits(&self, v: &[f32], is_cjk: bool, z_cut: f64) -> Option<f64> {
+        if self.dim == 0 || v.len() != self.dim || self.clusters.is_empty() {
             return None;
         }
+        let min_sim = self.band.min_admission_sim(is_cjk, z_cut)?;
         let v_norm = f64::from(embeddings::dot_product(v, v)).sqrt();
-        let min_sim = (self.mean + z_cut * self.std).max(MIN_VECTOR_ADMISSION_SIM);
         let mut best: Option<f64> = None;
         for cluster in &self.clusters {
             let mean_vec = &self.cluster_means[cluster.mean_offset..cluster.mean_offset + self.dim];
@@ -609,7 +730,7 @@ impl TopicModel {
             }
         }
         let sim = best?;
-        (sim >= MIN_VECTOR_ADMISSION_SIM && (sim - self.mean) / self.std >= z_cut).then_some(sim)
+        self.band.admits_sim(sim, is_cjk, z_cut).then_some(sim)
     }
 }
 
@@ -696,23 +817,31 @@ fn build_topic_model(
     // Similarity band over a deterministic sample of the window (the row set
     // is ordered by id, so a stride is a stable spread across the window).
     let stride = (eligible.len() / MODEL_SAMPLE).max(1);
-    let sample: Vec<&[f32]> = eligible
+    let sample: Vec<(&[f32], bool)> = eligible
         .iter()
         .step_by(stride)
         .take(MODEL_SAMPLE)
-        .filter_map(|c| embeddings.get(&c.id).map(Vec::as_slice))
+        .filter_map(|c| {
+            embeddings
+                .get(&c.id)
+                .map(|v| (v.as_slice(), is_cjk_title(&c.title)))
+        })
         .collect();
     if sample.len() < 50 {
         return None;
     }
-    let mut model = TopicModel::from_seeds(seed_vecs, 0.0, 0.0);
-    let sims: Vec<f64> = sample
+    let mut model = TopicModel::from_seeds(
+        seed_vecs,
+        TopicBand::ZScore {
+            mean: 0.0,
+            std: 0.0,
+        },
+    );
+    let sims: Vec<(f64, bool)> = sample
         .iter()
-        .map(|v| model.similarity(v))
-        .collect::<Option<Vec<f64>>>()?;
-    let (median, upper_sigma) = robust_upper_tail_band(&sims);
-    model.mean = median;
-    model.std = upper_sigma;
+        .map(|&(v, is_cjk)| model.similarity(v).map(|s| (s, is_cjk)))
+        .collect::<Option<Vec<(f64, bool)>>>()?;
+    model.band = calibrate_topic_band(&sims);
     Some(model)
 }
 
@@ -1407,6 +1536,7 @@ impl TopicBatchMatcher {
     ) -> AppResult<usize> {
         let mut vectors = ArticleVectors::new(conn);
         let title_lower = title.to_lowercase();
+        let title_is_cjk = is_cjk_title(title);
         // Score every topic before writing any of them: a lookup error half-way
         // must leave the article's existing memberships untouched instead of
         // demoting it from the topics that were already rewritten.
@@ -1415,7 +1545,7 @@ impl TopicBatchMatcher {
             let vector = match (&def.model, def.centroid_model.as_deref()) {
                 (Some(m), Some(model_id)) => vectors
                     .get(article_id, Some(model_id))?
-                    .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
+                    .and_then(|(v, _, _)| m.admits(v, title_is_cjk, def.z_cut)),
                 _ => None,
             };
             decisions.push((
@@ -1491,6 +1621,7 @@ impl TopicBatchMatcher {
     ) -> f64 {
         let mut vectors = ArticleVectors::new(conn);
         let title_lower = title.to_lowercase();
+        let title_is_cjk = is_cjk_title(title);
         for def in self.defs.iter().filter(|d| d.pinned) {
             // Best effort: the bonus is a heuristic, so a failed vector read just
             // means no bonus here; the caller's own write path reports errors.
@@ -1499,7 +1630,7 @@ impl TopicBatchMatcher {
                     .get(article_id, Some(model_id))
                     .ok()
                     .flatten()
-                    .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
+                    .and_then(|(v, _, _)| m.admits(v, title_is_cjk, def.z_cut)),
                 _ => None,
             };
             if score_article_for_topic(
@@ -1688,7 +1819,9 @@ pub fn preview_matches(
     for candidate in &window.candidates {
         let tags = window.tag_map.get(&candidate.id).unwrap_or(&empty);
         let vector = match (&model, window.embeddings.get(&candidate.id)) {
-            (Some(m), Some(v)) if candidate.vector_eligible => m.admits(v, z_cut),
+            (Some(m), Some(v)) if candidate.vector_eligible => {
+                m.admits(v, is_cjk_title(&candidate.title), z_cut)
+            }
             _ => None,
         };
         if let Some((score, source, _)) =
@@ -1771,7 +1904,9 @@ fn rematch_topic_with_window(
     for candidate in &window.candidates {
         let tags = window.tag_map.get(&candidate.id).unwrap_or(&empty);
         let vector = match (&model, window.embeddings.get(&candidate.id)) {
-            (Some(m), Some(v)) if candidate.vector_eligible => m.admits(v, z_cut),
+            (Some(m), Some(v)) if candidate.vector_eligible => {
+                m.admits(v, is_cjk_title(&candidate.title), z_cut)
+            }
             _ => None,
         };
         if let Some((score, source, tag)) =
@@ -2546,11 +2681,19 @@ mod tests {
     /// mapping onto a z cut.
     #[test]
     fn vector_admission_is_relative_to_the_topic_band() {
-        let model = TopicModel::from_seeds(vec![vec![1.0, 0.0]], 0.84, 0.03);
+        let model = TopicModel::from_seeds(
+            vec![vec![1.0, 0.0]],
+            TopicBand::ZScore {
+                mean: 0.84,
+                std: 0.03,
+            },
+        );
         // 0.88 is +1.33σ — inside the band every generic story occupies.
-        assert!(model.admits(&[0.88, 0.475], 2.0).is_none());
+        assert!(model.admits(&[0.88, 0.475], false, 2.0).is_none());
         // 0.94 is +3.33σ — outside everything but the topic's own stories.
-        let admitted = model.admits(&[0.94, 0.341], 2.0).expect("+3.3σ admits");
+        let admitted = model
+            .admits(&[0.94, 0.341], false, 2.0)
+            .expect("+3.3σ admits");
         assert!(admitted > 0.93);
         approx(vector_z_cut(DEFAULT_THRESHOLD), 2.0);
         approx(vector_z_cut(MIN_THRESHOLD), Z_CUT_LOOSE);
@@ -3449,15 +3592,18 @@ mod tests {
 
         let band = if !seed_vecs.is_empty() && model_id.is_some() {
             let stride = (eligible.len() / MODEL_SAMPLE).max(1);
-            let sample: Vec<&Vec<f32>> = eligible
+            let sample: Vec<(&Vec<f32>, bool)> = eligible
                 .iter()
                 .step_by(stride)
                 .take(MODEL_SAMPLE)
-                .filter_map(|(id, _, _)| stored.get(id))
+                .filter_map(|(id, title, _)| stored.get(id).map(|v| (v, is_cjk_title(title))))
                 .collect();
             if sample.len() >= 50 {
-                let sims: Option<Vec<f64>> = sample.iter().map(|v| bf_sim(v, &seed_vecs)).collect();
-                sims.map(|sims| robust_upper_tail_band(&sims))
+                let sims: Option<Vec<(f64, bool)>> = sample
+                    .iter()
+                    .map(|&(v, is_cjk)| bf_sim(v, &seed_vecs).map(|s| (s, is_cjk)))
+                    .collect();
+                sims.map(|sims| calibrate_topic_band(&sims))
             } else {
                 None
             }
@@ -3471,13 +3617,10 @@ mod tests {
         for (article_id, title, author) in &candidates {
             let tags = tag_map.get(article_id).unwrap_or(&empty);
             let vector = match (band, stored.get(article_id)) {
-                (Some((median, upper_sigma)), Some(v))
-                    if upper_sigma > 0.0 && vector_eligible(title, author.as_deref()) =>
-                {
-                    bf_sim(v, &seed_vecs).and_then(|sim| {
-                        (sim >= MIN_VECTOR_ADMISSION_SIM && (sim - median) / upper_sigma >= z_cut)
-                            .then_some(sim)
-                    })
+                (Some(band), Some(v)) if vector_eligible(title, author.as_deref()) => {
+                    let is_cjk = is_cjk_title(title);
+                    bf_sim(v, &seed_vecs)
+                        .and_then(|sim| band.admits_sim(sim, is_cjk, z_cut).then_some(sim))
                 }
                 _ => None,
             };
@@ -4143,51 +4286,69 @@ mod tests {
     }
 
     #[test]
-    fn robust_upper_tail_band_recovers_left_skewed_multilingual_recall() {
-        // Simulate a Chinese topic scored against a mixed corpus:
-        // 30 English/other articles form a heavy left tail (0.72..0.77),
-        // 65 background articles cluster around 0.82..0.84,
-        // and 5 true Chinese matches sit at 0.87..0.89.
-        let mut sims = Vec::new();
-        for i in 0..30 {
-            sims.push(0.72 + (i as f64) * 0.0015);
+    fn delta_p25_band_recovers_popular_and_multilingual_topics_with_zscore_fallback() {
+        // Simulate a bilingual anisotropic library (median >= 0.60) where:
+        // - 20 non-CJK background articles sit at 0.72..0.76 (p25 ~ 0.73),
+        // - 20 CJK background articles sit at 0.79..0.82 (p25 ~ 0.80),
+        // - 12 high-prevalence true matches (both CJK & non-CJK) sit at 0.86..0.89.
+        // Because true matches exceed 16% of the corpus, p84 would be polluted;
+        // Delta(p25) uses the 25th percentile so popular topics keep high recall.
+        let mut samples = Vec::new();
+        for i in 0..20 {
+            samples.push((0.72 + (i as f64) * 0.002, false));
         }
-        for i in 0..65 {
-            sims.push(0.82 + (i as f64) * 0.0003);
+        for i in 0..20 {
+            samples.push((0.79 + (i as f64) * 0.0015, true));
         }
-        for i in 0..5 {
-            sims.push(0.87 + (i as f64) * 0.004);
+        for i in 0..6 {
+            samples.push((0.86 + (i as f64) * 0.005, true));
+            samples.push((0.82 + (i as f64) * 0.005, false));
         }
 
-        // Compare old symmetric (mean, std) vs new robust upper-tail (median, p84.13 - median).
-        let n = sims.len() as f64;
-        let mean = sims.iter().sum::<f64>() / n;
-        let std = (sims.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n).sqrt();
-        let (median, upper_scale) = robust_upper_tail_band(&sims);
-
-        // With left skew, upper_scale is much tighter than symmetric std.
+        let band = calibrate_topic_band(&samples);
         assert!(
-            upper_scale < std * 0.6,
-            "expected tighter upper_scale ({upper_scale:.4}) than symmetric std ({std:.4})"
+            matches!(
+                band,
+                TopicBand::DeltaP25 {
+                    script_p25: Some(_),
+                    ..
+                }
+            ),
+            "expected bilingual DeltaP25 band, got {band:?}"
         );
 
-        let z_cut = vector_z_cut(DEFAULT_THRESHOLD); // 2.2
-        let robust_cutoff = median + z_cut * upper_scale;
-        let sym_cutoff = mean + z_cut * std;
+        let default_z = vector_z_cut(DEFAULT_THRESHOLD);
+        // True CJK match (0.87) and true non-CJK match (0.82) both pass.
+        assert!(band.admits_sim(0.87, true, default_z));
+        assert!(band.admits_sim(0.82, false, default_z));
+        // Background articles in both scripts are rejected.
+        assert!(!band.admits_sim(0.81, true, default_z));
+        assert!(!band.admits_sim(0.76, false, default_z));
 
-        // True match at 0.875 is admitted by robust upper-tail but rejected by symmetric std.
+        // Strict threshold requires a larger delta than loose threshold.
+        let loose_cut = band
+            .min_admission_sim(true, vector_z_cut(MIN_THRESHOLD))
+            .unwrap();
+        let default_cut = band.min_admission_sim(true, default_z).unwrap();
+        let strict_cut = band
+            .min_admission_sim(true, vector_z_cut(MAX_THRESHOLD))
+            .unwrap();
+        assert!(loose_cut < default_cut && default_cut < strict_cut);
+
+        // Isotropic / synthetic low-baseline corpus (median < 0.60) falls back to ZScore.
+        let isotropic: Vec<(f64, bool)> = (0..30)
+            .map(|i| (0.05 + (i as f64) * 0.01, i % 2 == 0))
+            .collect();
         assert!(
-            0.875 >= robust_cutoff,
-            "true match 0.875 should pass robust cutoff {robust_cutoff:.4}"
+            matches!(calibrate_topic_band(&isotropic), TopicBand::ZScore { .. }),
+            "isotropic samples should fall back to ZScore"
         );
+
+        // Small sample (< 20) also falls back to ZScore even with high cosines.
+        let small: Vec<(f64, bool)> = (0..15).map(|i| (0.80 + (i as f64) * 0.005, true)).collect();
         assert!(
-            0.875 < sym_cutoff,
-            "symmetric cutoff {sym_cutoff:.4} would have rejected true match 0.875"
-        );
-        // Background article at 0.835 is still rejected by robust upper-tail.
-        assert!(
-            0.835 < robust_cutoff,
-            "background 0.835 must remain below robust cutoff {robust_cutoff:.4}"
+            matches!(calibrate_topic_band(&small), TopicBand::ZScore { .. }),
+            "small samples (< 20) should fall back to ZScore"
         );
     }
 

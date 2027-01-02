@@ -704,12 +704,29 @@ struct CandidateFeatures {
     numeric_tokens: HashSet<String>,
     /// CJK character bigrams from title + lead for same-language ZH/JA overlap.
     cjk_bigrams: HashSet<String>,
+    /// Normalized ASCII digit sequences extracted strictly from the title
+    /// (e.g. `#12`, `Vol.1`, `第12期`, `2025`) to prevent linking different
+    /// issues of the same newsletter/series from the same feed.
+    title_issue_numbers: HashSet<String>,
+    /// Lexical tokens extracted strictly from the title for same-feed title
+    /// overlap checks.
+    title_latin_tokens: HashSet<String>,
+    title_numeric_tokens: HashSet<String>,
+    title_cjk_bigrams: HashSet<String>,
     /// Dominant script flags for cross-lingual batch detection.
     has_cjk: bool,
     has_latin: bool,
     /// Parsed publish timestamp (epoch seconds) if available.
     timestamp_secs: Option<i64>,
 }
+
+/// Minimum title token/bigram Jaccard overlap below which same-feed articles
+/// (with distinct canonical URLs) must clear a much stricter centered cosine
+/// threshold (`SAME_FEED_LOW_OVERLAP_MIN_CENTERED_COSINE`) to form an edge.
+const SAME_FEED_LOW_TITLE_OVERLAP_THRESHOLD: f32 = 0.45;
+/// Centered cosine threshold required for same-feed articles with low title
+/// overlap (and no conflicting issue numbers) to form a vector edge.
+const SAME_FEED_LOW_OVERLAP_MIN_CENTERED_COSINE: f32 = 0.78;
 
 /// High-frequency English stopwords and generic web/tech boilerplate terms
 /// ignored when extracting Latin entity anchors.
@@ -1037,16 +1054,103 @@ fn extract_lexical_tokens(text: &str) -> LexicalTokens {
     }
 }
 
+/// Extract normalized ASCII digit runs from a title (e.g. `#12`, `Vol.1`,
+/// `第12期`, `2025`) so different issues/episodes of the same feed series are
+/// detected even when they share a boilerplate title template.
+fn extract_title_issue_numbers(title: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut buf = String::new();
+    let flush = |buf: &mut String, out: &mut HashSet<String>| {
+        if !buf.is_empty() {
+            let trimmed = buf.trim_start_matches('0');
+            if trimmed.is_empty() {
+                out.insert("0".to_string());
+            } else {
+                out.insert(trimmed.to_string());
+            }
+            buf.clear();
+        }
+    };
+    for ch in title.chars() {
+        if ch.is_ascii_digit() {
+            buf.push(ch);
+        } else {
+            flush(&mut buf, &mut out);
+        }
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
+/// True when two candidates come from the same `feed_id` and do not share an
+/// identical canonical URL.
+fn is_same_feed_distinct_url(
+    candidates: &[DedupCandidateRow],
+    features: &[CandidateFeatures],
+    i: usize,
+    j: usize,
+) -> bool {
+    if candidates[i].feed_id != candidates[j].feed_id {
+        return false;
+    }
+    !matches!(
+        (&features[i].canonical_url, &features[j].canonical_url),
+        (Some(ua), Some(ub)) if ua == ub
+    )
+}
+
+/// True when both titles contain issue/volume/year digit sequences and the two
+/// sets differ (e.g. `#12` vs `#13`, `Vol.1` vs `Vol.2`, `第12期` vs `第13期`,
+/// `2025` vs `2026`).
+fn has_conflicting_title_numbers(a: &CandidateFeatures, b: &CandidateFeatures) -> bool {
+    !a.title_issue_numbers.is_empty()
+        && !b.title_issue_numbers.is_empty()
+        && a.title_issue_numbers != b.title_issue_numbers
+}
+
+/// Unified Jaccard overlap across title Latin tokens, numeric tokens, and CJK
+/// bigrams.
+fn title_token_overlap(a: &CandidateFeatures, b: &CandidateFeatures) -> f32 {
+    let shared_latin = a
+        .title_latin_tokens
+        .intersection(&b.title_latin_tokens)
+        .count();
+    let shared_num = a
+        .title_numeric_tokens
+        .intersection(&b.title_numeric_tokens)
+        .count();
+    let shared_cjk = a
+        .title_cjk_bigrams
+        .intersection(&b.title_cjk_bigrams)
+        .count();
+    let shared = shared_latin + shared_num + shared_cjk;
+    let total_a =
+        a.title_latin_tokens.len() + a.title_numeric_tokens.len() + a.title_cjk_bigrams.len();
+    let total_b =
+        b.title_latin_tokens.len() + b.title_numeric_tokens.len() + b.title_cjk_bigrams.len();
+    let union = total_a + total_b - shared;
+    if union == 0 {
+        0.0
+    } else {
+        (shared as f32) / (union as f32)
+    }
+}
+
 fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
     let lead: String = c.body_text.trim().chars().take(120).collect();
     let combined = format!("{} {}", c.title, lead);
     let tokens = extract_lexical_tokens(&combined);
+    let title_tokens = extract_lexical_tokens(&c.title);
 
     CandidateFeatures {
         canonical_url: c.url.as_deref().and_then(canonical_article_url),
         latin_tokens: tokens.latin_tokens,
         numeric_tokens: tokens.numeric_tokens,
         cjk_bigrams: tokens.cjk_bigrams,
+        title_issue_numbers: extract_title_issue_numbers(&c.title),
+        title_latin_tokens: title_tokens.latin_tokens,
+        title_numeric_tokens: title_tokens.numeric_tokens,
+        title_cjk_bigrams: title_tokens.cjk_bigrams,
         has_cjk: tokens.has_cjk,
         has_latin: tokens.has_latin,
         timestamp_secs: parse_candidate_timestamp(c),
@@ -1286,6 +1390,16 @@ fn build_calibrated_vector_edges(
             let z = (c_sim - mean_f32) / sd;
             let orig_i = embedded[i].0;
             let orig_j = embedded[j].0;
+            let same_feed_distinct =
+                is_same_feed_distinct_url(candidates, features, orig_i, orig_j);
+            if same_feed_distinct
+                && has_conflicting_title_numbers(&features[orig_i], &features[orig_j])
+            {
+                continue;
+            }
+            let same_feed_low_title_overlap = same_feed_distinct
+                && title_token_overlap(&features[orig_i], &features[orig_j])
+                    < SAME_FEED_LOW_TITLE_OVERLAP_THRESHOLD;
             let pair_key = if orig_i < orig_j {
                 (orig_i, orig_j)
             } else {
@@ -1297,12 +1411,21 @@ fn build_calibrated_vector_edges(
                 cfg.time_boost_window_hours,
             );
             let corroborated = lexical_corroborated.contains(&pair_key);
-            let passes_z = (z >= cfg.vector_z_threshold && c_sim >= cfg.min_centered_cosine)
-                || (corroborated
-                    && z >= cfg.corroborated_z_threshold
-                    && c_sim >= cfg.min_centered_cosine);
-            let passes_raw_safety = raw_sim >= cfg.raw_cosine_safety_net;
-            if passes_z || passes_raw_safety {
+            let passes = if same_feed_low_title_overlap {
+                // Same-feed articles with distinct URLs and low title overlap
+                // (typical of recurring newsletters/columns) must clear a much
+                // stricter centered cosine threshold and cannot ride on raw
+                // cosine safety net or lexical boilerplate corroboration.
+                z >= cfg.vector_z_threshold && c_sim >= SAME_FEED_LOW_OVERLAP_MIN_CENTERED_COSINE
+            } else {
+                let passes_z = (z >= cfg.vector_z_threshold && c_sim >= cfg.min_centered_cosine)
+                    || (corroborated
+                        && z >= cfg.corroborated_z_threshold
+                        && c_sim >= cfg.min_centered_cosine);
+                let passes_raw_safety = raw_sim >= cfg.raw_cosine_safety_net;
+                passes_z || passes_raw_safety
+            };
+            if passes {
                 let weight = (z.max(0.0) * 0.25 + c_sim.max(0.0) * 0.5) * time_boost;
                 edges.push((orig_i, orig_j, weight.max(0.5)));
             }
@@ -1534,6 +1657,13 @@ pub fn plan_stage1_batches(
         }
     }
     for (i, j) in candidate_pairs {
+        if is_same_feed_distinct_url(candidates, &features, i, j)
+            && (has_conflicting_title_numbers(&features[i], &features[j])
+                || title_token_overlap(&features[i], &features[j])
+                    < SAME_FEED_LOW_TITLE_OVERLAP_THRESHOLD)
+        {
+            continue;
+        }
         let (score, corroborated) = lexical_pair_score(
             &features[i],
             &features[j],
@@ -5035,6 +5165,10 @@ mod tests {
                 .map(String::from)
                 .collect(),
             numeric_tokens: HashSet::new(),
+            title_issue_numbers: HashSet::new(),
+            title_latin_tokens: HashSet::new(),
+            title_numeric_tokens: HashSet::new(),
+            title_cjk_bigrams: HashSet::new(),
             has_latin: false,
             has_cjk: true,
         };
@@ -5047,6 +5181,10 @@ mod tests {
                 .map(String::from)
                 .collect(),
             numeric_tokens: HashSet::new(),
+            title_issue_numbers: HashSet::new(),
+            title_latin_tokens: HashSet::new(),
+            title_numeric_tokens: HashSet::new(),
+            title_cjk_bigrams: HashSet::new(),
             has_latin: false,
             has_cjk: true,
         };
@@ -5066,6 +5204,10 @@ mod tests {
                 .collect(),
             cjk_bigrams: HashSet::new(),
             numeric_tokens: ["5090"].into_iter().map(String::from).collect(),
+            title_issue_numbers: HashSet::new(),
+            title_latin_tokens: HashSet::new(),
+            title_numeric_tokens: HashSet::new(),
+            title_cjk_bigrams: HashSet::new(),
             has_latin: true,
             has_cjk: false,
         };
@@ -5075,6 +5217,10 @@ mod tests {
             latin_tokens: ["rust"].into_iter().map(String::from).collect(),
             cjk_bigrams: ["测试", "报告"].into_iter().map(String::from).collect(),
             numeric_tokens: ["5090"].into_iter().map(String::from).collect(),
+            title_issue_numbers: HashSet::new(),
+            title_latin_tokens: HashSet::new(),
+            title_numeric_tokens: HashSet::new(),
+            title_cjk_bigrams: HashSet::new(),
             has_latin: true,
             has_cjk: true,
         };
@@ -5102,6 +5248,151 @@ mod tests {
                 72.0
             )
             .0 > 0.0
+        );
+    }
+
+    #[test]
+    fn same_feed_series_guard_blocks_issue_conflicts_and_low_overlap_while_keeping_cross_feed() {
+        let make_row =
+            |id: i64, feed_id: i64, title: &str, url: &str, body: &str| DedupCandidateRow {
+                id,
+                guid: format!("guid-{id}"),
+                feed_id,
+                feed_url: format!("https://example.invalid/feed-{feed_id}.xml"),
+                folder_id: None,
+                feed_title: format!("Synthetic Feed {feed_id}"),
+                title: title.to_string(),
+                url: Some(url.to_string()),
+                published_at: Some("2026-01-02T00:00:00Z".to_string()),
+                effective_date: "2026-01-02 00:00:00".to_string(),
+                content_html: None,
+                extracted_html: None,
+                summary: None,
+                body_text: body.to_string(),
+                image_url: None,
+            };
+
+        // 1. Same-feed newsletter issues (#12 vs #13, 第12期 vs 第13期) must NEVER
+        //    form lexical or vector edges, even with nearly identical boilerplate
+        //    and vectors (`raw_cos ~ 0.99`).
+        let mut candidates = vec![
+            make_row(
+                1,
+                100,
+                "Weekly Systems Digest #12: Compiler Optimizations",
+                "https://example.invalid/digest/12",
+                "Welcome back to Weekly Systems Digest. Sponsor notes and curated links.",
+            ),
+            make_row(
+                2,
+                100,
+                "Weekly Systems Digest #13: Compiler Optimizations",
+                "https://example.invalid/digest/13",
+                "Welcome back to Weekly Systems Digest. Sponsor notes and curated links.",
+            ),
+            make_row(
+                3,
+                101,
+                "开源技术周刊第12期：内核与编译器观察",
+                "https://example.invalid/zh-weekly/12",
+                "欢迎阅读本期开源技术周刊，本期整理了本周最值得关注的系统工程进展。",
+            ),
+            make_row(
+                4,
+                101,
+                "开源技术周刊第13期：内核与编译器观察",
+                "https://example.invalid/zh-weekly/13",
+                "欢迎阅读本期开源技术周刊，本期整理了本周最值得关注的系统工程进展。",
+            ),
+            // Same feed, no issue numbers, but distinct titles (low overlap < 0.45)
+            // with moderate vector similarity (~0.62 centered) -> blocked.
+            make_row(
+                5,
+                102,
+                "Editorial Notes: Distributed Consensus Protocols",
+                "https://example.invalid/col/a",
+                "Shared column intro boilerplate about software engineering craft.",
+            ),
+            make_row(
+                6,
+                102,
+                "Editorial Notes: GPU Shader Memory Layouts",
+                "https://example.invalid/col/b",
+                "Shared column intro boilerplate about software engineering craft.",
+            ),
+            // Cross-feed duplicate news (feed 201 vs feed 202) -> MUST still link.
+            make_row(
+                7,
+                201,
+                "Acme launches QuantumChip 5090 benchmark preview",
+                "https://example.invalid/a/quantumchip",
+                "Acme announced QuantumChip 5090 with major efficiency gains.",
+            ),
+            make_row(
+                8,
+                202,
+                "Acme unveils QuantumChip 5090 benchmark preview",
+                "https://example.invalid/b/quantumchip",
+                "Acme unveiled QuantumChip 5090 with major efficiency gains.",
+            ),
+        ];
+
+        // Pad with 12 distinct background articles on separate feeds so vector
+        // calibration activates (>= STAGE1_MIN_CALIBRATION_VECTORS).
+        let dim = 24usize;
+        let mut vectors: HashMap<i64, Vec<f32>> = HashMap::new();
+        let unit_dir = |signal_a: usize, weight_a: f32, signal_b: usize, weight_b: f32| {
+            let mut v = vec![0.0f32; dim];
+            v[0] = 0.85;
+            v[signal_a] = weight_a;
+            if signal_b != signal_a {
+                v[signal_b] = weight_b;
+            }
+            l2_normalize(&mut v);
+            v
+        };
+
+        // Pairs (1,2) and (3,4) have almost identical vectors (`raw_cos > 0.99`).
+        vectors.insert(1, unit_dir(1, 0.52, 1, 0.0));
+        vectors.insert(2, unit_dir(1, 0.52, 1, 0.0));
+        vectors.insert(3, unit_dir(2, 0.52, 2, 0.0));
+        vectors.insert(4, unit_dir(2, 0.52, 2, 0.0));
+        // Pair (5,6) shares dim 3 partially (centered cos ~0.62 < 0.78).
+        vectors.insert(5, unit_dir(3, 0.40, 4, 0.32));
+        vectors.insert(6, unit_dir(3, 0.40, 5, 0.32));
+        // Cross-feed true duplicate pair (7,8) shares dim 6 strongly.
+        vectors.insert(7, unit_dir(6, 0.52, 6, 0.0));
+        vectors.insert(8, unit_dir(6, 0.52, 6, 0.0));
+
+        for k in 0..12usize {
+            let id = (10 + k) as i64;
+            candidates.push(make_row(
+                id,
+                300 + id,
+                &format!("Unrelated background story alpha{k} beta{k}"),
+                &format!("https://example.invalid/bg/{id}"),
+                &format!("Distinct body content for background item {id}."),
+            ));
+            vectors.insert(id, unit_dir(8 + k, 0.50, 8 + k, 0.0));
+        }
+
+        let plan = plan_stage1_batches(&candidates, &vectors, &PreclusterConfig::default());
+        assert!(plan.used_vector_pruning);
+        // Same-feed series pairs (1,2), (3,4), and low-overlap pair (5,6) must be pruned as singletons.
+        for id in [1i64, 2, 3, 4, 5, 6] {
+            assert!(
+                plan.pruned_singleton_ids.contains(&id),
+                "same-feed non-duplicate article {id} should not be linked: batches={:?}",
+                plan.batches
+            );
+        }
+        // Cross-feed duplicate pair (7,8) must be grouped together in a batch.
+        assert!(
+            plan.batches
+                .iter()
+                .any(|b| b.article_ids.contains(&7) && b.article_ids.contains(&8)),
+            "cross-feed duplicate pair (7,8) must still be linked: batches={:?}",
+            plan.batches
         );
     }
 }
