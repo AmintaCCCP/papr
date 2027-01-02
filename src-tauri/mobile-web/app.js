@@ -4047,7 +4047,7 @@
     const actionsBtn = document.createElement("button");
     actionsBtn.type = "button";
     actionsBtn.className = "article-card-actions-btn";
-    actionsBtn.setAttribute("aria-haspopup", "menu");
+    actionsBtn.setAttribute("aria-haspopup", "dialog");
     actionsBtn.setAttribute("aria-expanded", "false");
     actionsBtn.setAttribute("aria-label", tr("articleActions"));
     actionsBtn.innerHTML =
@@ -9758,11 +9758,9 @@
         e.preventDefault();
         closeConfirmSheet(false);
       } else if (
-        !$("more-sheet").classList.contains("hidden") ||
-        !$("integration-sheet").classList.contains("hidden") ||
-        !$("typography-sheet").classList.contains("hidden") ||
-        ($("highlight-note-sheet") &&
-          !$("highlight-note-sheet").classList.contains("hidden"))
+        SHEET_GROUP_IDS.some(
+          (id) => $(id) && !$(id).classList.contains("hidden"),
+        )
       ) {
         e.preventDefault();
         closeAllSheets();

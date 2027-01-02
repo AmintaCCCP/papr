@@ -957,7 +957,7 @@ describe("Mobile PWA accessibility primitives", () => {
       ".article-card-actions-btn",
     ) as HTMLButtonElement;
     expect(actionsBtn).toBeTruthy();
-    expect(actionsBtn.getAttribute("aria-haspopup")).toBe("menu");
+    expect(actionsBtn.getAttribute("aria-haspopup")).toBe("dialog");
     expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
 
     actionsBtn.focus();
@@ -965,7 +965,13 @@ describe("Mobile PWA accessibility primitives", () => {
 
     const triageSheet = document.getElementById("triage-sheet") as HTMLElement;
     expect(triageSheet.classList.contains("hidden")).toBe(false);
+    expect(triageSheet.getAttribute("role")).toBe("dialog");
+    expect(triageSheet.getAttribute("aria-modal")).toBe("true");
     expect(actionsBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(document.getElementById("list-view")?.hasAttribute("inert")).toBe(
+      true,
+    );
+    expect(triageSheet.contains(document.activeElement)).toBe(true);
     expect(
       document.getElementById("reader-view")?.classList.contains("active"),
     ).toBe(false);
@@ -973,7 +979,25 @@ describe("Mobile PWA accessibility primitives", () => {
       3,
     );
 
-    // Clicking Read/Unread action closes sheet and restores focus to trigger.
+    // Pressing Escape closes #triage-sheet, clears inert, resets aria-expanded, and restores focus to trigger.
+    const escEv = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    document.dispatchEvent(escEv);
+    expect(escEv.defaultPrevented).toBe(true);
+    expect(triageSheet.classList.contains("hidden")).toBe(true);
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById("list-view")?.hasAttribute("inert")).toBe(
+      false,
+    );
+    expect(document.activeElement).toBe(actionsBtn);
+
+    // Reopen #triage-sheet and verify clicking Read/Unread action closes sheet and restores focus.
+    actionsBtn.click();
+    expect(triageSheet.classList.contains("hidden")).toBe(false);
+    expect(actionsBtn.getAttribute("aria-expanded")).toBe("true");
     (
       triageSheet.querySelector(
         '[data-triage-action="read"]',
@@ -982,6 +1006,9 @@ describe("Mobile PWA accessibility primitives", () => {
     await flushMicrotasks(20);
     expect(triageSheet.classList.contains("hidden")).toBe(true);
     expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById("list-view")?.hasAttribute("inert")).toBe(
+      false,
+    );
     expect(card.classList.contains("is-read")).toBe(false);
   });
 
