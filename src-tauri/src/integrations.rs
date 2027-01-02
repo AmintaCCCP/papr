@@ -155,17 +155,16 @@ pub(crate) async fn run_integration_with_state(
             Ok((article, feed_url, highlights))
         })
         .await?;
-    // "AI summary as description" (Folo's `generateSummary` on-demand flow):
-    // with the preference on, an article that has no summary yet gets one
-    // generated right here, before the send — so the description the service
-    // receives is a real summary instead of the plain-text excerpt fallback.
-    // A failure fails the whole send loudly rather than silently saving a
-    // non-summary description.
-    // Eagle only sends image URLs; it ignores the description entirely. Skip
-    // the on-demand AI summary so "use AI summary as description" cannot make
-    // an Eagle image save fail or stall on a needless LLM call.
+    // "AI summary as description" on-demand flow: with the preference on, an
+    // article that has no summary yet gets one generated right here, before
+    // the send — but only when the target integration actually consumes the
+    // summary. Custom URL schemes / webhooks that never reference `[summary]`,
+    // Notion configs without a mapped summary column, and built-ins that ignore
+    // descriptions skip the LLM call to avoid unnecessary API costs and latency.
+    // A failure when a summary is actually needed fails the send loudly rather
+    // than silently saving a non-summary fallback.
     if use_ai_summary
-        && kind != "eagle"
+        && integration_needs_ai_summary(&kind, &config)
         && article
             .ai_summary
             .as_deref()
@@ -595,6 +594,48 @@ async fn ensure_ai_summary(
     let _ = app.emit("mobile-sync", ());
     article.ai_summary = Some(text);
     Ok(())
+}
+
+/// Whether a custom integration template references the `[summary]` placeholder.
+fn template_uses_summary_placeholder(template: &str) -> bool {
+    template.contains("[summary]")
+}
+
+/// Whether running `kind` with `config` will actually consume the article's AI
+/// summary when `use_ai_summary` is enabled.
+fn integration_needs_ai_summary(kind: &str, config: &IntegrationConfig) -> bool {
+    match kind {
+        "urlScheme" => config
+            .scheme
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(template_uses_summary_placeholder),
+        "webhook" => {
+            config
+                .url
+                .as_deref()
+                .is_some_and(template_uses_summary_placeholder)
+                || config.headers.as_ref().is_some_and(|headers| {
+                    headers
+                        .values()
+                        .any(|v| template_uses_summary_placeholder(v))
+                })
+                || config
+                    .body
+                    .as_deref()
+                    .is_some_and(template_uses_summary_placeholder)
+        }
+        "cubox" | "readwise" | "zotero" | "obsidian" | "siyuan" => true,
+        "notion" => config
+            .field_mapping
+            .as_ref()
+            .and_then(|m| m.summary.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty()),
+        "eagle" | "instapaper" | "outline" | "readeck" => false,
+        _ => false,
+    }
 }
 
 /// Send the article through the integration `kind` names. Returns a
@@ -4088,5 +4129,142 @@ mod tests {
         let siyuan_bad_scheme =
             siyuan_api_url(Some("ftp://127.0.0.1:6806"), "/api/notebook/lsNotebooks").unwrap_err();
         assert_eq!(siyuan_bad_scheme.code_str(), "siyuanInvalidEndpoint");
+    }
+
+    #[test]
+    fn integration_needs_ai_summary_url_scheme_requires_summary_placeholder() {
+        let only_url_and_title = IntegrationConfig {
+            scheme: Some("myapp://save?url=[url]&title=[title]".to_string()),
+            ..Default::default()
+        };
+        assert!(!integration_needs_ai_summary(
+            "urlScheme",
+            &only_url_and_title
+        ));
+
+        let only_description = IntegrationConfig {
+            scheme: Some("myapp://save?desc=[description]&md=[content_markdown]".to_string()),
+            ..Default::default()
+        };
+        assert!(!integration_needs_ai_summary(
+            "urlScheme",
+            &only_description
+        ));
+
+        let empty_scheme = IntegrationConfig {
+            scheme: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(!integration_needs_ai_summary("urlScheme", &empty_scheme));
+        assert!(!integration_needs_ai_summary(
+            "urlScheme",
+            &IntegrationConfig::default()
+        ));
+
+        let with_summary = IntegrationConfig {
+            scheme: Some("myapp://save?url=[url]&summary=[summary]".to_string()),
+            ..Default::default()
+        };
+        assert!(integration_needs_ai_summary("urlScheme", &with_summary));
+    }
+
+    #[test]
+    fn integration_needs_ai_summary_webhook_checks_url_header_values_and_body() {
+        let in_url = IntegrationConfig {
+            url: Some("https://example.com/hook?s=[summary]".to_string()),
+            ..Default::default()
+        };
+        assert!(integration_needs_ai_summary("webhook", &in_url));
+
+        let mut headers_with_summary_val = std::collections::HashMap::new();
+        headers_with_summary_val.insert("X-Summary".to_string(), "[summary]".to_string());
+        let in_header_value = IntegrationConfig {
+            url: Some("https://example.com/hook".to_string()),
+            headers: Some(headers_with_summary_val),
+            ..Default::default()
+        };
+        assert!(integration_needs_ai_summary("webhook", &in_header_value));
+
+        let in_body = IntegrationConfig {
+            url: Some("https://example.com/hook".to_string()),
+            body: Some(r#"{"title":"[title]","summary":"[summary]"}"#.to_string()),
+            ..Default::default()
+        };
+        assert!(integration_needs_ai_summary("webhook", &in_body));
+
+        let mut headers_with_summary_key_only = std::collections::HashMap::new();
+        headers_with_summary_key_only.insert("[summary]".to_string(), "static-value".to_string());
+        headers_with_summary_key_only.insert("X-Desc".to_string(), "[description]".to_string());
+        let without_summary = IntegrationConfig {
+            url: Some("https://example.com/hook?u=[url]&t=[title]".to_string()),
+            headers: Some(headers_with_summary_key_only),
+            body: Some(r#"{"description":"[description]","md":"[content_markdown]"}"#.to_string()),
+            ..Default::default()
+        };
+        assert!(!integration_needs_ai_summary("webhook", &without_summary));
+        assert!(!integration_needs_ai_summary(
+            "webhook",
+            &IntegrationConfig::default()
+        ));
+    }
+
+    #[test]
+    fn integration_needs_ai_summary_builtin_and_unknown_kinds() {
+        let default_cfg = IntegrationConfig::default();
+
+        for kind in ["cubox", "readwise", "zotero", "obsidian", "siyuan"] {
+            assert!(
+                integration_needs_ai_summary(kind, &default_cfg),
+                "expected {kind} to require AI summary when enabled"
+            );
+        }
+
+        for kind in ["eagle", "instapaper", "outline", "readeck", "unknown"] {
+            assert!(
+                !integration_needs_ai_summary(kind, &default_cfg),
+                "expected {kind} not to trigger AI summary"
+            );
+        }
+
+        assert!(!integration_needs_ai_summary("notion", &default_cfg));
+
+        let notion_blank_summary = IntegrationConfig {
+            field_mapping: Some(NotionFieldMapping {
+                title: Some("Name".to_string()),
+                summary: Some("   ".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!integration_needs_ai_summary(
+            "notion",
+            &notion_blank_summary
+        ));
+
+        let notion_none_summary = IntegrationConfig {
+            field_mapping: Some(NotionFieldMapping {
+                title: Some("Name".to_string()),
+                summary: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!integration_needs_ai_summary(
+            "notion",
+            &notion_none_summary
+        ));
+
+        let notion_mapped_summary = IntegrationConfig {
+            field_mapping: Some(NotionFieldMapping {
+                title: Some("Name".to_string()),
+                summary: Some("Summary".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(integration_needs_ai_summary(
+            "notion",
+            &notion_mapped_summary
+        ));
     }
 }
