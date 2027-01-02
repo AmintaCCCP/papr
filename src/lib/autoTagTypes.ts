@@ -480,7 +480,7 @@ export async function updateManagedTag(
       };
       return updated;
     });
-    if (!updated) throw new Error("tag not found");
+    if (!updated) throw new Error("tagNotFound");
     return { ...(updated as ManagedTagItem) };
   }
   return invoke<ManagedTagItem>("update_managed_tag", {
@@ -505,7 +505,7 @@ export async function mergeManagedTags(
 ): Promise<MergeTagsResult> {
   if (!isTauriRuntime()) {
     const target = previewTags.find((t) => t.id === targetId);
-    if (!target) throw new Error("tag not found");
+    if (!target) throw new Error("tagNotFound");
     const sources = previewTags.filter(
       (t) => t.id !== targetId && sourceIds.includes(t.id),
     );
