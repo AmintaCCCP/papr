@@ -968,7 +968,11 @@ export default function WikiCompileDialog({
                   type="button"
                   role="tab"
                   aria-selected={isActive}
-                  aria-controls={`wiki-draft-panel-${idx}`}
+                  aria-controls={
+                    isActive && activeDraft
+                      ? `wiki-draft-panel-${idx}`
+                      : undefined
+                  }
                   tabIndex={isActive ? 0 : -1}
                   className={`wiki-compile-tab${isActive ? " active" : ""}${draft.keep ? "" : " discarded"}`}
                   onClick={() => selectTab(idx)}

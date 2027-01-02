@@ -5509,9 +5509,15 @@
     );
     let activeTabBtn = null;
     for (const btn of tabButtons) {
-      const isActive = btn.getAttribute("data-podcast-tab") === resolvedTab;
+      const tabKey = btn.getAttribute("data-podcast-tab");
+      const isActive = tabKey === resolvedTab;
       btn.classList.toggle("is-active", isActive);
       btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      if (isActive && tabKey) {
+        btn.setAttribute("aria-controls", `podcast-study-panel-${tabKey}`);
+      } else {
+        btn.removeAttribute("aria-controls");
+      }
       if (isActive) activeTabBtn = btn;
     }
     syncRovingTabindex(tabButtons, activeTabBtn);
@@ -5713,7 +5719,7 @@
       studyTabsHtml = `<nav class="podcast-study-tabs" role="tablist" aria-label="${escapeHtml(tr("podcast"))}">${tabs
         .map((t) => {
           const isActive = t.key === activeTab;
-          return `<button type="button" id="podcast-study-tab-${t.key}" role="tab" class="podcast-study-tab${isActive ? " is-active" : ""}" data-podcast-tab="${t.key}" aria-selected="${isActive ? "true" : "false"}" aria-controls="podcast-study-panel-${t.key}" tabindex="${isActive ? "0" : "-1"}">${escapeHtml(t.label)}</button>`;
+          return `<button type="button" id="podcast-study-tab-${t.key}" role="tab" class="podcast-study-tab${isActive ? " is-active" : ""}" data-podcast-tab="${t.key}" aria-selected="${isActive ? "true" : "false"}"${isActive ? ` aria-controls="podcast-study-panel-${t.key}"` : ""} tabindex="${isActive ? "0" : "-1"}">${escapeHtml(t.label)}</button>`;
         })
         .join("")}</nav>`;
     }

@@ -147,12 +147,20 @@ describe("Nested folders UI & interactions", () => {
       ":scope > .sb-folder > .sb-folder-toggle",
     );
     if (!toggleBtn) throw new Error("Expected toggle button on root folder");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.getAttribute("aria-controls")).toBe(
+      "sb-folder-children-1",
+    );
+    expect(document.getElementById("sb-folder-children-1")).toBeTruthy();
     fireEvent.click(toggleBtn);
 
     await waitFor(() => {
       expect(queryByText("Backend")).toBeNull();
       expect(queryByText("This Week in Rust")).toBeNull();
     });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.getAttribute("aria-controls")).toBeNull();
+    expect(document.getElementById("sb-folder-children-1")).toBeNull();
     expect(
       JSON.parse(localStorage.getItem("collapsedFolders") || "{}"),
     ).toEqual({ "1": true });
@@ -163,6 +171,11 @@ describe("Nested folders UI & interactions", () => {
       expect(getByText("Backend")).toBeTruthy();
       expect(getByText("This Week in Rust")).toBeTruthy();
     });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.getAttribute("aria-controls")).toBe(
+      "sb-folder-children-1",
+    );
+    expect(document.getElementById("sb-folder-children-1")).toBeTruthy();
   });
 
   it("supports creating a subfolder and moving a child folder to top level from context menu", async () => {

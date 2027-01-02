@@ -494,14 +494,18 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     const firstTab = screen.getByRole("tab", {
       name: /分布式共识与 Raft 演进/,
     });
-    expect(firstTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-0");
-    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
-
     const secondTab = screen.getByRole("tab", {
       name: /本地优先软件的数据主权/,
     });
+    expect(firstTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-0");
+    expect(document.getElementById("wiki-draft-panel-0")).toBeTruthy();
+    expect(secondTab.getAttribute("aria-controls")).toBeNull();
+    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
+
     expect(secondTab.getAttribute("aria-selected")).toBe("true");
     expect(secondTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-1");
+    expect(document.getElementById("wiki-draft-panel-1")).toBeTruthy();
+    expect(firstTab.getAttribute("aria-controls")).toBeNull();
     expect((screen.getByLabelText("添加标签") as HTMLInputElement).value).toBe(
       "",
     );

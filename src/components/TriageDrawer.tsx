@@ -350,7 +350,7 @@ export default function TriageDrawer({
           className="triage-drawer-toggle"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          aria-controls={drawerListId}
+          aria-controls={expanded ? drawerListId : undefined}
         >
           <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
           <span className="triage-drawer-title">

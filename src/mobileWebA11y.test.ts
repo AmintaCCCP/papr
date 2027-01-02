@@ -690,6 +690,8 @@ describe("Mobile PWA accessibility primitives", () => {
     expect(tabs[0].getAttribute("aria-controls")).toBe(
       "podcast-study-panel-show-notes",
     );
+    expect(tabs[1].getAttribute("aria-controls")).toBeNull();
+    expect(tabs[2].getAttribute("aria-controls")).toBeNull();
     expect(tabs[0].getAttribute("tabindex")).toBe("0");
     expect(tabs[1].getAttribute("tabindex")).toBe("-1");
 
@@ -711,6 +713,11 @@ describe("Mobile PWA accessibility primitives", () => {
     );
     expect(document.activeElement).toBe(tabs[1]);
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].getAttribute("aria-controls")).toBe(
+      "podcast-study-panel-episode-guide",
+    );
+    expect(tabs[0].getAttribute("aria-controls")).toBeNull();
+    expect(tabs[2].getAttribute("aria-controls")).toBeNull();
     expect(tabs[1].getAttribute("tabindex")).toBe("0");
     expect(tabs[0].getAttribute("tabindex")).toBe("-1");
 
@@ -729,6 +736,11 @@ describe("Mobile PWA accessibility primitives", () => {
       }),
     );
     expect(document.activeElement).toBe(tabs[2]);
+    expect(tabs[2].getAttribute("aria-controls")).toBe(
+      "podcast-study-panel-deep-read",
+    );
+    expect(tabs[0].getAttribute("aria-controls")).toBeNull();
+    expect(tabs[1].getAttribute("aria-controls")).toBeNull();
     expect(document.querySelector('[role="tabpanel"]')?.id).toBe(
       "podcast-study-panel-deep-read",
     );

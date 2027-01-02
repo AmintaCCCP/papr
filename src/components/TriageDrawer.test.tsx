@@ -505,16 +505,23 @@ describe("TriageDrawer", () => {
 
   it("exposes aria-expanded on collapse button, status/alert live regions, and returns focus to search input on clear", async () => {
     const { container, getByText } = renderDrawer();
+    const toggleBtn = container.querySelector<HTMLButtonElement>(
+      ".triage-drawer-toggle",
+    )!;
     const collapseBtn = container.querySelector<HTMLButtonElement>(
       ".triage-drawer-collapse",
     )!;
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.getAttribute("aria-controls")).toBeNull();
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("false");
     expect(collapseBtn.getAttribute("aria-controls")).toBeNull();
 
     fireEvent.click(collapseBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
     const controlsId = collapseBtn.getAttribute("aria-controls");
     expect(controlsId).toBeTruthy();
+    expect(toggleBtn.getAttribute("aria-controls")).toBe(controlsId);
     expect(document.getElementById(controlsId ?? "")).toBeTruthy();
     await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
 

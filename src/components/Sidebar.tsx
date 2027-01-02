@@ -1981,7 +1981,11 @@ function Sidebar({
                           )}: ${folder.name}`
                     }
                     aria-expanded={!isCollapsed}
-                    aria-controls={`sb-folder-children-${folder.id}`}
+                    aria-controls={
+                      !isCollapsed
+                        ? `sb-folder-children-${folder.id}`
+                        : undefined
+                    }
                     onDragStart={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
