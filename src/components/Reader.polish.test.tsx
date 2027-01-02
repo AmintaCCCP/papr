@@ -150,6 +150,14 @@ describe("Reader UX polish features", () => {
       screen.getByTestId("reader-outline-sidebar"),
     );
     expect(sidebar.getAttribute("data-outline-mode")).toBe("docked");
+    const stage = sidebar.closest(".reader-body-stage");
+    expect(stage?.classList.contains("has-docked-outline")).toBe(true);
+    const scrollCol = stage?.querySelector(".reader-scroll-column");
+    expect(scrollCol).toBeTruthy();
+    expect(
+      sidebar.compareDocumentPosition(scrollCol as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     // Enable "Always show"
     const pinBtn = screen.getByTestId("reader-outline-always-show");

@@ -5343,7 +5343,36 @@ function Reader({ onToast }: Props) {
           </div>
         </div>
       ) : (
-        <div className="reader-body-stage" ref={readerStageRef}>
+        <div
+          className={`reader-body-stage${outlineVisible && !outlineNarrowMode ? " has-docked-outline" : ""}`}
+          ref={readerStageRef}
+        >
+          {outlineVisible && (
+            <ReaderOutlineSidebar
+              headings={outlineHeadings}
+              activeIndex={activeHeadingIdx}
+              alwaysVisible={outlineAlwaysVisible}
+              narrowMode={outlineNarrowMode}
+              onSelectHeading={(heading) => {
+                jumpToHeading(heading);
+                if (outlineNarrowMode) {
+                  setOutlineOpen(false);
+                }
+              }}
+              onToggleAlwaysVisible={() => {
+                const next = !outlineAlwaysVisible;
+                setOutlineAlwaysVisible(next);
+                if (next) {
+                  setOutlineOpen(true);
+                } else {
+                  // Keep visible on the current article when unpinning so the
+                  // panel does not vanish unexpectedly.
+                  setOutlineOpen(true);
+                }
+              }}
+              onClose={closeOutline}
+            />
+          )}
           <div className="reader-scroll-column">
             {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
             <div
@@ -7045,33 +7074,6 @@ function Reader({ onToast }: Props) {
               </button>
             )}
           </div>
-
-          {outlineVisible && (
-            <ReaderOutlineSidebar
-              headings={outlineHeadings}
-              activeIndex={activeHeadingIdx}
-              alwaysVisible={outlineAlwaysVisible}
-              narrowMode={outlineNarrowMode}
-              onSelectHeading={(heading) => {
-                jumpToHeading(heading);
-                if (outlineNarrowMode) {
-                  setOutlineOpen(false);
-                }
-              }}
-              onToggleAlwaysVisible={() => {
-                const next = !outlineAlwaysVisible;
-                setOutlineAlwaysVisible(next);
-                if (next) {
-                  setOutlineOpen(true);
-                } else {
-                  // Keep visible on the current article when unpinning so the
-                  // panel does not vanish unexpectedly.
-                  setOutlineOpen(true);
-                }
-              }}
-              onClose={closeOutline}
-            />
-          )}
         </div>
       )}
 

@@ -19,15 +19,20 @@
   flex-direction: column;
 }
 
+.reader-body-stage.has-docked-outline .article {
+  padding-left: clamp(20px, 3vw, 40px);
+  padding-right: clamp(24px, 4vw, 56px);
+}
+
 .reader-outline-sidebar {
   display: flex;
   flex-direction: column;
-  width: 244px;
-  min-width: 204px;
-  max-width: 260px;
+  width: clamp(228px, 25%, 248px);
+  min-width: 220px;
+  max-width: 248px;
   flex-shrink: 0;
-  background: var(--paper);
-  border-left: 1px solid var(--hair);
+  background: transparent;
+  border: 0;
   font-family: var(--ui);
   overflow: hidden;
 }
@@ -35,17 +40,22 @@
 .reader-outline-sidebar.is-docked {
   position: relative;
   height: 100%;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 .reader-outline-sidebar.is-drawer {
   position: absolute;
   top: 0;
-  right: 0;
+  left: 0;
+  right: auto;
   bottom: 0;
   width: min(252px, calc(100% - 28px));
+  min-width: 0;
   z-index: 40;
   background: var(--panel);
-  border-left: 1px solid var(--hair-strong);
+  border-right: 1px solid var(--hair-strong);
   box-shadow: var(--shadow-pop);
 }
 
@@ -61,15 +71,20 @@
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 10px 8px 8px 10px;
-  border-bottom: 1px solid var(--hair);
+  padding: 24px 4px 6px 14px;
+  border-bottom: 0;
   flex-shrink: 0;
 }
 
+.reader-outline-sidebar.is-drawer .reader-outline-sidebar-header {
+  padding: 10px 8px 8px 12px;
+  border-bottom: 1px solid var(--hair);
+}
+
 .reader-outline-sidebar-title {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
   color: var(--muted);
   white-space: nowrap;
@@ -80,22 +95,22 @@
 .reader-outline-sidebar-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
 .reader-outline-pin-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font-family: inherit;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
@@ -112,9 +127,9 @@
 }
 
 .reader-outline-pin-btn.is-active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  border-color: transparent;
 }
 
 .reader-outline-pin-btn:focus-visible,
@@ -127,8 +142,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
@@ -148,7 +163,57 @@
 .reader-outline-sidebar .reader-outline-list {
   flex: 1;
   min-height: 0;
+  padding: 6px 4px 20px 10px;
+}
+
+.reader-outline-sidebar.is-drawer .reader-outline-list {
   padding: 8px 4px 16px;
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item {
+  position: relative;
+  padding: 5px 8px 5px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item[data-depth="1"] {
+  padding-left: 22px;
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item[data-depth="2"] {
+  padding-left: 32px;
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item[data-depth="3"] {
+  padding-left: 42px;
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item[data-depth="4"] {
+  padding-left: 52px;
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ink);
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item.active {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.reader-outline-sidebar.is-docked .reader-outline-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--accent);
 }
 
 :root[data-reduce-motion="true"] .reader-outline-pin-btn,
