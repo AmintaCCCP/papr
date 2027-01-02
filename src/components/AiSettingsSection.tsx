@@ -38,8 +38,14 @@ function clampTimelineSummaryMaxArticles(
   raw: string | null | undefined,
 ): number {
   if (typeof raw !== "string") return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed)) return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed)) {
+    return trimmed.startsWith("-")
+      ? TIMELINE_SUMMARY_MAX_ARTICLES_MIN
+      : TIMELINE_SUMMARY_MAX_ARTICLES_MAX;
+  }
   return Math.min(
     TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
     Math.max(TIMELINE_SUMMARY_MAX_ARTICLES_MIN, parsed),
@@ -372,6 +378,8 @@ export default function AiSettingsSection({
     TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT,
   );
   const timelineLimitEdited = useRef(false);
+  const timelineLimitLoaded = useRef(false);
+  const timelineLimitSeq = useRef(0);
   const savedTimelineLimitRef = useRef(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT);
   const timelineLimitSaveChain = useRef<Promise<void>>(Promise.resolve());
 
@@ -379,10 +387,12 @@ export default function AiSettingsSection({
     api
       .getSetting("timeline_summary_max_articles")
       .then((raw) => {
-        if (timelineLimitEdited.current) return;
-        const next = clampTimelineSummaryMaxArticles(raw);
-        setTimelineSummaryLimit(next);
-        savedTimelineLimitRef.current = next;
+        if (!timelineLimitEdited.current) {
+          const next = clampTimelineSummaryMaxArticles(raw);
+          setTimelineSummaryLimit(next);
+          savedTimelineLimitRef.current = next;
+        }
+        timelineLimitLoaded.current = true;
       })
       .catch(reportError);
   }, []);
@@ -1086,8 +1096,8 @@ export default function AiSettingsSection({
           />
         </Row>
         <Row
-          label={t("settings.advanced.timelineSummaryLimit")}
-          desc={t("settings.advanced.timelineSummaryLimitDesc")}
+          label={t("settings.advanced.timelineSummaryMaxArticles")}
+          desc={t("settings.advanced.timelineSummaryMaxArticlesDesc")}
         >
           <Slider
             id="ai-timeline-summary-limit"
@@ -1097,10 +1107,12 @@ export default function AiSettingsSection({
             value={timelineSummaryLimit}
             onChange={(v) => {
               timelineLimitEdited.current = true;
+              timelineLimitSeq.current += 1;
               setTimelineSummaryLimit(v);
             }}
             onCommit={(v) => {
               timelineLimitEdited.current = true;
+              const seq = ++timelineLimitSeq.current;
               const next = Math.min(
                 TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
                 Math.max(TIMELINE_SUMMARY_MAX_ARTICLES_MIN, Math.round(v)),
@@ -1108,14 +1120,21 @@ export default function AiSettingsSection({
               setTimelineSummaryLimit(next);
               timelineLimitSaveChain.current =
                 timelineLimitSaveChain.current.then(async () => {
-                  if (next === savedTimelineLimitRef.current) return;
+                  if (
+                    timelineLimitLoaded.current &&
+                    next === savedTimelineLimitRef.current
+                  ) {
+                    return;
+                  }
                   const ok = await saveSetting(
                     "timeline_summary_max_articles",
                     String(next),
-                    t("settings.advanced.timelineSummaryLimit"),
+                    t("settings.advanced.timelineSummaryMaxArticles"),
                   );
                   if (ok) {
                     savedTimelineLimitRef.current = next;
+                  } else if (timelineLimitSeq.current === seq) {
+                    setTimelineSummaryLimit(savedTimelineLimitRef.current);
                   }
                 });
             }}

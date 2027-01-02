@@ -6806,9 +6806,9 @@ fn load_timeline_summary_max_articles(conn: &rusqlite::Connection) -> i64 {
 
 fn timeline_snippet_budget(article_count: usize, base: usize) -> usize {
     if article_count > 100 {
-        80
+        80.min(base)
     } else if article_count > 50 {
-        90
+        90.min(base)
     } else {
         base
     }
@@ -13218,8 +13218,15 @@ mod tests {
             }],
         );
         assert!(view_ctx.contains("120 articles"));
-        let view_bullets = view_ctx.lines().filter(|l| l.starts_with("- [id=")).count();
-        assert_eq!(view_bullets, 120);
+        let view_bullets: Vec<&str> = view_ctx
+            .lines()
+            .filter(|l| l.starts_with("- [id="))
+            .collect();
+        assert_eq!(view_bullets.len(), 120);
+        let expected_snippet_120 = "x".repeat(80);
+        let longer_snippet_120 = "x".repeat(90);
+        assert!(view_bullets[0].contains(&expected_snippet_120));
+        assert!(!view_bullets[0].contains(&longer_snippet_120));
 
         // 4. Out-of-range / invalid values are safely clamped or fall back to default.
         db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "0").unwrap();
