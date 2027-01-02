@@ -3368,19 +3368,11 @@ const DedupStatusBar = memo(function DedupStatusBar({
     dedup.phase === "error" ||
     (hasClusterFailures && dedup.clusterCount === 0 && !dedup.cancelled);
 
-  return (
-    <div
-      className={`list-dedup-bar${showErrorTone ? " is-error" : ""}`}
-      role="status"
-    >
-      <span
-        className="list-dedup-bar-text"
-        title={primaryFailureReason || undefined}
-      >
-        {dedup.phase === "scanning" &&
-          t("dedup.scanning", { count: dedup.candidateCount })}
-        {dedup.phase === "merging" &&
-          t("dedup.merging", {
+  const statusText =
+    dedup.phase === "scanning"
+      ? t("dedup.scanning", { count: dedup.candidateCount })
+      : dedup.phase === "merging"
+        ? t("dedup.merging", {
             // Failed clusters are finished clusters — count them so the
             // index doesn't stall one behind after each failure.
             current: Math.min(
@@ -3389,9 +3381,9 @@ const DedupStatusBar = memo(function DedupStatusBar({
             ),
             total: dedup.clusterCount,
             topic: dedup.currentTopic,
-          })}
-        {dedup.phase === "done" &&
-          (dedup.cancelled
+          })
+        : dedup.phase === "done"
+          ? dedup.cancelled
             ? t("dedup.doneCancelled", { clusters: dedup.clusterCount })
             : dedup.clusterCount > 0
               ? `${t("dedup.doneSummary", {
@@ -3399,125 +3391,165 @@ const DedupStatusBar = memo(function DedupStatusBar({
                   clusters: dedup.clusterCount,
                 })}${
                   dedup.failedCount > 0
-                    ? t("dedup.donePartialFailed", { count: dedup.failedCount })
+                    ? t("dedup.donePartialFailed", {
+                        count: dedup.failedCount,
+                      })
                     : ""
                 }${primaryFailureReason ? ` — ${primaryFailureReason}` : ""}`
               : dedup.failedCount > 0
                 ? `${t("dedup.doneAllFailed", { count: dedup.failedCount })}${
                     primaryFailureReason ? ` — ${primaryFailureReason}` : ""
                   }`
-                : t("dedup.noDuplicates"))}
-        {dedup.phase === "error" && (dedup.errorMessage || t("error.unknown"))}
-      </span>
+                : t("dedup.noDuplicates")
+          : dedup.phase === "error"
+            ? dedup.errorMessage || t("error.unknown")
+            : "";
 
-      {(dedup.phase === "scanning" || dedup.phase === "merging") && (
-        <button
-          type="button"
-          className="list-dedup-bar-action"
-          onClick={() => dedup.cancel()}
-        >
-          {t("dedup.cancel")}
-        </button>
-      )}
+  const detailsLabel = detailsOpen
+    ? t("dedup.hideDetails")
+    : t("dedup.showDetails");
 
-      {hasClusterFailures && dedup.clusterErrors.length > 0 && (
-        <button
-          type="button"
-          className="list-dedup-bar-action"
-          aria-expanded={detailsOpen}
-          onClick={() =>
-            setDetailsRunId(detailsOpen ? null : (dedup.runId ?? "__active__"))
-          }
-        >
-          {detailsOpen ? t("dedup.hideDetails") : t("dedup.showDetails")}
-        </button>
-      )}
+  return (
+    <div
+      className={`list-dedup-bar${showErrorTone ? " is-error" : ""}`}
+      role="status"
+    >
+      <div className="list-dedup-bar-main">
+        <span className="list-dedup-bar-text" title={statusText || undefined}>
+          {statusText}
+        </span>
 
-      {dedup.phase === "done" && dedup.firstMergedArticleId != null && (
-        <button
-          type="button"
-          className="list-dedup-bar-action"
-          onClick={() => openArticle(dedup.firstMergedArticleId!)}
-        >
-          {t("dedup.openFirst")}
-        </button>
-      )}
+        <div className="list-dedup-bar-actions">
+          {(dedup.phase === "scanning" || dedup.phase === "merging") && (
+            <button
+              type="button"
+              className="tb-btn list-dedup-bar-action"
+              aria-label={t("dedup.cancel")}
+              title={t("dedup.cancel")}
+              onClick={() => dedup.cancel()}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          )}
 
-      {dedup.phase === "done" && mergedIds.length > 0 && (
-        <>
-          <button
-            type="button"
-            className="list-dedup-bar-action"
-            disabled={mergedIdx <= 0}
-            onClick={() => openArticle(mergedIds[mergedIdx - 1])}
-          >
-            {t("dedup.prev")}
-          </button>
-          <button
-            type="button"
-            className="list-dedup-bar-action"
-            disabled={mergedIdx >= mergedIds.length - 1}
-            onClick={() => openArticle(mergedIds[mergedIdx + 1])}
-          >
-            {t("dedup.next")}
-          </button>
-        </>
-      )}
-
-      {dedup.phase === "done" && dedup.clusterCount > 0 && dedup.runId && (
-        <button
-          type="button"
-          className="list-dedup-bar-action"
-          disabled={undoingRun}
-          onClick={async () => {
-            if (undoingRun || !dedup.runId) return;
-            setUndoingRun(true);
-            // Pin this undo to the run it started from: a newer run may
-            // begin while the IPC call is in flight, and only the
-            // matching banner may be dismissed afterwards.
-            const runIdAtClick = dedup.runId;
-            const mergedIdsAtClick = dedup.mergedArticleIds;
-            try {
-              const res = await api.dedupUndoRun(runIdAtClick);
-              onRefreshAfterBulk();
-              useUi.getState().removeBackStackEntries(mergedIdsAtClick);
-              const curSelected = useUi.getState().selectedArticleId;
-              if (
-                curSelected != null &&
-                mergedIdsAtClick.includes(curSelected)
-              ) {
-                openArticle(res.restoredArticleIds[0] ?? null);
+          {hasClusterFailures && dedup.clusterErrors.length > 0 && (
+            <button
+              type="button"
+              className={`tb-btn list-dedup-bar-action${detailsOpen ? " on" : ""}`}
+              aria-expanded={detailsOpen}
+              aria-label={detailsLabel}
+              title={detailsLabel}
+              onClick={() =>
+                setDetailsRunId(
+                  detailsOpen ? null : (dedup.runId ?? "__active__"),
+                )
               }
-              if (useDedupJob.getState().runId === runIdAtClick) {
-                dedup.dismissBanner();
-              }
-              onToast(
-                t("dedup.undoneToast", {
-                  count: res.restoredArticleIds.length,
-                }),
-              );
-            } catch (e) {
-              reportError(e);
-            } finally {
-              setUndoingRun(false);
-            }
-          }}
-        >
-          {t("dedup.undoRun")}
-        </button>
-      )}
+            >
+              <Icon
+                name="chevron-down"
+                size={14}
+                className={
+                  detailsOpen ? "list-dedup-bar-chevron-open" : undefined
+                }
+              />
+            </button>
+          )}
 
-      {(dedup.phase === "done" || dedup.phase === "error") && (
-        <button
-          type="button"
-          className="list-dedup-bar-action"
-          aria-label={t("common.close")}
-          title={t("common.close")}
-          onClick={() => dedup.dismissBanner()}
-        >
-          <Icon name="x" size={11} />
-        </button>
-      )}
+          {dedup.phase === "done" && dedup.firstMergedArticleId != null && (
+            <button
+              type="button"
+              className="tb-btn list-dedup-bar-action"
+              aria-label={t("dedup.openFirst")}
+              title={t("dedup.openFirst")}
+              onClick={() => openArticle(dedup.firstMergedArticleId!)}
+            >
+              <Icon name="book-open" size={14} />
+            </button>
+          )}
+
+          {dedup.phase === "done" && mergedIds.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="tb-btn list-dedup-bar-action"
+                disabled={mergedIdx <= 0}
+                aria-label={t("dedup.prev")}
+                title={t("dedup.prev")}
+                onClick={() => openArticle(mergedIds[mergedIdx - 1])}
+              >
+                <Icon name="chevron-left" size={14} />
+              </button>
+              <button
+                type="button"
+                className="tb-btn list-dedup-bar-action"
+                disabled={mergedIdx >= mergedIds.length - 1}
+                aria-label={t("dedup.next")}
+                title={t("dedup.next")}
+                onClick={() => openArticle(mergedIds[mergedIdx + 1])}
+              >
+                <Icon name="chevron-right" size={14} />
+              </button>
+            </>
+          )}
+
+          {dedup.phase === "done" && dedup.clusterCount > 0 && dedup.runId && (
+            <button
+              type="button"
+              className="tb-btn list-dedup-bar-action"
+              disabled={undoingRun}
+              aria-label={t("dedup.undoRun")}
+              title={t("dedup.undoRun")}
+              onClick={async () => {
+                if (undoingRun || !dedup.runId) return;
+                setUndoingRun(true);
+                // Pin this undo to the run it started from: a newer run may
+                // begin while the IPC call is in flight, and only the
+                // matching banner may be dismissed afterwards.
+                const runIdAtClick = dedup.runId;
+                const mergedIdsAtClick = dedup.mergedArticleIds;
+                try {
+                  const res = await api.dedupUndoRun(runIdAtClick);
+                  onRefreshAfterBulk();
+                  useUi.getState().removeBackStackEntries(mergedIdsAtClick);
+                  const curSelected = useUi.getState().selectedArticleId;
+                  if (
+                    curSelected != null &&
+                    mergedIdsAtClick.includes(curSelected)
+                  ) {
+                    openArticle(res.restoredArticleIds[0] ?? null);
+                  }
+                  if (useDedupJob.getState().runId === runIdAtClick) {
+                    dedup.dismissBanner();
+                  }
+                  onToast(
+                    t("dedup.undoneToast", {
+                      count: res.restoredArticleIds.length,
+                    }),
+                  );
+                } catch (e) {
+                  reportError(e);
+                } finally {
+                  setUndoingRun(false);
+                }
+              }}
+            >
+              <Icon name="skip-back" size={14} />
+            </button>
+          )}
+
+          {(dedup.phase === "done" || dedup.phase === "error") && (
+            <button
+              type="button"
+              className="tb-btn list-dedup-bar-action"
+              aria-label={t("common.close")}
+              title={t("common.close")}
+              onClick={() => dedup.dismissBanner()}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          )}
+        </div>
+      </div>
 
       {hasClusterFailures && detailsOpen && dedup.clusterErrors.length > 0 && (
         <ul className="list-dedup-bar-details">

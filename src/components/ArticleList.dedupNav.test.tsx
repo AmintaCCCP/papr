@@ -105,10 +105,37 @@ const renderBar = () => {
 };
 
 describe("ArticleList dedup banner prev/next", () => {
-  it("steps through the run's merged digests from the open article", async () => {
-    const { getByText } = renderBar();
-    const next = await waitFor(() => getByText(i18n.t("dedup.next")));
-    const prev = getByText(i18n.t("dedup.prev"));
+  it("steps through the run's merged digests from the open article using compact icon buttons", async () => {
+    const { getByRole, container } = renderBar();
+    const next = await waitFor(() =>
+      getByRole("button", { name: i18n.t("dedup.next") }),
+    );
+    const prev = getByRole("button", { name: i18n.t("dedup.prev") });
+    const openFirst = getByRole("button", {
+      name: i18n.t("dedup.openFirst"),
+    });
+    const undoRun = getByRole("button", { name: i18n.t("dedup.undoRun") });
+    const closeBtn = getByRole("button", { name: i18n.t("common.close") });
+
+    // Every dedup banner action is an icon-only ghost button with title + aria-label.
+    for (const [btn, label] of [
+      [openFirst, i18n.t("dedup.openFirst")],
+      [prev, i18n.t("dedup.prev")],
+      [next, i18n.t("dedup.next")],
+      [undoRun, i18n.t("dedup.undoRun")],
+      [closeBtn, i18n.t("common.close")],
+    ] as const) {
+      expect(btn.className).toContain("tb-btn");
+      expect(btn.getAttribute("aria-label")).toBe(label);
+      expect(btn.getAttribute("title")).toBe(label);
+      expect(btn.textContent?.trim()).toBe("");
+      expect(btn.querySelector("svg")).toBeTruthy();
+    }
+
+    const statusText = container.querySelector(".list-dedup-bar-text");
+    expect(statusText?.getAttribute("title")).toContain(
+      i18n.t("dedup.doneSummary", { sources: 6, clusters: 3 }),
+    );
 
     // Open article is index 1 of [11, 12, 13].
     expect((prev as HTMLButtonElement).disabled).toBe(false);
@@ -118,24 +145,54 @@ describe("ArticleList dedup banner prev/next", () => {
     expect(useUi.getState().selectedArticleId).toBe(13);
     await waitFor(() =>
       expect(
-        (getByText(i18n.t("dedup.next")) as HTMLButtonElement).disabled,
+        (
+          getByRole("button", {
+            name: i18n.t("dedup.next"),
+          }) as HTMLButtonElement
+        ).disabled,
       ).toBe(true),
     );
 
-    fireEvent.click(getByText(i18n.t("dedup.prev")));
+    fireEvent.click(getByRole("button", { name: i18n.t("dedup.prev") }));
     expect(useUi.getState().selectedArticleId).toBe(12);
+
+    fireEvent.click(openFirst);
+    expect(useUi.getState().selectedArticleId).toBe(11);
+
+    fireEvent.click(closeBtn);
+    expect(useDedupJob.getState().phase).toBe("idle");
   });
 
   it("disables prev at the first digest and next from an unrelated article starts at the top", async () => {
     act(() => useUi.setState({ selectedArticleId: 11 }));
-    const { getByText } = renderBar();
-    const prev = await waitFor(() => getByText(i18n.t("dedup.prev")));
+    const { getByRole } = renderBar();
+    const prev = await waitFor(() =>
+      getByRole("button", { name: i18n.t("dedup.prev") }),
+    );
     expect((prev as HTMLButtonElement).disabled).toBe(true);
 
     // Not one of the run's digests → next opens the first.
     act(() => useUi.setState({ selectedArticleId: 999 }));
-    fireEvent.click(getByText(i18n.t("dedup.next")));
+    fireEvent.click(getByRole("button", { name: i18n.t("dedup.next") }));
     expect(useUi.getState().selectedArticleId).toBe(11);
+  });
+
+  it("renders a compact icon cancel button with tooltip and aria-label while scanning", async () => {
+    act(() =>
+      useDedupJob.setState({
+        phase: "scanning",
+        candidateCount: 18,
+      }),
+    );
+    const { getByRole } = renderBar();
+    const cancelBtn = await waitFor(() =>
+      getByRole("button", { name: i18n.t("dedup.cancel") }),
+    );
+    expect(cancelBtn.className).toContain("tb-btn");
+    expect(cancelBtn.getAttribute("aria-label")).toBe(i18n.t("dedup.cancel"));
+    expect(cancelBtn.getAttribute("title")).toBe(i18n.t("dedup.cancel"));
+    expect(cancelBtn.textContent?.trim()).toBe("");
+    expect(cancelBtn.querySelector("svg")).toBeTruthy();
   });
 
   it("shows Clean read in aiDedup view toolbar and prunes deleted digests after confirmation", async () => {

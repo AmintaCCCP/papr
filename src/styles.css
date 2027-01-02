@@ -10781,7 +10781,33 @@ mark[data-hl]:focus-visible {
   white-space: nowrap;
 }
 .list-dedup-bar {
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 8px var(--list-px) 6px;
+  padding: 4px 6px 4px 10px;
+}
+.list-dedup-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.list-dedup-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.list-dedup-bar-action {
+  width: 26px;
+  height: 26px;
+  color: var(--ink-2);
+}
+.list-dedup-bar-chevron-open {
+  transform: rotate(180deg);
 }
 .list-dedup-bar.is-error {
   border-color: var(--danger-line);
@@ -10789,9 +10815,8 @@ mark[data-hl]:focus-visible {
   color: var(--ink);
 }
 .list-dedup-bar-details {
-  flex: 1 0 100%;
-  margin: 4px 0 0;
-  padding: 6px 0 0;
+  margin: 0;
+  padding: 6px 4px 2px 0;
   border-top: 1px solid var(--hair);
   list-style: none;
   display: flex;
@@ -10818,7 +10843,6 @@ mark[data-hl]:focus-visible {
   color: var(--danger);
   word-break: break-word;
 }
-.list-dedup-bar-action,
 .list-refresh-bar-action {
   flex-shrink: 0;
   padding: 2px 7px;
@@ -10829,7 +10853,6 @@ mark[data-hl]:focus-visible {
   font-size: 11px;
   cursor: pointer;
 }
-.list-dedup-bar-action:hover,
 .list-refresh-bar-action:hover {
   border-color: var(--accent);
   color: var(--accent-ink);

@@ -93,18 +93,25 @@ describe("DedupStatusBar failure details", () => {
     );
     expect(queryByText("GPU Launch")).toBeNull();
 
-    const toggle = getByText(i18n.t("dedup.showDetails"));
+    const toggle = getByRole("button", { name: i18n.t("dedup.showDetails") });
+    expect(toggle.className).toContain("tb-btn");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe(i18n.t("dedup.showDetails"));
+    expect(toggle.getAttribute("title")).toBe(i18n.t("dedup.showDetails"));
+    expect(toggle.textContent?.trim()).toBe("");
+    expect(toggle.querySelector("svg")).toBeTruthy();
 
     fireEvent.click(toggle);
-    expect(
-      getByText(i18n.t("dedup.hideDetails")).getAttribute("aria-expanded"),
-    ).toBe("true");
+    const hideToggle = getByRole("button", {
+      name: i18n.t("dedup.hideDetails"),
+    });
+    expect(hideToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(hideToggle.getAttribute("title")).toBe(i18n.t("dedup.hideDetails"));
     expect(getByText("GPU Launch")).toBeTruthy();
     expect(getByText("Kernel Release")).toBeTruthy();
     expect(getByText(i18n.t("error.aiDedupIncomplete"))).toBeTruthy();
 
-    fireEvent.click(getByText(i18n.t("dedup.hideDetails")));
+    fireEvent.click(hideToggle);
     expect(queryByText("GPU Launch")).toBeNull();
   });
 
@@ -126,7 +133,7 @@ describe("DedupStatusBar failure details", () => {
       ],
     });
 
-    const { getByRole, getByText } = renderList();
+    const { getByRole } = renderList();
     const status = await waitFor(() => getByRole("status"));
     expect(status.textContent).toContain(
       i18n.t("dedup.doneSummary", { sources: 5, clusters: 2 }),
@@ -134,6 +141,10 @@ describe("DedupStatusBar failure details", () => {
     expect(status.textContent).toContain(
       i18n.t("dedup.donePartialFailed", { count: 1 }),
     );
-    expect(getByText(i18n.t("dedup.showDetails"))).toBeTruthy();
+    const detailsBtn = getByRole("button", {
+      name: i18n.t("dedup.showDetails"),
+    });
+    expect(detailsBtn).toBeTruthy();
+    expect(detailsBtn.getAttribute("title")).toBe(i18n.t("dedup.showDetails"));
   });
 });
