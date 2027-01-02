@@ -556,10 +556,13 @@ describe("mobile-web article list swipe gestures and pull-to-refresh", () => {
     const card1 = document.querySelector(
       '.article-card[data-id="1"]',
     ) as HTMLElement;
+    const card1Body = card1.querySelector(
+      ":scope > .article-card-body",
+    ) as HTMLElement;
     const item1 = card1.closest(".article-swipe-item") as HTMLElement;
 
-    card1.focus();
-    card1.dispatchEvent(
+    card1Body.focus();
+    card1Body.dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
     );
 
@@ -579,7 +582,7 @@ describe("mobile-web article list swipe gestures and pull-to-refresh", () => {
     expect(item1.classList.contains("is-swiped-left")).toBe(false);
     expect(card1.style.transform).toBe("");
     expect(starBtn.getAttribute("tabindex")).toBe("-1");
-    expect(document.activeElement).toBe(card1);
+    expect(document.activeElement).toBe(card1Body);
   });
 
   it("handles pull-to-refresh state transitions, respects scrollTop > 0 and syncInFlight guards, and renders bilingual copy", async () => {

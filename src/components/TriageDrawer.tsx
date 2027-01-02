@@ -382,7 +382,7 @@ export default function TriageDrawer({
             type="button"
             className="triage-drawer-collapse"
             aria-expanded={expanded}
-            aria-controls={drawerListId}
+            aria-controls={expanded ? drawerListId : undefined}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? t("triage.drawerCollapse") : t("triage.drawerExpand")}

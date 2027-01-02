@@ -358,16 +358,22 @@ describe("OpmlTransferModal", () => {
     expect(summary?.getAttribute("role")).toBe("status");
     expect(summary?.getAttribute("aria-live")).toBe("polite");
 
+    const toggleBtn = document.querySelector(
+      ".opml-folder-toggle",
+    ) as HTMLButtonElement;
     const titleBtn = document.querySelector(
       ".opml-folder-title-btn",
     ) as HTMLButtonElement;
     expect(titleBtn.getAttribute("aria-expanded")).toBe("true");
     const controlsId = titleBtn.getAttribute("aria-controls");
     expect(controlsId).toBeTruthy();
+    expect(toggleBtn.getAttribute("aria-controls")).toBe(controlsId);
     expect(document.getElementById(controlsId ?? "")).toBeTruthy();
 
     fireEvent.click(titleBtn);
     expect(titleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(titleBtn.getAttribute("aria-controls")).toBeNull();
+    expect(toggleBtn.getAttribute("aria-controls")).toBeNull();
 
     const searchInput = screen.getByLabelText("筛选分组或订阅源");
     fireEvent.change(searchInput, { target: { value: "no-match-xyz" } });

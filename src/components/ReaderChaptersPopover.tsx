@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import {
@@ -25,6 +25,7 @@ export default function ReaderChaptersPopover({
   onSelectChapter,
 }: Props) {
   const { t } = useTranslation();
+  const headerId = useId();
   const menuRef = useRef<HTMLDivElement>(null);
   const onMenuKeyDown = useMenuKeyboard(menuRef, chapters.length > 0);
   const activeChapterIdx = usePlayer((s) =>
@@ -32,37 +33,37 @@ export default function ReaderChaptersPopover({
   );
 
   return (
-    <div
-      ref={menuRef}
-      className="podcast-chapters-popover"
-      role="menu"
-      aria-label={t("reader.podcastChaptersLabel")}
-      data-papr-overlay="popover"
-      onKeyDown={onMenuKeyDown}
-    >
-      <div className="podcast-chapters-header">
+    <div className="podcast-chapters-popover" data-papr-overlay="popover">
+      <div id={headerId} className="podcast-chapters-header">
         {t("reader.podcastChaptersLabel")}
       </div>
-      <ul className="podcast-chapters-list" role="none">
-        {chapters.map((ch, idx) => {
-          const isCurrent = idx === activeChapterIdx;
-          return (
-            <li key={ch.startSec} role="none">
-              <button
-                type="button"
-                role="menuitem"
-                className={`podcast-chapter-item${isCurrent ? " is-active" : ""}`}
-                onClick={() => onSelectChapter(ch.startSec)}
-              >
-                <span className="podcast-chapter-ts">
-                  {formatTimestamp(ch.startSec)}
-                </span>
-                <span className="podcast-chapter-title">{ch.title}</span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      <div
+        ref={menuRef}
+        role="menu"
+        aria-labelledby={headerId}
+        onKeyDown={onMenuKeyDown}
+      >
+        <ul className="podcast-chapters-list" role="none">
+          {chapters.map((ch, idx) => {
+            const isCurrent = idx === activeChapterIdx;
+            return (
+              <li key={ch.startSec} role="none">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`podcast-chapter-item${isCurrent ? " is-active" : ""}`}
+                  onClick={() => onSelectChapter(ch.startSec)}
+                >
+                  <span className="podcast-chapter-ts">
+                    {formatTimestamp(ch.startSec)}
+                  </span>
+                  <span className="podcast-chapter-title">{ch.title}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
     </div>
   );
 }

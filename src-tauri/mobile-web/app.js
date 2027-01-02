@@ -4015,11 +4015,11 @@
     const card = document.createElement("div");
     card.className = "article-card";
     card.setAttribute("data-id", String(a.id));
-    card.setAttribute("role", "button");
-    card.setAttribute("tabindex", "0");
 
     const body = document.createElement("div");
     body.className = "article-card-body";
+    body.setAttribute("role", "button");
+    body.setAttribute("tabindex", "0");
 
     const meta = document.createElement("div");
     meta.className = "article-meta-row";
@@ -8723,12 +8723,16 @@
         if (!openItem) return;
         e.preventDefault();
         closeSwipeCard(openItem);
-        const card = openItem.querySelector(":scope > .article-card");
-        if (card instanceof HTMLElement) card.focus();
+        const cardBody = openItem.querySelector(
+          ":scope > .article-card > .article-card-body",
+        );
+        if (cardBody instanceof HTMLElement) cardBody.focus();
         return;
       }
+      if (target.closest(".article-card-actions-btn")) return;
       if (e.key === "ArrowLeft") {
-        const card = target.closest(".article-card");
+        const cardBody = target.closest(".article-card-body");
+        const card = cardBody ? cardBody.closest(".article-card") : null;
         const item = card ? card.closest(".article-swipe-item") : null;
         if (!item) return;
         e.preventDefault();
@@ -8738,19 +8742,20 @@
         return;
       }
       if (e.key === "ArrowRight") {
-        const card = target.closest(".article-card");
+        const cardBody = target.closest(".article-card-body");
+        const card = cardBody ? cardBody.closest(".article-card") : null;
         if (!card) return;
         e.preventDefault();
         const id = Number(card.getAttribute("data-id"));
         if (!Number.isNaN(id)) {
           toggleListArticleRead(id);
-          if (card instanceof HTMLElement) card.focus();
+          if (cardBody instanceof HTMLElement) cardBody.focus();
         }
         return;
       }
       if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
-      if (target.closest(".article-card-actions-btn")) return;
-      const card = target.closest(".article-card");
+      const cardBody = target.closest(".article-card-body");
+      const card = cardBody ? cardBody.closest(".article-card") : null;
       if (!card) return;
       e.preventDefault();
       const id = Number(card.getAttribute("data-id"));

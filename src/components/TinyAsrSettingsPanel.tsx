@@ -357,10 +357,10 @@ export default function TinyAsrSettingsPanel({
             type="button"
             role="tab"
             aria-selected={activeEngine === "qwen3"}
-            aria-controls={qwen3PanelId}
+            aria-controls={activeEngine === "qwen3" ? qwen3PanelId : undefined}
             tabIndex={activeEngine === "qwen3" ? 0 : -1}
             className={`tinyasr-engine-btn${activeEngine === "qwen3" ? " active" : ""}`}
-            disabled={savingEngine}
+            aria-disabled={savingEngine || undefined}
             onClick={() => void handleEngineSwitch("qwen3")}
           >
             {copy.engineQwen3}
@@ -373,10 +373,12 @@ export default function TinyAsrSettingsPanel({
             type="button"
             role="tab"
             aria-selected={activeEngine === "tinyasr"}
-            aria-controls={tinyasrPanelId}
+            aria-controls={
+              activeEngine === "tinyasr" ? tinyasrPanelId : undefined
+            }
             tabIndex={activeEngine === "tinyasr" ? 0 : -1}
             className={`tinyasr-engine-btn${activeEngine === "tinyasr" ? " active" : ""}`}
-            disabled={savingEngine}
+            aria-disabled={savingEngine || undefined}
             onClick={() => void handleEngineSwitch("tinyasr")}
           >
             {copy.engineTinyAsr}

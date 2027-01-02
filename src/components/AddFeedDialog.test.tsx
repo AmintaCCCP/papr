@@ -1095,6 +1095,9 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
     const panel = getByRole("tabpanel");
     expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
     expect(tabs[0].getAttribute("aria-controls")).toBe(panel.id);
+    expect(
+      tabs.slice(1).every((t) => t.getAttribute("aria-controls") === null),
+    ).toBe(true);
 
     tabs[0].focus();
     fireEvent.keyDown(tabs[0], { key: "ArrowRight" });

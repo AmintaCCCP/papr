@@ -770,10 +770,19 @@ describe("Mobile PWA accessibility primitives", () => {
     const card102 = document.querySelector(
       '.article-card[data-id="102"]',
     ) as HTMLElement;
-    expect(card102.getAttribute("role")).toBe("button");
-    expect(card102.getAttribute("tabindex")).toBe("0");
-    card102.focus();
-    card102.dispatchEvent(
+    const card102Body = card102.querySelector(
+      ":scope > .article-card-body",
+    ) as HTMLElement;
+    const card102ActionsBtn = card102.querySelector(
+      ":scope > .article-card-actions-btn",
+    ) as HTMLButtonElement;
+    expect(card102.getAttribute("role")).toBeNull();
+    expect(card102.getAttribute("tabindex")).toBeNull();
+    expect(card102Body.getAttribute("role")).toBe("button");
+    expect(card102Body.getAttribute("tabindex")).toBe("0");
+    expect(card102Body.contains(card102ActionsBtn)).toBe(false);
+    card102Body.focus();
+    card102Body.dispatchEvent(
       new KeyboardEvent("keydown", {
         key: "Enter",
         bubbles: true,
@@ -936,12 +945,16 @@ describe("Mobile PWA accessibility primitives", () => {
     const card = document.querySelector(
       '.article-card[data-id="101"]',
     ) as HTMLElement;
+    const cardBody = card.querySelector(
+      ":scope > .article-card-body",
+    ) as HTMLElement;
     expect(card).toBeTruthy();
+    expect(cardBody).toBeTruthy();
     expect(card.classList.contains("is-read")).toBe(false);
 
-    // ArrowRight toggles read state and keeps focus on the card.
-    card.focus();
-    card.dispatchEvent(
+    // ArrowRight on .article-card-body toggles read state and keeps focus on the body button.
+    cardBody.focus();
+    cardBody.dispatchEvent(
       new KeyboardEvent("keydown", {
         key: "ArrowRight",
         bubbles: true,
@@ -950,17 +963,42 @@ describe("Mobile PWA accessibility primitives", () => {
     );
     await flushMicrotasks(20);
     expect(card.classList.contains("is-read")).toBe(true);
-    expect(document.activeElement).toBe(card);
+    expect(document.activeElement).toBe(cardBody);
 
-    // Inline single-pointer action button opens #triage-sheet without opening the article.
+    // Inline single-pointer action button is a sibling of .article-card-body (not nested in role="button")
+    // and ignores card-level ArrowLeft/ArrowRight shortcuts.
     const actionsBtn = card.querySelector(
       ".article-card-actions-btn",
     ) as HTMLButtonElement;
     expect(actionsBtn).toBeTruthy();
+    expect(cardBody.contains(actionsBtn)).toBe(false);
     expect(actionsBtn.getAttribute("aria-haspopup")).toBe("dialog");
     expect(actionsBtn.getAttribute("aria-expanded")).toBe("false");
 
     actionsBtn.focus();
+    actionsBtn.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flushMicrotasks(20);
+    expect(card.classList.contains("is-read")).toBe(true);
+    expect(document.activeElement).toBe(actionsBtn);
+
+    actionsBtn.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowLeft",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(
+      card.closest(".article-swipe-item")?.classList.contains("is-swiped-left"),
+    ).toBe(false);
+    expect(document.activeElement).toBe(actionsBtn);
+
     actionsBtn.click();
 
     const triageSheet = document.getElementById("triage-sheet") as HTMLElement;

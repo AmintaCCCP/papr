@@ -852,7 +852,7 @@ export default function AddFeedDialog({
                 type="button"
                 role="tab"
                 aria-selected={tab === id}
-                aria-controls={panelId(id)}
+                aria-controls={tab === id ? panelId(id) : undefined}
                 tabIndex={tab === id ? 0 : -1}
                 className={`seg-btn${tab === id ? " active" : ""}`}
                 onClick={() => selectTab(id)}

@@ -254,8 +254,47 @@ describe("ArticleList toolbar controls", () => {
         '[role="menu"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
       ),
     ).toBeNull();
-    expect(dialog.querySelector('[role="radiogroup"]')).toBeTruthy();
-    expect(dialog.querySelectorAll('[role="radio"]').length).toBeGreaterThan(0);
+    const radioGroup = dialog.querySelector<HTMLElement>(
+      '[role="radiogroup"]',
+    )!;
+    expect(radioGroup).toBeTruthy();
+    const radios = Array.from(
+      radioGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    );
+    const lastIdx = radios.length - 1;
+    expect(radios.length).toBeGreaterThanOrEqual(4);
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[0].getAttribute("tabindex")).toBe("0");
+    expect(
+      radios.slice(1).every((r) => r.getAttribute("tabindex") === "-1"),
+    ).toBe(true);
+
+    // ArrowDown / ArrowUp / End / Home move selection, roving tabindex, and focus.
+    radios[0].focus();
+    fireEvent.keyDown(radioGroup, { key: "ArrowDown" });
+    expect(radios[1].getAttribute("aria-checked")).toBe("true");
+    expect(radios[1].getAttribute("tabindex")).toBe("0");
+    expect(radios[0].getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(radios[1]);
+
+    fireEvent.keyDown(radioGroup, { key: "End" });
+    expect(radios[lastIdx].getAttribute("aria-checked")).toBe("true");
+    expect(radios[lastIdx].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(radios[lastIdx]);
+
+    fireEvent.keyDown(radioGroup, { key: "ArrowRight" });
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[0].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(radios[0]);
+
+    fireEvent.keyDown(radioGroup, { key: "ArrowUp" });
+    expect(radios[lastIdx].getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(radios[lastIdx]);
+
+    fireEvent.keyDown(radioGroup, { key: "Home" });
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(radios[0]);
+
     expect(dialog.querySelectorAll('[role="switch"]').length).toBeGreaterThan(
       0,
     );

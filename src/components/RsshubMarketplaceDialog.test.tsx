@@ -530,6 +530,7 @@ describe("RsshubMarketplacePanel", () => {
 
     const marketPanel = getByRole("tabpanel");
     expect(marketPanel.id).toBe(marketTab.getAttribute("aria-controls"));
+    expect(installedTab.getAttribute("aria-controls")).toBeNull();
     expect(marketPanel.getAttribute("aria-labelledby")).toBe(marketTab.id);
     // Tablist must not be nested inside its own tabpanel.
     expect(marketPanel.contains(tablist)).toBe(false);
@@ -545,8 +546,14 @@ describe("RsshubMarketplacePanel", () => {
     });
 
     const installedPanel = getByRole("tabpanel");
+    const nextInstalledTab = getByRole("tab", { name: /Installed/i });
+    const nextMarketTab = getByRole("tab", { name: /Market/i });
+    expect(installedPanel.id).toBe(
+      nextInstalledTab.getAttribute("aria-controls"),
+    );
+    expect(nextMarketTab.getAttribute("aria-controls")).toBeNull();
     expect(installedPanel.getAttribute("aria-labelledby")).toBe(
-      getByRole("tab", { name: /Installed/i }).id,
+      nextInstalledTab.id,
     );
 
     // Installed row icon-only buttons have explicit aria-labels.

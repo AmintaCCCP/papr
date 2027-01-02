@@ -509,10 +509,13 @@ describe("TriageDrawer", () => {
       ".triage-drawer-collapse",
     )!;
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(collapseBtn.getAttribute("aria-controls")).toBeTruthy();
+    expect(collapseBtn.getAttribute("aria-controls")).toBeNull();
 
     fireEvent.click(collapseBtn);
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    const controlsId = collapseBtn.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(document.getElementById(controlsId ?? "")).toBeTruthy();
     await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
 
     const input = container.querySelector<HTMLInputElement>(

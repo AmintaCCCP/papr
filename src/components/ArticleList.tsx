@@ -1821,6 +1821,9 @@ function ArticleList({ onToast }: Props) {
   const [listMenuOpen, setListMenuOpen] = useState(false);
   const listMenuDialogId = useId();
   const readingTimeLabelId = useId();
+  const readingTimeRadioRefs = useRef<
+    Partial<Record<ReadingTimeBucket, HTMLButtonElement | null>>
+  >({});
   const listMenuBtnRef = useRef<HTMLButtonElement>(null);
   const listMenuPopRef = useRef<HTMLDivElement>(null);
   const closeListMenu = useCallback(() => setListMenuOpen(false), []);
@@ -2182,7 +2185,29 @@ function ArticleList({ onToast }: Props) {
                       </button>
                     )}
                   </div>
-                  <div role="radiogroup" aria-labelledby={readingTimeLabelId}>
+                  <div
+                    role="radiogroup"
+                    aria-labelledby={readingTimeLabelId}
+                    onKeyDown={(e) => {
+                      const idx =
+                        READING_TIME_BUCKETS.indexOf(readingTimeBucket);
+                      const len = READING_TIME_BUCKETS.length;
+                      let next: ReadingTimeBucket | null = null;
+                      if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+                        next = READING_TIME_BUCKETS[(idx + 1) % len];
+                      } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+                        next = READING_TIME_BUCKETS[(idx - 1 + len) % len];
+                      } else if (e.key === "Home") {
+                        next = READING_TIME_BUCKETS[0];
+                      } else if (e.key === "End") {
+                        next = READING_TIME_BUCKETS[len - 1];
+                      }
+                      if (!next) return;
+                      e.preventDefault();
+                      setReadingTimeBucket(next);
+                      readingTimeRadioRefs.current[next]?.focus();
+                    }}
+                  >
                     {READING_TIME_BUCKETS.map((bucket) => {
                       const active = readingTimeBucket === bucket;
                       const bucketCount = readingTimeCounts[bucket];
@@ -2190,9 +2215,13 @@ function ArticleList({ onToast }: Props) {
                         // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA radio button inside reading-time radiogroup
                         <button
                           key={bucket}
+                          ref={(el) => {
+                            readingTimeRadioRefs.current[bucket] = el;
+                          }}
                           type="button"
                           role="radio"
                           aria-checked={active}
+                          tabIndex={active ? 0 : -1}
                           className={`toolbar-menu-item reading-time-menu-item${active ? " on" : ""}`}
                           data-reading-time-bucket={bucket}
                           onClick={() =>

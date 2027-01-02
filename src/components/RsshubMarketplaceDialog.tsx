@@ -133,7 +133,7 @@ export function RsshubMarketplacePanel({
             type="button"
             role="tab"
             aria-selected={selected}
-            aria-controls={item.panelId}
+            aria-controls={selected ? item.panelId : undefined}
             tabIndex={selected ? 0 : -1}
             className={`${inlineTabs ? "seg-btn" : "explore-chip"}${selected ? " active" : ""}`}
             onClick={() => setTab(item.id)}

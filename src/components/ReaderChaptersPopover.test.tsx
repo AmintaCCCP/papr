@@ -9,7 +9,7 @@ describe("ReaderChaptersPopover accessibility", () => {
     cleanup();
   });
 
-  it("wraps ul/li with role=none, auto-focuses first chapter, and supports Arrow/Home/End navigation", () => {
+  it("decouples header from role=menu via aria-labelledby, auto-focuses first chapter, and supports Arrow/Home/End navigation", () => {
     const onSelect = vi.fn();
     const chapters = [
       { startSec: 0, title: "Intro" },
@@ -25,9 +25,15 @@ describe("ReaderChaptersPopover accessibility", () => {
       />,
     );
 
+    const header = container.querySelector(".podcast-chapters-header");
     const menu = screen.getByRole("menu");
     const ul = container.querySelector("ul.podcast-chapters-list");
+    expect(header).toBeTruthy();
     expect(ul?.getAttribute("role")).toBe("none");
+    expect(menu.contains(ul)).toBe(true);
+    expect(menu.contains(header)).toBe(false);
+    expect(header?.id).toBeTruthy();
+    expect(menu.getAttribute("aria-labelledby")).toBe(header?.id);
     for (const li of Array.from(container.querySelectorAll("li"))) {
       expect(li.getAttribute("role")).toBe("none");
     }

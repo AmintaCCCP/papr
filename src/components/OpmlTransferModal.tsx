@@ -563,7 +563,7 @@ export default function OpmlTransferModal({
                       type="button"
                       className="opml-folder-toggle"
                       aria-expanded={isExpanded}
-                      aria-controls={childrenId}
+                      aria-controls={isExpanded ? childrenId : undefined}
                       aria-label={copy.toggleFolder(group.label)}
                       onClick={() => toggleGroupExpand(group.key)}
                     >
@@ -587,7 +587,7 @@ export default function OpmlTransferModal({
                       type="button"
                       className="opml-folder-title-btn"
                       aria-expanded={isExpanded}
-                      aria-controls={childrenId}
+                      aria-controls={isExpanded ? childrenId : undefined}
                       onClick={() => toggleGroupExpand(group.key)}
                     >
                       <span className="opml-folder-name">{group.label}</span>
