@@ -365,24 +365,26 @@ function hasInlineTextSiblings(img: HTMLImageElement): boolean {
   return false;
 }
 
+const SMALL_IMAGE_ROLES = new Set(["icon", "avatar", "badge"]);
+
 /** Classify a rendered article body image so small icons, emoji, badges, and
- *  narrow illustrations keep their natural dimensions instead of being
- *  stretched to full column width. */
+ *  narrow illustrations keep their page-constrained or natural dimensions
+ *  instead of being stretched to full column width. */
 export function classifyBodyImage(img: HTMLImageElement): BodyImageKind {
+  // 1. Explicit backend-whitelisted semantic role (`icon` | `avatar` | `badge`)
+  //    always renders inline regardless of high-DPI natural dimensions.
+  const role = img.dataset.paprImgRole?.trim();
+  if (role && SMALL_IMAGE_ROLES.has(role)) {
+    return "inline";
+  }
+
   const attrW = parsePositiveAttrDim(img, "width");
   const attrH = parsePositiveAttrDim(img, "height");
   const natW = img.naturalWidth > 0 ? img.naturalWidth : null;
   const natH = img.naturalHeight > 0 ? img.naturalHeight : null;
 
-  const w = natW ?? attrW;
-  const h = natH ?? attrH;
-
-  const className = img.getAttribute("class") ?? "";
-  const isInlineHint = INLINE_CLASS_RE.test(className);
-  const inTextRun = hasInlineTextSiblings(img);
-
-  // Explicit small HTML `width`/`height` attributes (e.g. a 42x42 avatar backed
-  // by a 460x460 high-DPI asset) always render inline regardless of natural size.
+  // 2. Explicit small HTML `width`/`height` attributes (including CSS-promoted
+  //    constraints on a 512x512 high-DPI asset) always render inline.
   if (
     (attrW != null && attrH != null && attrW <= 48 && attrH <= 48) ||
     (attrW != null && attrW <= 36) ||
@@ -390,6 +392,15 @@ export function classifyBodyImage(img: HTMLImageElement): BodyImageKind {
   ) {
     return "inline";
   }
+
+  // Prefer explicit HTML constraints over natural pixel dimensions so high-DPI
+  // assets constrained by the page stay inline/small rather than expanding.
+  const w = attrW ?? natW;
+  const h = attrH ?? natH;
+
+  const className = img.getAttribute("class") ?? "";
+  const isInlineHint = INLINE_CLASS_RE.test(className);
+  const inTextRun = hasInlineTextSiblings(img);
 
   // Tiny icons / emoji (<= 48px) or explicitly inline-classed icons.
   if (isInlineHint && (w == null || w <= 180) && (h == null || h <= 64)) {

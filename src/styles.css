@@ -6650,11 +6650,11 @@ svg.spinning,
 .article-body
   img[data-papr-state="loading"]:not([width]):not(
     [data-papr-img-kind="inline"]
-  ):not([data-papr-img-kind="small"]),
+  ):not([data-papr-img-kind="small"]):not([data-papr-img-role]),
 .article-body
   img[data-papr-state="loading"]:not([height]):not(
     [data-papr-img-kind="inline"]
-  ):not([data-papr-img-kind="small"]) {
+  ):not([data-papr-img-kind="small"]):not([data-papr-img-role]) {
   min-height: 120px;
   min-width: 160px;
 }
@@ -6670,21 +6670,61 @@ svg.spinning,
   max-height: 3em;
   margin: 0 0.16em;
   border-radius: var(--radius-sm);
+  object-fit: contain;
   cursor: default;
 }
 .article-body img[data-papr-img-kind="inline"][width] {
   width: revert;
-  max-height: none;
+  max-width: 100%;
+  max-height: 96px;
 }
 .article-body img[data-papr-img-kind="inline"][height] {
   height: revert;
-  max-height: none;
+  max-width: 100%;
+  max-height: 96px;
+}
+.article-body img[data-papr-img-role="icon"],
+.article-body img[data-papr-img-role="badge"] {
+  display: inline-block;
+  vertical-align: -0.15em;
+  object-fit: contain;
+}
+.article-body img[data-papr-img-role="avatar"] {
+  display: inline-block;
+  vertical-align: middle;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.article-body img[data-papr-img-role="icon"]:not([width]):not([height]) {
+  width: auto;
+  height: auto;
+  max-width: 24px;
+  max-height: 24px;
+}
+.article-body img[data-papr-img-role="badge"]:not([width]):not([height]) {
+  width: auto;
+  height: auto;
+  max-width: 120px;
+  max-height: 28px;
+}
+.article-body img[data-papr-img-role="avatar"]:not([width]):not([height]) {
+  width: auto;
+  height: auto;
+  max-width: 40px;
+  max-height: 40px;
 }
 .article-body img[data-papr-img-kind="small"] {
   width: auto;
   height: auto;
   max-width: 100%;
   margin: 0.8em 0;
+}
+.article-body img[data-papr-img-kind="small"][width] {
+  width: revert;
+  max-width: 100%;
+}
+.article-body img[data-papr-img-kind="small"][height] {
+  height: revert;
 }
 /* Quiet non-collapsing placeholder for images that fail direct load and
    backend proxy recovery. */

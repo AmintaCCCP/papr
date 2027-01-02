@@ -9,11 +9,14 @@
 //! 3. Non-content `<nav>` bars and dismissible promo `<aside>` banners that pollute
 //!    extracted output when embedded inside main containers.
 
-use crate::sanitize::{escape_html, parse_inline_style_px};
+use crate::sanitize::{
+    escape_html, infer_parent_container_img_role, infer_semantic_img_role, parse_css_box_dims,
+    parse_utility_class_dims, SMALL_IMG_MAX_PX,
+};
 use ego_tree::{NodeId, NodeRef};
 use scraper::node::Node;
 use scraper::{Html, Selector};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 static STYLE_SEL: LazyLock<Selector> =
@@ -27,6 +30,8 @@ static DISMISS_CONTROL_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static INLINE_STYLE_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("[style]").expect("valid inline style selector"));
+static IMG_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("img").expect("valid img selector"));
 
 const MAX_SERIALIZE_DEPTH: usize = 256;
 
@@ -101,11 +106,37 @@ fn needs_layout_normalization(html: &str) -> bool {
         || lower.contains("display")
         || lower.contains("<nav")
         || lower.contains("<aside")
-        || (lower.contains("<img") && lower.contains("style="))
+        || lower.contains("<img")
 }
 
-/// Preprocess page HTML to preserve CSS-driven paragraph breaks and flex/grid
-/// inline spacing, and strip obvious navigation/promo noise before Readability.
+#[derive(Debug, Default, Clone, Copy)]
+struct ImgHint {
+    width: Option<u32>,
+    height: Option<u32>,
+    role: Option<&'static str>,
+}
+
+fn parse_html_dim(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    let n = stripped.parse::<f64>().ok()?;
+    if n.is_finite() && (1.0..=100_000.0).contains(&n) {
+        Some(n.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Preprocess page HTML to preserve CSS-driven paragraph breaks, flex/grid
+/// inline spacing, and small-image dimensions/roles, and strip obvious
+/// navigation/promo noise before Readability.
 pub fn normalize_layout_html(html: &str) -> String {
     if !needs_layout_normalization(html) {
         return html.to_string();
@@ -116,14 +147,21 @@ pub fn normalize_layout_html(html: &str) -> String {
     let mut pre_wrap_nodes: HashSet<NodeId> = HashSet::new();
     let mut flex_grid_nodes: HashSet<NodeId> = HashSet::new();
     let mut remove_nodes: HashSet<NodeId> = HashSet::new();
+    let mut css_img_dims: HashMap<NodeId, (Option<u32>, Option<u32>)> = HashMap::new();
 
-    // 1. Parse `<style>` blocks for `white-space: pre-wrap|pre-line|break-spaces`
-    //    and `display: flex|inline-flex|grid|inline-grid` rules.
+    // 1. Parse `<style>` blocks for `white-space: pre-wrap|pre-line|break-spaces`,
+    //    `display: flex|inline-flex|grid|inline-grid`, and small image dimensions.
     let mut pre_wrap_selectors: Vec<String> = Vec::new();
     let mut flex_grid_selectors: Vec<String> = Vec::new();
+    let mut img_dim_rules: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
     for style_el in doc.select(&STYLE_SEL) {
         let css: String = style_el.text().collect();
-        collect_css_layout_selectors(&css, &mut pre_wrap_selectors, &mut flex_grid_selectors);
+        collect_css_layout_selectors(
+            &css,
+            &mut pre_wrap_selectors,
+            &mut flex_grid_selectors,
+            &mut img_dim_rules,
+        );
     }
 
     for sel_str in &pre_wrap_selectors {
@@ -140,6 +178,22 @@ pub fn normalize_layout_html(html: &str) -> String {
         if let Ok(sel) = Selector::parse(sel_str) {
             for el in doc.select(&sel) {
                 flex_grid_nodes.insert(el.id());
+            }
+        }
+    }
+
+    for (sel_str, rule_w, rule_h) in &img_dim_rules {
+        if let Ok(sel) = Selector::parse(sel_str) {
+            for el in doc.select(&sel) {
+                if el.value().name() == "img" {
+                    let entry = css_img_dims.entry(el.id()).or_insert((None, None));
+                    if rule_w.is_some() {
+                        entry.0 = *rule_w;
+                    }
+                    if rule_h.is_some() {
+                        entry.1 = *rule_h;
+                    }
+                }
             }
         }
     }
@@ -168,14 +222,60 @@ pub fn normalize_layout_html(html: &str) -> String {
         }
     }
 
-    let has_img_style = doc
-        .select(&INLINE_STYLE_SEL)
-        .any(|el| el.value().name() == "img");
+    // 4. Resolve small-image pixel dimensions and semantic roles for `<img>`
+    //    before `<style>`, `class`, and `style` are stripped by Readability/ammonia.
+    let mut img_hints: HashMap<NodeId, ImgHint> = HashMap::new();
+    for img in doc.select(&IMG_SEL) {
+        let el = img.value();
+        let existing_w = parse_html_dim(el.attr("width"));
+        let existing_h = parse_html_dim(el.attr("height"));
+        let style_dims = el
+            .attr("style")
+            .map(|s| parse_css_box_dims(s, None))
+            .unwrap_or((None, None));
+        let rule_dims = css_img_dims.get(&img.id()).copied().unwrap_or((None, None));
+        let class_attr = el.attr("class");
+        let utility_dims = class_attr
+            .map(parse_utility_class_dims)
+            .unwrap_or((None, None));
+
+        // Precedence: inline style > <style> rule > utility class.
+        let resolved_w = style_dims.0.or(rule_dims.0).or(utility_dims.0);
+        let resolved_h = style_dims.1.or(rule_dims.1).or(utility_dims.1);
+
+        let promote_w = existing_w.is_none().then_some(resolved_w).flatten();
+        let promote_h = existing_h.is_none().then_some(resolved_h).flatten();
+
+        let final_w = existing_w.or(resolved_w);
+        let final_h = existing_h.or(resolved_h);
+        let is_explicitly_large = final_w.is_some_and(|w| w > SMALL_IMG_MAX_PX)
+            || final_h.is_some_and(|h| h > SMALL_IMG_MAX_PX);
+
+        let role = if !is_explicitly_large && el.attr("data-papr-img-role").is_none() {
+            class_attr
+                .and_then(infer_semantic_img_role)
+                .or_else(|| el.attr("id").and_then(infer_semantic_img_role))
+                .or_else(|| infer_ancestor_img_role(img))
+        } else {
+            None
+        };
+
+        if promote_w.is_some() || promote_h.is_some() || role.is_some() {
+            img_hints.insert(
+                img.id(),
+                ImgHint {
+                    width: promote_w,
+                    height: promote_h,
+                    role,
+                },
+            );
+        }
+    }
 
     if pre_wrap_nodes.is_empty()
         && flex_grid_nodes.is_empty()
         && remove_nodes.is_empty()
-        && !has_img_style
+        && img_hints.is_empty()
     {
         return html.to_string();
     }
@@ -184,6 +284,7 @@ pub fn normalize_layout_html(html: &str) -> String {
         pre_wrap_nodes,
         flex_grid_nodes,
         remove_nodes,
+        img_hints,
     };
 
     let mut out = String::with_capacity(html.len() + 256);
@@ -193,10 +294,31 @@ pub fn normalize_layout_html(html: &str) -> String {
     out
 }
 
+/// Inspect up to 2 ancestor elements of an `<img>` for explicit author-avatar,
+/// icon, or badge container classes/IDs.
+fn infer_ancestor_img_role(img: scraper::ElementRef<'_>) -> Option<&'static str> {
+    let mut cur = img.parent();
+    for _ in 0..2 {
+        let parent = cur?;
+        if let Some(el) = parent.value().as_element() {
+            if let Some(role) = el
+                .attr("class")
+                .and_then(infer_parent_container_img_role)
+                .or_else(|| el.attr("id").and_then(infer_parent_container_img_role))
+            {
+                return Some(role);
+            }
+        }
+        cur = parent.parent();
+    }
+    None
+}
+
 struct LayoutContext {
     pre_wrap_nodes: HashSet<NodeId>,
     flex_grid_nodes: HashSet<NodeId>,
     remove_nodes: HashSet<NodeId>,
+    img_hints: HashMap<NodeId, ImgHint>,
 }
 
 /// Detect `<aside>` promo/banner bars that include an explicit close/dismiss control.
@@ -244,18 +366,24 @@ fn strip_css_comments(css: &str) -> String {
 }
 
 /// Parse CSS rules from a `<style>` block and collect selectors declaring
-/// `white-space: pre-wrap|pre-line|break-spaces` or
-/// `display: flex|inline-flex|grid|inline-grid`.
+/// `white-space: pre-wrap|pre-line|break-spaces`,
+/// `display: flex|inline-flex|grid|inline-grid`, or small image dimensions.
 fn collect_css_layout_selectors(
     css: &str,
     pre_wrap_out: &mut Vec<String>,
     flex_grid_out: &mut Vec<String>,
+    img_dims_out: &mut Vec<(String, Option<u32>, Option<u32>)>,
 ) {
     let clean = strip_css_comments(css);
-    parse_css_block(&clean, pre_wrap_out, flex_grid_out);
+    parse_css_block(&clean, pre_wrap_out, flex_grid_out, img_dims_out);
 }
 
-fn parse_css_block(css: &str, pre_wrap_out: &mut Vec<String>, flex_grid_out: &mut Vec<String>) {
+fn parse_css_block(
+    css: &str,
+    pre_wrap_out: &mut Vec<String>,
+    flex_grid_out: &mut Vec<String>,
+    img_dims_out: &mut Vec<(String, Option<u32>, Option<u32>)>,
+) {
     let bytes = css.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -301,13 +429,15 @@ fn parse_css_block(css: &str, pre_wrap_out: &mut Vec<String>, flex_grid_out: &mu
                 || lower.starts_with("@supports")
                 || lower.starts_with("@layer")
             {
-                parse_css_block(body, pre_wrap_out, flex_grid_out);
+                parse_css_block(body, pre_wrap_out, flex_grid_out, img_dims_out);
             }
             continue;
         }
 
         let (is_pre_wrap, is_flex_grid) = inspect_css_declarations(body);
-        if !is_pre_wrap && !is_flex_grid {
+        let (small_w, small_h) = parse_css_box_dims(body, Some(SMALL_IMG_MAX_PX));
+        let has_small_dims = small_w.is_some() || small_h.is_some();
+        if !is_pre_wrap && !is_flex_grid && !has_small_dims {
             continue;
         }
         for sel in header.split(',') {
@@ -320,6 +450,9 @@ fn parse_css_block(css: &str, pre_wrap_out: &mut Vec<String>, flex_grid_out: &mu
             }
             if is_flex_grid {
                 flex_grid_out.push(trimmed.to_string());
+            }
+            if has_small_dims {
+                img_dims_out.push((trimmed.to_string(), small_w, small_h));
             }
         }
     }
@@ -377,7 +510,12 @@ fn has_double_newline_in_direct_text(node: NodeRef<'_, Node>) -> bool {
     })
 }
 
-fn serialize_open_tag(el: &scraper::node::Element, out: &mut String) {
+fn serialize_open_tag(
+    node_id: NodeId,
+    el: &scraper::node::Element,
+    ctx: &LayoutContext,
+    out: &mut String,
+) {
     out.push('<');
     out.push_str(el.name());
     for (name, val) in el.attrs() {
@@ -388,18 +526,21 @@ fn serialize_open_tag(el: &scraper::node::Element, out: &mut String) {
         out.push('"');
     }
     if el.name() == "img" {
-        if let Some(style) = el.attr("style") {
-            for prop in ["width", "height"] {
-                let missing = el.attr(prop).map(|v| v.trim().is_empty()).unwrap_or(true);
-                if missing {
-                    if let Some(px) = parse_inline_style_px(style, prop) {
-                        out.push(' ');
-                        out.push_str(prop);
-                        out.push_str("=\"");
-                        out.push_str(&px.to_string());
-                        out.push('"');
-                    }
-                }
+        if let Some(hint) = ctx.img_hints.get(&node_id) {
+            if let Some(w) = hint.width {
+                out.push_str(" width=\"");
+                out.push_str(&w.to_string());
+                out.push('"');
+            }
+            if let Some(h) = hint.height {
+                out.push_str(" height=\"");
+                out.push_str(&h.to_string());
+                out.push('"');
+            }
+            if let Some(role) = hint.role {
+                out.push_str(" data-papr-img-role=\"");
+                out.push_str(role);
+                out.push('"');
             }
         }
     }
@@ -560,7 +701,7 @@ fn serialize_node(
         }
         Node::Element(el) => {
             let tag = el.name();
-            serialize_open_tag(el, out);
+            serialize_open_tag(node.id(), el, ctx, out);
 
             if VOID_ELEMENTS.contains(&tag) {
                 return;
@@ -796,5 +937,65 @@ raw</pre>
             out.contains("Editor note: important context."),
             "editorial aside should be preserved: {out}"
         );
+    }
+
+    #[test]
+    fn promotes_style_rule_tailwind_inline_and_semantic_parent_img_constraints() {
+        let html = r#"<!doctype html><html><head><style>
+            .avatar-sm { width: 2.5rem; height: 2.5rem; }
+            .badge-cap { max-width: 64px; max-height: 24px; }
+            .hero-photo { width: 640px; height: 420px; }
+        </style></head><body><article>
+            <img class="avatar-sm" src="https://example.com/a.png">
+            <img class="badge-cap" src="https://example.com/b.png">
+            <img class="w-8 h-8 rounded-full" src="https://example.com/c.png">
+            <img class="size-6" src="https://example.com/d.png">
+            <img class="w-[30px] h-[30px]" src="https://example.com/e.png">
+            <div class="author-photo"><img src="https://example.com/f.png"></div>
+            <span class="inline-icon"><img src="https://example.com/g.png"></span>
+            <img class="hero-photo" src="https://example.com/hero.png">
+        </article></body></html>"#;
+
+        let out = normalize_layout_html(html);
+        let parsed = Html::parse_document(&out);
+        let find_img = |src: &str| {
+            parsed
+                .select(&IMG_SEL)
+                .find(|el| el.value().attr("src") == Some(src))
+                .unwrap_or_else(|| panic!("missing img {src} in: {out}"))
+        };
+
+        let a = find_img("https://example.com/a.png");
+        assert_eq!(a.value().attr("width"), Some("40"));
+        assert_eq!(a.value().attr("height"), Some("40"));
+        assert_eq!(a.value().attr("data-papr-img-role"), Some("avatar"));
+
+        let b = find_img("https://example.com/b.png");
+        assert_eq!(b.value().attr("width"), Some("64"));
+        assert_eq!(b.value().attr("height"), Some("24"));
+        assert_eq!(b.value().attr("data-papr-img-role"), Some("badge"));
+
+        let c = find_img("https://example.com/c.png");
+        assert_eq!(c.value().attr("width"), Some("32"));
+        assert_eq!(c.value().attr("height"), Some("32"));
+
+        let d = find_img("https://example.com/d.png");
+        assert_eq!(d.value().attr("width"), Some("24"));
+        assert_eq!(d.value().attr("height"), Some("24"));
+
+        let e = find_img("https://example.com/e.png");
+        assert_eq!(e.value().attr("width"), Some("30"));
+        assert_eq!(e.value().attr("height"), Some("30"));
+
+        let f = find_img("https://example.com/f.png");
+        assert_eq!(f.value().attr("data-papr-img-role"), Some("avatar"));
+
+        let g = find_img("https://example.com/g.png");
+        assert_eq!(g.value().attr("data-papr-img-role"), Some("icon"));
+
+        let hero = find_img("https://example.com/hero.png");
+        assert_eq!(hero.value().attr("width"), None);
+        assert_eq!(hero.value().attr("height"), None);
+        assert_eq!(hero.value().attr("data-papr-img-role"), None);
     }
 }

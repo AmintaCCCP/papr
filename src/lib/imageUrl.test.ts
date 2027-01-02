@@ -169,5 +169,28 @@ describe("classifyBodyImage", () => {
     Object.defineProperty(tinyWidth, "naturalWidth", { value: 512 });
     Object.defineProperty(tinyWidth, "naturalHeight", { value: 512 });
     expect(classifyBodyImage(tinyWidth)).toBe("inline");
+
+    const mediumConstrained = document.createElement("img");
+    mediumConstrained.setAttribute("width", "72");
+    mediumConstrained.setAttribute("height", "72");
+    Object.defineProperty(mediumConstrained, "naturalWidth", { value: 512 });
+    Object.defineProperty(mediumConstrained, "naturalHeight", { value: 512 });
+    expect(classifyBodyImage(mediumConstrained)).toBe("small");
+  });
+
+  it("prioritizes whitelisted data-papr-img-role over high-resolution natural dimensions", () => {
+    for (const role of ["icon", "avatar", "badge"] as const) {
+      const img = document.createElement("img");
+      img.dataset.paprImgRole = role;
+      Object.defineProperty(img, "naturalWidth", { value: 512 });
+      Object.defineProperty(img, "naturalHeight", { value: 512 });
+      expect(classifyBodyImage(img)).toBe("inline");
+    }
+
+    const unknownRole = document.createElement("img");
+    unknownRole.dataset.paprImgRole = "hero";
+    Object.defineProperty(unknownRole, "naturalWidth", { value: 1200 });
+    Object.defineProperty(unknownRole, "naturalHeight", { value: 800 });
+    expect(classifyBodyImage(unknownRole)).toBe("large");
   });
 });

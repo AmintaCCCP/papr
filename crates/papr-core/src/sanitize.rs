@@ -661,6 +661,10 @@ fn base_builder() -> Builder<'static> {
         // Referer (e.g. `cdnfile.sspai.com`) are covered by the reader's
         // retry-through-backend path — see `commands::fetch_image`.
         .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
+        // Allow our internal semantic small-image role hint on `<img>`; the
+        // `attribute_filter` below strictly restricts values to the three fixed
+        // tokens `"icon" | "avatar" | "badge"` and rejects any arbitrary value.
+        .add_tag_attributes("img", ["data-papr-img-role"])
         // Allow safe inline SVG diagrams and MathJax/KaTeX SVG math formulas
         // while dropping dangerous SVG container/animation subtrees wholesale.
         .add_clean_content_tags(EXTRA_CLEAN_CONTENT_TAGS.iter().copied())
@@ -864,6 +868,12 @@ fn base_builder() -> Builder<'static> {
                 && value.trim() != "http://www.w3.org/1999/xlink"
             {
                 return None;
+            }
+            // Strictly whitelist `data-papr-img-role` on `<img>` to fixed tokens.
+            if element == "img" && attribute == "data-papr-img-role" {
+                let trimmed = value.trim();
+                return matches!(trimmed, "icon" | "avatar" | "badge")
+                    .then_some(Cow::Borrowed(trimmed));
             }
             Some(Cow::Borrowed(value))
         });
@@ -1128,54 +1138,290 @@ fn contains_img_tag(html: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"<img") || w.eq_ignore_ascii_case(b"<ima"))
 }
 
-/// Extract a positive pixel dimension (rounded to integer pixels) for a given
-/// CSS property (`width` or `height`) from an inline `style` attribute value.
-pub(crate) fn parse_inline_style_px(style: &str, property: &str) -> Option<u32> {
-    let mut matched: Option<u32> = None;
-    for decl in style.split(';') {
+/// Upper bound (in CSS pixels) for automatically promoting CSS/utility-class
+/// constrained small images (icons, avatars, badges) to HTML `width`/`height`
+/// attributes so high-resolution assets do not expand to full column width.
+pub(crate) const SMALL_IMG_MAX_PX: u32 = 96;
+
+/// Parse a CSS length value in `px`, `rem`, or `em` (using a 16px root/font
+/// baseline for `rem`/`em`) into rounded positive integer pixels.
+pub(crate) fn parse_css_length_px(raw_val: &str) -> Option<u32> {
+    let val = raw_val.trim();
+    let val = val
+        .strip_suffix("!important")
+        .or_else(|| {
+            let lower = val.to_ascii_lowercase();
+            lower
+                .ends_with("!important")
+                .then(|| &val[..val.len() - "!important".len()])
+        })
+        .unwrap_or(val)
+        .trim();
+    if val.is_empty() {
+        return None;
+    }
+    let lower = val.to_ascii_lowercase();
+    let (num_str, scale) = if let Some(n) = lower.strip_suffix("px") {
+        (n, 1.0_f64)
+    } else if let Some(n) = lower.strip_suffix("rem") {
+        (n, 16.0_f64)
+    } else {
+        let n = lower.strip_suffix("em")?;
+        (n, 16.0_f64)
+    };
+    let n = num_str.trim().parse::<f64>().ok()?;
+    let px = n * scale;
+    if px.is_finite() && (1.0..=100_000.0).contains(&px) {
+        Some(px.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Parse effective `(width, height)` pixel constraints from a CSS declaration
+/// block, checking `width`/`height` and falling back to small (`<= max_px`)
+/// `max-width`/`max-height` constraints (or clamping when both are specified).
+pub(crate) fn parse_css_box_dims(decls: &str, max_px: Option<u32>) -> (Option<u32>, Option<u32>) {
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    let mut max_w: Option<u32> = None;
+    let mut max_h: Option<u32> = None;
+
+    for decl in decls.split(';') {
         let Some((name, raw_val)) = decl.split_once(':') else {
             continue;
         };
-        if !name.trim().eq_ignore_ascii_case(property) {
-            continue;
-        }
-        let val = raw_val.trim();
-        let val = val
-            .strip_suffix("!important")
-            .or_else(|| {
-                let lower = val.to_ascii_lowercase();
-                lower
-                    .ends_with("!important")
-                    .then(|| &val[..val.len() - "!important".len()])
-            })
-            .unwrap_or(val)
-            .trim();
-        let Some(num_str) = val
-            .strip_suffix("px")
-            .or_else(|| val.strip_suffix("PX"))
-            .or_else(|| val.strip_suffix("Px"))
-            .or_else(|| val.strip_suffix("pX"))
-        else {
-            continue;
-        };
-        if let Ok(n) = num_str.trim().parse::<f64>() {
-            if n.is_finite() && (1.0..=100_000.0).contains(&n) {
-                matched = Some(n.round() as u32);
+        let prop = name.trim();
+        if prop.eq_ignore_ascii_case("width") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                w = Some(px);
+            }
+        } else if prop.eq_ignore_ascii_case("height") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                h = Some(px);
+            }
+        } else if prop.eq_ignore_ascii_case("max-width") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                max_w = Some(px);
+            }
+        } else if prop.eq_ignore_ascii_case("max-height") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                max_h = Some(px);
             }
         }
     }
-    matched
+
+    let eff_w = match (w, max_w) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) if b <= SMALL_IMG_MAX_PX => Some(b),
+        _ => None,
+    };
+    let eff_h = match (h, max_h) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) if b <= SMALL_IMG_MAX_PX => Some(b),
+        _ => None,
+    };
+
+    match max_px {
+        Some(limit) => (eff_w.filter(|&v| v <= limit), eff_h.filter(|&v| v <= limit)),
+        None => (eff_w, eff_h),
+    }
 }
 
-/// Promote a lazy-loaded image's real URL into `src` and inline `style` pixel
-/// `width`/`height` into HTML attributes so both survive `sanitize`.
+/// Parse Tailwind-style small sizing utility classes (`w-3`..`w-24`,
+/// `h-3`..`h-24`, `size-3`..`size-24`, and arbitrary `[32px]`/`[2rem]` values)
+/// into `(width, height)` pixel dimensions capped at [`SMALL_IMG_MAX_PX`].
+pub(crate) fn parse_utility_class_dims(class_attr: &str) -> (Option<u32>, Option<u32>) {
+    fn parse_tw_value(val: &str) -> Option<u32> {
+        if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return parse_css_length_px(inner).filter(|&px| px <= SMALL_IMG_MAX_PX);
+        }
+        // Tailwind spacing scale: 1 unit = 0.25rem = 4px (covers `3`..`16`,
+        // half steps like `3.5`, and up to `24` = 96px).
+        let n = val.parse::<f64>().ok()?;
+        if !n.is_finite() || n < 1.0 || n > 24.0 {
+            return None;
+        }
+        // Only accept integer or `.5` spacing steps to avoid arbitrary floats.
+        let doubled = (n * 2.0).round();
+        if (n * 2.0 - doubled).abs() > 1e-6 {
+            return None;
+        }
+        let px = (n * 4.0).round() as u32;
+        (1..=SMALL_IMG_MAX_PX).contains(&px).then_some(px)
+    }
+
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+
+    for raw_tok in class_attr.split_whitespace() {
+        // Skip responsive/state-prefixed variants (e.g. `md:w-12`, `hover:w-8`).
+        if raw_tok.contains(':') {
+            continue;
+        }
+        if let Some(rest) = raw_tok.strip_prefix("size-") {
+            if let Some(px) = parse_tw_value(rest) {
+                w = Some(px);
+                h = Some(px);
+            }
+        } else if let Some(rest) = raw_tok
+            .strip_prefix("w-")
+            .or_else(|| raw_tok.strip_prefix("max-w-"))
+        {
+            if let Some(px) = parse_tw_value(rest) {
+                w = Some(px);
+            }
+        } else if let Some(rest) = raw_tok
+            .strip_prefix("h-")
+            .or_else(|| raw_tok.strip_prefix("max-h-"))
+        {
+            if let Some(px) = parse_tw_value(rest) {
+                h = Some(px);
+            }
+        }
+    }
+
+    (w, h)
+}
+
+/// Split a CSS `class` or `id` string into lowercase word tokens, breaking on
+/// whitespace, punctuation (`-`, `_`), and camelCase transitions so `userAvatar`
+/// yields `["user", "avatar"]` while `lexicon` stays `["lexicon"]`.
+fn split_ident_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        prev_lower = ch.is_ascii_lowercase();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Infer a whitelisted semantic small-image role (`"avatar"`, `"badge"`, or
+/// `"icon"`) from an `<img>` element's own `class`/`id` string.
+pub(crate) fn infer_semantic_img_role(class_or_id: &str) -> Option<&'static str> {
+    let tokens = split_ident_tokens(class_or_id);
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "avatar" | "avatars" | "gravatar"))
+    {
+        return Some("avatar");
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "badge" | "badges" | "sticker" | "stickers"))
+    {
+        return Some("badge");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "icon"
+                | "icons"
+                | "emoji"
+                | "emojis"
+                | "favicon"
+                | "favicons"
+                | "logo"
+                | "smiley"
+                | "smileys"
+                | "emoticon"
+                | "emoticons"
+        )
+    }) {
+        return Some("icon");
+    }
+    None
+}
+
+/// Infer a whitelisted semantic small-image role from an ancestor container's
+/// `class`/`id` string (stricter than [`infer_semantic_img_role`] so broad
+/// layout wrappers like `.author-bio` do not tag normal editorial photos).
+pub(crate) fn infer_parent_container_img_role(class_or_id: &str) -> Option<&'static str> {
+    let tokens = split_ident_tokens(class_or_id);
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "avatar" | "avatars" | "gravatar"))
+    {
+        return Some("avatar");
+    }
+    let has_person_prefix = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "author" | "byline" | "user" | "profile" | "comment"
+        )
+    });
+    let has_portrait_noun = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "img" | "image" | "photo" | "pic" | "picture" | "thumb" | "thumbnail" | "head" | "face"
+        )
+    });
+    if has_person_prefix && has_portrait_noun {
+        return Some("avatar");
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "badge" | "badges" | "sticker" | "stickers"))
+    {
+        return Some("badge");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "icon" | "icons" | "favicon" | "emoji" | "emojis" | "smiley" | "emoticon"
+        )
+    }) {
+        return Some("icon");
+    }
+    None
+}
+
+fn parse_html_dim_attr(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    let n = stripped.parse::<f64>().ok()?;
+    if n.is_finite() && (1.0..=100_000.0).contains(&n) {
+        Some(n.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Promote a lazy-loaded image's real URL into `src`, CSS/utility-class small
+/// dimensions into HTML `width`/`height` attributes, and semantic icon/avatar/
+/// badge classes into `data-papr-img-role` so they survive `sanitize`.
 /// Lazy-loading feeds ship `<img src="" data-src="https://…">` (or a tiny
 /// `data:` placeholder in `src`, or only a `srcset`); ammonia's default img
 /// whitelist keeps `src` (and `width`/`height`) but drops `data-*`/`srcset`/
-/// `style`. Filling `src` and explicit pixel dimensions here lets them flow
-/// through the rest of the pipeline unchanged. Runs before `clean`, so ammonia
-/// still has the final say on safety; a rewrite failure falls back to the
-/// original HTML.
+/// `style`/`class`. Filling `src`, explicit small dimensions, and whitelisted
+/// roles here lets them flow through the rest of the pipeline unchanged. Runs
+/// before `clean`, so ammonia still has the final say on safety; a rewrite
+/// failure falls back to the original HTML.
 fn promote_lazy_images(html: &str) -> Cow<'_, str> {
     if !contains_img_tag(html) {
         return Cow::Borrowed(html);
@@ -1211,17 +1457,49 @@ fn promote_lazy_images(html: &str) -> Cow<'_, str> {
                 }
             }
         }
-        if let Some(style) = el.get_attribute("style") {
-            for prop in ["width", "height"] {
-                let missing = el
-                    .get_attribute(prop)
-                    .map(|v| v.trim().is_empty())
-                    .unwrap_or(true);
-                if missing {
-                    if let Some(px) = parse_inline_style_px(&style, prop) {
-                        let _ = el.set_attribute(prop, &px.to_string());
-                    }
-                }
+
+        let existing_w = parse_html_dim_attr(el.get_attribute("width").as_deref());
+        let existing_h = parse_html_dim_attr(el.get_attribute("height").as_deref());
+        let style_dims = el
+            .get_attribute("style")
+            .map(|s| parse_css_box_dims(&s, None))
+            .unwrap_or((None, None));
+        let class_attr = el.get_attribute("class");
+        let utility_dims = class_attr
+            .as_deref()
+            .map(parse_utility_class_dims)
+            .unwrap_or((None, None));
+
+        let promoted_w = style_dims.0.or(utility_dims.0);
+        let promoted_h = style_dims.1.or(utility_dims.1);
+
+        if existing_w.is_none() {
+            if let Some(px) = promoted_w {
+                let _ = el.set_attribute("width", &px.to_string());
+            }
+        }
+        if existing_h.is_none() {
+            if let Some(px) = promoted_h {
+                let _ = el.set_attribute("height", &px.to_string());
+            }
+        }
+
+        let final_w = existing_w.or(promoted_w);
+        let final_h = existing_h.or(promoted_h);
+        let is_explicitly_large = final_w.is_some_and(|w| w > SMALL_IMG_MAX_PX)
+            || final_h.is_some_and(|h| h > SMALL_IMG_MAX_PX);
+
+        if !is_explicitly_large && el.get_attribute("data-papr-img-role").is_none() {
+            let role = class_attr
+                .as_deref()
+                .and_then(infer_semantic_img_role)
+                .or_else(|| {
+                    el.get_attribute("id")
+                        .as_deref()
+                        .and_then(infer_semantic_img_role)
+                });
+            if let Some(role) = role {
+                let _ = el.set_attribute("data-papr-img-role", role);
             }
         }
         Ok(())
@@ -2838,6 +3116,58 @@ mod tests {
         assert!(
             !out.contains("style="),
             "inline style should be stripped: {out}"
+        );
+    }
+
+    #[test]
+    fn sanitize_promotes_rem_em_max_width_tailwind_and_whitelists_img_role() {
+        let html = r#"<div>
+            <img src="https://example.com/a.png" style="width:2rem;height:1.5em">
+            <img src="https://example.com/b.png" style="max-width:36px;max-height:36px">
+            <img src="https://example.com/c.png" class="rounded-full size-8">
+            <img src="https://example.com/d.png" class="w-[28px] h-[28px]">
+            <img src="https://example.com/e.png" class="author-avatar">
+            <img src="https://example.com/f.png" class="site-badge">
+            <img src="https://example.com/g.png" class="post-emoji">
+            <img src="https://example.com/h.png" data-papr-img-role="arbitrary-evil">
+            <img src="https://example.com/i.png" class="logo" width="600" height="200">
+        </div>"#;
+        let out = sanitize(html, None);
+        assert!(
+            out.contains(r#"width="32""#) && out.contains(r#"height="24""#),
+            "rem/em dims not promoted: {out}"
+        );
+        assert!(
+            out.contains(r#"width="36""#) && out.contains(r#"height="36""#),
+            "max-width/max-height dims not promoted: {out}"
+        );
+        assert!(
+            out.contains(r#"width="28""#) && out.contains(r#"height="28""#),
+            "arbitrary tailwind dims not promoted: {out}"
+        );
+        assert!(
+            out.contains(r#"data-papr-img-role="avatar""#),
+            "avatar role missing: {out}"
+        );
+        assert!(
+            out.contains(r#"data-papr-img-role="badge""#),
+            "badge role missing: {out}"
+        );
+        assert!(
+            out.contains(r#"data-papr-img-role="icon""#),
+            "icon role missing: {out}"
+        );
+        assert!(
+            !out.contains("arbitrary-evil"),
+            "non-whitelisted data-papr-img-role must be stripped: {out}"
+        );
+        // Large 600x200 banner logo must not be tagged as a tiny icon.
+        let i_idx = out.find("example.com/i.png").expect("i.png present");
+        let i_tag_end = out[i_idx..].find('>').map(|o| i_idx + o).unwrap();
+        assert!(
+            !out[i_idx..i_tag_end].contains("data-papr-img-role"),
+            "large logo should not receive icon role: {}",
+            &out[i_idx..i_tag_end]
         );
     }
 }

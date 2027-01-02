@@ -151,6 +151,56 @@ pub fn lead_image(html: &str, base: &str) -> Option<String> {
     lead_image_from_doc(&doc, base)
 }
 
+/// Extract the longest `articleBody` string from `<script type="application/ld+json">`
+/// blocks (supporting top-level objects, arrays, and `@graph` arrays), preferring
+/// `Article` / `NewsArticle` / `BlogPosting` and related article schema types.
+pub(crate) fn extract_json_ld_article_body(html: &str) -> Option<String> {
+    if !html.to_ascii_lowercase().contains("ld+json") {
+        return None;
+    }
+    let doc = Html::parse_document(html);
+    let mut all_nodes: Vec<Value> = Vec::new();
+    let mut id_index: HashMap<String, Value> = HashMap::new();
+
+    for script in doc.select(&JSON_LD_SEL) {
+        let raw: String = script.text().collect();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        collect_json_ld_nodes(&val, &mut all_nodes, &mut id_index);
+    }
+
+    if all_nodes.is_empty() {
+        return None;
+    }
+
+    let mut best_article: Option<String> = None;
+    let mut best_other: Option<String> = None;
+
+    for node in &all_nodes {
+        let Some(body) = string_field(node, "articleBody") else {
+            continue;
+        };
+        let target = if node_priority(node) == 0 {
+            &mut best_article
+        } else {
+            &mut best_other
+        };
+        if target
+            .as_ref()
+            .is_none_or(|prev| body.chars().count() > prev.chars().count())
+        {
+            *target = Some(body);
+        }
+    }
+
+    best_article.or(best_other)
+}
+
 fn lead_image_from_doc(doc: &Html, base: &str) -> Option<String> {
     doc.select(&LEAD_IMAGE_SELECTORS).find_map(|el| {
         let raw = el
