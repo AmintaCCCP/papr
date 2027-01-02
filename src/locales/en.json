@@ -1737,6 +1737,8 @@
       "aiTestOk": "Connected · {{model}} · {{ms}} ms",
       "autoSummarize": "Auto-load summary on open",
       "autoSummarizeDesc": "Show the AI summary as soon as an article opens — a cached one appears instantly, a new one is generated in the background",
+      "timelineSummaryLimit": "Timeline summary article limit",
+      "timelineSummaryLimitDesc": "Max articles included in timeline AI summaries and default MCP article lists (10–200). Higher values increase model context usage",
       "aiPromptLabel": "Summary prompt",
       "aiPromptDesc": "The instruction the AI follows when summarizing. Leave empty to use the default shown as the placeholder; changes apply to newly generated summaries",
       "aiPromptReset": "Reset to default",

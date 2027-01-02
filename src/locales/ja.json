@@ -1737,6 +1737,8 @@
       "aiTestOk": "接続 OK · {{model}} · {{ms}}ms",
       "autoSummarize": "記事を開いたら自動で要約を読み込む",
       "autoSummarizeDesc": "記事を開くとすぐに AI 要約を表示します。キャッシュがあれば即時表示、なければバックグラウンドで生成します",
+      "timelineSummaryLimit": "タイムライン要約の記事上限",
+      "timelineSummaryLimitDesc": "タイムライン AI 要約および MCP ツールの既定記事取得数の上限（10〜200）。高く設定するとモデルのコンテキスト消費量が増えます",
       "aiPromptLabel": "要約プロンプト",
       "aiPromptDesc": "AI が要約を生成する際の指示です。空欄の場合はプレースホルダーに表示された既定のプロンプトを使用します。変更は新しく生成する要約に適用されます",
       "aiPromptReset": "既定に戻す",

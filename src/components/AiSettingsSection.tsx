@@ -27,7 +27,24 @@ import BriefingSchedulesPanel from "./BriefingSchedulesPanel";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
 import LocalTtsSettingsPanel from "./LocalTtsSettingsPanel";
-import { Row, Select, Toggle } from "./SettingsControls";
+import { Row, Select, Slider, Toggle } from "./SettingsControls";
+
+const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT = 50;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MIN = 10;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MAX = 200;
+const TIMELINE_SUMMARY_MAX_ARTICLES_STEP = 5;
+
+function clampTimelineSummaryMaxArticles(
+  raw: string | null | undefined,
+): number {
+  if (typeof raw !== "string") return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed)) return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  return Math.min(
+    TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+    Math.max(TIMELINE_SUMMARY_MAX_ARTICLES_MIN, parsed),
+  );
+}
 
 type TtsMode = "auto" | "cloud" | "local" | "os";
 
@@ -351,6 +368,24 @@ export default function AiSettingsSection({
   // and an older save can never complete after (and clobber) a newer one.
   const promptSaveChain = useRef<Promise<void>>(Promise.resolve());
   const [defaultPrompt, setDefaultPrompt] = useState("");
+  const [timelineSummaryLimit, setTimelineSummaryLimit] = useState(
+    TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT,
+  );
+  const timelineLimitEdited = useRef(false);
+  const savedTimelineLimitRef = useRef(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT);
+  const timelineLimitSaveChain = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    api
+      .getSetting("timeline_summary_max_articles")
+      .then((raw) => {
+        if (timelineLimitEdited.current) return;
+        const next = clampTimelineSummaryMaxArticles(raw);
+        setTimelineSummaryLimit(next);
+        savedTimelineLimitRef.current = next;
+      })
+      .catch(reportError);
+  }, []);
 
   useEffect(() => {
     Promise.all([
@@ -1048,6 +1083,42 @@ export default function AiSettingsSection({
           <Toggle
             checked={autoSummarize}
             onChange={(v) => setPref({ autoSummarize: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.advanced.timelineSummaryLimit")}
+          desc={t("settings.advanced.timelineSummaryLimitDesc")}
+        >
+          <Slider
+            id="ai-timeline-summary-limit"
+            min={TIMELINE_SUMMARY_MAX_ARTICLES_MIN}
+            max={TIMELINE_SUMMARY_MAX_ARTICLES_MAX}
+            step={TIMELINE_SUMMARY_MAX_ARTICLES_STEP}
+            value={timelineSummaryLimit}
+            onChange={(v) => {
+              timelineLimitEdited.current = true;
+              setTimelineSummaryLimit(v);
+            }}
+            onCommit={(v) => {
+              timelineLimitEdited.current = true;
+              const next = Math.min(
+                TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+                Math.max(TIMELINE_SUMMARY_MAX_ARTICLES_MIN, Math.round(v)),
+              );
+              setTimelineSummaryLimit(next);
+              timelineLimitSaveChain.current =
+                timelineLimitSaveChain.current.then(async () => {
+                  if (next === savedTimelineLimitRef.current) return;
+                  const ok = await saveSetting(
+                    "timeline_summary_max_articles",
+                    String(next),
+                    t("settings.advanced.timelineSummaryLimit"),
+                  );
+                  if (ok) {
+                    savedTimelineLimitRef.current = next;
+                  }
+                });
+            }}
           />
         </Row>
         <div className="ai-prompt">

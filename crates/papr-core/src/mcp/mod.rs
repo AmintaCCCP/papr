@@ -38,8 +38,29 @@ use tokio::sync::OnceCell;
 
 const READ_TRUNCATE: usize = 1500;
 const BATCH_TRUNCATE: usize = 600;
-const LIST_LIMIT: i64 = 30;
+const SETTING_TIMELINE_SUMMARY_MAX_ARTICLES: &str = "timeline_summary_max_articles";
+const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT: i64 = 50;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MIN: i64 = 10;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MAX: i64 = 200;
 const SEARCH_LIMIT: i64 = 20;
+
+fn parse_timeline_summary_max_articles(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|v| {
+            v.clamp(
+                TIMELINE_SUMMARY_MAX_ARTICLES_MIN,
+                TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+            )
+        })
+        .unwrap_or(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT)
+}
+
+fn load_timeline_summary_max_articles(conn: &Connection) -> i64 {
+    let raw = db::get_setting(conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES)
+        .ok()
+        .flatten();
+    parse_timeline_summary_max_articles(raw.as_deref())
+}
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -410,7 +431,7 @@ fn handle_tools_list(read_only: bool) -> Value {
                         "enum": ["all", "pick", "untriaged", "low"],
                         "description": "AI triage slice (default 'all')."
                     },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of articles to return (default 30)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of articles to return (defaults to the configured timeline summary article limit, default 50; max 200)." },
                     "offset": { "type": "integer", "minimum": 0, "description": "Pagination offset (default 0)." }
                 },
                 "additionalProperties": false
@@ -845,7 +866,7 @@ async fn tool_list_articles(state: &McpState, args: &Value) -> Result<Value, Too
     let read_later = opt_bool(args, "read_later")?.unwrap_or(false);
     let include_read = opt_bool(args, "include_read")?.unwrap_or(false);
     let triage_str = opt_str(args, "triage")?.unwrap_or("all");
-    let limit = clamp_limit(opt_i64(args, "limit")?.unwrap_or(LIST_LIMIT)).min(200);
+    let requested_limit = opt_i64(args, "limit")?;
     let offset = clamp_offset(opt_i64(args, "offset")?.unwrap_or(0));
 
     let active_filters: Vec<&str> = [
@@ -899,6 +920,10 @@ async fn tool_list_articles(state: &McpState, args: &Value) -> Result<Value, Too
 
     state
         .read_db(move |conn| {
+            let limit = match requested_limit {
+                Some(n) => clamp_limit(n).min(TIMELINE_SUMMARY_MAX_ARTICLES_MAX),
+                None => load_timeline_summary_max_articles(conn),
+            };
             list_articles_from_conn(conn, &query, unread_only, limit, offset, triage_filter)
         })
         .await
@@ -1812,7 +1837,7 @@ async fn handle_resources_read(state: &McpState, params: &Value) -> Result<Value
         }
         _ if uri.starts_with("papr://feed/") => {
             let id = parse_uri_id(uri, "papr://feed/")?;
-            tool_list_articles(state, &json!({ "feed_id": id, "limit": 30 })).await
+            tool_list_articles(state, &json!({ "feed_id": id })).await
         }
         _ => {
             return Err((
@@ -2831,5 +2856,174 @@ mod tests {
             })
             .unwrap();
         assert_eq!(read_count, 605);
+    }
+
+    #[tokio::test]
+    async fn list_articles_and_feed_resource_respect_timeline_summary_max_articles() {
+        let dir = TempDir::new("timeline-limit");
+        let db_path = dir.path.join("papr.db");
+        let feed_id = {
+            let conn = db::open(&db_path).unwrap();
+            let feed_id = db::insert_feed(
+                &conn,
+                "https://example.com/synthetic-feed.xml",
+                Some("https://example.com"),
+                "Synthetic Feed",
+                None,
+                crate::models::SourceType::Rss,
+                None,
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..140 {
+                tx.execute(
+                    "INSERT INTO articles(feed_id, guid, title, body_text, content_html, published_at, is_read, is_starred)
+                     VALUES (?1, ?2, ?3, ?4, '', datetime('now', ?5), 0, 0)",
+                    params![
+                        feed_id,
+                        format!("mcp-synth-{i}"),
+                        format!("Synthetic Article {i}"),
+                        format!("Synthetic body {i}"),
+                        format!("-{i} minutes"),
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            feed_id
+        };
+
+        let state = McpState::new(McpConfig {
+            db_path: db_path.clone(),
+            models_dir: dir.path.join("models"),
+            read_only: true,
+        });
+
+        // 1. Unset setting falls back to default (50) for both list_articles and papr://feed/{id}.
+        let responses = run_requests(
+            &state,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": {} }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "resources/read",
+                    "params": { "uri": format!("papr://feed/{feed_id}") }
+                }),
+            ],
+        )
+        .await;
+        let default_list = parse_tool_payload(&responses[0]);
+        assert_eq!(default_list["limit"], 50);
+        assert_eq!(default_list["returned"], 50);
+
+        let default_resource: Value = serde_json::from_str(
+            responses[1]["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_resource["limit"], 50);
+        assert_eq!(default_resource["returned"], 50);
+
+        // 2. Setting 80 applies to list_articles and papr://feed/{id}; explicit limit still overrides.
+        {
+            let conn = db::open(&db_path).unwrap();
+            db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "80").unwrap();
+        }
+        let responses = run_requests(
+            &state,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": {} }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": format!("papr://feed/{feed_id}") }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": { "limit": 12 } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": { "limit": 999 } }
+                }),
+            ],
+        )
+        .await;
+        let list80 = parse_tool_payload(&responses[0]);
+        assert_eq!(list80["limit"], 80);
+        assert_eq!(list80["returned"], 80);
+
+        let res80: Value = serde_json::from_str(
+            responses[1]["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res80["limit"], 80);
+        assert_eq!(res80["returned"], 80);
+
+        let explicit12 = parse_tool_payload(&responses[2]);
+        assert_eq!(explicit12["limit"], 12);
+        assert_eq!(explicit12["returned"], 12);
+
+        let explicit_clamped = parse_tool_payload(&responses[3]);
+        assert_eq!(explicit_clamped["limit"], 200);
+        assert_eq!(explicit_clamped["returned"], 140);
+
+        // 3. Setting 120 works beyond the previous 30 cap.
+        {
+            let conn = db::open(&db_path).unwrap();
+            db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "120").unwrap();
+        }
+        let responses = run_requests(
+            &state,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "list_articles", "arguments": {} }
+            })],
+        )
+        .await;
+        let list120 = parse_tool_payload(&responses[0]);
+        assert_eq!(list120["limit"], 120);
+        assert_eq!(list120["returned"], 120);
+
+        // 4. Out-of-range / invalid settings are safely clamped or fall back to default.
+        for (raw, expected_limit) in [("0", 10), ("999", 200), ("abc", 50)] {
+            {
+                let conn = db::open(&db_path).unwrap();
+                db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, raw).unwrap();
+            }
+            let responses = run_requests(
+                &state,
+                &[json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": {} }
+                })],
+            )
+            .await;
+            let payload = parse_tool_payload(&responses[0]);
+            assert_eq!(payload["limit"], expected_limit, "raw setting={raw}");
+        }
     }
 }

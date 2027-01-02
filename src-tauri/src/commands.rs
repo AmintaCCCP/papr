@@ -6781,7 +6781,127 @@ struct PersistedToolTrace {
     summary: String,
 }
 
-fn global_ai_tools() -> Vec<ai::ToolDef> {
+const SETTING_TIMELINE_SUMMARY_MAX_ARTICLES: &str = "timeline_summary_max_articles";
+const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT: i64 = 50;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MIN: i64 = 10;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MAX: i64 = 200;
+
+fn parse_timeline_summary_max_articles(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|v| {
+            v.clamp(
+                TIMELINE_SUMMARY_MAX_ARTICLES_MIN,
+                TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+            )
+        })
+        .unwrap_or(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT)
+}
+
+fn load_timeline_summary_max_articles(conn: &rusqlite::Connection) -> i64 {
+    let raw = db::get_setting(conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES)
+        .ok()
+        .flatten();
+    parse_timeline_summary_max_articles(raw.as_deref())
+}
+
+fn timeline_snippet_budget(article_count: usize, base: usize) -> usize {
+    if article_count > 100 {
+        80
+    } else if article_count > 50 {
+        90
+    } else {
+        base
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_recent_articles_for_ai(
+    conn: &rusqlite::Connection,
+    feed_id: Option<i64>,
+    folder_id: Option<i64>,
+    tag_id: Option<i64>,
+    unread_only: bool,
+    starred_only: bool,
+    read_later_only: bool,
+    days: Option<i64>,
+    limit: i64,
+) -> AppResult<Vec<papr_core::models::ToolArticleHit>> {
+    let mut sql = String::from(
+        "SELECT a.id, a.feed_id, f.title, a.title, a.author, a.url,
+                COALESCE(a.published_at, a.fetched_at), a.is_read, a.is_starred,
+                substr(a.body_text, 1, 360)
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE 1 = 1",
+    );
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(fid) = feed_id {
+        sql.push_str(" AND a.feed_id = ?");
+        vals.push(rusqlite::types::Value::Integer(fid));
+    }
+    if let Some(foid) = folder_id {
+        sql.push_str(
+            " AND f.folder_id IN (\
+               WITH RECURSIVE subtree(id) AS (\
+                 SELECT ? \
+                 UNION \
+                 SELECT fl.id FROM folders fl JOIN subtree s ON fl.parent_id = s.id\
+               ) SELECT id FROM subtree\
+             )",
+        );
+        vals.push(rusqlite::types::Value::Integer(foid));
+    }
+    if let Some(tid) = tag_id {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.tag_id = ?)",
+        );
+        vals.push(rusqlite::types::Value::Integer(tid));
+    }
+    if unread_only {
+        sql.push_str(" AND a.is_read = 0");
+    }
+    if starred_only {
+        sql.push_str(" AND a.is_starred = 1");
+    }
+    if read_later_only {
+        sql.push_str(" AND a.read_later = 1");
+    }
+    if let Some(d) = days.filter(|&d| d > 0) {
+        sql.push_str(" AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)");
+        vals.push(rusqlite::types::Value::Text(format!("-{d} days")));
+    }
+    sql.push_str(
+        " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
+    );
+    vals.push(rusqlite::types::Value::Integer(
+        limit.clamp(1, TIMELINE_SUMMARY_MAX_ARTICLES_MAX),
+    ));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(vals), |r| {
+            Ok(papr_core::models::ToolArticleHit {
+                id: r.get(0)?,
+                feed_id: r.get(1)?,
+                feed_title: r.get(2)?,
+                title: r.get(3)?,
+                author: r.get(4)?,
+                url: r.get(5)?,
+                published_at: r.get(6)?,
+                is_read: r.get::<_, i64>(7)? != 0,
+                is_starred: r.get::<_, i64>(8)? != 0,
+                snippet: r.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn global_ai_tools(max_articles: i64) -> Vec<ai::ToolDef> {
+    let max_articles = max_articles.clamp(
+        TIMELINE_SUMMARY_MAX_ARTICLES_MIN,
+        TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+    );
     vec![
         ai::ToolDef {
             name: "search_articles",
@@ -6813,7 +6933,12 @@ fn global_ai_tools() -> Vec<ai::ToolDef> {
                     "unread_only": { "type": "boolean" },
                     "starred_only": { "type": "boolean" },
                     "days": { "type": "integer", "description": "Last N days (e.g. 1 for today, 7 for past week)" },
-                    "limit": { "type": "integer", "description": "Max results (1-30, default 15)" }
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": max_articles,
+                        "description": format!("Max results (1-{max_articles}, default {max_articles})")
+                    }
                 }
             }),
         },
@@ -6893,8 +7018,12 @@ fn execute_readonly_tool(
             let starred_only = args["starred_only"].as_bool().unwrap_or(false);
             let read_later_only = args["read_later_only"].as_bool().unwrap_or(false);
             let days = args["days"].as_i64();
-            let limit = args["limit"].as_i64().unwrap_or(15).clamp(1, 30);
-            match db::tool_list_recent_articles(
+            let max_articles = load_timeline_summary_max_articles(conn);
+            let limit = args["limit"]
+                .as_i64()
+                .unwrap_or(max_articles)
+                .clamp(1, max_articles);
+            match query_recent_articles_for_ai(
                 conn,
                 feed_id,
                 folder_id,
@@ -7001,6 +7130,7 @@ fn execute_readonly_tool(
 }
 
 fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -> String {
+    let max_articles = load_timeline_summary_max_articles(conn);
     let mut out = String::new();
     for ctx in contexts {
         match ctx {
@@ -7039,11 +7169,7 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                 }
             }
             AiContextRef::Feed { feed_id, title } => {
-                out.push_str(&format!(
-                    "\n### Attached Feed Scope: \"{}\" (feed_id={})\n",
-                    title, feed_id
-                ));
-                if let Ok(hits) = db::tool_list_recent_articles(
+                let hits = query_recent_articles_for_ai(
                     conn,
                     Some(*feed_id),
                     None,
@@ -7052,25 +7178,28 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     false,
                     false,
                     None,
-                    10,
-                ) {
-                    for h in hits {
-                        out.push_str(&format!(
-                            "- [id={}] {} ({}): {}\n",
-                            h.id,
-                            h.title,
-                            h.published_at.as_deref().unwrap_or(""),
-                            truncate(&h.snippet, 160)
-                        ));
-                    }
+                    max_articles,
+                )
+                .unwrap_or_default();
+                let snippet_limit = timeline_snippet_budget(hits.len(), 160);
+                out.push_str(&format!(
+                    "\n### Attached Feed Scope: \"{}\" (feed_id={}, {} articles)\n",
+                    title,
+                    feed_id,
+                    hits.len()
+                ));
+                for h in hits {
+                    out.push_str(&format!(
+                        "- [id={}] {} ({}): {}\n",
+                        h.id,
+                        h.title,
+                        h.published_at.as_deref().unwrap_or(""),
+                        truncate(&h.snippet, snippet_limit)
+                    ));
                 }
             }
             AiContextRef::Folder { folder_id, name } => {
-                out.push_str(&format!(
-                    "\n### Attached Folder Scope: \"{}\" (folder_id={})\n",
-                    name, folder_id
-                ));
-                if let Ok(hits) = db::tool_list_recent_articles(
+                let hits = query_recent_articles_for_ai(
                     conn,
                     None,
                     Some(*folder_id),
@@ -7079,25 +7208,28 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     false,
                     false,
                     None,
-                    12,
-                ) {
-                    for h in hits {
-                        out.push_str(&format!(
-                            "- [id={}] [{}] {}: {}\n",
-                            h.id,
-                            h.feed_title,
-                            h.title,
-                            truncate(&h.snippet, 140)
-                        ));
-                    }
+                    max_articles,
+                )
+                .unwrap_or_default();
+                let snippet_limit = timeline_snippet_budget(hits.len(), 140);
+                out.push_str(&format!(
+                    "\n### Attached Folder Scope: \"{}\" (folder_id={}, {} articles)\n",
+                    name,
+                    folder_id,
+                    hits.len()
+                ));
+                for h in hits {
+                    out.push_str(&format!(
+                        "- [id={}] [{}] {}: {}\n",
+                        h.id,
+                        h.feed_title,
+                        h.title,
+                        truncate(&h.snippet, snippet_limit)
+                    ));
                 }
             }
             AiContextRef::Tag { tag_id, name } => {
-                out.push_str(&format!(
-                    "\n### Attached Tag Scope: \"{}\" (tag_id={})\n",
-                    name, tag_id
-                ));
-                if let Ok(hits) = db::tool_list_recent_articles(
+                let hits = query_recent_articles_for_ai(
                     conn,
                     None,
                     None,
@@ -7106,34 +7238,46 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     false,
                     false,
                     None,
-                    12,
-                ) {
-                    for h in hits {
-                        out.push_str(&format!(
-                            "- [id={}] [{}] {}: {}\n",
-                            h.id,
-                            h.feed_title,
-                            h.title,
-                            truncate(&h.snippet, 140)
-                        ));
-                    }
+                    max_articles,
+                )
+                .unwrap_or_default();
+                let snippet_limit = timeline_snippet_budget(hits.len(), 140);
+                out.push_str(&format!(
+                    "\n### Attached Tag Scope: \"{}\" (tag_id={}, {} articles)\n",
+                    name,
+                    tag_id,
+                    hits.len()
+                ));
+                for h in hits {
+                    out.push_str(&format!(
+                        "- [id={}] [{}] {}: {}\n",
+                        h.id,
+                        h.feed_title,
+                        h.title,
+                        truncate(&h.snippet, snippet_limit)
+                    ));
                 }
             }
             AiContextRef::View { query, label } => {
-                out.push_str(&format!("\n### Current Timeline View: \"{}\"\n", label));
                 if let ArticleQuery::Topic(id) = query {
                     // The topic's match cache is the timeline — list its top
                     // recent matches rather than the whole library.
-                    if let Ok(rows) = db::topic_summary_rows(conn, *id, 14, 10) {
-                        for (aid, title, day, snippet, _) in rows {
-                            out.push_str(&format!(
-                                "- [id={}] ({}) {}: {}\n",
-                                aid,
-                                day,
-                                title,
-                                truncate(&snippet, 120)
-                            ));
-                        }
+                    let rows =
+                        db::topic_summary_rows(conn, *id, 14, max_articles).unwrap_or_default();
+                    let snippet_limit = timeline_snippet_budget(rows.len(), 120);
+                    out.push_str(&format!(
+                        "\n### Current Timeline View: \"{}\" ({} articles)\n",
+                        label,
+                        rows.len()
+                    ));
+                    for (aid, title, day, snippet, _) in rows {
+                        out.push_str(&format!(
+                            "- [id={}] ({}) {}: {}\n",
+                            aid,
+                            day,
+                            title,
+                            truncate(&snippet, snippet_limit)
+                        ));
                     }
                     continue;
                 }
@@ -7141,25 +7285,31 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     // AI-merged digests live in hidden virtual feeds, so the
                     // recent-articles tool (which lists real feeds) would miss
                     // them and show every other article instead.
-                    if let Ok(hits) = db::list_articles_with_triage(
+                    let hits = db::list_articles_with_triage(
                         conn,
                         &ArticleQuery::AiDedup,
                         false,
                         None,
                         false,
-                        10,
+                        max_articles,
                         0,
                         TriageFilter::All,
-                    ) {
-                        for h in hits {
-                            out.push_str(&format!(
-                                "- [id={}] [{}] {}: {}\n",
-                                h.id,
-                                h.feed_title,
-                                h.title,
-                                truncate(h.snippet.as_deref().unwrap_or(""), 120)
-                            ));
-                        }
+                    )
+                    .unwrap_or_default();
+                    let snippet_limit = timeline_snippet_budget(hits.len(), 120);
+                    out.push_str(&format!(
+                        "\n### Current Timeline View: \"{}\" ({} articles)\n",
+                        label,
+                        hits.len()
+                    ));
+                    for h in hits {
+                        out.push_str(&format!(
+                            "- [id={}] [{}] {}: {}\n",
+                            h.id,
+                            h.feed_title,
+                            h.title,
+                            truncate(h.snippet.as_deref().unwrap_or(""), snippet_limit)
+                        ));
                     }
                     continue;
                 }
@@ -7175,35 +7325,52 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     | ArticleQuery::Topic(_)
                     | ArticleQuery::SavedView(_) => (None, None, None, false, false, false),
                 };
-                if let Ok(hits) = db::tool_list_recent_articles(
-                    conn, fid, foid, tid, unread, starred, read_later, None, 10,
-                ) {
-                    for h in hits {
-                        out.push_str(&format!(
-                            "- [id={}] [{}] {}: {}\n",
-                            h.id,
-                            h.feed_title,
-                            h.title,
-                            truncate(&h.snippet, 120)
-                        ));
-                    }
+                let hits = query_recent_articles_for_ai(
+                    conn,
+                    fid,
+                    foid,
+                    tid,
+                    unread,
+                    starred,
+                    read_later,
+                    None,
+                    max_articles,
+                )
+                .unwrap_or_default();
+                let snippet_limit = timeline_snippet_budget(hits.len(), 120);
+                out.push_str(&format!(
+                    "\n### Current Timeline View: \"{}\" ({} articles)\n",
+                    label,
+                    hits.len()
+                ));
+                for h in hits {
+                    out.push_str(&format!(
+                        "- [id={}] [{}] {}: {}\n",
+                        h.id,
+                        h.feed_title,
+                        h.title,
+                        truncate(&h.snippet, snippet_limit)
+                    ));
                 }
             }
             AiContextRef::Topic { topic_id, name } => {
+                let rows =
+                    db::topic_summary_rows(conn, *topic_id, 14, max_articles).unwrap_or_default();
+                let snippet_limit = timeline_snippet_budget(rows.len(), 120);
                 out.push_str(&format!(
-                    "\n### Attached Topic Swimlane: \"{}\" (topic_id={})\n",
-                    name, topic_id
+                    "\n### Attached Topic Swimlane: \"{}\" (topic_id={}, {} articles)\n",
+                    name,
+                    topic_id,
+                    rows.len()
                 ));
-                if let Ok(rows) = db::topic_summary_rows(conn, *topic_id, 14, 10) {
-                    for (aid, title, day, snippet, _) in rows {
-                        out.push_str(&format!(
-                            "- [id={}] ({}) {}: {}\n",
-                            aid,
-                            day,
-                            title,
-                            truncate(&snippet, 120)
-                        ));
-                    }
+                for (aid, title, day, snippet, _) in rows {
+                    out.push_str(&format!(
+                        "- [id={}] ({}) {}: {}\n",
+                        aid,
+                        day,
+                        title,
+                        truncate(&snippet, snippet_limit)
+                    ));
                 }
             }
             AiContextRef::Briefing {
@@ -7324,13 +7491,14 @@ async fn ai_global_chat_inner(
     } = params;
     let app_db = app.clone();
     let contexts_db = contexts.to_vec();
-    let (resolved, lang, context_text) = state
+    let (resolved, lang, context_text, timeline_max_articles) = state
         .db
         .read(move |conn| {
             Ok::<_, AppError>((
                 resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass_budget_once)?,
                 response_language(conn),
                 build_context_block(conn, &contexts_db),
+                load_timeline_summary_max_articles(conn),
             ))
         })
         .await?;
@@ -7379,7 +7547,7 @@ async fn ai_global_chat_inner(
         truncate(question, CHAT_QUESTION_BUDGET).to_string(),
     ));
 
-    let tools = global_ai_tools();
+    let tools = global_ai_tools(timeline_max_articles);
     let http = state.http();
     let mut all_text = String::new();
     let mut tool_traces: Vec<PersistedToolTrace> = Vec::new();
@@ -12926,5 +13094,151 @@ mod tests {
         let fish_no_key = load_briefing_tts_config(&conn, dir.path());
         assert_eq!(fish_no_key.provider, CloudTtsProvider::FishAudio);
         assert_eq!(fish_no_key.api_key, None);
+    }
+
+    #[test]
+    fn timeline_summary_max_articles_parses_defaults_and_clamps() {
+        assert_eq!(
+            parse_timeline_summary_max_articles(None),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("not-a-number")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("0")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MIN
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("-25")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MIN
+        );
+        assert_eq!(parse_timeline_summary_max_articles(Some("80")), 80);
+        assert_eq!(parse_timeline_summary_max_articles(Some(" 120 ")), 120);
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("999")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MAX
+        );
+    }
+
+    #[test]
+    fn global_ai_tools_and_readonly_tool_respect_timeline_summary_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&dir.path().join("test.db")).unwrap();
+
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title, source_type) VALUES ('https://example.com/feed.xml', 'Synthetic Feed', 'rss')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+
+        let long_body = "x".repeat(200);
+        for i in 0..140 {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, published_at, is_read, is_starred)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now', ?5), 0, 0)",
+                rusqlite::params![
+                    feed_id,
+                    format!("synth-guid-{i}"),
+                    format!("Synthetic Article {i}"),
+                    &long_body,
+                    format!("-{i} minutes"),
+                ],
+            )
+            .unwrap();
+        }
+
+        // 1. Unset setting falls back to default (50).
+        let (payload, summary) =
+            execute_readonly_tool(&conn, "list_recent_articles", &serde_json::json!({}));
+        let hits: Vec<serde_json::Value> = serde_json::from_str(&payload).unwrap();
+        assert_eq!(hits.len(), 50);
+        assert_eq!(summary, "50 articles");
+
+        // 2. Setting valid value 80 updates both list_recent_articles and build_context_block.
+        db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "80").unwrap();
+        let tools = global_ai_tools(load_timeline_summary_max_articles(&conn));
+        let recent_tool = tools
+            .iter()
+            .find(|t| t.name == "list_recent_articles")
+            .unwrap();
+        assert_eq!(
+            recent_tool.input_schema["properties"]["limit"]["maximum"],
+            80
+        );
+
+        let (payload80, _) =
+            execute_readonly_tool(&conn, "list_recent_articles", &serde_json::json!({}));
+        let hits80: Vec<serde_json::Value> = serde_json::from_str(&payload80).unwrap();
+        assert_eq!(hits80.len(), 80);
+
+        // Explicit limit above configured max is clamped to configured max.
+        let (payload_clamped, _) = execute_readonly_tool(
+            &conn,
+            "list_recent_articles",
+            &serde_json::json!({ "limit": 150 }),
+        );
+        let hits_clamped: Vec<serde_json::Value> = serde_json::from_str(&payload_clamped).unwrap();
+        assert_eq!(hits_clamped.len(), 80);
+
+        // build_context_block attaches 80 articles, reports count in heading, and adapts snippet length.
+        let ctx = build_context_block(
+            &conn,
+            &[AiContextRef::Feed {
+                feed_id,
+                title: "Synthetic Feed".into(),
+            }],
+        );
+        assert!(ctx.contains("80 articles"));
+        let bullet_lines: Vec<&str> = ctx.lines().filter(|l| l.starts_with("- [id=")).collect();
+        assert_eq!(bullet_lines.len(), 80);
+        let expected_snippet = "x".repeat(90);
+        let longer_snippet = "x".repeat(100);
+        assert!(bullet_lines[0].contains(&expected_snippet));
+        assert!(!bullet_lines[0].contains(&longer_snippet));
+
+        // 3. Setting valid value 120 works past the old 30/40 cap.
+        db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "120").unwrap();
+        let (payload120, _) =
+            execute_readonly_tool(&conn, "list_recent_articles", &serde_json::json!({}));
+        let hits120: Vec<serde_json::Value> = serde_json::from_str(&payload120).unwrap();
+        assert_eq!(hits120.len(), 120);
+
+        let view_ctx = build_context_block(
+            &conn,
+            &[AiContextRef::View {
+                query: ArticleQuery::Unread,
+                label: "Unread".into(),
+            }],
+        );
+        assert!(view_ctx.contains("120 articles"));
+        let view_bullets = view_ctx.lines().filter(|l| l.starts_with("- [id=")).count();
+        assert_eq!(view_bullets, 120);
+
+        // 4. Out-of-range / invalid values are safely clamped or fall back to default.
+        db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "0").unwrap();
+        let (payload_min, _) =
+            execute_readonly_tool(&conn, "list_recent_articles", &serde_json::json!({}));
+        let hits_min: Vec<serde_json::Value> = serde_json::from_str(&payload_min).unwrap();
+        assert_eq!(hits_min.len(), 10);
+
+        db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "999").unwrap();
+        let (payload_max, _) =
+            execute_readonly_tool(&conn, "list_recent_articles", &serde_json::json!({}));
+        let hits_max: Vec<serde_json::Value> = serde_json::from_str(&payload_max).unwrap();
+        assert_eq!(hits_max.len(), 140);
+
+        db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "invalid").unwrap();
+        let (payload_fallback, _) =
+            execute_readonly_tool(&conn, "list_recent_articles", &serde_json::json!({}));
+        let hits_fallback: Vec<serde_json::Value> =
+            serde_json::from_str(&payload_fallback).unwrap();
+        assert_eq!(hits_fallback.len(), 50);
     }
 }
