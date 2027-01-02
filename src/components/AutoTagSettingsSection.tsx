@@ -82,6 +82,7 @@ export default function AutoTagSettingsSection({
       await qc.invalidateQueries({ queryKey: ["articles"] });
     } catch (err) {
       const msg = errorText(err);
+      setLastReport(null);
       setBackfillError(msg);
       onToast(msg);
     } finally {
@@ -102,6 +103,7 @@ export default function AutoTagSettingsSection({
       await qc.invalidateQueries({ queryKey: ["articles"] });
     } catch (err) {
       const msg = errorText(err);
+      setLastReport(null);
       setBackfillError(msg);
       onToast(msg);
     } finally {
@@ -264,8 +266,7 @@ export default function AutoTagSettingsSection({
             </Row>
 
             <label
-              className="auto-tag-note"
-              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              className={`auto-tag-note auto-tag-retag-option${retagging || backfilling || saving ? " is-disabled" : ""}`}
             >
               <input
                 type="checkbox"

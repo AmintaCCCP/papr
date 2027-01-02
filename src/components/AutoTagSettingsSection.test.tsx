@@ -288,6 +288,21 @@ const mocks = vi.hoisted(() => {
         };
       },
     ),
+    retagExistingArticles: vi.fn(
+      async (
+        limit = 500,
+        clearLegacyTags = false,
+      ): Promise<AutoTagBackfillReport> => ({
+        processed: Math.min(128, limit),
+        taggedArticles: 49,
+        addedTags: 76,
+        skipped: 79,
+        l1Hits: 17,
+        l2Hits: 59,
+        embeddingUsed: true,
+        clearedTags: clearLegacyTags ? 230 : 115,
+      }),
+    ),
   };
 });
 
@@ -298,6 +313,7 @@ vi.mock("../lib/autoTagTypes", async (importOriginal) => {
     getAutoTagSettings: mocks.getAutoTagSettings,
     saveAutoTagSettings: mocks.saveAutoTagSettings,
     runAutoTagBackfill: mocks.runAutoTagBackfill,
+    retagExistingArticles: mocks.retagExistingArticles,
     listManagedTags: mocks.listManagedTags,
     checkTagConflicts: mocks.checkTagConflicts,
     createManagedTag: mocks.createManagedTag,
@@ -687,6 +703,108 @@ describe("AutoTagSettingsSection", () => {
     fireEvent.click(getByRole("button", { name: /Confirm merge/i }));
     await waitFor(() => {
       expect(mocks.mergeManagedTags).toHaveBeenCalledWith(1, [2, 50]);
+    });
+  });
+
+  it("executes retag with running state, clear-legacy checkbox, empty state, and error handling", async () => {
+    mocks.reset({
+      settings: {
+        enabled: true,
+        mode: "local_embedding",
+        sourceScope: "existing_and_builtin",
+        maxTagsPerArticle: 3,
+        similarityThreshold: 0.78,
+        autoOnIngest: true,
+        llmFallbackEnabled: false,
+        llmDailyLimit: 20,
+      },
+    });
+    const { getByRole, getByText, queryByText, onToast } = renderSection();
+
+    const retagBtn = await waitFor(() =>
+      getByRole("button", { name: /Re-tag articles/i }),
+    );
+    const clearLegacyCheckbox = getByRole("checkbox", {
+      name: /Also clear legacy tags/i,
+    }) as HTMLInputElement;
+    expect(clearLegacyCheckbox.checked).toBe(false);
+
+    // Pause first retag call to verify running state and disabled controls.
+    const deferred: { resolve?: (report: AutoTagBackfillReport) => void } = {};
+    mocks.retagExistingArticles.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    );
+
+    fireEvent.click(retagBtn);
+
+    await waitFor(() => {
+      expect(retagBtn.textContent).toBe("Re-tagging…");
+      expect(retagBtn.getAttribute("aria-busy")).toBe("true");
+      expect((retagBtn as HTMLButtonElement).disabled).toBe(true);
+      expect(clearLegacyCheckbox.disabled).toBe(true);
+    });
+
+    deferred.resolve?.({
+      processed: 128,
+      taggedArticles: 49,
+      addedTags: 76,
+      skipped: 79,
+      l1Hits: 17,
+      l2Hits: 59,
+      embeddingUsed: true,
+      clearedTags: 115,
+    });
+
+    await waitFor(() => {
+      expect(mocks.retagExistingArticles).toHaveBeenCalledWith(500, false);
+      expect(
+        getByText(
+          /Cleared 115 · Processed 128 · Tagged 49 · Added 76 tags \(L1 rules 17 \/ L2 vectors 59\)/,
+        ),
+      ).toBeTruthy();
+      expect((retagBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Check legacy-clear option and verify clearLegacyTags=true is passed.
+    fireEvent.click(clearLegacyCheckbox);
+    expect(clearLegacyCheckbox.checked).toBe(true);
+    fireEvent.click(retagBtn);
+
+    await waitFor(() => {
+      expect(mocks.retagExistingArticles).toHaveBeenCalledWith(500, true);
+      expect(getByText(/Cleared 230 · Processed 128/)).toBeTruthy();
+    });
+
+    // Empty retag result shows empty feedback copy.
+    mocks.retagExistingArticles.mockResolvedValueOnce({
+      processed: 20,
+      taggedArticles: 0,
+      addedTags: 0,
+      skipped: 20,
+      l1Hits: 0,
+      l2Hits: 0,
+      embeddingUsed: true,
+      clearedTags: 5,
+    });
+    fireEvent.click(retagBtn);
+    await waitFor(() => {
+      expect(
+        getByText(/Cleared 5 · Processed 20 articles; no new tags matched/),
+      ).toBeTruthy();
+    });
+
+    // Error clears the previous success banner and displays error feedback.
+    mocks.retagExistingArticles.mockRejectedValueOnce(
+      new Error("retag failed"),
+    );
+    fireEvent.click(retagBtn);
+    await waitFor(() => {
+      expect(getByText("retag failed")).toBeTruthy();
+      expect(queryByText(/Cleared 5 · Processed 20/)).toBeNull();
+      expect(onToast).toHaveBeenCalledWith("retag failed");
     });
   });
 });

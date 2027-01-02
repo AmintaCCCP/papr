@@ -1770,21 +1770,37 @@ pub fn retag_articles_on_inputs(
     prototypes: &[TagPrototype],
     clear_all_existing: bool,
 ) -> AppResult<AutoTagBackfillReport> {
-    if article_ids.is_empty() {
+    if article_ids.is_empty() || settings.mode == AutoTagMode::Off {
         return Ok(AutoTagBackfillReport::default());
     }
-    let cleared = db::clear_article_tags_for_retag(conn, clear_all_existing, Some(article_ids))?;
-    let reloaded = db::list_articles_for_auto_tag_by_ids(conn, article_ids)?;
-    let mut report = run_backfill_on_inputs(
-        conn,
-        &reloaded,
-        settings,
-        article_vectors,
-        prototypes,
-        false,
-    )?;
-    report.cleared_tags = cleared;
-    Ok(report)
+    conn.execute_batch("SAVEPOINT retag_articles_tx")?;
+    let outcome = (|| -> AppResult<AutoTagBackfillReport> {
+        let cleared =
+            db::clear_article_tags_for_retag(conn, clear_all_existing, Some(article_ids))?;
+        let reloaded = db::list_articles_for_auto_tag_by_ids(conn, article_ids)?;
+        let mut report = run_backfill_on_inputs(
+            conn,
+            &reloaded,
+            settings,
+            article_vectors,
+            prototypes,
+            false,
+        )?;
+        report.cleared_tags = cleared;
+        Ok(report)
+    })();
+    match outcome {
+        Ok(report) => {
+            conn.execute_batch("RELEASE SAVEPOINT retag_articles_tx")?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT retag_articles_tx; RELEASE SAVEPOINT retag_articles_tx;",
+            );
+            Err(err)
+        }
+    }
 }
 
 /// Build normalized L2 tag prototypes using Papr's local [`EmbeddingManager`].
@@ -3348,6 +3364,19 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect()
         };
+
+        // AutoTagMode::Off must not clear existing tags.
+        let off_settings = AutoTagSettings {
+            mode: AutoTagMode::Off,
+            ..settings.clone()
+        };
+        let off_report =
+            retag_articles_on_inputs(&conn, &[1], &off_settings, &HashMap::new(), &[], true)
+                .unwrap();
+        assert_eq!(off_report.cleared_tags, 0);
+        assert_eq!(off_report.processed, 0);
+        assert!(article_tag_names(1).contains("KeepManual"));
+        assert!(article_tag_names(1).contains("StaleAuto"));
 
         // clear_all_existing = false: removes StaleAuto, keeps KeepManual, applies fresh auto tag.
         let report_keep =
