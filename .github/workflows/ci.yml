@@ -24,6 +24,7 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       rust: ${{ steps.filter.outputs.rust }}
       workflows: ${{ steps.filter.outputs.workflows }}
+      contract_tests: ${{ steps.filter.outputs.contract_tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +44,7 @@ jobs:
               echo "frontend=true"
               echo "rust=true"
               echo "workflows=true"
+              echo "contract_tests=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           }
@@ -70,10 +72,11 @@ jobs:
           frontend=false
           rust=false
           workflows=false
+          contract_tests=false
 
           while IFS= read -r file; do
             case "$file" in
-              "" | docs/* | assets/* | skills/* | LICENSE)
+              "" | docs/* | assets/* | skills/* | LICENSE | .gitignore)
                 continue
                 ;;
             esac
@@ -86,18 +89,23 @@ jobs:
                 workflows=true
                 frontend=true
                 rust=true
+                contract_tests=true
                 ;;
-              .github/workflows/* | scripts/*.py)
+              .github/workflows/* | .github/rulesets/* | .github/dependabot.yml | scripts/*.py)
                 workflows=true
                 ;;
               src-tauri/mobile-web/*)
                 frontend=true
                 rust=true
                 ;;
+              crates/papr-core/src/* | src-tauri/*)
+                rust=true
+                contract_tests=true
+                ;;
               src/* | extension/* | public/* | scripts/*.js | scripts/*.mjs | scripts/*.ts | scripts/*.cjs | index.html | package.json | pnpm-lock.yaml | biome.json | tsconfig*.json | vite.config.ts | vitest.config.ts)
                 frontend=true
                 ;;
-              Cargo.toml | Cargo.lock | crates/* | src-tauri/* | vendor/*)
+              Cargo.toml | Cargo.lock | crates/* | vendor/*)
                 rust=true
                 ;;
               *)
@@ -107,17 +115,18 @@ jobs:
             esac
           done <<< "$changed_files"
 
-          echo "Changed paths summary: frontend=$frontend rust=$rust workflows=$workflows"
+          echo "Changed paths summary: frontend=$frontend rust=$rust workflows=$workflows contract_tests=$contract_tests"
           {
             echo "frontend=$frontend"
             echo "rust=$rust"
             echo "workflows=$workflows"
+            echo "contract_tests=$contract_tests"
           } >> "$GITHUB_OUTPUT"
 
   frontend:
     name: Type-check & build frontend
     needs: changes
-    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.workflows == 'true'
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.workflows == 'true' || needs.changes.outputs.contract_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -135,20 +144,20 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
       - name: Install pnpm
-        if: needs.changes.outputs.frontend == 'true'
+        if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.contract_tests == 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
 
       - name: Setup Node
-        if: needs.changes.outputs.frontend == 'true'
+        if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.contract_tests == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install dependencies
-        if: needs.changes.outputs.frontend == 'true'
+        if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.contract_tests == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Lint & format check (biome)
@@ -170,6 +179,10 @@ jobs:
       - name: Run tests (vitest)
         if: needs.changes.outputs.frontend == 'true'
         run: pnpm test
+
+      - name: Run cross-layer contract tests (vitest)
+        if: needs.changes.outputs.frontend != 'true' && needs.changes.outputs.contract_tests == 'true'
+        run: pnpm exec vitest run src/lib/i18nSync.test.ts src/lib/tauriCsp.test.ts src/lib/windowChrome.test.ts src/themes.test.ts
 
   rust:
     name: Check Rust (src-tauri)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -197,21 +198,36 @@ def is_ignored_path(rel_path: str, patterns: list[str]) -> bool:
 
 
 def iter_tracked_workflow_and_script_files(repo_root: Path) -> list[str]:
-    """Collect `.github/workflows/*.{yml,yaml}` and `scripts/**` relative POSIX paths."""
+    """Collect non-Markdown `.github/**` governance/workflow files and `scripts/**` paths."""
     found: list[str] = []
 
-    workflows_dir = repo_root / ".github" / "workflows"
-    if workflows_dir.is_dir():
-        for path in sorted(workflows_dir.iterdir()):
-            if path.is_file() and path.suffix in {".yml", ".yaml"}:
-                found.append(path.relative_to(repo_root).as_posix())
+    github_dir = repo_root / ".github"
+    if github_dir.is_dir():
+        for path in sorted(github_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() == ".md":
+                continue
+            if (
+                "__pycache__" in path.parts
+                or path.suffix in {".pyc", ".pyo", ".tmp", ".swp"}
+                or path.name == ".DS_Store"
+                or path.name.endswith("~")
+            ):
+                continue
+            found.append(path.relative_to(repo_root).as_posix())
 
     scripts_dir = repo_root / "scripts"
     if scripts_dir.is_dir():
         for path in sorted(scripts_dir.rglob("*")):
             if not path.is_file():
                 continue
-            if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            if (
+                "__pycache__" in path.parts
+                or path.suffix in {".pyc", ".pyo", ".tmp", ".swp"}
+                or path.name == ".DS_Store"
+                or path.name.endswith("~")
+            ):
                 continue
             found.append(path.relative_to(repo_root).as_posix())
 
@@ -245,6 +261,7 @@ class TestBuildWorkflowPathsIgnore(unittest.TestCase):
     def test_known_non_desktop_files_and_self_are_ignored(self) -> None:
         expected_ignored = [
             ".github/dependabot.yml",
+            ".github/rulesets/main-protection.json",
             ".github/workflows/build-neutts-sidecar.yml",
             "scripts/upload-release-assets.py",
             "scripts/test_upload_release_assets.py",
@@ -269,8 +286,8 @@ class TestBuildWorkflowPathsIgnore(unittest.TestCase):
         if uncovered:
             formatted = "\n".join(f"  - {path}" for path in uncovered)
             self.fail(
-                "The following workflow/script file(s) are not covered by `on.push.paths-ignore` "
-                "in `.github/workflows/build.yml`:\n"
+                "The following `.github/` governance/workflow or `scripts/` file(s) are not "
+                "covered by `on.push.paths-ignore` in `.github/workflows/build.yml`:\n"
                 f"{formatted}\n"
                 "Add each non-desktop file to `on.push.paths-ignore` in `.github/workflows/build.yml`, "
                 "or add it to `DESKTOP_BUILD_DEPENDENCIES` in `scripts/test_build_workflow_paths.py` "
@@ -326,6 +343,35 @@ on:
         self.assertTrue(is_ignored_path("v11", ["v1+"]))
         self.assertTrue(is_ignored_path("scripts/a.py", ["scripts/[ab].py"]))
         self.assertTrue(is_ignored_path("scripts/v1.py", ["scripts/v1\\.py"]))
+
+    def test_iter_tracked_files_scans_github_governance_and_skips_md_and_temp(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in [
+                ".github/dependabot.yml",
+                ".github/rulesets/main-protection.json",
+                ".github/rulesets/README.md",
+                ".github/workflows/ci.yml",
+                ".github/.DS_Store",
+                ".github/rulesets/scratch.tmp",
+                "scripts/helper.py",
+                "scripts/__pycache__/helper.cpython-312.pyc",
+            ]:
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("", encoding="utf-8")
+
+            self.assertEqual(
+                iter_tracked_workflow_and_script_files(root),
+                [
+                    ".github/dependabot.yml",
+                    ".github/rulesets/main-protection.json",
+                    ".github/workflows/ci.yml",
+                    "scripts/helper.py",
+                ],
+            )
 
 
 if __name__ == "__main__":
