@@ -1552,7 +1552,7 @@ pub fn create_managed_tag(
 ) -> AppResult<ManagedTagItem> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(AppError::code("tagNameEmpty"));
+        return Err(AppError::code("emptyTagName"));
     }
 
     let existing = db::list_tags(conn)?;
@@ -1578,7 +1578,7 @@ pub fn create_managed_tag(
     list_managed_tags(conn)?
         .into_iter()
         .find(|t| t.id == id)
-        .ok_or_else(|| AppError::code("tagNotFound"))
+        .ok_or_else(|| AppError::other("tag not found"))
 }
 
 /// Update an existing canonical tag's display name, color, and synonym aliases.
@@ -1592,7 +1592,7 @@ pub fn update_managed_tag(
 ) -> AppResult<ManagedTagItem> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(AppError::code("tagNameEmpty"));
+        return Err(AppError::code("emptyTagName"));
     }
 
     db::rename_tag(conn, id, trimmed)?;
@@ -1612,7 +1612,7 @@ pub fn update_managed_tag(
     list_managed_tags(conn)?
         .into_iter()
         .find(|t| t.id == id)
-        .ok_or_else(|| AppError::code("tagNotFound"))
+        .ok_or_else(|| AppError::other("tag not found"))
 }
 
 /// Delete a canonical tag, cascading its `article_tags` links and removing its
@@ -1642,7 +1642,7 @@ pub fn merge_managed_tags(
         .iter()
         .find(|t| t.id == target_id)
         .cloned()
-        .ok_or_else(|| AppError::code("tagNotFound"))?;
+        .ok_or_else(|| AppError::other("tag not found"))?;
 
     let mut aliases_map = load_tag_aliases(conn);
     let db_res = db::merge_tags(conn, target_id, source_ids)?;
@@ -1688,7 +1688,7 @@ pub fn merge_managed_tags(
     let updated_target = list_managed_tags(conn)?
         .into_iter()
         .find(|t| t.id == target_id)
-        .ok_or_else(|| AppError::code("tagNotFound"))?;
+        .ok_or_else(|| AppError::other("tag not found"))?;
 
     Ok(MergeTagsResult {
         target: updated_target,

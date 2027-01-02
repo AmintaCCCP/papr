@@ -430,7 +430,7 @@ export async function createManagedTag(
 ): Promise<ManagedTagItem> {
   if (!isTauriRuntime()) {
     const trimmed = name.trim();
-    if (!trimmed) throw new Error("tagNameEmpty");
+    if (!trimmed) throw new Error("emptyTagName");
     if (previewTags.some((t) => normKey(t.name) === normKey(trimmed))) {
       throw new Error("tagNameExists");
     }
@@ -461,7 +461,7 @@ export async function updateManagedTag(
 ): Promise<ManagedTagItem> {
   if (!isTauriRuntime()) {
     const trimmed = name.trim();
-    if (!trimmed) throw new Error("tagNameEmpty");
+    if (!trimmed) throw new Error("emptyTagName");
     if (
       previewTags.some(
         (t) => t.id !== id && normKey(t.name) === normKey(trimmed),
@@ -480,7 +480,7 @@ export async function updateManagedTag(
       };
       return updated;
     });
-    if (!updated) throw new Error("tagNotFound");
+    if (!updated) throw new Error("tag not found");
     return { ...(updated as ManagedTagItem) };
   }
   return invoke<ManagedTagItem>("update_managed_tag", {
@@ -505,7 +505,7 @@ export async function mergeManagedTags(
 ): Promise<MergeTagsResult> {
   if (!isTauriRuntime()) {
     const target = previewTags.find((t) => t.id === targetId);
-    if (!target) throw new Error("tagNotFound");
+    if (!target) throw new Error("tag not found");
     const sources = previewTags.filter(
       (t) => t.id !== targetId && sourceIds.includes(t.id),
     );

@@ -98,7 +98,7 @@ pub async fn preview_article_auto_tags(
         .db
         .read(move |conn| -> AppResult<_> {
             let article = db::load_auto_tag_article_input(conn, article_id)?
-                .ok_or_else(|| AppError::code("articleNotFound"))?;
+                .ok_or_else(|| AppError::other("article not found"))?;
             let tags = db::list_tags(conn)?;
             let aliases = auto_tagger::load_tag_aliases(conn);
             let settings = AutoTagSettings::from_conn(conn);

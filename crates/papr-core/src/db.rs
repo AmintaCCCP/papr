@@ -8137,7 +8137,7 @@ pub fn merge_tags(
         .optional()?
         .is_some();
     if !target_exists {
-        return Err(AppError::code("tagNotFound"));
+        return Err(AppError::other("tag not found"));
     }
 
     let mut unique_sources: Vec<i64> = Vec::new();
