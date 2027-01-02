@@ -105,6 +105,7 @@ import {
 } from "../lib/shortcuts";
 import { tagColor } from "../lib/tagColors";
 import { getTinyAsrStatus } from "../lib/tinyasrApi";
+import { normalizeTitle } from "../lib/titleNormalize";
 import {
   applyTtsHighlight,
   clearTtsHighlight,
@@ -4735,7 +4736,7 @@ function Reader({ onToast }: Props) {
             disabled={!prevArticle}
             title={
               prevArticle
-                ? `${t("reader.tbPrevArticle")}: ${prevArticle.title}`
+                ? `${t("reader.tbPrevArticle")}: ${normalizeTitle(prevArticle.title)}`
                 : t("reader.tbPrevArticle")
             }
             aria-label={t("reader.tbPrevArticle")}
@@ -4751,7 +4752,7 @@ function Reader({ onToast }: Props) {
             disabled={!nextArticle}
             title={
               nextArticle
-                ? `${t("reader.tbNextArticle")}: ${nextArticle.title}`
+                ? `${t("reader.tbNextArticle")}: ${normalizeTitle(nextArticle.title)}`
                 : t("reader.tbNextArticle")
             }
             aria-label={t("reader.tbNextArticle")}
@@ -5755,23 +5756,26 @@ function Reader({ onToast }: Props) {
                     className="sr-only"
                     lang={translatedTitle ? normalizedTargetLang : undefined}
                   >
-                    {translatedTitle || a.title}
+                    {normalizeTitle(translatedTitle || a.title)}
                   </h1>
                 ) : translationMode === "bilingual" &&
                   translatedTitle &&
-                  translatedTitle.trim() !== a.title.trim() ? (
+                  normalizeTitle(translatedTitle) !==
+                    normalizeTitle(a.title) ? (
                   <div className="article-title-bilingual">
                     <h1 className="article-title" lang={normalizedTargetLang}>
-                      {translatedTitle}
+                      {normalizeTitle(translatedTitle)}
                     </h1>
-                    <p className="article-title-orig">{a.title}</p>
+                    <p className="article-title-orig">
+                      {normalizeTitle(a.title)}
+                    </p>
                   </div>
                 ) : (
                   <h1
                     className="article-title"
                     lang={translatedTitle ? normalizedTargetLang : undefined}
                   >
-                    {translatedTitle || a.title}
+                    {normalizeTitle(translatedTitle || a.title)}
                   </h1>
                 )}
                 {/* An X post's date lives in the card head, so the generic meta line
@@ -7037,7 +7041,7 @@ function Reader({ onToast }: Props) {
                         <span>{t("reader.articleEndPrev")}</span>
                       </span>
                       <span className="reader-end-title">
-                        {prevArticle.title}
+                        {normalizeTitle(prevArticle.title)}
                       </span>
                     </button>
                   ) : (
@@ -7056,7 +7060,7 @@ function Reader({ onToast }: Props) {
                         <Icon name="chevron-right" size={13} />
                       </span>
                       <span className="reader-end-title">
-                        {nextArticle.title}
+                        {normalizeTitle(nextArticle.title)}
                       </span>
                     </button>
                   ) : (

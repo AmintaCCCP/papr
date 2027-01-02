@@ -381,6 +381,16 @@ export function classifyBodyImage(img: HTMLImageElement): BodyImageKind {
   const isInlineHint = INLINE_CLASS_RE.test(className);
   const inTextRun = hasInlineTextSiblings(img);
 
+  // Explicit small HTML `width`/`height` attributes (e.g. a 42x42 avatar backed
+  // by a 460x460 high-DPI asset) always render inline regardless of natural size.
+  if (
+    (attrW != null && attrH != null && attrW <= 48 && attrH <= 48) ||
+    (attrW != null && attrW <= 36) ||
+    (attrH != null && attrH <= 36)
+  ) {
+    return "inline";
+  }
+
   // Tiny icons / emoji (<= 48px) or explicitly inline-classed icons.
   if (isInlineHint && (w == null || w <= 180) && (h == null || h <= 64)) {
     return "inline";

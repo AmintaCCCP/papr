@@ -1,0 +1,800 @@
+//! Deterministic layout preprocessing before `site_rules` and `dom_smoothie::Readability`.
+//!
+//! Card-based, community, and aggregator pages often rely on CSS for structural
+//! readability that gets stripped by Readability / `ammonia`:
+//! 1. `white-space: pre-wrap | pre-line | break-spaces` on non-`<pre>` containers
+//!    (collapses multi-paragraph text into a single wall of text once CSS is gone).
+//! 2. `display: flex | inline-flex | grid | inline-grid` with CSS `gap` separating
+//!    adjacent inline tags/badges/links with zero whitespace between them.
+//! 3. Non-content `<nav>` bars and dismissible promo `<aside>` banners that pollute
+//!    extracted output when embedded inside main containers.
+
+use crate::sanitize::{escape_html, parse_inline_style_px};
+use ego_tree::{NodeId, NodeRef};
+use scraper::node::Node;
+use scraper::{Html, Selector};
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+static STYLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("style").expect("valid style selector"));
+static NAV_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("nav").expect("valid nav selector"));
+static ASIDE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("aside").expect("valid aside selector"));
+static DISMISS_CONTROL_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("button, [role=\"button\"], a").expect("valid dismiss control selector")
+});
+static INLINE_STYLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("[style]").expect("valid inline style selector"));
+
+const MAX_SERIALIZE_DEPTH: usize = 256;
+
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+const RAW_TEXT_ELEMENTS: &[&str] = &["script", "style"];
+
+const PRE_WRAP_SKIP_TAGS: &[&str] = &["pre", "code", "script", "style", "textarea"];
+
+const BLOCK_CONTAINER_TAGS: &[&str] = &[
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "div",
+    "figcaption",
+    "li",
+    "main",
+    "section",
+    "td",
+];
+
+const BLOCK_LEVEL_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "ul",
+];
+
+const INLINE_SEP_TAGS: &[&str] = &[
+    "a", "abbr", "b", "button", "code", "em", "i", "kbd", "label", "mark", "small", "span",
+    "strong", "time",
+];
+
+/// Fast check to avoid DOM parsing when a document has no layout features or
+/// navigation/promo elements that require normalization.
+fn needs_layout_normalization(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("<style")
+        || lower.contains("white-space")
+        || lower.contains("display")
+        || lower.contains("<nav")
+        || lower.contains("<aside")
+        || (lower.contains("<img") && lower.contains("style="))
+}
+
+/// Preprocess page HTML to preserve CSS-driven paragraph breaks and flex/grid
+/// inline spacing, and strip obvious navigation/promo noise before Readability.
+pub fn normalize_layout_html(html: &str) -> String {
+    if !needs_layout_normalization(html) {
+        return html.to_string();
+    }
+
+    let doc = Html::parse_document(html);
+
+    let mut pre_wrap_nodes: HashSet<NodeId> = HashSet::new();
+    let mut flex_grid_nodes: HashSet<NodeId> = HashSet::new();
+    let mut remove_nodes: HashSet<NodeId> = HashSet::new();
+
+    // 1. Parse `<style>` blocks for `white-space: pre-wrap|pre-line|break-spaces`
+    //    and `display: flex|inline-flex|grid|inline-grid` rules.
+    let mut pre_wrap_selectors: Vec<String> = Vec::new();
+    let mut flex_grid_selectors: Vec<String> = Vec::new();
+    for style_el in doc.select(&STYLE_SEL) {
+        let css: String = style_el.text().collect();
+        collect_css_layout_selectors(&css, &mut pre_wrap_selectors, &mut flex_grid_selectors);
+    }
+
+    for sel_str in &pre_wrap_selectors {
+        if let Ok(sel) = Selector::parse(sel_str) {
+            for el in doc.select(&sel) {
+                if !PRE_WRAP_SKIP_TAGS.contains(&el.value().name()) {
+                    pre_wrap_nodes.insert(el.id());
+                }
+            }
+        }
+    }
+
+    for sel_str in &flex_grid_selectors {
+        if let Ok(sel) = Selector::parse(sel_str) {
+            for el in doc.select(&sel) {
+                flex_grid_nodes.insert(el.id());
+            }
+        }
+    }
+
+    // 2. Inspect inline `style` attributes.
+    for el in doc.select(&INLINE_STYLE_SEL) {
+        let Some(style) = el.value().attr("style") else {
+            continue;
+        };
+        let (is_pre_wrap, is_flex_grid) = inspect_css_declarations(style);
+        if is_pre_wrap && !PRE_WRAP_SKIP_TAGS.contains(&el.value().name()) {
+            pre_wrap_nodes.insert(el.id());
+        }
+        if is_flex_grid {
+            flex_grid_nodes.insert(el.id());
+        }
+    }
+
+    // 3. Identify obvious non-content `<nav>` and dismissible promo `<aside>` noise.
+    for nav in doc.select(&NAV_SEL) {
+        remove_nodes.insert(nav.id());
+    }
+    for aside in doc.select(&ASIDE_SEL) {
+        if is_dismissible_promo_aside(aside) {
+            remove_nodes.insert(aside.id());
+        }
+    }
+
+    let has_img_style = doc
+        .select(&INLINE_STYLE_SEL)
+        .any(|el| el.value().name() == "img");
+
+    if pre_wrap_nodes.is_empty()
+        && flex_grid_nodes.is_empty()
+        && remove_nodes.is_empty()
+        && !has_img_style
+    {
+        return html.to_string();
+    }
+
+    let ctx = LayoutContext {
+        pre_wrap_nodes,
+        flex_grid_nodes,
+        remove_nodes,
+    };
+
+    let mut out = String::with_capacity(html.len() + 256);
+    for child in doc.tree.root().children() {
+        serialize_node(child, &ctx, false, false, 0, &mut out);
+    }
+    out
+}
+
+struct LayoutContext {
+    pre_wrap_nodes: HashSet<NodeId>,
+    flex_grid_nodes: HashSet<NodeId>,
+    remove_nodes: HashSet<NodeId>,
+}
+
+/// Detect `<aside>` promo/banner bars that include an explicit close/dismiss control.
+fn is_dismissible_promo_aside(aside: scraper::ElementRef<'_>) -> bool {
+    for ctrl in aside.select(&DISMISS_CONTROL_SEL) {
+        let el = ctrl.value();
+        for attr in ["aria-label", "title", "class", "id"] {
+            if let Some(val) = el.attr(attr) {
+                let lower = val.to_ascii_lowercase();
+                if lower.contains("close") || lower.contains("dismiss") || val.contains("关闭") {
+                    return true;
+                }
+            }
+        }
+        let text: String = ctrl.text().collect();
+        let trimmed = text.trim();
+        if matches!(
+            trimmed,
+            "×" | "✕" | "✖" | "x" | "X" | "Close" | "Dismiss" | "关闭"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip `/* ... */` CSS comments from a stylesheet snippet.
+fn strip_css_comments(css: &str) -> String {
+    if !css.contains("/*") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("*/") {
+            rest = &after[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse CSS rules from a `<style>` block and collect selectors declaring
+/// `white-space: pre-wrap|pre-line|break-spaces` or
+/// `display: flex|inline-flex|grid|inline-grid`.
+fn collect_css_layout_selectors(
+    css: &str,
+    pre_wrap_out: &mut Vec<String>,
+    flex_grid_out: &mut Vec<String>,
+) {
+    let clean = strip_css_comments(css);
+    parse_css_block(&clean, pre_wrap_out, flex_grid_out);
+}
+
+fn parse_css_block(css: &str, pre_wrap_out: &mut Vec<String>, flex_grid_out: &mut Vec<String>) {
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Skip whitespace and stray semicolons.
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let header_start = i;
+        while i < len && bytes[i] != b'{' && bytes[i] != b';' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let header = css[header_start..i].trim();
+        // Find matching closing `}`.
+        i += 1;
+        let body_start = i;
+        let mut depth = 1usize;
+        while i < len && depth > 0 {
+            if bytes[i] == b'{' {
+                depth += 1;
+            } else if bytes[i] == b'}' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        let body_end = if depth == 0 { i - 1 } else { i };
+        let body = &css[body_start..body_end];
+
+        if header.starts_with('@') {
+            let lower = header.to_ascii_lowercase();
+            if lower.starts_with("@media")
+                || lower.starts_with("@supports")
+                || lower.starts_with("@layer")
+            {
+                parse_css_block(body, pre_wrap_out, flex_grid_out);
+            }
+            continue;
+        }
+
+        let (is_pre_wrap, is_flex_grid) = inspect_css_declarations(body);
+        if !is_pre_wrap && !is_flex_grid {
+            continue;
+        }
+        for sel in header.split(',') {
+            let trimmed = sel.trim();
+            if trimmed.is_empty() || trimmed.contains(':') {
+                continue;
+            }
+            if is_pre_wrap {
+                pre_wrap_out.push(trimmed.to_string());
+            }
+            if is_flex_grid {
+                flex_grid_out.push(trimmed.to_string());
+            }
+        }
+    }
+}
+
+/// Inspect semicolon-separated CSS declarations for relevant `white-space` and
+/// `display` values.
+fn inspect_css_declarations(decls: &str) -> (bool, bool) {
+    let mut is_pre_wrap = false;
+    let mut is_flex_grid = false;
+
+    for decl in decls.split(';') {
+        let Some((name, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = name.trim();
+        let val = raw_val.trim();
+        let val = val
+            .split("!important")
+            .next()
+            .unwrap_or(val)
+            .trim()
+            .to_ascii_lowercase();
+
+        if prop.eq_ignore_ascii_case("white-space") {
+            is_pre_wrap = matches!(val.as_str(), "pre-wrap" | "pre-line" | "break-spaces");
+        } else if prop.eq_ignore_ascii_case("display") {
+            is_flex_grid = matches!(
+                val.as_str(),
+                "flex" | "inline-flex" | "grid" | "inline-grid"
+            );
+        }
+    }
+
+    (is_pre_wrap, is_flex_grid)
+}
+
+fn has_block_child(node: NodeRef<'_, Node>) -> bool {
+    node.children().any(|child| {
+        child
+            .value()
+            .as_element()
+            .is_some_and(|el| BLOCK_LEVEL_TAGS.contains(&el.name()))
+    })
+}
+
+fn has_double_newline_in_direct_text(node: NodeRef<'_, Node>) -> bool {
+    node.children().any(|child| {
+        if let Node::Text(t) = child.value() {
+            let normalized = t.replace("\r\n", "\n").replace('\r', "\n");
+            normalized.contains("\n\n")
+        } else {
+            false
+        }
+    })
+}
+
+fn serialize_open_tag(el: &scraper::node::Element, out: &mut String) {
+    out.push('<');
+    out.push_str(el.name());
+    for (name, val) in el.attrs() {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        out.push_str(&escape_html(val));
+        out.push('"');
+    }
+    if el.name() == "img" {
+        if let Some(style) = el.attr("style") {
+            for prop in ["width", "height"] {
+                let missing = el.attr(prop).map(|v| v.trim().is_empty()).unwrap_or(true);
+                if missing {
+                    if let Some(px) = parse_inline_style_px(style, prop) {
+                        out.push(' ');
+                        out.push_str(prop);
+                        out.push_str("=\"");
+                        out.push_str(&px.to_string());
+                        out.push('"');
+                    }
+                }
+            }
+        }
+    }
+    out.push('>');
+}
+
+fn collect_visible_text(node: NodeRef<'_, Node>, out: &mut String, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    match node.value() {
+        Node::Text(t) => out.push_str(t),
+        Node::Element(el) if !RAW_TEXT_ELEMENTS.contains(&el.name()) => {
+            for child in node.children() {
+                collect_visible_text(child, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_separator_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '·' | '•' | '|' | '/' | ',' | ':' | ';' | '-' | '—' | '–' | '(' | ')' | '[' | ']'
+    )
+}
+
+/// Convert newlines in a `pre-wrap` text node to `<br>` / `<br><br>`, trimming
+/// optional pure-whitespace leading/trailing newlines at container edges.
+fn emit_pre_wrap_text(text: &str, trim_leading_nl: bool, trim_trailing_nl: bool, out: &mut String) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut slice = normalized.as_str();
+    if trim_leading_nl {
+        slice = slice.trim_start_matches(['\n', ' ', '\t']);
+    }
+    if trim_trailing_nl {
+        slice = slice.trim_end_matches(['\n', ' ', '\t']);
+    }
+    if slice.is_empty() {
+        return;
+    }
+
+    let chars: Vec<char> = slice.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\n' {
+            let mut nl_count = 0usize;
+            while i < chars.len() && chars[i] == '\n' {
+                nl_count += 1;
+                i += 1;
+            }
+            if nl_count >= 2 {
+                out.push_str("<br><br>");
+            } else {
+                out.push_str("<br>");
+            }
+        } else {
+            let start = i;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            let chunk: String = chars[start..i].iter().collect();
+            out.push_str(&escape_html(&chunk));
+        }
+    }
+}
+
+/// Split a `pre-wrap` block container's children on `\n\n+` into `<p>...</p>`
+/// paragraphs while converting single `\n` to `<br>`.
+fn serialize_pre_wrap_as_paragraphs(
+    node: NodeRef<'_, Node>,
+    ctx: &LayoutContext,
+    depth: usize,
+    out: &mut String,
+) {
+    let mut paragraphs: Vec<String> = vec![String::new()];
+
+    for child in node.children() {
+        if ctx.remove_nodes.contains(&child.id()) {
+            continue;
+        }
+        match child.value() {
+            Node::Text(t) => {
+                let normalized = t.replace("\r\n", "\n").replace('\r', "\n");
+                let mut rest = normalized.as_str();
+                while !rest.is_empty() {
+                    if let Some(pos) = rest.find("\n\n") {
+                        let before = &rest[..pos];
+                        if !before.is_empty() {
+                            emit_pre_wrap_text(
+                                before,
+                                false,
+                                false,
+                                paragraphs.last_mut().unwrap(),
+                            );
+                        }
+                        paragraphs.push(String::new());
+                        let mut after = &rest[pos + 2..];
+                        while let Some(stripped) = after.strip_prefix('\n') {
+                            after = stripped;
+                        }
+                        rest = after;
+                    } else {
+                        emit_pre_wrap_text(rest, false, false, paragraphs.last_mut().unwrap());
+                        break;
+                    }
+                }
+            }
+            _ => {
+                serialize_node(
+                    child,
+                    ctx,
+                    true,
+                    false,
+                    depth + 1,
+                    paragraphs.last_mut().unwrap(),
+                );
+            }
+        }
+    }
+
+    for para in paragraphs {
+        let trimmed = para.trim();
+        if !trimmed.is_empty() {
+            out.push_str("<p>");
+            out.push_str(trimmed);
+            out.push_str("</p>");
+        }
+    }
+}
+
+fn serialize_node(
+    node: NodeRef<'_, Node>,
+    ctx: &LayoutContext,
+    in_pre_wrap: bool,
+    in_pre_or_code: bool,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth > MAX_SERIALIZE_DEPTH || ctx.remove_nodes.contains(&node.id()) {
+        return;
+    }
+
+    match node.value() {
+        Node::Doctype(dt) => {
+            out.push_str("<!DOCTYPE ");
+            out.push_str(dt.name());
+            out.push('>');
+        }
+        Node::Comment(_) => {}
+        Node::Text(t) => {
+            if in_pre_wrap && !in_pre_or_code && t.contains('\n') {
+                emit_pre_wrap_text(t, false, false, out);
+            } else {
+                out.push_str(&escape_html(t));
+            }
+        }
+        Node::Element(el) => {
+            let tag = el.name();
+            serialize_open_tag(el, out);
+
+            if VOID_ELEMENTS.contains(&tag) {
+                return;
+            }
+
+            if RAW_TEXT_ELEMENTS.contains(&tag) {
+                for child in node.children() {
+                    if let Node::Text(t) = child.value() {
+                        out.push_str(t);
+                    }
+                }
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+                return;
+            }
+
+            let next_in_pre_or_code = in_pre_or_code || matches!(tag, "pre" | "code");
+            let is_self_pre_wrap = !next_in_pre_or_code && ctx.pre_wrap_nodes.contains(&node.id());
+            let next_in_pre_wrap = !next_in_pre_or_code && (in_pre_wrap || is_self_pre_wrap);
+            let is_flex_grid = ctx.flex_grid_nodes.contains(&node.id());
+
+            if is_self_pre_wrap
+                && BLOCK_CONTAINER_TAGS.contains(&tag)
+                && !has_block_child(node)
+                && has_double_newline_in_direct_text(node)
+            {
+                serialize_pre_wrap_as_paragraphs(node, ctx, depth, out);
+            } else if is_flex_grid {
+                serialize_flex_grid_children(
+                    node,
+                    ctx,
+                    next_in_pre_wrap,
+                    next_in_pre_or_code,
+                    depth,
+                    out,
+                );
+            } else {
+                let children: Vec<_> = node
+                    .children()
+                    .filter(|c| !ctx.remove_nodes.contains(&c.id()))
+                    .collect();
+                let count = children.len();
+                for (idx, child) in children.into_iter().enumerate() {
+                    if next_in_pre_wrap && !next_in_pre_or_code {
+                        if let Node::Text(t) = child.value() {
+                            if t.contains('\n') {
+                                emit_pre_wrap_text(
+                                    t,
+                                    is_self_pre_wrap && idx == 0,
+                                    is_self_pre_wrap && idx + 1 == count,
+                                    out,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    serialize_node(
+                        child,
+                        ctx,
+                        next_in_pre_wrap,
+                        next_in_pre_or_code,
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+        Node::Document | Node::Fragment => {
+            for child in node.children() {
+                serialize_node(child, ctx, in_pre_wrap, in_pre_or_code, depth + 1, out);
+            }
+        }
+        Node::ProcessingInstruction(_) => {}
+    }
+}
+
+fn serialize_flex_grid_children(
+    node: NodeRef<'_, Node>,
+    ctx: &LayoutContext,
+    in_pre_wrap: bool,
+    in_pre_or_code: bool,
+    depth: usize,
+    out: &mut String,
+) {
+    let mut prev_inline_text: Option<String> = None;
+    let mut had_separator_since_prev = false;
+
+    for child in node.children() {
+        if ctx.remove_nodes.contains(&child.id()) {
+            continue;
+        }
+        match child.value() {
+            Node::Text(t) => {
+                if !t.is_empty() {
+                    had_separator_since_prev = true;
+                }
+                serialize_node(child, ctx, in_pre_wrap, in_pre_or_code, depth + 1, out);
+            }
+            Node::Element(el) => {
+                let is_inline_el = INLINE_SEP_TAGS.contains(&el.name());
+                let mut cur_text = String::new();
+                if is_inline_el {
+                    collect_visible_text(child, &mut cur_text, 0);
+                }
+
+                if is_inline_el && !had_separator_since_prev {
+                    if let Some(prev_text) = prev_inline_text.as_deref() {
+                        let prev_trimmed = prev_text.trim();
+                        let cur_trimmed = cur_text.trim();
+                        let use_dot = !prev_trimmed.is_empty()
+                            && !cur_trimmed.is_empty()
+                            && !prev_trimmed
+                                .chars()
+                                .last()
+                                .is_some_and(is_separator_punctuation)
+                            && !cur_trimmed
+                                .chars()
+                                .next()
+                                .is_some_and(is_separator_punctuation);
+                        if use_dot {
+                            out.push_str(" · ");
+                        } else {
+                            out.push(' ');
+                        }
+                    }
+                }
+
+                serialize_node(child, ctx, in_pre_wrap, in_pre_or_code, depth + 1, out);
+
+                if is_inline_el {
+                    prev_inline_text = Some(cur_text);
+                    had_separator_since_prev = false;
+                } else {
+                    prev_inline_text = None;
+                    had_separator_since_prev = false;
+                }
+            }
+            _ => {
+                serialize_node(child, ctx, in_pre_wrap, in_pre_or_code, depth + 1, out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_pre_wrap_paragraphs_from_style_rule_and_inline_style() {
+        let html = r#"<!doctype html><html><head><style>.post-body { white-space: pre-wrap; }</style></head>
+<body>
+<article>
+  <div class="post-body">First paragraph line 1
+line 2
+
+Second paragraph here.</div>
+  <p style="white-space: pre-line">Alpha
+Beta
+
+Gamma</p>
+  <pre>keep
+raw</pre>
+</article>
+</body></html>"#;
+
+        let out = normalize_layout_html(html);
+        assert!(
+            out.contains("<p>First paragraph line 1<br>line 2</p><p>Second paragraph here.</p>"),
+            "pre-wrap div not converted to paragraphs: {out}"
+        );
+        assert!(
+            out.contains("Alpha<br>Beta<br><br>Gamma"),
+            "pre-line p not converted to br: {out}"
+        );
+        assert!(
+            out.contains("<pre>keep\nraw</pre>"),
+            "pre block should remain untouched: {out}"
+        );
+    }
+
+    #[test]
+    fn inserts_separators_between_adjacent_inline_elements_in_flex_and_grid() {
+        let html = r#"<!doctype html><html><head><style>.tags { display: flex; gap: 8px; }</style></head>
+<body>
+<div class="tags"><a href="/t/rust">Rust</a><a href="/t/web">Web</a><time>2h ago</time></div>
+<div style="display: inline-grid; gap: 4px"><span>Author</span><span>Editor</span></div>
+<div class="tags"><span>Already</span> <span>Spaced</span></div>
+</body></html>"#;
+
+        let out = normalize_layout_html(html);
+        assert!(
+            out.contains(
+                r#"<a href="/t/rust">Rust</a> · <a href="/t/web">Web</a> · <time>2h ago</time>"#
+            ),
+            "flex tags should be separated: {out}"
+        );
+        assert!(
+            out.contains("<span>Author</span> · <span>Editor</span>"),
+            "inline-grid spans should be separated: {out}"
+        );
+        assert!(
+            out.contains("<span>Already</span> <span>Spaced</span>"),
+            "already spaced spans should not get duplicate separator: {out}"
+        );
+    }
+
+    #[test]
+    fn strips_nav_and_dismissible_promo_aside_while_keeping_editorial_aside() {
+        let html = r#"<!doctype html><html><body>
+<nav><a href="/">Home</a><a href="/about">About</a></nav>
+<aside class="promo-bar"><p>Install our mobile app!</p><button aria-label="Close">×</button></aside>
+<main>
+  <article>
+    <p>Main story content.</p>
+    <aside class="callout"><p>Editor note: important context.</p></aside>
+  </article>
+</main>
+</body></html>"#;
+
+        let out = normalize_layout_html(html);
+        assert!(!out.contains("<nav"), "nav should be removed: {out}");
+        assert!(
+            !out.contains("Install our mobile app"),
+            "promo aside should be removed: {out}"
+        );
+        assert!(
+            out.contains("Editor note: important context."),
+            "editorial aside should be preserved: {out}"
+        );
+    }
+}

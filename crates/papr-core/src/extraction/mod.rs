@@ -19,6 +19,7 @@
 
 pub mod academic;
 pub mod discussions;
+pub mod layout;
 pub mod metadata;
 pub mod site_rules;
 pub mod streaming_ssr;
@@ -85,13 +86,15 @@ pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArtic
         }
     }
 
-    // 4. Preserve academic math formulas and capture footnotes before
-    //    site-specific rules or `dom_smoothie` run.
+    // 4. Preserve academic math formulas, capture footnotes, and normalize
+    //    CSS-driven layout semantics (pre-wrap breaks, flex/grid inline spacing,
+    //    nav/promo noise) before site-specific rules or `dom_smoothie` run.
     let footnotes = academic::extract_footnotes(&reconstructed);
     let math_normalized = academic::normalize_math_html(&reconstructed);
+    let layout_normalized = layout::normalize_layout_html(&math_normalized);
 
     // 4a. Try built-in site-specific extraction & denoising rules first.
-    if let Some(site_html) = site_rules::try_extract_with_site_rule(&math_normalized, url) {
+    if let Some(site_html) = site_rules::try_extract_with_site_rule(&layout_normalized, url) {
         let with_footnotes = academic::reattach_missing_footnotes(&site_html, &footnotes);
         let sanitized = sanitize::sanitize(&with_footnotes, Some(url));
         if sanitize::html_to_text(&sanitized).chars().count() >= MIN_NATIVE_TEXT_CHARS {
@@ -103,7 +106,7 @@ pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArtic
         }
     }
 
-    let mut readability = Readability::new(math_normalized.as_str(), Some(url), None)
+    let mut readability = Readability::new(layout_normalized.as_str(), Some(url), None)
         .map_err(|e| AppError::other(format!("readability init: {e}")))?;
     let article = readability
         .parse()
@@ -501,5 +504,59 @@ mod tests {
         assert!(extracted
             .html
             .contains("seamlessly fall back to dom_smoothie Readability"));
+    }
+
+    #[test]
+    fn extract_article_native_preserves_pre_wrap_flex_spacing_avatars_and_strips_promo() {
+        let html = r#"<!doctype html>
+<html><head>
+  <title>Community Digest | Example</title>
+  <meta property="og:site_name" content="Example">
+  <style>
+    .body-text { white-space: pre-wrap; }
+    .meta-row { display: flex; gap: 8px; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">Home</a><a href="/topics">Topics</a></nav>
+  <aside class="top-promo"><p>Download desktop companion</p><button aria-label="Close">×</button></aside>
+  <main>
+    <article>
+      <div class="meta-row"><img src="https://example.com/avatar.png" style="width:42px;height:42px;border-radius:50%"><a href="https://example.com/u/alice">Alice</a><time>2 hours ago</time><span>Systems</span></div>
+      <section class="body-text">First paragraph explaining how deterministic layout preprocessing keeps multi-paragraph posts readable even after CSS rules are removed during extraction.
+
+Second paragraph verifying that blank lines become clean paragraph boundaries rather than collapsing into an unreadable wall of text.</section>
+    </article>
+  </main>
+</body></html>"#;
+
+        let extracted = extract_article_native(html, "https://example.com/post/42").unwrap();
+        assert_eq!(
+            extracted.metadata.title.as_deref(),
+            Some("Community Digest")
+        );
+        assert!(
+            !extracted.html.contains("Download desktop companion"),
+            "promo aside leaked: {}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains(r#"width="42""#) && extracted.html.contains(r#"height="42""#),
+            "avatar dimensions lost: {}",
+            extracted.html
+        );
+        assert!(
+            extracted
+                .html
+                .contains("Alice</a> · <time>2 hours ago</time> · <span>Systems</span>"),
+            "flex inline elements glued together: {}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains("<p>First paragraph")
+                && extracted.html.contains("<p>Second paragraph"),
+            "pre-wrap paragraphs collapsed: {}",
+            extracted.html
+        );
     }
 }

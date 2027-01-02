@@ -66,6 +66,7 @@ import { resolveRowTranslation } from "../lib/rowTranslation";
 import { isSafeWebUrl } from "../lib/safeUrl";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { isEditableTarget, matchesShortcut } from "../lib/shortcuts";
+import { normalizeTitle } from "../lib/titleNormalize";
 import {
   computeGalleryColumns,
   resolveEffectiveViewMode,
@@ -3247,7 +3248,7 @@ function HoverPreview({
       onMouseLeave={onMouseLeave}
     >
       <div className="hp-feed">{feedTitle}</div>
-      <div className="hp-title">{article.title}</div>
+      <div className="hp-title">{normalizeTitle(article.title)}</div>
       {article.snippet && <div className="hp-body">{article.snippet}</div>}
       <div className="hp-meta">
         {[article.author, relTime(article.publishedAt)]
@@ -3695,7 +3696,11 @@ const ArticleListRow = memo(function ArticleListRow({
           <h3
             className="art-title"
             lang={rt.titleLang}
-            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+            title={
+              rt.hasTranslation && !rt.originalTitle
+                ? normalizeTitle(a.title)
+                : undefined
+            }
           >
             {rt.title}
           </h3>
@@ -3824,7 +3829,11 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
           <h3
             className="art-gallery-title"
             lang={rt.titleLang}
-            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+            title={
+              rt.hasTranslation && !rt.originalTitle
+                ? normalizeTitle(a.title)
+                : undefined
+            }
           >
             {rt.title}
           </h3>

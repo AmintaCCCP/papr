@@ -630,7 +630,9 @@ fn base_builder() -> Builder<'static> {
         // relative-URL rewriting and scheme filtering as every other URL here,
         // which strips `javascript:` and friends. `autoplay` is deliberately
         // not whitelisted — feed-embedded video must be user-initiated.
-        .add_tags(["video", "source"])
+        // Allow `<section>` (matching `AI_MERGED_BUILDER` / `TRANSCRIPT_BUILDER`)
+        // so structured article/card sections keep their semantic boundaries.
+        .add_tags(["section", "video", "source"])
         .add_tag_attributes(
             "video",
             [
@@ -1126,16 +1128,54 @@ fn contains_img_tag(html: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"<img") || w.eq_ignore_ascii_case(b"<ima"))
 }
 
-/// Promote a lazy-loaded image's real URL into `src` so it survives `sanitize`.
+/// Extract a positive pixel dimension (rounded to integer pixels) for a given
+/// CSS property (`width` or `height`) from an inline `style` attribute value.
+pub(crate) fn parse_inline_style_px(style: &str, property: &str) -> Option<u32> {
+    let mut matched: Option<u32> = None;
+    for decl in style.split(';') {
+        let Some((name, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(property) {
+            continue;
+        }
+        let val = raw_val.trim();
+        let val = val
+            .strip_suffix("!important")
+            .or_else(|| {
+                let lower = val.to_ascii_lowercase();
+                lower
+                    .ends_with("!important")
+                    .then(|| &val[..val.len() - "!important".len()])
+            })
+            .unwrap_or(val)
+            .trim();
+        let Some(num_str) = val
+            .strip_suffix("px")
+            .or_else(|| val.strip_suffix("PX"))
+            .or_else(|| val.strip_suffix("Px"))
+            .or_else(|| val.strip_suffix("pX"))
+        else {
+            continue;
+        };
+        if let Ok(n) = num_str.trim().parse::<f64>() {
+            if n.is_finite() && (1.0..=100_000.0).contains(&n) {
+                matched = Some(n.round() as u32);
+            }
+        }
+    }
+    matched
+}
+
+/// Promote a lazy-loaded image's real URL into `src` and inline `style` pixel
+/// `width`/`height` into HTML attributes so both survive `sanitize`.
 /// Lazy-loading feeds ship `<img src="" data-src="https://…">` (or a tiny
 /// `data:` placeholder in `src`, or only a `srcset`); ammonia's default img
-/// whitelist keeps `src` but drops `data-*`/`srcset`, which would leave an
-/// `<img>` with nothing to load. Filling `src` here lets the recovered URL flow
-/// through the rest of the pipeline unchanged — relative-URL rewriting, the
-/// forced `no-referrer` policy, the webview load, and the `fetch_image` Referer
-/// fallback that handles hosts like `cdnfile.sspai.com`. Runs before `clean`,
-/// so ammonia still has the final say on safety; a rewrite failure falls back
-/// to the original HTML.
+/// whitelist keeps `src` (and `width`/`height`) but drops `data-*`/`srcset`/
+/// `style`. Filling `src` and explicit pixel dimensions here lets them flow
+/// through the rest of the pipeline unchanged. Runs before `clean`, so ammonia
+/// still has the final say on safety; a rewrite failure falls back to the
+/// original HTML.
 fn promote_lazy_images(html: &str) -> Cow<'_, str> {
     if !contains_img_tag(html) {
         return Cow::Borrowed(html);
@@ -1168,6 +1208,19 @@ fn promote_lazy_images(html: &str) -> Cow<'_, str> {
                 let url = url.trim();
                 if !url.is_empty() {
                     let _ = el.set_attribute("src", url);
+                }
+            }
+        }
+        if let Some(style) = el.get_attribute("style") {
+            for prop in ["width", "height"] {
+                let missing = el
+                    .get_attribute(prop)
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true);
+                if missing {
+                    if let Some(px) = parse_inline_style_px(&style, prop) {
+                        let _ = el.set_attribute(prop, &px.to_string());
+                    }
                 }
             }
         }
@@ -1340,6 +1393,340 @@ pub fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+/// Unwrap double-escaped CDATA wrappers (`<![CDATA[...]]>` or
+/// `&lt;![CDATA[...]]&gt;`) that survive a single XML decode pass.
+/// Supports leading/trailing whitespace, nested wrappers, and adjacent
+/// CDATA segments. Returns `Cow::Borrowed` with zero allocation when no
+/// CDATA marker is present.
+pub fn unwrap_escaped_cdata(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("CDATA[") {
+        return Cow::Borrowed(raw);
+    }
+
+    fn strip_one_pass(input: &str) -> Option<String> {
+        let mut out = String::with_capacity(input.len());
+        let mut changed = false;
+        let mut pos = 0usize;
+        let bytes = input.as_bytes();
+
+        while pos < bytes.len() {
+            let rest = &input[pos..];
+            if let Some(after_open) = rest.strip_prefix("<![CDATA[") {
+                if let Some(close_rel) = after_open.find("]]>") {
+                    out.push_str(&after_open[..close_rel]);
+                    pos += "<![CDATA[".len() + close_rel + "]]>".len();
+                    changed = true;
+                    continue;
+                }
+            } else if rest.len() >= 12
+                && rest.as_bytes()[..4].eq_ignore_ascii_case(b"&lt;")
+                && rest[4..].starts_with("![CDATA[")
+            {
+                let after_open = &rest[12..];
+                if let Some(close_rel) = find_escaped_cdata_end(after_open) {
+                    out.push_str(&after_open[..close_rel]);
+                    pos += 12 + close_rel + 6;
+                    changed = true;
+                    continue;
+                }
+            }
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+
+        changed.then_some(out)
+    }
+
+    fn find_escaped_cdata_end(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i + 6 <= bytes.len() {
+            if bytes[i] == b']'
+                && bytes[i + 1] == b']'
+                && bytes[i + 2..i + 6].eq_ignore_ascii_case(b"&gt;")
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let mut current: Option<String> = None;
+    for _ in 0..5 {
+        let src = current.as_deref().unwrap_or(raw);
+        let Some(next) = strip_one_pass(src) else {
+            break;
+        };
+        current = Some(next);
+    }
+
+    match current {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(raw),
+    }
+}
+
+/// Known HTML block/break tags whose removal inside a title should leave a
+/// space boundary so adjacent words do not merge.
+const TITLE_HTML_BLOCK_TAGS: &[&str] = &[
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+/// Known HTML inline tags stripped from titles without inserting spaces.
+const TITLE_HTML_INLINE_TAGS: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "font", "i", "img",
+    "ins", "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike",
+    "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
+];
+
+/// Strip recognized HTML tags and comments from a title while preserving plain
+/// text comparisons and generic syntax such as `a < b` and `Vec<T>`.
+fn strip_known_html_tags(input: &str) -> String {
+    if !input.contains('<') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Strip HTML comments `<!-- ... -->`.
+        if input[i..].starts_with("<!--") {
+            if let Some(end_rel) = input[i + 4..].find("-->") {
+                i += 4 + end_rel + 3;
+                continue;
+            }
+        }
+
+        let mut j = i + 1;
+        let is_closing = j < len && bytes[j] == b'/';
+        if is_closing {
+            j += 1;
+        }
+        let name_start = j;
+        while j < len && (bytes[j].is_ascii_alphanumeric()) {
+            j += 1;
+        }
+        let tag_name = &input[name_start..j];
+        if tag_name.is_empty() || !tag_name.as_bytes()[0].is_ascii_alphabetic() {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        // Must be followed by `>`, `/`, or ASCII whitespace to be an HTML tag.
+        if j >= len || !matches!(bytes[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        // Find the closing `>`, respecting quoted attribute values.
+        let mut k = j;
+        let mut quote: Option<u8> = None;
+        let mut found_close = false;
+        while k < len {
+            let b = bytes[k];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                found_close = true;
+                break;
+            }
+            k += 1;
+        }
+        if !found_close {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        let lower = tag_name.to_ascii_lowercase();
+        let is_block = TITLE_HTML_BLOCK_TAGS.contains(&lower.as_str());
+        let is_inline = !is_block && TITLE_HTML_INLINE_TAGS.contains(&lower.as_str());
+        if !is_block && !is_inline {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        // Protect single-letter uppercase generics immediately preceded by an
+        // identifier character, e.g. `Vec<B>` or `Result<S>`, when there are no
+        // attributes and it is not a closing tag.
+        let attrs_part = input[j..k].trim();
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !is_closing
+            && tag_name.len() == 1
+            && tag_name.as_bytes()[0].is_ascii_uppercase()
+            && attrs_part.is_empty()
+            && prev_is_ident
+        {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        if is_block {
+            out.push(' ');
+        }
+        i = k + 1;
+    }
+
+    out
+}
+
+/// Decode HTML/XML entities (named, decimal, hex), running up to two passes to
+/// handle double-encoded entities such as `&amp;quot;` and `&amp;amp;`.
+fn decode_title_entities(input: &str) -> String {
+    fn decode_named_extra(token: &str) -> Option<&'static str> {
+        match token.to_ascii_lowercase().as_str() {
+            "amp" => Some("&"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "quot" => Some("\""),
+            "apos" => Some("'"),
+            "nbsp" | "ensp" | "emsp" | "thinsp" => Some(" "),
+            "mdash" => Some("—"),
+            "ndash" => Some("–"),
+            "hellip" => Some("…"),
+            "lsquo" => Some("‘"),
+            "rsquo" => Some("’"),
+            "ldquo" => Some("“"),
+            "rdquo" => Some("”"),
+            "middot" => Some("·"),
+            "bull" => Some("•"),
+            "laquo" => Some("«"),
+            "raquo" => Some("»"),
+            "copy" => Some("©"),
+            "reg" => Some("®"),
+            "trade" => Some("™"),
+            "times" => Some("×"),
+            "divide" => Some("÷"),
+            _ => None,
+        }
+    }
+
+    fn decode_once(s: &str) -> String {
+        if !s.contains('&') {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(amp_idx) = rest.find('&') {
+            out.push_str(&rest[..amp_idx]);
+            let after_amp = &rest[amp_idx + 1..];
+            let Some(semi_idx) = after_amp.find(';') else {
+                out.push('&');
+                rest = after_amp;
+                continue;
+            };
+            let token = &after_amp[..semi_idx];
+            if token.is_empty() || token.len() > 16 || token.contains(char::is_whitespace) {
+                out.push('&');
+                rest = after_amp;
+                continue;
+            }
+            let decoded = if let Some(num) = token.strip_prefix('#') {
+                let code =
+                    if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num.parse::<u32>().ok()
+                    };
+                code.and_then(char::from_u32).map(|c| c.to_string())
+            } else {
+                decode_named_extra(token).map(str::to_string)
+            };
+
+            if let Some(d) = decoded {
+                out.push_str(&d);
+                rest = &after_amp[semi_idx + 1..];
+            } else {
+                out.push('&');
+                rest = after_amp;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    let first = decode_once(input);
+    if first.contains('&') {
+        let second = decode_once(&first);
+        if second != first {
+            return second;
+        }
+    }
+    first
+}
+
+/// Normalize an article or feed title:
+/// 1. Unwrap double-escaped CDATA wrappers (`<![CDATA[...]]>` / `&lt;![CDATA[...]]&gt;`).
+/// 2. Strip HTML tags and comments while preserving legitimate math/generics
+///    (`a < b`, `Vec<T>`).
+/// 3. Decode HTML entities (including double-encoded entities like `&amp;quot;`,
+///    `&amp;amp;`, `&#39;`, `&nbsp;`).
+/// 4. Collapse newlines (`\r\n`, `\n`), tabs, non-breaking/full-width spaces,
+///    and consecutive whitespace into a single ASCII space and trim.
+pub fn normalize_title(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let unwrapped = unwrap_escaped_cdata(raw);
+    let stripped = strip_known_html_tags(&unwrapped);
+    let decoded = decode_title_entities(&stripped);
+    let unwrapped_after = unwrap_escaped_cdata(&decoded);
+    let cleaned = if unwrapped_after.contains('<') && unwrapped_after.contains('>') {
+        strip_known_html_tags(&unwrapped_after)
+    } else {
+        unwrapped_after.into_owned()
+    };
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -2390,5 +2777,67 @@ mod tests {
                 "{name} did not rewrite SVG use href: {out}"
             );
         }
+    }
+
+    #[test]
+    fn unwrap_escaped_cdata_strips_literal_nested_and_entity_escaped_wrappers() {
+        assert_eq!(unwrap_escaped_cdata("Plain text"), "Plain text");
+        assert_eq!(
+            unwrap_escaped_cdata("<![CDATA[Hello World]]>"),
+            "Hello World"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("  <![CDATA[<p>Body</p>]]>  ").trim(),
+            "<p>Body</p>"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("<![CDATA[<![CDATA[Nested Title]]>]]>"),
+            "Nested Title"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("&lt;![CDATA[Double Escaped]]&gt;"),
+            "Double Escaped"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("<![CDATA[Part 1 ]]><![CDATA[Part 2]]>"),
+            "Part 1 Part 2"
+        );
+    }
+
+    #[test]
+    fn normalize_title_cleans_cdata_html_entities_and_whitespace_while_keeping_generics() {
+        assert_eq!(
+            normalize_title("  <![CDATA[<b>Release</b> &amp;quot;2.0&amp;quot;]]>  "),
+            "Release \"2.0\""
+        );
+        assert_eq!(
+            normalize_title("Line 1\r\n\tLine 2\u{00a0}\u{3000}Line 3"),
+            "Line 1 Line 2 Line 3"
+        );
+        assert_eq!(
+            normalize_title("<code>Vec&lt;T&gt;</code> &amp;amp; a &lt; b &#39;ok&#39;&nbsp;!"),
+            "Vec<T> & a < b 'ok' !"
+        );
+        assert_eq!(
+            normalize_title("Why a < b && Vec<T> and Box<B> matter"),
+            "Why a < b && Vec<T> and Box<B> matter"
+        );
+        assert_eq!(
+            normalize_title("Hello<br/>World <span>inline</span> un<b>der</b>line"),
+            "Hello World inline underline"
+        );
+    }
+
+    #[test]
+    fn sanitize_promotes_inline_style_img_dimensions_and_keeps_section() {
+        let html = r#"<section><img src="https://example.com/avatar.png" style="width:42px;height:42px;border-radius:50%"><p>Bio</p></section>"#;
+        let out = sanitize(html, None);
+        assert!(out.contains("<section>"), "section stripped: {out}");
+        assert!(out.contains(r#"width="42""#), "width not promoted: {out}");
+        assert!(out.contains(r#"height="42""#), "height not promoted: {out}");
+        assert!(
+            !out.contains("style="),
+            "inline style should be stripped: {out}"
+        );
     }
 }

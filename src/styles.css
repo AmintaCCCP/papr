@@ -2538,6 +2538,12 @@ button.art:focus-visible {
 .article-body p {
   margin: 0 0 var(--reader-paragraph-gap, 1.05em);
 }
+.article-body article + article,
+.article-body section + section {
+  margin-top: 1.5em;
+  padding-top: 1.25em;
+  border-top: 1px solid var(--hair);
+}
 .article-body h1 {
   font-size: 1.55em;
   font-weight: 650;
@@ -6661,9 +6667,18 @@ svg.spinning,
   width: auto;
   height: auto;
   max-width: 100%;
+  max-height: 3em;
   margin: 0 0.16em;
   border-radius: var(--radius-sm);
   cursor: default;
+}
+.article-body img[data-papr-img-kind="inline"][width] {
+  width: revert;
+  max-height: none;
+}
+.article-body img[data-papr-img-kind="inline"][height] {
+  height: revert;
+  max-height: none;
 }
 .article-body img[data-papr-img-kind="small"] {
   width: auto;

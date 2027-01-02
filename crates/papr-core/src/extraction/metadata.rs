@@ -374,7 +374,8 @@ fn resolve_image_url(
 /// ` : Site`) ONLY when that segment matches one of the verified site signals
 /// (`og:site_name`, JSON-LD `publisher`, or the URL's host/domain).
 pub fn clean_title(raw_title: &str, site_names: &[&str], url: &str) -> String {
-    let title = raw_title.trim();
+    let normalized = crate::sanitize::normalize_title(raw_title);
+    let title = normalized.as_str();
     if title.is_empty() {
         return String::new();
     }
@@ -557,6 +558,18 @@ mod tests {
                 "https://acme.test/compilers"
             ),
             "Part 1 - Introduction to Compilers"
+        );
+    }
+
+    #[test]
+    fn clean_title_normalizes_cdata_html_entities_and_newlines() {
+        assert_eq!(
+            clean_title(
+                "<![CDATA[<b>Deep\n  Dive</b> &amp;quot;Vec<T>&amp;quot; | Example Site]]>",
+                &["Example Site"],
+                "https://example.com/post"
+            ),
+            "Deep Dive \"Vec<T>\""
         );
     }
 }

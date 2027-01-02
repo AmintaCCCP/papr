@@ -155,4 +155,19 @@ describe("classifyBodyImage", () => {
     large.setAttribute("height", "800");
     expect(classifyBodyImage(large)).toBe("large");
   });
+
+  it("classifies high-resolution avatars with small HTML width/height attributes as inline", () => {
+    const avatar = document.createElement("img");
+    avatar.setAttribute("width", "42");
+    avatar.setAttribute("height", "42");
+    Object.defineProperty(avatar, "naturalWidth", { value: 460 });
+    Object.defineProperty(avatar, "naturalHeight", { value: 460 });
+    expect(classifyBodyImage(avatar)).toBe("inline");
+
+    const tinyWidth = document.createElement("img");
+    tinyWidth.setAttribute("width", "32");
+    Object.defineProperty(tinyWidth, "naturalWidth", { value: 512 });
+    Object.defineProperty(tinyWidth, "naturalHeight", { value: 512 });
+    expect(classifyBodyImage(tinyWidth)).toBe("inline");
+  });
 });
