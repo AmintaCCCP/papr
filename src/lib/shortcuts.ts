@@ -25,6 +25,7 @@ export type ShortcutId =
   | "ai-summary"
   | "mark-all-read"
   | "focus-reading"
+  | "find-in-article"
   | "hide-read"
   | "toggle-theme"
   | "triage-filter"
@@ -363,11 +364,22 @@ export const SHORTCUTS: readonly ShortcutEntry[] = SHORTCUT_GROUPS.flatMap(
   (group) => group.items,
 );
 
+const EXTRA_SHORTCUTS: readonly ShortcutEntry[] = [
+  {
+    id: "find-in-article",
+    category: "view",
+    labelKey: "reader.findInArticle",
+    keys: ["Mod", "F"],
+    customizable: false,
+    isCharacterShortcut: false,
+    code: "KeyF",
+  },
+];
+
 export const SHORTCUT_BY_ID: Readonly<Record<ShortcutId, ShortcutEntry>> =
-  Object.fromEntries(SHORTCUTS.map((entry) => [entry.id, entry])) as Record<
-    ShortcutId,
-    ShortcutEntry
-  >;
+  Object.fromEntries(
+    [...SHORTCUTS, ...EXTRA_SHORTCUTS].map((entry) => [entry.id, entry]),
+  ) as Record<ShortcutId, ShortcutEntry>;
 
 const MODIFIER_TOKENS = new Set<string>(["Mod", "Alt", "Shift"]);
 

@@ -288,6 +288,7 @@ mod tests {
             triage: None,
             duration_secs: None,
             comments_url: None,
+            reading_time_mins: None,
         }
     }
 
@@ -391,6 +392,7 @@ mod tests {
             triage: None,
             duration_secs: None,
             comments_url: None,
+            reading_time_mins: None,
         };
 
         let xml = render_rss2(&meta, &[empty_article]);

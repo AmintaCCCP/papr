@@ -53,6 +53,14 @@ import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import { hasActiveOverlay } from "../lib/overlay";
 import { isMac, modCombo } from "../lib/platform";
+import {
+  countReadingTimeBuckets,
+  filterArticlesByReadingTime,
+  READING_TIME_BUCKETS,
+  type ReadingTimeBucket,
+  shouldShowArticleReadingTime,
+} from "../lib/readingTimeFilter";
+import { getReadingTimeCopy } from "../lib/readingTimeI18n";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { isSafeWebUrl } from "../lib/safeUrl";
 import { dispatchOpenSettings } from "../lib/settingsNav";
@@ -62,6 +70,7 @@ import {
   resolveEffectiveViewMode,
 } from "../lib/viewMode";
 import "./ArticleGallery.css";
+import "./ReadingTimeFilter.css";
 import { clampToViewport } from "../lib/viewport";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
@@ -405,7 +414,13 @@ function ArticleList({ onToast }: Props) {
       importanceOrder.key ===
         currentListKey(query, unreadOnly, sortOldest, triageFilter),
   );
-  const items: ArticleSummary[] = useMemo(() => {
+  const [readingTimeBucket, setReadingTimeBucket] =
+    useState<ReadingTimeBucket>("all");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset local reading-time filter when switching list scope
+  useEffect(() => {
+    setReadingTimeBucket("all");
+  }, [query.kind, "value" in query ? query.value : undefined]);
+  const allLoadedItems: ArticleSummary[] = useMemo(() => {
     // Offset paging can return a row the cache already holds when a
     // background refresh is parked and a later page is read against the live
     // database (see dedupeById) — the view must show each article once, and
@@ -416,6 +431,15 @@ function ArticleList({ onToast }: Props) {
     }
     return flat;
   }, [browse.data, importanceOrder, isImportanceReordered]);
+  const readingTimeCounts = useMemo(
+    () => countReadingTimeBuckets(allLoadedItems),
+    [allLoadedItems],
+  );
+  const items: ArticleSummary[] = useMemo(
+    () => filterArticlesByReadingTime(allLoadedItems, readingTimeBucket),
+    [allLoadedItems, readingTimeBucket],
+  );
+  const readingTimeCopy = getReadingTimeCopy(i18n.language);
   // Global row offset of `items[0]` — the param of the earliest loaded page
   // (which can sit below the anchor once the user pages upward). Global index
   // of `items[k]` is `baseOffset + k`, the bridge between the virtual list's
@@ -2376,6 +2400,38 @@ function ArticleList({ onToast }: Props) {
           )}
       </div>
 
+      {!timelineMode && !topicDetailMode && (
+        <section
+          className="reading-time-strip"
+          aria-label={readingTimeCopy.stripAriaLabel}
+          data-testid="reading-time-filter-strip"
+        >
+          {READING_TIME_BUCKETS.map((bucket) => {
+            const active = readingTimeBucket === bucket;
+            const bucketCount = readingTimeCounts[bucket];
+            return (
+              <button
+                key={bucket}
+                type="button"
+                className={`reading-time-pill${active ? " is-active" : ""}`}
+                aria-pressed={active}
+                data-reading-time-bucket={bucket}
+                onClick={() =>
+                  setReadingTimeBucket((prev) =>
+                    prev === bucket && bucket !== "all" ? "all" : bucket,
+                  )
+                }
+              >
+                <span>{readingTimeCopy.buckets[bucket]}</span>
+                {bucket !== "all" && bucketCount > 0 && (
+                  <span className="reading-time-pill-count">{bucketCount}</span>
+                )}
+              </button>
+            );
+          })}
+        </section>
+      )}
+
       {/* Unified sleek status strip below the 48px topbar so transient banners
           never inflate the topbar height or stack into heavy multi-row chrome. */}
       <div className="list-status-strip">
@@ -3387,8 +3443,11 @@ const ArticleListRow = memo(function ArticleListRow({
   onHover: (article: ArticleSummary, e: React.MouseEvent) => void;
   onLeaveHover: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
+  const readingTimeLabel = shouldShowArticleReadingTime(a)
+    ? getReadingTimeCopy(i18n.language).approxMinutes(a.readingTimeMins!)
+    : null;
   const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
   const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
   const rt = resolveRowTranslation(
@@ -3459,6 +3518,12 @@ const ArticleListRow = memo(function ArticleListRow({
         )}
         <span className="art-sep">·</span>
         <span className="art-time">{relTime(a.publishedAt)}</span>
+        {readingTimeLabel && (
+          <>
+            <span className="art-sep">·</span>
+            <span className="art-read-time">{readingTimeLabel}</span>
+          </>
+        )}
         {(rt.isTranslating || rt.error) && (
           // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
           // biome-ignore lint/a11y/useAriaPropsSupportedByRole: pre-existing accessibility pattern preserved during Biome adoption
@@ -3542,8 +3607,11 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
   onHover: (a: ArticleSummary, e: React.MouseEvent) => void;
   onLeaveHover: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
+  const readingTimeLabel = shouldShowArticleReadingTime(a)
+    ? getReadingTimeCopy(i18n.language).approxMinutes(a.readingTimeMins!)
+    : null;
   const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
   const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
   const rt = resolveRowTranslation(
@@ -3657,6 +3725,14 @@ export const ArticleGalleryCard = memo(function ArticleGalleryCard({
               </span>
             )}
             <span className="art-gallery-time">{relTime(a.publishedAt)}</span>
+            {readingTimeLabel && (
+              <>
+                <span className="art-sep">·</span>
+                <span className="art-gallery-read-time">
+                  {readingTimeLabel}
+                </span>
+              </>
+            )}
           </span>
         </div>
       </div>

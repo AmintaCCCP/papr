@@ -1528,6 +1528,13 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         M::up("ALTER TABLE feeds ADD COLUMN http_fetch_options TEXT;"),
         // v56: native RSS `<comments>` / Atom `<link rel="replies">` discussion URL.
         M::up("ALTER TABLE articles ADD COLUMN comments_url TEXT;"),
+        // v57: persist estimated reading time in minutes on `articles` with a
+        // composite index for fast `minutes:` smart-view filtering.
+        M::up(
+            "ALTER TABLE articles ADD COLUMN reading_time_mins INTEGER;
+             CREATE INDEX idx_articles_reading_time
+                 ON articles(reading_time_mins, published_at DESC);",
+        ),
     ])
 });
 
@@ -1598,6 +1605,86 @@ fn register_functions(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
+fn is_cjk_reading_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+    )
+}
+
+/// Estimate reading time in minutes for plain article text.
+///
+/// Mixed-script model aligned with the desktop reader: CJK characters are
+/// counted at ~480 chars/min and non-CJK whitespace-delimited words at
+/// ~220 words/min, summed and rounded with a 1-minute floor. Empty/whitespace
+/// input returns `None`.
+pub fn estimate_reading_time_mins(text: &str) -> Option<i64> {
+    let mut cjk_chars: usize = 0;
+    let mut latin_words: usize = 0;
+    let mut in_word = false;
+
+    for ch in text.chars() {
+        if is_cjk_reading_char(ch) {
+            cjk_chars += 1;
+            in_word = false;
+        } else if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            latin_words += 1;
+            in_word = true;
+        }
+    }
+
+    if cjk_chars == 0 && latin_words == 0 {
+        return None;
+    }
+
+    let mins = (cjk_chars as f64 / 480.0) + (latin_words as f64 / 220.0);
+    Some((mins.round() as i64).max(1))
+}
+
+/// Lightweight batched backfill for legacy articles where `reading_time_mins`
+/// is NULL and `body_text` is non-empty. Returns the number of rows updated.
+pub fn backfill_reading_time_mins(conn: &Connection, batch_size: usize) -> AppResult<usize> {
+    if batch_size == 0 {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, body_text
+           FROM articles
+          WHERE reading_time_mins IS NULL
+            AND TRIM(COALESCE(body_text, '')) != ''
+          ORDER BY id DESC
+          LIMIT ?1",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(params![batch_size as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut update = tx.prepare("UPDATE articles SET reading_time_mins = ?2 WHERE id = ?1")?;
+        for (id, body_text) in rows {
+            if let Some(mins) = estimate_reading_time_mins(&body_text) {
+                update.execute(params![id, mins])?;
+                updated += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 /// Open the writer connection: run migrations and set the write-side pragmas.
 /// WAL mode is persisted in the database header, so reader connections opened
 /// afterwards inherit it automatically.
@@ -1609,6 +1696,7 @@ pub fn open(path: &Path) -> AppResult<Connection> {
     conn.pragma_update(None, "busy_timeout", 5000)?;
     MIGRATIONS.to_latest(&mut conn)?;
     register_functions(&conn)?;
+    let _ = backfill_reading_time_mins(&conn, 500)?;
     Ok(conn)
 }
 
@@ -4047,6 +4135,7 @@ fn refresh_parser_article_with_status_inner(
         || body_text != effective_body
         || stored_summary != a.summary;
 
+    let reading_time_mins = estimate_reading_time_mins(&effective_body);
     savepoint(conn, "refresh_parser_article", || {
         // `url` follows when the incoming article carries one: an anonymous card
         // row stored without a permalink gains the real explore URL when its
@@ -4065,7 +4154,8 @@ fn refresh_parser_article_with_status_inner(
                     translated_lang = CASE WHEN ?9 THEN NULL ELSE translated_lang END,
                     translated_title = CASE WHEN ?10 THEN NULL ELSE translated_title END,
                     ai_summary = CASE WHEN ?9 THEN NULL ELSE ai_summary END,
-                    raw_body_text = ?11
+                    raw_body_text = ?11,
+                    reading_time_mins = ?12
               WHERE id = ?1",
             params![
                 id,
@@ -4078,7 +4168,8 @@ fn refresh_parser_article_with_status_inner(
                 a.url,
                 body_changed,
                 title_changed,
-                effective_raw_body
+                effective_raw_body,
+                reading_time_mins
             ],
         )?;
         // Enclosures must follow the markup: the xiaohongshu pending-retry path
@@ -5453,13 +5544,14 @@ fn insert_article_row_with_raw_body(
     start_read: bool,
     start_starred: bool,
 ) -> AppResult<Option<i64>> {
+    let reading_time_mins = estimate_reading_time_mins(&a.body_text);
     let n = tx.execute(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
              image_url, published_at, is_read, is_starred, raw_body_text,
              duration_secs, transcript_url, transcript_type, chapters_url, chapters_json,
-             comments_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             comments_url, reading_time_mins)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(feed_id, guid) DO NOTHING",
         params![
             feed_id,
@@ -5480,7 +5572,8 @@ fn insert_article_row_with_raw_body(
             a.transcript_type,
             a.chapters_url,
             a.chapters_json,
-            a.comments_url
+            a.comments_url,
+            reading_time_mins
         ],
     )?;
     if n == 0 {
@@ -5908,7 +6001,8 @@ fn list_articles_impl(
                  JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                  WHERE dm.merged_article_id = a.id),
                 t.status, t.base_score, t.interest_delta, t.final_score,
-                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs, a.comments_url
+                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs, a.comments_url,
+                a.reading_time_mins
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id ",
@@ -5964,6 +6058,7 @@ fn list_articles_impl(
                 triage: triage_meta_from_row(r, 15)?,
                 duration_secs: r.get(22)?,
                 comments_url: r.get(23)?,
+                reading_time_mins: r.get(24)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -6744,7 +6839,7 @@ pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec
                     (SELECT COUNT(*) FROM dedup_merges dm
                      JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                      WHERE dm.merged_article_id = a.id),
-                    a.duration_secs, a.comments_url
+                    a.duration_secs, a.comments_url, a.reading_time_mins
              FROM articles a JOIN feeds f ON f.id = a.feed_id
              WHERE a.id IN ({placeholders})",
             snippet_len = PREVIEW_SNIPPET_CHARS,
@@ -6772,6 +6867,7 @@ pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec
                     triage: None,
                     duration_secs: r.get(15)?,
                     comments_url: r.get(16)?,
+                    reading_time_mins: r.get(17)?,
                 })
             },
         )?;
@@ -7189,6 +7285,8 @@ pub fn set_extracted_html(
     html: &str,
     image_url: Option<&str>,
 ) -> AppResult<()> {
+    let body = crate::sanitize::html_to_text(html);
+    let reading_time_mins = estimate_reading_time_mins(&body);
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "UPDATE articles
@@ -7200,9 +7298,10 @@ pub fn set_extracted_html(
                     WHEN ?3 IS NOT NULL AND (image_url IS NULL OR trim(image_url) = '')
                     THEN ?3
                     ELSE image_url
-                END
+                END,
+                reading_time_mins = COALESCE(?4, reading_time_mins)
          WHERE id = ?1",
-        params![id, html, image_url],
+        params![id, html, image_url, reading_time_mins],
     )?;
     // Block translations were aligned against the previous body; keeping them
     // would interleave stale translations into the newly extracted text.
@@ -7215,7 +7314,6 @@ pub fn set_extracted_html(
         params![id],
         |r| r.get(0),
     )?;
-    let body = crate::sanitize::html_to_text(html);
     sync_article_fts(&tx, id, &title, &body)?;
     tx.commit()?;
     Ok(())
@@ -11682,6 +11780,7 @@ pub fn upsert_local_document_article(
         )
         .optional()?;
 
+    let reading_time_mins = estimate_reading_time_mins(&doc.body_text);
     if let Some((article_id, prev_hash)) = existing {
         if prev_hash.as_deref() == Some(doc.content_hash.as_str()) {
             return Ok((article_id, LocalDocUpsertStatus::Skipped));
@@ -11694,6 +11793,7 @@ pub fn upsert_local_document_article(
                     content_hash = ?5,
                     content_html = ?6,
                     body_text = ?7,
+                    reading_time_mins = ?8,
                     fetched_at = datetime('now')
               WHERE id = ?1",
             params![
@@ -11704,6 +11804,7 @@ pub fn upsert_local_document_article(
                 doc.content_hash,
                 doc.content_html,
                 doc.body_text,
+                reading_time_mins,
             ],
         )?;
         sync_article_fts(conn, article_id, &doc.title, &doc.body_text)?;
@@ -11712,8 +11813,8 @@ pub fn upsert_local_document_article(
 
     conn.execute(
         "INSERT INTO articles
-            (feed_id, guid, url, title, author, content_hash, content_html, body_text, published_at, fetched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))",
+            (feed_id, guid, url, title, author, content_hash, content_html, body_text, reading_time_mins, published_at, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now'))",
         params![
             feed_id,
             doc.guid,
@@ -11723,6 +11824,7 @@ pub fn upsert_local_document_article(
             doc.content_hash,
             doc.content_html,
             doc.body_text,
+            reading_time_mins,
         ],
     )?;
     let article_id = conn.last_insert_rowid();
@@ -11844,6 +11946,7 @@ pub fn upsert_web_clip_article(
             return Ok((article_id, true));
         }
 
+        let reading_time_mins = estimate_reading_time_mins(&clipped.body_text);
         conn.execute(
             "UPDATE articles
                 SET url = ?2,
@@ -11852,6 +11955,7 @@ pub fn upsert_web_clip_article(
                     content_html = ?5,
                     body_text = ?6,
                     image_url = COALESCE(?7, image_url),
+                    reading_time_mins = ?8,
                     read_later = 1,
                     fetched_at = datetime('now')
               WHERE id = ?1",
@@ -11863,16 +11967,18 @@ pub fn upsert_web_clip_article(
                 clipped.content_html,
                 clipped.body_text,
                 clipped.lead_image,
+                reading_time_mins,
             ],
         )?;
         sync_article_fts(conn, article_id, &clipped.title, &clipped.body_text)?;
         return Ok((article_id, true));
     }
 
+    let reading_time_mins = estimate_reading_time_mins(&clipped.body_text);
     conn.execute(
         "INSERT INTO articles
-            (feed_id, guid, url, title, author, content_html, body_text, image_url, read_later, published_at, fetched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, datetime('now'), datetime('now'))",
+            (feed_id, guid, url, title, author, content_html, body_text, image_url, reading_time_mins, read_later, published_at, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, datetime('now'), datetime('now'))",
         params![
             feed_id,
             normalized_url,
@@ -11882,6 +11988,7 @@ pub fn upsert_web_clip_article(
             clipped.content_html,
             clipped.body_text,
             clipped.lead_image,
+            reading_time_mins,
         ],
     )?;
     let article_id = conn.last_insert_rowid();
@@ -12057,11 +12164,12 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
     // 2. The merged article row itself: `url = NULL` (reader-internal digest,
     //    never re-fetched or extracted), `article_kind = 'ai_merged'`.
     let guid = format!("ai-dedup:{}:{}", params.run_id, params.cluster_index);
+    let reading_time_mins = estimate_reading_time_mins(&params.body_text);
     tx.execute(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
-             image_url, published_at, is_read, article_kind)
-         VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 0, 'ai_merged')",
+             image_url, published_at, is_read, article_kind, reading_time_mins)
+         VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 0, 'ai_merged', ?9)",
         params![
             feed_id,
             guid,
@@ -12071,6 +12179,7 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
             params.body_text,
             params.image_url,
             params.published_at,
+            reading_time_mins,
         ],
     )?;
     let merged_id = tx.last_insert_rowid();
@@ -13842,7 +13951,8 @@ const TOPIC_TIMELINE_ROWS_SQL: &str = "WITH topic_candidates(article_id) AS (
                      ELSE COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
                 END,
                 a.duration_secs,
-                a.comments_url
+                a.comments_url,
+                a.reading_time_mins
          FROM topic_candidates c
          JOIN articles a ON a.id = c.article_id
          JOIN feeds f ON f.id = a.feed_id
@@ -13883,6 +13993,7 @@ pub fn topic_timeline_rows(
                 triage: triage_meta_from_row(r, 15)?,
                 duration_secs: r.get(26)?,
                 comments_url: r.get(27)?,
+                reading_time_mins: r.get(28)?,
             };
             Ok((
                 article,
@@ -14396,7 +14507,8 @@ pub fn search_articles_dsl(
                  JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                  WHERE dm.merged_article_id = a.id),
                 t.status, t.base_score, t.interest_delta, t.final_score,
-                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs, a.comments_url
+                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs, a.comments_url,
+                a.reading_time_mins
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
@@ -14429,6 +14541,7 @@ pub fn search_articles_dsl(
             triage: triage_meta_from_row(r, 15)?,
             duration_secs: r.get(22)?,
             comments_url: r.get(23)?,
+            reading_time_mins: r.get(24)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -15890,7 +16003,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -15902,7 +16015,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(56)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(57)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -15914,27 +16027,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 57 {
+            if version == 58 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 57).unwrap();
+                conn.pragma_update(None, "user_version", 58).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 57 {
+            if version == 58 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    57
+                    58
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    56
+                    57
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -27516,5 +27629,88 @@ mod tests {
             summaries[1].comments_url.as_deref(),
             Some("https://news.ycombinator.com/item?id=1002")
         );
+    }
+
+    #[test]
+    fn estimate_reading_time_mins_handles_mixed_cjk_latin_and_empty() {
+        assert_eq!(estimate_reading_time_mins(""), None);
+        assert_eq!(estimate_reading_time_mins("   \n\t  "), None);
+        // Short text floors at 1 minute.
+        assert_eq!(estimate_reading_time_mins("Hello world"), Some(1));
+        assert_eq!(estimate_reading_time_mins("短文测试"), Some(1));
+        // 480 * 3 = 1440 CJK chars => 3 min
+        let cjk_3m: String = "字".repeat(1440);
+        assert_eq!(estimate_reading_time_mins(&cjk_3m), Some(3));
+        // 220 * 5 = 1100 English words => 5 min
+        let en_5m = vec!["word"; 1100].join(" ");
+        assert_eq!(estimate_reading_time_mins(&en_5m), Some(5));
+        // Mixed: 960 CJK (2m) + 440 English words (2m) => 4 min
+        let mixed = format!("{} {}", "文".repeat(960), vec!["alpha"; 440].join(" "));
+        assert_eq!(estimate_reading_time_mins(&mixed), Some(4));
+    }
+
+    #[test]
+    fn migration_v57_backfills_reading_time_and_updates_on_extraction() {
+        let path = std::env::temp_dir().join(format!(
+            "papr-v57-reading-time-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut conn = Connection::open(&path).unwrap();
+        MIGRATIONS.to_version(&mut conn, 56).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(id, feed_url, title) VALUES (1, 'https://example.com/rss', 'Blog')",
+            [],
+        )
+        .unwrap();
+        let legacy_body = "阅".repeat(1920); // 4 minutes
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text) VALUES (1, 'legacy-1', 'Legacy', ?1)",
+            params![legacy_body],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text) VALUES (1, 'empty-1', 'Empty', '')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Opening upgrades to v57 and runs lightweight backfill.
+        let conn = open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 57);
+
+        let summaries =
+            list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).unwrap();
+        let legacy = summaries.iter().find(|s| s.title == "Legacy").unwrap();
+        assert_eq!(legacy.reading_time_mins, Some(4));
+        let empty = summaries.iter().find(|s| s.title == "Empty").unwrap();
+        assert_eq!(empty.reading_time_mins, None);
+
+        // Extracting full text recomputes reading_time_mins from the full body.
+        let long_html = format!("<p>{}</p>", vec!["architecture"; 3520].join(" ")); // 16 min
+        set_extracted_html(&conn, legacy.id, &long_html, None).unwrap();
+        let updated = article_summaries_by_ids(&conn, &[legacy.id]).unwrap();
+        assert_eq!(updated[0].reading_time_mins, Some(16));
+
+        // Explicit batch backfill handles rows inserted with NULL reading_time_mins.
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text, reading_time_mins) VALUES (1, 'manual-1', 'Manual', ?1, NULL)",
+            params![vec!["token"; 660].join(" ")],
+        )
+        .unwrap();
+        let filled = backfill_reading_time_mins(&conn, 10).unwrap();
+        assert_eq!(filled, 1);
+        let after = list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).unwrap();
+        let manual = after.iter().find(|s| s.title == "Manual").unwrap();
+        assert_eq!(manual.reading_time_mins, Some(3));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
