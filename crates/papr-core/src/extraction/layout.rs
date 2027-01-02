@@ -147,7 +147,7 @@ pub fn normalize_layout_html(html: &str) -> String {
     let mut pre_wrap_nodes: HashSet<NodeId> = HashSet::new();
     let mut flex_grid_nodes: HashSet<NodeId> = HashSet::new();
     let mut remove_nodes: HashSet<NodeId> = HashSet::new();
-    let mut css_img_dims: HashMap<NodeId, (Option<u32>, Option<u32>)> = HashMap::new();
+    let mut css_small_dims: HashMap<NodeId, (Option<u32>, Option<u32>)> = HashMap::new();
 
     // 1. Parse `<style>` blocks for `white-space: pre-wrap|pre-line|break-spaces`,
     //    `display: flex|inline-flex|grid|inline-grid`, and small image dimensions.
@@ -185,14 +185,12 @@ pub fn normalize_layout_html(html: &str) -> String {
     for (sel_str, rule_w, rule_h) in &img_dim_rules {
         if let Ok(sel) = Selector::parse(sel_str) {
             for el in doc.select(&sel) {
-                if el.value().name() == "img" {
-                    let entry = css_img_dims.entry(el.id()).or_insert((None, None));
-                    if rule_w.is_some() {
-                        entry.0 = *rule_w;
-                    }
-                    if rule_h.is_some() {
-                        entry.1 = *rule_h;
-                    }
+                let entry = css_small_dims.entry(el.id()).or_insert((None, None));
+                if rule_w.is_some() {
+                    entry.0 = *rule_w;
+                }
+                if rule_h.is_some() {
+                    entry.1 = *rule_h;
                 }
             }
         }
@@ -233,7 +231,10 @@ pub fn normalize_layout_html(html: &str) -> String {
             .attr("style")
             .map(|s| parse_css_box_dims(s, None))
             .unwrap_or((None, None));
-        let rule_dims = css_img_dims.get(&img.id()).copied().unwrap_or((None, None));
+        let rule_dims = css_small_dims
+            .get(&img.id())
+            .copied()
+            .unwrap_or((None, None));
         let class_attr = el.attr("class");
         let utility_dims = class_attr
             .map(parse_utility_class_dims)
@@ -260,7 +261,7 @@ pub fn normalize_layout_html(html: &str) -> String {
             class_attr
                 .and_then(infer_semantic_img_role)
                 .or_else(|| el.attr("id").and_then(infer_semantic_img_role))
-                .or_else(|| infer_ancestor_img_role(img))
+                .or_else(|| infer_ancestor_img_role(img, &css_small_dims))
         } else {
             None
         };
@@ -299,9 +300,52 @@ pub fn normalize_layout_html(html: &str) -> String {
     out
 }
 
+/// Check whether an ancestor container explicitly declares a compact box size
+/// (`<= SMALL_IMG_MAX_PX`) via HTML attributes, inline `style`, `<style>` rule,
+/// or Tailwind utility classes, with no declared dimension exceeding the cap.
+fn ancestor_has_small_dims(
+    node_id: NodeId,
+    el: &scraper::node::Element,
+    css_small_dims: &HashMap<NodeId, (Option<u32>, Option<u32>)>,
+) -> bool {
+    let existing_w = parse_html_dim(el.attr("width"));
+    let existing_h = parse_html_dim(el.attr("height"));
+    let style_dims = el
+        .attr("style")
+        .map(|s| parse_css_box_dims(s, None))
+        .unwrap_or((None, None));
+    let rule_dims = css_small_dims
+        .get(&node_id)
+        .copied()
+        .unwrap_or((None, None));
+    let utility_dims = el
+        .attr("class")
+        .map(parse_utility_class_dims)
+        .unwrap_or((None, None));
+
+    let w = style_dims
+        .0
+        .or(rule_dims.0)
+        .or(utility_dims.0)
+        .or(existing_w);
+    let h = style_dims
+        .1
+        .or(rule_dims.1)
+        .or(utility_dims.1)
+        .or(existing_h);
+    (w.is_some() || h.is_some())
+        && w.is_none_or(|v| v <= SMALL_IMG_MAX_PX)
+        && h.is_none_or(|v| v <= SMALL_IMG_MAX_PX)
+}
+
 /// Inspect up to 2 ancestor elements of an `<img>` for explicit author-avatar,
-/// icon, or badge container classes/IDs.
-fn infer_ancestor_img_role(img: scraper::ElementRef<'_>) -> Option<&'static str> {
+/// icon, or badge container classes/IDs backed by small-dimension evidence on
+/// the container itself (preventing unsized `.author-photo` cards from being
+/// crushed to avatar size).
+fn infer_ancestor_img_role(
+    img: scraper::ElementRef<'_>,
+    css_small_dims: &HashMap<NodeId, (Option<u32>, Option<u32>)>,
+) -> Option<&'static str> {
     let mut cur = img.parent();
     for _ in 0..2 {
         let parent = cur?;
@@ -311,7 +355,9 @@ fn infer_ancestor_img_role(img: scraper::ElementRef<'_>) -> Option<&'static str>
                 .and_then(infer_parent_container_img_role)
                 .or_else(|| el.attr("id").and_then(infer_parent_container_img_role))
             {
-                return Some(role);
+                if ancestor_has_small_dims(parent.id(), el, css_small_dims) {
+                    return Some(role);
+                }
             }
         }
         cur = parent.parent();
@@ -950,16 +996,19 @@ raw</pre>
             .avatar-sm { width: 2.5rem; height: 2.5rem; }
             .badge-cap { max-width: 64px; max-height: 24px; }
             .hero-photo { width: 640px; height: 420px; }
+            .inline-icon { width: 20px; height: 20px; }
         </style></head><body><article>
             <img class="avatar-sm" src="https://example.com/a.png">
             <img class="badge-cap" src="https://example.com/b.png">
             <img class="w-8 h-8 rounded-full" src="https://example.com/c.png">
             <img class="size-6" src="https://example.com/d.png">
             <img class="w-[30px] h-[30px]" src="https://example.com/e.png">
-            <div class="author-photo"><img src="https://example.com/f.png"></div>
+            <div class="author-photo w-10 h-10"><img src="https://example.com/f.png"></div>
+            <div class="author-photo"><img src="https://example.com/f-unsized.png"></div>
+            <div class="author-photo" style="width:120px;height:120px"><img src="https://example.com/f-large.png"></div>
             <span class="inline-icon"><img src="https://example.com/g.png"></span>
-            <div class="hero-author-photo"><img src="https://example.com/hero-wrap.png"></div>
-            <div class="author-photo"><img class="cover-banner" src="https://example.com/cover-in-author.png"></div>
+            <div class="hero-author-photo w-10 h-10"><img src="https://example.com/hero-wrap.png"></div>
+            <div class="author-photo w-10 h-10"><img class="cover-banner" src="https://example.com/cover-in-author.png"></div>
             <img class="hero-photo" src="https://example.com/hero.png">
         </article></body></html>"#;
 
@@ -996,6 +1045,12 @@ raw</pre>
 
         let f = find_img("https://example.com/f.png");
         assert_eq!(f.value().attr("data-papr-img-role"), Some("avatar"));
+
+        let f_unsized = find_img("https://example.com/f-unsized.png");
+        assert_eq!(f_unsized.value().attr("data-papr-img-role"), None);
+
+        let f_large = find_img("https://example.com/f-large.png");
+        assert_eq!(f_large.value().attr("data-papr-img-role"), None);
 
         let g = find_img("https://example.com/g.png");
         assert_eq!(g.value().attr("data-papr-img-role"), Some("icon"));

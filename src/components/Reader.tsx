@@ -4711,6 +4711,18 @@ function Reader({ onToast }: Props) {
     currentNavIdx >= 0 && currentNavIdx < navRows.length - 1
       ? (navRows[currentNavIdx + 1] ?? null)
       : null;
+  const normalizedArticleTitle = normalizeTitle(a.title);
+  const normalizedTranslatedTitle = translatedTitle
+    ? normalizeTitle(translatedTitle)
+    : "";
+  const normalizedDisplayTitle =
+    normalizedTranslatedTitle || normalizedArticleTitle;
+  const normalizedPrevTitle = prevArticle
+    ? normalizeTitle(prevArticle.title)
+    : "";
+  const normalizedNextTitle = nextArticle
+    ? normalizeTitle(nextArticle.title)
+    : "";
 
   const anyDisplayModeActive = einkEnabled || lcdEnabled;
   const showInlineExtractPrompt =
@@ -4736,7 +4748,7 @@ function Reader({ onToast }: Props) {
             disabled={!prevArticle}
             title={
               prevArticle
-                ? `${t("reader.tbPrevArticle")}: ${normalizeTitle(prevArticle.title)}`
+                ? `${t("reader.tbPrevArticle")}: ${normalizedPrevTitle}`
                 : t("reader.tbPrevArticle")
             }
             aria-label={t("reader.tbPrevArticle")}
@@ -4752,7 +4764,7 @@ function Reader({ onToast }: Props) {
             disabled={!nextArticle}
             title={
               nextArticle
-                ? `${t("reader.tbNextArticle")}: ${normalizeTitle(nextArticle.title)}`
+                ? `${t("reader.tbNextArticle")}: ${normalizedNextTitle}`
                 : t("reader.tbNextArticle")
             }
             aria-label={t("reader.tbNextArticle")}
@@ -5756,18 +5768,17 @@ function Reader({ onToast }: Props) {
                     className="sr-only"
                     lang={translatedTitle ? normalizedTargetLang : undefined}
                   >
-                    {normalizeTitle(translatedTitle || a.title)}
+                    {normalizedDisplayTitle}
                   </h1>
                 ) : translationMode === "bilingual" &&
-                  translatedTitle &&
-                  normalizeTitle(translatedTitle) !==
-                    normalizeTitle(a.title) ? (
+                  normalizedTranslatedTitle &&
+                  normalizedTranslatedTitle !== normalizedArticleTitle ? (
                   <div className="article-title-bilingual">
                     <h1 className="article-title" lang={normalizedTargetLang}>
-                      {normalizeTitle(translatedTitle)}
+                      {normalizedTranslatedTitle}
                     </h1>
                     <p className="article-title-orig">
-                      {normalizeTitle(a.title)}
+                      {normalizedArticleTitle}
                     </p>
                   </div>
                 ) : (
@@ -5775,7 +5786,7 @@ function Reader({ onToast }: Props) {
                     className="article-title"
                     lang={translatedTitle ? normalizedTargetLang : undefined}
                   >
-                    {normalizeTitle(translatedTitle || a.title)}
+                    {normalizedDisplayTitle}
                   </h1>
                 )}
                 {/* An X post's date lives in the card head, so the generic meta line
@@ -7041,7 +7052,7 @@ function Reader({ onToast }: Props) {
                         <span>{t("reader.articleEndPrev")}</span>
                       </span>
                       <span className="reader-end-title">
-                        {normalizeTitle(prevArticle.title)}
+                        {normalizedPrevTitle}
                       </span>
                     </button>
                   ) : (
@@ -7060,7 +7071,7 @@ function Reader({ onToast }: Props) {
                         <Icon name="chevron-right" size={13} />
                       </span>
                       <span className="reader-end-title">
-                        {normalizeTitle(nextArticle.title)}
+                        {normalizedNextTitle}
                       </span>
                     </button>
                   ) : (

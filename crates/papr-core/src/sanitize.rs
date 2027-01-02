@@ -1369,7 +1369,6 @@ pub(crate) fn infer_semantic_img_role(class_or_id: &str) -> Option<&'static str>
                 | "emojis"
                 | "favicon"
                 | "favicons"
-                | "logo"
                 | "smiley"
                 | "smileys"
                 | "emoticon"
@@ -1817,10 +1816,17 @@ const TITLE_HTML_BLOCK_TAGS: &[&str] = &[
 ];
 
 /// Known HTML inline tags stripped from titles without inserting spaces.
+/// Inline wrapper tags that frequently separate distinct title segments in CMS
+/// markup (e.g. `<span>Part one</span><span>Part two</span>`). Stripping these
+/// inserts a space when both surrounding characters are alphanumeric.
+const TITLE_HTML_BOUNDARY_INLINE_TAGS: &[&str] = &["a", "data", "span", "time"];
+
+/// Intra-word inline formatting tags (e.g. `un<b>der</b>line`, `<code>Vec</code>s`)
+/// stripped without inserting whitespace.
 const TITLE_HTML_INLINE_TAGS: &[&str] = &[
-    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "font", "i", "img",
-    "ins", "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike",
-    "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
+    "abbr", "b", "bdi", "bdo", "cite", "code", "del", "dfn", "em", "font", "i", "img", "ins",
+    "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "strike", "strong", "sub", "sup",
+    "tt", "u", "var", "wbr",
 ];
 
 /// Strip recognized HTML tags and comments from a title while preserving plain
@@ -1833,10 +1839,17 @@ fn strip_known_html_tags(input: &str) -> String {
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
+    let mut pending_boundary_space = false;
 
     while i < len {
         if bytes[i] != b'<' {
             let ch = input[i..].chars().next().unwrap();
+            if pending_boundary_space {
+                if ch.is_alphanumeric() {
+                    out.push(' ');
+                }
+                pending_boundary_space = false;
+            }
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -1861,6 +1874,7 @@ fn strip_known_html_tags(input: &str) -> String {
         }
         let tag_name = &input[name_start..j];
         if tag_name.is_empty() || !tag_name.as_bytes()[0].is_ascii_alphabetic() {
+            pending_boundary_space = false;
             out.push('<');
             i += 1;
             continue;
@@ -1868,6 +1882,7 @@ fn strip_known_html_tags(input: &str) -> String {
 
         // Must be followed by `>`, `/`, or ASCII whitespace to be an HTML tag.
         if j >= len || !matches!(bytes[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            pending_boundary_space = false;
             out.push('<');
             i += 1;
             continue;
@@ -1892,6 +1907,7 @@ fn strip_known_html_tags(input: &str) -> String {
             k += 1;
         }
         if !found_close {
+            pending_boundary_space = false;
             out.push('<');
             i += 1;
             continue;
@@ -1899,8 +1915,12 @@ fn strip_known_html_tags(input: &str) -> String {
 
         let lower = tag_name.to_ascii_lowercase();
         let is_block = TITLE_HTML_BLOCK_TAGS.contains(&lower.as_str());
-        let is_inline = !is_block && TITLE_HTML_INLINE_TAGS.contains(&lower.as_str());
-        if !is_block && !is_inline {
+        let is_boundary_inline =
+            !is_block && TITLE_HTML_BOUNDARY_INLINE_TAGS.contains(&lower.as_str());
+        let is_inline =
+            !is_block && !is_boundary_inline && TITLE_HTML_INLINE_TAGS.contains(&lower.as_str());
+        if !is_block && !is_boundary_inline && !is_inline {
+            pending_boundary_space = false;
             out.push('<');
             i += 1;
             continue;
@@ -1917,6 +1937,7 @@ fn strip_known_html_tags(input: &str) -> String {
             && attrs_part.is_empty()
             && prev_is_ident
         {
+            pending_boundary_space = false;
             out.push('<');
             i += 1;
             continue;
@@ -1924,6 +1945,9 @@ fn strip_known_html_tags(input: &str) -> String {
 
         if is_block {
             out.push(' ');
+            pending_boundary_space = false;
+        } else if is_boundary_inline && out.chars().last().is_some_and(char::is_alphanumeric) {
+            pending_boundary_space = true;
         }
         i = k + 1;
     }
@@ -1931,8 +1955,22 @@ fn strip_known_html_tags(input: &str) -> String {
     out
 }
 
-/// Decode HTML/XML entities (named, decimal, hex), running up to two passes to
-/// handle double-encoded entities such as `&amp;quot;` and `&amp;amp;`.
+/// Returns true for non-whitespace control characters (C0/C1/DEL) and Unicode
+/// bidirectional embedding/override/isolate controls (`U+202A`–`U+202E`,
+/// `U+2066`–`U+2069`) that can break single-line layout or spoof display order.
+fn is_disallowed_control_or_bidi(c: char) -> bool {
+    if matches!(c, '\t' | '\n' | '\r') {
+        return false;
+    }
+    c.is_control() || matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069)
+}
+
+/// Decode HTML/XML entities (named, decimal, hex), stripping disallowed control
+/// and bidi-override code points.
+///
+/// Runs up to two passes intentionally to clean up double-encoded RSS/Atom
+/// feeds (e.g. `&amp;quot;` → `"` and `&amp;amp;` → `&`), even though titles
+/// that literally discuss HTML entity syntax will also be decoded.
 pub(crate) fn decode_html_entities(input: &str) -> String {
     fn decode_named_extra(token: &str) -> Option<&'static str> {
         match token.to_ascii_lowercase().as_str() {
@@ -1989,7 +2027,13 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
                     } else {
                         num.parse::<u32>().ok()
                     };
-                code.and_then(char::from_u32).map(|c| c.to_string())
+                code.and_then(char::from_u32).map(|c| {
+                    if is_disallowed_control_or_bidi(c) {
+                        String::new()
+                    } else {
+                        c.to_string()
+                    }
+                })
             } else {
                 decode_named_extra(token).map(str::to_string)
             };
@@ -2037,7 +2081,11 @@ pub fn normalize_title(raw: &str) -> String {
     } else {
         unwrapped_after.into_owned()
     };
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let filtered: String = cleaned
+        .chars()
+        .filter(|&c| !is_disallowed_control_or_bidi(c))
+        .collect();
+    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -3165,6 +3213,8 @@ mod tests {
             <img src="https://example.com/h.png" data-papr-img-role="arbitrary-evil">
             <img src="https://example.com/i.png" class="logo" width="600" height="200">
             <img src="https://example.com/j.png" class="hero-logo cover-banner">
+            <img src="https://example.com/k.png" class="site-logo">
+            <img src="https://example.com/l.png" class="logo" style="width:24px;height:24px">
         </div>"#;
         let out = sanitize(html, None);
         assert!(
@@ -3211,6 +3261,48 @@ mod tests {
             "hero/cover logo should not receive icon role: {}",
             &out[j_idx..j_tag_end]
         );
+        // Unsized publisher/brand `site-logo` must NOT be crushed into an icon.
+        let k_idx = out.find("example.com/k.png").expect("k.png present");
+        let k_tag_end = out[k_idx..].find('>').map(|o| k_idx + o).unwrap();
+        assert!(
+            !out[k_idx..k_tag_end].contains("data-papr-img-role"),
+            "unsized site-logo should not receive icon role: {}",
+            &out[k_idx..k_tag_end]
+        );
+        // Explicitly small `logo` still preserves its inline pixel dimensions.
+        let l_idx = out.find("example.com/l.png").expect("l.png present");
+        let l_tag_end = out[l_idx..].find('>').map(|o| l_idx + o).unwrap();
+        assert!(
+            out[l_idx..l_tag_end].contains(r#"width="24""#)
+                && out[l_idx..l_tag_end].contains(r#"height="24""#),
+            "explicitly small logo should keep promoted dims: {}",
+            &out[l_idx..l_tag_end]
+        );
+    }
+
+    #[test]
+    fn normalize_title_matches_shared_frontend_fixtures() {
+        #[derive(serde::Deserialize)]
+        struct TitleFixture {
+            name: String,
+            input: String,
+            expected: String,
+        }
+        let raw = include_str!("../../../src/lib/titleNormalizeFixtures.json");
+        let fixtures: Vec<TitleFixture> =
+            serde_json::from_str(raw).expect("valid titleNormalizeFixtures.json");
+        assert!(
+            !fixtures.is_empty(),
+            "shared title normalization fixture list must not be empty"
+        );
+        for case in fixtures {
+            assert_eq!(
+                normalize_title(&case.input),
+                case.expected,
+                "fixture '{}' diverged in Rust normalize_title",
+                case.name
+            );
+        }
     }
 
     #[test]

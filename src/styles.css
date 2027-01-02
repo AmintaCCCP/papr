@@ -2539,7 +2539,7 @@ button.art:focus-visible {
   margin: 0 0 var(--reader-paragraph-gap, 1.05em);
 }
 .article-body article + article,
-.article-body section + section {
+.article-body > section + section {
   margin-top: 1.5em;
   padding-top: 1.25em;
   border-top: 1px solid var(--hair);
@@ -6712,8 +6712,8 @@ svg.spinning,
 .article-body img[data-papr-img-role="icon"]:not([width]):not([height]) {
   width: auto;
   height: auto;
-  max-width: 24px;
-  max-height: 24px;
+  max-width: 32px;
+  max-height: 32px;
 }
 .article-body img[data-papr-img-role="badge"]:not([width]):not([height]) {
   width: auto;
@@ -6724,8 +6724,8 @@ svg.spinning,
 .article-body img[data-papr-img-role="avatar"]:not([width]):not([height]) {
   width: auto;
   height: auto;
-  max-width: 40px;
-  max-height: 40px;
+  max-width: 48px;
+  max-height: 48px;
 }
 .article-body img[data-papr-img-kind="small"] {
   max-width: 100%;

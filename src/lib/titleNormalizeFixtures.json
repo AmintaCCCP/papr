@@ -1,0 +1,82 @@
+[
+  {
+    "name": "plain_title",
+    "input": "Plain Release Notes",
+    "expected": "Plain Release Notes"
+  },
+  {
+    "name": "cdata_html_and_double_encoded_entities",
+    "input": "  <![CDATA[<b>Release</b> &amp;quot;2.0&amp;quot;]]>  ",
+    "expected": "Release \"2.0\""
+  },
+  {
+    "name": "entity_escaped_cdata_wrapper",
+    "input": "&lt;![CDATA[Nested &amp;amp; Clean]]&gt;",
+    "expected": "Nested & Clean"
+  },
+  {
+    "name": "multiline_and_unicode_whitespace",
+    "input": "Line 1\r\n\tLine 2\u00a0\u3000Line 3",
+    "expected": "Line 1 Line 2 Line 3"
+  },
+  {
+    "name": "code_generics_and_math_entities",
+    "input": "<code>Vec&lt;T&gt;</code> &amp;amp; a &lt; b &#39;ok&#39;&nbsp;!",
+    "expected": "Vec<T> & a < b 'ok' !"
+  },
+  {
+    "name": "plain_text_math_and_uppercase_generics",
+    "input": "Why a < b && Vec<T> and Box<B> matter",
+    "expected": "Why a < b && Vec<T> and Box<B> matter"
+  },
+  {
+    "name": "block_break_and_intra_word_emphasis",
+    "input": "Hello<br/>World <span>inline</span> un<b>der</b>line",
+    "expected": "Hello World inline underline"
+  },
+  {
+    "name": "adjacent_spans_insert_space",
+    "input": "<span>Part one</span><span>Part two</span>",
+    "expected": "Part one Part two"
+  },
+  {
+    "name": "adjacent_spans_with_nested_emphasis",
+    "input": "<span>Part one</span><span><b>Part two</b></span>",
+    "expected": "Part one Part two"
+  },
+  {
+    "name": "adjacent_anchors_insert_space",
+    "input": "<a href=\"/a\">Alpha</a><a href=\"/b\">Beta</a>",
+    "expected": "Alpha Beta"
+  },
+  {
+    "name": "adjacent_cjk_spans_insert_space",
+    "input": "<span>第一部分</span><span>第二部分</span>",
+    "expected": "第一部分 第二部分"
+  },
+  {
+    "name": "span_followed_by_punctuation_no_extra_space",
+    "input": "<span>Hello</span>, <span>world</span>!",
+    "expected": "Hello, world!"
+  },
+  {
+    "name": "numeric_c0_control_entities_stripped",
+    "input": "Safe&#0;&#1;&#7;&#31;&#127;Title",
+    "expected": "SafeTitle"
+  },
+  {
+    "name": "numeric_whitespace_entities_collapse_to_space",
+    "input": "Hello&#10;World&#9;Again",
+    "expected": "Hello World Again"
+  },
+  {
+    "name": "bidi_override_and_isolate_entities_stripped",
+    "input": "Clean&#x202e;Title&#x202c;&#x2066;Check&#x2069;",
+    "expected": "CleanTitleCheck"
+  },
+  {
+    "name": "literal_control_and_bidi_override_stripped",
+    "input": "Direct\u0007\u202eSpoof\u202c\u2067Test\u2069",
+    "expected": "DirectSpoofTest"
+  }
+]
