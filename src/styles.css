@@ -2538,6 +2538,12 @@ button.art:focus-visible {
 .article-body p {
   margin: 0 0 var(--reader-paragraph-gap, 1.05em);
 }
+.article-body article + article,
+.article-body > section + section {
+  margin-top: 1.5em;
+  padding-top: 1.25em;
+  border-top: 1px solid var(--hair);
+}
 .article-body h1 {
   font-size: 1.55em;
   font-weight: 650;
@@ -6626,12 +6632,33 @@ svg.spinning,
 }
 .article-body img {
   max-width: 100%;
-  width: auto;
-  height: auto;
   border-radius: var(--radius-md);
   margin: 1.2em 0;
   display: block;
   cursor: zoom-in;
+}
+/* Default responsive auto-sizing for block images and any inline/small/role
+   image lacking an explicit HTML dimension attribute. Using :where() keeps
+   specificity equal to `.article-body img` while letting the browser apply
+   HTML width/height presentational hints natively when present on constrained
+   inline/small/role images (avoiding `revert`, which resets HTML hints too). */
+.article-body
+  img:where(
+    :not([width]),
+    :not([data-papr-img-kind="inline"]):not([data-papr-img-kind="small"]):not(
+      [data-papr-img-role]
+    )
+  ) {
+  width: auto;
+}
+.article-body
+  img:where(
+    :not([height]),
+    :not([data-papr-img-kind="inline"]):not([data-papr-img-kind="small"]):not(
+      [data-papr-img-role]
+    )
+  ) {
+  height: auto;
 }
 /* Images with intrinsic HTML width/height attributes reserve their exact ratio
    via browser UA aspect-ratio; give them a quiet surface while loading. */
@@ -6644,11 +6671,11 @@ svg.spinning,
 .article-body
   img[data-papr-state="loading"]:not([width]):not(
     [data-papr-img-kind="inline"]
-  ):not([data-papr-img-kind="small"]),
+  ):not([data-papr-img-kind="small"]):not([data-papr-img-role]),
 .article-body
   img[data-papr-state="loading"]:not([height]):not(
     [data-papr-img-kind="inline"]
-  ):not([data-papr-img-kind="small"]) {
+  ):not([data-papr-img-kind="small"]):not([data-papr-img-role]) {
   min-height: 120px;
   min-width: 160px;
 }
@@ -6658,16 +6685,49 @@ svg.spinning,
 .article-body img[data-papr-img-kind="inline"] {
   display: inline-block;
   vertical-align: -0.15em;
-  width: auto;
-  height: auto;
   max-width: 100%;
+  max-height: 3em;
   margin: 0 0.16em;
   border-radius: var(--radius-sm);
+  object-fit: contain;
   cursor: default;
 }
-.article-body img[data-papr-img-kind="small"] {
+.article-body img[data-papr-img-kind="inline"][width],
+.article-body img[data-papr-img-kind="inline"][height] {
+  max-width: 100%;
+  max-height: 96px;
+}
+.article-body img[data-papr-img-role="icon"],
+.article-body img[data-papr-img-role="badge"] {
+  display: inline-block;
+  vertical-align: -0.15em;
+  object-fit: contain;
+}
+.article-body img[data-papr-img-role="avatar"] {
+  display: inline-block;
+  vertical-align: middle;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.article-body img[data-papr-img-role="icon"]:not([width]):not([height]) {
   width: auto;
   height: auto;
+  max-width: 32px;
+  max-height: 32px;
+}
+.article-body img[data-papr-img-role="badge"]:not([width]):not([height]) {
+  width: auto;
+  height: auto;
+  max-width: 120px;
+  max-height: 28px;
+}
+.article-body img[data-papr-img-role="avatar"]:not([width]):not([height]) {
+  width: auto;
+  height: auto;
+  max-width: 48px;
+  max-height: 48px;
+}
+.article-body img[data-papr-img-kind="small"] {
   max-width: 100%;
   margin: 0.8em 0;
 }
@@ -10766,7 +10826,33 @@ mark[data-hl]:focus-visible {
   white-space: nowrap;
 }
 .list-dedup-bar {
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 8px var(--list-px) 6px;
+  padding: 4px 6px 4px 10px;
+}
+.list-dedup-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.list-dedup-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.list-dedup-bar-action {
+  width: 26px;
+  height: 26px;
+  color: var(--ink-2);
+}
+.list-dedup-bar-chevron-open {
+  transform: rotate(180deg);
 }
 .list-dedup-bar.is-error {
   border-color: var(--danger-line);
@@ -10774,9 +10860,8 @@ mark[data-hl]:focus-visible {
   color: var(--ink);
 }
 .list-dedup-bar-details {
-  flex: 1 0 100%;
-  margin: 4px 0 0;
-  padding: 6px 0 0;
+  margin: 0;
+  padding: 6px 4px 2px 0;
   border-top: 1px solid var(--hair);
   list-style: none;
   display: flex;
@@ -10803,7 +10888,6 @@ mark[data-hl]:focus-visible {
   color: var(--danger);
   word-break: break-word;
 }
-.list-dedup-bar-action,
 .list-refresh-bar-action {
   flex-shrink: 0;
   padding: 2px 7px;
@@ -10814,7 +10898,6 @@ mark[data-hl]:focus-visible {
   font-size: 11px;
   cursor: pointer;
 }
-.list-dedup-bar-action:hover,
 .list-refresh-bar-action:hover {
   border-color: var(--accent);
   color: var(--accent-ink);

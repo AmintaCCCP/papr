@@ -19,6 +19,7 @@
 
 pub mod academic;
 pub mod discussions;
+pub mod layout;
 pub mod metadata;
 pub mod site_rules;
 pub mod streaming_ssr;
@@ -60,9 +61,170 @@ pub fn extract_article(html: &str, url: &str) -> AppResult<String> {
     extract_article_native(html, url).map(|a| a.html)
 }
 
+/// Maximum extracted plain-text character count below which a page matching
+/// strong anti-bot/verification challenge phrases is rejected as an interstitial.
+const MAX_CHALLENGE_TEXT_CHARS: usize = 600;
+
+/// Maximum extracted plain-text character count below which a page matching
+/// generic challenge/captcha tokens is rejected as an interstitial.
+const MAX_GENERIC_CHALLENGE_TEXT_CHARS: usize = 260;
+
+/// Strong challenge/interstitial phrases that indicate a verification gate
+/// rather than real article prose when the extracted body is short.
+const STRONG_CHALLENGE_PHRASES: &[&str] = &[
+    "verify you are human",
+    "please verify you are a human",
+    "just a moment",
+    "secitptpage",
+    "wappoc_appmsgcaptcha",
+    "cf-browser-verification",
+    "checking your browser",
+    "checking if the site connection is secure",
+    "enable javascript and cookies",
+    "please enable javascript",
+    "enable javascript to continue",
+    "javascript is required to",
+    "complete the security check",
+    "security verification",
+    "are you a robot",
+    "bot verification",
+    "attention required!",
+    "environment abnormal",
+    "环境异常",
+    "请完成安全验证",
+    "人机验证",
+    "安全验证",
+    "访问验证",
+    "访问受限",
+    "滑块验证",
+    "滑动验证",
+];
+
+/// Broader challenge/captcha markers checked only when extracted text is very
+/// short (e.g. `< MAX_GENERIC_CHALLENGE_TEXT_CHARS` or `< MIN_NATIVE_TEXT_CHARS`).
+const GENERIC_CHALLENGE_MARKERS: &[&str] = &[
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "turnstile",
+    "challenge-platform",
+    "cf-chl-",
+    "enable javascript",
+    "ddos-guard",
+    "access denied",
+    "验证码",
+    "滑块",
+];
+
+fn contains_any_marker(lower_haystack: &str, markers: &[&str]) -> bool {
+    markers.iter().any(|m| lower_haystack.contains(m))
+}
+
+/// Detect whether `raw_html` + `extracted_text` represent an anti-bot,
+/// captcha, or JS-challenge interstitial page with no real long article body.
+fn is_challenge_or_interstitial_page(raw_html: &str, extracted_text: &str) -> bool {
+    let text_chars = extracted_text.chars().count();
+    if text_chars >= MAX_CHALLENGE_TEXT_CHARS {
+        return false;
+    }
+
+    let lower_text = extracted_text.to_ascii_lowercase();
+    if contains_any_marker(&lower_text, STRONG_CHALLENGE_PHRASES) {
+        return true;
+    }
+
+    let lower_html = raw_html.to_ascii_lowercase();
+    if text_chars < MAX_GENERIC_CHALLENGE_TEXT_CHARS
+        && (contains_any_marker(&lower_text, GENERIC_CHALLENGE_MARKERS)
+            || contains_any_marker(&lower_html, STRONG_CHALLENGE_PHRASES))
+    {
+        return true;
+    }
+
+    text_chars < MIN_NATIVE_TEXT_CHARS
+        && contains_any_marker(&lower_html, GENERIC_CHALLENGE_MARKERS)
+}
+
+/// Format plain-text JSON-LD `articleBody` into clean paragraph HTML, decoding
+/// HTML entities, escaping HTML special characters, splitting paragraphs on
+/// blank lines (or single newlines when no blank lines are present), and
+/// sanitizing.
+fn format_json_ld_article_body_html(body: &str, url: &str) -> String {
+    let decoded = sanitize::decode_html_entities(body);
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut html = String::with_capacity(trimmed.len() + 64);
+    if trimmed.contains("\n\n") {
+        let mut current_lines: Vec<&str> = Vec::new();
+        for line in trimmed.split('\n') {
+            let line_trimmed = line.trim();
+            if line_trimmed.is_empty() {
+                if !current_lines.is_empty() {
+                    html.push_str("<p>");
+                    for (i, part) in current_lines.iter().enumerate() {
+                        if i > 0 {
+                            html.push_str("<br>");
+                        }
+                        html.push_str(&sanitize::escape_html(part));
+                    }
+                    html.push_str("</p>");
+                    current_lines.clear();
+                }
+            } else {
+                current_lines.push(line_trimmed);
+            }
+        }
+        if !current_lines.is_empty() {
+            html.push_str("<p>");
+            for (i, part) in current_lines.iter().enumerate() {
+                if i > 0 {
+                    html.push_str("<br>");
+                }
+                html.push_str(&sanitize::escape_html(part));
+            }
+            html.push_str("</p>");
+        }
+    } else if trimmed.contains('\n') {
+        for line in trimmed.split('\n') {
+            let line_trimmed = line.trim();
+            if !line_trimmed.is_empty() {
+                html.push_str("<p>");
+                html.push_str(&sanitize::escape_html(line_trimmed));
+                html.push_str("</p>");
+            }
+        }
+    } else {
+        html.push_str("<p>");
+        html.push_str(&sanitize::escape_html(trimmed));
+        html.push_str("</p>");
+    }
+
+    sanitize::sanitize(&html, Some(url))
+}
+
+/// Attempt deterministic JSON-LD `articleBody` fallback extraction when
+/// Readability fails or produces insufficient content.
+fn try_extract_json_ld_fallback(reconstructed_html: &str, url: &str) -> Option<String> {
+    let body = metadata::extract_json_ld_article_body(reconstructed_html)?;
+    let sanitized = format_json_ld_article_body_html(&body, url);
+    let text = sanitize::html_to_text(&sanitized);
+    if text.chars().count() >= MIN_NATIVE_TEXT_CHARS
+        && !is_challenge_or_interstitial_page(reconstructed_html, &text)
+    {
+        Some(sanitized)
+    } else {
+        None
+    }
+}
+
 /// Run the full deterministic native extraction pipeline (no JS runtime):
 /// Streaming SSR reconstruction -> Metadata -> Discussion thread OR
 /// Academic preprocessing + `dom_smoothie::Readability` + Footnotes ->
+/// JSON-LD `articleBody` fallback + anti-bot interstitial guard ->
 /// `sanitize::sanitize`.
 pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArticle> {
     // 1. Reconstruct React 18+ / Next.js streaming SSR Suspense blocks before
@@ -76,7 +238,8 @@ pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArtic
     //    (HN, Reddit, GitHub Issues/PRs, X/Twitter).
     if let Some(discussion_html) = discussions::try_extract_discussion(&reconstructed, url) {
         let sanitized = sanitize::sanitize(&discussion_html, Some(url));
-        if !sanitize::html_to_text(&sanitized).trim().is_empty() {
+        let text = sanitize::html_to_text(&sanitized);
+        if !text.trim().is_empty() && !is_challenge_or_interstitial_page(&reconstructed, &text) {
             return Ok(ExtractedArticle {
                 html: sanitized,
                 metadata,
@@ -85,16 +248,22 @@ pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArtic
         }
     }
 
-    // 4. Preserve academic math formulas and capture footnotes before
-    //    site-specific rules or `dom_smoothie` run.
+    // 4. Preserve academic math formulas, capture footnotes, and normalize
+    //    CSS-driven layout semantics (pre-wrap breaks, flex/grid inline spacing,
+    //    small-image dimensions/roles, nav/promo noise) before site-specific
+    //    rules or `dom_smoothie` run.
     let footnotes = academic::extract_footnotes(&reconstructed);
     let math_normalized = academic::normalize_math_html(&reconstructed);
+    let layout_normalized = layout::normalize_layout_html(&math_normalized);
 
     // 4a. Try built-in site-specific extraction & denoising rules first.
-    if let Some(site_html) = site_rules::try_extract_with_site_rule(&math_normalized, url) {
+    if let Some(site_html) = site_rules::try_extract_with_site_rule(&layout_normalized, url) {
         let with_footnotes = academic::reattach_missing_footnotes(&site_html, &footnotes);
         let sanitized = sanitize::sanitize(&with_footnotes, Some(url));
-        if sanitize::html_to_text(&sanitized).chars().count() >= MIN_NATIVE_TEXT_CHARS {
+        let text = sanitize::html_to_text(&sanitized);
+        if text.chars().count() >= MIN_NATIVE_TEXT_CHARS
+            && !is_challenge_or_interstitial_page(&reconstructed, &text)
+        {
             return Ok(ExtractedArticle {
                 html: sanitized,
                 metadata,
@@ -103,28 +272,62 @@ pub fn extract_article_native(html: &str, url: &str) -> AppResult<ExtractedArtic
         }
     }
 
-    let mut readability = Readability::new(math_normalized.as_str(), Some(url), None)
-        .map_err(|e| AppError::other(format!("readability init: {e}")))?;
-    let article = readability
-        .parse()
-        .map_err(|e| AppError::other(format!("readability parse: {e}")))?;
-    let content = article.content.to_string();
-    if content.trim().is_empty() {
-        return Err(AppError::code("noExtractableContent"));
-    }
+    let readability_outcome: AppResult<String> = (|| {
+        let mut readability = Readability::new(layout_normalized.as_str(), Some(url), None)
+            .map_err(|e| AppError::other(format!("readability init: {e}")))?;
+        let article = readability
+            .parse()
+            .map_err(|e| AppError::other(format!("readability parse: {e}")))?;
+        let content = article.content.to_string();
+        if content.trim().is_empty() {
+            return Err(AppError::code("noExtractableContent"));
+        }
 
-    // 5. Re-attach any footnotes stripped by Readability, then sanitize.
-    let with_footnotes = academic::reattach_missing_footnotes(&content, &footnotes);
-    let sanitized = sanitize::sanitize(&with_footnotes, Some(url));
-    if sanitized.trim().is_empty() {
-        return Err(AppError::code("noExtractableContent"));
-    }
+        // 5. Re-attach any footnotes stripped by Readability, then sanitize.
+        let with_footnotes = academic::reattach_missing_footnotes(&content, &footnotes);
+        let sanitized = sanitize::sanitize(&with_footnotes, Some(url));
+        if sanitized.trim().is_empty() {
+            return Err(AppError::code("noExtractableContent"));
+        }
+        Ok(sanitized)
+    })();
 
-    Ok(ExtractedArticle {
-        html: sanitized,
-        metadata,
-        used_fallback: false,
-    })
+    match readability_outcome {
+        Ok(sanitized) => {
+            let text = sanitize::html_to_text(&sanitized);
+            let text_chars = text.chars().count();
+            if text_chars < MIN_NATIVE_TEXT_CHARS {
+                if let Some(ld_html) = try_extract_json_ld_fallback(&reconstructed, url) {
+                    return Ok(ExtractedArticle {
+                        html: ld_html,
+                        metadata,
+                        used_fallback: false,
+                    });
+                }
+            }
+            if is_challenge_or_interstitial_page(&reconstructed, &text) {
+                return Err(AppError::code("noExtractableContent"));
+            }
+            Ok(ExtractedArticle {
+                html: sanitized,
+                metadata,
+                used_fallback: false,
+            })
+        }
+        Err(err) => {
+            if let Some(ld_html) = try_extract_json_ld_fallback(&reconstructed, url) {
+                return Ok(ExtractedArticle {
+                    html: ld_html,
+                    metadata,
+                    used_fallback: false,
+                });
+            }
+            if is_challenge_or_interstitial_page(&reconstructed, "") {
+                return Err(AppError::code("noExtractableContent"));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Decide whether the extraction pipeline should invoke the optional
@@ -501,5 +704,220 @@ mod tests {
         assert!(extracted
             .html
             .contains("seamlessly fall back to dom_smoothie Readability"));
+    }
+
+    #[test]
+    fn extract_article_native_preserves_pre_wrap_flex_spacing_avatars_and_strips_promo() {
+        let html = r#"<!doctype html>
+<html><head>
+  <title>Community Digest | Example</title>
+  <meta property="og:site_name" content="Example">
+  <style>
+    .body-text { white-space: pre-wrap; }
+    .meta-row { display: flex; gap: 8px; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">Home</a><a href="/topics">Topics</a></nav>
+  <aside class="top-promo"><p>Download desktop companion</p><button aria-label="Close">×</button></aside>
+  <main>
+    <article>
+      <div class="meta-row"><img src="https://example.com/avatar.png" style="width:42px;height:42px;border-radius:50%"><a href="https://example.com/u/alice">Alice</a><time>2 hours ago</time><span>Systems</span></div>
+      <section class="body-text">First paragraph explaining how deterministic layout preprocessing keeps multi-paragraph posts readable even after CSS rules are removed during extraction.
+
+Second paragraph verifying that blank lines become clean paragraph boundaries rather than collapsing into an unreadable wall of text.</section>
+    </article>
+  </main>
+</body></html>"#;
+
+        let extracted = extract_article_native(html, "https://example.com/post/42").unwrap();
+        assert_eq!(
+            extracted.metadata.title.as_deref(),
+            Some("Community Digest")
+        );
+        assert!(
+            !extracted.html.contains("Download desktop companion"),
+            "promo aside leaked: {}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains(r#"width="42""#) && extracted.html.contains(r#"height="42""#),
+            "avatar dimensions lost: {}",
+            extracted.html
+        );
+        assert!(
+            extracted
+                .html
+                .contains("Alice</a> · <time>2 hours ago</time> · <span>Systems</span>"),
+            "flex inline elements glued together: {}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains("<p>First paragraph")
+                && extracted.html.contains("<p>Second paragraph"),
+            "pre-wrap paragraphs collapsed: {}",
+            extracted.html
+        );
+    }
+
+    #[test]
+    fn extract_article_native_rejects_challenge_interstitial_pages_with_no_extractable_content() {
+        let captcha_page = r#"<!doctype html>
+<html><head><title>Just a moment...</title></head>
+<body>
+  <main>
+    <h1>Verify you are human</h1>
+    <p>Please enable JavaScript and cookies to continue. Complete the captcha challenge to access this page.</p>
+  </main>
+</body></html>"#;
+
+        let err = extract_article_native(captcha_page, "https://example.com/protected")
+            .expect_err("challenge page must not return garbage HTML");
+        assert_eq!(err.code_str(), "noExtractableContent");
+
+        let sec_interstitial = r#"<!doctype html>
+<html><head><title>Security Check</title></head>
+<body>
+  <div id="secitptpage"><p>wappoc_appmsgcaptcha</p><p>环境异常，请完成安全验证后继续访问。</p></div>
+</body></html>"#;
+
+        let err2 = extract_article_native(sec_interstitial, "https://example.com/gate")
+            .expect_err("security interstitial must return noExtractableContent");
+        assert_eq!(err2.code_str(), "noExtractableContent");
+
+        let restricted_page = r#"<!doctype html>
+<html><head><title>访问受限</title></head>
+<body><main><p>当前访问受限，请完成滑块验证后重试。</p></main></body></html>"#;
+
+        let err3 = extract_article_native(restricted_page, "https://example.com/restricted")
+            .expect_err("restricted slider gate must return noExtractableContent");
+        assert_eq!(err3.code_str(), "noExtractableContent");
+    }
+
+    #[test]
+    fn extract_article_native_keeps_real_long_article_discussing_captcha_and_js() {
+        let real_article = r#"<!doctype html>
+<html><head><title>How Modern CAPTCHA Systems Work</title></head>
+<body><article>
+  <h1>How Modern CAPTCHA Systems Work</h1>
+  <p>Many web services ask visitors to verify you are human or enable javascript when automated traffic spikes, yet designing an accessible challenge requires balancing privacy, latency, and usability across diverse devices.</p>
+  <p>In this engineering overview, we examine proof-of-work tokens, cryptographic blind signatures, and browser attestation standards that reduce friction for legitimate readers while filtering abusive scrapers at the edge.</p>
+  <p>Field measurements across global edge nodes show that lightweight cryptographic tokens cut median page load delays by over sixty percent compared to legacy image-grid puzzles, while preserving strict privacy guarantees for users.</p>
+</article></body></html>"#;
+
+        let extracted =
+            extract_article_native(real_article, "https://example.com/captcha-engineering")
+                .expect("real long article mentioning captcha must still extract");
+        assert!(extracted.html.contains("cryptographic blind signatures"));
+    }
+
+    #[test]
+    fn extract_article_native_falls_back_to_json_ld_article_body_including_graph() {
+        let html = r#"<!doctype html>
+<html><head>
+  <title>Structured Essay</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      { "@type": "WebSite", "name": "Example Journal" },
+      {
+        "@type": "NewsArticle",
+        "headline": "Structured Essay",
+        "articleBody": "First paragraph from JSON-LD graph node explaining how deterministic fallback extraction recovers full prose when client-side shells hide the body.\n\nSecond paragraph confirming HTML escaping for a < b & c and clean paragraph splitting."
+      }
+    ]
+  }
+  </script>
+</head>
+<body><div id="app"><p>Loading...</p></div></body></html>"#;
+
+        let extracted = extract_article_native(html, "https://example.com/json-ld-post")
+            .expect("JSON-LD articleBody should recover content");
+        assert!(
+            extracted
+                .html
+                .contains("<p>First paragraph from JSON-LD graph node"),
+            "first JSON-LD paragraph missing: {}",
+            extracted.html
+        );
+        assert!(
+            extracted
+                .html
+                .contains("<p>Second paragraph confirming HTML escaping for a &lt; b &amp; c"),
+            "second JSON-LD paragraph not escaped/split: {}",
+            extracted.html
+        );
+
+        // Nested array JSON-LD with HTML entities in articleBody must decode
+        // entities cleanly without double-escaping.
+        let nested_html = r#"<!doctype html>
+<html><head>
+  <title>Entity Essay</title>
+  <script type="application/ld+json">
+  [[{
+    "@type": "BlogPosting",
+    "headline": "Entity Essay",
+    "articleBody": "First &amp; second &quot;quoted&quot; paragraph&#39;s prose from nested JSON-LD array ensuring entities decode cleanly instead of double-escaping.\n\nSecond paragraph with &nbsp;spacing and ample text so the deterministic fallback threshold is comfortably exceeded."
+  }]]
+  </script>
+</head>
+<body><div id="root"></div></body></html>"#;
+
+        let nested = extract_article_native(nested_html, "https://example.com/nested-json-ld")
+            .expect("nested JSON-LD array should recover content");
+        assert!(
+            nested
+                .html
+                .contains("First &amp; second \"quoted\" paragraph's prose")
+                || nested
+                    .html
+                    .contains("First &amp; second &quot;quoted&quot; paragraph&#39;s prose"),
+            "entities should not be double-escaped: {}",
+            nested.html
+        );
+        assert!(
+            !nested.html.contains("&amp;amp;") && !nested.html.contains("&amp;quot;"),
+            "double-escaped entities found: {}",
+            nested.html
+        );
+    }
+
+    #[test]
+    fn extract_article_native_preserves_style_tailwind_and_semantic_img_roles_end_to_end() {
+        let html = r#"<!doctype html>
+<html><head>
+  <title>Design Notes</title>
+  <style>
+    .byline-avatar { width: 2.25rem; height: 2.25rem; }
+  </style>
+</head>
+<body><article>
+  <p>
+    <img class="byline-avatar" src="https://example.com/hd-avatar.png" alt="Author">
+    <img class="w-6 h-6" src="https://example.com/hd-tw-icon.png" alt="Check">
+    <img class="post-badge" src="https://example.com/hd-badge.png" alt="Badge">
+    Author notes introducing a detailed walkthrough of responsive layout typography and constrained icon rendering across desktop and mobile readers.
+  </p>
+  <p>Second paragraph providing ample body prose so Readability selects the main article container cleanly while keeping inline avatars, icons, and badges intact for downstream rendering.</p>
+</article></body></html>"#;
+
+        let extracted = extract_article_native(html, "https://example.com/design-notes")
+            .expect("article should extract cleanly");
+        assert!(
+            extracted.html.contains(r#"width="36""#) && extracted.html.contains(r#"height="36""#),
+            "style-rule rem avatar dims lost: {}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains(r#"width="24""#) && extracted.html.contains(r#"height="24""#),
+            "tailwind w-6 h-6 dims lost: {}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains(r#"data-papr-img-role="badge""#),
+            "semantic badge role lost through Readability/sanitize: {}",
+            extracted.html
+        );
     }
 }

@@ -630,7 +630,9 @@ fn base_builder() -> Builder<'static> {
         // relative-URL rewriting and scheme filtering as every other URL here,
         // which strips `javascript:` and friends. `autoplay` is deliberately
         // not whitelisted — feed-embedded video must be user-initiated.
-        .add_tags(["video", "source"])
+        // Allow `<section>` (matching `AI_MERGED_BUILDER` / `TRANSCRIPT_BUILDER`)
+        // so structured article/card sections keep their semantic boundaries.
+        .add_tags(["section", "video", "source"])
         .add_tag_attributes(
             "video",
             [
@@ -659,6 +661,10 @@ fn base_builder() -> Builder<'static> {
         // Referer (e.g. `cdnfile.sspai.com`) are covered by the reader's
         // retry-through-backend path — see `commands::fetch_image`.
         .set_tag_attribute_value("img", "referrerpolicy", "no-referrer")
+        // Allow our internal semantic small-image role hint on `<img>`; the
+        // `attribute_filter` below strictly restricts values to the three fixed
+        // tokens `"icon" | "avatar" | "badge"` and rejects any arbitrary value.
+        .add_tag_attributes("img", ["data-papr-img-role"])
         // Allow safe inline SVG diagrams and MathJax/KaTeX SVG math formulas
         // while dropping dangerous SVG container/animation subtrees wholesale.
         .add_clean_content_tags(EXTRA_CLEAN_CONTENT_TAGS.iter().copied())
@@ -862,6 +868,12 @@ fn base_builder() -> Builder<'static> {
                 && value.trim() != "http://www.w3.org/1999/xlink"
             {
                 return None;
+            }
+            // Strictly whitelist `data-papr-img-role` on `<img>` to fixed tokens.
+            if element == "img" && attribute == "data-papr-img-role" {
+                let trimmed = value.trim();
+                return matches!(trimmed, "icon" | "avatar" | "badge")
+                    .then_some(Cow::Borrowed(trimmed));
             }
             Some(Cow::Borrowed(value))
         });
@@ -1126,16 +1138,322 @@ fn contains_img_tag(html: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"<img") || w.eq_ignore_ascii_case(b"<ima"))
 }
 
-/// Promote a lazy-loaded image's real URL into `src` so it survives `sanitize`.
+/// Upper bound (in CSS pixels) for automatically promoting CSS/utility-class
+/// constrained small images (icons, avatars, badges) to HTML `width`/`height`
+/// attributes so high-resolution assets do not expand to full column width.
+pub(crate) const SMALL_IMG_MAX_PX: u32 = 96;
+
+/// Parse a CSS length value in `px`, `rem`, or `em` (using a 16px root/font
+/// baseline for `rem`/`em`) into rounded positive integer pixels.
+pub(crate) fn parse_css_length_px(raw_val: &str) -> Option<u32> {
+    let val = raw_val.trim();
+    let val = val
+        .strip_suffix("!important")
+        .or_else(|| {
+            let lower = val.to_ascii_lowercase();
+            lower
+                .ends_with("!important")
+                .then(|| &val[..val.len() - "!important".len()])
+        })
+        .unwrap_or(val)
+        .trim();
+    if val.is_empty() {
+        return None;
+    }
+    let lower = val.to_ascii_lowercase();
+    let (num_str, scale) = if let Some(n) = lower.strip_suffix("px") {
+        (n, 1.0_f64)
+    } else if let Some(n) = lower.strip_suffix("rem") {
+        (n, 16.0_f64)
+    } else {
+        let n = lower.strip_suffix("em")?;
+        (n, 16.0_f64)
+    };
+    let n = num_str.trim().parse::<f64>().ok()?;
+    let px = n * scale;
+    if px.is_finite() && (1.0..=100_000.0).contains(&px) {
+        Some(px.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Parse effective `(width, height)` pixel constraints from a CSS declaration
+/// block, checking `width`/`height` and falling back to small (`<= max_px`)
+/// `max-width`/`max-height` constraints (or clamping when both are specified).
+pub(crate) fn parse_css_box_dims(decls: &str, max_px: Option<u32>) -> (Option<u32>, Option<u32>) {
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    let mut max_w: Option<u32> = None;
+    let mut max_h: Option<u32> = None;
+
+    for decl in decls.split(';') {
+        let Some((name, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = name.trim();
+        if prop.eq_ignore_ascii_case("width") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                w = Some(px);
+            }
+        } else if prop.eq_ignore_ascii_case("height") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                h = Some(px);
+            }
+        } else if prop.eq_ignore_ascii_case("max-width") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                max_w = Some(px);
+            }
+        } else if prop.eq_ignore_ascii_case("max-height") {
+            if let Some(px) = parse_css_length_px(raw_val) {
+                max_h = Some(px);
+            }
+        }
+    }
+
+    let eff_w = match (w, max_w) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) if b <= SMALL_IMG_MAX_PX => Some(b),
+        _ => None,
+    };
+    let eff_h = match (h, max_h) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) if b <= SMALL_IMG_MAX_PX => Some(b),
+        _ => None,
+    };
+
+    match max_px {
+        Some(limit) => (eff_w.filter(|&v| v <= limit), eff_h.filter(|&v| v <= limit)),
+        None => (eff_w, eff_h),
+    }
+}
+
+/// Parse Tailwind-style small sizing utility classes (`w-3`..`w-24`,
+/// `h-3`..`h-24`, `size-3`..`size-24`, and arbitrary `[32px]`/`[2rem]` values)
+/// into `(width, height)` pixel dimensions capped at [`SMALL_IMG_MAX_PX`].
+pub(crate) fn parse_utility_class_dims(class_attr: &str) -> (Option<u32>, Option<u32>) {
+    fn parse_tw_value(val: &str) -> Option<u32> {
+        if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return parse_css_length_px(inner).filter(|&px| px <= SMALL_IMG_MAX_PX);
+        }
+        // Tailwind spacing scale: 1 unit = 0.25rem = 4px (covers `3`..`16`,
+        // half steps like `3.5`, and up to `24` = 96px).
+        let n = val.parse::<f64>().ok()?;
+        if !n.is_finite() || n < 1.0 || n > 24.0 {
+            return None;
+        }
+        // Only accept integer or `.5` spacing steps to avoid arbitrary floats.
+        let doubled = (n * 2.0).round();
+        if (n * 2.0 - doubled).abs() > 1e-6 {
+            return None;
+        }
+        let px = (n * 4.0).round() as u32;
+        (1..=SMALL_IMG_MAX_PX).contains(&px).then_some(px)
+    }
+
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+
+    for raw_tok in class_attr.split_whitespace() {
+        // Skip responsive/state-prefixed variants (e.g. `md:w-12`, `hover:w-8`).
+        if raw_tok.contains(':') {
+            continue;
+        }
+        if let Some(rest) = raw_tok.strip_prefix("size-") {
+            if let Some(px) = parse_tw_value(rest) {
+                w = Some(px);
+                h = Some(px);
+            }
+        } else if let Some(rest) = raw_tok
+            .strip_prefix("w-")
+            .or_else(|| raw_tok.strip_prefix("max-w-"))
+        {
+            if let Some(px) = parse_tw_value(rest) {
+                w = Some(px);
+            }
+        } else if let Some(rest) = raw_tok
+            .strip_prefix("h-")
+            .or_else(|| raw_tok.strip_prefix("max-h-"))
+        {
+            if let Some(px) = parse_tw_value(rest) {
+                h = Some(px);
+            }
+        }
+    }
+
+    (w, h)
+}
+
+/// Split a CSS `class` or `id` string into lowercase word tokens, breaking on
+/// whitespace, punctuation (`-`, `_`), and camelCase transitions so `userAvatar`
+/// yields `["user", "avatar"]` while `lexicon` stays `["lexicon"]`.
+fn split_ident_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        prev_lower = ch.is_ascii_lowercase();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Tokens indicating a large/editorial/cover image that should NOT be
+/// down-classified to a small icon/avatar/badge solely from a co-occurring
+/// token like `hero-logo` or `cover-icon`.
+fn has_large_image_token(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "hero"
+                | "cover"
+                | "banner"
+                | "featured"
+                | "poster"
+                | "wallpaper"
+                | "backdrop"
+                | "splash"
+                | "masthead"
+        )
+    })
+}
+
+/// Check whether a `class`/`id` string contains a large-image token such as
+/// `hero`, `cover`, `banner`, `featured`, or `poster`.
+pub(crate) fn has_large_image_class_or_id(class_or_id: &str) -> bool {
+    let tokens = split_ident_tokens(class_or_id);
+    has_large_image_token(&tokens)
+}
+
+/// Infer a whitelisted semantic small-image role (`"avatar"`, `"badge"`, or
+/// `"icon"`) from an `<img>` element's own `class`/`id` string.
+pub(crate) fn infer_semantic_img_role(class_or_id: &str) -> Option<&'static str> {
+    let tokens = split_ident_tokens(class_or_id);
+    if has_large_image_token(&tokens) {
+        return None;
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "avatar" | "avatars" | "gravatar"))
+    {
+        return Some("avatar");
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "badge" | "badges" | "sticker" | "stickers"))
+    {
+        return Some("badge");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "icon"
+                | "icons"
+                | "emoji"
+                | "emojis"
+                | "favicon"
+                | "favicons"
+                | "smiley"
+                | "smileys"
+                | "emoticon"
+                | "emoticons"
+        )
+    }) {
+        return Some("icon");
+    }
+    None
+}
+
+/// Infer a whitelisted semantic small-image role from an ancestor container's
+/// `class`/`id` string (stricter than [`infer_semantic_img_role`] so broad
+/// layout wrappers like `.author-bio` do not tag normal editorial photos).
+pub(crate) fn infer_parent_container_img_role(class_or_id: &str) -> Option<&'static str> {
+    let tokens = split_ident_tokens(class_or_id);
+    if has_large_image_token(&tokens) {
+        return None;
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "avatar" | "avatars" | "gravatar"))
+    {
+        return Some("avatar");
+    }
+    let has_person_prefix = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "author" | "byline" | "user" | "profile" | "comment"
+        )
+    });
+    let has_portrait_noun = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "img" | "image" | "photo" | "pic" | "picture" | "thumb" | "thumbnail" | "head" | "face"
+        )
+    });
+    if has_person_prefix && has_portrait_noun {
+        return Some("avatar");
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "badge" | "badges" | "sticker" | "stickers"))
+    {
+        return Some("badge");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "icon" | "icons" | "favicon" | "emoji" | "emojis" | "smiley" | "emoticon"
+        )
+    }) {
+        return Some("icon");
+    }
+    None
+}
+
+fn parse_html_dim_attr(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    let n = stripped.parse::<f64>().ok()?;
+    if n.is_finite() && (1.0..=100_000.0).contains(&n) {
+        Some(n.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Promote a lazy-loaded image's real URL into `src`, CSS/utility-class small
+/// dimensions into HTML `width`/`height` attributes, and semantic icon/avatar/
+/// badge classes into `data-papr-img-role` so they survive `sanitize`.
 /// Lazy-loading feeds ship `<img src="" data-src="https://…">` (or a tiny
 /// `data:` placeholder in `src`, or only a `srcset`); ammonia's default img
-/// whitelist keeps `src` but drops `data-*`/`srcset`, which would leave an
-/// `<img>` with nothing to load. Filling `src` here lets the recovered URL flow
-/// through the rest of the pipeline unchanged — relative-URL rewriting, the
-/// forced `no-referrer` policy, the webview load, and the `fetch_image` Referer
-/// fallback that handles hosts like `cdnfile.sspai.com`. Runs before `clean`,
-/// so ammonia still has the final say on safety; a rewrite failure falls back
-/// to the original HTML.
+/// whitelist keeps `src` (and `width`/`height`) but drops `data-*`/`srcset`/
+/// `style`/`class`. Filling `src`, explicit small dimensions, and whitelisted
+/// roles here lets them flow through the rest of the pipeline unchanged. Runs
+/// before `clean`, so ammonia still has the final say on safety; a rewrite
+/// failure falls back to the original HTML.
 fn promote_lazy_images(html: &str) -> Cow<'_, str> {
     if !contains_img_tag(html) {
         return Cow::Borrowed(html);
@@ -1169,6 +1487,51 @@ fn promote_lazy_images(html: &str) -> Cow<'_, str> {
                 if !url.is_empty() {
                     let _ = el.set_attribute("src", url);
                 }
+            }
+        }
+
+        let existing_w = parse_html_dim_attr(el.get_attribute("width").as_deref());
+        let existing_h = parse_html_dim_attr(el.get_attribute("height").as_deref());
+        let style_dims = el
+            .get_attribute("style")
+            .map(|s| parse_css_box_dims(&s, None))
+            .unwrap_or((None, None));
+        let class_attr = el.get_attribute("class");
+        let utility_dims = class_attr
+            .as_deref()
+            .map(parse_utility_class_dims)
+            .unwrap_or((None, None));
+
+        let promoted_w = style_dims.0.or(utility_dims.0);
+        let promoted_h = style_dims.1.or(utility_dims.1);
+
+        if existing_w.is_none() {
+            if let Some(px) = promoted_w {
+                let _ = el.set_attribute("width", &px.to_string());
+            }
+        }
+        if existing_h.is_none() {
+            if let Some(px) = promoted_h {
+                let _ = el.set_attribute("height", &px.to_string());
+            }
+        }
+
+        let final_w = existing_w.or(promoted_w);
+        let final_h = existing_h.or(promoted_h);
+        let is_explicitly_large = final_w.is_some_and(|w| w > SMALL_IMG_MAX_PX)
+            || final_h.is_some_and(|h| h > SMALL_IMG_MAX_PX);
+
+        if !is_explicitly_large && el.get_attribute("data-papr-img-role").is_none() {
+            let role = class_attr
+                .as_deref()
+                .and_then(infer_semantic_img_role)
+                .or_else(|| {
+                    el.get_attribute("id")
+                        .as_deref()
+                        .and_then(infer_semantic_img_role)
+                });
+            if let Some(role) = role {
+                let _ = el.set_attribute("data-papr-img-role", role);
             }
         }
         Ok(())
@@ -1340,6 +1703,384 @@ pub fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+/// Unwrap double-escaped CDATA wrappers (`<![CDATA[...]]>` or
+/// `&lt;![CDATA[...]]&gt;`) that survive a single XML decode pass.
+/// Supports leading/trailing whitespace, nested wrappers, and adjacent
+/// CDATA segments. Returns `Cow::Borrowed` with zero allocation when no
+/// CDATA marker is present.
+pub fn unwrap_escaped_cdata(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("CDATA[") {
+        return Cow::Borrowed(raw);
+    }
+
+    fn strip_one_pass(input: &str) -> Option<String> {
+        let mut out = String::with_capacity(input.len());
+        let mut changed = false;
+        let mut pos = 0usize;
+        let bytes = input.as_bytes();
+
+        while pos < bytes.len() {
+            let rest = &input[pos..];
+            if let Some(after_open) = rest.strip_prefix("<![CDATA[") {
+                if let Some(close_rel) = after_open.find("]]>") {
+                    out.push_str(&after_open[..close_rel]);
+                    pos += "<![CDATA[".len() + close_rel + "]]>".len();
+                    changed = true;
+                    continue;
+                }
+            } else if rest.len() >= 12
+                && rest.as_bytes()[..4].eq_ignore_ascii_case(b"&lt;")
+                && rest[4..].starts_with("![CDATA[")
+            {
+                let after_open = &rest[12..];
+                if let Some(close_rel) = find_escaped_cdata_end(after_open) {
+                    out.push_str(&after_open[..close_rel]);
+                    pos += 12 + close_rel + 6;
+                    changed = true;
+                    continue;
+                }
+            }
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+
+        changed.then_some(out)
+    }
+
+    fn find_escaped_cdata_end(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i + 6 <= bytes.len() {
+            if bytes[i] == b']'
+                && bytes[i + 1] == b']'
+                && bytes[i + 2..i + 6].eq_ignore_ascii_case(b"&gt;")
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let mut current: Option<String> = None;
+    for _ in 0..5 {
+        let src = current.as_deref().unwrap_or(raw);
+        let Some(next) = strip_one_pass(src) else {
+            break;
+        };
+        current = Some(next);
+    }
+
+    match current {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(raw),
+    }
+}
+
+/// Known HTML block/break tags whose removal inside a title should leave a
+/// space boundary so adjacent words do not merge.
+const TITLE_HTML_BLOCK_TAGS: &[&str] = &[
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+/// Known HTML inline tags stripped from titles without inserting spaces.
+/// Inline wrapper tags that frequently separate distinct title segments in CMS
+/// markup (e.g. `<span>Part one</span><span>Part two</span>`). Stripping these
+/// inserts a space when both surrounding characters are alphanumeric.
+const TITLE_HTML_BOUNDARY_INLINE_TAGS: &[&str] = &["a", "data", "span", "time"];
+
+/// Intra-word inline formatting tags (e.g. `un<b>der</b>line`, `<code>Vec</code>s`)
+/// stripped without inserting whitespace.
+const TITLE_HTML_INLINE_TAGS: &[&str] = &[
+    "abbr", "b", "bdi", "bdo", "cite", "code", "del", "dfn", "em", "font", "i", "img", "ins",
+    "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "strike", "strong", "sub", "sup",
+    "tt", "u", "var", "wbr",
+];
+
+/// Strip recognized HTML tags and comments from a title while preserving plain
+/// text comparisons and generic syntax such as `a < b` and `Vec<T>`.
+fn strip_known_html_tags(input: &str) -> String {
+    if !input.contains('<') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut pending_boundary_space = false;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            let ch = input[i..].chars().next().unwrap();
+            if pending_boundary_space {
+                if ch.is_alphanumeric() {
+                    out.push(' ');
+                }
+                pending_boundary_space = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Strip HTML comments `<!-- ... -->`.
+        if input[i..].starts_with("<!--") {
+            if let Some(end_rel) = input[i + 4..].find("-->") {
+                i += 4 + end_rel + 3;
+                continue;
+            }
+        }
+
+        let mut j = i + 1;
+        let is_closing = j < len && bytes[j] == b'/';
+        if is_closing {
+            j += 1;
+        }
+        let name_start = j;
+        while j < len && (bytes[j].is_ascii_alphanumeric()) {
+            j += 1;
+        }
+        let tag_name = &input[name_start..j];
+        if tag_name.is_empty() || !tag_name.as_bytes()[0].is_ascii_alphabetic() {
+            pending_boundary_space = false;
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        // Must be followed by `>`, `/`, or ASCII whitespace to be an HTML tag.
+        if j >= len || !matches!(bytes[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            pending_boundary_space = false;
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        // Find the closing `>`, respecting quoted attribute values.
+        let mut k = j;
+        let mut quote: Option<u8> = None;
+        let mut found_close = false;
+        while k < len {
+            let b = bytes[k];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                found_close = true;
+                break;
+            }
+            k += 1;
+        }
+        if !found_close {
+            pending_boundary_space = false;
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        let lower = tag_name.to_ascii_lowercase();
+        let is_block = TITLE_HTML_BLOCK_TAGS.contains(&lower.as_str());
+        let is_boundary_inline =
+            !is_block && TITLE_HTML_BOUNDARY_INLINE_TAGS.contains(&lower.as_str());
+        let is_inline =
+            !is_block && !is_boundary_inline && TITLE_HTML_INLINE_TAGS.contains(&lower.as_str());
+        if !is_block && !is_boundary_inline && !is_inline {
+            pending_boundary_space = false;
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        // Protect single-letter uppercase generics immediately preceded by an
+        // identifier character, e.g. `Vec<B>` or `Result<S>`, when there are no
+        // attributes and it is not a closing tag.
+        let attrs_part = input[j..k].trim();
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !is_closing
+            && tag_name.len() == 1
+            && tag_name.as_bytes()[0].is_ascii_uppercase()
+            && attrs_part.is_empty()
+            && prev_is_ident
+        {
+            pending_boundary_space = false;
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        if is_block {
+            out.push(' ');
+            pending_boundary_space = false;
+        } else if is_boundary_inline && out.chars().last().is_some_and(char::is_alphanumeric) {
+            pending_boundary_space = true;
+        }
+        i = k + 1;
+    }
+
+    out
+}
+
+/// Returns true for non-whitespace control characters (C0/C1/DEL) and Unicode
+/// bidirectional embedding/override/isolate controls (`U+202A`–`U+202E`,
+/// `U+2066`–`U+2069`) that can break single-line layout or spoof display order.
+fn is_disallowed_control_or_bidi(c: char) -> bool {
+    if matches!(c, '\t' | '\n' | '\r') {
+        return false;
+    }
+    c.is_control() || matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069)
+}
+
+/// Decode HTML/XML entities (named, decimal, hex), stripping disallowed control
+/// and bidi-override code points.
+///
+/// Runs up to two passes intentionally to clean up double-encoded RSS/Atom
+/// feeds (e.g. `&amp;quot;` → `"` and `&amp;amp;` → `&`), even though titles
+/// that literally discuss HTML entity syntax will also be decoded.
+pub(crate) fn decode_html_entities(input: &str) -> String {
+    fn decode_named_extra(token: &str) -> Option<&'static str> {
+        match token.to_ascii_lowercase().as_str() {
+            "amp" => Some("&"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "quot" => Some("\""),
+            "apos" => Some("'"),
+            "nbsp" | "ensp" | "emsp" | "thinsp" => Some(" "),
+            "mdash" => Some("—"),
+            "ndash" => Some("–"),
+            "hellip" => Some("…"),
+            "lsquo" => Some("‘"),
+            "rsquo" => Some("’"),
+            "ldquo" => Some("“"),
+            "rdquo" => Some("”"),
+            "middot" => Some("·"),
+            "bull" => Some("•"),
+            "laquo" => Some("«"),
+            "raquo" => Some("»"),
+            "copy" => Some("©"),
+            "reg" => Some("®"),
+            "trade" => Some("™"),
+            "times" => Some("×"),
+            "divide" => Some("÷"),
+            _ => None,
+        }
+    }
+
+    fn decode_once(s: &str) -> String {
+        if !s.contains('&') {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(amp_idx) = rest.find('&') {
+            out.push_str(&rest[..amp_idx]);
+            let after_amp = &rest[amp_idx + 1..];
+            let Some(semi_idx) = after_amp.find(';') else {
+                out.push('&');
+                rest = after_amp;
+                continue;
+            };
+            let token = &after_amp[..semi_idx];
+            if token.is_empty() || token.len() > 16 || token.contains(char::is_whitespace) {
+                out.push('&');
+                rest = after_amp;
+                continue;
+            }
+            let decoded = if let Some(num) = token.strip_prefix('#') {
+                let code =
+                    if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num.parse::<u32>().ok()
+                    };
+                code.and_then(char::from_u32).map(|c| {
+                    if is_disallowed_control_or_bidi(c) {
+                        String::new()
+                    } else {
+                        c.to_string()
+                    }
+                })
+            } else {
+                decode_named_extra(token).map(str::to_string)
+            };
+
+            if let Some(d) = decoded {
+                out.push_str(&d);
+                rest = &after_amp[semi_idx + 1..];
+            } else {
+                out.push('&');
+                rest = after_amp;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    let first = decode_once(input);
+    if first.contains('&') {
+        let second = decode_once(&first);
+        if second != first {
+            return second;
+        }
+    }
+    first
+}
+
+/// Normalize an article or feed title:
+/// 1. Unwrap double-escaped CDATA wrappers (`<![CDATA[...]]>` / `&lt;![CDATA[...]]&gt;`).
+/// 2. Strip HTML tags and comments while preserving legitimate math/generics
+///    (`a < b`, `Vec<T>`).
+/// 3. Decode HTML entities (including double-encoded entities like `&amp;quot;`,
+///    `&amp;amp;`, `&#39;`, `&nbsp;`).
+/// 4. Collapse newlines (`\r\n`, `\n`), tabs, non-breaking/full-width spaces,
+///    and consecutive whitespace into a single ASCII space and trim.
+pub fn normalize_title(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let unwrapped = unwrap_escaped_cdata(raw);
+    let stripped = strip_known_html_tags(&unwrapped);
+    let decoded = decode_html_entities(&stripped);
+    let unwrapped_after = unwrap_escaped_cdata(&decoded);
+    let filtered: String = unwrapped_after
+        .chars()
+        .filter(|&c| !is_disallowed_control_or_bidi(c))
+        .collect();
+    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -2390,5 +3131,191 @@ mod tests {
                 "{name} did not rewrite SVG use href: {out}"
             );
         }
+    }
+
+    #[test]
+    fn unwrap_escaped_cdata_strips_literal_nested_and_entity_escaped_wrappers() {
+        assert_eq!(unwrap_escaped_cdata("Plain text"), "Plain text");
+        assert_eq!(
+            unwrap_escaped_cdata("<![CDATA[Hello World]]>"),
+            "Hello World"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("  <![CDATA[<p>Body</p>]]>  ").trim(),
+            "<p>Body</p>"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("<![CDATA[<![CDATA[Nested Title]]>]]>"),
+            "Nested Title"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("&lt;![CDATA[Double Escaped]]&gt;"),
+            "Double Escaped"
+        );
+        assert_eq!(
+            unwrap_escaped_cdata("<![CDATA[Part 1 ]]><![CDATA[Part 2]]>"),
+            "Part 1 Part 2"
+        );
+    }
+
+    #[test]
+    fn normalize_title_cleans_cdata_html_entities_and_whitespace_while_keeping_generics() {
+        assert_eq!(
+            normalize_title("  <![CDATA[<b>Release</b> &amp;quot;2.0&amp;quot;]]>  "),
+            "Release \"2.0\""
+        );
+        assert_eq!(
+            normalize_title("Line 1\r\n\tLine 2\u{00a0}\u{3000}Line 3"),
+            "Line 1 Line 2 Line 3"
+        );
+        assert_eq!(
+            normalize_title("<code>Vec&lt;T&gt;</code> &amp;amp; a &lt; b &#39;ok&#39;&nbsp;!"),
+            "Vec<T> & a < b 'ok' !"
+        );
+        assert_eq!(
+            normalize_title("Why a < b && Vec<T> and Box<B> matter"),
+            "Why a < b && Vec<T> and Box<B> matter"
+        );
+        assert_eq!(
+            normalize_title("Hello<br/>World <span>inline</span> un<b>der</b>line"),
+            "Hello World inline underline"
+        );
+    }
+
+    #[test]
+    fn sanitize_promotes_inline_style_img_dimensions_and_keeps_section() {
+        let html = r#"<section><img src="https://example.com/avatar.png" style="width:42px;height:42px;border-radius:50%"><p>Bio</p></section>"#;
+        let out = sanitize(html, None);
+        assert!(out.contains("<section>"), "section stripped: {out}");
+        assert!(out.contains(r#"width="42""#), "width not promoted: {out}");
+        assert!(out.contains(r#"height="42""#), "height not promoted: {out}");
+        assert!(
+            !out.contains("style="),
+            "inline style should be stripped: {out}"
+        );
+    }
+
+    #[test]
+    fn sanitize_promotes_rem_em_max_width_tailwind_and_whitelists_img_role() {
+        let html = r#"<div>
+            <img src="https://example.com/a.png" style="width:2rem;height:1.5em">
+            <img src="https://example.com/b.png" style="max-width:36px;max-height:36px">
+            <img src="https://example.com/c.png" class="rounded-full size-8">
+            <img src="https://example.com/d.png" class="w-[28px] h-[28px]">
+            <img src="https://example.com/e.png" class="author-avatar">
+            <img src="https://example.com/f.png" class="site-badge">
+            <img src="https://example.com/g.png" class="post-emoji">
+            <img src="https://example.com/h.png" data-papr-img-role="arbitrary-evil">
+            <img src="https://example.com/i.png" class="logo" width="600" height="200">
+            <img src="https://example.com/j.png" class="hero-logo cover-banner">
+            <img src="https://example.com/k.png" class="site-logo">
+            <img src="https://example.com/l.png" class="logo" style="width:24px;height:24px">
+        </div>"#;
+        let out = sanitize(html, None);
+        assert!(
+            out.contains(r#"width="32""#) && out.contains(r#"height="24""#),
+            "rem/em dims not promoted: {out}"
+        );
+        assert!(
+            out.contains(r#"width="36""#) && out.contains(r#"height="36""#),
+            "max-width/max-height dims not promoted: {out}"
+        );
+        assert!(
+            out.contains(r#"width="28""#) && out.contains(r#"height="28""#),
+            "arbitrary tailwind dims not promoted: {out}"
+        );
+        assert!(
+            out.contains(r#"data-papr-img-role="avatar""#),
+            "avatar role missing: {out}"
+        );
+        assert!(
+            out.contains(r#"data-papr-img-role="badge""#),
+            "badge role missing: {out}"
+        );
+        assert!(
+            out.contains(r#"data-papr-img-role="icon""#),
+            "icon role missing: {out}"
+        );
+        assert!(
+            !out.contains("arbitrary-evil"),
+            "non-whitelisted data-papr-img-role must be stripped: {out}"
+        );
+        // Large 600x200 banner logo must not be tagged as a tiny icon.
+        let i_idx = out.find("example.com/i.png").expect("i.png present");
+        let i_tag_end = out[i_idx..].find('>').map(|o| i_idx + o).unwrap();
+        assert!(
+            !out[i_idx..i_tag_end].contains("data-papr-img-role"),
+            "large logo should not receive icon role: {}",
+            &out[i_idx..i_tag_end]
+        );
+        // Hero/cover banner classes must not be tagged as a tiny icon even with `logo`.
+        let j_idx = out.find("example.com/j.png").expect("j.png present");
+        let j_tag_end = out[j_idx..].find('>').map(|o| j_idx + o).unwrap();
+        assert!(
+            !out[j_idx..j_tag_end].contains("data-papr-img-role"),
+            "hero/cover logo should not receive icon role: {}",
+            &out[j_idx..j_tag_end]
+        );
+        // Unsized publisher/brand `site-logo` must NOT be crushed into an icon.
+        let k_idx = out.find("example.com/k.png").expect("k.png present");
+        let k_tag_end = out[k_idx..].find('>').map(|o| k_idx + o).unwrap();
+        assert!(
+            !out[k_idx..k_tag_end].contains("data-papr-img-role"),
+            "unsized site-logo should not receive icon role: {}",
+            &out[k_idx..k_tag_end]
+        );
+        // Explicitly small `logo` still preserves its inline pixel dimensions.
+        let l_idx = out.find("example.com/l.png").expect("l.png present");
+        let l_tag_end = out[l_idx..].find('>').map(|o| l_idx + o).unwrap();
+        assert!(
+            out[l_idx..l_tag_end].contains(r#"width="24""#)
+                && out[l_idx..l_tag_end].contains(r#"height="24""#),
+            "explicitly small logo should keep promoted dims: {}",
+            &out[l_idx..l_tag_end]
+        );
+    }
+
+    #[test]
+    fn normalize_title_matches_shared_frontend_fixtures() {
+        #[derive(serde::Deserialize)]
+        struct TitleFixture {
+            name: String,
+            input: String,
+            expected: String,
+        }
+        let raw = include_str!("../../../src/lib/titleNormalizeFixtures.json");
+        let fixtures: Vec<TitleFixture> =
+            serde_json::from_str(raw).expect("valid titleNormalizeFixtures.json");
+        assert!(
+            !fixtures.is_empty(),
+            "shared title normalization fixture list must not be empty"
+        );
+        for case in fixtures {
+            assert_eq!(
+                normalize_title(&case.input),
+                case.expected,
+                "fixture '{}' diverged in Rust normalize_title",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn infer_parent_container_img_role_excludes_large_image_tokens() {
+        assert_eq!(infer_parent_container_img_role("hero-author-photo"), None);
+        assert_eq!(infer_parent_container_img_role("cover-avatar"), None);
+        assert_eq!(infer_parent_container_img_role("banner-badge"), None);
+        assert_eq!(infer_parent_container_img_role("featured-icon"), None);
+        assert_eq!(infer_parent_container_img_role("poster-avatar"), None);
+        assert_eq!(
+            infer_parent_container_img_role("author-photo"),
+            Some("avatar")
+        );
+        assert_eq!(
+            infer_parent_container_img_role("user-avatar"),
+            Some("avatar")
+        );
+        assert_eq!(infer_parent_container_img_role("site-badge"), Some("badge"));
+        assert_eq!(infer_parent_container_img_role("inline-icon"), Some("icon"));
     }
 }

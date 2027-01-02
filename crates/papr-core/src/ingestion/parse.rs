@@ -103,7 +103,11 @@ impl RawParsedFeed {
             .or(self.podcast_xml.channel_image);
 
         ParsedFeed {
-            title: self.raw.title.map(|t| t.content),
+            title: self
+                .raw
+                .title
+                .map(|t| sanitize::normalize_title(&t.content))
+                .filter(|t| !t.is_empty()),
             site_url: self.site_url,
             description: self.raw.description.map(|t| t.content),
             icon,
@@ -544,7 +548,7 @@ fn extract_entry_meta(e: &Entry, base: &str) -> Option<EntryMeta> {
     let title = e
         .title
         .as_ref()
-        .map(|t| t.content.trim().to_string())
+        .map(|t| sanitize::normalize_title(&t.content))
         .filter(|t| !t.is_empty());
     let published_at = e
         .published
@@ -706,24 +710,25 @@ fn map_entry_with_meta(
 
     let content_body = e.content.as_ref().and_then(|c| c.body.as_deref());
     let summary_raw = e.summary.as_ref().map(|s| s.content.as_str());
-    let (raw_html, raw_html_is_summary) = match content_body {
+    let (raw_html_src, raw_html_is_summary) = match content_body {
         Some(body) => (body, false),
         None => match summary_raw {
             Some(s) => (s, true),
             None => ("", false),
         },
     };
+    let raw_html = sanitize::unwrap_escaped_cdata(raw_html_src);
     let arxiv_links = url
         .as_deref()
         .and_then(extract_arxiv_id)
         .map(|id| arxiv_paper_links_html(&id));
     let content_html = match (raw_html.is_empty(), arxiv_links) {
         (true, None) => None,
-        (false, None) => Some(sanitizer.sanitize(raw_html)),
+        (false, None) => Some(sanitizer.sanitize(&raw_html)),
         (true, Some(links)) => Some(sanitizer.sanitize(&links)),
         (false, Some(links)) => {
             let mut combined = String::with_capacity(raw_html.len() + links.len() + 1);
-            combined.push_str(raw_html);
+            combined.push_str(&raw_html);
             combined.push('\n');
             combined.push_str(&links);
             Some(sanitizer.sanitize(&combined))
@@ -732,14 +737,14 @@ fn map_entry_with_meta(
     let body_text = if raw_html.is_empty() {
         String::new()
     } else {
-        sanitize::html_to_text(raw_html)
+        sanitize::html_to_text(&raw_html)
     };
 
     let summary = if raw_html_is_summary {
         (!body_text.is_empty()).then(|| body_text.clone())
     } else {
         summary_raw
-            .map(sanitize::html_to_text)
+            .map(|s| sanitize::html_to_text(&sanitize::unwrap_escaped_cdata(s)))
             .filter(|s| !s.is_empty())
     };
 
@@ -1726,5 +1731,40 @@ mod tests {
             prefiltered_95_ms < full_ms,
             "expected 95%-known pre-filtered parse ({prefiltered_95_ms:.2}ms) to be faster than full parse ({full_ms:.2}ms)"
         );
+    }
+
+    #[test]
+    fn parse_feed_normalizes_double_escaped_cdata_titles_and_bodies() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>&lt;![CDATA[Example &lt;b&gt;Feed&lt;/b&gt;
+      News]]&gt;</title>
+    <link>https://example.com/</link>
+    <item>
+      <guid>item-cdata-1</guid>
+      <link>https://example.com/posts/1</link>
+      <title>&lt;![CDATA[&lt;b&gt;Rust&lt;/b&gt; &amp;amp;quot;Vec&amp;lt;T&amp;gt;&amp;amp;quot;
+        Update]]&gt;</title>
+      <description>&lt;![CDATA[&lt;p&gt;First paragraph.&lt;/p&gt;&lt;p&gt;Second paragraph.&lt;/p&gt;]]&gt;</description>
+    </item>
+  </channel>
+</rss>"#;
+
+        let parsed = super::parse_feed(xml.as_bytes(), "https://example.com/feed.xml").unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Example Feed News"));
+        assert_eq!(parsed.articles.len(), 1);
+        let art = &parsed.articles[0];
+        assert_eq!(art.title, "Rust \"Vec<T>\" Update");
+        let html = art.content_html.as_deref().unwrap_or("");
+        assert!(html.contains("<p>First paragraph.</p>"), "html: {html}");
+        assert!(html.contains("<p>Second paragraph.</p>"), "html: {html}");
+        assert!(!html.contains("]]>"), "stray CDATA suffix in html: {html}");
+        assert!(
+            !art.body_text.contains("]]>"),
+            "body_text: {}",
+            art.body_text
+        );
+        assert!(art.body_text.contains("First paragraph."));
     }
 }

@@ -151,6 +151,56 @@ pub fn lead_image(html: &str, base: &str) -> Option<String> {
     lead_image_from_doc(&doc, base)
 }
 
+/// Extract the longest `articleBody` string from `<script type="application/ld+json">`
+/// blocks (supporting top-level objects, arrays, and `@graph` arrays), preferring
+/// `Article` / `NewsArticle` / `BlogPosting` and related article schema types.
+pub(crate) fn extract_json_ld_article_body(html: &str) -> Option<String> {
+    if !html.to_ascii_lowercase().contains("ld+json") {
+        return None;
+    }
+    let doc = Html::parse_document(html);
+    let mut all_nodes: Vec<Value> = Vec::new();
+    let mut id_index: HashMap<String, Value> = HashMap::new();
+
+    for script in doc.select(&JSON_LD_SEL) {
+        let raw: String = script.text().collect();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        collect_json_ld_nodes(&val, &mut all_nodes, &mut id_index);
+    }
+
+    if all_nodes.is_empty() {
+        return None;
+    }
+
+    let mut best_article: Option<String> = None;
+    let mut best_other: Option<String> = None;
+
+    for node in &all_nodes {
+        let Some(body) = string_field(node, "articleBody") else {
+            continue;
+        };
+        let target = if node_priority(node) == 0 {
+            &mut best_article
+        } else {
+            &mut best_other
+        };
+        if target
+            .as_ref()
+            .is_none_or(|prev| body.chars().count() > prev.chars().count())
+        {
+            *target = Some(body);
+        }
+    }
+
+    best_article.or(best_other)
+}
+
 fn lead_image_from_doc(doc: &Html, base: &str) -> Option<String> {
     doc.select(&LEAD_IMAGE_SELECTORS).find_map(|el| {
         let raw = el
@@ -374,7 +424,8 @@ fn resolve_image_url(
 /// ` : Site`) ONLY when that segment matches one of the verified site signals
 /// (`og:site_name`, JSON-LD `publisher`, or the URL's host/domain).
 pub fn clean_title(raw_title: &str, site_names: &[&str], url: &str) -> String {
-    let title = raw_title.trim();
+    let normalized = crate::sanitize::normalize_title(raw_title);
+    let title = normalized.as_str();
     if title.is_empty() {
         return String::new();
     }
@@ -557,6 +608,18 @@ mod tests {
                 "https://acme.test/compilers"
             ),
             "Part 1 - Introduction to Compilers"
+        );
+    }
+
+    #[test]
+    fn clean_title_normalizes_cdata_html_entities_and_newlines() {
+        assert_eq!(
+            clean_title(
+                "<![CDATA[<b>Deep\n  Dive</b> &amp;quot;Vec<T>&amp;quot; | Example Site]]>",
+                &["Example Site"],
+                "https://example.com/post"
+            ),
+            "Deep Dive \"Vec<T>\""
         );
     }
 }

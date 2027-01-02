@@ -155,4 +155,42 @@ describe("classifyBodyImage", () => {
     large.setAttribute("height", "800");
     expect(classifyBodyImage(large)).toBe("large");
   });
+
+  it("classifies high-resolution avatars with small HTML width/height attributes as inline", () => {
+    const avatar = document.createElement("img");
+    avatar.setAttribute("width", "42");
+    avatar.setAttribute("height", "42");
+    Object.defineProperty(avatar, "naturalWidth", { value: 460 });
+    Object.defineProperty(avatar, "naturalHeight", { value: 460 });
+    expect(classifyBodyImage(avatar)).toBe("inline");
+
+    const tinyWidth = document.createElement("img");
+    tinyWidth.setAttribute("width", "32");
+    Object.defineProperty(tinyWidth, "naturalWidth", { value: 512 });
+    Object.defineProperty(tinyWidth, "naturalHeight", { value: 512 });
+    expect(classifyBodyImage(tinyWidth)).toBe("inline");
+
+    const mediumConstrained = document.createElement("img");
+    mediumConstrained.setAttribute("width", "72");
+    mediumConstrained.setAttribute("height", "72");
+    Object.defineProperty(mediumConstrained, "naturalWidth", { value: 512 });
+    Object.defineProperty(mediumConstrained, "naturalHeight", { value: 512 });
+    expect(classifyBodyImage(mediumConstrained)).toBe("small");
+  });
+
+  it("prioritizes whitelisted data-papr-img-role over high-resolution natural dimensions", () => {
+    for (const role of ["icon", "avatar", "badge"] as const) {
+      const img = document.createElement("img");
+      img.dataset.paprImgRole = role;
+      Object.defineProperty(img, "naturalWidth", { value: 512 });
+      Object.defineProperty(img, "naturalHeight", { value: 512 });
+      expect(classifyBodyImage(img)).toBe("inline");
+    }
+
+    const unknownRole = document.createElement("img");
+    unknownRole.dataset.paprImgRole = "hero";
+    Object.defineProperty(unknownRole, "naturalWidth", { value: 1200 });
+    Object.defineProperty(unknownRole, "naturalHeight", { value: 800 });
+    expect(classifyBodyImage(unknownRole)).toBe("large");
+  });
 });

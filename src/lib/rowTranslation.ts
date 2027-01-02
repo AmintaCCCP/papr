@@ -6,6 +6,7 @@
 import type { ListTranslationJob } from "../listTranslation";
 import type { ArticleSummary } from "../types";
 import { normalizeBcp47Lang } from "./lang";
+import { normalizeTitle } from "./titleNormalize";
 
 export interface RowTranslation {
   /** A translated title/snippet is being shown. */
@@ -43,10 +44,13 @@ export const resolveRowTranslation = (
   unknownError: string,
   bilingual = true,
 ): RowTranslation => {
+  const sourceTitle = normalizeTitle(source.title);
   const show = mode === "auto";
   const translated = job?.status === "done" && (!!job.title || !!job.snippet);
   const hasTranslation = show && translated;
-  const translatedTitle = hasTranslation ? job?.title?.trim() || "" : "";
+  const translatedTitle = hasTranslation
+    ? normalizeTitle(job?.title ?? "")
+    : "";
   const translatedSnippet = hasTranslation ? job?.snippet?.trim() || "" : "";
   const translatedLang = hasTranslation
     ? normalizeBcp47Lang(job?.lang)
@@ -55,15 +59,15 @@ export const resolveRowTranslation = (
     hasTranslation &&
     bilingual &&
     translatedTitle.length > 0 &&
-    translatedTitle !== source.title.trim();
+    translatedTitle !== sourceTitle;
   return {
     hasTranslation,
     isTranslating:
       show && (job?.status === "queued" || job?.status === "translating"),
     error: show && job?.status === "error" ? job.error || unknownError : null,
-    title: translatedTitle || source.title,
+    title: translatedTitle || sourceTitle,
     titleLang: translatedTitle ? translatedLang : undefined,
-    originalTitle: showOriginalTitle ? source.title : null,
+    originalTitle: showOriginalTitle ? sourceTitle : null,
     snippet: hasTranslation ? job!.snippet || source.snippet : source.snippet,
     snippetLang: translatedSnippet ? translatedLang : undefined,
     translatedLang,
