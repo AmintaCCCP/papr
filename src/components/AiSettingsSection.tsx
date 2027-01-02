@@ -29,27 +29,33 @@ import Icon from "./Icon";
 import LocalTtsSettingsPanel from "./LocalTtsSettingsPanel";
 import { Row, Select, Slider, Toggle } from "./SettingsControls";
 
+// Keep in sync with `SETTING_TIMELINE_SUMMARY_MAX_ARTICLES`,
+// `TIMELINE_SUMMARY_MAX_ARTICLES_{DEFAULT,MIN,MAX}`, and
+// `parse_timeline_summary_max_articles` in `crates/papr-core/src/db.rs`.
 const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT = 50;
 const TIMELINE_SUMMARY_MAX_ARTICLES_MIN = 10;
 const TIMELINE_SUMMARY_MAX_ARTICLES_MAX = 200;
 const TIMELINE_SUMMARY_MAX_ARTICLES_STEP = 5;
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
 
-function clampTimelineSummaryMaxArticles(
+export function clampTimelineSummaryMaxArticles(
   raw: string | null | undefined,
 ): number {
   if (typeof raw !== "string") return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
   const trimmed = raw.trim();
-  if (!/^-?\d+$/.test(trimmed)) return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
-  const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed)) {
-    return trimmed.startsWith("-")
-      ? TIMELINE_SUMMARY_MAX_ARTICLES_MIN
-      : TIMELINE_SUMMARY_MAX_ARTICLES_MAX;
+  if (!/^[+-]?\d+$/.test(trimmed)) return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  const parsed = BigInt(trimmed);
+  if (parsed < I64_MIN || parsed > I64_MAX) {
+    return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
   }
-  return Math.min(
-    TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
-    Math.max(TIMELINE_SUMMARY_MAX_ARTICLES_MIN, parsed),
-  );
+  if (parsed < BigInt(TIMELINE_SUMMARY_MAX_ARTICLES_MIN)) {
+    return TIMELINE_SUMMARY_MAX_ARTICLES_MIN;
+  }
+  if (parsed > BigInt(TIMELINE_SUMMARY_MAX_ARTICLES_MAX)) {
+    return TIMELINE_SUMMARY_MAX_ARTICLES_MAX;
+  }
+  return Number(parsed);
 }
 
 type TtsMode = "auto" | "cloud" | "local" | "os";

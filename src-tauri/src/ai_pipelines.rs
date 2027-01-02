@@ -584,6 +584,44 @@ pub(crate) async fn run_briefing(
     run_briefing_with_options(app, req, BriefingRunOptions::default(), on_token).await
 }
 
+#[allow(clippy::too_many_arguments)]
+fn load_briefing_candidate_articles(
+    conn: &rusqlite::Connection,
+    feed_id: Option<i64>,
+    folder_id: Option<i64>,
+    unread_only: bool,
+    starred_only: bool,
+    days: i64,
+    as_of_utc: Option<&str>,
+) -> AppResult<Vec<papr_core::models::ToolArticleHit>> {
+    let max_articles = db::load_timeline_summary_max_articles(conn);
+    match as_of_utc {
+        Some(until) => db::tool_list_articles_window_capped(
+            conn,
+            feed_id,
+            folder_id,
+            unread_only,
+            starred_only,
+            days,
+            until,
+            max_articles,
+            db::TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+        ),
+        None => db::tool_list_recent_articles_capped(
+            conn,
+            feed_id,
+            folder_id,
+            None,
+            unread_only,
+            starred_only,
+            false,
+            Some(days),
+            max_articles,
+            db::TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+        ),
+    }
+}
+
 pub(crate) async fn run_briefing_with_options(
     app: &AppHandle,
     req: BriefingRequest,
@@ -617,29 +655,15 @@ pub(crate) async fn run_briefing_with_options(
         .db
         .read(move |conn| {
             let engine_cfg = load_briefing_engine_config(conn);
-            let articles = match as_of_utc.as_deref() {
-                Some(until) => db::tool_list_articles_window(
-                    conn,
-                    feed_id,
-                    folder_id,
-                    unread_only,
-                    starred_only,
-                    days,
-                    until,
-                    40,
-                )?,
-                None => db::tool_list_recent_articles(
-                    conn,
-                    feed_id,
-                    folder_id,
-                    None,
-                    unread_only,
-                    starred_only,
-                    false,
-                    Some(days),
-                    40,
-                )?,
-            };
+            let articles = load_briefing_candidate_articles(
+                conn,
+                feed_id,
+                folder_id,
+                unread_only,
+                starred_only,
+                days,
+                as_of_utc.as_deref(),
+            )?;
 
             // Map feed_id -> folder_name via existing read-only DB helpers for
             // folder-balanced quotas and profile resolution.
@@ -2452,5 +2476,57 @@ mod tests {
             loaded.schedule_overrides.get("12").and_then(|v| v.profile),
             Some(ai::ProcessingProfile::TechDeepDive)
         );
+    }
+
+    #[test]
+    fn briefing_candidate_articles_respect_timeline_summary_max_articles() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title, source_type) VALUES ('https://example.com/briefing.xml', 'Synthetic Briefing Feed', 'rss')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+
+        for i in 0..90 {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, published_at, is_read, is_starred)
+                 VALUES (?1, ?2, ?3, 'Synthetic body', datetime('now', ?4), 0, 0)",
+                rusqlite::params![
+                    feed_id,
+                    format!("briefing-synth-{i}"),
+                    format!("Synthetic Briefing Article {i}"),
+                    format!("-{i} minutes"),
+                ],
+            )
+            .unwrap();
+        }
+
+        let until = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        // Default (unset) -> 50 for both live and windowed paths.
+        let default_live =
+            load_briefing_candidate_articles(&conn, None, None, false, false, 7, None).unwrap();
+        assert_eq!(default_live.len(), 50);
+        let default_win =
+            load_briefing_candidate_articles(&conn, None, None, false, false, 7, Some(&until))
+                .unwrap();
+        assert_eq!(default_win.len(), 50);
+
+        // Custom setting 80 -> exceeds the old hardcoded 40 cap.
+        db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "80").unwrap();
+        let live80 =
+            load_briefing_candidate_articles(&conn, None, None, false, false, 7, None).unwrap();
+        assert_eq!(live80.len(), 80);
+        let win80 =
+            load_briefing_candidate_articles(&conn, None, None, false, false, 7, Some(&until))
+                .unwrap();
+        assert_eq!(win80.len(), 80);
+
+        // Lower bound clamp -> 10.
+        db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "1").unwrap();
+        let live_min =
+            load_briefing_candidate_articles(&conn, None, None, false, false, 7, None).unwrap();
+        assert_eq!(live_min.len(), 10);
     }
 }

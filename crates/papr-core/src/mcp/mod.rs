@@ -38,29 +38,11 @@ use tokio::sync::OnceCell;
 
 const READ_TRUNCATE: usize = 1500;
 const BATCH_TRUNCATE: usize = 600;
-const SETTING_TIMELINE_SUMMARY_MAX_ARTICLES: &str = "timeline_summary_max_articles";
-const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT: i64 = 50;
-const TIMELINE_SUMMARY_MAX_ARTICLES_MIN: i64 = 10;
-const TIMELINE_SUMMARY_MAX_ARTICLES_MAX: i64 = 200;
+/// Upper bound for a single `papr://feed/{id}` MCP resource read so clients
+/// that inline full resource bodies into prompts do not receive 100KB+ payloads
+/// when the user raises `timeline_summary_max_articles` up to 200.
+const FEED_RESOURCE_MAX_LIMIT: i64 = 50;
 const SEARCH_LIMIT: i64 = 20;
-
-fn parse_timeline_summary_max_articles(raw: Option<&str>) -> i64 {
-    raw.and_then(|s| s.trim().parse::<i64>().ok())
-        .map(|v| {
-            v.clamp(
-                TIMELINE_SUMMARY_MAX_ARTICLES_MIN,
-                TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
-            )
-        })
-        .unwrap_or(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT)
-}
-
-fn load_timeline_summary_max_articles(conn: &Connection) -> i64 {
-    let raw = db::get_setting(conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES)
-        .ok()
-        .flatten();
-    parse_timeline_summary_max_articles(raw.as_deref())
-}
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -921,8 +903,8 @@ async fn tool_list_articles(state: &McpState, args: &Value) -> Result<Value, Too
     state
         .read_db(move |conn| {
             let limit = match requested_limit {
-                Some(n) => clamp_limit(n).min(TIMELINE_SUMMARY_MAX_ARTICLES_MAX),
-                None => load_timeline_summary_max_articles(conn),
+                Some(n) => clamp_limit(n).min(db::TIMELINE_SUMMARY_MAX_ARTICLES_MAX),
+                None => db::load_timeline_summary_max_articles(conn),
             };
             list_articles_from_conn(conn, &query, unread_only, limit, offset, triage_filter)
         })
@@ -1837,7 +1819,13 @@ async fn handle_resources_read(state: &McpState, params: &Value) -> Result<Value
         }
         _ if uri.starts_with("papr://feed/") => {
             let id = parse_uri_id(uri, "papr://feed/")?;
-            tool_list_articles(state, &json!({ "feed_id": id })).await
+            let resource_limit = state
+                .read_db(|conn| {
+                    Ok(db::load_timeline_summary_max_articles(conn).min(FEED_RESOURCE_MAX_LIMIT))
+                })
+                .await
+                .unwrap_or(FEED_RESOURCE_MAX_LIMIT);
+            tool_list_articles(state, &json!({ "feed_id": id, "limit": resource_limit })).await
         }
         _ => {
             return Err((
@@ -2931,10 +2919,47 @@ mod tests {
         assert_eq!(default_resource["limit"], 50);
         assert_eq!(default_resource["returned"], 50);
 
-        // 2. Setting 80 applies to list_articles and papr://feed/{id}; explicit limit still overrides.
+        // 2. Setting 20 applies to both list_articles and papr://feed/{id}.
         {
             let conn = db::open(&db_path).unwrap();
-            db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "80").unwrap();
+            db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "20").unwrap();
+        }
+        let responses = run_requests(
+            &state,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": {} }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "resources/read",
+                    "params": { "uri": format!("papr://feed/{feed_id}") }
+                }),
+            ],
+        )
+        .await;
+        let list20 = parse_tool_payload(&responses[0]);
+        assert_eq!(list20["limit"], 20);
+        assert_eq!(list20["returned"], 20);
+
+        let res20: Value = serde_json::from_str(
+            responses[1]["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res20["limit"], 20);
+        assert_eq!(res20["returned"], 20);
+
+        // 3. Setting 80 applies to list_articles, while papr://feed/{id} is capped at
+        // FEED_RESOURCE_MAX_LIMIT (50); explicit limit still overrides list_articles.
+        {
+            let conn = db::open(&db_path).unwrap();
+            db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "80").unwrap();
         }
         let responses = run_requests(
             &state,
@@ -2976,8 +3001,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(res80["limit"], 80);
-        assert_eq!(res80["returned"], 80);
+        assert_eq!(res80["limit"], FEED_RESOURCE_MAX_LIMIT);
+        assert_eq!(res80["returned"], FEED_RESOURCE_MAX_LIMIT);
 
         let explicit12 = parse_tool_payload(&responses[2]);
         assert_eq!(explicit12["limit"], 12);
@@ -2987,10 +3012,10 @@ mod tests {
         assert_eq!(explicit_clamped["limit"], 200);
         assert_eq!(explicit_clamped["returned"], 140);
 
-        // 3. Setting 120 works beyond the previous 30 cap.
+        // 4. Setting 120 works beyond the previous 30 cap.
         {
             let conn = db::open(&db_path).unwrap();
-            db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "120").unwrap();
+            db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, "120").unwrap();
         }
         let responses = run_requests(
             &state,
@@ -3006,11 +3031,11 @@ mod tests {
         assert_eq!(list120["limit"], 120);
         assert_eq!(list120["returned"], 120);
 
-        // 4. Out-of-range / invalid settings are safely clamped or fall back to default.
+        // 5. Out-of-range / invalid settings are safely clamped or fall back to default.
         for (raw, expected_limit) in [("0", 10), ("999", 200), ("abc", 50)] {
             {
                 let conn = db::open(&db_path).unwrap();
-                db::set_setting(&conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, raw).unwrap();
+                db::set_setting(&conn, db::SETTING_TIMELINE_SUMMARY_MAX_ARTICLES, raw).unwrap();
             }
             let responses = run_requests(
                 &state,

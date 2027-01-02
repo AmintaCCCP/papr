@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudTtsModelsResult } from "../api";
 import i18n from "../i18n";
 import type { AiRoutingConfig } from "../types";
-import AiSettingsSection from "./AiSettingsSection";
+import AiSettingsSection, {
+  clampTimelineSummaryMaxArticles,
+} from "./AiSettingsSection";
 
 const h = vi.hoisted(() => {
   const config: AiRoutingConfig = {
@@ -802,5 +804,26 @@ describe("AiSettingsSection", () => {
           ?.textContent,
       ).toContain("HTTP 401 Unauthorized: invalid key"),
     );
+  });
+
+  it("parses and clamps timeline_summary_max_articles identically to Rust i64 parsing", () => {
+    expect(clampTimelineSummaryMaxArticles(null)).toBe(50);
+    expect(clampTimelineSummaryMaxArticles(undefined)).toBe(50);
+    expect(clampTimelineSummaryMaxArticles("")).toBe(50);
+    expect(clampTimelineSummaryMaxArticles("invalid")).toBe(50);
+    expect(clampTimelineSummaryMaxArticles("80abc")).toBe(50);
+    expect(clampTimelineSummaryMaxArticles(" 120 ")).toBe(120);
+    expect(clampTimelineSummaryMaxArticles("+75")).toBe(75);
+    expect(clampTimelineSummaryMaxArticles("0")).toBe(10);
+    expect(clampTimelineSummaryMaxArticles("-25")).toBe(10);
+    expect(clampTimelineSummaryMaxArticles("999")).toBe(200);
+    // Exact i64 boundaries clamp to MIN / MAX.
+    expect(clampTimelineSummaryMaxArticles("-9223372036854775808")).toBe(10);
+    expect(clampTimelineSummaryMaxArticles("9223372036854775807")).toBe(200);
+    // Beyond i64 boundaries fall back to default (50), matching Rust str::parse::<i64>().
+    expect(clampTimelineSummaryMaxArticles("9223372036854775808")).toBe(50);
+    expect(clampTimelineSummaryMaxArticles("99999999999999999999")).toBe(50);
+    expect(clampTimelineSummaryMaxArticles("-9223372036854775809")).toBe(50);
+    expect(clampTimelineSummaryMaxArticles("-99999999999999999999")).toBe(50);
   });
 });
