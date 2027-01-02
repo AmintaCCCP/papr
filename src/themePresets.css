@@ -245,12 +245,13 @@
   --bento-shadow:
     0 8px 24px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --bento-card-glow: 0 2px 12px rgba(96, 165, 250, 0.14);
-  --bento-quote-bg: rgba(96, 165, 250, 0.1);
+  --bento-quote-bg: rgba(96, 165, 250, 0.06);
 
   --ink: #e5ecf6;
   --ink-2: #b9c6da;
   --muted: #8b9bb6;
-  --muted-2: #8494af;
+  --muted-2: #8c9cb7;
+  --danger: oklch(0.71 0.16 28);
   --hair: rgba(164, 192, 235, 0.1);
   --hair-strong: rgba(164, 192, 235, 0.18);
   --control-border: rgba(164, 192, 235, 0.5);

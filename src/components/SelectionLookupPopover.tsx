@@ -1,6 +1,8 @@
 import {
+  type KeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -279,6 +281,31 @@ export default function SelectionLookupPopover({
 
   const hasContent = result.trim().length > 0;
   const isBusy = status === "loading" || status === "streaming";
+  const tabsId = useId();
+  const translateTabId = `${tabsId}-tab-translate`;
+  const explainTabId = `${tabsId}-tab-explain`;
+  const panelId = `${tabsId}-panel`;
+  const tabRefs = useRef<Record<LookupMode, HTMLButtonElement | null>>({
+    translate: null,
+    explain: null,
+  });
+
+  const handleTabsKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const order: LookupMode[] = ["translate", "explain"];
+    const idx = order.indexOf(mode);
+    let next: LookupMode | null = null;
+    if (e.key === "ArrowRight") next = order[(idx + 1) % order.length];
+    else if (e.key === "ArrowLeft")
+      next = order[(idx - 1 + order.length) % order.length];
+    else if (e.key === "Home") next = order[0];
+    else if (e.key === "End") next = order[order.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    tabRefs.current[next]?.focus();
+    if (next !== mode) {
+      handleModeSwitch(next);
+    }
+  };
 
   return (
     <div
@@ -294,11 +321,18 @@ export default function SelectionLookupPopover({
           className="sel-lookup-tabs"
           role="tablist"
           aria-label={copy.modeTabsLabel}
+          onKeyDown={handleTabsKeyDown}
         >
           <button
+            ref={(el) => {
+              tabRefs.current.translate = el;
+            }}
+            id={translateTabId}
             type="button"
             role="tab"
             aria-selected={mode === "translate"}
+            aria-controls={panelId}
+            tabIndex={mode === "translate" ? 0 : -1}
             className={`sel-lookup-tab${mode === "translate" ? " active" : ""}`}
             onClick={() => handleModeSwitch("translate")}
           >
@@ -306,9 +340,15 @@ export default function SelectionLookupPopover({
             <span>{copy.tabTranslate}</span>
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current.explain = el;
+            }}
+            id={explainTabId}
             type="button"
             role="tab"
             aria-selected={mode === "explain"}
+            aria-controls={panelId}
+            tabIndex={mode === "explain" ? 0 : -1}
             className={`sel-lookup-tab${mode === "explain" ? " active" : ""}`}
             onClick={() => handleModeSwitch("explain")}
           >
@@ -368,7 +408,13 @@ export default function SelectionLookupPopover({
         </div>
       )}
 
-      <div className="sel-lookup-body" aria-live="polite">
+      <div
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={mode === "translate" ? translateTabId : explainTabId}
+        className="sel-lookup-body"
+        aria-live="polite"
+      >
         {status === "loading" && !hasContent && (
           <div className="sel-lookup-loading">
             <Icon name="sparkle" size={13} />

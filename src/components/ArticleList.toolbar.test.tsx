@@ -231,4 +231,80 @@ describe("ArticleList toolbar controls", () => {
     );
     expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
+
+  it("renders .list-more-menu as a non-modal dialog with switch/radiogroup semantics and restores focus on Escape", async () => {
+    const { container } = renderToolbar();
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="list-more-menu-btn"]',
+    )!;
+    expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = document.querySelector<HTMLElement>(".list-more-menu")!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("false");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.getAttribute("aria-controls")).toBe(dialog.id);
+    expect(
+      dialog.querySelector(
+        '[role="menu"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
+      ),
+    ).toBeNull();
+    const radioGroup = dialog.querySelector<HTMLElement>(
+      '[role="radiogroup"]',
+    )!;
+    expect(radioGroup).toBeTruthy();
+    const radios = Array.from(
+      radioGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    );
+    const lastIdx = radios.length - 1;
+    expect(radios.length).toBeGreaterThanOrEqual(4);
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[0].getAttribute("tabindex")).toBe("0");
+    expect(
+      radios.slice(1).every((r) => r.getAttribute("tabindex") === "-1"),
+    ).toBe(true);
+
+    // ArrowDown / ArrowUp / End / Home move selection, roving tabindex, and focus.
+    radios[0].focus();
+    fireEvent.keyDown(radioGroup, { key: "ArrowDown" });
+    expect(radios[1].getAttribute("aria-checked")).toBe("true");
+    expect(radios[1].getAttribute("tabindex")).toBe("0");
+    expect(radios[0].getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(radios[1]);
+
+    fireEvent.keyDown(radioGroup, { key: "End" });
+    expect(radios[lastIdx].getAttribute("aria-checked")).toBe("true");
+    expect(radios[lastIdx].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(radios[lastIdx]);
+
+    fireEvent.keyDown(radioGroup, { key: "ArrowRight" });
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[0].getAttribute("tabindex")).toBe("0");
+    expect(document.activeElement).toBe(radios[0]);
+
+    fireEvent.keyDown(radioGroup, { key: "ArrowUp" });
+    expect(radios[lastIdx].getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(radios[lastIdx]);
+
+    fireEvent.keyDown(radioGroup, { key: "Home" });
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(radios[0]);
+
+    expect(dialog.querySelectorAll('[role="switch"]').length).toBeGreaterThan(
+      0,
+    );
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape closes the dialog and restores focus to trigger.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(document.querySelector(".list-more-menu")).toBeNull();
+    });
+    expect(document.activeElement).toBe(trigger);
+  });
 });

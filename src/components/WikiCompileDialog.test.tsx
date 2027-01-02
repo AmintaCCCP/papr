@@ -494,14 +494,18 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     const firstTab = screen.getByRole("tab", {
       name: /分布式共识与 Raft 演进/,
     });
-    expect(firstTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-0");
-    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
-
     const secondTab = screen.getByRole("tab", {
       name: /本地优先软件的数据主权/,
     });
+    expect(firstTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-0");
+    expect(document.getElementById("wiki-draft-panel-0")).toBeTruthy();
+    expect(secondTab.getAttribute("aria-controls")).toBeNull();
+    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
+
     expect(secondTab.getAttribute("aria-selected")).toBe("true");
     expect(secondTab.getAttribute("aria-controls")).toBe("wiki-draft-panel-1");
+    expect(document.getElementById("wiki-draft-panel-1")).toBeTruthy();
+    expect(firstTab.getAttribute("aria-controls")).toBeNull();
     expect((screen.getByLabelText("添加标签") as HTMLInputElement).value).toBe(
       "",
     );
@@ -1082,5 +1086,66 @@ describe("WikiCompileDialog & HighlightsView integration", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "移出本页" }));
     expect(screen.getByText("已将 1 条引文移出本页")).toBeTruthy();
     expect(screen.getByText("本页已无保留引文，已自动标为弃用")).toBeTruthy();
+  });
+
+  it("keeps quote menu search outside role=menu, supports Arrow/Home/End navigation, and restores focus on Escape", async () => {
+    const manyExisting: WikiExistingPage[] = Array.from(
+      { length: 8 },
+      (_, idx) => ({
+        slug: `page-${idx + 1}`,
+        title: `页面 ${idx + 1}`,
+        domain: "systems",
+        tags: [],
+        sources: [],
+        updated: "2026-04-01",
+        relativePath: `wiki/systems/page-${idx + 1}.md`,
+        excerpt: "",
+        lineCount: 10,
+      }),
+    );
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "wiki_scan_vault") return manyExisting;
+      if (cmd === "wiki_list_drafts") return [SAMPLE_BATCH];
+      if (cmd === "wiki_preview_merge") return null;
+      return null;
+    });
+
+    render(
+      <WikiCompileDialog
+        highlights={SAMPLE_HIGHLIGHTS}
+        initialVaultPath="/tmp/reading-wiki"
+        onClose={vi.fn()}
+        onToast={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "恢复上次草稿" }),
+    );
+
+    const trigger = await screen.findByRole("button", { name: /调度引文：/ });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const menu = screen.getByRole("menu");
+    const searchInput = screen.getByLabelText("搜索已有知识库页面");
+    expect(menu.contains(searchInput)).toBe(false);
+    expect(menu.querySelectorAll('[role="separator"]').length).toBeGreaterThan(
+      0,
+    );
+
+    const items = screen.getAllByRole("menuitem");
+    expect(document.activeElement).toBe(items[0]);
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    fireEvent.keyDown(menu, { key: "End" });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    fireEvent.keyDown(menu, { key: "Home" });
+    expect(document.activeElement).toBe(items[0]);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 });

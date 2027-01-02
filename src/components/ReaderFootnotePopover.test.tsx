@@ -205,6 +205,7 @@ describe("ReaderFootnotePopover", () => {
 
     const dialog = screen.getByRole("dialog", { name: "脚注 1 预览" });
     expect(dialog.getAttribute("data-papr-overlay")).toBe("popover");
+    expect(dialog.contains(document.activeElement)).toBe(true);
     expect(screen.getByText("脚注 1")).toBeTruthy();
 
     fireEvent.click(screen.getByText("See reference"));

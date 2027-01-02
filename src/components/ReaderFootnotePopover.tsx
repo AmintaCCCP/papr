@@ -1,6 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { registerOverlayEscape } from "../lib/overlay";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useOverlaySurface } from "../hooks/useOverlaySurface";
 import type { ExtractedFootnote } from "../lib/readerFootnote";
 import { getReaderFootnoteCopy } from "../lib/readerFootnoteI18n";
 import { isSafeExternalUrl } from "../lib/safeUrl";
@@ -74,6 +74,8 @@ export function ReaderFootnotePopover({
 }: PopoverProps) {
   const copy = getReaderFootnoteCopy(language);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<HTMLAnchorElement | null>(footnote.anchorEl);
+  anchorRef.current = footnote.anchorEl;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -99,37 +101,26 @@ export function ReaderFootnotePopover({
     };
   }, [footnote]);
 
-  // Register on the shared LIFO overlay Escape stack and close on outside click.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(() => {
-      onCloseRef.current();
-      if (footnote.anchorEl.isConnected) {
-        footnote.anchorEl.focus();
-      }
-    });
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (
-        popoverRef.current?.contains(target) ||
-        footnote.anchorEl.contains(target)
-      ) {
-        return;
-      }
-      onCloseRef.current();
-    };
-    window.addEventListener("mousedown", onMouseDown);
-    return () => {
-      unregisterEscape();
-      window.removeEventListener("mousedown", onMouseDown);
-    };
-  }, [footnote.anchorEl]);
+  const handleCloseAndRestoreFocus = useCallback(() => {
+    onCloseRef.current();
+    if (anchorRef.current?.isConnected) {
+      anchorRef.current.focus();
+    }
+  }, []);
+
+  // Coordinate LIFO Escape, outside click dismissal, focus trap, and focus restoration.
+  useOverlaySurface({
+    ref: popoverRef,
+    onClose: handleCloseAndRestoreFocus,
+    dismissOnOutsideClick: true,
+    deferOutside: false,
+    trapFocus: true,
+    ignoreRef: anchorRef,
+    trapKey: footnote.data.id,
+  });
 
   const handleCloseButton = () => {
-    onClose();
-    if (footnote.anchorEl.isConnected) {
-      footnote.anchorEl.focus();
-    }
+    handleCloseAndRestoreFocus();
   };
 
   return (
@@ -139,6 +130,7 @@ export function ReaderFootnotePopover({
       data-papr-overlay="popover"
       data-placement={coords.placement}
       role="dialog"
+      tabIndex={-1}
       aria-label={copy.footnotePreviewAria(footnote.data.label)}
       style={{ top: `${coords.top}px`, left: `${coords.left}px` }}
     >

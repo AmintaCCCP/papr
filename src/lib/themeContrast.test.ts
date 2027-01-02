@@ -16,6 +16,9 @@ const readRepoFile = (relFromHere: string): string =>
 
 const stylesCss = readRepoFile("../styles.css");
 const themePresetsCss = readRepoFile("../themePresets.css");
+const sidebarFilterCss = readRepoFile(
+  "../components/SidebarFilterControls.css",
+);
 const einkModeCss = readRepoFile("../einkMode.css");
 const mobileCss = readRepoFile("../../src-tauri/mobile-web/styles.css");
 const popupHtml = readRepoFile("../../extension/popup.html");
@@ -746,8 +749,31 @@ describe("Curated theme presets (WCAG 2.2 AA)", () => {
         ),
       );
     }
+    const runtimeAccent = getThemePreset(palette).accents[mode];
+    tokens["--accent"] = runtimeAccent.accent;
+    tokens["--accent-soft"] = runtimeAccent.soft;
+    tokens["--accent-ink"] = runtimeAccent.ink;
     return tokens;
   }
+
+  it("keeps themes.ts runtime accents aligned with themePresets.css declarations", () => {
+    for (const palette of curatedPalettes) {
+      const preset = getThemePreset(palette);
+      for (const mode of modes) {
+        const selector =
+          mode === "dark"
+            ? `[data-palette="${palette}"][data-mode="dark"]`
+            : `[data-palette="${palette}"]`;
+        const cssTokens = parseCustomProps(
+          extractRuleBlock(themePresetsCss, selector),
+        );
+        expect(
+          preset.accents[mode].accent.toLowerCase(),
+          `${palette}/${mode} --accent parity`,
+        ).toBe(cssTokens["--accent"]?.toLowerCase());
+      }
+    }
+  });
 
   it("keeps --paper and --resize-backing in hex format across all curated presets", () => {
     const hexRe = /^#[0-9a-fA-F]{6}$/;
@@ -841,6 +867,18 @@ describe("Curated theme presets (WCAG 2.2 AA)", () => {
           });
         }
 
+        if (t["--bento-quote-bg"]) {
+          for (const fg of textTokens) {
+            checks.push({
+              label: `${palette}/${mode} ${fg} on --bento-quote-bg (--reader)`,
+              fg: t[fg],
+              bg: t["--bento-quote-bg"],
+              bgBase: t["--reader"],
+              min: WCAG_TEXT_AA,
+            });
+          }
+        }
+
         assertContrastChecks(checks);
       });
     }
@@ -908,5 +946,39 @@ describe("E-Ink muted contrast & target size regression guardrails", () => {
     const listBlock = extractRuleBlock(stylesCss, ".trend-samples");
     const gap = extractPxDeclaration(listBlock, "gap");
     expect(gap).toBeGreaterThanOrEqual(4);
+  });
+
+  it("keeps sidebar .sb-folder-toggle and .sb-quick-filter-clear at >= 24x24px without overlap", () => {
+    const folderBlock = extractRuleBlock(stylesCss, ".sb-folder");
+    expect(extractPxDeclaration(folderBlock, "gap")).toBeGreaterThanOrEqual(2);
+
+    const toggleBlock = extractRuleBlock(stylesCss, ".sb-folder-toggle");
+    expect(extractPxDeclaration(toggleBlock, "width")).toBeGreaterThanOrEqual(
+      24,
+    );
+    expect(
+      extractPxDeclaration(toggleBlock, "min-width"),
+    ).toBeGreaterThanOrEqual(24);
+    expect(
+      extractPxDeclaration(toggleBlock, "min-height"),
+    ).toBeGreaterThanOrEqual(24);
+
+    const clearBlock = extractRuleBlock(
+      sidebarFilterCss,
+      ".sb-quick-filter-clear",
+    );
+    expect(extractPxDeclaration(clearBlock, "width")).toBeGreaterThanOrEqual(
+      24,
+    );
+    expect(extractPxDeclaration(clearBlock, "height")).toBeGreaterThanOrEqual(
+      24,
+    );
+    expect(
+      extractPxDeclaration(clearBlock, "min-width"),
+    ).toBeGreaterThanOrEqual(24);
+    expect(
+      extractPxDeclaration(clearBlock, "min-height"),
+    ).toBeGreaterThanOrEqual(24);
+    expect(clearBlock).not.toMatch(/position\s*:\s*absolute/);
   });
 });

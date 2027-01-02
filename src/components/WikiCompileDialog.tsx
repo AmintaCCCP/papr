@@ -2,10 +2,18 @@
 // into an Obsidian-compatible local Markdown Vault Wiki.
 
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
 import { errorText } from "../lib/errors";
 import { registerOverlayEscape } from "../lib/overlay";
 import {
@@ -196,6 +204,8 @@ export default function WikiCompileDialog({
   const dialogRef = useRef<HTMLDivElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const quoteMenuRef = useRef<HTMLDivElement>(null);
+  const quoteMenuListRef = useRef<HTMLDivElement>(null);
+  const quoteMenuId = useId();
   const mountedRef = useRef(true);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   useFocusTrap(dialogRef);
@@ -252,6 +262,11 @@ export default function WikiCompileDialog({
     setQuoteMenu(null);
     setExistingPageQuery("");
   }, []);
+
+  const onQuoteMenuKeyDown = useMenuKeyboard(
+    quoteMenuListRef,
+    quoteMenu !== null,
+  );
 
   const handleEscape = useCallback(() => {
     if (isBusy) return;
@@ -762,6 +777,7 @@ export default function WikiCompileDialog({
     const spaceAbove =
       triggerRect.top - (containerRect ? containerRect.top : 0);
     const flipUp = spaceBelow < 260 && spaceAbove > spaceBelow;
+    triggerEl.focus();
     setExistingPageQuery("");
     setQuoteMenu({ quoteIndex, flipUp });
   };
@@ -952,7 +968,11 @@ export default function WikiCompileDialog({
                   type="button"
                   role="tab"
                   aria-selected={isActive}
-                  aria-controls={`wiki-draft-panel-${idx}`}
+                  aria-controls={
+                    isActive && activeDraft
+                      ? `wiki-draft-panel-${idx}`
+                      : undefined
+                  }
                   tabIndex={isActive ? 0 : -1}
                   className={`wiki-compile-tab${isActive ? " active" : ""}${draft.keep ? "" : " discarded"}`}
                   onClick={() => selectTab(idx)}
@@ -1489,142 +1509,181 @@ export default function WikiCompileDialog({
                                 <div
                                   ref={quoteMenuRef}
                                   className={`wiki-compile-quote-menu${quoteMenu.flipUp ? " flip-up" : ""}`}
-                                  role="menu"
+                                  role="dialog"
                                   aria-label={moveCopy.menuAriaLabel}
                                   data-papr-overlay="menu"
                                 >
-                                  {otherDraftTargets.length > 0 && (
-                                    <div className="wiki-compile-quote-menu-group">
-                                      <div className="wiki-compile-quote-menu-label">
-                                        {moveCopy.groupMoveToDraft}
-                                      </div>
-                                      {otherDraftTargets.map(
-                                        ({
-                                          draft: target,
-                                          index: targetIdx,
-                                        }) => {
-                                          const modeLabel =
-                                            target.mode === "merge"
-                                              ? t("wikiCompile.modeMergeShort")
-                                              : t(
-                                                  "wikiCompile.modeCreateShort",
-                                                );
-                                          return (
-                                            <button
-                                              key={target.id}
-                                              type="button"
-                                              role="menuitem"
-                                              className="wiki-compile-quote-menu-item"
-                                              onClick={() =>
-                                                handleMoveQuoteToDraft(
-                                                  quoteIdx,
-                                                  targetIdx,
-                                                )
-                                              }
-                                            >
-                                              {target.title ||
-                                                t(
-                                                  "wikiCompile.untitledTopic",
-                                                )}{" "}
-                                              ({modeLabel})
-                                            </button>
-                                          );
-                                        },
-                                      )}
+                                  {routableExistingPages.length > 6 && (
+                                    <div className="wiki-compile-quote-menu-search">
+                                      <input
+                                        type="text"
+                                        className="wiki-compile-quote-menu-search-input"
+                                        placeholder={
+                                          moveCopy.searchExistingPlaceholder
+                                        }
+                                        aria-label={moveCopy.searchExistingAria}
+                                        value={existingPageQuery}
+                                        onChange={(e) =>
+                                          setExistingPageQuery(e.target.value)
+                                        }
+                                      />
                                     </div>
                                   )}
-
-                                  {routableExistingPages.length > 0 && (
-                                    <>
-                                      {otherDraftTargets.length > 0 && (
-                                        <div className="wiki-compile-quote-menu-sep" />
-                                      )}
-                                      <div className="wiki-compile-quote-menu-group">
-                                        <div className="wiki-compile-quote-menu-label">
-                                          {moveCopy.groupMergeExisting}
+                                  <div
+                                    ref={quoteMenuListRef}
+                                    role="menu"
+                                    aria-label={moveCopy.menuAriaLabel}
+                                    onKeyDown={onQuoteMenuKeyDown}
+                                  >
+                                    {otherDraftTargets.length > 0 && (
+                                      // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA menu item group inside role="menu"
+                                      <div
+                                        className="wiki-compile-quote-menu-group"
+                                        role="group"
+                                        aria-labelledby={`${quoteMenuId}-drafts`}
+                                      >
+                                        <div
+                                          id={`${quoteMenuId}-drafts`}
+                                          className="wiki-compile-quote-menu-label"
+                                        >
+                                          {moveCopy.groupMoveToDraft}
                                         </div>
-                                        {routableExistingPages.length > 6 && (
-                                          <div className="wiki-compile-quote-menu-search">
-                                            <input
-                                              type="text"
-                                              className="wiki-compile-quote-menu-search-input"
-                                              placeholder={
-                                                moveCopy.searchExistingPlaceholder
-                                              }
-                                              aria-label={
-                                                moveCopy.searchExistingAria
-                                              }
-                                              value={existingPageQuery}
-                                              onChange={(e) =>
-                                                setExistingPageQuery(
-                                                  e.target.value,
-                                                )
-                                              }
-                                            />
-                                          </div>
+                                        {otherDraftTargets.map(
+                                          ({
+                                            draft: target,
+                                            index: targetIdx,
+                                          }) => {
+                                            const modeLabel =
+                                              target.mode === "merge"
+                                                ? t(
+                                                    "wikiCompile.modeMergeShort",
+                                                  )
+                                                : t(
+                                                    "wikiCompile.modeCreateShort",
+                                                  );
+                                            return (
+                                              <button
+                                                key={target.id}
+                                                type="button"
+                                                role="menuitem"
+                                                className="wiki-compile-quote-menu-item"
+                                                onClick={() =>
+                                                  handleMoveQuoteToDraft(
+                                                    quoteIdx,
+                                                    targetIdx,
+                                                  )
+                                                }
+                                              >
+                                                {target.title ||
+                                                  t(
+                                                    "wikiCompile.untitledTopic",
+                                                  )}{" "}
+                                                ({modeLabel})
+                                              </button>
+                                            );
+                                          },
                                         )}
-                                        <div className="wiki-compile-quote-menu-list">
-                                          {filteredExistingPages.length ===
-                                          0 ? (
-                                            <div className="wiki-compile-quote-menu-empty">
-                                              {moveCopy.noMatchingPages}
-                                            </div>
-                                          ) : (
-                                            filteredExistingPages.map(
-                                              (page) => (
-                                                <button
-                                                  key={page.relativePath}
-                                                  type="button"
-                                                  role="menuitem"
-                                                  className="wiki-compile-quote-menu-item"
-                                                  onClick={() =>
-                                                    handleMoveQuoteToExistingPage(
-                                                      quoteIdx,
-                                                      page,
-                                                    )
-                                                  }
-                                                >
-                                                  <span className="wiki-compile-quote-menu-item-title">
-                                                    {page.title}
-                                                  </span>
-                                                  <span className="wiki-compile-quote-menu-item-path">
-                                                    {page.relativePath}
-                                                  </span>
-                                                </button>
-                                              ),
-                                            )
-                                          )}
-                                        </div>
                                       </div>
-                                    </>
-                                  )}
+                                    )}
 
-                                  {(otherDraftTargets.length > 0 ||
-                                    routableExistingPages.length > 0) && (
-                                    <div className="wiki-compile-quote-menu-sep" />
-                                  )}
+                                    {routableExistingPages.length > 0 && (
+                                      <>
+                                        {otherDraftTargets.length > 0 && (
+                                          // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA menu separator inside role="menu"
+                                          <div
+                                            className="wiki-compile-quote-menu-sep"
+                                            role="separator"
+                                          />
+                                        )}
+                                        {/* biome-ignore lint/a11y/useSemanticElements: WAI-ARIA menu item group inside role="menu" */}
+                                        <div
+                                          className="wiki-compile-quote-menu-group"
+                                          role="group"
+                                          aria-labelledby={`${quoteMenuId}-existing`}
+                                        >
+                                          <div
+                                            id={`${quoteMenuId}-existing`}
+                                            className="wiki-compile-quote-menu-label"
+                                          >
+                                            {moveCopy.groupMergeExisting}
+                                          </div>
+                                          <div
+                                            className="wiki-compile-quote-menu-list"
+                                            role="none"
+                                          >
+                                            {filteredExistingPages.length ===
+                                            0 ? (
+                                              <div
+                                                className="wiki-compile-quote-menu-empty"
+                                                role="status"
+                                              >
+                                                {moveCopy.noMatchingPages}
+                                              </div>
+                                            ) : (
+                                              filteredExistingPages.map(
+                                                (page) => (
+                                                  <button
+                                                    key={page.relativePath}
+                                                    type="button"
+                                                    role="menuitem"
+                                                    className="wiki-compile-quote-menu-item"
+                                                    onClick={() =>
+                                                      handleMoveQuoteToExistingPage(
+                                                        quoteIdx,
+                                                        page,
+                                                      )
+                                                    }
+                                                  >
+                                                    <span className="wiki-compile-quote-menu-item-title">
+                                                      {page.title}
+                                                    </span>
+                                                    <span className="wiki-compile-quote-menu-item-path">
+                                                      {page.relativePath}
+                                                    </span>
+                                                  </button>
+                                                ),
+                                              )
+                                            )}
+                                          </div>
+                                        </div>
+                                      </>
+                                    )}
 
-                                  <div className="wiki-compile-quote-menu-group">
-                                    <button
-                                      type="button"
-                                      role="menuitem"
-                                      className="wiki-compile-quote-menu-item"
-                                      onClick={() =>
-                                        handleSplitQuoteToNewDraft(quoteIdx)
-                                      }
+                                    {(otherDraftTargets.length > 0 ||
+                                      routableExistingPages.length > 0) && (
+                                      // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA menu separator inside role="menu"
+                                      <div
+                                        className="wiki-compile-quote-menu-sep"
+                                        role="separator"
+                                      />
+                                    )}
+
+                                    {/* biome-ignore lint/a11y/useSemanticElements: WAI-ARIA menu item group inside role="menu" */}
+                                    <div
+                                      className="wiki-compile-quote-menu-group"
+                                      role="group"
                                     >
-                                      {moveCopy.splitToNewDraft}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      role="menuitem"
-                                      className="wiki-compile-quote-menu-item danger"
-                                      onClick={() =>
-                                        handleRemoveQuoteFromDraft(quoteIdx)
-                                      }
-                                    >
-                                      {moveCopy.removeFromPage}
-                                    </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="wiki-compile-quote-menu-item"
+                                        onClick={() =>
+                                          handleSplitQuoteToNewDraft(quoteIdx)
+                                        }
+                                      >
+                                        {moveCopy.splitToNewDraft}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="wiki-compile-quote-menu-item danger"
+                                        onClick={() =>
+                                          handleRemoveQuoteFromDraft(quoteIdx)
+                                        }
+                                      >
+                                        {moveCopy.removeFromPage}
+                                      </button>
+                                    </div>
                                   </div>
                                 </div>
                               )}

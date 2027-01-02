@@ -1055,4 +1055,31 @@ describe("HighlightsView", () => {
       ),
     );
   });
+
+  it("keeps export menu header outside role=menu, skips disabled items with arrow keys, and restores focus on Escape", async () => {
+    renderView();
+    await waitFor(() => expect(screen.getByText("Export (2)")).toBeTruthy());
+
+    const exportBtn = screen.getByRole("button", { name: "Export (2)" });
+    exportBtn.focus();
+    fireEvent.click(exportBtn);
+
+    const menu = screen.getByRole("menu");
+    expect(menu.querySelector(".hl-export-head")).toBeNull();
+    const copyItem = screen.getByRole("menuitem", { name: "Copy Markdown" });
+    const saveItem = screen.getByRole("menuitem", {
+      name: "Save as .md file…",
+    });
+    expect(document.activeElement).toBe(copyItem);
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(saveItem);
+    // Disabled integration items are skipped and wrap back to the first enabled item.
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(copyItem);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(exportBtn);
+  });
 });

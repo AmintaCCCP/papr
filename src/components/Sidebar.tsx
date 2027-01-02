@@ -466,6 +466,14 @@ function Sidebar({
     setFilterOpen((open) => {
       if (open) {
         setFeedQuery("");
+        if (
+          document.activeElement instanceof Node &&
+          filterInputRef.current
+            ?.closest(".sb-quick-filter-wrap")
+            ?.contains(document.activeElement)
+        ) {
+          feedsMenuBtnRef.current?.focus();
+        }
       }
       return !open;
     });
@@ -1689,6 +1697,7 @@ function Sidebar({
                     e.stopPropagation();
                     setFeedQuery("");
                     setFilterOpen(false);
+                    feedsMenuBtnRef.current?.focus();
                   }
                 }}
               />
@@ -1972,7 +1981,11 @@ function Sidebar({
                           )}: ${folder.name}`
                     }
                     aria-expanded={!isCollapsed}
-                    aria-controls={`sb-folder-children-${folder.id}`}
+                    aria-controls={
+                      !isCollapsed
+                        ? `sb-folder-children-${folder.id}`
+                        : undefined
+                    }
                     onDragStart={(e) => {
                       e.preventDefault();
                       e.stopPropagation();

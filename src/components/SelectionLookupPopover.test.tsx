@@ -321,4 +321,53 @@ describe("SelectionLookupPopover", () => {
     fireEvent.click(getByRole("button", { name: "Continue in AI Chat" }));
     expect(onContinueInChat).toHaveBeenCalledTimes(1);
   });
+
+  it("supports roving tabIndex, Arrow/Home/End keyboard navigation, and tabpanel linkage", async () => {
+    mocks.aiGlobalChat.mockImplementation(
+      async (_runId, _sessionId, _ctx, _hist, _q, onToken) => {
+        onToken({ type: "delta", data: "Result" });
+        onToken({ type: "done" });
+      },
+    );
+
+    const { getByRole } = render(
+      <SelectionLookupPopover
+        articleId={11}
+        articleTitle="Tabs Test"
+        quote="hello"
+        anchorPos={{ x: 200, y: 200 }}
+        initialMode="translate"
+        onClose={vi.fn()}
+        onSaveAsNote={vi.fn(async () => {})}
+        onContinueInChat={vi.fn()}
+      />,
+    );
+
+    const tablist = getByRole("tablist");
+    const translateTab = getByRole("tab", { name: "Translate" });
+    const explainTab = getByRole("tab", { name: "Explain in context" });
+    const panel = getByRole("tabpanel");
+
+    expect(translateTab.getAttribute("tabindex")).toBe("0");
+    expect(explainTab.getAttribute("tabindex")).toBe("-1");
+    expect(panel.id).toBe(translateTab.getAttribute("aria-controls"));
+    expect(panel.getAttribute("aria-labelledby")).toBe(translateTab.id);
+
+    translateTab.focus();
+    fireEvent.keyDown(tablist, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(explainTab.getAttribute("aria-selected")).toBe("true");
+      expect(explainTab.getAttribute("tabindex")).toBe("0");
+      expect(translateTab.getAttribute("tabindex")).toBe("-1");
+      expect(document.activeElement).toBe(explainTab);
+      expect(panel.getAttribute("aria-labelledby")).toBe(explainTab.id);
+    });
+
+    fireEvent.keyDown(tablist, { key: "Home" });
+    await waitFor(() => {
+      expect(translateTab.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(translateTab);
+      expect(panel.getAttribute("aria-labelledby")).toBe(translateTab.id);
+    });
+  });
 });

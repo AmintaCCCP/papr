@@ -530,11 +530,16 @@ export default function OpmlTransferModal({
 
         <div className="opml-transfer-body">
           {visibleGroups.length === 0 ? (
-            <div className="opml-transfer-empty">
+            <div
+              className="opml-transfer-empty"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
               {normalizedQuery ? copy.emptySearch : copy.emptyFeeds}
             </div>
           ) : (
-            visibleGroups.map((group) => {
+            visibleGroups.map((group, groupIdx) => {
               const selectable = group.items.filter((i) => !i.disabled);
               const checkedInGroup = selectable.filter((i) =>
                 selectedKeys.has(i.key),
@@ -545,6 +550,7 @@ export default function OpmlTransferModal({
                 checkedInGroup > 0 && checkedInGroup < selectable.length;
               const isExpanded =
                 normalizedQuery.length > 0 || expandedGroups.has(group.key);
+              const childrenId = `${titleId}-folder-${groupIdx}`;
               const countText =
                 mode === "import"
                   ? copy.folderNewCount(checkedInGroup, selectable.length)
@@ -557,6 +563,7 @@ export default function OpmlTransferModal({
                       type="button"
                       className="opml-folder-toggle"
                       aria-expanded={isExpanded}
+                      aria-controls={isExpanded ? childrenId : undefined}
                       aria-label={copy.toggleFolder(group.label)}
                       onClick={() => toggleGroupExpand(group.key)}
                     >
@@ -579,6 +586,8 @@ export default function OpmlTransferModal({
                     <button
                       type="button"
                       className="opml-folder-title-btn"
+                      aria-expanded={isExpanded}
+                      aria-controls={isExpanded ? childrenId : undefined}
                       onClick={() => toggleGroupExpand(group.key)}
                     >
                       <span className="opml-folder-name">{group.label}</span>
@@ -587,7 +596,7 @@ export default function OpmlTransferModal({
                   </div>
 
                   {isExpanded && (
-                    <div className="opml-folder-children">
+                    <div id={childrenId} className="opml-folder-children">
                       {group.items.map((item) => {
                         const checked = item.disabled
                           ? true
@@ -665,7 +674,12 @@ export default function OpmlTransferModal({
         </div>
 
         <div className="opml-transfer-footer">
-          <span className="opml-transfer-summary">
+          <span
+            className="opml-transfer-summary"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
             {mode === "import"
               ? copy.selectedImportCount(selectedCount)
               : copy.selectedExportCount(selectedCount)}

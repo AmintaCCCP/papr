@@ -90,7 +90,9 @@ describe("PlayerBar podcast features", () => {
     const { container } = render(<PlayerBar />);
     const sleepBtn = screen.getByRole("button", { name: /sleep timer/i });
     fireEvent.click(sleepBtn);
-    fireEvent.click(screen.getByRole("menuitem", { name: /end of episode/i }));
+    fireEvent.click(
+      screen.getByRole("menuitemradio", { name: /end of episode/i }),
+    );
 
     expect(usePlayer.getState().sleepTimer).toEqual({
       mode: "end_of_episode",
@@ -126,7 +128,7 @@ describe("PlayerBar podcast features", () => {
 
     fireEvent.click(chaptersBtn);
 
-    const chapterItem = screen.getByRole("menuitem", {
+    const chapterItem = screen.getByRole("menuitemradio", {
       name: /Structured Chapters/i,
     });
     fireEvent.click(chapterItem);
@@ -248,4 +250,55 @@ describe("PlayerBar podcast features", () => {
       window.removeEventListener("keydown", onBubble);
     },
   );
+
+  it("exposes compliant menuitemradio semantics, role=none list items, and arrow/Home/End navigation for chapters and sleep menus", () => {
+    usePlayer.getState().play({
+      ...ep1,
+      chapters: [
+        { startSec: 0, title: "Intro" },
+        { startSec: 120, title: "Main" },
+        { startSec: 300, title: "Outro" },
+      ],
+    });
+
+    const { container } = render(<PlayerBar />);
+    fireEvent.click(screen.getByRole("button", { name: /chapters/i }));
+
+    const chaptersMenu = screen.getByRole("menu", { name: /chapters/i });
+    expect(chaptersMenu.querySelector("ul")?.getAttribute("role")).toBe("none");
+    expect(chaptersMenu.querySelector(".player-popover-header")).toBeNull();
+    const listItems = Array.from(chaptersMenu.querySelectorAll("li"));
+    expect(listItems.every((li) => li.getAttribute("role") === "none")).toBe(
+      true,
+    );
+
+    const chapterRadios = screen.getAllByRole("menuitemradio");
+    expect(chapterRadios[0].getAttribute("aria-checked")).toBe("true");
+    expect(chapterRadios[1].getAttribute("aria-checked")).toBe("false");
+
+    chapterRadios[0].focus();
+    fireEvent.keyDown(chaptersMenu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(chapterRadios[1]);
+    fireEvent.keyDown(chaptersMenu, { key: "End" });
+    expect(document.activeElement).toBe(chapterRadios[2]);
+    fireEvent.keyDown(chaptersMenu, { key: "Home" });
+    expect(document.activeElement).toBe(chapterRadios[0]);
+
+    // Sleep timer menu
+    fireEvent.click(screen.getByRole("button", { name: /sleep timer/i }));
+    const sleepMenu = screen.getByRole("menu", { name: /sleep timer/i });
+    expect(sleepMenu.querySelector(".player-popover-header")).toBeNull();
+    const endOfEp = screen.getByRole("menuitemradio", {
+      name: /end of episode/i,
+    });
+    fireEvent.click(endOfEp);
+
+    fireEvent.click(screen.getByRole("button", { name: /sleep timer/i }));
+    expect(
+      screen
+        .getByRole("menuitemradio", { name: /end of episode/i })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(container.querySelector(".player-sleep-popover")).toBeTruthy();
+  });
 });

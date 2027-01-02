@@ -680,4 +680,56 @@ describe("TopicTimelineView", () => {
     fireEvent.click(clearBtn as HTMLButtonElement);
     await view2.findByText("Agent frameworks");
   });
+
+  it("renders .ttf-dist-track as decorative aria-hidden without buttons and keeps .ttf-days-btn/.ttf-source-pill >= 24px", async () => {
+    h.timeline.mockResolvedValue(days);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container, findByText } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await findByText("Agent frameworks");
+
+    const filterTrigger = container.querySelector<HTMLButtonElement>(
+      ".ttf-filter-trigger",
+    )!;
+    fireEvent.click(filterTrigger);
+
+    const distTrack = container.querySelector(".ttf-dist-track")!;
+    expect(distTrack).toBeTruthy();
+    expect(distTrack.getAttribute("aria-hidden")).toBe("true");
+    expect(distTrack.querySelectorAll("button")).toHaveLength(0);
+    expect(
+      distTrack.querySelectorAll("span.ttf-dist-seg").length,
+    ).toBeGreaterThan(0);
+
+    const pills = container.querySelectorAll<HTMLButtonElement>(
+      "button.ttf-source-pill",
+    );
+    expect(pills.length).toBeGreaterThan(0);
+    fireEvent.click(pills[0]);
+    expect(pills[0].getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(pills[0]);
+    expect(pills[0].getAttribute("aria-pressed")).toBe("false");
+
+    const css = readFileSync(
+      "src/components/TopicTimelineFilterBar.css",
+      "utf8",
+    );
+    expect(css).toMatch(
+      /\.ttf-days-btn\s*\{[\s\S]*?min-width:\s*24px;[\s\S]*?min-height:\s*24px;/,
+    );
+    expect(css).toMatch(
+      /\.ttf-source-pill\s*\{[\s\S]*?min-width:\s*24px;[\s\S]*?min-height:\s*24px;/,
+    );
+  });
 });

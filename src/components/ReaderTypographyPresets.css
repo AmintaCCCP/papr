@@ -97,6 +97,9 @@
 
 .reader-typo-custom-apply {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
   border: none;
   background: transparent;
   color: inherit;
@@ -115,12 +118,18 @@
 
 .reader-typo-custom-del {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  margin-left: 2px;
   border: none;
   background: transparent;
   color: var(--muted);
   font-size: 12px;
   line-height: 1;
-  padding: 4px 7px 4px 2px;
+  padding: 4px 6px;
   cursor: pointer;
 }
 
@@ -132,6 +141,7 @@
   appearance: none;
   display: inline-flex;
   align-items: center;
+  min-height: 24px;
   padding: 4px 9px;
   border-radius: var(--radius-pill);
   border: 1px dashed var(--hair-strong);

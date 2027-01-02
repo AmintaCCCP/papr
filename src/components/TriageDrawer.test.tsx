@@ -502,4 +502,58 @@ describe("TriageDrawer", () => {
     });
     expect(getByLabelText("低関連度記事を絞り込む")).toBeTruthy();
   });
+
+  it("exposes aria-expanded on collapse button, status/alert live regions, and returns focus to search input on clear", async () => {
+    const { container, getByText } = renderDrawer();
+    const toggleBtn = container.querySelector<HTMLButtonElement>(
+      ".triage-drawer-toggle",
+    )!;
+    const collapseBtn = container.querySelector<HTMLButtonElement>(
+      ".triage-drawer-collapse",
+    )!;
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.getAttribute("aria-controls")).toBeNull();
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(collapseBtn.getAttribute("aria-controls")).toBeNull();
+
+    fireEvent.click(collapseBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    const controlsId = collapseBtn.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(toggleBtn.getAttribute("aria-controls")).toBe(controlsId);
+    expect(document.getElementById(controlsId ?? "")).toBeTruthy();
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+
+    const input = container.querySelector<HTMLInputElement>(
+      ".triage-filter-input",
+    )!;
+    fireEvent.change(input, { target: { value: "no-match-xyz" } });
+
+    const countEl = container.querySelector(".triage-filter-count")!;
+    expect(countEl.getAttribute("role")).toBe("status");
+    expect(countEl.getAttribute("aria-live")).toBe("polite");
+    expect(countEl.getAttribute("aria-atomic")).toBe("true");
+
+    const emptyEl = container.querySelector(".triage-filter-empty")!;
+    expect(emptyEl.getAttribute("role")).toBe("status");
+    expect(emptyEl.getAttribute("aria-live")).toBe("polite");
+
+    const clearBtn = container.querySelector<HTMLButtonElement>(
+      ".triage-filter-clear",
+    )!;
+    fireEvent.click(clearBtn);
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+
+    // Error state uses role="alert".
+    cleanup();
+    h.listLow.mockRejectedValueOnce(new Error("boom"));
+    const errView = renderDrawer();
+    fireEvent.click(errView.getByText(/Low relevance review/));
+    await waitFor(() => {
+      const alertEl = errView.container.querySelector('[role="alert"]');
+      expect(alertEl).toBeTruthy();
+    });
+  });
 });

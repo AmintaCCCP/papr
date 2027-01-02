@@ -36,7 +36,7 @@
       <!-- List View -->
       <section id="list-view" class="view active">
         <header class="top-bar">
-          <button id="menu-btn" class="icon-btn" aria-label="Categories">
+          <button id="menu-btn" class="icon-btn" aria-label="Categories" aria-controls="drawer" aria-expanded="false">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <line x1="3" y1="6" x2="21" y2="6" />
               <line x1="3" y1="12" x2="21" y2="12" />
@@ -44,7 +44,7 @@
             </svg>
           </button>
           <h1 class="top-title-heading">
-            <button id="title-cat-btn" class="top-title-btn">
+            <button id="title-cat-btn" class="top-title-btn" aria-controls="drawer" aria-expanded="false">
               <span id="current-category-title">Papr</span>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
                 <polyline points="6 9 12 15 18 9" />
@@ -232,6 +232,7 @@
               data-color="yellow"
               role="radio"
               aria-checked="true"
+              tabindex="0"
               aria-label="Yellow"
             ></button>
             <button
@@ -240,6 +241,7 @@
               data-color="green"
               role="radio"
               aria-checked="false"
+              tabindex="-1"
               aria-label="Green"
             ></button>
             <button
@@ -248,6 +250,7 @@
               data-color="blue"
               role="radio"
               aria-checked="false"
+              tabindex="-1"
               aria-label="Blue"
             ></button>
             <button
@@ -256,6 +259,7 @@
               data-color="pink"
               role="radio"
               aria-checked="false"
+              tabindex="-1"
               aria-label="Pink"
             ></button>
             <button
@@ -264,6 +268,7 @@
               data-color="purple"
               role="radio"
               aria-checked="false"
+              tabindex="-1"
               aria-label="Purple"
             ></button>
           </div>
@@ -439,6 +444,12 @@
         <div class="sheet-title" id="hl-note-sheet-title">高亮笔记</div>
         <div id="hl-note-sheet-body" class="hl-note-sheet-body"></div>
         <button id="hl-note-sheet-close" class="sheet-cancel" type="button">关闭</button>
+      </div>
+      <div id="triage-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="triage-sheet-title">
+        <div class="sheet-handle"></div>
+        <div class="sheet-title" id="triage-sheet-title">文章操作</div>
+        <div id="triage-sheet-list" class="sheet-list"></div>
+        <button id="triage-sheet-cancel" class="sheet-cancel" type="button">取消</button>
       </div>
 
       <!-- Confirmation Action Sheet -->

@@ -14,17 +14,17 @@
   --scrollbar-thumb-hover: rgba(20, 18, 16, 0.32);
   --hover: rgba(20, 18, 16, 0.04);
   --selected: rgba(20, 18, 16, 0.06);
-  --accent: #ae4f30;
+  --accent: #963d20;
   --accent-soft: rgba(168, 78, 50, 0.11);
   --on-accent: #fbf9f3;
-  --star: #b57400;
+  --star: #8a5600;
   --swipe-star-bg: #855400;
   --swipe-star-fg: #fbf9f3;
   --shadow: 0 12px 32px rgba(26, 24, 22, 0.14);
   --toast-bg: rgba(26, 24, 22, 0.92);
   --toast-text: #fbf9f3;
   --toast-link: #ffd2bd;
-  --hl-yellow: #c8962e;
+  --hl-yellow: #94680a;
   --hl-green: #3c8256;
   --hl-blue: #3872a8;
   --hl-pink: #b84a68;
@@ -72,7 +72,7 @@
     --scrollbar-thumb-hover: rgba(246, 240, 238, 0.34);
     --hover: rgba(246, 240, 238, 0.05);
     --selected: rgba(246, 240, 238, 0.09);
-    --accent: #da8564;
+    --accent: #e69878;
     --accent-soft: rgba(218, 133, 100, 0.16);
     --on-accent: #141516;
     --star: #f0ad43;
@@ -622,9 +622,40 @@ html.is-standalone .app-shell {
   transition: opacity 0.15s ease;
 }
 
-.article-card.is-read .article-card-body,
 .article-card.is-read .article-thumb {
   opacity: 0.65;
+}
+
+.article-card.is-read .article-title {
+  color: var(--text-muted);
+}
+
+.article-card-actions-btn {
+  flex-shrink: 0;
+  align-self: flex-start;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  margin: -4px -6px 0 2px;
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.article-card-actions-btn:hover,
+.article-card-actions-btn:active {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .article-card-body {
@@ -2214,7 +2245,7 @@ html.is-standalone .app-shell {
   margin-top: 2px;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-paper);
   color: var(--accent);
   font-family: var(--ui);
@@ -2383,7 +2414,7 @@ html.is-standalone .app-shell {
   min-height: 36px;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-surface);
   color: var(--text-muted);
   font-family: var(--ui);
@@ -2459,7 +2490,7 @@ html.is-standalone .app-shell {
   min-height: 88px;
   padding: 11px 13px;
   border-radius: 12px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg);
   color: var(--text);
   font-family: var(--ui);
@@ -2889,8 +2920,8 @@ html.is-standalone .app-shell {
     to right,
     var(--accent) 0%,
     var(--accent) var(--progress, 0%),
-    var(--border-strong) var(--progress, 0%),
-    var(--border-strong) 100%
+    var(--control-border) var(--progress, 0%),
+    var(--control-border) 100%
   );
 }
 
@@ -2909,7 +2940,7 @@ html.is-standalone .app-shell {
 .podcast-scrubber::-moz-range-track {
   height: 3px;
   border-radius: 999px;
-  background: var(--border-strong);
+  background: var(--control-border);
 }
 
 .podcast-scrubber::-moz-range-progress {
@@ -2971,7 +3002,7 @@ html.is-standalone .app-shell {
   height: 30px;
   padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg);
   color: var(--text);
   font-family: var(--mono);
@@ -3432,7 +3463,6 @@ html.is-standalone .app-shell {
 
 .nav-tag-pill-count {
   font-size: 11px;
-  opacity: 0.75;
   font-variant-numeric: tabular-nums;
 }
 

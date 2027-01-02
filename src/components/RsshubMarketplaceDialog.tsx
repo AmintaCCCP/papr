@@ -53,57 +53,101 @@ export function RsshubMarketplacePanel({
 }) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<"market" | "installed">("market");
+  const tabsId = useId();
+  const marketTabId = `${tabsId}-tab-market`;
+  const installedTabId = `${tabsId}-tab-installed`;
+  const marketPanelId = `${tabsId}-panel-market`;
+  const installedPanelId = `${tabsId}-panel-installed`;
+  const tabRefs = useRef<
+    Record<"market" | "installed", HTMLButtonElement | null>
+  >({
+    market: null,
+    installed: null,
+  });
+  const pendingFocusTabRef = useRef<"market" | "installed" | null>(null);
   const installed = useQuery({
     queryKey: ["rsshub-routes"],
     queryFn: api.rsshubRoutesInstalled,
   });
   const installedCount = installed.data?.length ?? 0;
 
-  const subToggle = inlineTabs ? (
-    <div className="seg rsshub-sub-seg" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === "market"}
-        className={`seg-btn${tab === "market" ? " active" : ""}`}
-        onClick={() => setTab("market")}
-      >
-        {t("settings.rsshub.tabMarket")}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === "installed"}
-        className={`seg-btn${tab === "installed" ? " active" : ""}`}
-        onClick={() => setTab("installed")}
-      >
-        {t("settings.rsshub.tabInstalled")}
-        {installedCount > 0 && ` (${installedCount})`}
-      </button>
-    </div>
-  ) : (
-    <div className="rsshub-tabs" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === "market"}
-        className={`explore-chip${tab === "market" ? " active" : ""}`}
-        onClick={() => setTab("market")}
-      >
-        {t("settings.rsshub.tabMarket")}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === "installed"}
-        className={`explore-chip${tab === "installed" ? " active" : ""}`}
-        onClick={() => setTab("installed")}
-      >
-        {t("settings.rsshub.tabInstalled")}
-        {installedCount > 0 && (
-          <span className="rsshub-tab-count">{installedCount}</span>
-        )}
-      </button>
+  useEffect(() => {
+    if (pendingFocusTabRef.current === tab) {
+      tabRefs.current[tab]?.focus();
+      pendingFocusTabRef.current = null;
+    }
+  }, [tab]);
+
+  const tabItems = [
+    {
+      id: "market" as const,
+      tabId: marketTabId,
+      panelId: marketPanelId,
+      label: t("settings.rsshub.tabMarket"),
+      count: 0,
+    },
+    {
+      id: "installed" as const,
+      tabId: installedTabId,
+      panelId: installedPanelId,
+      label: t("settings.rsshub.tabInstalled"),
+      count: installedCount,
+    },
+  ];
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const order: ("market" | "installed")[] = ["market", "installed"];
+    const idx = order.indexOf(tab);
+    let next: "market" | "installed" | null = null;
+    if (e.key === "ArrowRight") next = order[(idx + 1) % order.length];
+    else if (e.key === "ArrowLeft")
+      next = order[(idx - 1 + order.length) % order.length];
+    else if (e.key === "Home") next = order[0];
+    else if (e.key === "End") next = order[order.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    if (next === tab) {
+      tabRefs.current[next]?.focus();
+      return;
+    }
+    pendingFocusTabRef.current = next;
+    setTab(next);
+  };
+
+  const subToggle = (
+    <div
+      className={inlineTabs ? "seg rsshub-sub-seg" : "rsshub-tabs"}
+      role="tablist"
+      aria-label={`${t("settings.rsshub.tabMarket")} / ${t("settings.rsshub.tabInstalled")}`}
+      onKeyDown={handleTabKeyDown}
+    >
+      {tabItems.map((item) => {
+        const selected = tab === item.id;
+        return (
+          <button
+            key={item.id}
+            ref={(el) => {
+              tabRefs.current[item.id] = el;
+            }}
+            id={item.tabId}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            aria-controls={selected ? item.panelId : undefined}
+            tabIndex={selected ? 0 : -1}
+            className={`${inlineTabs ? "seg-btn" : "explore-chip"}${selected ? " active" : ""}`}
+            onClick={() => setTab(item.id)}
+          >
+            {item.label}
+            {item.count > 0 &&
+              (inlineTabs ? (
+                ` (${item.count})`
+              ) : (
+                <span className="rsshub-tab-count">{item.count}</span>
+              ))}
+          </button>
+        );
+      })}
     </div>
   );
 
@@ -111,12 +155,24 @@ export function RsshubMarketplacePanel({
     <>
       {!inlineTabs && subToggle}
       {tab === "market" ? (
-        <MarketTab
-          folderId={folderId}
-          onToast={onToast}
-          onOpenEngineSettings={onOpenEngineSettings}
-          inlineToggle={inlineTabs ? subToggle : undefined}
-        />
+        inlineTabs ? (
+          <MarketTab
+            folderId={folderId}
+            onToast={onToast}
+            onOpenEngineSettings={onOpenEngineSettings}
+            inlineToggle={subToggle}
+            panelId={marketPanelId}
+            labelledBy={marketTabId}
+          />
+        ) : (
+          <div role="tabpanel" id={marketPanelId} aria-labelledby={marketTabId}>
+            <MarketTab
+              folderId={folderId}
+              onToast={onToast}
+              onOpenEngineSettings={onOpenEngineSettings}
+            />
+          </div>
+        )
       ) : (
         <>
           {inlineTabs && (
@@ -128,7 +184,13 @@ export function RsshubMarketplacePanel({
               {subToggle}
             </div>
           )}
-          <InstalledTab onToast={onToast} />
+          <div
+            role="tabpanel"
+            id={installedPanelId}
+            aria-labelledby={installedTabId}
+          >
+            <InstalledTab onToast={onToast} />
+          </div>
         </>
       )}
     </>
@@ -155,11 +217,15 @@ function MarketTab({
   onToast,
   onOpenEngineSettings,
   inlineToggle,
+  panelId,
+  labelledBy,
 }: {
   folderId: number | null;
   onToast: (msg: string) => void;
   onOpenEngineSettings: () => void;
   inlineToggle?: React.ReactNode;
+  panelId?: string;
+  labelledBy?: string;
 }) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
@@ -262,7 +328,16 @@ function MarketTab({
         </div>
         {inlineToggle}
       </div>
-      <div className="rsshub-body">
+      <div
+        className="rsshub-body"
+        {...(panelId
+          ? {
+              role: "tabpanel",
+              id: panelId,
+              "aria-labelledby": labelledBy,
+            }
+          : {})}
+      >
         <div className="rsshub-list" ref={scrollRef}>
           {catalog.isLoading && (
             <ListSkeleton
@@ -863,6 +938,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
                   type="button"
                   className="icon-btn"
                   title={t("settings.rsshub.editEnv")}
+                  aria-label={t("settings.rsshub.editEnv")}
                   onClick={() => setEditing(r)}
                 >
                   <Icon name="settings" size={13} />
@@ -871,6 +947,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
                   type="button"
                   className="icon-btn"
                   title={t("settings.rsshub.uninstall")}
+                  aria-label={t("settings.rsshub.uninstall")}
                   onClick={() => setRemoving(r)}
                 >
                   <Icon name="trash" size={13} />
@@ -1002,6 +1079,7 @@ function EnvEditorModal({
               type="button"
               className="icon-btn"
               title={t("settings.rsshub.envRemove")}
+              aria-label={t("settings.rsshub.envRemove")}
               onClick={() => setRows((rs) => rs.filter((_, j) => j !== i))}
             >
               <Icon name="x" size={13} />

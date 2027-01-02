@@ -151,7 +151,12 @@ describe("Curated theme WCAG 2.2 AA contrast & Ink Workbench hairline restraint"
         expect(t["--paper"]).toMatch(hexRe);
         expect(t["--resize-backing"]).toMatch(hexRe);
 
-        const surfaces = ["--panel", "--panel-2", "--reader"] as const;
+        const surfaces = [
+          "--paper",
+          "--panel",
+          "--panel-2",
+          "--reader",
+        ] as const;
         const textTokens = [
           "--ink",
           "--ink-2",
@@ -206,6 +211,31 @@ describe("Curated theme WCAG 2.2 AA contrast & Ink Workbench hairline restraint"
         }
 
         const readerBg = parseColor(t["--reader"]);
+        if (t["--bento-quote-bg"]) {
+          const quoteBg = compositeOver(
+            parseColor(t["--bento-quote-bg"]),
+            readerBg,
+          );
+          for (const fgKey of textTokens) {
+            const ratio = contrastRatio(parseColor(t[fgKey]), quoteBg);
+            if (ratio < 4.5) {
+              failures.push(
+                `${palette}/${mode} ${fgKey} on --bento-quote-bg: ${ratio.toFixed(2)}:1 < 4.5:1`,
+              );
+            }
+          }
+        }
+        const cssSelector =
+          mode === "dark"
+            ? `[data-palette="${palette}"][data-mode="dark"]`
+            : `[data-palette="${palette}"]`;
+        const cssAccent = parseCustomProps(
+          extractRuleBlock(presetsCss, cssSelector),
+        )["--accent"];
+        expect(
+          getThemePreset(palette).accents[mode].accent.toLowerCase(),
+          `${palette}/${mode} accent parity with themePresets.css`,
+        ).toBe(cssAccent?.toLowerCase());
         for (const hl of [
           "--hl-yellow-bg",
           "--hl-green-bg",

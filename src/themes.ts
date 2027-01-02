@@ -246,7 +246,7 @@ export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
     descKey: "settings.appearance.paletteFrostedBentoDesc",
     accents: {
       light: {
-        accent: "#2563EB",
+        accent: "#1E59D8",
         soft: "rgba(37, 99, 235, 0.11)",
         ink: "#1D4ED8",
       },
@@ -263,7 +263,7 @@ export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
         sidebar: "#F2F6FC",
         list: "#FFFFFF",
         reader: "#FFFFFF",
-        accent: "#2563EB",
+        accent: "#1E59D8",
         ink: "#162033",
         hair: "#D8E2F0",
         layout: "bento",
