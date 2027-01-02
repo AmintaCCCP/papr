@@ -221,7 +221,7 @@
 .auto-tag-section .s-btn.semantic-primary-btn {
   border-color: var(--accent);
   background: var(--accent);
-  color: var(--paper);
+  color: var(--on-accent);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -230,7 +230,7 @@
 .auto-tag-section .s-btn.semantic-primary-btn:hover {
   opacity: 0.92;
   background: var(--accent);
-  color: var(--paper);
+  color: var(--on-accent);
 }
 
 .semantic-section .s-btn.semantic-primary-btn:disabled,
@@ -420,6 +420,7 @@
   display: inline-flex;
   align-items: flex-start;
   gap: 8px;
+  min-height: 24px;
   cursor: pointer;
   font-size: 12px;
   line-height: 1.45;
@@ -465,8 +466,8 @@
   content: "";
   width: 4px;
   height: 8px;
-  border-right: 1.8px solid var(--paper);
-  border-bottom: 1.8px solid var(--paper);
+  border-right: 1.8px solid var(--on-accent);
+  border-bottom: 1.8px solid var(--on-accent);
   transform: rotate(42deg) translate(-0.5px, -0.5px);
 }
 

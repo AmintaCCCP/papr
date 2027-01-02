@@ -724,6 +724,9 @@ where
          WHERE a.id = ?1",
     )?;
 
+    let profile = ModelThresholdProfile::for_model_id(model_id);
+    let min_raw_similarity = RELATED_MIN_SIMILARITY.min(profile.related_raw_min);
+
     let mut k_cap = limit.saturating_mul(4).max(32);
     let mut cursor: Option<HeapCandidate> = None;
     let mut total_sorted = 0usize;
@@ -732,7 +735,7 @@ where
         let (batch, qualifying) = top_k_from_iter(
             target_vec,
             make_iter().filter(|(id, _)| *id != target_id && !siblings.contains(id)),
-            RELATED_MIN_SIMILARITY,
+            min_raw_similarity,
             k_cap,
             cursor,
         );

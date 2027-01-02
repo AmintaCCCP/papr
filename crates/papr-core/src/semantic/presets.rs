@@ -236,13 +236,19 @@ const BALANCED_FILES: &[SemanticModelFile] = &[
     SemanticModelFile {
         local_name: "tokenizer.json",
         url: "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/tokenizer.json",
-        expected_bytes: 33_400_000,
+        expected_bytes: 20_323_312,
         sha256: None,
     },
     SemanticModelFile {
         local_name: "model_q4.onnx",
         url: "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/onnx/model_q4.onnx",
-        expected_bytes: 198_000_000,
+        expected_bytes: 519_322,
+        sha256: None,
+    },
+    SemanticModelFile {
+        local_name: "model_q4.onnx_data",
+        url: "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/onnx/model_q4.onnx_data",
+        expected_bytes: 196_725_760,
         sha256: None,
     },
 ];
@@ -255,9 +261,9 @@ const RERANKER_FILES: &[SemanticModelFile] = &[
         sha256: None,
     },
     SemanticModelFile {
-        local_name: "model_quantized.onnx",
-        url: "https://huggingface.co/23donge/bge-m3-zeroshot-v2.0-onnx-int8/resolve/main/model_quantized.onnx",
-        expected_bytes: 571_000_000,
+        local_name: "model.onnx",
+        url: "https://huggingface.co/23donge/bge-m3-zeroshot-v2.0-onnx-int8/resolve/main/model.onnx",
+        expected_bytes: 570_866_113,
         sha256: None,
     },
 ];
@@ -327,7 +333,7 @@ pub static RERANKER_SPEC: SemanticModelSpec = SemanticModelSpec {
     max_seq_len: 1024,
     prompt_style: PromptStyle::Raw,
     tokenizer_file: "tokenizer.json",
-    onnx_file: "model_quantized.onnx",
+    onnx_file: "model.onnx",
     files: RERANKER_FILES,
 };
 
@@ -454,5 +460,23 @@ mod tests {
             format_passage_for_style("Title", "Feed", "Body", PromptStyle::EmbeddingGemma)
                 .starts_with("title: Title | text:")
         );
+    }
+
+    #[test]
+    fn balanced_includes_external_data_and_reranker_uses_model_onnx() {
+        let balanced_names: Vec<&str> = BALANCED_SPEC.files.iter().map(|f| f.local_name).collect();
+        assert_eq!(
+            balanced_names,
+            vec!["tokenizer.json", "model_q4.onnx", "model_q4.onnx_data"]
+        );
+        assert_eq!(BALANCED_SPEC.files[0].expected_bytes, 20_323_312);
+        assert_eq!(BALANCED_SPEC.files[1].expected_bytes, 519_322);
+        assert_eq!(BALANCED_SPEC.files[2].expected_bytes, 196_725_760);
+
+        assert_eq!(RERANKER_SPEC.onnx_file, "model.onnx");
+        assert!(RERANKER_SPEC
+            .files
+            .iter()
+            .any(|f| f.local_name == "model.onnx" && f.url.ends_with("/resolve/main/model.onnx")));
     }
 }

@@ -8330,6 +8330,27 @@ pub fn list_recent_feed_bodies(
     Ok(rows)
 }
 
+/// Resolve `article_id -> feed_id` for a small batch of articles.
+pub fn feed_ids_for_articles(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<HashMap<i64, i64>> {
+    let mut map = HashMap::with_capacity(article_ids.len());
+    if article_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut stmt = conn.prepare_cached("SELECT feed_id FROM articles WHERE id = ?1")?;
+    for &id in article_ids {
+        if let Some(feed_id) = stmt
+            .query_row(params![id], |r| r.get::<_, i64>(0))
+            .optional()?
+        {
+            map.insert(id, feed_id);
+        }
+    }
+    Ok(map)
+}
+
 /// Tags attached to one article (article_count left at 0 — unused per-article).
 pub fn tags_for_article(conn: &Connection, article_id: i64) -> AppResult<Vec<Tag>> {
     let mut stmt = conn.prepare(

@@ -917,13 +917,20 @@ struct VectorLoader {
     conn: Connection,
 }
 
-/// Releases the `downloading` flag on drop, so a cancelled download future
-/// cannot leave the manager stuck claiming a download that no longer runs.
-struct DownloadFlagGuard<'a>(&'a AtomicBool);
+/// Releases the `downloading` flag and `downloading_slot` on drop, so a
+/// cancelled download future cannot leave the manager stuck claiming a download
+/// that no longer runs.
+struct DownloadFlagGuard<'a> {
+    flag: &'a AtomicBool,
+    slot: &'a std::sync::RwLock<Option<SemanticModelSlot>>,
+}
 
 impl Drop for DownloadFlagGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if let Ok(mut ds) = self.slot.write() {
+            *ds = None;
+        }
+        self.flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1535,7 +1542,10 @@ impl EmbeddingManager {
         if self.downloading.swap(true, Ordering::SeqCst) {
             return Err(AppError::code("embeddingDownloadInProgress"));
         }
-        let _guard = DownloadFlagGuard(&self.downloading);
+        let _guard = DownloadFlagGuard {
+            flag: &self.downloading,
+            slot: &self.downloading_slot,
+        };
         if let Ok(mut ds) = self.downloading_slot.write() {
             *ds = Some(slot);
         }
@@ -1544,9 +1554,6 @@ impl EmbeddingManager {
         on_progress(0.0);
 
         let result = self.download_slot_inner(slot, &on_progress).await;
-        if let Ok(mut ds) = self.downloading_slot.write() {
-            *ds = None;
-        }
         match &result {
             Ok(()) => {
                 self.download_pct.store(100f32.to_bits(), Ordering::SeqCst);
@@ -1690,18 +1697,21 @@ impl EmbeddingManager {
         Ok(())
     }
 
-    /// Stream both built-in model files into `model_dir`, verifying SHA-256.
+    /// Stream the default built-in model files into `model_dir`, verifying SHA-256.
     pub async fn download_builtin(&self) -> AppResult<()> {
-        self.download_builtin_with_progress(|_| {}).await
+        self.download_builtin_with_progress(&EmbeddingSettings::default(), |_| {})
+            .await
     }
 
-    /// Same as [`Self::download_builtin`], reporting total progress 0..=100 to
-    /// the caller (the desktop app forwards it to the webview).
+    /// Same as [`Self::download_builtin`], downloading the active preset's base
+    /// model slot and reporting total progress 0..=100 to the caller (the
+    /// desktop app forwards it to the webview).
     pub async fn download_builtin_with_progress<F: Fn(f32)>(
         &self,
+        settings: &EmbeddingSettings,
         on_progress: F,
     ) -> AppResult<()> {
-        self.download_slot_with_progress(SemanticModelSlot::BaseBalanced, on_progress)
+        self.download_slot_with_progress(settings.active_base_slot(), on_progress)
             .await
     }
 
@@ -1739,58 +1749,101 @@ impl EmbeddingManager {
         feed_title: &str,
         cleaned_body: &str,
     ) -> AppResult<Vec<f32>> {
-        let sections = build_weighted_sections(title, cleaned_body);
+        let mut results = self
+            .embed_weighted_articles(settings, &[(title, feed_title, cleaned_body)])
+            .await?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Embed a batch of articles using section-weighted pooling
+    /// (`Title×3 + Lead×2 + Body×1`) on boilerplate-stripped text in a single
+    /// batched `embed_passages` call, returning one L2-normalized vector per
+    /// input article (or an empty vector if an article could not be embedded).
+    pub async fn embed_weighted_articles(
+        &self,
+        settings: &EmbeddingSettings,
+        articles: &[(&str, &str, &str)],
+    ) -> AppResult<Vec<Vec<f32>>> {
+        if articles.is_empty() {
+            return Ok(Vec::new());
+        }
         let style = settings.prompt_style();
-        let mut inputs = Vec::with_capacity(3);
-        let mut tags = Vec::with_capacity(3);
-        if !sections.title.is_empty() {
-            inputs.push(format_passage_for_style(
-                &sections.title,
-                feed_title,
-                "",
-                style,
-            ));
-            tags.push(0u8);
-        }
-        if !sections.lead.is_empty() {
-            inputs.push(format_passage_for_style(
-                "",
-                feed_title,
-                &sections.lead,
-                style,
-            ));
-            tags.push(1u8);
-        }
-        if !sections.body.is_empty() {
-            inputs.push(format_passage_for_style(
-                "",
-                feed_title,
-                &sections.body,
-                style,
-            ));
-            tags.push(2u8);
-        }
-        if inputs.is_empty() {
-            let fallback =
-                build_passage_input_for_settings(title, feed_title, cleaned_body, settings);
-            let mut vecs = self.embed_passages(settings, &[fallback]).await?;
-            return Ok(vecs.pop().unwrap_or_default());
-        }
-        let vecs = self.embed_passages(settings, &inputs).await?;
-        let mut title_v: Option<&[f32]> = None;
-        let mut lead_v: Option<&[f32]> = None;
-        let mut body_v: Option<&[f32]> = None;
-        for (tag, v) in tags.into_iter().zip(vecs.iter()) {
-            if v.is_empty() {
-                continue;
+        let mut flat_inputs: Vec<String> = Vec::with_capacity(articles.len() * 3);
+        // Per article: (start_idx, Vec<segment_kind>) where 0=title, 1=lead, 2=body, 3=fallback
+        let mut spans: Vec<(usize, Vec<u8>)> = Vec::with_capacity(articles.len());
+
+        for &(title, feed_title, cleaned_body) in articles {
+            let start = flat_inputs.len();
+            let sections = build_weighted_sections(title, cleaned_body);
+            let mut tags = Vec::with_capacity(3);
+            if !sections.title.is_empty() {
+                flat_inputs.push(format_passage_for_style(
+                    &sections.title,
+                    feed_title,
+                    "",
+                    style,
+                ));
+                tags.push(0u8);
             }
-            match tag {
-                0 => title_v = Some(v.as_slice()),
-                1 => lead_v = Some(v.as_slice()),
-                _ => body_v = Some(v.as_slice()),
+            if !sections.lead.is_empty() {
+                flat_inputs.push(format_passage_for_style(
+                    "",
+                    feed_title,
+                    &sections.lead,
+                    style,
+                ));
+                tags.push(1u8);
             }
+            if !sections.body.is_empty() {
+                flat_inputs.push(format_passage_for_style(
+                    "",
+                    feed_title,
+                    &sections.body,
+                    style,
+                ));
+                tags.push(2u8);
+            }
+            if tags.is_empty() {
+                flat_inputs.push(build_passage_input_for_settings(
+                    title,
+                    feed_title,
+                    cleaned_body,
+                    settings,
+                ));
+                tags.push(3u8);
+            }
+            spans.push((start, tags));
         }
-        Ok(pool_weighted_vectors(title_v, lead_v, body_v).unwrap_or_default())
+
+        let flat_vecs = self.embed_passages(settings, &flat_inputs).await?;
+        let mut out = Vec::with_capacity(articles.len());
+        for (start, tags) in spans {
+            let mut title_v: Option<&[f32]> = None;
+            let mut lead_v: Option<&[f32]> = None;
+            let mut body_v: Option<&[f32]> = None;
+            let mut fallback_v: Option<&[f32]> = None;
+            for (offset, tag) in tags.into_iter().enumerate() {
+                let Some(v) = flat_vecs.get(start + offset) else {
+                    continue;
+                };
+                if v.is_empty() {
+                    continue;
+                }
+                match tag {
+                    0 => title_v = Some(v.as_slice()),
+                    1 => lead_v = Some(v.as_slice()),
+                    2 => body_v = Some(v.as_slice()),
+                    _ => fallback_v = Some(v.as_slice()),
+                }
+            }
+            let pooled = if let Some(fb) = fallback_v {
+                fb.to_vec()
+            } else {
+                pool_weighted_vectors(title_v, lead_v, body_v).unwrap_or_default()
+            };
+            out.push(pooled);
+        }
+        Ok(out)
     }
 
     /// Embed a batch of passages for indexing. The result is aligned with

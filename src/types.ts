@@ -1292,7 +1292,7 @@ export interface EmbeddingIndexStatus {
 
 export type SemanticPreset = "speed" | "balanced" | "quality";
 export type SemanticModelSlot =
-  "base_speed" | "base_balanced" | "reranker_quality";
+  "base_speed" | "base_balanced" | "reranker_quality" | "legacy_e5";
 
 export interface SemanticModelStatus {
   slot: SemanticModelSlot;

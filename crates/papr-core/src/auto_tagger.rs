@@ -192,17 +192,21 @@ pub struct AutoTagArticleResult {
     pub existing_tags: Vec<String>,
 }
 
-/// Aggregate statistics returned by a batched backfill run.
+/// Aggregate statistics returned by a batched backfill or re-tag run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoTagBackfillReport {
     pub processed: usize,
+    #[serde(default)]
+    pub cleared_auto_links: usize,
     pub tagged_articles: usize,
     pub added_tags: usize,
     pub skipped: usize,
     pub l1_hits: usize,
     pub l2_hits: usize,
     pub embedding_used: bool,
+    #[serde(default)]
+    pub reranker_used: bool,
 }
 
 /// Managed canonical tag returned to the Settings Tag Manager UI.
@@ -543,6 +547,7 @@ pub const BUILTIN_TOPIC_LEXICON: &[BuiltinTopicSpec] = &[
 pub struct TagPrototype {
     pub tag_name: String,
     pub existing_tag_id: Option<i64>,
+    pub semantic_description: String,
     pub vector: Vec<f32>,
 }
 
@@ -1199,75 +1204,77 @@ pub fn apply_candidates_to_article(
     Ok(added)
 }
 
-/// Re-tag a batch of articles with optional clearing of previous `source = 'auto'`
-/// tags (strictly preserving all `source = 'manual'` user tags), Row-Z / Col-Z
-/// batch calibration, and optional Stage-2 zero-shot reranking on Top-4/5
-/// base candidates.
+/// Lock-free computed auto-tag selections produced by [`compute_calibrated_auto_tags`]
+/// (safe to execute inside `tokio::task::spawn_blocking` without holding any
+/// SQLite connection or write lock).
+#[derive(Debug, Clone)]
+pub struct ComputedAutoTagBatch {
+    pub selections: Vec<(i64, Vec<AutoTagCandidate>)>,
+    pub embedding_used: bool,
+    pub reranker_used: bool,
+}
+
+/// Pure in-memory calibrated L1 + L2 (+ optional Stage-2 zero-shot reranker)
+/// auto-tagging over a batch of articles.
+///
+/// Uses `ModelThresholdProfile::for_model_id(model_id)` + Row-Z / Col-Z
+/// calibration across all presets (`Speed`, `Balanced`, `Quality`), and layers
+/// Stage-2 reranking when `reranker_session` is `Some`. Never touches SQLite,
+/// so callers can run heavy ONNX cross-encoder inference inside
+/// `spawn_blocking` without blocking async executors or SQLite writers.
 #[allow(clippy::too_many_arguments)]
-pub fn run_retag_on_inputs(
-    conn: &Connection,
+pub fn compute_calibrated_auto_tags(
     articles: &[AutoTagArticleInput],
+    existing_tags: &[Tag],
+    aliases_map: &TagAliasesMap,
     settings: &AutoTagSettings,
     article_vectors: &HashMap<i64, Vec<f32>>,
     prototypes: &[TagPrototype],
     model_id: &str,
-    clear_old_auto_tags: bool,
+    skip_if_already_tagged: bool,
     reranker_session: Option<&RerankerSessionGuard>,
-) -> AppResult<AutoTagBackfillReport> {
+) -> ComputedAutoTagBatch {
     let settings = settings.clone().sanitized();
-    let mut report = AutoTagBackfillReport {
-        embedding_used: settings.uses_embeddings() && !prototypes.is_empty(),
-        ..Default::default()
-    };
+    let embedding_used = settings.uses_embeddings() && !prototypes.is_empty();
     if settings.mode == AutoTagMode::Off || articles.is_empty() {
-        return Ok(report);
+        return ComputedAutoTagBatch {
+            selections: Vec::new(),
+            embedding_used,
+            reranker_used: false,
+        };
     }
 
-    if clear_old_auto_tags {
-        let ids: Vec<i64> = articles.iter().map(|a| a.id).collect();
-        db::clear_auto_article_tags(conn, Some(&ids))?;
-    }
+    let taxonomy = CanonicalTaxonomy::build(existing_tags, aliases_map, settings.source_scope);
 
-    // Reload existing tag names per article after clearing old auto-tags so
-    // surviving manual tags remain excluded from duplicate assignment.
-    let ids: Vec<i64> = articles.iter().map(|a| a.id).collect();
-    let refreshed_articles = if clear_old_auto_tags {
-        db::list_articles_for_auto_tag_by_ids(conn, &ids)?
-    } else {
-        articles.to_vec()
-    };
-
-    let mut existing_tags = db::list_tags(conn)?;
-    let aliases_map = load_tag_aliases(conn);
-    let mut taxonomy =
-        CanonicalTaxonomy::build(&existing_tags, &aliases_map, settings.source_scope);
-
-    // Precompute batch Row-Z / Col-Z calibrated scores for all articles that have vectors.
+    // Precompute batch Row-Z / Col-Z calibrated scores for all eligible articles that have vectors.
     let profile = ModelThresholdProfile::for_model_id(model_id);
     let cal_cfg = CalibrationConfig {
         raw_min: profile.auto_tag_raw_min.min(settings.similarity_threshold),
         ..CalibrationConfig::default()
     };
-    let embedded_indices: Vec<usize> = refreshed_articles
+    let embedded_indices: Vec<usize> = articles
         .iter()
         .enumerate()
-        .filter_map(|(idx, a)| article_vectors.contains_key(&a.id).then_some(idx))
+        .filter_map(|(idx, a)| {
+            if skip_if_already_tagged && !a.existing_tag_names.is_empty() {
+                return None;
+            }
+            article_vectors.contains_key(&a.id).then_some(idx)
+        })
         .collect();
+
+    let mut reranker_used = false;
     let mut calibrated_by_article: HashMap<i64, Vec<AutoTagCandidate>> = HashMap::new();
-    if settings.uses_embeddings() && !prototypes.is_empty() && !embedded_indices.is_empty() {
+    if embedding_used && !embedded_indices.is_empty() {
         let art_vecs: Vec<&[f32]> = embedded_indices
             .iter()
-            .filter_map(|&idx| {
-                article_vectors
-                    .get(&refreshed_articles[idx].id)
-                    .map(Vec::as_slice)
-            })
+            .filter_map(|&idx| article_vectors.get(&articles[idx].id).map(Vec::as_slice))
             .collect();
         let tag_vecs: Vec<&[f32]> = prototypes.iter().map(|p| p.vector.as_slice()).collect();
         let matrix = calibrate_tag_scores(&art_vecs, &tag_vecs, &[], &cal_cfg);
 
         for (pos, &art_idx) in embedded_indices.iter().enumerate() {
-            let article = &refreshed_articles[art_idx];
+            let article = &articles[art_idx];
             let scores = &matrix[pos];
             // When Stage-2 reranker is active, take Top-K (4/5) base candidates
             // and rerank with bge-m3-zeroshot-v2.0 before thresholding.
@@ -1278,11 +1285,13 @@ pub fn run_retag_on_inputs(
                     .filter(|s| s.raw_cosine >= cal_cfg.raw_min * 0.85)
                     .map(|s| {
                         let proto = &prototypes[s.tag_index];
+                        let desc = (!proto.semantic_description.trim().is_empty())
+                            .then_some(proto.semantic_description.as_str());
                         (
                             s.tag_index,
                             RerankerCandidateInput {
                                 tag_name: proto.tag_name.clone(),
-                                hypothesis: tag_hypothesis(&proto.tag_name, None),
+                                hypothesis: tag_hypothesis(&proto.tag_name, desc),
                                 base_score: s.calibrated_score,
                             },
                         )
@@ -1300,41 +1309,49 @@ pub fn run_retag_on_inputs(
                 );
                 let raw_inputs: Vec<RerankerCandidateInput> =
                     top_inputs.iter().map(|(_, i)| i.clone()).collect();
-                match session.score_candidates(&premise, &raw_inputs) {
-                    Ok(reranked) => reranked
-                        .into_iter()
-                        .filter(|r| r.fused_score >= STAGE2_ACCEPT_THRESHOLD)
-                        .filter_map(|r| {
-                            let proto = prototypes.iter().find(|p| p.tag_name == r.tag_name)?;
-                            Some(AutoTagCandidate {
-                                tag_name: proto.tag_name.clone(),
-                                existing_tag_id: proto.existing_tag_id,
-                                layer: TagMatchLayer::L2Embedding,
-                                score: r.fused_score,
-                                reason: format!(
-                                    "rerank:{:.3} (base:{:.2}, nli:{:.2})",
-                                    r.fused_score, r.base_score, r.reranker_prob
-                                ),
+                if raw_inputs.is_empty() {
+                    Vec::new()
+                } else {
+                    match session.score_candidates(&premise, &raw_inputs) {
+                        Ok(reranked) => {
+                            reranker_used = true;
+                            reranked
+                                .into_iter()
+                                .filter(|r| r.fused_score >= STAGE2_ACCEPT_THRESHOLD)
+                                .filter_map(|r| {
+                                    let proto =
+                                        prototypes.iter().find(|p| p.tag_name == r.tag_name)?;
+                                    Some(AutoTagCandidate {
+                                        tag_name: proto.tag_name.clone(),
+                                        existing_tag_id: proto.existing_tag_id,
+                                        layer: TagMatchLayer::L2Embedding,
+                                        score: r.fused_score,
+                                        reason: format!(
+                                            "rerank:{:.3} (base:{:.2}, nli:{:.2})",
+                                            r.fused_score, r.base_score, r.reranker_prob
+                                        ),
+                                    })
+                                })
+                                .collect()
+                        }
+                        Err(_) => scores
+                            .iter()
+                            .filter(|s| s.passed)
+                            .map(|s| {
+                                let proto = &prototypes[s.tag_index];
+                                AutoTagCandidate {
+                                    tag_name: proto.tag_name.clone(),
+                                    existing_tag_id: proto.existing_tag_id,
+                                    layer: TagMatchLayer::L2Embedding,
+                                    score: s.calibrated_score,
+                                    reason: format!(
+                                        "zcal:{:.3} (cos:{:.2}, rz:{:.2})",
+                                        s.calibrated_score, s.raw_cosine, s.row_z
+                                    ),
+                                }
                             })
-                        })
-                        .collect(),
-                    Err(_) => scores
-                        .iter()
-                        .filter(|s| s.passed)
-                        .map(|s| {
-                            let proto = &prototypes[s.tag_index];
-                            AutoTagCandidate {
-                                tag_name: proto.tag_name.clone(),
-                                existing_tag_id: proto.existing_tag_id,
-                                layer: TagMatchLayer::L2Embedding,
-                                score: s.calibrated_score,
-                                reason: format!(
-                                    "zcal:{:.3} (cos:{:.2}, rz:{:.2})",
-                                    s.calibrated_score, s.raw_cosine, s.row_z
-                                ),
-                            }
-                        })
-                        .collect(),
+                            .collect(),
+                    }
                 }
             } else {
                 scores
@@ -1359,8 +1376,12 @@ pub fn run_retag_on_inputs(
         }
     }
 
-    for article in &refreshed_articles {
-        report.processed += 1;
+    let mut selections = Vec::with_capacity(articles.len());
+    for article in articles {
+        if skip_if_already_tagged && !article.existing_tag_names.is_empty() {
+            selections.push((article.id, Vec::new()));
+            continue;
+        }
         let mut selected = match_l1_rules_with_taxonomy(article, &taxonomy, &settings);
 
         if settings.uses_embeddings() && selected.len() < settings.max_tags_per_article {
@@ -1385,12 +1406,37 @@ pub fn run_retag_on_inputs(
                 }
             }
         }
+        selections.push((article.id, selected));
+    }
 
+    ComputedAutoTagBatch {
+        selections,
+        embedding_used,
+        reranker_used,
+    }
+}
+
+/// Commit a precomputed [`ComputedAutoTagBatch`] to SQLite inside a short write
+/// transaction, strictly preserving all `source = 'manual'` tags.
+pub fn apply_computed_auto_tags(
+    conn: &Connection,
+    batch: ComputedAutoTagBatch,
+    cleared_auto_links: usize,
+) -> AppResult<AutoTagBackfillReport> {
+    let mut report = AutoTagBackfillReport {
+        cleared_auto_links,
+        embedding_used: batch.embedding_used,
+        reranker_used: batch.reranker_used,
+        ..Default::default()
+    };
+
+    for (article_id, selected) in batch.selections {
+        report.processed += 1;
         if selected.is_empty() {
             report.skipped += 1;
             continue;
         }
-        let added = apply_candidates_to_article(conn, article.id, &selected)?;
+        let added = apply_candidates_to_article(conn, article_id, &selected)?;
         if added > 0 {
             report.tagged_articles += 1;
             report.added_tags += added;
@@ -1400,17 +1446,67 @@ pub fn run_retag_on_inputs(
                     TagMatchLayer::L2Embedding => report.l2_hits += 1,
                 }
             }
-            if selected.iter().any(|c| c.existing_tag_id.is_none()) {
-                existing_tags = db::list_tags(conn)?;
-                taxonomy =
-                    CanonicalTaxonomy::build(&existing_tags, &aliases_map, settings.source_scope);
-            }
         } else {
             report.skipped += 1;
         }
     }
 
     Ok(report)
+}
+
+/// Re-tag a batch of articles with optional clearing of previous `source = 'auto'`
+/// tags (strictly preserving all `source = 'manual'` user tags), Row-Z / Col-Z
+/// batch calibration, and optional Stage-2 zero-shot reranking on Top-4/5
+/// base candidates.
+#[allow(clippy::too_many_arguments)]
+pub fn run_retag_on_inputs(
+    conn: &Connection,
+    articles: &[AutoTagArticleInput],
+    settings: &AutoTagSettings,
+    article_vectors: &HashMap<i64, Vec<f32>>,
+    prototypes: &[TagPrototype],
+    model_id: &str,
+    clear_old_auto_tags: bool,
+    reranker_session: Option<&RerankerSessionGuard>,
+) -> AppResult<AutoTagBackfillReport> {
+    let settings = settings.clone().sanitized();
+    if settings.mode == AutoTagMode::Off || articles.is_empty() {
+        return Ok(AutoTagBackfillReport {
+            embedding_used: settings.uses_embeddings() && !prototypes.is_empty(),
+            ..Default::default()
+        });
+    }
+
+    let cleared_auto_links = if clear_old_auto_tags {
+        let ids: Vec<i64> = articles.iter().map(|a| a.id).collect();
+        db::clear_auto_article_tags(conn, Some(&ids))?
+    } else {
+        0
+    };
+
+    // Reload existing tag names per article after clearing old auto-tags so
+    // surviving manual tags remain excluded from duplicate assignment.
+    let ids: Vec<i64> = articles.iter().map(|a| a.id).collect();
+    let refreshed_articles = if clear_old_auto_tags {
+        db::list_articles_for_auto_tag_by_ids(conn, &ids)?
+    } else {
+        articles.to_vec()
+    };
+
+    let existing_tags = db::list_tags(conn)?;
+    let aliases_map = load_tag_aliases(conn);
+    let computed = compute_calibrated_auto_tags(
+        &refreshed_articles,
+        &existing_tags,
+        &aliases_map,
+        &settings,
+        article_vectors,
+        prototypes,
+        model_id,
+        false,
+        reranker_session,
+    );
+    apply_computed_auto_tags(conn, computed, cleared_auto_links)
 }
 
 /// Synchronous batched backfill helper (usable in unit tests and offline CLI
@@ -1524,7 +1620,7 @@ pub async fn build_tag_prototypes(
     }
 
     let mut flat_inputs: Vec<String> = Vec::new();
-    let mut spans: Vec<(String, Option<i64>, usize, usize)> =
+    let mut spans: Vec<(String, Option<i64>, String, usize, usize)> =
         Vec::with_capacity(taxonomy.entries.len());
     for entry in &taxonomy.entries {
         let start = flat_inputs.len();
@@ -1538,6 +1634,7 @@ pub async fn build_tag_prototypes(
         spans.push((
             entry.canonical_name.clone(),
             entry.existing_tag_id,
+            entry.semantic_description.clone(),
             start,
             end,
         ));
@@ -1552,15 +1649,18 @@ pub async fn build_tag_prototypes(
 
     spans
         .into_iter()
-        .filter_map(|(tag_name, existing_tag_id, start, end)| {
-            let slice = vectors.get(start..end)?;
-            let avg = average_normalized_prototypes(slice)?;
-            Some(TagPrototype {
-                tag_name,
-                existing_tag_id,
-                vector: avg,
-            })
-        })
+        .filter_map(
+            |(tag_name, existing_tag_id, semantic_description, start, end)| {
+                let slice = vectors.get(start..end)?;
+                let avg = average_normalized_prototypes(slice)?;
+                Some(TagPrototype {
+                    tag_name,
+                    existing_tag_id,
+                    semantic_description,
+                    vector: avg,
+                })
+            },
+        )
         .collect()
 }
 
@@ -2321,23 +2421,27 @@ mod tests {
             TagPrototype {
                 tag_name: "AI".to_string(),
                 existing_tag_id: Some(1),
+                semantic_description: String::new(),
                 vector: unit_vec(&[0.95, 0.31, 0.0, 0.0]),
             },
             // Near-identical semantic vector to AI (cosine > 0.99) — must be suppressed!
             TagPrototype {
                 tag_name: "Machine Intelligence".to_string(),
                 existing_tag_id: Some(2),
+                semantic_description: String::new(),
                 vector: unit_vec(&[0.98, 0.20, 0.0, 0.0]),
             },
             // Distinct topic vector that still passes similarity threshold
             TagPrototype {
                 tag_name: "Research".to_string(),
                 existing_tag_id: None,
+                semantic_description: String::new(),
                 vector: unit_vec(&[0.65, 0.75, 0.0, 0.0]),
             },
             TagPrototype {
                 tag_name: "Finance".to_string(),
                 existing_tag_id: None,
+                semantic_description: String::new(),
                 vector: unit_vec(&[0.0, 0.0, 1.0, 0.0]),
             },
         ];
@@ -2564,6 +2668,7 @@ mod tests {
         let prototypes = vec![TagPrototype {
             tag_name: "Finance".to_string(),
             existing_tag_id: None,
+            semantic_description: String::new(),
             vector: unit_vec(&[0.0, 1.0, 0.0, 0.0]),
         }];
         let mut vectors = HashMap::new();

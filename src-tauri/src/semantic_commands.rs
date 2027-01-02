@@ -267,39 +267,65 @@ pub async fn semantic_retag_articles(
         (HashMap::new(), Vec::new())
     };
 
-    // Lazy-load Stage-2 reranker ONLY for this batch in Quality mode, and
-    // auto-unload via RAII guard drop immediately after scoring completes.
-    let reranker_guard = if emb_settings.stage2_reranker_active()
-        && state.embeddings.reranker().is_ready_on_disk()
-        && !prototypes.is_empty()
-    {
-        match state.embeddings.reranker().acquire_batch_session() {
-            Ok(guard) => Some(guard),
-            Err(e) => {
-                log::warn!("stage-2 reranker lazy load failed; falling back to base L2: {e}");
-                None
-            }
-        }
+    // Clear old automatic tags (if requested) in a short write transaction
+    // BEFORE running CPU/ONNX scoring, then reload articles so surviving manual
+    // tags remain excluded.
+    let (cleared_auto_links, refreshed_articles) = if clear_old_auto_tags {
+        let ids: Vec<i64> = articles.iter().map(|a| a.id).collect();
+        state
+            .db
+            .write(move |conn| -> AppResult<_> {
+                let cleared = db::clear_auto_article_tags(conn, Some(&ids))?;
+                let refreshed = db::list_articles_for_auto_tag_by_ids(conn, &ids)?;
+                Ok((cleared, refreshed))
+            })
+            .await?
     } else {
-        None
+        (0, articles)
     };
+
+    // Lazy-load Stage-2 reranker ONLY for this batch in Quality mode inside
+    // `spawn_blocking` (never blocking async executors or SQLite write locks),
+    // and auto-unload via RAII guard drop immediately after scoring completes.
+    let use_reranker = emb_settings.stage2_reranker_active()
+        && state.embeddings.reranker().is_ready_on_disk()
+        && !prototypes.is_empty();
+    let embeddings_mgr = state.embeddings.clone();
+
+    let computed = tokio::task::spawn_blocking(move || {
+        let reranker_guard = if use_reranker {
+            match embeddings_mgr.reranker().acquire_batch_session() {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    log::warn!("stage-2 reranker lazy load failed; falling back to base L2: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let batch = auto_tagger::compute_calibrated_auto_tags(
+            &refreshed_articles,
+            &existing_tags,
+            &aliases_map,
+            &settings,
+            &article_vectors,
+            &prototypes,
+            &model_id,
+            false,
+            reranker_guard.as_ref(),
+        );
+        // Explicitly drop the RAII guard to release Stage-2 reranker RAM immediately.
+        drop(reranker_guard);
+        batch
+    })
+    .await
+    .map_err(|e| AppError::other(format!("semantic retag worker failed: {e}")))?;
 
     let report = state
         .db
         .write(move |conn| {
-            let res = auto_tagger::run_retag_on_inputs(
-                conn,
-                &articles,
-                &settings,
-                &article_vectors,
-                &prototypes,
-                &model_id,
-                clear_old_auto_tags,
-                reranker_guard.as_ref(),
-            );
-            // Explicitly drop the RAII guard to release Stage-2 reranker RAM immediately.
-            drop(reranker_guard);
-            res
+            auto_tagger::apply_computed_auto_tags(conn, computed, cleared_auto_links)
         })
         .await?;
 

@@ -140,7 +140,7 @@ beforeEach(async () => {
   h.embeddingGetStatus.mockReset().mockResolvedValue(makeStatus());
   h.semanticSetPreset.mockReset().mockResolvedValue(makeOverview());
   h.semanticSetRerankerEnabled.mockReset().mockResolvedValue(makeOverview());
-  h.semanticDownloadModel.mockReset().mockResolvedValue(makeOverview());
+  h.semanticDownloadModel.mockReset().mockResolvedValue(undefined);
   h.semanticDeleteModel.mockReset().mockResolvedValue(makeOverview());
   h.semanticRebuildIndex.mockReset().mockResolvedValue(makeOverview());
   h.getSetting.mockReset().mockResolvedValue("90");
@@ -162,7 +162,7 @@ describe("SemanticSettingsSection", () => {
 
     const { getByRole } = renderSection();
     await waitFor(() => {
-      expect(getByRole("status").textContent).toBe(
+      expect(getByRole("alert").textContent).toBe(
         i18n.t("error.embeddingModelLoadFailed", {
           detail: "corrupt onnx weights",
         }),
@@ -180,7 +180,7 @@ describe("SemanticSettingsSection", () => {
 
     const { getByRole } = renderSection();
     await waitFor(() => {
-      expect(getByRole("status").textContent).toBe("legacy raw error message");
+      expect(getByRole("alert").textContent).toBe("legacy raw error message");
     });
   });
 
@@ -254,10 +254,54 @@ describe("SemanticSettingsSection", () => {
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.getAttribute("aria-controls")).toBe("semantic-models-panel");
     const delBtn = getByRole("button", { name: /Delete cache/i });
     fireEvent.click(delBtn);
     await waitFor(() => {
       expect(h.semanticDeleteModel).toHaveBeenCalledWith("base_balanced");
     });
+  });
+
+  it("hides uninstalled legacy_e5 in model list and retries reranker download on quality error", async () => {
+    h.semanticGetOverview.mockResolvedValue(
+      makeOverview({
+        preset: "quality",
+        modelReady: true,
+        rerankerEnabled: true,
+        rerankerReady: false,
+        lastError: "embeddingDownloadHttpFailed: HTTP 404 (model.onnx)",
+        models: [
+          ...makeOverview().models,
+          {
+            slot: "legacy_e5",
+            modelId: "builtin:multilingual-e5-small-q8",
+            displayName: "multilingual-e5-small (INT8, Legacy)",
+            repoId: "intfloat/multilingual-e5-small",
+            dim: 384,
+            approxSizeMb: 118,
+            license: "MIT",
+            requiresGemmaNotice: false,
+            isReranker: false,
+            ready: false,
+            downloading: false,
+            diskBytes: 0,
+          },
+        ],
+      }),
+    );
+    const { getByRole, queryByText } = renderSection();
+    const retryBtn = await waitFor(() =>
+      getByRole("button", { name: /Retry/i }),
+    );
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(h.semanticDownloadModel).toHaveBeenCalledWith("reranker_quality");
+    });
+
+    const trigger = getByRole("button", {
+      name: /Model & storage management/i,
+    });
+    fireEvent.click(trigger);
+    expect(queryByText(/multilingual-e5-small/i)).toBeNull();
   });
 });

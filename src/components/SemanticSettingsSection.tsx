@@ -180,6 +180,34 @@ export default function SemanticSettingsSection({
         old ? { ...old, downloading: true, downloadPct: event.payload } : old,
       );
     });
+    const semanticDownload = listen<{ slot: SemanticModelSlot; pct: number }>(
+      "semantic:download-progress",
+      (event) => {
+        qc.setQueryData<SemanticOverviewStatus>(["semantic-overview"], (old) =>
+          old
+            ? {
+                ...old,
+                downloading: true,
+                downloadingSlot: event.payload.slot,
+                downloadPct: event.payload.pct,
+                models: old.models.map((m) => ({
+                  ...m,
+                  downloading: m.slot === event.payload.slot,
+                })),
+              }
+            : old,
+        );
+      },
+    );
+    const overviewUpdated = listen<SemanticOverviewStatus>(
+      "semantic:overview-updated",
+      (event) => {
+        qc.setQueryData<SemanticOverviewStatus>(
+          ["semantic-overview"],
+          event.payload,
+        );
+      },
+    );
     const indexed = listen<EmbeddingIndexStatus>(
       "embedding:index-progress",
       (event) => {
@@ -198,6 +226,8 @@ export default function SemanticSettingsSection({
     );
     return () => {
       download.then((f) => f());
+      semanticDownload.then((f) => f());
+      overviewUpdated.then((f) => f());
       indexed.then((f) => f());
     };
   }, [qc]);
@@ -233,6 +263,9 @@ export default function SemanticSettingsSection({
   const builtinSupported = data?.builtinSupported ?? true;
   const scopeValue = scope.data ?? "90";
   const models = data?.models?.length ? data.models : DEFAULT_MODELS;
+  const visibleModels = models.filter(
+    (m) => m.slot !== "legacy_e5" || m.ready || m.diskBytes > 0,
+  );
 
   const baseSlot = activeBaseSlot(preset);
   const baseModel =
@@ -339,7 +372,7 @@ export default function SemanticSettingsSection({
         <div className="semantic-banner">
           <div className="semantic-banner-row">
             <div className="semantic-banner-copy">
-              <div className="semantic-banner-title" role="status">
+              <div className="semantic-banner-title" role="alert">
                 {persistedErrorText(data.lastError, t)}
               </div>
             </div>
@@ -348,11 +381,19 @@ export default function SemanticSettingsSection({
               className="s-btn"
               disabled={busyAction}
               onClick={() =>
-                void runAction(() =>
-                  data.modelReady
-                    ? api.semanticRebuildIndex()
-                    : api.semanticDownloadModel(baseSlot),
-                )
+                void runAction(() => {
+                  if (!data.modelReady) {
+                    return api.semanticDownloadModel(baseSlot);
+                  }
+                  if (
+                    preset === "quality" &&
+                    data.rerankerEnabled &&
+                    !data.rerankerReady
+                  ) {
+                    return api.semanticDownloadModel("reranker_quality");
+                  }
+                  return api.semanticRebuildIndex();
+                })
               }
             >
               {t("common.retry")}
@@ -566,7 +607,7 @@ export default function SemanticSettingsSection({
       <p className="settings-group-desc">{t("settings.ai.semanticDesc")}</p>
 
       {overview.isError && (
-        <p className="settings-group-desc">
+        <p className="settings-group-desc" role="alert">
           {errorText(overview.error)}{" "}
           <button
             type="button"
@@ -636,6 +677,7 @@ export default function SemanticSettingsSection({
               type="button"
               className="semantic-disclosure-trigger"
               aria-expanded={modelsOpen}
+              aria-controls="semantic-models-panel"
               onClick={() => setModelsOpen((prev) => !prev)}
             >
               <span>{t("settings.ai.semanticDisclosureModels")}</span>
@@ -650,9 +692,12 @@ export default function SemanticSettingsSection({
             </button>
 
             {modelsOpen && (
-              <div className="semantic-disclosure-body">
+              <div
+                id="semantic-models-panel"
+                className="semantic-disclosure-body"
+              >
                 <div className="semantic-model-list">
-                  {models.map((m) => (
+                  {visibleModels.map((m) => (
                     <div key={m.slot} className="semantic-model-item">
                       <div className="semantic-model-info">
                         <div className="semantic-model-title-row">
@@ -720,6 +765,7 @@ export default function SemanticSettingsSection({
             type="button"
             className="semantic-disclosure-trigger"
             aria-expanded={advancedOpen}
+            aria-controls="semantic-advanced-panel"
             onClick={() => setAdvancedOpen((prev) => !prev)}
           >
             <span>{t("settings.ai.semanticDisclosureAdvanced")}</span>
@@ -729,7 +775,10 @@ export default function SemanticSettingsSection({
           </button>
 
           {advancedOpen && (
-            <div className="semantic-disclosure-body">
+            <div
+              id="semantic-advanced-panel"
+              className="semantic-disclosure-body"
+            >
               <Row
                 label={t("settings.ai.semanticEngine")}
                 desc={

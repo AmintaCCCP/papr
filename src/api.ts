@@ -660,10 +660,9 @@ export const semanticSetPreset = (preset: SemanticPreset) =>
   invoke<SemanticOverviewStatus>("semantic_set_preset", { preset });
 export const semanticSetRerankerEnabled = (enabled: boolean) =>
   invoke<SemanticOverviewStatus>("semantic_set_reranker_enabled", { enabled });
-export const semanticDownloadModel = (slot?: SemanticModelSlot | null) =>
-  invoke<SemanticOverviewStatus>("semantic_download_model", {
-    slot: slot ?? null,
-  });
+export const semanticDownloadModel = (
+  slot: SemanticModelSlot | "active_base" = "active_base",
+) => invoke<void>("semantic_download_model", { slot });
 export const semanticDeleteModel = (slot: SemanticModelSlot) =>
   invoke<SemanticOverviewStatus>("semantic_delete_model", { slot });
 export const semanticRebuildIndex = () =>

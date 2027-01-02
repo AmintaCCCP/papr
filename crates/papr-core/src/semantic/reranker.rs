@@ -165,10 +165,17 @@ impl ZeroShotReranker {
         let runtime = {
             let dir = self.model_dir();
             let spec = SemanticModelSlot::RerankerQuality.spec();
-            let tokenizer = tokenizers::Tokenizer::from_file(dir.join(spec.tokenizer_file))
+            let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join(spec.tokenizer_file))
                 .map_err(|e| {
                     AppError::coded_detail("embeddingTokenizerLoadFailed", e.to_string())
                 })?;
+            // Truncate only the first sequence (article premise) so the candidate
+            // tag hypothesis is always preserved intact.
+            let _ = tokenizer.with_truncation(Some(tokenizers::TruncationParams {
+                max_length: spec.max_seq_len,
+                strategy: tokenizers::TruncationStrategy::OnlyFirst,
+                ..Default::default()
+            }));
             let env = crate::embeddings::shared_ort_environment()?;
             let session = ort::session::Session::builder(&env)
                 .map_err(|e| AppError::coded_detail("embeddingModelLoadFailed", e.to_string()))?
@@ -294,17 +301,23 @@ impl RerankerOnnxRuntime {
             .tokenizer
             .encode((premise, hypothesis), true)
             .map_err(|e| AppError::coded_detail("embeddingTokenizeFailed", e.to_string()))?;
-        let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
-        let mut mask: Vec<i64> = encoding
+        let ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
+        let mask: Vec<i64> = encoding
             .get_attention_mask()
             .iter()
             .map(|&m| m as i64)
             .collect();
-        if ids.len() > self.max_seq_len {
-            ids.truncate(self.max_seq_len);
-            mask.truncate(self.max_seq_len);
-        }
-        let seq = ids.len();
+        let seq = ids.len().min(self.max_seq_len);
+        let ids = if ids.len() > seq {
+            ids[..seq].to_vec()
+        } else {
+            ids
+        };
+        let mask = if mask.len() > seq {
+            mask[..seq].to_vec()
+        } else {
+            mask
+        };
         let ids_tensor = ort::value::Tensor::from_array(([1usize, seq], ids))
             .map_err(|e| AppError::coded_detail("embeddingInferenceFailed", e.to_string()))?;
         let mask_tensor = ort::value::Tensor::from_array(([1usize, seq], mask))

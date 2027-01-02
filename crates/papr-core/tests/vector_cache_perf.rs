@@ -144,12 +144,14 @@ fn baseline_related_articles(
         .unwrap();
     let target_vec = embeddings::decode_f32_le(&target_blob).unwrap();
     let all_vecs = load_all_embeddings_for_model(&tx, model_id);
+    let profile = ModelThresholdProfile::for_model_id(model_id);
+    let min_raw_similarity = search::RELATED_MIN_SIMILARITY.min(profile.related_raw_min);
     let mut candidates: Vec<(i64, f32)> = all_vecs
         .iter()
         .filter(|(id, _)| *id != target_id)
         .filter(|(_, v)| v.len() == target_vec.len())
         .map(|(id, v)| (*id, embeddings::dot_product(&target_vec, v)))
-        .filter(|(_, sim)| *sim >= search::RELATED_MIN_SIMILARITY)
+        .filter(|(_, sim)| *sim >= min_raw_similarity)
         .collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 

@@ -259,6 +259,7 @@ export default function AutoTagSettingsSection({
                   type="button"
                   className="semantic-disclosure-trigger"
                   aria-expanded={retagOpen}
+                  aria-controls="auto-tag-retag-panel"
                   onClick={() => setRetagOpen((prev) => !prev)}
                 >
                   <span>{copy.retagDisclosureTitle}</span>
@@ -270,7 +271,10 @@ export default function AutoTagSettingsSection({
                   </span>
                 </button>
                 {retagOpen && (
-                  <div className="semantic-disclosure-body">
+                  <div
+                    id="auto-tag-retag-panel"
+                    className="semantic-disclosure-body"
+                  >
                     <p className="semantic-banner-desc">{copy.retagDesc}</p>
                     <label className="semantic-checkbox-label">
                       <input

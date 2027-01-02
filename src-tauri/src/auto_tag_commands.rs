@@ -359,41 +359,43 @@ pub(crate) async fn run_auto_tag_batch_inner(
     };
 
     let model_id = emb_settings.model_id();
-    let reranker_guard = if emb_settings.stage2_reranker_active()
+    let use_reranker = emb_settings.stage2_reranker_active()
         && state.embeddings.reranker().is_ready_on_disk()
-        && !prototypes.is_empty()
-    {
-        state.embeddings.reranker().acquire_batch_session().ok()
-    } else {
-        None
-    };
+        && !prototypes.is_empty();
+    let embeddings_mgr = state.embeddings.clone();
+
+    let computed = tokio::task::spawn_blocking(move || {
+        let reranker_guard = if use_reranker {
+            match embeddings_mgr.reranker().acquire_batch_session() {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    log::warn!("stage-2 reranker lazy load failed; falling back to base L2: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let batch = auto_tagger::compute_calibrated_auto_tags(
+            &articles,
+            &existing_tags,
+            &aliases_map,
+            &settings,
+            &article_vectors,
+            &prototypes,
+            &model_id,
+            true,
+            reranker_guard.as_ref(),
+        );
+        // Explicitly drop the RAII guard to release Stage-2 reranker RAM immediately.
+        drop(reranker_guard);
+        batch
+    })
+    .await
+    .map_err(|e| AppError::other(format!("auto-tag worker failed: {e}")))?;
 
     state
         .db
-        .write(move |conn| {
-            let res = if reranker_guard.is_some() {
-                auto_tagger::run_retag_on_inputs(
-                    conn,
-                    &articles,
-                    &settings,
-                    &article_vectors,
-                    &prototypes,
-                    &model_id,
-                    false,
-                    reranker_guard.as_ref(),
-                )
-            } else {
-                auto_tagger::run_backfill_on_inputs(
-                    conn,
-                    &articles,
-                    &settings,
-                    &article_vectors,
-                    &prototypes,
-                    true,
-                )
-            };
-            drop(reranker_guard);
-            res
-        })
+        .write(move |conn| auto_tagger::apply_computed_auto_tags(conn, computed, 0))
         .await
 }

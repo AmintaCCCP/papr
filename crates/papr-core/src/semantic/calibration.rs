@@ -40,6 +40,11 @@ pub fn average_normalized_prototypes(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
     Some(sum)
 }
 
+/// Minimum batch size before Col-Z (cross-article hub suppression) is applied.
+/// Small single-feed batches (e.g. 4–5 articles on the same topic) otherwise
+/// have artificially high column means that suppress legitimate matches.
+const COL_Z_MIN_BATCH: usize = 8;
+
 /// Configuration for Row-Z / Col-Z auto-tagging calibration.
 #[derive(Debug, Clone, Copy)]
 pub struct CalibrationConfig {
@@ -47,7 +52,7 @@ pub struct CalibrationConfig {
     pub raw_min: f32,
     /// Minimum Row-Z (how far above this article's mean across all tags).
     pub row_z_min: f32,
-    /// Minimum Col-Z (when batch >= 4, how far above this tag's mean across articles).
+    /// Minimum Col-Z (when batch >= 8, how far above this tag's mean across articles).
     pub col_z_min: f32,
     /// Minimum margin above the article's median tag similarity.
     pub min_margin: f32,
@@ -152,8 +157,9 @@ pub fn calibrate_tag_scores(
         })
         .collect();
 
-    // Column statistics across articles (enabled when batch has >= 4 articles)
-    let col_stats: Option<Vec<(f32, f32)>> = if n_articles >= 4 {
+    // Column statistics across articles (enabled only when batch is large enough
+    // that a single homogeneous feed fetch won't collapse the column variance).
+    let col_stats: Option<Vec<(f32, f32)>> = if n_articles >= COL_Z_MIN_BATCH {
         let stats: Vec<(f32, f32)> = (0..n_tags)
             .map(|t| {
                 let col: Vec<f32> = raw.iter().map(|row| row[t]).collect();
@@ -199,7 +205,12 @@ pub fn calibrate_tag_scores(
 
             let passes_raw = sim >= cfg.raw_min;
             let passes_row = n_tags < 3 || (row_z >= cfg.row_z_min && margin >= cfg.min_margin);
-            let passes_col = col_z.is_none_or(|cz| cz >= cfg.col_z_min);
+            // High-confidence safety exemption: if an article has both strong raw
+            // similarity and strong Row-Z separation, don't let Col-Z suppress it
+            // in homogeneous batches where many articles genuinely share the topic.
+            let strong_row_exempt =
+                sim >= (cfg.raw_min + 0.15).min(0.85) && row_z >= cfg.row_z_min + 0.50;
+            let passes_col = col_z.is_none_or(|cz| cz >= cfg.col_z_min || strong_row_exempt);
             let passes_neg = neg_floor.is_none_or(|nf| sim >= nf);
 
             scored.push(CalibratedTagScore {
@@ -340,6 +351,27 @@ mod tests {
         assert!(res[1][0].passed);
         assert_eq!(res[2][0].tag_index, 2);
         assert!(res[2][0].passed);
+    }
+
+    #[test]
+    fn small_homogeneous_batch_is_not_overkilled_by_col_z() {
+        // 5 articles from a single AI-focused feed: all strongly match tag 0.
+        let a = [0.92f32, 0.20, 0.15, 0.10];
+        let articles = [&a[..], &a[..], &a[..], &a[..], &a[..]];
+        let t0 = [1.0f32, 0.0, 0.0, 0.0];
+        let t1 = [0.0f32, 1.0, 0.0, 0.0];
+        let t2 = [0.0f32, 0.0, 1.0, 0.0];
+        let t3 = [0.0f32, 0.0, 0.0, 1.0];
+        let cfg = CalibrationConfig::default();
+        let res = calibrate_tag_scores(&articles, &[&t0[..], &t1[..], &t2[..], &t3[..]], &[], &cfg);
+        assert_eq!(res.len(), 5);
+        for row in &res {
+            assert_eq!(row[0].tag_index, 0);
+            assert!(
+                row[0].passed,
+                "homogeneous small batch must not be suppressed by Col-Z"
+            );
+        }
     }
 
     #[test]
