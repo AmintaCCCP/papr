@@ -1314,10 +1314,33 @@ fn split_ident_tokens(raw: &str) -> Vec<String> {
     tokens
 }
 
+/// Tokens indicating a large/editorial/cover image that should NOT be
+/// down-classified to a small icon/avatar/badge solely from a co-occurring
+/// token like `hero-logo` or `cover-icon`.
+fn has_large_image_token(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "hero"
+                | "cover"
+                | "banner"
+                | "featured"
+                | "poster"
+                | "wallpaper"
+                | "backdrop"
+                | "splash"
+                | "masthead"
+        )
+    })
+}
+
 /// Infer a whitelisted semantic small-image role (`"avatar"`, `"badge"`, or
 /// `"icon"`) from an `<img>` element's own `class`/`id` string.
 pub(crate) fn infer_semantic_img_role(class_or_id: &str) -> Option<&'static str> {
     let tokens = split_ident_tokens(class_or_id);
+    if has_large_image_token(&tokens) {
+        return None;
+    }
     if tokens
         .iter()
         .any(|t| matches!(t.as_str(), "avatar" | "avatars" | "gravatar"))
@@ -1900,7 +1923,7 @@ fn strip_known_html_tags(input: &str) -> String {
 
 /// Decode HTML/XML entities (named, decimal, hex), running up to two passes to
 /// handle double-encoded entities such as `&amp;quot;` and `&amp;amp;`.
-fn decode_title_entities(input: &str) -> String {
+pub(crate) fn decode_html_entities(input: &str) -> String {
     fn decode_named_extra(token: &str) -> Option<&'static str> {
         match token.to_ascii_lowercase().as_str() {
             "amp" => Some("&"),
@@ -1997,7 +2020,7 @@ pub fn normalize_title(raw: &str) -> String {
     }
     let unwrapped = unwrap_escaped_cdata(raw);
     let stripped = strip_known_html_tags(&unwrapped);
-    let decoded = decode_title_entities(&stripped);
+    let decoded = decode_html_entities(&stripped);
     let unwrapped_after = unwrap_escaped_cdata(&decoded);
     let cleaned = if unwrapped_after.contains('<') && unwrapped_after.contains('>') {
         strip_known_html_tags(&unwrapped_after)
@@ -3131,6 +3154,7 @@ mod tests {
             <img src="https://example.com/g.png" class="post-emoji">
             <img src="https://example.com/h.png" data-papr-img-role="arbitrary-evil">
             <img src="https://example.com/i.png" class="logo" width="600" height="200">
+            <img src="https://example.com/j.png" class="hero-logo cover-banner">
         </div>"#;
         let out = sanitize(html, None);
         assert!(
@@ -3168,6 +3192,14 @@ mod tests {
             !out[i_idx..i_tag_end].contains("data-papr-img-role"),
             "large logo should not receive icon role: {}",
             &out[i_idx..i_tag_end]
+        );
+        // Hero/cover banner classes must not be tagged as a tiny icon even with `logo`.
+        let j_idx = out.find("example.com/j.png").expect("j.png present");
+        let j_tag_end = out[j_idx..].find('>').map(|o| j_idx + o).unwrap();
+        assert!(
+            !out[j_idx..j_tag_end].contains("data-papr-img-role"),
+            "hero/cover logo should not receive icon role: {}",
+            &out[j_idx..j_tag_end]
         );
     }
 }

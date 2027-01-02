@@ -89,11 +89,15 @@ const STRONG_CHALLENGE_PHRASES: &[&str] = &[
     "are you a robot",
     "bot verification",
     "attention required!",
+    "environment abnormal",
     "环境异常",
     "请完成安全验证",
     "人机验证",
     "安全验证",
     "访问验证",
+    "访问受限",
+    "滑块验证",
+    "滑动验证",
 ];
 
 /// Broader challenge/captcha markers checked only when extracted text is very
@@ -108,6 +112,8 @@ const GENERIC_CHALLENGE_MARKERS: &[&str] = &[
     "enable javascript",
     "ddos-guard",
     "access denied",
+    "验证码",
+    "滑块",
 ];
 
 fn contains_any_marker(lower_haystack: &str, markers: &[&str]) -> bool {
@@ -139,11 +145,13 @@ fn is_challenge_or_interstitial_page(raw_html: &str, extracted_text: &str) -> bo
         && contains_any_marker(&lower_html, GENERIC_CHALLENGE_MARKERS)
 }
 
-/// Format plain-text JSON-LD `articleBody` into clean paragraph HTML, escaping
-/// HTML special characters and splitting paragraphs on blank lines (or single
-/// newlines when no blank lines are present), then sanitizing.
+/// Format plain-text JSON-LD `articleBody` into clean paragraph HTML, decoding
+/// HTML entities, escaping HTML special characters, splitting paragraphs on
+/// blank lines (or single newlines when no blank lines are present), and
+/// sanitizing.
 fn format_json_ld_article_body_html(body: &str, url: &str) -> String {
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let decoded = sanitize::decode_html_entities(body);
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -776,6 +784,14 @@ Second paragraph verifying that blank lines become clean paragraph boundaries ra
         let err2 = extract_article_native(sec_interstitial, "https://example.com/gate")
             .expect_err("security interstitial must return noExtractableContent");
         assert_eq!(err2.code_str(), "noExtractableContent");
+
+        let restricted_page = r#"<!doctype html>
+<html><head><title>访问受限</title></head>
+<body><main><p>当前访问受限，请完成滑块验证后重试。</p></main></body></html>"#;
+
+        let err3 = extract_article_native(restricted_page, "https://example.com/restricted")
+            .expect_err("restricted slider gate must return noExtractableContent");
+        assert_eq!(err3.code_str(), "noExtractableContent");
     }
 
     #[test]
@@ -831,6 +847,39 @@ Second paragraph verifying that blank lines become clean paragraph boundaries ra
                 .contains("<p>Second paragraph confirming HTML escaping for a &lt; b &amp; c"),
             "second JSON-LD paragraph not escaped/split: {}",
             extracted.html
+        );
+
+        // Nested array JSON-LD with HTML entities in articleBody must decode
+        // entities cleanly without double-escaping.
+        let nested_html = r#"<!doctype html>
+<html><head>
+  <title>Entity Essay</title>
+  <script type="application/ld+json">
+  [[{
+    "@type": "BlogPosting",
+    "headline": "Entity Essay",
+    "articleBody": "First &amp; second &quot;quoted&quot; paragraph&#39;s prose from nested JSON-LD array ensuring entities decode cleanly instead of double-escaping.\n\nSecond paragraph with &nbsp;spacing and ample text so the deterministic fallback threshold is comfortably exceeded."
+  }]]
+  </script>
+</head>
+<body><div id="root"></div></body></html>"#;
+
+        let nested = extract_article_native(nested_html, "https://example.com/nested-json-ld")
+            .expect("nested JSON-LD array should recover content");
+        assert!(
+            nested
+                .html
+                .contains("First &amp; second \"quoted\" paragraph's prose")
+                || nested
+                    .html
+                    .contains("First &amp; second &quot;quoted&quot; paragraph&#39;s prose"),
+            "entities should not be double-escaped: {}",
+            nested.html
+        );
+        assert!(
+            !nested.html.contains("&amp;amp;") && !nested.html.contains("&amp;quot;"),
+            "double-escaped entities found: {}",
+            nested.html
         );
     }
 
