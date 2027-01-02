@@ -11325,6 +11325,38 @@ pub fn tool_search_articles(
     )
 }
 
+/// Settings key controlling how many articles timeline AI summaries, briefings,
+/// and default MCP article lists include.
+/// Keep in sync with `src/components/AiSettingsSection.tsx`.
+pub const SETTING_TIMELINE_SUMMARY_MAX_ARTICLES: &str = "timeline_summary_max_articles";
+pub const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT: i64 = 50;
+pub const TIMELINE_SUMMARY_MAX_ARTICLES_MIN: i64 = 10;
+pub const TIMELINE_SUMMARY_MAX_ARTICLES_MAX: i64 = 200;
+
+/// Parse a persisted `timeline_summary_max_articles` setting value.
+/// Returns [`TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT`] if missing, non-integer,
+/// or outside `i64` bounds; otherwise clamps to
+/// `TIMELINE_SUMMARY_MAX_ARTICLES_MIN..=TIMELINE_SUMMARY_MAX_ARTICLES_MAX`.
+pub fn parse_timeline_summary_max_articles(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|v| {
+            v.clamp(
+                TIMELINE_SUMMARY_MAX_ARTICLES_MIN,
+                TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+            )
+        })
+        .unwrap_or(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT)
+}
+
+/// Load `timeline_summary_max_articles` from the `settings` table with
+/// clamping and default fallback.
+pub fn load_timeline_summary_max_articles(conn: &Connection) -> i64 {
+    let raw = get_setting(conn, SETTING_TIMELINE_SUMMARY_MAX_ARTICLES)
+        .ok()
+        .flatten();
+    parse_timeline_summary_max_articles(raw.as_deref())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tool_list_recent_articles(
     conn: &Connection,
@@ -11337,6 +11369,38 @@ pub fn tool_list_recent_articles(
     days: Option<i64>,
     limit: i64,
 ) -> AppResult<Vec<ToolArticleHit>> {
+    tool_list_recent_articles_capped(
+        conn,
+        feed_id,
+        folder_id,
+        tag_id,
+        unread_only,
+        starred_only,
+        read_later_only,
+        days,
+        limit,
+        40,
+    )
+}
+
+/// Like [`tool_list_recent_articles`], but clamps `limit` to `1..=limit_cap.max(1)`
+/// so callers with a higher configured budget (e.g. timeline summaries and
+/// briefings) reuse the exact same SQL filters and ordering without duplicating
+/// `query_tool_articles`.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_list_recent_articles_capped(
+    conn: &Connection,
+    feed_id: Option<i64>,
+    folder_id: Option<i64>,
+    tag_id: Option<i64>,
+    unread_only: bool,
+    starred_only: bool,
+    read_later_only: bool,
+    days: Option<i64>,
+    limit: i64,
+    limit_cap: i64,
+) -> AppResult<Vec<ToolArticleHit>> {
+    let cap = limit_cap.max(1);
     query_tool_articles(
         conn,
         ToolArticleQuery {
@@ -11348,7 +11412,7 @@ pub fn tool_list_recent_articles(
             starred_only,
             read_later_only,
             time_filter: ToolArticleTimeFilter::RelativeDays(days),
-            limit: limit.clamp(1, 40),
+            limit: limit.clamp(1, cap),
         },
     )
 }
@@ -11367,6 +11431,34 @@ pub fn tool_list_articles_window(
     until_utc: &str,
     limit: i64,
 ) -> AppResult<Vec<ToolArticleHit>> {
+    tool_list_articles_window_capped(
+        conn,
+        feed_id,
+        folder_id,
+        unread_only,
+        starred_only,
+        days,
+        until_utc,
+        limit,
+        40,
+    )
+}
+
+/// Like [`tool_list_articles_window`], with a caller-specified upper cap on
+/// `limit` (`1..=limit_cap.max(1)`).
+#[allow(clippy::too_many_arguments)]
+pub fn tool_list_articles_window_capped(
+    conn: &Connection,
+    feed_id: Option<i64>,
+    folder_id: Option<i64>,
+    unread_only: bool,
+    starred_only: bool,
+    days: i64,
+    until_utc: &str,
+    limit: i64,
+    limit_cap: i64,
+) -> AppResult<Vec<ToolArticleHit>> {
+    let cap = limit_cap.max(1);
     query_tool_articles(
         conn,
         ToolArticleQuery {
@@ -11378,7 +11470,7 @@ pub fn tool_list_articles_window(
             starred_only,
             read_later_only: false,
             time_filter: ToolArticleTimeFilter::Window { days, until_utc },
-            limit: limit.clamp(1, 40),
+            limit: limit.clamp(1, cap),
         },
     )
 }
@@ -25847,6 +25939,108 @@ mod tests {
         assert_eq!(windowed.len(), 1);
         assert_eq!(windowed[0].id, a2);
         assert!(windowed[0].is_read);
+    }
+
+    #[test]
+    fn timeline_summary_max_articles_and_capped_queries() {
+        assert_eq!(
+            parse_timeline_summary_max_articles(None),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("not-a-number")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("99999999999999999999")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("-99999999999999999999")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("9223372036854775807")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MAX
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("-9223372036854775808")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MIN
+        );
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("0")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MIN
+        );
+        assert_eq!(parse_timeline_summary_max_articles(Some(" 120 ")), 120);
+        assert_eq!(
+            parse_timeline_summary_max_articles(Some("999")),
+            TIMELINE_SUMMARY_MAX_ARTICLES_MAX
+        );
+
+        let (conn, feed_id) = test_db();
+        for i in 0..75 {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, published_at, is_read, is_starred)
+                 VALUES (?1, ?2, ?3, 'body', datetime('2025-01-20 12:00:00', ?4), 0, 0)",
+                params![
+                    feed_id,
+                    format!("capped-guid-{i}"),
+                    format!("Article {i}"),
+                    format!("-{i} minutes"),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Legacy wrapper still caps at 40.
+        let legacy =
+            tool_list_recent_articles(&conn, None, None, None, false, false, false, None, 100)
+                .unwrap();
+        assert_eq!(legacy.len(), 40);
+
+        // Capped variant allows higher configured limits while enforcing limit_cap.
+        let capped60 = tool_list_recent_articles_capped(
+            &conn, None, None, None, false, false, false, None, 60, 200,
+        )
+        .unwrap();
+        assert_eq!(capped60.len(), 60);
+
+        let capped_at_55 = tool_list_recent_articles_capped(
+            &conn, None, None, None, false, false, false, None, 100, 55,
+        )
+        .unwrap();
+        assert_eq!(capped_at_55.len(), 55);
+
+        let windowed_legacy = tool_list_articles_window(
+            &conn,
+            None,
+            None,
+            false,
+            false,
+            2,
+            "2025-01-20 13:00:00",
+            100,
+        )
+        .unwrap();
+        assert_eq!(windowed_legacy.len(), 40);
+
+        let windowed_capped = tool_list_articles_window_capped(
+            &conn,
+            None,
+            None,
+            false,
+            false,
+            2,
+            "2025-01-20 13:00:00",
+            65,
+            200,
+        )
+        .unwrap();
+        assert_eq!(windowed_capped.len(), 65);
     }
 
     #[test]

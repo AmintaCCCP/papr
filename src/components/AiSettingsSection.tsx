@@ -27,7 +27,36 @@ import BriefingSchedulesPanel from "./BriefingSchedulesPanel";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
 import LocalTtsSettingsPanel from "./LocalTtsSettingsPanel";
-import { Row, Select, Toggle } from "./SettingsControls";
+import { Row, Select, Slider, Toggle } from "./SettingsControls";
+
+// Keep in sync with `SETTING_TIMELINE_SUMMARY_MAX_ARTICLES`,
+// `TIMELINE_SUMMARY_MAX_ARTICLES_{DEFAULT,MIN,MAX}`, and
+// `parse_timeline_summary_max_articles` in `crates/papr-core/src/db.rs`.
+const TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT = 50;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MIN = 10;
+const TIMELINE_SUMMARY_MAX_ARTICLES_MAX = 200;
+const TIMELINE_SUMMARY_MAX_ARTICLES_STEP = 5;
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+
+export function clampTimelineSummaryMaxArticles(
+  raw: string | null | undefined,
+): number {
+  if (typeof raw !== "string") return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  const parsed = BigInt(trimmed);
+  if (parsed < I64_MIN || parsed > I64_MAX) {
+    return TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT;
+  }
+  if (parsed < BigInt(TIMELINE_SUMMARY_MAX_ARTICLES_MIN)) {
+    return TIMELINE_SUMMARY_MAX_ARTICLES_MIN;
+  }
+  if (parsed > BigInt(TIMELINE_SUMMARY_MAX_ARTICLES_MAX)) {
+    return TIMELINE_SUMMARY_MAX_ARTICLES_MAX;
+  }
+  return Number(parsed);
+}
 
 type TtsMode = "auto" | "cloud" | "local" | "os";
 
@@ -351,6 +380,34 @@ export default function AiSettingsSection({
   // and an older save can never complete after (and clobber) a newer one.
   const promptSaveChain = useRef<Promise<void>>(Promise.resolve());
   const [defaultPrompt, setDefaultPrompt] = useState("");
+  const [timelineSummaryLimit, setTimelineSummaryLimit] = useState(
+    TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT,
+  );
+  const timelineLimitEdited = useRef(false);
+  const timelineLimitLoaded = useRef(false);
+  const timelineLimitSaved = useRef(false);
+  const timelineLimitSeq = useRef(0);
+  const savedTimelineLimitRef = useRef(TIMELINE_SUMMARY_MAX_ARTICLES_DEFAULT);
+  const timelineLimitSaveChain = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    api
+      .getSetting("timeline_summary_max_articles")
+      .then((raw) => {
+        const loaded = clampTimelineSummaryMaxArticles(raw);
+        if (!timelineLimitEdited.current) {
+          setTimelineSummaryLimit(loaded);
+        }
+        // Always record the persisted baseline unless a user save has already
+        // succeeded, so dragging before load finishes and releasing back to 50
+        // still detects the diff against the stored DB value.
+        if (!timelineLimitSaved.current) {
+          savedTimelineLimitRef.current = loaded;
+        }
+        timelineLimitLoaded.current = true;
+      })
+      .catch(reportError);
+  }, []);
 
   useEffect(() => {
     Promise.all([
@@ -1048,6 +1105,52 @@ export default function AiSettingsSection({
           <Toggle
             checked={autoSummarize}
             onChange={(v) => setPref({ autoSummarize: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.advanced.timelineSummaryMaxArticles")}
+          desc={t("settings.advanced.timelineSummaryMaxArticlesDesc")}
+        >
+          <Slider
+            id="ai-timeline-summary-limit"
+            min={TIMELINE_SUMMARY_MAX_ARTICLES_MIN}
+            max={TIMELINE_SUMMARY_MAX_ARTICLES_MAX}
+            step={TIMELINE_SUMMARY_MAX_ARTICLES_STEP}
+            value={timelineSummaryLimit}
+            onChange={(v) => {
+              timelineLimitEdited.current = true;
+              timelineLimitSeq.current += 1;
+              setTimelineSummaryLimit(v);
+            }}
+            onCommit={(v) => {
+              timelineLimitEdited.current = true;
+              const seq = ++timelineLimitSeq.current;
+              const next = Math.min(
+                TIMELINE_SUMMARY_MAX_ARTICLES_MAX,
+                Math.max(TIMELINE_SUMMARY_MAX_ARTICLES_MIN, Math.round(v)),
+              );
+              setTimelineSummaryLimit(next);
+              timelineLimitSaveChain.current =
+                timelineLimitSaveChain.current.then(async () => {
+                  if (
+                    timelineLimitLoaded.current &&
+                    next === savedTimelineLimitRef.current
+                  ) {
+                    return;
+                  }
+                  const ok = await saveSetting(
+                    "timeline_summary_max_articles",
+                    String(next),
+                    t("settings.advanced.timelineSummaryMaxArticles"),
+                  );
+                  if (ok) {
+                    savedTimelineLimitRef.current = next;
+                    timelineLimitSaved.current = true;
+                  } else if (timelineLimitSeq.current === seq) {
+                    setTimelineSummaryLimit(savedTimelineLimitRef.current);
+                  }
+                });
+            }}
           />
         </Row>
         <div className="ai-prompt">
