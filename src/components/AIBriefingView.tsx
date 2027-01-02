@@ -16,6 +16,7 @@ import {
   getBriefingActionsCopy,
 } from "../lib/briefingActions";
 import {
+  type BriefingEngineConfig,
   type BriefingProfileId,
   defaultBriefingEngineConfig,
   normalizeProfileId,
@@ -210,6 +211,7 @@ export default function AIBriefingView() {
     useState<BriefingProfileId>("default");
   const [focusInstruction, setFocusInstruction] = useState("");
   const profileHydratedRef = useRef(false);
+  const profileSaveSeqRef = useRef(0);
 
   useEffect(() => {
     if (!engineConfigQuery.data || profileHydratedRef.current) return;
@@ -222,24 +224,30 @@ export default function AIBriefingView() {
 
   const persistProfileConfig = useCallback(
     (nextProfile: BriefingProfileId, nextFocus: string) => {
-      const base = engineConfigQuery.data ?? defaultBriefingEngineConfig();
+      profileHydratedRef.current = true;
+      const base =
+        qc.getQueryData<BriefingEngineConfig>(["briefing-engine-config"]) ??
+        defaultBriefingEngineConfig();
       const cleanedFocus = sanitizeFocusInstruction(nextFocus);
       const nextConfig = {
         ...base,
         defaultProfile: nextProfile,
         defaultFocusInstruction: cleanedFocus || null,
       };
+      const seq = ++profileSaveSeqRef.current;
       qc.setQueryData(["briefing-engine-config"], nextConfig);
       api
         .briefingSaveEngineConfig(nextConfig)
         .then((saved) => {
-          qc.setQueryData(["briefing-engine-config"], saved);
+          if (seq === profileSaveSeqRef.current) {
+            qc.setQueryData(["briefing-engine-config"], saved);
+          }
         })
         .catch(() => {
           // Keep local selection responsive if backend persistence fails.
         });
     },
-    [engineConfigQuery.data, qc],
+    [qc],
   );
   const resurfaceEnabled =
     resurfaceSetting.data !== "false" && resurfaceSetting.data !== "0";
@@ -543,7 +551,7 @@ export default function AIBriefingView() {
           unreadOnly: scope.unreadOnly,
           starredOnly: scope.starredOnly,
           scopeLabel: scope.scopeLabel,
-          profile: selectedProfile,
+          profile: selectedProfile === "default" ? null : selectedProfile,
           focusInstruction: cleanedFocus || null,
         },
         (ev) => {

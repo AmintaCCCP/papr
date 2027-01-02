@@ -6106,6 +6106,8 @@
     $("reader-view").classList.remove("active");
     state.loadingReader = false;
     state.currentArticle = null;
+    state.readingOfflineCopy = false;
+    renderConnectionBanners();
     syncFulltextButtonState();
     updateReaderScrollUi();
     updateMiniPlayerUi();

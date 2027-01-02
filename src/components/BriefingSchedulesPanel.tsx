@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import {
   BRIEFING_PROFILE_IDS,
+  type BriefingEngineConfig,
   type BriefingProfileId,
   defaultBriefingEngineConfig,
   MAX_FOCUS_INSTRUCTION_CHARS,
@@ -384,7 +385,9 @@ export default function BriefingSchedulesPanel({
         toast.show(t("briefing.schedule.created"));
       }
       try {
-        const baseCfg = engineConfigQuery.data ?? defaultBriefingEngineConfig();
+        const baseCfg =
+          qc.getQueryData<BriefingEngineConfig>(["briefing-engine-config"]) ??
+          defaultBriefingEngineConfig();
         const nextCfg = withUpdatedScheduleOverride(
           baseCfg,
           savedSchedule.id,
@@ -446,6 +449,22 @@ export default function BriefingSchedulesPanel({
         api
           .briefingDeleteSchedule(id)
           .then(async () => {
+            try {
+              const current = qc.getQueryData<BriefingEngineConfig>([
+                "briefing-engine-config",
+              ]);
+              if (current?.scheduleOverrides?.[String(id)]) {
+                const scheduleOverrides = { ...current.scheduleOverrides };
+                delete scheduleOverrides[String(id)];
+                const persisted = await api.briefingSaveEngineConfig({
+                  ...current,
+                  scheduleOverrides,
+                });
+                qc.setQueryData(["briefing-engine-config"], persisted);
+              }
+            } catch {
+              // Schedule deletion succeeded; stale override cleanup is best-effort.
+            }
             await qc.invalidateQueries({ queryKey: ["briefing-schedules"] });
             await qc.invalidateQueries({ queryKey: ["briefing-gaps"] });
             setPendingDeleteIds((prev) => {
