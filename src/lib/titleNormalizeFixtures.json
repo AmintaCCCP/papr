@@ -78,5 +78,25 @@
     "name": "literal_control_and_bidi_override_stripped",
     "input": "Direct\u0007\u202eSpoof\u202c\u2067Test\u2069",
     "expected": "DirectSpoofTest"
+  },
+  {
+    "name": "entity_encoded_inline_tag_preserved",
+    "input": "Why a&lt;b&gt;c fails",
+    "expected": "Why a<b>c fails"
+  },
+  {
+    "name": "entity_encoded_block_tag_preserved",
+    "input": "How &lt;div&gt; works",
+    "expected": "How <div> works"
+  },
+  {
+    "name": "entity_encoded_code_tag_preserved",
+    "input": "What is &lt;code&gt; doing",
+    "expected": "What is <code> doing"
+  },
+  {
+    "name": "entity_encoded_single_letter_tags_preserved",
+    "input": "p&lt;q&gt;r and x&lt;s&gt;y and a&lt;u&gt;b",
+    "expected": "p<q>r and x<s>y and a<u>b"
   }
 ]

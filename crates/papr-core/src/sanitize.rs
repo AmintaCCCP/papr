@@ -2076,12 +2076,7 @@ pub fn normalize_title(raw: &str) -> String {
     let stripped = strip_known_html_tags(&unwrapped);
     let decoded = decode_html_entities(&stripped);
     let unwrapped_after = unwrap_escaped_cdata(&decoded);
-    let cleaned = if unwrapped_after.contains('<') && unwrapped_after.contains('>') {
-        strip_known_html_tags(&unwrapped_after)
-    } else {
-        unwrapped_after.into_owned()
-    };
-    let filtered: String = cleaned
+    let filtered: String = unwrapped_after
         .chars()
         .filter(|&c| !is_disallowed_control_or_bidi(c))
         .collect();

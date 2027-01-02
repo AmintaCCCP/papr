@@ -319,11 +319,7 @@ export function normalizeTitle(raw: string): string {
   const stripped = stripKnownHtmlTags(unwrapped);
   const decoded = decodeTitleEntities(stripped);
   const unwrappedAfter = unwrapEscapedCdata(decoded);
-  const cleaned =
-    unwrappedAfter.includes("<") && unwrappedAfter.includes(">")
-      ? stripKnownHtmlTags(unwrappedAfter)
-      : unwrappedAfter;
-  const result = cleaned
+  const result = unwrappedAfter
     .replace(DISALLOWED_CONTROL_OR_BIDI_RE, "")
     .replace(/[\s\u00a0\u3000]+/g, " ")
     .trim();
